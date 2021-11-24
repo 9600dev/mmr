@@ -91,9 +91,6 @@ while [ $# -gt 0 ]; do
                -h|--help)
                        usage
                        ;;
-               *)
-                       usage
-                       ;;
        esac
        shift
 done
@@ -102,7 +99,7 @@ done
 container_clean
 
 # build
-DOCKER_BUILDKIT=1 docker build -t $IMGNAME --force-rm=true --rm=true $BUILDDIR || clean_up
+DOCKER_BUILDKIT=1 docker build -t $IMGNAME --force-rm=true --rm=true $BUILDDIR $1 || clean_up
 
 print_info
 
