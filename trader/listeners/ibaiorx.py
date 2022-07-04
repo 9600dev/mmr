@@ -32,6 +32,8 @@ from eventkit.event import Event
 from asyncio import BaseEventLoop
 from asyncio.events import AbstractEventLoop
 from expression.core import pipe
+from expression.core import aiotools
+from expression.system import CancellationToken, CancellationTokenSource
 
 from enum import Enum
 from typing import (
@@ -48,6 +50,7 @@ from typing import (
     Union,
     AsyncGenerator,
     cast,
+    Iterable,
 )
 
 from trader.common.listener_helpers import Helpers
@@ -63,10 +66,10 @@ logging = setup_logging(module_name="ibaiorx")
 TAny = TypeVar('TAny')
 TKey = TypeVar('TKey')
 TValue = TypeVar('TValue')
+Any = TypeVar('Any')
+
 
 # With aioreactive you subscribe observers to observables,
-
-
 class IBAIORxError():
     def __init__(self, reqId: int, errorCode: int, errorString: str, contract: Contract):
         self.reqId = reqId
@@ -99,9 +102,6 @@ class IBAIORx():
         self.read_only = read_only
 
         self.ib = IB()
-
-        # def mapper(tickers: Set[Ticker]) -> rx.AsyncObservable[Ticker]:
-        #     return rx.from_iterable(tickers)
 
         def mapper(tickers: Set[Ticker]) -> rx.AsyncObservable[Ticker]:
             # warning: for whatever reason, we can get either a Set of tickers or a single ticker.
