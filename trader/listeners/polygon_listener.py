@@ -19,7 +19,7 @@ class PolygonFinancials():
 
 class PolygonListener():
     def __init__(self,
-                 key: str = 'REDACTED_POLYGON_API_KEY_0000000000000',
+                 key: str,
                  limit: int = 50000,
                  request_sleep: int = 0):
         self.client: RESTClient = RESTClient(key)
