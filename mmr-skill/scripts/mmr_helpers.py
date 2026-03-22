@@ -25,12 +25,12 @@ def _run_cli(*args: str, timeout: int = 30) -> str:
         text=True,
         cwd=_MMR_ROOT,
         timeout=timeout,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
     )
     output = (result.stdout + result.stderr).strip()
-    # Strip ANSI escape sequences for cleaner output
+    # Strip any remaining ANSI escape sequences (covers all CSI sequences)
     import re
-    output = re.sub(r'\x1b\[[0-9;]*m', '', output)
+    output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
     return output
 
 
@@ -51,33 +51,34 @@ def _run_sdk_script(script: str, timeout: int = 30) -> str:
         text=True,
         cwd=_MMR_ROOT,
         timeout=timeout,
-        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "NO_COLOR": "1"},
     )
     output = (result.stdout + result.stderr).strip()
     import re
-    output = re.sub(r'\x1b\[[0-9;]*m', '', output)
+    output = re.sub(r'\x1b\[[0-9;]*[a-zA-Z]', '', output)
     return output
 
 
 class MMRHelpers:
-    """MMR trading platform helpers. All methods are async and return strings."""
+    """MMR trading platform helpers. All methods are async and return strings or dicts."""
 
     # ------------------------------------------------------------------
     # Portfolio & Account
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def portfolio() -> str:
+    async def portfolio() -> dict:
         """
         Get current portfolio with P&L for all positions.
-        Returns a table with: account, conId, symbol, position, mktPrice,
+        Returns JSON dict with list of positions: symbol, position, mktPrice,
         avgCost, marketValue, unrealizedPNL, realizedPNL, dailyPNL.
         Requires trader_service to be running.
 
         Example:
         result = await MMRHelpers.portfolio()
+        # result["data"] → [{"symbol": "AAPL", "position": 100, ...}, ...]
         """
-        return await asyncio.to_thread(_run_cli, "portfolio")
+        return await asyncio.to_thread(_run_cli_json, "portfolio")
 
     @staticmethod
     async def positions() -> str:
@@ -92,28 +93,30 @@ class MMRHelpers:
         return await asyncio.to_thread(_run_cli, "positions")
 
     @staticmethod
-    async def orders() -> str:
+    async def orders() -> dict:
         """
         Get all open orders.
-        Returns a table with: orderId, action, orderType, lmtPrice, totalQuantity.
+        Returns JSON dict with list of orders: orderId, action, orderType, lmtPrice, totalQuantity.
         Requires trader_service to be running.
 
         Example:
         result = await MMRHelpers.orders()
+        # result["data"] → [{"orderId": 123, "action": "BUY", ...}, ...]
         """
-        return await asyncio.to_thread(_run_cli, "orders")
+        return await asyncio.to_thread(_run_cli_json, "orders")
 
     @staticmethod
-    async def trades() -> str:
+    async def trades() -> dict:
         """
         Get active trades.
-        Returns a table with: conId, symbol, orderId, action, status, filled, orderType, lmtPrice, totalQuantity.
+        Returns JSON dict with list of trades: conId, symbol, orderId, action, status, filled, orderType, lmtPrice, totalQuantity.
         Requires trader_service to be running.
 
         Example:
         result = await MMRHelpers.trades()
+        # result["data"] → [{"symbol": "AAPL", "orderId": 123, ...}, ...]
         """
-        return await asyncio.to_thread(_run_cli, "trades")
+        return await asyncio.to_thread(_run_cli_json, "trades")
 
     @staticmethod
     async def account() -> str:
@@ -127,49 +130,166 @@ class MMRHelpers:
         return await asyncio.to_thread(_run_cli, "account")
 
     @staticmethod
-    async def status() -> str:
+    async def status() -> dict:
         """
         Check service health / connectivity to trader_service.
+        Returns JSON dict with: connected, account, NetLiquidation, positions, DailyPnL, etc.
 
         Example:
         result = await MMRHelpers.status()
+        # result["data"]["connected"] → True
+        # result["data"]["DailyPnL"] → "-$241.78"
         """
-        return await asyncio.to_thread(_run_cli, "status")
+        return await asyncio.to_thread(_run_cli_json, "status")
 
     # ------------------------------------------------------------------
     # Symbol Resolution & Market Data
     # ------------------------------------------------------------------
 
     @staticmethod
-    async def resolve(symbol: str) -> str:
+    async def resolve(symbol: str, sectype: str = "STK",
+                      exchange: str = "", currency: str = "") -> dict:
         """
         Resolve a symbol to IB contract details (conId, exchange, secType, etc).
-        Requires trader_service to be running.
+        Returns JSON dict. Requires trader_service to be running.
 
         :param symbol: Stock ticker or conId (e.g. "AMD", "265598")
-        :return: Table with conId, symbol, secType, exchange, primaryExchange, currency, longName
+        :param sectype: Security type (STK, CASH, OPT, FUT, etc.)
+        :param exchange: Exchange hint for international stocks (e.g. "ASX", "TSE")
+        :param currency: Currency hint (e.g. "AUD", "JPY")
+        :return: Dict with conId, symbol, secType, exchange, primaryExchange, currency, longName
 
         Example:
         result = await MMRHelpers.resolve("AMD")
+        # result["data"] → [{"conId": 4391, "symbol": "AMD", ...}]
+        result = await MMRHelpers.resolve("BHP", exchange="ASX", currency="AUD")
         """
-        return await asyncio.to_thread(_run_cli, "resolve", symbol)
+        args = ["resolve", symbol, "--sectype", sectype]
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
+        return await asyncio.to_thread(_run_cli_json, *args)
 
     @staticmethod
-    async def snapshot(symbol: str, delayed: bool = False) -> str:
+    async def snapshot(symbol: str, delayed: bool = False,
+                       exchange: str = "", currency: str = "") -> dict:
         """
         Get a price snapshot for a symbol (bid, ask, last, OHLC, volume).
-        Requires trader_service to be running.
+        Returns JSON dict with price data. Requires trader_service to be running.
 
         :param symbol: Stock ticker (e.g. "AMD")
         :param delayed: Use delayed market data (default False)
+        :param exchange: Exchange hint for international stocks (e.g. "ASX")
+        :param currency: Currency hint (e.g. "AUD")
+        :return: Dict with bid, ask, last, open, high, low, close, volume, etc.
 
         Example:
         result = await MMRHelpers.snapshot("AAPL")
+        # result["data"]["last"] → 150.25
+        # result["data"]["bid"] → 150.20
+        result = await MMRHelpers.snapshot("BHP", exchange="ASX", currency="AUD")
         """
         args = ["snapshot", symbol]
         if delayed:
             args.append("--delayed")
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
+        return await asyncio.to_thread(_run_cli_json, *args)
+
+    @staticmethod
+    async def snapshots_batch(
+        symbols: List[str],
+        exchange: str = "",
+        currency: str = "",
+    ) -> dict:
+        """
+        Get price snapshots for multiple symbols in one call.
+        Much faster than calling snapshot() in a loop (~4s vs ~4s per symbol).
+        Returns JSON dict with list of snapshot dicts.
+        Requires trader_service to be running.
+
+        :param symbols: List of ticker strings (e.g. ["BHP", "CBA", "NAB"])
+        :param exchange: Exchange hint for all symbols (e.g. "ASX")
+        :param currency: Currency hint for all symbols (e.g. "AUD")
+        :return: Dict with list of snapshots, each containing bid, ask, last, open, high, low, close
+
+        Example:
+        result = await MMRHelpers.snapshots_batch(["BHP", "CBA", "NAB"], exchange="ASX", currency="AUD")
+        # result["data"] → [{"symbol": "BHP", "last": 50.15, "bid": 50.14, ...}, ...]
+        """
+        args = ["snapshot-batch"] + symbols
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
+        return await asyncio.to_thread(_run_cli_json, *args, timeout=120)
+
+    @staticmethod
+    async def depth(symbol: str, rows: int = 5,
+                    exchange: str = "", currency: str = "",
+                    smart: bool = False, no_chart: bool = False) -> str:
+        """
+        Get Level 2 market depth (order book) for a symbol.
+        Returns a Rich table + PNG chart saved to ~/.local/share/mmr/depth/.
+        Requires trader_service to be running.
+
+        :param symbol: Stock ticker (e.g. "AAPL")
+        :param rows: Number of price levels per side (default 5, max 5)
+        :param exchange: Exchange hint for international stocks (e.g. "ASX")
+        :param currency: Currency hint (e.g. "AUD")
+        :param smart: Use SMART depth aggregation
+        :param no_chart: Skip PNG chart generation
+        :return: Order book table + chart path. JSON mode returns {data, chart_path}
+
+        Example:
+        result = await MMRHelpers.depth("AAPL")
+        result = await MMRHelpers.depth("BHP", exchange="ASX", currency="AUD")
+        """
+        args = ["depth", symbol, "--rows", str(rows)]
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
+        if smart:
+            args.append("--smart")
+        if no_chart:
+            args.append("--no-chart")
+        args.append("--no-open")  # never open Preview from LLM context
         return await asyncio.to_thread(_run_cli, *args)
+
+    @staticmethod
+    async def depth_json(symbol: str, rows: int = 5,
+                         exchange: str = "", currency: str = "",
+                         smart: bool = False) -> dict:
+        """
+        Get Level 2 market depth as JSON with a chart PNG path.
+        Returns {"data": {symbol, conId, bids, asks, bid, ask, last, ...}, "chart_path": "/path/to/png"}.
+        The chart_path points to a PNG image that can be read as a file for visual analysis.
+        Requires trader_service to be running.
+
+        :param symbol: Stock ticker (e.g. "AAPL")
+        :param rows: Number of price levels per side (default 5)
+        :param exchange: Exchange hint for international stocks (e.g. "ASX")
+        :param currency: Currency hint (e.g. "AUD")
+        :param smart: Use SMART depth aggregation
+        :return: Dict with order book data and chart_path to PNG file
+
+        Example:
+        result = await MMRHelpers.depth_json("AAPL")
+        # result["data"]["bids"] → [{price, size, marketMaker}, ...]
+        # result["chart_path"] → "/Users/.../.local/share/mmr/depth/AAPL_20260315_161253.png"
+        """
+        args = ["depth", symbol, "--rows", str(rows), "--no-open"]
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
+        if smart:
+            args.append("--smart")
+        return await asyncio.to_thread(_run_cli_json, *args)
 
     # ------------------------------------------------------------------
     # Trading
@@ -182,6 +302,9 @@ class MMRHelpers:
         amount: Optional[float] = None,
         limit_price: Optional[float] = None,
         market: bool = False,
+        sectype: str = "STK",
+        exchange: str = "",
+        currency: str = "",
     ) -> str:
         """
         Place a buy order. Must specify either market=True or limit_price.
@@ -193,11 +316,14 @@ class MMRHelpers:
         :param amount: Dollar amount to buy
         :param limit_price: Limit price (omit for market order)
         :param market: True for market order
+        :param sectype: Security type (STK, CASH, etc.)
+        :param exchange: Exchange hint for international stocks (e.g. "ASX")
+        :param currency: Currency hint (e.g. "AUD")
 
         Example:
         result = await MMRHelpers.buy("AMD", market=True, quantity=10)
         result = await MMRHelpers.buy("AMD", market=True, amount=500.0)
-        result = await MMRHelpers.buy("AMD", limit_price=150.00, quantity=10)
+        result = await MMRHelpers.buy("BHP", market=True, quantity=100, exchange="ASX", currency="AUD")
         """
         args = ["buy", symbol]
         if market:
@@ -208,6 +334,12 @@ class MMRHelpers:
             args.extend(["--quantity", str(quantity)])
         if amount is not None:
             args.extend(["--amount", str(amount)])
+        if sectype != "STK":
+            args.extend(["--sectype", sectype])
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
         return await asyncio.to_thread(_run_cli, *args, timeout=30)
 
     @staticmethod
@@ -217,6 +349,9 @@ class MMRHelpers:
         amount: Optional[float] = None,
         limit_price: Optional[float] = None,
         market: bool = False,
+        sectype: str = "STK",
+        exchange: str = "",
+        currency: str = "",
     ) -> str:
         """
         Place a sell order. Must specify either market=True or limit_price.
@@ -228,9 +363,13 @@ class MMRHelpers:
         :param amount: Dollar amount to sell
         :param limit_price: Limit price (omit for market order)
         :param market: True for market order
+        :param sectype: Security type (STK, CASH, etc.)
+        :param exchange: Exchange hint for international stocks (e.g. "ASX")
+        :param currency: Currency hint (e.g. "AUD")
 
         Example:
         result = await MMRHelpers.sell("AMD", market=True, quantity=10)
+        result = await MMRHelpers.sell("BHP", market=True, quantity=50, exchange="ASX", currency="AUD")
         """
         args = ["sell", symbol]
         if market:
@@ -241,6 +380,12 @@ class MMRHelpers:
             args.extend(["--quantity", str(quantity)])
         if amount is not None:
             args.extend(["--amount", str(amount)])
+        if sectype != "STK":
+            args.extend(["--sectype", sectype])
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
         return await asyncio.to_thread(_run_cli, *args, timeout=30)
 
     @staticmethod
@@ -944,6 +1089,515 @@ class MMRHelpers:
         args = ["strategies", "backtest", name, "--days", str(days), "--capital", str(capital)]
         result = await asyncio.to_thread(_run_cli_json, *args, timeout=300)
         return json.dumps(result, indent=2)
+
+    # ------------------------------------------------------------------
+    # Position Management
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def close_all_positions() -> str:
+        """
+        Close all positions at market. Cancels all open orders first, then
+        submits market sell/buy-to-cover for every position. Bypasses risk gate.
+        Requires trader_service. WARNING: This is a liquidation command.
+
+        Example:
+        result = await MMRHelpers.close_all_positions()
+        """
+        # Pipe "y" to auto-confirm
+        cmd = [_VENV_PYTHON, "-m", "trader.mmr_cli", "close-all-positions"]
+        result = subprocess.run(
+            cmd, input="y\n", capture_output=True, text=True,
+            cwd=_MMR_ROOT, timeout=120,
+            env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},
+        )
+        output = (result.stdout + result.stderr).strip()
+        import re
+        return re.sub(r'\x1b\[[0-9;]*m', '', output)
+
+    @staticmethod
+    async def resize_positions(
+        max_bound: Optional[float] = None,
+        min_bound: Optional[float] = None,
+        dry_run: bool = False,
+    ) -> str:
+        """
+        Proportionally resize all positions to fit within a target portfolio value.
+        Requires trader_service.
+
+        :param max_bound: Maximum portfolio value (trim positions if above)
+        :param min_bound: Minimum portfolio value (grow positions if below)
+        :param dry_run: Preview without executing (default False)
+
+        Example:
+        result = await MMRHelpers.resize_positions(max_bound=500000, dry_run=True)
+        """
+        args = ["resize-positions"]
+        if max_bound is not None:
+            args.extend(["--max-bound", str(max_bound)])
+        if min_bound is not None:
+            args.extend(["--min-bound", str(min_bound)])
+        if dry_run:
+            args.append("--dry-run")
+        return await asyncio.to_thread(_run_cli, *args, timeout=120)
+
+    # ------------------------------------------------------------------
+    # Trade Proposals (no service needed to create; approve needs trader_service)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def propose(
+        symbol: str,
+        action: str,
+        quantity: Optional[float] = None,
+        amount: Optional[float] = None,
+        market: bool = True,
+        limit_price: Optional[float] = None,
+        confidence: float = 0.0,
+        reasoning: str = "",
+        thesis: str = "",
+        source: str = "",
+        group: str = "",
+        exchange: str = "",
+        currency: str = "",
+    ) -> dict:
+        """
+        Create a trade proposal. Stored locally — not executed until approved.
+        Auto-sizes position based on confidence, ATR volatility, and position_sizing.yaml
+        config when neither quantity nor amount is specified.
+        Does NOT require trader_service to create (but ATR/snapshot enrichment needs it).
+
+        Position sizing pipeline: base_position * risk_multiplier * confidence_scale * volatility_adjustment.
+        Volatile stocks (high ATR%) get smaller positions; stable stocks get larger ones.
+
+        :param symbol: Stock ticker
+        :param action: "BUY" or "SELL"
+        :param quantity: Number of shares (optional — auto-sized if omitted)
+        :param amount: Dollar amount (optional — auto-sized if omitted)
+        :param market: Market order (default True)
+        :param limit_price: Limit price
+        :param confidence: Confidence 0.0-1.0 (affects position sizing)
+        :param reasoning: Trade reasoning text
+        :param thesis: Short thesis label
+        :param source: Source label (manual, llm, scanner)
+        :param group: Position group name (e.g. "mining", "tech") — auto-adds symbol to group
+        :param exchange: Exchange hint (e.g. "ASX")
+        :param currency: Currency hint (e.g. "AUD")
+
+        Example:
+        result = await MMRHelpers.propose("AAPL", "BUY", confidence=0.7, reasoning="Breakout above resistance")
+        result = await MMRHelpers.propose("BHP", "BUY", confidence=0.6, group="mining", exchange="ASX", currency="AUD")
+        """
+        args = ["propose", symbol, action]
+        if market:
+            args.append("--market")
+        if limit_price is not None:
+            args.extend(["--limit", str(limit_price)])
+        if quantity is not None:
+            args.extend(["--quantity", str(quantity)])
+        if amount is not None:
+            args.extend(["--amount", str(amount)])
+        if confidence:
+            args.extend(["--confidence", str(confidence)])
+        if reasoning:
+            args.extend(["--reasoning", reasoning])
+        if thesis:
+            args.extend(["--thesis", thesis])
+        if source:
+            args.extend(["--source", source])
+        if group:
+            args.extend(["--group", group])
+        if exchange:
+            args.extend(["--exchange", exchange])
+        if currency:
+            args.extend(["--currency", currency])
+        return await asyncio.to_thread(_run_cli_json, *args, timeout=30)
+
+    @staticmethod
+    async def proposals(status: Optional[str] = None, all_statuses: bool = False) -> str:
+        """
+        List trade proposals. Does NOT require trader_service.
+
+        :param status: Filter by status (PENDING, EXECUTED, REJECTED, etc.)
+        :param all_statuses: Show all statuses (default: PENDING only)
+
+        Example:
+        result = await MMRHelpers.proposals()
+        result = await MMRHelpers.proposals(status="EXECUTED")
+        """
+        args = ["proposals"]
+        if status:
+            args.extend(["--status", status])
+        if all_statuses:
+            args.append("--all")
+        return await asyncio.to_thread(_run_cli, *args)
+
+    @staticmethod
+    async def approve(proposal_id: int) -> str:
+        """
+        Approve and execute a trade proposal. Requires trader_service.
+
+        :param proposal_id: Proposal ID to approve
+
+        Example:
+        result = await MMRHelpers.approve(42)
+        """
+        return await asyncio.to_thread(_run_cli, "approve", str(proposal_id), timeout=30)
+
+    @staticmethod
+    async def reject(proposal_id: int, reason: str = "") -> str:
+        """
+        Reject a trade proposal. Does NOT require trader_service.
+
+        :param proposal_id: Proposal ID to reject
+        :param reason: Optional rejection reason
+
+        Example:
+        result = await MMRHelpers.reject(42, reason="Changed thesis")
+        """
+        args = ["reject", str(proposal_id)]
+        if reason:
+            args.extend(["--reason", reason])
+        return await asyncio.to_thread(_run_cli, *args)
+
+    # ------------------------------------------------------------------
+    # Market Scanning & Ideas
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def ideas(
+        preset: str = "momentum",
+        tickers: Optional[List[str]] = None,
+        universe: Optional[str] = None,
+        num: int = 15,
+        location: str = "",
+        detail: bool = False,
+        fundamentals: bool = False,
+        news: bool = False,
+    ) -> dict:
+        """
+        Scan for trading ideas using technical indicators and scoring.
+        Returns JSON dict with list of scored candidates.
+        Default path uses Massive.com (US only, ~4s). Use --location for
+        international markets via IB (slower, ~30-90s).
+        Requires massive_api_key (default) or trader_service (with --location).
+
+        :param preset: momentum, gap-up, gap-down, mean-reversion, breakout, volatile
+        :param tickers: Scan specific tickers instead of movers
+        :param universe: Scan a universe instead of movers
+        :param num: Number of results (default 15)
+        :param location: IB location code for international markets (e.g. "STK.AU.ASX")
+        :param detail: Show all columns including indicators
+        :param fundamentals: Enrich with financial ratios (slower)
+        :param news: Enrich with latest news + sentiment (slower)
+        :return: Dict with list of ideas: ticker, price, change_pct, volume, score, signal, etc.
+
+        Example:
+        result = await MMRHelpers.ideas()
+        # result["data"] → [{"ticker": "AAPL", "price": 150, "score": 8.2, "signal": "BUY", ...}]
+        result = await MMRHelpers.ideas("momentum", tickers=["AAPL", "MSFT", "AMD"])
+        result = await MMRHelpers.ideas("momentum", location="STK.AU.ASX", tickers=["BHP", "RIO"])
+        """
+        args = ["ideas", preset, "--num", str(num)]
+        if tickers:
+            args.extend(["--tickers"] + tickers)
+        if universe:
+            args.extend(["--universe", universe])
+        if location:
+            args.extend(["--location", location])
+        if detail:
+            args.append("--detail")
+        if fundamentals:
+            args.append("--fundamentals")
+        if news:
+            args.append("--news")
+        timeout = 120 if location else 30
+        return await asyncio.to_thread(_run_cli_json, *args, timeout=timeout)
+
+    @staticmethod
+    async def news(ticker: str = "", limit: int = 10, detail: bool = False) -> str:
+        """
+        Get market news, optionally for a specific ticker with sentiment.
+        Requires massive_api_key. Does NOT require trader_service.
+
+        :param ticker: Stock ticker (omit for general market news)
+        :param limit: Number of articles (default 10)
+        :param detail: Show full details + sentiment
+
+        Example:
+        result = await MMRHelpers.news()
+        result = await MMRHelpers.news("AAPL", limit=5, detail=True)
+        """
+        args = ["news"]
+        if ticker:
+            args.append(ticker)
+        args.extend(["--limit", str(limit)])
+        if detail:
+            args.append("--detail")
+        return await asyncio.to_thread(_run_cli, *args)
+
+    @staticmethod
+    async def movers(market: str = "stocks", losers: bool = False, num: int = 20) -> str:
+        """
+        Get top market movers from Massive.com.
+        Requires massive_api_key. Does NOT require trader_service.
+
+        :param market: stocks, crypto, indices, options, futures
+        :param losers: Show losers instead of gainers
+        :param num: Number of results (default 20)
+
+        Example:
+        result = await MMRHelpers.movers()
+        result = await MMRHelpers.movers(market="crypto", losers=True)
+        """
+        args = ["movers", "--market", market, "--num", str(num)]
+        if losers:
+            args.append("--losers")
+        return await asyncio.to_thread(_run_cli, *args)
+
+    @staticmethod
+    async def market_hours() -> dict:
+        """
+        Show market open/close status for major exchanges.
+        Returns JSON dict with exchange statuses. Does NOT require any service.
+
+        Example:
+        result = await MMRHelpers.market_hours()
+        # result["data"] → [{"exchange": "ASX", "status": "OPEN", ...}, ...]
+        """
+        return await asyncio.to_thread(_run_cli_json, "market-hours")
+
+    # ------------------------------------------------------------------
+    # Forex
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def forex_snapshot(pair: str, source: str = "ib") -> str:
+        """
+        Get forex pair snapshot. Requires trader_service (IB source) or massive_api_key (massive source).
+
+        :param pair: Currency pair (e.g. "EURUSD")
+        :param source: "ib" or "massive"
+
+        Example:
+        result = await MMRHelpers.forex_snapshot("EURUSD")
+        result = await MMRHelpers.forex_snapshot("GBPUSD", source="massive")
+        """
+        return await asyncio.to_thread(_run_cli, "forex", "snapshot", pair, "--source", source)
+
+    @staticmethod
+    async def forex_movers(losers: bool = False) -> str:
+        """
+        Get top forex movers. Requires massive_api_key.
+
+        :param losers: Show losers instead of gainers
+
+        Example:
+        result = await MMRHelpers.forex_movers()
+        """
+        args = ["forex", "movers"]
+        if losers:
+            args.append("--losers")
+        return await asyncio.to_thread(_run_cli, *args)
+
+    # ------------------------------------------------------------------
+    # Risk & Session Management
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def risk() -> dict:
+        """
+        View current risk gate limits (max open orders, daily loss, position size, etc).
+        Returns JSON dict. Requires trader_service.
+
+        Example:
+        result = await MMRHelpers.risk()
+        # result["data"] → [{"limit": "max_daily_loss", "value": 1000, ...}, ...]
+        """
+        return await asyncio.to_thread(_run_cli_json, "risk")
+
+    @staticmethod
+    async def session_limits() -> str:
+        """
+        View current position sizing limits and session settings.
+        Does NOT require trader_service.
+
+        Example:
+        result = await MMRHelpers.session_limits()
+        """
+        return await asyncio.to_thread(_run_cli, "session", "limits")
+
+    @staticmethod
+    async def portfolio_snapshot() -> dict:
+        """
+        Compact portfolio snapshot with key metrics for loop monitoring.
+        Returns JSON with: total_value, daily_pnl, position_count, exposure_pct,
+        and top 10 movers (sorted by absolute daily % change).
+        Requires trader_service.
+
+        Much smaller than portfolio() — designed to be called every cycle
+        without bloating the context window.
+
+        Example:
+        snap = await MMRHelpers.portfolio_snapshot()
+        # snap["data"]["daily_pnl"] → -51.23
+        # snap["data"]["movers"][0] → {"symbol": "XRO", "change_pct": -0.0215, ...}
+        """
+        return await asyncio.to_thread(_run_cli_json, "portfolio-snapshot")
+
+    @staticmethod
+    async def portfolio_diff() -> dict:
+        """
+        Portfolio changes since last snapshot. Returns JSON with:
+        {changed, new, removed, unchanged_count, prev_timestamp}.
+        Stores current snapshot automatically — next call diffs against it.
+        Requires trader_service.
+
+        On first call (no previous snapshot), all positions appear as 'new'.
+        'changed' only includes positions that moved >0.5% in value.
+
+        Example:
+        diff = await MMRHelpers.portfolio_diff()
+        # diff["data"]["changed"] → [{"symbol": "XRO", "value_change": -105.23, ...}]
+        # diff["data"]["new"] → []
+        # diff["data"]["removed"] → []
+        # diff["data"]["unchanged_count"] → 15
+        """
+        return await asyncio.to_thread(_run_cli_json, "portfolio-diff")
+
+    @staticmethod
+    async def session_status() -> dict:
+        """
+        Full session status: position sizing config (including volatility settings),
+        portfolio state, remaining capacity, and recommended position sizes at
+        different confidence levels. Returns JSON.
+
+        Example:
+        status = await MMRHelpers.session_status()
+        # status["data"]["config"]["volatility_adjustment"] → True
+        # status["data"]["recommended_sizes"]["high_confidence"]["reasoning"]
+        """
+        return await asyncio.to_thread(_run_cli_json, "session")
+
+    @staticmethod
+    async def portfolio_risk() -> dict:
+        """
+        Portfolio risk analysis: concentration (HHI), position weights, group
+        allocation vs budget, correlation clusters, warnings, and a plain-English
+        summary. Returns JSON. Requires trader_service for portfolio data.
+
+        Example:
+        report = await MMRHelpers.portfolio_risk()
+        # report["data"]["hhi"] → 0.064
+        # report["data"]["warnings"] → [{level, message, symbols}]
+        # report["data"]["group_allocations"] → [{name, pct, budget_pct, over_budget}]
+        # report["data"]["summary"] → "Portfolio has 17 positions..."
+        """
+        return await asyncio.to_thread(_run_cli_json, "portfolio-risk")
+
+    # ------------------------------------------------------------------
+    # Position Groups
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    async def group_list() -> dict:
+        """
+        List all position groups with members and budget allocations. Returns JSON.
+        Does NOT require trader_service.
+
+        Example:
+        groups = await MMRHelpers.group_list()
+        # groups["data"]["groups"] → [{name, members, max_allocation_pct, ...}]
+        """
+        return await asyncio.to_thread(_run_cli_json, "group", "list")
+
+    @staticmethod
+    async def group_create(name: str, budget: float = 0.0, description: str = "") -> str:
+        """
+        Create a position group with optional allocation budget.
+        Does NOT require trader_service.
+
+        :param name: Group name (e.g. "mining", "tech", "defensive")
+        :param budget: Max allocation as percentage (e.g. 20 = 20% of portfolio)
+        :param description: Group description
+
+        Example:
+        result = await MMRHelpers.group_create("mining", budget=20, description="Mining stocks")
+        """
+        args = ["group", "create", name]
+        if budget:
+            args.extend(["--budget", str(budget)])
+        if description:
+            args.extend(["--description", description])
+        return await asyncio.to_thread(_run_cli, *args)
+
+    @staticmethod
+    async def group_delete(name: str) -> str:
+        """
+        Delete a position group and its members.
+        Does NOT require trader_service.
+
+        Example:
+        result = await MMRHelpers.group_delete("mining")
+        """
+        return await asyncio.to_thread(_run_cli, "group", "delete", name)
+
+    @staticmethod
+    async def group_show(name: str) -> dict:
+        """
+        Show group details including members and budget. Returns JSON.
+        Does NOT require trader_service.
+
+        Example:
+        group = await MMRHelpers.group_show("mining")
+        # group["data"]["members"] → ["BHP", "RIO", "FMG"]
+        """
+        return await asyncio.to_thread(_run_cli_json, "group", "show", name)
+
+    @staticmethod
+    async def group_add(name: str, symbols: List[str]) -> str:
+        """
+        Add symbols to a position group.
+        Does NOT require trader_service.
+
+        :param name: Group name
+        :param symbols: List of ticker symbols to add
+
+        Example:
+        result = await MMRHelpers.group_add("mining", ["BHP", "RIO", "FMG"])
+        """
+        return await asyncio.to_thread(_run_cli, "group", "add", name, *symbols)
+
+    @staticmethod
+    async def group_remove(name: str, symbol: str) -> str:
+        """
+        Remove a symbol from a position group.
+        Does NOT require trader_service.
+
+        Example:
+        result = await MMRHelpers.group_remove("mining", "BHP")
+        """
+        return await asyncio.to_thread(_run_cli, "group", "remove", name, symbol)
+
+    @staticmethod
+    async def group_set(name: str, budget: Optional[float] = None, description: Optional[str] = None) -> str:
+        """
+        Update group settings (budget, description).
+        Does NOT require trader_service.
+
+        :param name: Group name
+        :param budget: New max allocation percentage (e.g. 25 = 25%)
+        :param description: New description
+
+        Example:
+        result = await MMRHelpers.group_set("mining", budget=25)
+        """
+        args = ["group", "set", name]
+        if budget is not None:
+            args.extend(["--budget", str(budget)])
+        if description is not None:
+            args.extend(["--description", description])
+        return await asyncio.to_thread(_run_cli, *args)
 
     # ------------------------------------------------------------------
     # Direct CLI (escape hatch)
