@@ -535,3 +535,44 @@ class TestGetAccountCashByCurrency:
         out = self._api(values).get_account_cash_by_currency()
         assert out['consolidated'] is False
         assert set(out['currencies']) == {'USD'}
+
+    def test_ledger_tags_from_req_account_updates(self):
+        """reqAccountUpdates delivers per-currency cash as ``$LEDGER-*`` rows
+        (ib_async's rendering) — the shape IB sends for a three-currency account."""
+        values = [
+            _AV('U11111111', 'NetLiquidation', '10176', 'CAD'),
+            _AV('U11111111', '$LEDGER-CashBalance', '3100', 'AUD'),
+            _AV('U11111111', '$LEDGER-CashBalance', '3100', 'CAD'),
+            _AV('U11111111', '$LEDGER-CashBalance', '3100', 'USD'),
+            _AV('U11111111', '$LEDGER-CashBalance', '10176', 'BASE'),   # consolidated — skip
+            _AV('U11111111', '$LEDGER-ExchangeRate', '0.9050644', 'AUD'),
+            _AV('U11111111', '$LEDGER-ExchangeRate', '1.00', 'CAD'),
+            _AV('U11111111', '$LEDGER-ExchangeRate', '1.3774216', 'USD'),
+        ]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['consolidated'] is False
+        assert out['base_currency'] == 'CAD'
+        assert set(out['currencies']) == {'AUD', 'CAD', 'USD'}
+        assert out['currencies']['USD']['cash'] == 3100.0
+        assert out['currencies']['USD']['base_value'] == pytest.approx(3100 * 1.3774216)
+        assert out['currencies']['AUD']['base_value'] == pytest.approx(3100 * 0.9050644)
+        assert out['currencies']['CAD']['base_value'] == pytest.approx(3100.0)
+        assert out['total_base_value'] == pytest.approx(
+            3100 * 0.9050644 + 3100 + 3100 * 1.3774216
+        )
+
+    def test_ledger_form_wins_over_plain_and_base_fx_backfilled(self):
+        """If both ledger and plain tags appear, ledger wins; and a missing
+        base-currency exchange rate is backfilled to 1.0."""
+        values = [
+            _AV('U11111111', 'NetLiquidation', '3100', 'CAD'),
+            _AV('U11111111', 'CashBalance', '99', 'USD'),            # plain — overridden
+            _AV('U11111111', '$LEDGER-CashBalance', '3100', 'USD'),  # ledger wins
+            _AV('U11111111', '$LEDGER-ExchangeRate', '1.42', 'USD'),
+            _AV('U11111111', '$LEDGER-CashBalance', '3100', 'CAD'),  # no CAD FX row supplied
+        ]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['currencies']['USD']['cash'] == 3100.0
+        # CAD is base → rate backfilled to 1.0 → base_value == cash
+        assert out['currencies']['CAD']['exchange_rate'] == 1.0
+        assert out['currencies']['CAD']['base_value'] == pytest.approx(3100.0)
