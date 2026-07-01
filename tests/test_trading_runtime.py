@@ -387,3 +387,151 @@ class TestIBUpstreamDetection:
         assert t._ib_upstream_connected is True  # 2103 alone doesn't trip
         t._on_ib_error(_FakeIBError(1100, 'Full disconnect'))
         assert t._ib_upstream_connected is False
+
+
+# ---------------------------------------------------------------------------
+# get_account_values() scoping — multi-account login must not leak another
+# account's balances (regression: a master/aggregate account's NetLiquidation
+# clobbered the configured sub-account's under last-wins iteration).
+# ---------------------------------------------------------------------------
+
+from collections import namedtuple
+
+from trader.messaging.trader_service_api import TraderServiceApi
+
+# Mirror the fields of ib_async.AccountValue that get_account_values reads.
+_AV = namedtuple('AccountValue', ['account', 'tag', 'value', 'currency'])
+
+
+def _api_with_account_values(configured_account, values, managed=None):
+    trader = MagicMock()
+    trader.ib_account = configured_account
+    trader.client.ib.accountValues = MagicMock(return_value=values)
+    trader.client.ib.managedAccounts = MagicMock(return_value=managed or [])
+    return TraderServiceApi(trader)
+
+
+class TestGetAccountValuesScoping:
+    def test_multi_account_login_returns_only_configured_account(self):
+        """Two managed accounts: the configured sub-account's values must be
+        returned, never the master/aggregate account's — even though the
+        master rows come last in iteration order (the clobber that showed a
+        master-account balance under the sub-account's label)."""
+        values = [
+            # Configured account (the sub-account)
+            _AV('U11111111', 'NetLiquidation', '10000', 'CAD'),
+            _AV('U11111111', 'AvailableFunds', '9700', 'CAD'),
+            _AV('U11111111', 'BuyingPower', '40000', 'CAD'),
+            # Master/aggregate — MUST be ignored. Ordered last on purpose.
+            _AV('U22222222', 'NetLiquidation', '250000', 'CAD'),
+            _AV('U22222222', 'AvailableFunds', '240000', 'CAD'),
+            _AV('U22222222', 'BuyingPower', '960000', 'CAD'),
+        ]
+        api = _api_with_account_values('U11111111', values, managed=['U22222222', 'U11111111'])
+        result = api.get_account_values()
+        assert result['NetLiquidation'] == {'value': '10000', 'currency': 'CAD'}
+        assert result['AvailableFunds'] == {'value': '9700', 'currency': 'CAD'}
+        assert result['BuyingPower'] == {'value': '40000', 'currency': 'CAD'}
+
+    def test_base_currency_rows_still_excluded(self):
+        values = [
+            _AV('U11111111', 'NetLiquidation', '0', 'BASE'),
+            _AV('U11111111', 'NetLiquidation', '10000', 'CAD'),
+        ]
+        api = _api_with_account_values('U11111111', values, managed=['U11111111'])
+        result = api.get_account_values()
+        assert result['NetLiquidation'] == {'value': '10000', 'currency': 'CAD'}
+
+    def test_no_configured_account_falls_back_to_unfiltered(self):
+        """If ib_account is empty and there are no managed accounts, keep the
+        old behaviour rather than returning nothing."""
+        values = [_AV('U11111111', 'NetLiquidation', '10000', 'CAD')]
+        api = _api_with_account_values('', values, managed=[])
+        result = api.get_account_values()
+        assert result['NetLiquidation'] == {'value': '10000', 'currency': 'CAD'}
+
+
+class TestGetAccountCashByCurrency:
+    def _api(self, values, account='U11111111', managed=None):
+        return _api_with_account_values(account, values, managed=managed or [account])
+
+    def test_per_currency_cash_with_fx_and_total(self):
+        values = [
+            _AV('U11111111', 'NetLiquidation', '10000', 'CAD'),  # base currency = CAD
+            _AV('U11111111', 'CashBalance', '3100', 'AUD'),
+            _AV('U11111111', 'CashBalance', '3100', 'CAD'),
+            _AV('U11111111', 'CashBalance', '3100', 'USD'),
+            _AV('U11111111', 'CashBalance', '10106', 'BASE'),   # consolidated — ignored
+            _AV('U11111111', 'ExchangeRate', '0.90', 'AUD'),
+            _AV('U11111111', 'ExchangeRate', '1.00', 'CAD'),
+            _AV('U11111111', 'ExchangeRate', '1.36', 'USD'),
+        ]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['account'] == 'U11111111'
+        assert out['base_currency'] == 'CAD'
+        assert set(out['currencies']) == {'AUD', 'CAD', 'USD'}
+        assert out['currencies']['USD']['cash'] == 3100.0
+        assert out['currencies']['USD']['exchange_rate'] == 1.36
+        assert out['currencies']['USD']['base_value'] == pytest.approx(4216.0)
+        assert out['currencies']['AUD']['base_value'] == pytest.approx(2790.0)
+        # 2790 + 3100 + 4216
+        assert out['total_base_value'] == pytest.approx(10106.0)
+
+    def test_scoped_to_configured_account(self):
+        """Master account's cash rows must not appear."""
+        values = [
+            _AV('U11111111', 'CashBalance', '3100', 'USD'),
+            _AV('U22222222', 'CashBalance', '100000', 'USD'),  # master — excluded
+        ]
+        out = self._api(values, managed=['U22222222', 'U11111111']).get_account_cash_by_currency()
+        assert out['currencies']['USD']['cash'] == 3100.0
+        assert len(out['currencies']) == 1
+
+    def test_missing_fx_yields_none_and_no_total_contribution(self):
+        values = [
+            _AV('U11111111', 'NetLiquidation', '3100', 'CAD'),
+            _AV('U11111111', 'CashBalance', '3100', 'CAD'),
+            _AV('U11111111', 'CashBalance', '3100', 'USD'),  # no ExchangeRate row
+            _AV('U11111111', 'ExchangeRate', '1.00', 'CAD'),
+        ]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['currencies']['USD']['exchange_rate'] is None
+        assert out['currencies']['USD']['base_value'] is None
+        # only CAD contributes to the total
+        assert out['total_base_value'] == pytest.approx(3100.0)
+
+    def test_no_cash_rows_returns_empty_currencies_and_none_total(self):
+        values = [_AV('U11111111', 'NetLiquidation', '10000', 'CAD')]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['currencies'] == {}
+        assert out['total_base_value'] is None
+        assert out['consolidated'] is False
+
+    def test_single_base_currency_falls_back_to_total_cash_value(self):
+        """Account holding only its base currency has no per-currency
+        CashBalance rows — fall back to the consolidated TotalCashValue so
+        the view still shows real cash (regression: a single-currency account)."""
+        values = [
+            _AV('U11111111', 'NetLiquidation', '10176.85', 'CAD'),
+            _AV('U11111111', 'TotalCashValue', '10176.85', 'CAD'),
+            _AV('U11111111', 'TotalCashValue', '10176.85', 'BASE'),  # BASE ignored
+        ]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['consolidated'] is True
+        assert out['base_currency'] == 'CAD'
+        assert out['currencies'] == {
+            'CAD': {'cash': 10176.85, 'exchange_rate': 1.0, 'base_value': 10176.85}
+        }
+        assert out['total_base_value'] == pytest.approx(10176.85)
+
+    def test_real_per_currency_rows_take_precedence_over_fallback(self):
+        """When genuine per-currency CashBalance rows exist, don't fall back."""
+        values = [
+            _AV('U11111111', 'NetLiquidation', '10000', 'CAD'),
+            _AV('U11111111', 'TotalCashValue', '10000', 'CAD'),
+            _AV('U11111111', 'CashBalance', '3100', 'USD'),
+            _AV('U11111111', 'ExchangeRate', '1.36', 'USD'),
+        ]
+        out = self._api(values).get_account_cash_by_currency()
+        assert out['consolidated'] is False
+        assert set(out['currencies']) == {'USD'}
