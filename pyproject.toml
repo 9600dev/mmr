@@ -31,10 +31,18 @@ dependencies = [
     # Do NOT also list the legacy `eventkit` distribution: both install the same
     # top-level package and overwrite each other, so install order decided which
     # slot layout a build got (see ibreactive._event_slots).
-    "aeventkit>=2.1",
+    # Held on 2.x with ib_async: aeventkit 3 ships with ib_async 3, whose port
+    # (Decimal fields, protobuf, frozen records) is a separate change.
+    "aeventkit>=2.1,<3",
     "exchange-calendars>=4.13",
     "expression>=5.6",
-    "ib_async>=2.1",
+    # Held at 2.1.x. 2.2.0 already breaks mmr: Ticker gained __slots__ (the
+    # restricted unpickler refuses slot state, so Tickers stop crossing RPC) and
+    # Wrapper.ticker2ReqId / _futures / startReq are gone (ibreactive's stream
+    # cancel relies on the first). 3.x adds Decimal | None numbers, function
+    # order types, polars util.df and the portfolio-contract exchange change.
+    # Lift this cap in the commit that ports to 3.x.
+    "ib_async>=2.1,<2.2",
     "ipython>=9.10",
     "lxml>=6.0",
     "matplotlib>=3.10",

@@ -2,7 +2,12 @@ name: mmr
 
 services:
   ib-gateway:
-    image: ghcr.io/gnzsnz/ib-gateway:latest
+    # Pinned, not :latest. 10.53 is the first IB Gateway with IBKR's 23x5 US
+    # stock hours (EARLY session, includeEarly; the OVERNIGHT venue was retired
+    # 2026-12-06), and a floating tag changes the broker under a running stack
+    # on the next pull. Bump deliberately: stock run.sh / common.sh must still
+    # match what scripts/ib-gateway-run.sh patches. Override: IB_GATEWAY_TAG.
+    image: ghcr.io/gnzsnz/ib-gateway:${IB_GATEWAY_TAG:-10.53.1b}
     # unless-stopped so IB Gateway comes back after a host reboot / Docker restart
     # (the mmr container depends on it). OOM kills still surface on the last-exit
     # state (RestartCount / OOMKilled=true); availability wins for an always-on
