@@ -1805,7 +1805,10 @@ class MMRHelpers:
         import math as _math
 
         # --- Resolve expiration / DTE ---
-        today = _dt.date.today()
+        # US-listed options: count DTE from the New York calendar date, not
+        # the host's (a Sydney host is a day ahead of the US most of the day).
+        from zoneinfo import ZoneInfo as _ZoneInfo
+        today = _dt.datetime.now(_ZoneInfo("America/New_York")).date()
         if expiration is None and dte is None:
             # Nearest weekly: ask options_expirations (free Polygon endpoint)
             try:
