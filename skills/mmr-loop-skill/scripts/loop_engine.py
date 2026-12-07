@@ -11,6 +11,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from llmvm_lite.llm import User
 from llmvm_lite.llmvm_runtime import HookResult
 
@@ -268,7 +269,7 @@ print(f"Changes: {{len(diff['data']['changed'])}} moved, {{len(diff['data']['new
 print(hours)
 ```
 
-Note: The current date/time is {datetime.now().strftime('%Y-%m-%d %H:%M')} LOCAL. Australia (ASX) is ~14-17 hours AHEAD of US Pacific — if it's Sunday evening in the US, it's Monday in Australia and ASX may be OPEN. Check the market_hours output for actual status.
+Note: The current date/time is {datetime.now(ZoneInfo('America/New_York')).strftime('%a %Y-%m-%d %H:%M')} in New York and {datetime.now(ZoneInfo('Australia/Sydney')).strftime('%a %Y-%m-%d %H:%M')} in Sydney (host clock: {datetime.now().astimezone().strftime('%a %H:%M %Z')}). Sydney is ~14-16 hours AHEAD of New York (DST-dependent) — when it's Sunday evening in the US, it's Monday in Australia and ASX may be OPEN. Check the market_hours output for actual status.
 
 If ALL positions are unchanged AND no relevant markets are open, skip to PHASE 4 (DIGEST) with "No action — markets closed."
 

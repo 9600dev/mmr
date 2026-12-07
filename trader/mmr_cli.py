@@ -4151,9 +4151,15 @@ def _handle_logs(args: argparse.Namespace):
         prefix = service_prefixes.get(args.service, args.service)
         all_files = [f for f in all_files if os.path.basename(f).startswith(prefix)]
 
+    today_str = None
     if args.today:
+        # A service log is named after its PROCESS START, so a service that has
+        # run past midnight writes today's lines into a file stamped with an
+        # older date. Keep the files touched within the last day (any file with
+        # a line from today was), then filter the ENTRIES by their own date.
         today_str = dt.date.today().strftime('%Y-%m-%d')
-        all_files = [f for f in all_files if today_str in os.path.basename(f)]
+        cutoff = dt.datetime.now().timestamp() - 86400
+        all_files = [f for f in all_files if os.path.getmtime(f) >= cutoff]
 
     if not all_files:
         console.print('[yellow]No log files found matching filters[/yellow]')
@@ -4194,6 +4200,9 @@ def _handle_logs(args: argparse.Namespace):
                     entries.append(current_entry)
         except Exception:
             continue
+
+    if today_str is not None:
+        entries = [e for e in entries if e['timestamp'].startswith(today_str)]
 
     if not entries:
         console.print(f'[dim]No log entries at level {args.level} or above[/dim]')
