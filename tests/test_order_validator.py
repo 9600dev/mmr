@@ -4,8 +4,9 @@ The validator is intentionally conservative: it rejects only structurally
 malformed orders (bad quantity, missing/non-positive prices for the order type)
 and must never block a legitimate, well-formed order.
 """
+from ib_async import LimitOrder, MarketOrder, StopOrder
 from ib_async.contract import Contract
-from ib_async.order import LimitOrder, MarketOrder, Order, StopOrder, Trade
+from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
 
 from trader.objects import ContractOrderPair
@@ -38,7 +39,13 @@ class TestSanityCheckOrder:
         assert _check(MarketOrder("BUY", -10)) is False
 
     def test_nan_quantity_rejected(self):
-        assert _check(MarketOrder("BUY", float("nan"))) is False
+        # ib_async 3's MarketOrder() raises on a non-finite quantity. MMR's
+        # own builder constructs the order and leaves the refusal to this
+        # check (the quantity arrives as None on the Order).
+        from trader.common.ib_compat import new_market_order
+        order = new_market_order("BUY", float("nan"))
+        assert order.totalQuantity is None
+        assert _check(order) is False
 
     def test_limit_order_without_price_rejected(self):
         assert _check(LimitOrder("BUY", 100, 0.0)) is False

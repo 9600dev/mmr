@@ -167,7 +167,7 @@ def test_only_the_exact_sentinel_is_translated_on_a_quote_bar(tmp_duckdb_path):
 def test_an_incoherent_quote_bar_is_still_refused(tmp_duckdb_path):
     """Being a quote bar excuses the missing trade fields and nothing else."""
     bars = _ib_bars(volume=-1.0, average=-1.0, bar_count=-1)
-    bars[3].high = bars[3].close - 0.001        # a "high" below the close
+    bars[3].high = float(bars[3].close) - 0.001        # a "high" below the close
     frame = _history(EURUSD, WhatToShow.MIDPOINT, bars)
     tick_data = TickStorage(tmp_duckdb_path).get_tickdata(BarSize.Mins1)
     assert tick_data.write(EURUSD.conId, frame) == 4

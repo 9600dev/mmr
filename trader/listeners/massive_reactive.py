@@ -1,5 +1,6 @@
 from ib_async.contract import Contract
 from ib_async.ticker import Ticker
+from trader.common.ib_compat import new_ticker
 from massive import WebSocketClient
 from massive.websocket.models.common import Feed, Market
 from massive.websocket.models.models import CurrencyAgg, EquityAgg, EquityTrade, ForexQuote
@@ -117,7 +118,7 @@ class MassiveReactive:
         if agg.end_timestamp:
             ts = dt.datetime.fromtimestamp(agg.end_timestamp / 1000, tz=pytz.utc)
 
-        ticker = Ticker()
+        ticker = new_ticker()
         ticker.contract = contract
         ticker.time = ts
         ticker.last = agg.close if agg.close is not None else float('nan')
@@ -142,7 +143,7 @@ class MassiveReactive:
         ask = quote.ask_price if quote.ask_price is not None else float('nan')
         mid = (bid + ask) / 2.0 if (bid == bid and ask == ask) else float('nan')
 
-        ticker = Ticker()
+        ticker = new_ticker()
         ticker.contract = contract
         ticker.time = ts
         ticker.bid = bid
@@ -158,7 +159,7 @@ class MassiveReactive:
         if agg.end_timestamp:
             ts = dt.datetime.fromtimestamp(agg.end_timestamp / 1000, tz=pytz.utc)
 
-        ticker = Ticker()
+        ticker = new_ticker()
         ticker.contract = contract
         ticker.time = ts
         ticker.last = agg.close if agg.close is not None else float('nan')
@@ -179,7 +180,7 @@ class MassiveReactive:
         if trade.timestamp:
             ts = dt.datetime.fromtimestamp(trade.timestamp / 1000000000, tz=pytz.utc)
 
-        ticker = Ticker()
+        ticker = new_ticker()
         ticker.contract = contract
         ticker.time = ts
         ticker.last = trade.price if trade.price is not None else float('nan')

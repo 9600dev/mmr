@@ -1,5 +1,6 @@
 from ib_async import Contract
 from ib_async.ticker import Ticker
+from trader.common.ib_compat import new_ticker
 from reactivex import abc, Observable, Observer
 from reactivex.subject import Subject
 from trader.common.logging_helper import setup_logging
@@ -16,9 +17,9 @@ class ContractSink(Observable[Ticker], Observer[Ticker]):
         super(Observable, self).__init__()
         super(Observer, self).__init__()
         self.contract: Contract = contract
-        self.latest_tick: Ticker = Ticker()
+        self.latest_tick: Ticker = new_ticker()
         self.latest_df: pd.DataFrame = pd.DataFrame()
-        self.last_tick: Ticker = Ticker()
+        self.last_tick: Ticker = new_ticker()
         self.last_df: pd.DataFrame = pd.DataFrame()
         self.data_frame: pd.DataFrame = pd.DataFrame()
         self.subject = Subject[Ticker]()

@@ -1,5 +1,6 @@
 from ib_async.contract import Contract
 from ib_async.ticker import Ticker
+from trader.common.ib_compat import new_ticker
 from twelvedata import TDClient
 from reactivex.subject import Subject
 from trader.common.logging_helper import setup_logging
@@ -192,7 +193,7 @@ class TwelveDataReactive:
         ask = _f('ask')
         day_vol = _f('day_volume')
 
-        ticker = Ticker()
+        ticker = new_ticker()
         ticker.contract = contract
         ticker.time = ts
         ticker.last = last

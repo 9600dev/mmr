@@ -170,7 +170,8 @@ class TickList(IntEnum):
     RTVolume = 233
     Shortable = 236
     Inventory = 256
-    FundamentalRatios = 258
+    # 258 (fundamental ratios) is gone: IBKR no longer serves fundamental data
+    # through the TWS API and ib_async 3 has no field for it.
     RealtimeHistoricalVolatility = 411
     IBDividends = 456
 

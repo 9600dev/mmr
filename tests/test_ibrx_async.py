@@ -382,21 +382,20 @@ class TestHistoryBarsAsync:
 
 
 # ---------------------------------------------------------------------------
-# get_fundamental_data — simple await
+# Fundamental data is gone from the IB path
 # ---------------------------------------------------------------------------
 
-class TestFundamentalDataAsync:
+class TestFundamentalDataRemoved:
 
-    @pytest.mark.asyncio
-    async def test_is_async(self):
-        """get_fundamental_data should await reqFundamentalDataAsync."""
-        ibrx = _make_ibrx()
-        ibrx.ib.reqFundamentalDataAsync = AsyncMock(return_value='<xml>data</xml>')
-
-        result = await ibrx.get_fundamental_data(_make_contract())
-
-        assert '<xml>' in result
-        ibrx.ib.sleep.assert_not_called()
+    def test_there_is_no_fundamentals_request(self):
+        """IBKR removed fundamental data from the TWS API and ib_async 3 has
+        no request for it; MMR's adapter and RPC surface drop it with it."""
+        from ib_async import IB
+        from trader.listeners.ibreactive import IBAIORx
+        from trader.messaging.trader_service_api import TraderServiceApi
+        assert not hasattr(IB, 'reqFundamentalDataAsync')
+        assert not hasattr(IBAIORx, 'get_fundamental_data')
+        assert not hasattr(TraderServiceApi, 'get_fundamental_data')
 
 
 # ---------------------------------------------------------------------------

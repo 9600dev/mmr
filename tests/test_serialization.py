@@ -97,7 +97,7 @@ class TestDomainTypeRoundTrip:
             contract=contract,
             execution=Execution(execId='e1', time=now, side='BOT',
                                 shares=100, price=100.0),
-            commissionReport=CommissionReport(commission=1.0, currency='USD'),
+            commissionReport=CommissionReport(commissionAndFees=1.0, currency='USD'),
             time=now,
         )
         return Trade(contract=contract, order=order, orderStatus=status,
@@ -160,7 +160,7 @@ class TestDomainTypeRoundTrip:
         assert out.order.action == 'BUY'
         assert out.orderStatus.status == 'Filled'
         assert out.fills[0].execution.shares == 100
-        assert out.fills[0].commissionReport.commission == 1.0
+        assert out.fills[0].commissionReport.commissionAndFees == 1.0
 
     def test_successfail_plain(self):
         from trader.common.reactivex import SuccessFail

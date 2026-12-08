@@ -12,6 +12,7 @@ from typing import Any, Callable, cast, Coroutine, Dict, Generic, Optional, Tupl
 import asyncio
 import builtins
 import collections
+import dataclasses
 import datetime as dt
 import dill
 import functools
@@ -140,6 +141,12 @@ class DillDeserializationError(RuntimeError):
 #           entry is _FRESH). That is what stops state being written onto a
 #           class, a function, a module — or onto a shared instance such as an
 #           enum member or a cached timezone, which the old gate also allowed.
+#           SLOT state — pickle's (dict, {slot: value}) pair, which the stock
+#           unpickler applies with setattr on any name it is given, __class__
+#           and property setters included — is refused, except for a class
+#           whose entry grants _SLOTS: there it is applied by _apply_slot_state,
+#           which writes declared dataclass fields that are real slots and
+#           nothing else.
 #   numpy   state is checked before numpy applies it (numpy does not check it
 #           itself; see _checked_dtype_state / _checked_array_state).
 #   APPEND(S) / SETITEM(S) / ADDITEMS only on a real list / dict / set / deque.
@@ -181,6 +188,7 @@ class DillDeserializationError(RuntimeError):
 _CALL = 1     # REDUCE may call it
 _NEW = 2      # NEWOBJ / NEWOBJ_EX may allocate an instance (cls.__new__ only)
 _FRESH = 4    # what a REDUCE call returns is newly allocated: BUILD may fill it
+_SLOTS = 8    # BUILD may fill an instance from slot state (see _apply_slot_state)
 
 
 class _Global(typing.NamedTuple):
@@ -501,34 +509,53 @@ _DILL_GLOBALS[('dill._dill', '_load_type')] = _Global(_CALL, stand_in=_guarded_l
 _DILL_GLOBALS[('dill._dill', '_create_namedtuple')] = _Global(_CALL, stand_in=_guarded_create_namedtuple)
 _DILL_GLOBALS[('dill._dill', '_create_array')] = _Global(_CALL, stand_in=_guarded_create_array)
 
-# ib_async: the IB data model (contract.py, order.py, objects.py) plus the
-# Ticker. All plain dataclasses / NamedTuples / list subclasses, allocated and
-# then filled — never constructed. Events are the exception: Ticker and Trade
-# carry eventkit Events, which pickle as Event(name, flag) with no listeners.
-# Absent on purpose: IB, Client, Wrapper and the tick-pipeline operators
-# (Tickfilter, TimeBars, ...), which are machinery, not data.
+# ib_async: the IB data model (contract.py, order.py, objects.py, depth.py)
+# plus the Ticker. Dataclasses and list subclasses, allocated and then filled
+# -- never constructed. Events are the exception: Ticker and Trade carry
+# eventkit Events, which pickle as Event(name) with no listeners.
+# Absent on purpose: IB, Client, Wrapper, the Stream views and the
+# tick-pipeline operators (Tickfilter, TimeBars, ...), which are machinery,
+# not data.
+#
+# ib_async 3 (2026-12): the order types (LimitOrder, MarketOrder, StopOrder,
+# StopLimitOrder) are functions now and an order crosses as a plain Order, so
+# they are gone from this table, as is FundamentalRatios (removed upstream).
+# The records that were NamedTuples (Position, PortfolioItem, AccountValue,
+# Fill, the tick records, ...) are slotted frozen dataclasses: their state is
+# applied by the dataclass-generated __setstate__, which writes the declared
+# fields and nothing else (TestAllowlistShape pins that for every slotted
+# entry). Ticker is slotted too and gained two enum-valued fields
+# (marketDataType, halted) and a DepthBook.
 _allow('ib_async.contract',
        'Bag Bond CFD ComboLeg Commodity ContFuture Contract ContractDescription '
        'ContractDetails Crypto DeltaNeutralContract Forex Future FuturesOption Index '
-       'MutualFund Option ScanData Stock Warrant TagValue TradingSession', _NEW)
+       'IneligibilityReason MutualFund Option ScanData Stock Warrant TagValue TradingSession', _NEW)
 _allow('ib_async.order',
-       'BracketOrder ExecutionCondition LimitOrder MarginCondition MarketOrder Order '
+       'BracketOrder ExecutionCondition MarginCondition Order OrderAllocation OrderCancel '
        'OrderComboLeg OrderCondition OrderState OrderStateNumeric OrderStatus '
-       'PercentChangeCondition PriceCondition StopLimitOrder StopOrder TimeCondition '
-       'Trade VolumeCondition', _NEW)
+       'PercentChangeCondition PriceCondition TimeCondition Trade VolumeCondition', _NEW)
 _allow('ib_async.objects',
        'AccountValue BarData BarDataList CommissionReport ConnectionStats DOMLevel '
        'DepthMktDataDescription Dividends DynamicObject EfpData Execution ExecutionFilter '
-       'FamilyCode Fill FundamentalRatios HistogramData HistoricalNews HistoricalSchedule '
+       'FamilyCode Fill HistogramData HistoricalNews HistoricalSchedule '
        'HistoricalSession HistoricalTick HistoricalTickBidAsk HistoricalTickLast IBDefaults '
        'MktDepthData NewsArticle NewsBulletin NewsProvider NewsTick OptionChain '
-       'OptionComputation PnL PnLSingle PortfolioItem Position PriceIncrement RealTimeBar '
-       'RealTimeBarList ScanDataList ScannerSubscription SmartComponent SoftDollarTier '
-       'TickAttrib TickAttribBidAsk TickAttribLast TickByTickAllLast TickByTickBidAsk '
-       'TickByTickMidPoint TickData TradeLogEntry WshEventData', _NEW)
-_allow('ib_async.ticker', 'Ticker', _NEW)
-_allow('ib_async.ticker', 'TickerUpdateEvent', _CALL, _args(str, bool))
-_allow('eventkit.event', 'Event', _CALL, _args(str, bool))
+       'OptionComputation OptionStrikes PnL PnLSingle PortfolioItem Position PriceIncrement '
+       'RealTimeBar RealTimeBarList ScanDataList ScannerSubscription SmartComponent '
+       'SoftDollarTier TickAttrib TickAttribBidAsk TickAttribLast TickByTickAllLast '
+       'TickByTickBidAsk TickByTickMidPoint TickData TimedOutRequest TradeLogEntry '
+       'WshEventData', _NEW)
+# Ticker and DepthBook are slotted and NOT frozen, so the dataclass machinery
+# gives them no __setstate__ and they pickle as slot state. _SLOTS admits that
+# for these two classes only, through the checked writer.
+_allow('ib_async.depth', 'DepthBook', _NEW | _SLOTS)
+_allow('ib_async.depth', 'DepthOperation', _CALL, _one_arg)
+_allow('ib_async.ticker', 'Ticker', _NEW | _SLOTS)
+_allow('ib_async.ticker', 'HaltedStatus MarketDataType', _CALL, _one_arg)
+# eventkit 3 (aeventkit) pickles an Event as Event(name); 2.x sent a second,
+# boolean argument. Both ends run the same lock, so only the current shape.
+_allow('ib_async.ticker', 'TickerUpdateEvent', _CALL, _args(str))
+_allow('eventkit.event', 'Event', _CALL, _args(str))
 
 # trader: the wire types, by name. RPC arguments and results
 # (trader_service_api / strategy_service_api), PubSub ('ticker', Ticker) and
@@ -602,6 +629,65 @@ def _resolve_global(module, name):
             _policy_by_id[id(target)] = (target, spec, key)
             _resolved_globals[key] = target
     return target
+
+
+_slot_field_cache: Dict[type, typing.FrozenSet[str]] = {}
+
+
+def _slot_fields(cls: type) -> typing.FrozenSet[str]:
+    """The names slot state may write on ``cls``: its declared dataclass
+    fields that are backed by a real slot.
+
+    Looked up on the class without invoking descriptors. A property (Ticker's
+    domBids / domAsks setters), a method, ``__class__`` and ``__weakref__`` are
+    not member descriptors of a dataclass field and so can never be named.
+    """
+    names = _slot_field_cache.get(cls)
+    if names is None:
+        if not dataclasses.is_dataclass(cls) or '__dict__' in {
+                slot for klass in cls.__mro__ for slot in vars(klass).get('__slots__', ())}:
+            names = frozenset()
+        else:
+            names = frozenset(
+                field.name for field in dataclasses.fields(cls)
+                if type(inspect.getattr_static(cls, field.name, None)) is types.MemberDescriptorType)
+        _slot_field_cache[cls] = names
+    return names
+
+
+def _apply_slot_state(target, state) -> None:
+    """Apply pickle slot state to an instance of a class granted _SLOTS.
+
+    A slotted, non-frozen dataclass (ib_async's Ticker and DepthBook) has no
+    __setstate__ and no __dict__, so it pickles as ``(None, {slot: value})``.
+    The stock unpickler applies that with ``setattr(inst, name, value)`` for
+    whatever names the payload carries. Here the shape is exact — no instance
+    dict, a real dict of slots, string keys — every name must be one of the
+    class's own slot-backed dataclass fields, and the write goes straight to
+    the slot (``object.__setattr__``), so no property setter and no
+    ``__setattr__`` override can run on wire data.
+    """
+    cls = type(target)
+    plain, slots = state
+    allowed = _slot_fields(cls)
+    if plain is not None or type(slots) is not dict or not allowed:
+        raise DillDeserializationError(
+            f'refusing BUILD with slot state on {_describe(target)} in dill payload: unexpected state shape')
+    for name in slots:
+        if type(name) is not str or name not in allowed:
+            raise DillDeserializationError(
+                f'refusing BUILD with slot state on {_describe(target)} in dill payload: '
+                f'{_clip(name)} is not a slot field of the class')
+    if len(slots) != len(allowed):
+        # A real instance has every field set (the dataclass __init__ sets
+        # them all), so its state names them all. A partial state would leave
+        # slots unset: an AttributeError waiting in whichever handler reads
+        # the field first.
+        raise DillDeserializationError(
+            f'refusing BUILD with slot state on {_describe(target)} in dill payload: '
+            f'state names {len(slots)} of the {len(allowed)} slot fields')
+    for name, value in slots.items():
+        object.__setattr__(target, name, value)
 
 
 def _refused_opcode(opcode_name: str):
@@ -702,10 +788,17 @@ class _RestrictedUnpickler(_PyUnpickler):
         elif isinstance(target, np.ndarray):
             self.stack[-1] = _checked_array_state(state)
         elif type(state) is tuple and len(state) == 2 and not hasattr(target, '__setstate__'):
-            # (dict, slots) state is applied with setattr, which reaches
-            # __class__ and property setters. No listed class pickles this way.
-            raise DillDeserializationError(
-                f'refusing BUILD with slot state on {_describe(target)} in dill payload')
+            # (dict, slots) state is applied by the stock unpickler with
+            # setattr, which reaches __class__ and property setters. Only a
+            # class granted _SLOTS may carry it, and then it is applied here,
+            # field by field, never by the stock path.
+            spec = _policy_of(type(target))
+            if spec is None or not spec.caps & _SLOTS:
+                raise DillDeserializationError(
+                    f'refusing BUILD with slot state on {_describe(target)} in dill payload')
+            _apply_slot_state(target, state)
+            self.stack.pop()
+            return
         super().load_build()
 
     def _require(self, target, kinds, opcode_name):

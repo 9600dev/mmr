@@ -6,12 +6,14 @@ from ib_async.contract import Contract, ContractDescription, ContractDetails
 from ib_async.ib import IB
 from ib_async.objects import Fill, PnLSingle, PortfolioItem, Position, RealTimeBarList
 from ib_async.order import Order, Trade
+from ib_async.streams import MarketDataStream
 from ib_async.ticker import Ticker
 from reactivex import operators as ops
 from reactivex.abc import DisposableBase, ObserverBase
 from reactivex.observable import Observable
 from reactivex.observer import AutoDetachObserver, Observer
 from reactivex.subject import Subject
+from trader.common.ib_compat import forget_unanswered, new_ib, num
 from trader.common.listener_helpers import Helpers
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
@@ -19,8 +21,11 @@ from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
 from typing import cast, Dict, Iterator, List, Optional, Set, TypeVar, Union
 
+from decimal import Decimal
+
 import asyncio
 import backoff
+import typing
 import types
 import datetime
 import datetime as dt
@@ -78,15 +83,20 @@ _REQUEST_LOCKS: Dict[tuple, asyncio.Lock] = {}
 async def single_flight(ib, key: str, call, timeout: float = 10.0):
     """Run one fixed-key ib_async request at a time, bounded.
 
-    ib_async keeps ONE future per fixed request key: ``reqOpenOrdersAsync``
-    and ``reqAllOpenOrdersAsync`` share ``openOrders``, ``reqPositionsAsync``
-    uses ``positions``. A second request issued while the first is in flight
-    replaces that future, and the first awaiter is never resolved — not even
-    by a disconnect. Two of these awaits ran unbounded while holding the
-    account-wide order lock (protected resize), so an executor snapshot RPC
-    landing inside the round trip wedged every later placement; on reconnect
-    the same collision strands ``connected_event``. ``ping_ib`` already
-    guarded ``currentTime`` this way.
+    ``reqOpenOrdersAsync`` and ``reqAllOpenOrdersAsync`` share the request key
+    ``openOrders``; ``reqPositionsAsync`` uses ``positions``. Two of these
+    awaits ran unbounded while holding the account-wide order lock (protected
+    resize), so an executor snapshot RPC landing inside the round trip wedged
+    every later placement. Under ib_async 2 a second request also replaced
+    the first caller's future and stranded it; ib_async 3 gives each caller
+    its own, but refuses a caller whose arguments differ from the request in
+    flight (the two open-order requests), so one at a time still holds.
+
+    The bound has a second half under ib_async 3. A request this gives up on
+    is WITHDRAWN (``ib_compat.forget_unanswered``): otherwise ib_async keeps
+    expecting its answer for a minute and discards the answer to the next
+    request instead, which then times out here too, and so on for as long as
+    requests are less than a minute apart.
 
     ``call`` is a zero-argument callable returning the awaitable. Locks are
     per (IB instance, event loop, key): a fresh IB() after a reconnect, or a
@@ -100,7 +110,11 @@ async def single_flight(ib, key: str, call, timeout: float = 10.0):
             _REQUEST_LOCKS.clear()
         lock = _REQUEST_LOCKS[lock_key] = asyncio.Lock()
     async with lock:
-        return await asyncio.wait_for(call(), timeout)
+        try:
+            return await asyncio.wait_for(call(), timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            forget_unanswered(ib, key)
+            raise
 
 
 class EventLayoutError(RuntimeError):
@@ -259,7 +273,7 @@ class IBAIORx():
         self.ib_account = ib_account
         self.read_only = read_only
 
-        self.ib = IB()
+        self.ib = new_ib()
         ib_informational.install(self.ib)
         ib_informational.quiet_handled_errors(self.ib)
 
@@ -268,7 +282,10 @@ class IBAIORx():
             # if this raises an exception, all hell brakes loose - we get multiple Tasks
             # that sit around pending, and all sorts...
             if isinstance(tickers, Set):
-                return rx.from_iterable(tickers)
+                # ib_async emits ONE set object and clears it in place when the
+                # next packet arrives; iterate a copy so nothing downstream can
+                # be handed a set that is being emptied.
+                return rx.from_iterable(tuple(tickers))
             elif isinstance(tickers, Ticker):
                 return rx.of(tickers)
             else:
@@ -354,18 +371,21 @@ class IBAIORx():
         and the loop faithfully re-requested zero subscriptions once a minute.
         Detection worked; recovery re-armed nothing.
 
-        Re-requests feed the SAME Ticker objects, so every downstream pipeline
-        resumes with no cache invalidation anywhere.
+        Every downstream pipeline resumes with no cache invalidation anywhere:
+        they are fed by ``pendingTickersEvent`` and filter on the contract, not
+        on a Ticker object. (ib_async 3 ends a Ticker with its last stream and
+        the next request gets a NEW one; nothing here keeps the old object.)
 
         Only STREAMS are re-requested, and the previous request is cancelled
-        first. ``ib.tickers()`` is never pruned — it also holds every snapshot,
-        scan row and depth ticker since connect — and each pass used to
-        re-request ALL of them as streams without cancelling anything: after
-        one competing-session episode every symbol ever scanned became a
-        permanent stream against IB's ~100-line allowance, and each pass
-        leaked a request id that could never be cancelled. ``ib.tickers()``
-        remains the fallback when nothing recorded a stream (an unknown
-        subscription path), which is the 2026-07-27 lesson above."""
+        first. The cancel is not optional: 10197 leaves the stream registered,
+        and ib_async 3 answers a second ``reqMktData`` for a live stream with
+        the existing Ticker and sends NOTHING to IB, so a re-request without it
+        re-arms no feed. Under ib_async 2 the opposite hazard applied (each
+        pass sent a new request and the old one could never be cancelled:
+        after one competing-session episode every symbol ever scanned became a
+        permanent stream against IB's ~100-line allowance). ``ib.tickers()``
+        (live streams only, in ib_async 3) remains the fallback when nothing
+        recorded a stream, which is the 2026-07-27 lesson above."""
         contracts = list(self._streaming_contracts.values())
         if not contracts:
             try:
@@ -389,15 +409,36 @@ class IBAIORx():
 
     def _cancel_stream_quietly(self, contract: Contract) -> None:
         """Cancel the contract's current streaming request, if it has one.
-        (ib.cancelMktData logs an ERROR when there is none; ask first.)"""
+        (ib.cancelMktData logs an ERROR when there is none; ask first.)
+
+        A failure here is a WARNING, never a debug line: when the cancel does
+        not happen the re-request that follows is deduplicated onto the dark
+        stream and the recovery loop re-arms nothing, minute after minute."""
         try:
-            ticker = self.ib.ticker(contract)
-            active = self.ib.wrapper.ticker2ReqId.get('mktData', {})
-            if ticker is not None and ticker in active:
+            if self._has_market_data_stream(contract):
                 self.ib.cancelMktData(contract)
         except Exception as ex:
-            logging.debug('could not cancel the previous stream for %s: %s',
-                          getattr(contract, 'symbol', contract), ex)
+            logging.warning('could not cancel the previous stream for %s: %s',
+                            getattr(contract, 'symbol', contract), ex)
+
+    def _live_ticker(self, contract: Contract):
+        """``(ticker, has_stream)``: the instrument's live Ticker, and whether
+        a streaming reqMktData feeds it. ``(None, False)`` when there is none
+        — or when it cannot be asked: an unqualified contract (no conId) is
+        not hashable, and a lookup must never be what fails a quote request
+        that would have qualified it."""
+        try:
+            ticker = self.ib.ticker(contract)
+            return ticker, ticker is not None and self._has_market_data_stream(contract)
+        except Exception as ex:
+            logging.debug('no live ticker lookup for %s: %s', getattr(contract, 'symbol', contract), ex)
+            return None, False
+
+    def _has_market_data_stream(self, contract: Contract) -> bool:
+        """True when a streaming reqMktData for the instrument is live on
+        this connection (a snapshot, tick-by-tick or depth stream is not one)."""
+        return any(isinstance(stream, MarketDataStream)
+                   for stream in self.ib.streams(contract).values())
 
     async def _market_data_retry_loop(self):
         while not self._shutdown:
@@ -503,7 +544,7 @@ class IBAIORx():
         preserved = _snapshot_event_handlers(self.ib)
 
         # Create a fresh IB instance to avoid stale socket state
-        self.ib = IB()
+        self.ib = new_ib()
         ib_informational.install(self.ib)
         ib_informational.quiet_handled_errors(self.ib)
         _restore_event_handlers(self.ib, preserved)
@@ -571,7 +612,7 @@ class IBAIORx():
         except Exception:
             pass
         preserved = _snapshot_event_handlers(self.ib)
-        self.ib = IB()
+        self.ib = new_ib()
         ib_informational.install(self.ib)
         ib_informational.quiet_handled_errors(self.ib)
         _restore_event_handlers(self.ib, preserved)
@@ -701,6 +742,8 @@ class IBAIORx():
             self.ib.reqMarketDataType(1)
             logging.debug('reqMarketDataType(1)')
 
+        reqId = self._sent_req_id(reqId)
+
         def filter_reqid(error: IBAIORxError):
             return error.reqId == reqId
 
@@ -709,6 +752,19 @@ class IBAIORx():
         )
 
         return err
+
+    def _sent_req_id(self, peeked: int) -> int:
+        """The request id a market-data call just used, or -2 when it sent
+        nothing.
+
+        The id is read off the client's counter BEFORE the call. ib_async 3
+        answers a request for an instrument that already has a live stream
+        with that stream's Ticker and sends nothing, so the counter does not
+        move and ``peeked`` belongs to whichever unrelated request comes next:
+        filtering errors on it would hand this caller somebody else's error.
+        -2 matches no IB message (-1 is IB's own "no request" id).
+        """
+        return peeked if self.ib.client._reqIdSeq > peeked else -2
 
     def __subscribe_contract(
         self,
@@ -746,6 +802,8 @@ class IBAIORx():
             self.ib.reqMarketDataType(1)
             logging.debug('reqMarketDataType(1)')
 
+        reqId = self._sent_req_id(reqId)
+
         def filter_contract(ticker):
             return self._filter_contract(contract, ticker)
 
@@ -775,7 +833,8 @@ class IBAIORx():
             ops.filter(filter_reqid)
         )
 
-        self.error_disposables[reqId] = err.subscribe(error_observer)
+        if reqId >= 0:
+            self.error_disposables[reqId] = err.subscribe(error_observer)
         return xs
 
     def subscribe_contract(
@@ -914,22 +973,26 @@ class IBAIORx():
         # state (e.g. only ``last`` set from a stale prior session, but
         # no fresh bid/ask) was returning half-populated tickers — better
         # to fall through to the wait loop and let real updates arrive.
-        if not snapshot and not tick_list:
-            import math
-            def _populated(x):
-                if x is None:
-                    return False
-                try:
-                    return not math.isnan(float(x))
-                except (TypeError, ValueError):
-                    return True
-            existing = self.ib.ticker(contract)
-            if existing is not None and (
-                _populated(existing.bid)
-                and _populated(existing.ask)
-                and _populated(existing.last)
-            ):
-                return existing
+        import math
+        def _populated(x):
+            if x is None:
+                return False
+            try:
+                return not math.isnan(float(x))
+            except (TypeError, ValueError):
+                return True
+        # The instrument's live streaming Ticker, if it has one. ib_async 3
+        # answers ANY further reqMktData for such an instrument — a snapshot
+        # included — with this object and sends nothing to IB, so it is the
+        # only source there is; and a cancel issued on this path would end the
+        # live stream itself (see the timeout branch below).
+        existing, had_stream = self._live_ticker(contract)
+        if not tick_list and existing is not None and (
+            _populated(existing.bid)
+            and _populated(existing.ask)
+            and _populated(existing.last)
+        ):
+            return existing
 
         # Explicitly force live market data mode (type 1) before every
         # snapshot request. We've observed sessions get stuck in a state
@@ -1030,6 +1093,14 @@ class IBAIORx():
         observer = AutoDetachObserver[Ticker](on_next=on_next, on_error=on_error, on_completed=on_completed)
         subscription = xs.subscribe(observer)
 
+        # A live stream that is only partly filled (after hours: a last and no
+        # quote) may not tick again inside the wait. Its current state is
+        # still IB's answer; without this seed the request above — which sent
+        # nothing — would time out beside a ticker that has data.
+        if had_stream and existing is not None and any(
+                _populated(x) for x in (existing.last, existing.bid, existing.ask, existing.close)):
+            on_next(existing)
+
         # Two-phase wait:
         #   Phase 1 — wait up to PARTIAL_WAIT for bid+ask+last all populated
         #             (the realistic "snapshot is usable" state).
@@ -1049,10 +1120,15 @@ class IBAIORx():
                 await asyncio.wait_for(_first_event.wait(), timeout=remaining)
             except asyncio.TimeoutError:
                 subscription.dispose()
-                try:
-                    self.ib.cancelMktData(contract)
-                except Exception:
-                    pass
+                # Cancel only a STREAM this call opened. A snapshot ends by
+                # itself, and when the instrument already had a stream this
+                # call sent nothing: cancelMktData(contract) would end the
+                # live feed strategies are reading.
+                if not snapshot and not had_stream:
+                    try:
+                        self._cancel_stream_quietly(contract)
+                    except Exception:
+                        pass
                 sym = getattr(contract, 'symbol', '?')
                 cid = getattr(contract, 'conId', '?')
                 raise TimeoutError(
@@ -1083,13 +1159,29 @@ class IBAIORx():
         contract: Contract,
         delayed: bool = False,
     ) -> float:
-        result = await self.__get_single_mrkt_data(
-            contract,
-            tick_list=[TickList.Shortable],
-            snapshot=False,
-            delayed=delayed,
-        )
-        return result.shortableShares
+        # Shortable shares ride generic tick 236, which only a STREAMING
+        # request can carry. ib_async 3 allows one streaming request per
+        # instrument: when one is already live this call is answered with its
+        # Ticker and sends nothing, so the figure is whatever that stream
+        # carries (NaN unless it asked for 236). When this call opens the
+        # stream it also closes it; it used to stay open for the life of the
+        # connection, one market-data line per symbol ever asked about.
+        _, had_stream = self._live_ticker(contract)
+        try:
+            result = await self.__get_single_mrkt_data(
+                contract,
+                tick_list=[TickList.Shortable],
+                snapshot=False,
+                delayed=delayed,
+            )
+            return num(result.shortableShares)
+        finally:
+            if not had_stream:
+                try:
+                    self._streaming_contracts.pop(hash(contract), None)
+                except Exception:
+                    pass            # an unqualified contract is not hashable
+                self._cancel_stream_quietly(contract)
 
     async def get_snapshot(
         self,
@@ -1367,15 +1459,16 @@ class IBAIORx():
         """Get recent history bars for indicator computation."""
         bars = await self.ib.reqHistoricalDataAsync(
             contract, endDateTime='', durationStr=duration,
-            barSizeSetting=bar_size, whatToShow='TRADES', useRTH=True,
+            barSizeSetting=cast(typing.Any, bar_size), whatToShow='TRADES', useRTH=True,
         )
-        return [{'date': str(b.date), 'open': b.open, 'high': b.high,
-                 'low': b.low, 'close': b.close, 'volume': b.volume}
+        # ib_async 3 reads bar prices and volume as Decimal | None. These rows
+        # cross RPC and feed pandas indicator maths: floats, NaN when absent.
+        return [{'date': str(b.date), 'open': num(b.open), 'high': num(b.high),
+                 'low': num(b.low), 'close': num(b.close), 'volume': num(b.volume)}
                 for b in (bars or [])]
 
-    async def get_fundamental_data(self, contract: Contract, report_type: str = 'ReportSnapshot') -> str:
-        """Get fundamental data XML for a contract."""
-        return await self.ib.reqFundamentalDataAsync(contract, reportType=report_type)
+    # get_fundamental_data is gone: IBKR no longer serves fundamental data
+    # through the TWS API and ib_async 3 removed reqFundamentalData.
 
     async def get_news_headlines(self, conId: int, provider_codes: str = '',
                                  total_results: int = 5) -> list[dict]:
@@ -1420,12 +1513,13 @@ class IBAIORx():
             locationCode=location_code,
             scanCode=scan_code,
         )
+        # ib_async 3 types the price filters Decimal | None (None = no filter).
         if above_price > 0:
-            sub.abovePrice = above_price
+            sub.abovePrice = Decimal(str(above_price))
         if above_volume > 0:
             sub.aboveVolume = above_volume
         if market_cap_above > 0:
-            sub.marketCapAbove = market_cap_above
+            sub.marketCapAbove = Decimal(str(market_cap_above))
 
         results = await self.ib.reqScannerDataAsync(sub, [], [])
         scans = list(results or [])

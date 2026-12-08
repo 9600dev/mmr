@@ -1,0 +1,308 @@
+"""The boundary between ib_async's data model and MMR's.
+
+ib_async 3 reads quantities, prices and money values on orders, executions,
+positions, portfolio items and bars as ``Decimal | None`` (2.x: ``float``),
+and writes ``None`` where 2.x wrote a sentinel (``UNSET_DOUBLE``, ``nan``,
+``0.0``). MMR's kernel -- ``order_math``, the risk gate, sizing, the bar
+store -- is float, contracted and property-tested as float, and stays float.
+So the conversion happens HERE, at the point a value is read off an ib_async
+object, and nowhere else:
+
+    num(x)            float, ``nan`` when x is unset
+    num(x, 0.0)       float, with the default 2.x had for that field
+    num_or_none(x)    float, or None when x is unset
+    reported(x)       a broker-reported quantity: None -> 0.0, all else verbatim
+    is_unset(x)       None, NaN, or one of IBKR's unset sentinels
+
+Three rules these exist to keep:
+
+* ``Decimal`` and ``float`` do not mix in arithmetic (``TypeError``), and a
+  ``Decimal`` is not an ``int | float`` for ``isinstance``. A value that goes
+  into MMR arithmetic or over RPC as a number is a float.
+* Unset is ``None`` now and ``None`` is falsy, where 2.x's ``UNSET_DOUBLE``
+  was a truthy 1.797e308. Never write ``if order.lmtPrice:`` to mean "has a
+  price": read it with ``num_or_none`` and compare.
+* A number written BACK onto an ``Order`` after construction is coerced the
+  way ``Order.__init__`` coerces it (``set_order_number``): the encoder sends
+  ``str(order.totalQuantity)``, and ``str`` of a float is not IBKR's form.
+
+Market data is unchanged in kind: ``Ticker`` prices and sizes are floats. Their
+UNSET value is configurable, and MMR keeps 2.x's ``nan`` (``IB_DEFAULTS``,
+``new_ib``, ``new_ticker``) so every ``math.isnan`` / pandas consumer of a
+ticker keeps its meaning. ib_async's own default is ``None``.
+"""
+
+from decimal import Decimal
+from typing import Any, Optional
+
+import math
+import sys
+
+from ib_async import IB, Contract, IBDefaults, Order, Ticker
+from ib_async.order import orderDecimal
+
+
+# IBKR's "no value" sentinels. ib_async 3 strips them from what it RECEIVES,
+# but MMR also reads objects built by hand (tests, stored journals, a peer
+# still holding a 2.x-shaped value), so the readers below refuse them too.
+UNSET_DOUBLE = sys.float_info.max
+UNSET_INTEGER = 2 ** 31 - 1
+
+_NAN = float('nan')
+
+
+def _as_float(value: Any) -> Optional[float]:
+    """``value`` as a float, or None when it holds no number at all: ``None``,
+    a bool, something unparseable, or IBKR's unset sentinel."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return None if number == UNSET_DOUBLE else number
+
+
+def is_unset(value: Any) -> bool:
+    """True when ``value`` carries no usable number: ``None``, NaN, an IBKR
+    unset sentinel, or something that is not a number at all."""
+    number = _as_float(value)
+    return number is None or math.isnan(number)
+
+
+def num(value: Any, default: float = _NAN) -> float:
+    """``value`` as a float; ``default`` when there is NO value.
+
+    "No value" is ``None`` (ib_async 3's unset), IBKR's unset sentinel
+    (ib_async 2's), or something that is not a number. ``default`` is what
+    ib_async 2 held in that field before it was set: ``0.0`` for an
+    ``OrderStatus`` quantity, ``nan`` (the default here) where there was none.
+
+    NaN and infinity are VALUES and are returned as they are. They are what a
+    corrupt or invalid report looks like, and the caller's own finiteness
+    check must see them: turning a NaN fill quantity into the default ``0.0``
+    would read as "nothing filled".
+    """
+    number = _as_float(value)
+    return default if number is None else number
+
+
+def reported(value: Any, default: float = 0.0) -> float:
+    """A quantity or price a broker REPORT carries (``OrderStatus.filled`` /
+    ``remaining`` / ``avgFillPrice``), as ib_async 2 held it.
+
+    ib_async 3 leaves these ``None`` until TWS reports a status; 2.x started
+    them at ``0.0``. Only that case gets ``default``. Everything else is
+    ``float(value)`` verbatim — NaN, infinity and the unset sentinel included
+    — because the readers of these fields decide for themselves whether a
+    reported number can be believed, and an unbelievable one must reach them
+    (it means UNKNOWN, never zero). Raises ``TypeError`` / ``ValueError`` for
+    something that is not a number, as ``float()`` does.
+    """
+    return default if value is None else float(value)
+
+
+def num_or_none(value: Any) -> Optional[float]:
+    """``value`` as a float, or ``None`` when it is unset or NaN (see
+    ``is_unset``). Infinity is returned: it is not an absence."""
+    number = _as_float(value)
+    return None if number is None or math.isnan(number) else number
+
+
+def plain(value: Any) -> Any:
+    """``value`` with a ``Decimal`` turned into a float; anything else as is.
+
+    For fields copied into a dict or dataclass that crosses RPC, is stored, or
+    is rendered as JSON: a ``Decimal`` there is refused by ``json.dumps``,
+    arrives at a 2.x-shaped consumer as a type it cannot add to a float, and
+    prints ``100`` where every reader expects ``100.0``. ``None`` stays
+    ``None`` -- use ``num`` where a default is wanted.
+    """
+    if isinstance(value, Decimal):
+        return float(value) if value.is_finite() else _NAN
+    return value
+
+
+# ---------------------------------------------------------------------------
+# Requests MMR gives up on.
+# ---------------------------------------------------------------------------
+
+def forget_unanswered(ib: Any, name: str) -> bool:
+    """Tell ib_async to stop expecting the answer to a fixed-key request
+    (``positions``, ``openOrders``, ``currentTime``, ``completedOrders``) that
+    MMR stopped waiting for.
+
+    ib_async 3 remembers a request its caller abandoned (a timeout, a
+    cancellation) and, for the next 60 seconds, treats the NEXT answer for
+    that key as the abandoned request's and discards it. That is right when
+    the answer was merely late. When it never comes — the gateway dropped the
+    request — the answer to the following request is thrown away instead, that
+    request times out in turn, and is abandoned in turn: with requests less
+    than a minute apart (the 30 s liveness ping, the executor's snapshot) the
+    key never answers again until the connection is rebuilt. One lost reply
+    becomes "IB is not answering", permanently.
+
+    These are snapshot requests, and a late answer to an earlier identical
+    request is a valid (slightly older) answer to the current one — which is
+    how ib_async 2 attributed them and how MMR's bounds were validated. So a
+    request MMR abandons is withdrawn. Returns False (and says so once per
+    call) if the registry could not be reached: an ib_async change here must
+    be visible, not a silent return to the behaviour above.
+    """
+    try:
+        from ib_async._requests import SingletonKey
+        ib.wrapper.requests.withdraw(SingletonKey(name))
+        return True
+    except Exception as ex:
+        import logging
+        logging.getLogger('ib_compat').warning(
+            'could not withdraw the abandoned %r request from ib_async (%s: %s); its late or '
+            'missing answer may be attributed to the next request', name, type(ex).__name__, ex)
+        return False
+
+
+# ---------------------------------------------------------------------------
+# Market data: keep NaN as the unset value of a Ticker field.
+# ---------------------------------------------------------------------------
+
+# ib_async 3 defaults ``IBDefaults.unset`` to None; 2.x used NaN. Every Ticker
+# reader in MMR (normalize_ticker, snapshot rendering, the sizing path) was
+# written against NaN. emptyPrice / emptySize / timezone are ib_async's own
+# defaults (-1, 0, UTC), unchanged from 2.x.
+IB_DEFAULTS: IBDefaults = IBDefaults(unset=_NAN)
+
+
+def new_ib() -> IB:
+    """An ``IB`` whose tickers are unset-as-NaN, like every Ticker MMR builds."""
+    return IB(defaults=IB_DEFAULTS)
+
+
+def new_ticker(contract: Optional[Contract] = None, **fields: Any) -> Ticker:
+    """A ``Ticker`` built by MMR (vendor streams, synthetic snapshots).
+
+    Unset numeric fields are NaN, the same as a ticker ib_async fills on a
+    ``new_ib()`` connection, so a consumer cannot tell the two apart.
+
+    ``fields`` are assigned AFTER construction. ib_async resets every numeric
+    field to the ``unset`` value in ``Ticker.__post_init__`` whenever that
+    value is not None, so ``Ticker(defaults=IB_DEFAULTS, bid=87.05)`` comes
+    back with ``bid`` NaN: values handed to the constructor are lost.
+    """
+    ticker = Ticker(contract=contract, defaults=IB_DEFAULTS)
+    for name, value in fields.items():
+        setattr(ticker, name, value)
+    return ticker
+
+
+# ---------------------------------------------------------------------------
+# Orders.
+# ---------------------------------------------------------------------------
+
+def set_order_number(order: Order, field: str, value: Any) -> None:
+    """Assign a quantity or price to an existing ``Order``.
+
+    ``Order.__init__`` coerces its Decimal fields; plain attribute assignment
+    does not. ``order.totalQuantity = 33.333333333333336`` would go out on the
+    wire as exactly that string. This applies the constructor's coercion (a
+    float through its printed form; NaN, infinity and the unset sentinel to
+    ``None``).
+    """
+    setattr(order, field, orderDecimal(field, value))
+
+
+# ib_async 3's MarketOrder / LimitOrder / StopOrder / StopLimitOrder are
+# functions that VALIDATE and raise OrderTypeError (a non-finite quantity, an
+# action outside its list, a field the type sets itself). In 2.x they were
+# plain Order subclasses that accepted anything. MMR's refusal of a malformed
+# order is a decision with a name and a place: order_structure.
+# structural_rejection, at the placement chokepoint, contracted and mutation-
+# tested, applied to every order including exits. These builders keep that the
+# only place: they construct the same plain Order 2.x did and judge nothing. A
+# quantity or price that is not a finite number becomes None on the Order
+# (ib_async's coercion) and is refused at the chokepoint by name.
+#
+# Named new_* (not market_order / limit_order): `market_order` is a boolean
+# parameter name on the order path, and a builder of that name is shadowed by
+# it -- `market_order(...)` then calls True.
+
+def new_order(**fields: Any) -> Order:
+    """A plain ``Order`` from MMR's float quantities and prices.
+
+    ``Order.__init__`` coerces its Decimal fields from float / int / str, so
+    this is the constructor; it exists so the call sites say that the numbers
+    they pass are floats on purpose (the fields are annotated ``Decimal``).
+    """
+    return Order(**fields)
+
+
+def new_market_order(action: str, totalQuantity: Any, **fields: Any) -> Order:
+    return Order(orderType='MKT', action=action, totalQuantity=totalQuantity, **fields)
+
+
+def new_limit_order(action: str, totalQuantity: Any, lmtPrice: Any, **fields: Any) -> Order:
+    return Order(orderType='LMT', action=action, totalQuantity=totalQuantity,
+                 lmtPrice=lmtPrice, **fields)
+
+
+def new_stop_order(action: str, totalQuantity: Any, stopPrice: Any, **fields: Any) -> Order:
+    return Order(orderType='STP', action=action, totalQuantity=totalQuantity,
+                 auxPrice=stopPrice, **fields)
+
+
+def new_stop_limit_order(action: str, totalQuantity: Any, lmtPrice: Any, stopPrice: Any,
+                     **fields: Any) -> Order:
+    return Order(orderType='STP LMT', action=action, totalQuantity=totalQuantity,
+                 lmtPrice=lmtPrice, auxPrice=stopPrice, **fields)
+
+
+# ---------------------------------------------------------------------------
+# Routing.
+# ---------------------------------------------------------------------------
+
+# Listing venues IBKR routes through SMART for US stocks. A broker inventory
+# record names one of these in ``exchange`` and nothing in ``primaryExchange``.
+US_LISTING_VENUES = frozenset({
+    'NYSE', 'NASDAQ', 'AMEX', 'ARCA', 'BATS', 'IEX', 'ISLAND', 'NYSEARCA',
+    'NYSENAT', 'PSX', 'BEX', 'CHX', 'PINK', 'OTCLNKECN',
+})
+
+
+def listing_lookup(contract: Any) -> Contract:
+    """The contract to ask IB's contract details about for a broker
+    inventory record: its conId and nothing else.
+
+    A details request answers for the exchange it names. Asked with a
+    position / portfolio contract as IB reports it under ib_async 3 (the
+    listing exchange in ``exchange``), IB returns the DIRECT listing —
+    ``exchange='NYSE', primaryExchange='NYSE'`` — where the ib_async 2 shape
+    (``exchange=''``) returned the routable one, ``exchange='SMART',
+    primaryExchange='NYSE'``. A definition stored from the former sends that
+    instrument's market data, history and orders to one exchange instead of
+    through SMART, for as long as it sits in a universe. The conId alone
+    names the instrument exactly and gets the SMART definition, for US and
+    non-US listings alike (measured against Gateway 10.53, 2026-12-08: AIG
+    and BHP.AX both answer ``SMART`` / listing).
+    """
+    con_id = int(getattr(contract, 'conId', 0) or 0)
+    if con_id <= 0:
+        raise ValueError(f'cannot look up a listing without a conId: {contract!r}')
+    return Contract(conId=con_id)
+
+
+def is_inventory_listing_route(contract: Any) -> bool:
+    """True for the shape IBKR gives a position or portfolio contract of a US
+    stock: the LISTING exchange in ``exchange`` and an empty
+    ``primaryExchange``.
+
+    An order placed on that shape goes to the listing exchange DIRECTLY: no
+    SMART routing, no overnight venue, IBKR's direct-routing fee, and a
+    precautionary-settings refusal (10311) unless the account bypasses it.
+    ``ib.positions()`` has always had this shape; ``ib.portfolio()`` had
+    ``exchange=''`` / ``primaryExchange=<listing>`` in ib_async 2 and has this
+    shape in 3 (measured against Gateway 10.53, 2026-12-08).
+    """
+    exchange = str(getattr(contract, 'exchange', '') or '').strip().upper()
+    primary = str(getattr(contract, 'primaryExchange', '') or '').strip()
+    sec_type = str(getattr(contract, 'secType', '') or '').strip().upper()
+    return (bool(exchange) and not primary and sec_type in ('STK', 'ETF')
+            and exchange in US_LISTING_VENUES)

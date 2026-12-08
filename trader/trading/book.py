@@ -2,9 +2,10 @@ from ib_async import TradeLogEntry
 from ib_async.contract import Contract
 from ib_async.order import Order, Trade
 from trader.common.helpers import flatten_list
+from trader.common.ib_compat import num
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
-from trader.objects import TradeLogSimple
+from trader.objects import TradeLogSimple, UNSET_DOUBLE
 
 
 logging = setup_logging(module_name='book')
@@ -37,8 +38,13 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
     # IB order statuses that mean the order is still working (can still fill).
     # Everything else — Filled, Cancelled, ApiCancelled, Inactive — is terminal
     # and must NOT count against the open-order risk limit.
+    #
+    # `Disconnected` is ib_async 3's status for an order that was live when
+    # the socket dropped: it may still be working at the broker, so it counts
+    # as open (ib_async 2.1 left such an order `Submitted`, which counted).
     _ACTIVE_STATUSES = frozenset({
         'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel',
+        'Disconnected',
     })
 
     def get_orders(self) -> Dict[int, List[Order]]:
@@ -109,9 +115,11 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
                     errorCode=log.errorCode,
                     clientId=last_trade.order.clientId,
                     action=last_trade.order.action,
-                    totalQuantity=last_trade.order.totalQuantity,
-                    # ib_async stub-types Order.lmtPrice as int|float|Decimal|None; at runtime it is a float (UNSET_DOUBLE default).
-                    lmtPrice=last_trade.order.lmtPrice,  # ty: ignore[invalid-argument-type]
+                    # TradeLogSimple is MMR's float record. ib_async 3 holds an
+                    # order's numbers as Decimal | None; an unset limit price
+                    # keeps this record's own default (its 2.x wire value).
+                    totalQuantity=num(last_trade.order.totalQuantity, 0.0),
+                    lmtPrice=num(last_trade.order.lmtPrice, UNSET_DOUBLE),
                     orderRef=last_trade.order.orderRef,
                 ))
 

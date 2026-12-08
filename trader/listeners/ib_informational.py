@@ -18,15 +18,20 @@ Two related jobs live here:
 Teach ib_async which IB order messages are informational, not fatal.
 
 ib_async's ``Wrapper.error`` treats every order-scoped code that is not in its
-small warning list (105/110/165/321/... and 2100-2199) as a rejection: it sets
-the local trade to ``Cancelled`` and fires ``cancelledEvent`` — while IB keeps
-working the order. Field incident 2026-11-05: ``mmr sell F --market`` got
-10349 "Order TIF was set to DAY based on order preset", ib_async marked the
-order Cancelled, the CLI reported ``status: Cancelled``, and the order filled.
+warning list as a rejection: it sets the local trade to ``Cancelled`` and fires
+``cancelledEvent`` — while IB keeps working the order. Field incident
+2026-11-05 (ib_async 2.1): ``mmr sell F --market`` got 10349 "Order TIF was set
+to DAY based on order preset", ib_async marked the order Cancelled, the CLI
+reported ``status: Cancelled``, and the order filled.
 
 For the codes below we record the message in ``trade.log`` and emit
 ``errorEvent`` (so MMR's own error handling still sees it), but leave the
 order's status to IB's subsequent orderStatus messages.
+
+ib_async 3 lists 10349 as a warning itself, so the order would stay live
+without this. Its warning path still rewrites the status to ``ValidationError``
+until IB's next orderStatus; the handling here leaves the status the broker
+gave, which is what every reader of an order's status was written against.
 """
 
 from typing import Any
@@ -258,7 +263,11 @@ def install(ib: Any) -> None:
                 trade.log.append(TradeLogEntry(
                     wrapper.lastTime, trade.orderStatus.status,
                     f'Info {errorCode}: {errorString}', errorCode))
-                contract = getattr(wrapper, '_reqId2Contract', {}).get(reqId)
+                # An order id names no data request, so this is None in
+                # practice; it is asked the way ib_async itself asks (the
+                # per-request contract table of 2.x is gone in 3.x).
+                lookup = getattr(wrapper, 'contractForReqId', None)
+                contract = lookup(reqId) if callable(lookup) else None
                 ib.errorEvent.emit(reqId, errorCode, errorString, contract)
                 return None
         return original(reqId, errorCode, errorString, advancedOrderRejectJson, *args, **kwargs)

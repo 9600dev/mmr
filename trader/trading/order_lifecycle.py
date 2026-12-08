@@ -30,6 +30,15 @@ logging = setup_logging(module_name='order_lifecycle')
 _ACCEPTED = {'PreSubmitted', 'Submitted'}
 _FILLED = {'Filled'}
 _DEAD = {'Cancelled', 'ApiCancelled', 'Inactive'}
+# ib_async 3 marks every order that was live when the socket dropped
+# `Disconnected` and fires orderStatusEvent for it (2.1 left the status alone
+# and fired nothing). That is a fact about THIS process's transport, not a
+# broker observation: the order may be working, filled or cancelled. Recorded
+# as a status it would overwrite the last thing the broker actually said
+# (`Submitted` for a resting stop) with something no consumer's working /
+# terminal sets contain. The broker's answer arrives with the reconnect
+# replay, which is what resolves the row.
+_TRANSPORT_STATUSES = {'Disconnected'}
 
 
 def _number(value, default=0.0) -> float:
@@ -38,6 +47,13 @@ def _number(value, default=0.0) -> float:
         return result if math.isfinite(result) else default
     except (ValueError, TypeError):
         return default
+
+
+def _status_number(status_obj, name: str):
+    """An OrderStatus quantity or price, with ib_async 2's default of 0.0
+    where ib_async 3 holds None (nothing reported yet)."""
+    value = getattr(status_obj, name, None)
+    return 0.0 if value is None else value
 
 
 def _quantity(value) -> Optional[float]:
@@ -382,10 +398,18 @@ class OrderLifecycleTracker:
             status = str(getattr(status_obj, 'status', '') or '')
             if (not oid and not perm_id) or not status:
                 return
-            reported = _quantity(getattr(status_obj, 'filled', None))
+            if status in _TRANSPORT_STATUSES and execution is None:
+                return  # not a broker observation; see _TRANSPORT_STATUSES
+            # ib_async 3 leaves an OrderStatus quantity None until TWS reports
+            # one; 2.x started it at 0.0, and the evidence rules below were
+            # written against that: an order just placed has filled nothing
+            # (known), while a completedOrder's zero is not evidence (the
+            # `completed` case). Reading None as "unreported" would make every
+            # fresh order's fill quantity unknown.
+            reported = _quantity(_status_number(status_obj, 'filled'))
             filled = reported or 0.0
             quantity_known = reported is not None and (not completed or reported > 0)
-            average = _number(getattr(status_obj, 'avgFillPrice', 0))
+            average = _number(_status_number(status_obj, 'avgFillPrice'))
             if not 0 < average < sys.float_info.max:
                 average = 0.0
             # completedOrder constructs OrderStatus(filled=0) even when the

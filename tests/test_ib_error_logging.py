@@ -261,8 +261,8 @@ def test_quiet_logger_still_delegates_attributes():
 
 def test_informational_install_still_works_with_quiet_logger(rx):
     """10349 keeps a live order live (ib_informational.install) on an IBAIORx IB."""
-    from ib_async import Stock
-    from ib_async.order import MarketOrder, OrderStatus, Trade
+    from ib_async import MarketOrder, Stock
+    from ib_async.order import OrderStatus, Trade
     w = rx.ib.wrapper
     trade = Trade(Stock('F', 'SMART', 'USD'), MarketOrder('SELL', 1, orderId=42),
                   OrderStatus(orderId=42, status='PreSubmitted'))

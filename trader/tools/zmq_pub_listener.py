@@ -5,6 +5,7 @@ from reactivex.abc import DisposableBase, ObserverBase
 from reactivex.observer import AutoDetachObserver
 from rich.live import Live
 from rich.table import Table
+from trader.common.ib_compat import num
 from trader.common.logging_helper import setup_logging
 from trader.messaging.clientserver import TopicPubSub
 from typing import Dict, List, Optional
@@ -129,15 +130,17 @@ class ZmqPrettyPrinter():
                 'primaryExchange': ticker.contract.primaryExchange if ticker.contract else '',
                 'currency': ticker.contract.currency if ticker.contract else '',
                 'time': date_time_str,
-                'bid': '%.2f' % ticker.bid,
-                'ask': '%.2f' % ticker.ask,
-                'last': '%.2f' % ticker.last,
-                'lastSize': int(ticker.lastSize) if not np.isnan(ticker.lastSize) else -1,
-                'open': '%.2f' % ticker.open,
-                'high': '%.2f' % ticker.high,
-                'low': '%.2f' % ticker.low,
-                'close': '%.2f' % ticker.close,
-                'halted': int(ticker.halted) if not np.isnan(ticker.halted) else -1
+                # num(): a Ticker field is `float | None` in ib_async 3 (NaN
+                # when unset on tickers MMR builds, None on a default Ticker).
+                'bid': '%.2f' % num(ticker.bid),
+                'ask': '%.2f' % num(ticker.ask),
+                'last': '%.2f' % num(ticker.last),
+                'lastSize': int(num(ticker.lastSize)) if not np.isnan(num(ticker.lastSize)) else -1,
+                'open': '%.2f' % num(ticker.open),
+                'high': '%.2f' % num(ticker.high),
+                'low': '%.2f' % num(ticker.low),
+                'close': '%.2f' % num(ticker.close),
+                'halted': int(num(ticker.halted)) if not np.isnan(num(ticker.halted)) else -1
             }
 
         if (ticker and ticker.contract and self.filter_symbol in ticker.contract.symbol) or \

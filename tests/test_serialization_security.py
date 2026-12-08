@@ -560,6 +560,87 @@ class TestSharedObjectsCannotBeMutated:
         # (dict, slots) state is applied with setattr, which reaches __class__.
         _refused(_program(_global('ib_async.objects', 'DynamicObject'), _push(()), _NEWOBJ,
                           _push((None, {'__class__': 1})), _BUILD))
+        # ... and a class that is slotted but was not granted _SLOTS is no
+        # different: Contract has no slots at all, IBDefaults has its own
+        # dataclass __setstate__ and never takes this path.
+        _refused(_program(_global('ib_async.contract', 'Contract'), _push(()), _NEWOBJ,
+                          _push((None, {'conId': 5})), _BUILD))
+
+    # ib_async 3's Ticker and DepthBook are slotted, non-frozen dataclasses:
+    # no __dict__, no __setstate__, so they pickle as slot state. They are
+    # granted _SLOTS, and what that admits is pinned here: the class's own
+    # slot-backed dataclass fields, all of them, and nothing else.
+
+    def _ticker_state(self):
+        from trader.common.ib_compat import new_ticker
+        state = new_ticker(None).__reduce_ex__(4)[2]
+        assert type(state) is tuple and state[0] is None and type(state[1]) is dict
+        return state
+
+    def _build_ticker(self, state):
+        return _program(_global('ib_async.ticker', 'Ticker'), _push(()), _NEWOBJ, _push(state), _BUILD)
+
+    def test_slot_state_of_a_granted_class_writes_its_fields(self):
+        from ib_async import Ticker
+        plain, slots = self._ticker_state()
+        slots = dict(slots, bid=2.5, ask=3.0)
+        got = _safe_dill_loads(self._build_ticker((plain, slots)))
+        assert type(got) is Ticker and (got.bid, got.ask) == (2.5, 3.0)
+        assert set(cs._slot_fields(Ticker)) == set(slots)
+
+    def test_slot_state_cannot_name_a_property_setter(self):
+        # Ticker.domBids / domAsks are properties whose setters call into the
+        # depth book. They are not fields, so they are not writable from here.
+        plain, slots = self._ticker_state()
+        for name in ('domBids', 'domAsks', 'domBidsDict'):
+            text = _refused(self._build_ticker((plain, dict(slots, **{name: [1]}))))
+            assert name in text
+
+    def test_slot_state_cannot_reach_class_or_unknown_names(self):
+        from ib_async import Contract
+        plain, slots = self._ticker_state()
+        for name, value in (('__class__', Contract), ('__weakref__', None), ('pwned', 1), ('events', ())):
+            text = _refused(self._build_ticker((plain, dict(slots, **{name: value}))))
+            assert name in text
+        _refused(self._build_ticker((plain, {**slots, 5: 1})))
+
+    def test_slot_state_must_be_complete_and_carry_no_instance_dict(self):
+        plain, slots = self._ticker_state()
+        partial = dict(slots)
+        partial.pop('bid')
+        assert 'slot fields' in _refused(self._build_ticker((plain, partial)))
+        assert 'state shape' in _refused(self._build_ticker(({'bid': 1.0}, slots)))
+        assert 'state shape' in _refused(self._build_ticker((plain, list(slots))))
+
+    def test_slot_fields_are_real_slots_only(self):
+        import types
+        from ib_async import Ticker
+        from ib_async.depth import DepthBook
+        for cls in (Ticker, DepthBook):
+            names = cs._slot_fields(cls)
+            assert names, cls
+            assert all(type(vars(cls)[name]) is types.MemberDescriptorType for name in names), cls
+        assert cs._slot_fields(DepthBook) == {'_bids', '_asks'}
+        # A class with an instance dict, or one that is not a dataclass, has none.
+        from ib_async import Contract
+        assert cs._slot_fields(Contract) == frozenset()
+        assert cs._slot_fields(dict) == frozenset()
+
+    def test_the_commission_alias_never_crosses_the_wire(self):
+        # ib_async 3 keeps the 2.x name `commission` as a class-level
+        # descriptor on CommissionReport / OrderState. It is not instance
+        # state: pickling an instance must not name it (it is not allowlisted).
+        import pickletools
+        from decimal import Decimal
+        from ib_async import CommissionReport
+        from ib_async.order import OrderState
+        for obj in (CommissionReport(execId='e', commissionAndFees=Decimal('1.25')),
+                    OrderState(commissionAndFees=Decimal('1.25'))):
+            data = dill.dumps(obj)
+            assert b'_CommissionAlias' not in data
+            back = _safe_dill_loads(data)
+            assert back.commissionAndFees == Decimal('1.25')
+        assert ('ib_async.objects', '_CommissionAlias') not in cs._DILL_GLOBALS
 
     def test_container_opcodes_need_a_container(self):
         text = _refused(_program(_global('builtins', 'dict'), _push('k'), _push('v'), _SETITEM))
@@ -657,9 +738,14 @@ class TestCallsAreCheckedWhereTheyHappen:
         # eventkit Events are callable (Event.__call__ is emit). The one on the
         # stack came from an allowed REDUCE, not from the allowlist.
         from eventkit import Event
-        _refused(_program(_global('eventkit.event', 'Event'), _push(('x', False)), _REDUCE,
-                          _push(()), _REDUCE))
-        assert callable(Event('x', False))
+        text = _refused(_program(_global('eventkit.event', 'Event'), _push(('x',)), _REDUCE,
+                                 _push(()), _REDUCE))
+        assert 'not a permitted callable' in text
+        assert callable(Event('x'))
+        # eventkit 2 pickled an Event as Event(name, flag); eventkit 3 takes
+        # the name alone, and only that shape is admitted.
+        assert 'unexpected arguments' in _refused(
+            _program(_global('eventkit.event', 'Event'), _push(('x', False)), _REDUCE))
 
     @pytest.mark.parametrize('name, body', [
         ('OBJ', b'(' + _global('ib_async.contract', 'Stock') + b'o'),
@@ -812,7 +898,18 @@ class TestAllowlistShape:
                     or issubclass(cls, (tuple, list))), where
             setters = [attr for attr, value in vars(cls).items()
                        if isinstance(value, property) and value.fset is not None]
-            assert not setters, (where, setters)
+            if spec.caps & cs._SLOTS:
+                # State reaches such a class only through _apply_slot_state,
+                # which writes slot-backed dataclass FIELDS: a property is
+                # not one, so its setter cannot be named. That holds only
+                # while the class has no instance dict and no __setstate__
+                # (either would take the stock BUILD path instead).
+                assert not hasattr(cls, '__setstate__'), where
+                assert '__dict__' not in dir(cls) or not hasattr(cls(), '__dict__'), where
+                assert not (set(setters) & set(cs._slot_fields(cls))), (where, setters)
+                assert cs._slot_fields(cls), where
+            else:
+                assert not setters, (where, setters)
 
     def test_only_inert_or_guarded_things_are_callable(self):
         # Every REDUCE-callable entry is a builtin value type, an exception, an

@@ -16,8 +16,11 @@ from enum import Enum
 from typing import List, Dict, Tuple, Callable, Optional, Set, Generic, TypeVar, cast
 from asyncio import BaseEventLoop
 from ib_async import Stock, IB, Contract, Forex, BarData, TagValue
-from ib_async.util import df
+# ib_async 3: util.df() returns a polars frame (and needs polars installed);
+# pandasDf() is the pandas builder with the same inputs.
+from ib_async.util import pandasDf as df
 from ib_async.ticker import Ticker
+from trader.common.ib_compat import new_ticker
 from trader.data.store import DateRange
 from trader.data.data_access import TickData
 from trader.common.listener_helpers import Helpers
@@ -63,7 +66,7 @@ class HistoricalIB():
         self.subscribed_contracts[contract.symbol] = self.current_dt
 
         # todo: return tickers
-        return Ticker()
+        return new_ticker()
 
     def sleep(self, value: float):
         return self.ib.sleep(value)
@@ -74,7 +77,7 @@ class HistoricalIB():
 
     async def loop_worker(self):
         def wrap_row(row: pd.Series, prev_ticker: Ticker):
-            ticker = Ticker()
+            ticker = new_ticker()
             # ticker.date = row['date']
             ticker.contract = Stock(symbol=row['symbol'], exchange='SMART', currency='USD')
             ticker.time = row['date']
@@ -107,7 +110,7 @@ class HistoricalIB():
             data = self.library.read(symbol, date_range=DateRange(start_date, start_date + dt.timedelta(days=1)))
             data['symbol'] = symbol
             data['date'] = data.index
-            prev_tickers[symbol] = Ticker()
+            prev_tickers[symbol] = new_ticker()
             prev_tickers[symbol].volume = 0.0
             data_frames.append(data)
 

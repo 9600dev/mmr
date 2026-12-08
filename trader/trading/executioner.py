@@ -1,12 +1,7 @@
 from enum import Enum
 from ib_async import (
     Contract,
-    ExecutionCondition,
-    LimitOrder,
-    MarketOrder,
     Order,
-    StopLimitOrder,
-    StopOrder,
     Ticker,
     Trade
 )
@@ -15,6 +10,10 @@ from reactivex.abc import DisposableBase
 from reactivex.disposable import Disposable
 from reactivex.subject import Subject
 from trader.common.exceptions import trader_exception, TraderException
+from trader.common.ib_compat import (
+    is_inventory_listing_route, new_limit_order, new_market_order, new_ticker, num, num_or_none,
+    reported, set_order_number,
+)
 from trader.common.logging_helper import get_callstack, log_method, setup_logging
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.universe import Universe, UniverseAccessor
@@ -78,8 +77,8 @@ def describe_displaced(displaced: list) -> list:
             contract, order, remaining = item
         except (TypeError, ValueError):
             continue
-        aux = getattr(order, 'auxPrice', 0) or 0
-        lmt = getattr(order, 'lmtPrice', 0) or 0
+        aux = num(getattr(order, 'auxPrice', None), 0.0)
+        lmt = num(getattr(order, 'lmtPrice', None), 0.0)
         px = (f' stop {aux:g}' if aux and aux < 1e300 else '') + (f' limit {lmt:g}' if lmt and lmt < 1e300 else '')
         lines.append(f"cancelled working {getattr(order, 'orderType', '?')} {getattr(order, 'action', '?')} "
                      f"{float(remaining or 0):g} {getattr(contract, 'symbol', '?')}{px} "
@@ -108,10 +107,16 @@ _RESERVATION_TOOLING_HINT = (
 
 
 def _working_reduction_quantity(trade: Trade) -> float:
+    # ib_async 3: an order's quantity is Decimal | None, and an OrderStatus
+    # holds None for filled / remaining until TWS reports a status (2.x: 0.0).
+    # A just-placed PendingSubmit order is exactly that case, and it must
+    # still reserve its full quantity here — reading its None as unreadable
+    # raised UNKNOWN for every reduction coordinated beside a fresh order.
+    # The order's own quantity has no such default: unset is unreadable.
     try:
-        total, filled, remaining = (float(trade.order.totalQuantity),
-                                    float(trade.orderStatus.filled),
-                                    float(trade.orderStatus.remaining))
+        total, filled, remaining = (num(trade.order.totalQuantity),
+                                    reported(trade.orderStatus.filled),
+                                    reported(trade.orderStatus.remaining))
     except (ValueError, TypeError) as ex:
         raise RuntimeError('UNKNOWN: competing reduction quantity is unreadable') from ex
     if any(not math.isfinite(value) or value < 0 or value >= sys.float_info.max
@@ -269,7 +274,7 @@ class TradeExecutioner():
             # UNKNOWN: the broker's working set is what decides whether this
             # close would be a second executable reduction of the same shares.
             raise RuntimeError(
-                f'DEFERRED: {order.action} {float(order.totalQuantity):g} not placed: '
+                f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: '
                 f'{str(ex).removeprefix("UNKNOWN: ")}; retry once the broker order book is readable') from ex
         if not working and not unobserved:
             return
@@ -295,8 +300,8 @@ class TradeExecutioner():
             matching = [t for t in working if t.order.ocaGroup == order.ocaGroup
                         and t.order.ocaType == order.ocaType]
             if matching:
-                reserved -= min(float(order.totalQuantity), capacity(matching))
-        if reserved + float(order.totalQuantity) <= abs(held):
+                reserved -= min(num(order.totalQuantity), capacity(matching))
+        if reserved + num(order.totalQuantity) <= abs(held):
             return
         # Only the caller's own working reductions may be displaced, whatever
         # the exit reason. Cancelling another owner's order (typically a
@@ -320,7 +325,7 @@ class TradeExecutioner():
                 # on the broker and no command that would release it.
                 claims += self._unobserved_reservation_hint()
             raise RuntimeError(
-                f'DEFERRED: {order.action} {float(order.totalQuantity):g} not placed: all {abs(held):g} held '
+                f'DEFERRED: {order.action} {num(order.totalQuantity):g} not placed: all {abs(held):g} held '
                 f'are reserved by working reductions owned elsewhere [{competing}]{claims}; '
                 'that owner must retire them (or cancel them explicitly) before this close')
         for trade in own:
@@ -334,7 +339,7 @@ class TradeExecutioner():
                 # Remember what protection we displaced, so a replacement the
                 # broker then rejects can put it back (see pop_displaced).
                 self.__dict__.setdefault('_displaced', []).append(
-                    (trade.contract, trade.order, float(trade.orderStatus.remaining or 0.0)))
+                    (trade.contract, trade.order, reported(trade.orderStatus.remaining)))
         # Own reductions have been cancelled above, so from here an unreadable
         # broker view is UNKNOWN (the book has been touched), not DEFERRED.
         unobserved = await self.trader.unobserved_reduction_quantity(contract, order.action)
@@ -347,11 +352,14 @@ class TradeExecutioner():
         correct_direction = (order.action == 'SELL' and held > 0) or (order.action == 'BUY' and held < 0)
         if not correct_direction or available <= 0:
             raise RuntimeError('UNKNOWN: reduction already filled or reserved; reconcile intent')
-        if available < float(order.totalQuantity):
+        requested = num(order.totalQuantity)
+        if available < requested:
             logging.warning(
                 'reduction %s %g clamped to %g: %g reserved by other working reductions or unconfirmed sends',
-                order.action, float(order.totalQuantity), available, remaining)
-        order.totalQuantity = min(float(order.totalQuantity), available)
+                order.action, requested, available, remaining)
+        # Through the Order's own coercion: a float assigned to the attribute
+        # directly would be sent as str(float).
+        set_order_number(order, 'totalQuantity', min(requested, available))
 
     def pop_displaced(self) -> list:
         """Orders cancelled by the most recent reduction coordination.
@@ -437,6 +445,21 @@ class TradeExecutioner():
                     f'placement refused: contract {getattr(contract, "symbol", "?")} '
                     f'(conId {getattr(contract, "conId", "?")}, {getattr(contract, "secType", "?")}) '
                     f'has no routing exchange — resolve it with --exchange'))
+
+        elif is_inventory_listing_route(contract):
+            # The other inventory shape: a US stock with its listing exchange
+            # in `exchange` and no primaryExchange (every position contract,
+            # and every portfolio contract under ib_async 3). IB would accept
+            # it and route the order to that exchange directly. Every entry
+            # point normalises this already; the chokepoint does it too so no
+            # path can send a stock order around SMART by handing over a
+            # broker record.
+            listing = str(contract.exchange).strip()
+            logging.info('routing %s (conId %s) via SMART: contract named its listing exchange %s '
+                         'as the route (a broker inventory record)',
+                         getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'), listing)
+            contract.primaryExchange = listing
+            contract.exchange = 'SMART'
 
         structural_reason = rejection_for_order(order)
         if structural_reason is not None:
@@ -706,7 +729,7 @@ class TradeExecutioner():
                     position_value_hint, getattr(contract, 'currency', ''))
             try:
                 aggregate_value = self.trader.aggregate_position_value(
-                    contract, str(order.action), float(order.totalQuantity),
+                    contract, str(order.action), num(order.totalQuantity),
                     position_value_hint or 0.0)
             except WorkingOrdersUnreadableError as ex:
                 # The concentration check needs the working openings on this
@@ -750,7 +773,7 @@ class TradeExecutioner():
             # argument is unused. A live snapshot was fetched here anyway —
             # a second wait of up to 17 s under the order lock, and a second
             # way for an exit to fail when market data is unavailable.
-            snapshot = Ticker(contract=contract_order.contract)
+            snapshot = new_ticker(contract_order.contract)
             if not self.validator.sanity_check_order(contract_order, self.trader.book, snapshot):
                 return rx.throw(
                     trader_exception(
@@ -773,7 +796,7 @@ class TradeExecutioner():
         tier_error = await self.trader.enforce_approver_tier(
             contract, str(order.action), float(order.totalQuantity or 0),
             str(getattr(order, 'orderType', '') or ''),
-            getattr(order, 'lmtPrice', 0.0), approver_key,
+            num_or_none(getattr(order, 'lmtPrice', None)), approver_key,
             force_open=force_open)
         if tier_error:
             await self._log_event(EventType.RISK_GATE_REJECTED, contract, order)
@@ -847,7 +870,9 @@ class TradeExecutioner():
             # doesn't cover one whole share — never bumps to 1, which turned
             # a small sized notional into an oversized full share.
             multiplier = self._multiplier(contract)
-            ref_price = latest_tick.ask if action == Action.BUY else latest_tick.bid
+            # num(): a Ticker field is `float | None` in ib_async 3. An unset
+            # side reads NaN, which the sizing contract refuses by name.
+            ref_price = num(latest_tick.ask if action == Action.BUY else latest_tick.bid)
             quantity = float(whole_shares_for_notional(equity_amount, ref_price, multiplier))
             assert quantity * ref_price * multiplier <= equity_amount * 1.05, (
                 f'sized quantity {quantity} x {ref_price} x {multiplier} exceeds '
@@ -860,7 +885,7 @@ class TradeExecutioner():
         if limit_price:
             order_price = float(limit_price)
         elif market_order:
-            order_price = latest_tick.ask
+            order_price = num(latest_tick.ask)
 
         # if debug, move the buy/sell by 10%
         if debug and action == Action.BUY:
@@ -899,7 +924,7 @@ class TradeExecutioner():
         # place_expressive_order, and protective stops through
         # place_standalone_order, both of which already set it.)
         if market_order:
-            order = MarketOrder(
+            order = new_market_order(
                 action=str(action),
                 totalQuantity=cast(float, quantity),
                 orderRef=algo_name,
@@ -907,7 +932,7 @@ class TradeExecutioner():
                 outsideRth=True,
             )
         else:
-            order = LimitOrder(
+            order = new_limit_order(
                 action=str(action),
                 totalQuantity=cast(float, quantity),
                 lmtPrice=order_price,

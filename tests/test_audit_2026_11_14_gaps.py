@@ -34,7 +34,8 @@ class TestMarginCheckIsBounded:
     def _state(**fields):
         numbers = dict(initMarginBefore=1.0, maintMarginBefore=2.0, equityWithLoanBefore=3.0,
                        initMarginChange=4.0, maintMarginChange=5.0, equityWithLoanChange=6.0,
-                       initMarginAfter=7.0, maintMarginAfter=8.0, equityWithLoanAfter=9.0, commission=0.5)
+                       initMarginAfter=7.0, maintMarginAfter=8.0, equityWithLoanAfter=9.0,
+                       commissionAndFees=0.5)
         numbers.update(fields)
         return SimpleNamespace(numeric=lambda digits: SimpleNamespace(**numbers), warningText='careful')
 
