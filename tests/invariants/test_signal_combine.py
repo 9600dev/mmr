@@ -145,6 +145,24 @@ class TestTheCombinationFormula:
         algebraic edge of a fully hedged set, not an infinite IC."""
         assert combined_ic_estimate(0.02, 3, -0.5) is None
 
+    def test_a_count_no_float_can_hold_is_refused_not_raised(self):
+        """Pinned CrossHair counterexample, 2026-12-08:
+        ``combined_ic_estimate(5e-324, <an int above 1.8e308>, 1.0)`` raised
+        ``OverflowError: int too large to convert to float``. The contract is
+        "None or a non-negative number", and an exception is neither. A count
+        no float can hold cannot support the estimate."""
+        assert combined_ic_estimate(5e-324, 10 ** 400, 1.0) is None
+
+    def test_an_estimate_that_is_not_a_finite_number_is_refused(self):
+        """The same class of input inside float range: a huge count over a
+        tiny positive denominator overflows to infinity, and 0 * inf is NaN,
+        which is not ``>= 0`` (the postcondition raised). An infinite IC is
+        refused for the same reason the perfectly hedged set is."""
+        count = 10 ** 305
+        rho = -(1.0 - 1e-6) / 1e305
+        assert combined_ic_estimate(0.0, count, rho) is None
+        assert combined_ic_estimate(0.02, count, rho) is None
+
 
 class TestNeutralisation:
 
