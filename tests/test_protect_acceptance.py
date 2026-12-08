@@ -160,6 +160,36 @@ async def test_ib_async_3_inventory_contract_is_routed_smart_at_the_chokepoint(t
 
 
 @pytest.mark.asyncio
+async def test_a_home_listing_contract_is_routed_smart_at_the_chokepoint(tmp_path):
+    # exchange == primaryExchange (a stored universe row for the home listing).
+    trader = _fast(_coordinated_trader(tmp_path, held=100))
+    home = Stock('AUDIT', 'NYSE', 'USD', conId=100, primaryExchange='NYSE')
+    result = await trader.place_standalone_order(home, 'SELL', 100, 'STP', aux_price=8)
+    assert result.is_success(), result.error
+    assert (trader.placed[-1].contract.exchange, trader.placed[-1].contract.primaryExchange) == ('SMART', 'NYSE')
+
+
+@pytest.mark.asyncio
+async def test_an_order_built_without_a_time_in_force_leaves_the_chokepoint_with_one(tmp_path):
+    """TWS rejects an order with no time in force over the protobuf protocol
+    (10052). Whatever path builds one without it, the chokepoint states DAY —
+    what the account preset used to supply."""
+    from trader.common.ib_compat import new_market_order
+    from trader.trading.approved_order import ExitReason, mint_approved_order
+    trader = _fast(_coordinated_trader(tmp_path, held=100))
+    order = new_market_order('SELL', 10, account=trader.ib_account)
+    assert order.tif == ''
+    observable = await trader.executioner.subscribe_place_order_direct(
+        mint_approved_order(_stock(), order, is_exit=True, exit_reason=ExitReason.VALIDATED_STANDALONE))
+    placed = []
+    observable.subscribe(on_next=placed.append, on_error=lambda ex: pytest.fail(str(ex)))
+    assert placed and placed[0].order.tif == 'DAY'
+    # one that states its own is not touched
+    gtc = await trader.place_standalone_order(_stock(), 'SELL', 10, 'STP', aux_price=8, tif='GTC')
+    assert gtc.is_success() and trader.placed[-1].order.tif == 'GTC'
+
+
+@pytest.mark.asyncio
 async def test_a_non_us_inventory_contract_keeps_its_listing_route(tmp_path):
     trader = _fast(_coordinated_trader(tmp_path, held=100))
     asx = Stock('AUDIT', 'ASX', 'AUD', conId=100)

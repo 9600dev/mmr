@@ -14,8 +14,8 @@ from trader.common.dataclass_cache import DataClassCache, DataClassEvent, Update
 from trader.common.exceptions import trader_exception, TraderConnectionException, TraderException
 from trader.common.helpers import ListHelper
 from trader.common.ib_compat import (
-    UNSET_DOUBLE, forget_unanswered, is_inventory_listing_route, listing_lookup, new_limit_order,
-    new_market_order, new_order, new_stop_order, new_ticker, num, set_order_number,
+    DEFAULT_TIF, UNSET_DOUBLE, forget_unanswered, is_inventory_listing_route, listing_lookup,
+    new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
 from trader.common.reactivex import AnonymousObserver, SuccessFail
@@ -3825,7 +3825,7 @@ class Trader():
                 'No orders changed. Cancel or replace the protection explicitly (cancel / protect), '
                 'or use close'))
 
-        order = new_market_order(action, trim_qty, account=self.ib_account, transmit=True)
+        order = new_market_order(action, trim_qty, account=self.ib_account, transmit=True, tif=DEFAULT_TIF)
         observable = await self.executioner.subscribe_place_order_direct(
             mint_approved_order(contract, order, is_exit=True,
                                 exit_reason=ExitReason.POSITION_CLASSIFIED))
@@ -4625,9 +4625,13 @@ class Trader():
           venue, direct-routing fees, and a precautionary-settings refusal
           (10311) unless the account bypasses it. For a US stock the route is
           SMART with the listing named in ``primaryExchange``.
+        * the same US listing exchange in BOTH fields — a stored universe row
+          for the "home" listing, which the SDK's resolver prefers. Not a
+          broker record, but the same direct route, and nothing in MMR asks
+          for it on purpose (``is_inventory_listing_route``).
 
         The conId is kept exactly; only the routing venue changes. A contract
-        that already names a route and its listing is returned as a copy,
+        that names a route and a DIFFERENT listing is returned as a copy,
         unchanged. A non-US listing exchange in ``exchange`` is left alone:
         the listing venue is always a valid direct route there, and SMART is
         a per-listing capability.

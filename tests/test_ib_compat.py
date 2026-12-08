@@ -17,7 +17,8 @@ from ib_async import IB, Contract, IBDefaults, Order, OrderStatus, Stock, Ticker
 
 from trader.common import ib_compat
 from trader.common.ib_compat import (
-    IB_DEFAULTS, UNSET_DOUBLE, forget_unanswered, is_inventory_listing_route, is_unset, new_ib,
+    DEFAULT_TIF, IB_DEFAULTS, UNSET_DOUBLE, ensure_tif, forget_unanswered, is_inventory_listing_route,
+    is_unset, new_ib,
     new_limit_order, new_market_order, new_order, new_stop_limit_order, new_stop_order, new_ticker,
     num, num_or_none, plain, reported, set_order_number,
 )
@@ -225,6 +226,34 @@ class TestOrderBuilders:
         assert type(trail) is Order and trail.totalQuantity == Decimal('3.0') and trail.auxPrice is None
 
 
+class TestTimeInForce:
+    """An order with no time in force is REJECTED by TWS over the protobuf
+    protocol (10052 "Invalid time in force:Empty", found live 2026-12-08).
+    ib_async 2 sent the empty field and TWS applied the account preset (DAY)."""
+
+    def test_an_empty_tif_is_left_off_the_wire(self):
+        # The fact the default exists for. If ib_async starts sending a value
+        # for an empty tif this fails, and the default can be reconsidered.
+        from ib_async._proto.orders import createOrderProto
+        order = new_market_order('SELL', 1)
+        assert order.tif == ''
+        assert not createOrderProto(order).HasField('tif')
+        assert createOrderProto(new_market_order('SELL', 1, tif='DAY')).tif == 'DAY'
+
+    def test_the_default_is_what_the_tws_preset_supplied(self):
+        assert DEFAULT_TIF == 'DAY'
+
+    def test_ensure_tif_fills_only_a_missing_one(self):
+        order = new_market_order('SELL', 1)
+        assert ensure_tif(order) is True and order.tif == 'DAY'
+        assert ensure_tif(order) is False
+        for stated in ('GTC', 'IOC', 'GTD', 'OPG'):
+            order = new_limit_order('BUY', 1, 2.0, tif=stated)
+            assert ensure_tif(order) is False and order.tif == stated
+        blank = new_market_order('SELL', 1, tif='  ')
+        assert ensure_tif(blank) is True and blank.tif == 'DAY'
+
+
 class TestSetOrderNumber:
     def test_plain_assignment_is_not_coerced_which_is_the_problem(self):
         from ib_async._proto.orders import createOrderProto
@@ -266,12 +295,21 @@ class TestInventoryListingRoute:
     def test_a_us_stock_naming_only_its_listing_exchange(self, exchange):
         assert is_inventory_listing_route(Contract(secType='STK', conId=1, exchange=exchange))
 
+    def test_a_home_listing_row_is_the_same_shape(self):
+        # Contract details asked for with the listing exchange answer
+        # exchange == primaryExchange, and the SDK's resolver prefers that
+        # row. Found live 2026-12-08: `mmr sell AIG` went out NYSE / NYSE.
+        assert is_inventory_listing_route(Contract(secType='STK', conId=1, exchange='NYSE', primaryExchange='NYSE'))
+        assert is_inventory_listing_route(Contract(secType='STK', conId=1, exchange='nasdaq', primaryExchange='NASDAQ'))
+
     def test_the_shapes_that_are_already_routes(self):
         smart = Contract(secType='STK', conId=1, exchange='SMART', primaryExchange='NASDAQ')
-        direct = Contract(secType='STK', conId=1, exchange='NASDAQ', primaryExchange='NASDAQ')
         blank = Contract(secType='STK', conId=1, exchange='', primaryExchange='NASDAQ')
-        assert not any(is_inventory_listing_route(c) for c in (smart, direct, blank))
+        assert not any(is_inventory_listing_route(c) for c in (smart, blank))
         assert not is_inventory_listing_route(Contract(secType='STK', conId=1, exchange='SMART'))
+        # Two DIFFERENT venues is somebody's statement, not this shape.
+        assert not is_inventory_listing_route(
+            Contract(secType='STK', conId=1, exchange='ARCA', primaryExchange='NYSE'))
 
     def test_only_us_stocks(self):
         # A non-US listing exchange is a valid direct route; SMART is a

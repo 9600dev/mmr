@@ -38,17 +38,18 @@ _BUDGET_MATCH_TOLERANCE = 0.01
 
 
 def _routed(trader, contract):
-    """Routable copy of a broker inventory record; any other value is returned AS IS.
+    """Routable copy of a contract that is not one; any other value is returned AS IS.
 
-    Two shapes are replaced, both produced by IB for a contract it reports as
-    held rather than one a caller resolved:
+    Two shapes are replaced:
 
-    * ``exchange=''`` — IB rejects market-data and order requests on it (321);
-    * a US stock with its LISTING exchange in ``exchange`` and no
-      ``primaryExchange`` — accepted by IB, and routed to that exchange
-      directly instead of through SMART (see ``is_inventory_listing_route``).
-      Under ib_async 3 this is the shape of every portfolio contract, so a
-      ``close`` built from the book would otherwise leave SMART.
+    * ``exchange=''`` — a held contract as IB reports it; IB rejects
+      market-data and order requests on it (321);
+    * a US stock whose route is its LISTING exchange (``primaryExchange``
+      empty or the same) — accepted by IB, and sent to that exchange directly
+      instead of through SMART (see ``is_inventory_listing_route``). Under
+      ib_async 3 this is the shape of every portfolio contract, so a ``close``
+      built from the book would otherwise leave SMART; it is also the shape of
+      a stored universe row for the home listing.
 
     A caller's contract object keeps its identity whenever it was already
     routable.

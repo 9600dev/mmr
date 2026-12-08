@@ -518,3 +518,56 @@ def test_the_cli_writes_a_stray_decimal_as_a_json_number():
     row, = out['data']
     assert row == {'position': 11.0, 'cost': 75.97, 'bad': None, 'nested': [1.5]}
     assert type(row['position']) is float
+
+
+# ---------------------------------------------------------------------------
+# Time in force: stated on every order MMR builds
+# ---------------------------------------------------------------------------
+
+class TestOrdersCarryATimeInForce:
+    """Found live 2026-12-08 on the paper gateway: `mmr sell AIG --limit 92`
+    was rejected with IB 10052 "Invalid time in force:Empty". Under ib_async 2
+    the same order went out with an empty tif and TWS applied the account's
+    DAY preset. The simple order path and the resize trim never stated one."""
+
+    def _executioner(self):
+        from trader.trading.executioner import TradeExecutioner
+        executioner = TradeExecutioner()
+        executioner.trader = SimpleNamespace(ib_account='DU1')
+        return executioner
+
+    def test_the_simple_path_states_day_on_a_market_and_a_limit_order(self):
+        from trader.common.ib_compat import new_ticker
+        from trader.objects import Action
+        contract = Stock('AIG', 'SMART', 'USD', conId=61319701, primaryExchange='NYSE')
+        executioner = self._executioner()
+        market = executioner.helper_create_order(
+            contract, Action.SELL, new_ticker(contract), None, 1.0, None, True, 0.0, 'global').order
+        limit = executioner.helper_create_order(
+            contract, Action.SELL, new_ticker(contract), None, 1.0, 92.0, False, 0.0, 'global').order
+        assert (market.orderType, market.tif, market.outsideRth) == ('MKT', 'DAY', True)
+        assert (limit.orderType, limit.tif, limit.lmtPrice) == ('LMT', 'DAY', D('92.0'))
+
+    def test_every_order_the_runtime_builds_names_a_time_in_force(self):
+        # Static: each builder call in the order path passes tif=, or spreads
+        # a dict that carries it. A new call site without one fails here
+        # rather than at the broker.
+        import ast
+        import pathlib
+        import trader.trading.trading_runtime as runtime
+        import trader.trading.executioner as executioner
+        builders = {'new_market_order', 'new_limit_order', 'new_stop_order', 'new_stop_limit_order', 'new_order'}
+        missing = []
+        for module in (runtime, executioner):
+            tree = ast.parse(pathlib.Path(module.__file__).read_text())
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and getattr(node.func, 'id', None) in builders:
+                    names = {keyword.arg for keyword in node.keywords}
+                    if 'tif' not in names and None not in names:        # None = a **spread
+                        missing.append(f'{pathlib.Path(module.__file__).name}:{node.lineno}')
+        assert missing == [], f'orders built without a time in force: {missing}'
+
+    def test_the_spread_dict_of_an_expressive_order_carries_the_spec_tif(self):
+        from trader.trading.proposal import ExecutionSpec
+        assert ExecutionSpec.from_dict({'order_type': 'MARKET'}).tif == 'DAY'
+        assert ExecutionSpec(order_type='LIMIT', limit_price=1.0).tif == 'DAY'
