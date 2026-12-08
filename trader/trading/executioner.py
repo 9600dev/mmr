@@ -11,8 +11,8 @@ from reactivex.disposable import Disposable
 from reactivex.subject import Subject
 from trader.common.exceptions import trader_exception, TraderException
 from trader.common.ib_compat import (
-    is_inventory_listing_route, new_limit_order, new_market_order, new_ticker, num, num_or_none,
-    reported, set_order_number,
+    DEFAULT_TIF, ensure_tif, is_inventory_listing_route, new_limit_order, new_market_order, new_ticker,
+    num, num_or_none, reported, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging
 from trader.data.event_store import EventStore, EventType, TradingEvent
@@ -456,10 +456,19 @@ class TradeExecutioner():
             # broker record.
             listing = str(contract.exchange).strip()
             logging.info('routing %s (conId %s) via SMART: contract named its listing exchange %s '
-                         'as the route (a broker inventory record)',
+                         'as the route (a broker inventory record or a home-listing universe row)',
                          getattr(contract, 'symbol', '?'), getattr(contract, 'conId', '?'), listing)
             contract.primaryExchange = listing
             contract.exchange = 'SMART'
+
+        # An order with no time in force is REJECTED by TWS over the protobuf
+        # protocol (10052); ib_async 2 sent the empty field and TWS applied
+        # the account preset. Every construction site states one; this is the
+        # chokepoint's guarantee that no path can send an order without it.
+        if ensure_tif(order):
+            logging.warning('order %s %s %s reached the chokepoint with no time in force; using %s',
+                            getattr(order, 'orderType', '?'), getattr(order, 'action', '?'),
+                            getattr(contract, 'symbol', '?'), DEFAULT_TIF)
 
         structural_reason = rejection_for_order(order)
         if structural_reason is not None:
@@ -930,6 +939,9 @@ class TradeExecutioner():
                 orderRef=algo_name,
                 account=self.trader.ib_account,
                 outsideRth=True,
+                # Stated, not left to TWS: an order with no time in force is
+                # rejected over the protobuf protocol (ib_compat.DEFAULT_TIF).
+                tif=DEFAULT_TIF,
             )
         else:
             order = new_limit_order(
@@ -939,5 +951,6 @@ class TradeExecutioner():
                 orderRef=algo_name,
                 account=self.trader.ib_account,
                 outsideRth=True,
+                tif=DEFAULT_TIF,
             )
         return ContractOrderPair(contract=contract, order=order)

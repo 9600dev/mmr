@@ -49,15 +49,24 @@ def test_a_us_stock_naming_only_its_listing_exchange_routes_smart(listing):
     assert (routed.symbol, routed.currency, routed.secType) == ('AMD', 'USD', 'STK')
 
 
-def test_a_contract_that_names_route_and_listing_is_preserved():
-    # A venue a caller chose deliberately is not the inventory shape: it
-    # names the listing too.
-    direct = Contract(secType='STK', conId=4391, symbol='AMD', exchange='NASDAQ',
-                      primaryExchange='NASDAQ', currency='USD')
-    assert Trader.routable_contract(direct).exchange == 'NASDAQ'
+def test_a_home_listing_universe_row_routes_smart_too():
+    # exchange == primaryExchange: what IB's contract details answer when
+    # asked with the listing exchange, and the row the SDK's resolver prefers.
+    # Found live 2026-12-08: `mmr sell AIG` went out as NYSE / NYSE.
+    home = Contract(secType='STK', conId=4391, symbol='AMD', exchange='NASDAQ',
+                    primaryExchange='NASDAQ', currency='USD')
+    routed = Trader.routable_contract(home)
+    assert (routed.exchange, routed.primaryExchange, routed.conId) == ('SMART', 'NASDAQ', 4391)
+
+
+def test_a_smart_contract_and_two_different_venues_are_preserved():
     smart = Stock('AMD', 'SMART', 'USD', conId=4391, primaryExchange='NASDAQ')
     routed = Trader.routable_contract(smart)
     assert (routed.exchange, routed.primaryExchange) == ('SMART', 'NASDAQ')
+    # Route and listing name different venues: a statement, not the shape.
+    stated = Contract(secType='STK', conId=4391, symbol='AMD', exchange='ARCA',
+                      primaryExchange='NASDAQ', currency='USD')
+    assert Trader.routable_contract(stated).exchange == 'ARCA'
 
 
 def test_a_non_us_listing_exchange_stays_the_route():

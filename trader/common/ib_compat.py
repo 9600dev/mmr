@@ -198,6 +198,25 @@ def new_ticker(contract: Optional[Contract] = None, **fields: Any) -> Ticker:
 # Orders.
 # ---------------------------------------------------------------------------
 
+# The time in force MMR gives an order that names none. Under ib_async 2 an
+# empty `tif` went to TWS as an empty field and TWS applied the account's
+# order preset, DAY (answering 10349 "Order TIF was set to DAY based on order
+# preset"). The protobuf protocol ib_async 3 speaks leaves an empty field off
+# the wire and TWS REJECTS the order: 10052 "Invalid time in force:Empty"
+# (found live 2026-12-08: `mmr sell`, and every other order built without a
+# TIF). So the default is stated, with the value the preset used to supply.
+DEFAULT_TIF = 'DAY'
+
+
+def ensure_tif(order: Order) -> bool:
+    """Give ``order`` the default time in force if it has none. Returns
+    True when it had to (see ``DEFAULT_TIF``)."""
+    if str(getattr(order, 'tif', '') or '').strip():
+        return False
+    order.tif = DEFAULT_TIF
+    return True
+
+
 def set_order_number(order: Order, field: str, value: Any) -> None:
     """Assign a quantity or price to an existing ``Order``.
 
@@ -290,19 +309,32 @@ def listing_lookup(contract: Any) -> Contract:
 
 
 def is_inventory_listing_route(contract: Any) -> bool:
-    """True for the shape IBKR gives a position or portfolio contract of a US
-    stock: the LISTING exchange in ``exchange`` and an empty
-    ``primaryExchange``.
+    """True for a US stock whose ROUTE is its listing exchange: ``exchange``
+    names a US listing venue and ``primaryExchange`` is empty or the same.
 
     An order placed on that shape goes to the listing exchange DIRECTLY: no
-    SMART routing, no overnight venue, IBKR's direct-routing fee, and a
+    SMART routing, no overnight venue (NYSE itself does not trade overnight;
+    NYSE-listed names do, through SMART), IBKR's direct-routing fee, and a
     precautionary-settings refusal (10311) unless the account bypasses it.
-    ``ib.positions()`` has always had this shape; ``ib.portfolio()`` had
-    ``exchange=''`` / ``primaryExchange=<listing>`` in ib_async 2 and has this
-    shape in 3 (measured against Gateway 10.53, 2026-12-08).
+    Two things produce it, and neither is a caller choosing a venue:
+
+    * a broker inventory record. ``ib.positions()`` has always reported
+      ``exchange=<listing>, primaryExchange=''``; ``ib.portfolio()`` reported
+      ``exchange='', primaryExchange=<listing>`` under ib_async 2 and reports
+      the positions shape under 3 (measured against Gateway 10.53,
+      2026-12-08);
+    * a stored universe row for the "home" listing. Contract details asked
+      for with the listing exchange answer ``exchange=<listing>,
+      primaryExchange=<listing>``, and the SDK's resolver prefers that row.
+      Found live 2026-12-08: ``mmr sell AIG`` went out as NYSE / NYSE.
+
+    MMR has no feature that routes a US stock to one exchange on purpose
+    (``--exchange`` is a resolution hint), so both are routed through SMART
+    with the listing named in ``primaryExchange``. A contract whose two
+    fields name DIFFERENT venues is left alone: that is not this shape.
     """
     exchange = str(getattr(contract, 'exchange', '') or '').strip().upper()
-    primary = str(getattr(contract, 'primaryExchange', '') or '').strip()
+    primary = str(getattr(contract, 'primaryExchange', '') or '').strip().upper()
     sec_type = str(getattr(contract, 'secType', '') or '').strip().upper()
-    return (bool(exchange) and not primary and sec_type in ('STK', 'ETF')
+    return (bool(exchange) and primary in ('', exchange) and sec_type in ('STK', 'ETF')
             and exchange in US_LISTING_VENUES)
