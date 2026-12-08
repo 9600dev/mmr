@@ -237,7 +237,9 @@ async def test_cancelling_one_ping_does_not_cancel_another_callers_native_future
         with pytest.raises(asyncio.CancelledError):
             await tasks[0]
         assert not tasks[1].done()
-        assert not ib.wrapper._futures['currentTime'].cancelled()
+        # the shared native request is still in flight for the other caller
+        from ib_async._requests import SingletonKey
+        assert ib.wrapper.requests.get(SingletonKey('currentTime')) is not None
         assert requests == ['currentTime']
         ib.wrapper.currentTime(1_800_000_000)
         assert (await tasks[1])['ok'] is True

@@ -4,8 +4,8 @@ Field incident 2026-11-05: ib_async treated 10349 as a rejection and marked the
 order Cancelled locally; the CLI reported `status: Cancelled` for a SELL that
 filled. trader.listeners.ib_informational reclassifies it.
 """
-from ib_async import IB, Stock
-from ib_async.order import MarketOrder, OrderStatus, Trade
+from ib_async import IB, MarketOrder, Stock
+from ib_async.order import OrderStatus, Trade
 
 from trader.listeners import ib_informational
 

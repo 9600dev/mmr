@@ -15,6 +15,7 @@ if PROJECT_ROOT not in sys.path:
 from trader.tools.idea_scanner import (
     IBIdeaScanner,
     IdeaScanner,
+    IdeaScannerError,
     PRESETS,
     PRESET_SCAN_CODES,
     ScanFilter,
@@ -1347,19 +1348,22 @@ class TestIBIdeaScannerFundamentals:
         rpc_mock.get_history_bars.return_value = history
         return rpc_mock
 
-    def test_fundamentals_enriches_columns(self, mock_rpc):
+    def test_fundamentals_are_refused_loudly(self, mock_rpc):
+        # IBKR removed fundamental data from the TWS API (ib_async 3 has no
+        # request for it). The scan used to enrich from IB's ReportSnapshot;
+        # asked for it now, it says so up front and asks IB for nothing —
+        # a frame with the columns quietly missing would read as "no
+        # fundamentals for these companies".
         rpc_mock = self._setup_basic_scan(mock_rpc)
-        rpc_mock.get_fundamental_data.return_value = _SAMPLE_REPORT_SNAPSHOT
 
         scanner = IBIdeaScanner(mock_rpc)
-        df = scanner.scan(preset='momentum', location='STK.AU.ASX',
-                          fundamentals=True,
-                          custom_filters={'min_price': 1.0, 'min_volume': 0,
-                                          'min_change_pct': None})
-        assert not df.empty
-        assert 'pe_ratio' in df.columns
-        assert 'roe' in df.columns
-        assert df.iloc[0]['pe_ratio'] == 18.50
+        with pytest.raises(IdeaScannerError, match='fundamentals are not available on the IB path'):
+            scanner.scan(preset='momentum', location='STK.AU.ASX',
+                         fundamentals=True,
+                         custom_filters={'min_price': 1.0, 'min_volume': 0,
+                                         'min_change_pct': None})
+        rpc_mock.scanner_data.assert_not_called()
+        rpc_mock.get_snapshots_batch.assert_not_called()
 
     def test_no_fundamentals_by_default(self, mock_rpc):
         rpc_mock = self._setup_basic_scan(mock_rpc)
@@ -1369,18 +1373,6 @@ class TestIBIdeaScannerFundamentals:
                           custom_filters={'min_price': 1.0, 'min_volume': 0,
                                           'min_change_pct': None})
         assert 'pe_ratio' not in df.columns
-
-    def test_fundamentals_failure_graceful(self, mock_rpc):
-        rpc_mock = self._setup_basic_scan(mock_rpc)
-        rpc_mock.get_fundamental_data.side_effect = Exception('No data')
-
-        scanner = IBIdeaScanner(mock_rpc)
-        df = scanner.scan(preset='momentum', location='STK.AU.ASX',
-                          fundamentals=True,
-                          custom_filters={'min_price': 1.0, 'min_volume': 0,
-                                          'min_change_pct': None})
-        # Should still return results, just without fundamentals columns
-        assert not df.empty
 
 
 class TestIBIdeaScannerNews:
@@ -1458,22 +1450,22 @@ class TestIBIdeaScannerNews:
                                           'min_change_pct': None})
         assert not df.empty
 
-    def test_fundamentals_and_news_together(self, mock_rpc):
+    def test_fundamentals_with_news_is_still_refused(self, mock_rpc):
+        # News alone works on this path (above); asking for fundamentals as
+        # well is refused whole rather than answered in part.
         rpc_mock = self._setup_basic_scan(mock_rpc)
-        rpc_mock.get_fundamental_data.return_value = _SAMPLE_REPORT_SNAPSHOT
         rpc_mock.get_news_headlines.return_value = [
             {'time': '2026-03-11 10:00:00', 'provider': 'BZ',
              'articleId': 'art123', 'headline': 'BHP beats estimates'},
         ]
 
         scanner = IBIdeaScanner(mock_rpc)
-        df = scanner.scan(preset='momentum', location='STK.AU.ASX',
-                          fundamentals=True, news=True,
-                          custom_filters={'min_price': 1.0, 'min_volume': 0,
-                                          'min_change_pct': None})
-        assert not df.empty
-        assert 'pe_ratio' in df.columns
-        assert 'headline' in df.columns
+        with pytest.raises(IdeaScannerError, match='fundamentals are not available on the IB path'):
+            scanner.scan(preset='momentum', location='STK.AU.ASX',
+                         fundamentals=True, news=True,
+                         custom_filters={'min_price': 1.0, 'min_volume': 0,
+                                         'min_change_pct': None})
+        rpc_mock.get_news_headlines.assert_not_called()
 
 
 class TestIBIdeaScannerTickersPath:
@@ -1630,8 +1622,9 @@ class TestIBIdeaScannerTickersPath:
         assert not df.empty
         assert df.iloc[0]['ticker'] == 'CBA'
 
-    def test_tickers_with_fundamentals_and_news(self, mock_rpc):
-        """Tickers path should work with fundamentals and news enrichment."""
+    def test_tickers_with_news(self, mock_rpc):
+        """Tickers path should work with news enrichment (IB serves no
+        fundamentals any more; see TestIBIdeaScannerFundamentals)."""
         rpc_mock = MagicMock()
         mock_rpc.rpc.return_value = rpc_mock
         rpc_mock.resolve_contract.return_value = [
@@ -1641,7 +1634,6 @@ class TestIBIdeaScannerTickersPath:
             _make_ib_snapshot('BHP', conId=100, last=45.0, volume=1_000_000),
         ]
         rpc_mock.get_history_bars.return_value = _make_history_bars(base_price=40.0, num_bars=20)
-        rpc_mock.get_fundamental_data.return_value = _SAMPLE_REPORT_SNAPSHOT
         rpc_mock.get_news_headlines.return_value = [
             {'time': '2026-03-11 10:00:00', 'provider': 'BZ',
              'articleId': 'art123', 'headline': 'BHP record profits'},
@@ -1651,12 +1643,12 @@ class TestIBIdeaScannerTickersPath:
         df = scanner.scan(
             preset='momentum', location='STK.AU.ASX',
             tickers=['BHP'],
-            fundamentals=True, news=True,
+            news=True,
             custom_filters={'min_price': 1.0, 'min_volume': 0, 'min_change_pct': None},
         )
         assert not df.empty
-        assert 'pe_ratio' in df.columns
         assert 'headline' in df.columns
+        assert 'pe_ratio' not in df.columns
 
     @patch('trader.trading.trading_filter.TradingFilter.load')
     def test_location_without_exchange_suffix(self, mock_tf_load, mock_rpc):

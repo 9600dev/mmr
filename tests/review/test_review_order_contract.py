@@ -20,6 +20,18 @@ import pytest
 import reactivex as rx
 from ib_async import Option, OrderState, OrderStatus, Position, Stock, Trade
 
+
+def _submitted(order) -> OrderStatus:
+    """The status IB reports for an order it has just accepted.
+
+    As ib_async 3 delivers it: `filled` and `remaining` are Decimals (IB's
+    orderStatus message always carries both). ib_async 2 defaulted `filled` to
+    0.0, which these fakes used to rely on; 3 defaults it to None.
+    """
+    from decimal import Decimal
+    return OrderStatus(orderId=order.orderId, status='Submitted',
+                       filled=Decimal(0), remaining=order.totalQuantity)
+
 from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.common.reactivex import EventSubject, SuccessFail
 from trader.listeners.ibreactive import IBAIORx
@@ -108,9 +120,7 @@ def _trader(held=0, gate_enabled=True, portfolio_value=100_000):
 
     async def place(contract, order):
         order.orderId = len(trader.placed) + 1
-        trade = Trade(contract, order, OrderStatus(
-            orderId=order.orderId, status='Submitted',
-            remaining=order.totalQuantity))
+        trade = Trade(contract, order, _submitted(order))
         trader.placed.append(trade)
         trader.order_tracker.on_trade(trade)
         return rx.of(trade)
@@ -193,7 +203,7 @@ async def test_working_exit_orders_cannot_exceed_held_quantity_ungated():
     for trade in trader.placed:
         if trade.orderStatus.status in terminal:
             continue
-        remaining = trade.orderStatus.remaining
+        remaining = float(trade.orderStatus.remaining)
         group = trade.order.ocaGroup
         if group and trade.order.ocaType in (1, 2):
             oca_quantities[group] = max(oca_quantities.get(group, 0), remaining)
@@ -276,9 +286,7 @@ async def test_order_placement_disposes_its_temporary_subscription(path):
 
     def place(contract, order):
         order.orderId = len(trader.placed) + 1
-        trade = Trade(contract, order, OrderStatus(
-            orderId=order.orderId, status='Submitted',
-            remaining=order.totalQuantity))
+        trade = Trade(contract, order, _submitted(order))
         trader.placed.append(trade)
         trader.order_tracker.on_trade(trade)
         return trade
@@ -421,8 +429,7 @@ def _coordinated_trader(tmp_path, held=100):
             modified_at_broker[order.orderId] = copy.copy(order)
             trader.order_tracker.on_trade(old)
             return rx.of(old)
-        trade = Trade(contract, order, OrderStatus(orderId=order.orderId, status='Submitted',
-                                                  remaining=order.totalQuantity))
+        trade = Trade(contract, order, _submitted(order))
         trader.placed.append(trade)
         trader.order_tracker.on_trade(trade)
         return rx.of(trade)
@@ -537,7 +544,7 @@ async def test_concurrent_reductions_share_one_account_reservation(tmp_path):
         for _ in range(2)])
     assert all(r.is_success() for r in results)
     active = trader.client.ib.openTrades()
-    assert sum(t.orderStatus.remaining for t in active) <= trader.inventory
+    assert sum(float(t.orderStatus.remaining) for t in active) <= trader.inventory
 
 
 @pytest.mark.asyncio

@@ -1,8 +1,7 @@
 from ib_async.contract import Contract
 from ib_async.objects import PnL, PnLSingle, PortfolioItem, Position
-from ib_async.order import LimitOrder, MarketOrder, Order, StopLimitOrder, StopOrder, Trade
+from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
-from ib_async.util import UNSET_DOUBLE
 from reactivex import pipe
 from reactivex.abc import DisposableBase, ObserverBase
 from reactivex.disposable import Disposable
@@ -14,6 +13,10 @@ from trader.common.contract_sink import ContractSink
 from trader.common.dataclass_cache import DataClassCache, DataClassEvent, UpdateEvent
 from trader.common.exceptions import trader_exception, TraderConnectionException, TraderException
 from trader.common.helpers import ListHelper
+from trader.common.ib_compat import (
+    UNSET_DOUBLE, forget_unanswered, is_inventory_listing_route, listing_lookup, new_limit_order,
+    new_market_order, new_order, new_stop_order, new_ticker, num, set_order_number,
+)
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
 from trader.common.reactivex import AnonymousObserver, SuccessFail
 
@@ -1291,8 +1294,12 @@ class Trader():
                 # persisted across sessions. Either way, nothing to do.
                 return
 
-            # Genuinely new — go fetch contract details and persist.
-            contract = portfolio_item.contract
+            # Genuinely new — go fetch contract details and persist. Asked
+            # by conId alone: the portfolio contract names its listing
+            # exchange as the route under ib_async 3, and a details request on
+            # that shape returns the direct listing, not the SMART definition
+            # every reader of this universe expects (see listing_lookup).
+            contract = listing_lookup(portfolio_item.contract)
             try:
                 contract_details = await self.client.get_contract_details_async(contract)
             except Exception as ex:
@@ -1319,7 +1326,7 @@ class Trader():
             universe.security_definitions,
             lambda definition: definition.conId == portfolio_item.contract.conId
         ):
-            contract = portfolio_item.contract
+            contract = listing_lookup(portfolio_item.contract)   # see the async path
             contract_details = self.client.get_contract_details(contract)
             if contract_details and len(contract_details) >= 1:
                 universe.security_definitions.append(
@@ -1394,6 +1401,17 @@ class Trader():
             # ty narrows a list/tuple element to `object`; the runtime type is
             # ib_async OrderState (duck-typed .numeric/.warningText below).
             order_state = cast(Any, order_state[0])
+        # ib_async 3 answers a preview the broker REFUSED (201 "margin
+        # calculation is not supported for this contract", 321 validation, ...)
+        # with an OrderState that carries the refusal and no margin facts.
+        # Raise it by name: the caller refuses the open either way (missing
+        # margins fail closed), but "the broker refused the preview: <why>" is
+        # the reason the operator can act on.
+        if getattr(order_state, 'whatIfRefused', False) is True:
+            raise ValueError(
+                f'whatIfOrder was refused by the broker: '
+                f'{getattr(order_state, "whatIfErrorCode", "?")} '
+                f'{getattr(order_state, "whatIfErrorString", "")}'.strip())
         numeric = order_state.numeric(2)
         return {
             'initMarginBefore': numeric.initMarginBefore,
@@ -1405,7 +1423,10 @@ class Trader():
             'initMarginAfter': numeric.initMarginAfter,
             'maintMarginAfter': numeric.maintMarginAfter,
             'equityWithLoanAfter': numeric.equityWithLoanAfter,
-            'commission': numeric.commission,
+            # ib_async 3 names the field for what IBKR sends: commission plus
+            # exchange and regulatory fees. The key stays `commission` for
+            # every reader of this dict.
+            'commission': numeric.commissionAndFees,
             'warningText': order_state.warningText,
         }
 
@@ -2180,7 +2201,7 @@ class Trader():
             open_result = SuccessFail.fail(error='opening exposure requires an approved proposal matching this exact order')
 
         reduction = {'status': 'SUBMITTED',
-                     'quantity': sum(float(t.order.totalQuantity) for t in reduce_result.obj or []),
+                     'quantity': sum(num(t.order.totalQuantity) for t in reduce_result.obj or []),
                      'order_ids': [t.order.orderId for t in reduce_result.obj or []]}
         if not open_result.is_success():
             logging.warning(
@@ -2842,7 +2863,7 @@ class Trader():
         rows.append(dict(intent_id=intent_id, client_id=key[1], order_id=key[2],
                          account=self.ib_account, conid=contract.conId if contract is not None else None,
                          action=order.action if contract is not None else None,
-                         quantity=float(order.totalQuantity) if contract is not None else None,
+                         quantity=num(order.totalQuantity) if contract is not None else None,
                          is_exit=int(is_exit) if contract is not None else None,
                          broker_reference=broker_reference if contract is not None else None,
                          settled=0, leg_count=0, reserved_at=time.time(), created_at=None,
@@ -2905,7 +2926,7 @@ class Trader():
             order.orderId = allocated_id
         journal = _CURRENT_JOURNAL.get() or await asyncio.to_thread(self.server_order_journal)
         metadata = (dict(conid=contract.conId, action=order.action,
-                         quantity=float(order.totalQuantity), is_exit=is_exit,
+                         quantity=num(order.totalQuantity), is_exit=is_exit,
                          broker_reference=broker_reference) if contract is not None else {})
         try:
             await asyncio.to_thread(journal.reserve_order, intent_id, order.orderId, self.trading_runtime_ib_client_id, **metadata)
@@ -3211,7 +3232,10 @@ class Trader():
                 'retry_safe': bool(prior and prior['status'] == 'RETRYABLE' and not prior['orders']),
                 'intent_outcome': prior.get('outcome') if prior else None,
                 'journal_healthy': journal_healthy, 'execution_receipts_available': receipts_available,
-                'positions': [{'conId': p.contract.conId, 'position': p.position, 'avgCost': p.avgCost,
+                # Floats: this dict crosses RPC to the executor, and ib_async 3
+                # holds a position's size and cost as Decimal.
+                'positions': [{'conId': p.contract.conId, 'position': num(p.position),
+                               'avgCost': num(p.avgCost),
                                'account': p.account, 'contract': p.contract} for p in positions],
                 'executions': receipts}
 
@@ -3275,10 +3299,10 @@ class Trader():
 
         def _build_entry(**common) -> Order:
             if spec.order_type == 'MARKET':
-                return MarketOrder(**common)
+                return new_market_order(**common)
             else:
                 # spec.validate() (above) guarantees limit_price is non-None for LIMIT orders; ib_async stub-types lmtPrice as int|float.
-                return LimitOrder(lmtPrice=spec.limit_price, **common)  # ty: ignore[invalid-argument-type]
+                return new_limit_order(lmtPrice=spec.limit_price, **common)
 
         # STRUCTURAL SANITY, BEFORE ANY BROKER INTERACTION.
         #
@@ -3554,11 +3578,11 @@ class Trader():
                 parent_id = entry_trade.order.orderId
 
                 # Take-profit
-                tp = LimitOrder(
+                tp = new_limit_order(
                     action=reverse_action,
                     totalQuantity=quantity,
                     # spec.validate() guarantees take_profit_price is non-None for BRACKET exits; ib_async stub-types lmtPrice as int|float.
-                    lmtPrice=spec.take_profit_price,  # ty: ignore[invalid-argument-type]
+                    lmtPrice=spec.take_profit_price,
                     parentId=parent_id,
                     transmit=False,
                     account=self.ib_account,
@@ -3579,11 +3603,11 @@ class Trader():
                 trades.append(tp_trade)
 
                 # Stop-loss (transmit=True triggers the whole bracket)
-                sl = StopOrder(
+                sl = new_stop_order(
                     action=reverse_action,
                     totalQuantity=quantity,
                     # spec.validate() guarantees stop_loss_price is non-None for BRACKET exits; ib_async stub-types stopPrice as int|float.
-                    stopPrice=spec.stop_loss_price,  # ty: ignore[invalid-argument-type]
+                    stopPrice=spec.stop_loss_price,
                     parentId=parent_id,
                     transmit=True,
                     account=self.ib_account,
@@ -3616,7 +3640,7 @@ class Trader():
                 trades.append(entry_trade)
                 parent_id = entry_trade.order.orderId
 
-                trail = Order(
+                trail = new_order(
                     orderType='TRAIL',
                     action=reverse_action,
                     totalQuantity=quantity,
@@ -3628,9 +3652,9 @@ class Trader():
                     outsideRth=spec.outside_rth,
                 )
                 if spec.trailing_stop_percent:
-                    trail.trailingPercent = spec.trailing_stop_percent
+                    set_order_number(trail, 'trailingPercent', spec.trailing_stop_percent)
                 elif spec.trailing_stop_amount:
-                    trail.auxPrice = spec.trailing_stop_amount
+                    set_order_number(trail, 'auxPrice', spec.trailing_stop_amount)
 
                 trail_trade = await _place_and_wait(contract, trail, leg_is_exit=True)
                 if trail_trade is None:
@@ -3658,11 +3682,11 @@ class Trader():
                 trades.append(entry_trade)
                 parent_id = entry_trade.order.orderId
 
-                sl = StopOrder(
+                sl = new_stop_order(
                     action=reverse_action,
                     totalQuantity=quantity,
                     # spec.validate() guarantees stop_loss_price is non-None for STOP_LOSS exits; ib_async stub-types stopPrice as int|float.
-                    stopPrice=spec.stop_loss_price,  # ty: ignore[invalid-argument-type]
+                    stopPrice=spec.stop_loss_price,
                     parentId=parent_id,
                     transmit=True,
                     account=self.ib_account,
@@ -3801,7 +3825,7 @@ class Trader():
                 'No orders changed. Cancel or replace the protection explicitly (cancel / protect), '
                 'or use close'))
 
-        order = MarketOrder(action, trim_qty, account=self.ib_account, transmit=True)
+        order = new_market_order(action, trim_qty, account=self.ib_account, transmit=True)
         observable = await self.executioner.subscribe_place_order_direct(
             mint_approved_order(contract, order, is_exit=True,
                                 exit_reason=ExitReason.POSITION_CLASSIFIED))
@@ -3870,7 +3894,7 @@ class Trader():
                         f'leg must not exceed the position it protects'))
 
             if order_type == 'STP':
-                order = StopOrder(
+                order = new_stop_order(
                     action=action,
                     totalQuantity=quantity,
                     stopPrice=aux_price,
@@ -3880,7 +3904,7 @@ class Trader():
                     transmit=True,
                 )
             elif order_type == 'TRAIL':
-                order = Order(
+                order = new_order(
                     orderType='TRAIL',
                     action=action,
                     totalQuantity=quantity,
@@ -3890,11 +3914,11 @@ class Trader():
                     transmit=True,
                 )
                 if trailing_percent:
-                    order.trailingPercent = trailing_percent
+                    set_order_number(order, 'trailingPercent', trailing_percent)
                 elif aux_price:
-                    order.auxPrice = aux_price
+                    set_order_number(order, 'auxPrice', aux_price)
             elif order_type == 'LMT':
-                order = LimitOrder(
+                order = new_limit_order(
                     action=action,
                     totalQuantity=quantity,
                     lmtPrice=limit_price,
@@ -4025,7 +4049,7 @@ class Trader():
                 # reference; the current intent stamps its own on reservation.
                 clone.orderRef = split_order_reference(getattr(d_order, 'orderRef', ''))[0]
                 if remaining and remaining > 0:
-                    clone.totalQuantity = remaining
+                    set_order_number(clone, 'totalQuantity', remaining)
                 obs = await self.executioner.subscribe_place_order_direct(
                     mint_approved_order(d_contract, clone, is_exit=True,
                                         exit_reason=ExitReason.VALIDATED_STANDALONE))
@@ -4107,7 +4131,7 @@ class Trader():
             logging.warning(
                 'no market-data snapshot for %s (%s); placing the quantity-specified '
                 '%s without one', contract.symbol, ex, action)
-            latest_tick = Ticker(contract=contract)
+            latest_tick = new_ticker(contract)
 
         if quantity is None and equity_amount is not None:
             base_per_local = self.convert_notional(1.0, contract.currency)
@@ -4145,7 +4169,7 @@ class Trader():
                 continue
             if math.isfinite(price) and price > 0:
                 position_value_hint = abs(
-                    float(contract_order.order.totalQuantity)) * price * multiplier
+                    num(contract_order.order.totalQuantity)) * price * multiplier
                 break
 
         # FLIP SPLITTING on the direct path too. This is the path the
@@ -4154,7 +4178,7 @@ class Trader():
         # for an oversized close to be typed by accident. Same contract as
         # place_expressive_order: reduction first and unrefusable, remainder
         # gated as the new exposure it is.
-        final_qty = float(contract_order.order.totalQuantity or 0)
+        final_qty = num(contract_order.order.totalQuantity, 0.0)
         plan = self.split_for_order(contract, str(action), final_qty)
         if plan.is_flip:
             logging.warning(
@@ -4176,7 +4200,7 @@ class Trader():
             except Exception as ex:
                 return rx.throw(ex)
             outcome = {
-                'reduction': {'status': 'SUBMITTED', 'quantity': float(reduction.order.totalQuantity),
+                'reduction': {'status': 'SUBMITTED', 'quantity': num(reduction.order.totalQuantity),
                               'order_ids': [reduction.order.orderId]},
                 'opening': {'status': 'REJECTED', 'quantity': plan.open_qty,
                             'error': 'opening exposure requires an approved proposal'},
@@ -4195,7 +4219,7 @@ class Trader():
                         force_open=True,
                     )
                     opening = await open_obs.pipe(ops.take(1))
-                    outcome['opening'] = {'status': 'SUBMITTED', 'quantity': float(opening.order.totalQuantity),
+                    outcome['opening'] = {'status': 'SUBMITTED', 'quantity': num(opening.order.totalQuantity),
                                           'order_ids': [opening.order.orderId]}
                 except Exception as ex:
                     outcome['opening'] = {'status': 'UNKNOWN' if 'UNKNOWN' in str(ex) else 'REJECTED',
@@ -4258,9 +4282,6 @@ class Trader():
 
     async def get_history_bars(self, contract, duration: str = '60 D', bar_size: str = '1 day') -> list[dict]:
         return await self.client.get_history_bars(contract, duration, bar_size)
-
-    async def get_fundamental_data(self, contract, report_type: str = 'ReportSnapshot') -> str:
-        return await self.client.get_fundamental_data(contract, report_type)
 
     async def get_market_depth(self, contract, num_rows: int = 5, is_smart_depth: bool = False) -> dict:
         return await self.client.get_market_depth(contract, num_rows=num_rows, is_smart_depth=is_smart_depth)
@@ -4401,8 +4422,9 @@ class Trader():
         ib = self.client.ib
         pending = getattr(self, '_ib_ping_request', None)
         if pending is None or pending[0] is not ib or pending[1].done():
-            # ib_async uses one fixed 'currentTime' future per IB instance.
-            # Concurrent requests overwrite it and strand an earlier caller.
+            # One probe at a time per IB instance, shared by every caller.
+            # (ib_async 2 kept one 'currentTime' future and a second request
+            # stranded the first caller; ib_async 3 shares it natively.)
             # RPC handlers share this loop; publish the task before yielding.
             async def request():
                 async def round_trip():
@@ -4424,6 +4446,14 @@ class Trader():
                     if self.client.ib is not ib:
                         raise ConnectionError('IB connection replaced during ping')
                     return {'ok': True, 'ib_server_time': str(server_time)}
+                except asyncio.TimeoutError as ex:
+                    # Withdraw the unanswered request. ib_async 3 would
+                    # otherwise discard the reply to the NEXT ping as this
+                    # one's, and one lost reply would read as a dead link on
+                    # every later probe (see ib_compat.forget_unanswered). Any
+                    # reply that arrives is what this probe is asking for.
+                    forget_unanswered(ib, 'currentTime')
+                    return {'ok': False, 'error': '{}: {}'.format(type(ex).__name__, ex)}
                 except Exception as ex:
                     return {'ok': False, 'error': '{}: {}'.format(type(ex).__name__, ex)}
                 finally:
@@ -4529,7 +4559,9 @@ class Trader():
     def _get_portfolio_summary_sync(self) -> List[PortfolioSummary]:
         def find_pnl_or_nan(account: str, contract: Contract) -> float:
             if str((account, contract.conId)) in self.pnl.cache:
-                return self.pnl.cache[str((account, contract.conId))].dailyPnL
+                # ib_async 3 leaves a P&L field IBKR did not compute as None
+                # (2.x: NaN); every reader of dailyPNL expects a float.
+                return num(self.pnl.cache[str((account, contract.conId))].dailyPnL)
             else:
                 return float('nan')
 
@@ -4559,31 +4591,52 @@ class Trader():
 
         summary: List[PortfolioSummary] = []
         for portfolio_item in portfolio_items:
+            # PortfolioSummary is MMR's own float record and what crosses RPC
+            # to every reader of the book; ib_async 3 holds these as Decimal.
             summary.append(PortfolioSummary(
                 contract=portfolio_item.contract,
-                position=portfolio_item.position,
-                marketValue=portfolio_item.marketValue,
-                averageCost=portfolio_item.averageCost,
-                unrealizedPNL=portfolio_item.unrealizedPNL,
-                realizedPNL=portfolio_item.realizedPNL,
+                position=num(portfolio_item.position),
+                marketValue=num(portfolio_item.marketValue),
+                averageCost=num(portfolio_item.averageCost),
+                unrealizedPNL=num(portfolio_item.unrealizedPNL),
+                realizedPNL=num(portfolio_item.realizedPNL),
                 account=portfolio_item.account,
-                marketPrice=portfolio_item.marketPrice,
+                marketPrice=num(portfolio_item.marketPrice),
                 dailyPNL=find_pnl_or_nan(portfolio_item.account, portfolio_item.contract)
             ))
         return summary
 
     @staticmethod
     def routable_contract(contract: Contract) -> Contract:
-        """An order-routable copy of a broker position record.
+        """An order-routable copy of a broker inventory record.
 
-        ``ib.positions()`` reports contracts with ``exchange=''``; IB rejects
-        ``placeOrder`` on that shape with error 321 ("Please enter exchange").
-        Every client-originated path normalises through ``sdk._to_contract``;
-        the server-side emergency reduction placed the raw record and failed
-        at the broker on every retry. The conId is kept exactly; only the
-        routing venue is supplied, and only when the record has none.
+        IB reports a held contract in shapes that are not how an order should
+        be routed, and which shape depends on the message and the ib_async
+        version (measured against Gateway 10.53, 2026-12-08):
+
+        * ``exchange=''`` with the listing in ``primaryExchange`` — a
+          portfolio contract under ib_async 2. IB rejects ``placeOrder`` on it
+          with error 321 ("Please enter exchange"); the server-side emergency
+          reduction once placed the raw record and failed on every retry.
+        * the LISTING exchange in ``exchange`` and an empty
+          ``primaryExchange`` — every ``ib.positions()`` contract, and every
+          portfolio contract under ib_async 3. IB accepts an order on it and
+          sends it to that exchange DIRECTLY: no SMART routing, no overnight
+          venue, direct-routing fees, and a precautionary-settings refusal
+          (10311) unless the account bypasses it. For a US stock the route is
+          SMART with the listing named in ``primaryExchange``.
+
+        The conId is kept exactly; only the routing venue changes. A contract
+        that already names a route and its listing is returned as a copy,
+        unchanged. A non-US listing exchange in ``exchange`` is left alone:
+        the listing venue is always a valid direct route there, and SMART is
+        a per-listing capability.
         """
         routed = copy.copy(contract)
+        if is_inventory_listing_route(routed):
+            routed.primaryExchange = str(routed.exchange).strip()
+            routed.exchange = 'SMART'
+            return routed
         if (routed.exchange or '').strip():
             return routed
         sec_type = (routed.secType or '').upper()
@@ -4778,8 +4831,8 @@ class Trader():
                     {
                         'symbol': it.contract.symbol,
                         'secType': it.contract.secType,
-                        'position': it.position,
-                        'marketValue': it.marketValue,
+                        'position': num(it.position),
+                        'marketValue': num(it.marketValue),
                         'account': it.account,
                     }
                     for it in items[:5]
@@ -4806,8 +4859,8 @@ class Trader():
     def start_load_test(self):
         async def _load_test_helper():
             amd = Contract(symbol='AMD', conId=4391, exchange='SMART', primaryExchange='NASDAQ', currency='USD')
-            ticker = Ticker(
-                contract=amd,
+            ticker = new_ticker(
+                amd,
                 time=dt.datetime.now(),
                 bid=87.05,
                 ask=87.06,

@@ -1,20 +1,15 @@
 """The physical order ID on the native wire must be reserved beforehand."""
 
 import asyncio
-import struct
 
 import pytest
 from ib_async import IB, Stock, StopOrder
 
+from ib3_harness import make_ready, order_ids_sent
 from trader.common.reactivex import EventSubject
 from trader.data.server_order_journal import ServerOrderJournal
 from trader.listeners.ibreactive import IBAIORx
 from trader.trading.trading_runtime import Trader, _CURRENT_INTENT, _CURRENT_JOURNAL
-
-
-def _incoming(*fields):
-    payload = "\0".join(str(field) for field in fields).encode() + b"\0"
-    return struct.pack(">I", len(payload)) + payload
 
 
 @pytest.mark.asyncio
@@ -23,15 +18,9 @@ async def test_native_wire_identity_matches_the_preexisting_reservation(
     tmp_path, monkeypatch, next_valid_id,
 ):
     native = IB()
-    outgoing = []
     # Replace only transport output. Native framing, readiness, ID allocation,
     # IB.placeOrder and the IBAIORx submission adapter remain real.
-    monkeypatch.setattr(native.client.conn, "sendMsg", outgoing.append)
-    native.client.clientId = 7
-    native.wrapper.clientId = 7
-    native.client._onSocketHasData(_incoming(native.client.MaxClientVersion, "20260909 22:00:00"))
-    native.client._onSocketHasData(_incoming(9, 1, next_valid_id))
-    native.client._onSocketHasData(_incoming(15, 1, "DU_FAKE,"))
+    outgoing = make_ready(native, client_id=7, next_valid_id=next_valid_id, account="DU_FAKE")
     assert native.client.isReady()
     assert native.client._reqIdSeq == next_valid_id
 
@@ -61,10 +50,7 @@ async def test_native_wire_identity_matches_the_preexisting_reservation(
         reserved, = before_send["orders"]
         observable = await adapter.subscribe_place_order(contract, order)
         trade = await asyncio.wait_for(observable, timeout=1.0)
-        order_packets = [packet[4:].split(b"\0") for packet in outgoing
-                         if packet[4:].split(b"\0", 1)[0] == b"3"]
-        wire, = order_packets
-        wire_id = int(wire[1])
+        wire_id, = order_ids_sent(outgoing)
         assert reserved["orderId"] == wire_id == trade.order.orderId
         assert reserved["orderId"] > 0
         assert reserved["clientId"] == trade.order.clientId == 7

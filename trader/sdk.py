@@ -15,6 +15,7 @@ from ib_async.contract import Contract
 from ib_async.objects import PortfolioItem, Position
 from ib_async.order import Order, Trade
 from ib_async.ticker import Ticker
+from trader.common.ib_compat import num, num_or_none, reported
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
 from trader.data.listing_guard import vendor_ticker
@@ -938,6 +939,9 @@ class MMR:
                 account, contract, position, avg_cost = p[0], p[1], p[2], p[3]
             else:
                 account, contract, position, avg_cost = p.account, p.contract, p.position, p.avgCost
+            # ib_async 3 holds a position's size and cost as Decimal; every
+            # reader of this frame (tables, --json, the resize maths) is float.
+            position, avg_cost = num(position), num(avg_cost)
 
             con = self._extract_contract(contract)
             rows.append({
@@ -988,9 +992,9 @@ class MMR:
                     continue
                 t = tl[0]
                 sym = getattr(t.contract, 'symbol', '')
-                lmt = getattr(t.order, 'lmtPrice', 0) or 0
+                lmt = num(getattr(t.order, 'lmtPrice', None), 0.0)
                 if sym in by_symbol and t.orderStatus.status not in _terminal and lmt and lmt < 1e300:
-                    by_symbol[sym].append((t.order.action, float(lmt)))
+                    by_symbol[sym].append((t.order.action, lmt))
         except Exception as ex:
             logger.warning('own-order quote check skipped: %s', ex)
             return quotes
@@ -1028,9 +1032,10 @@ class MMR:
             t = tl[0]
             if t.orderStatus.status in _terminal or getattr(t.contract, 'symbol', '') != symbol:
                 continue
-            lmt = getattr(t.order, 'lmtPrice', 0) or 0
-            if lmt and lmt < 1e300:            # IB uses DBL_MAX for "unset"
-                out.append((t.order.action, float(lmt)))
+            # Unset is None in ib_async 3 (DBL_MAX in 2.x); both read 0 here.
+            lmt = num(getattr(t.order, 'lmtPrice', None), 0.0)
+            if lmt and lmt < 1e300:
+                out.append((t.order.action, lmt))
         return out
 
     def orders(self) -> pd.DataFrame:
@@ -1110,9 +1115,9 @@ class MMR:
                 own_by_sym: dict = {}
                 for tl in trades_raw.values():
                     _o = tl[0].order
-                    _l = _o.lmtPrice if _o.lmtPrice and _o.lmtPrice < 1e300 else 0
-                    if _l:
-                        own_by_sym.setdefault(tl[0].contract.symbol, []).append((_o.action, float(_l)))
+                    _l = num(_o.lmtPrice, 0.0)
+                    if _l and _l < 1e300:
+                        own_by_sym.setdefault(tl[0].contract.symbol, []).append((_o.action, _l))
                 # Match each quote to its order by conId. The server OMITS
                 # symbols whose snapshot failed, so pairing by list position
                 # shifted every later quote onto the wrong order: order AAA
@@ -1160,12 +1165,18 @@ class MMR:
             bid = snap.get('bid')
             ask = snap.get('ask')
             last = snap.get('last')
-            # Estimate order value from the best available price
-            # IB uses 1.7976931348623157e+308 as sentinel for "no price"
-            _lmt = o.lmtPrice if o.lmtPrice and o.lmtPrice < 1e300 else 0
-            _aux = o.auxPrice if o.auxPrice and o.auxPrice < 1e300 else 0
+            # Estimate order value from the best available price.
+            # ib_async 3 holds an order's numbers as Decimal | None (unset is
+            # None; 2.x used the 1.797e308 sentinel). Floats from here on: the
+            # value is divided by a float net liquidation and the frame is
+            # rendered as JSON.
+            _lmt = num_or_none(o.lmtPrice)
+            _aux = num_or_none(o.auxPrice)
+            _lmt = _lmt if _lmt and _lmt < 1e300 else 0
+            _aux = _aux if _aux and _aux < 1e300 else 0
+            _qty = num(o.totalQuantity, 0.0)
             price = _lmt or _aux or 0
-            order_value = price * (o.totalQuantity or 0) if price else None
+            order_value = price * _qty if price else None
             acct_pct = (order_value / net_liq * 100) if order_value and net_liq > 0 else None
 
             rows.append({
@@ -1174,15 +1185,17 @@ class MMR:
                 'name': name_cache.get(t.contract.symbol, ''),
                 'action': o.action,
                 'orderType': o.orderType,
-                'quantity': o.totalQuantity,
-                'lmtPrice': o.lmtPrice if o.lmtPrice and o.lmtPrice < 1e300 else None,
-                'auxPrice': o.auxPrice if o.auxPrice and o.auxPrice < 1e300 else None,
+                'quantity': _qty,
+                'lmtPrice': _lmt or None,
+                'auxPrice': _aux or None,
                 'orderValue': round(order_value, 2) if order_value else None,
                 'acctPct': round(acct_pct, 1) if acct_pct else None,
                 'status': t.orderStatus.status,
-                'filled': t.orderStatus.filled,
-                'remaining': t.orderStatus.remaining,
-                'avgFillPrice': t.orderStatus.avgFillPrice if t.orderStatus.avgFillPrice else None,
+                # None until TWS reports a status in ib_async 3; 0.0 is what
+                # 2.x showed for an order that has not filled.
+                'filled': reported(t.orderStatus.filled),
+                'remaining': reported(t.orderStatus.remaining),
+                'avgFillPrice': reported(t.orderStatus.avgFillPrice) or None,
                 'tif': o.tif,
                 'parentId': o.parentId if o.parentId else None,
                 'bid': bid,
@@ -1215,10 +1228,14 @@ class MMR:
                 'orderRef': str(getattr(t.order, 'orderRef', '') or ''),
                 'action': t.order.action,
                 'status': t.orderStatus.status,
-                'filled': t.orderStatus.filled,
+                # As reported: an invalid value (NaN, negative) is passed on
+                # for the reader to refuse, never tidied into a zero.
+                'filled': reported(t.orderStatus.filled),
                 'orderType': t.order.orderType,
-                'lmtPrice': t.order.lmtPrice,
-                'totalQuantity': t.order.totalQuantity,
+                # None for an order with no limit price (a market or stop
+                # order). ib_async 2 showed its 1.797e308 unset sentinel here.
+                'lmtPrice': num_or_none(t.order.lmtPrice),
+                'totalQuantity': num(t.order.totalQuantity, 0.0),
             })
 
         df = pd.DataFrame(rows)
@@ -1381,7 +1398,7 @@ class MMR:
             # order size; using it double-counts anything already filled and
             # oversizes the resulting position.
             st = getattr(tr, 'orderStatus', None)
-            total = float(tr.order.totalQuantity)
+            total = num(tr.order.totalQuantity, 0.0)
             try:
                 rem = getattr(st, 'remaining', None)
                 rem = float(rem) if rem is not None else None
@@ -1408,7 +1425,9 @@ class MMR:
         for tid, tlist in trades_raw.items():
             child = tlist[0]
             if child.order.parentId == order_id and child.order.orderType in ('STP', 'STP LMT'):
-                stop_price = child.order.auxPrice
+                # A float: it goes into an ExecutionSpec, which crosses RPC
+                # and is stored with the proposal.
+                stop_price = num_or_none(child.order.auxPrice)
                 break
 
         # Will the replacement be PLACEABLE? Decide before cancelling anything.
@@ -2929,15 +2948,19 @@ class MMR:
                     is_tp = order_type == 'LMT' and (o.parentId or 0) > 0
 
                     if is_protective and (is_stop_type or is_tp):
-                        aux = o.auxPrice if hasattr(o, 'auxPrice') and o.auxPrice and o.auxPrice < 1e300 else 0
-                        lmt = o.lmtPrice if hasattr(o, 'lmtPrice') and o.lmtPrice and o.lmtPrice < 1e300 else 0
-                        trail_pct = getattr(o, 'trailingPercent', 0) or 0
+                        # Unset is None in ib_async 3 (the 1.797e308 sentinel in
+                        # 2.x); both read 0 here.
+                        aux = num(getattr(o, 'auxPrice', None), 0.0)
+                        lmt = num(getattr(o, 'lmtPrice', None), 0.0)
+                        aux = aux if aux < 1e300 else 0.0
+                        lmt = lmt if lmt < 1e300 else 0.0
+                        trail_pct = num(getattr(o, 'trailingPercent', None), 0.0)
 
                         associated.append({
                             'orderId': o.orderId,
                             'orderType': order_type,
                             'action': order_action,
-                            'quantity': float(o.totalQuantity or 0),
+                            'quantity': num(o.totalQuantity, 0.0),
                             'auxPrice': float(aux),
                             'lmtPrice': float(lmt),
                             'trailingPercent': float(trail_pct),
@@ -2975,7 +2998,7 @@ class MMR:
                 contract, position = p.contract, p.position
             con = self._extract_contract(contract)
             if con.get('conId') == con_id:
-                return position or 0.0
+                return num(position, 0.0)
         return 0.0
 
     def _await_grown_position(self, con_id: int, target_abs_qty: float,

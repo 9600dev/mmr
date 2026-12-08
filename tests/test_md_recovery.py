@@ -181,11 +181,8 @@ class TestOnlyStreamsAreResubscribed:
         rx = _rx()
         calls = []
         stream = Contract(conId=1)
-        ticker = SimpleNamespace(contract=stream)
         rx._streaming_contracts[hash(stream)] = stream
-        rx.ib.ticker = lambda contract: ticker
-        active = type('Active', (), {'__contains__': lambda self, item: item is ticker})()
-        rx.ib.wrapper = SimpleNamespace(ticker2ReqId={'mktData': active})
+        rx._has_market_data_stream = lambda contract: True
         rx.ib.cancelMktData = lambda contract: calls.append(('cancel', contract.conId))
         rx.ib.reqMktData = lambda **kwargs: calls.append(('request', kwargs['contract'].conId))
         rx._resubscribe_market_data()
@@ -196,8 +193,109 @@ class TestOnlyStreamsAreResubscribed:
         calls = []
         stream = Contract(conId=1)
         rx._streaming_contracts[hash(stream)] = stream
-        rx.ib.ticker = lambda contract: None
+        rx._has_market_data_stream = lambda contract: False
         rx.ib.cancelMktData = lambda contract: calls.append('cancel')
         rx.ib.reqMktData = lambda **kwargs: calls.append('request')
         rx._resubscribe_market_data()
         assert calls == ['request']
+
+    def test_a_failed_cancel_is_a_warning_and_the_request_still_goes(self, caplog):
+        import logging
+        rx = _rx()
+        calls = []
+        stream = Contract(conId=1, symbol='AAA')
+        rx._streaming_contracts[hash(stream)] = stream
+
+        def unreadable(contract):
+            raise AttributeError('stream registry moved')
+
+        rx._has_market_data_stream = unreadable
+        rx.ib.reqMktData = lambda **kwargs: calls.append('request')
+        caplog.set_level(logging.DEBUG, logger='ibreactivex')
+        rx._resubscribe_market_data()
+        assert calls == ['request']
+        record, = [r for r in caplog.records if 'could not cancel the previous stream' in r.getMessage()]
+        # Not a debug line: a skipped cancel makes the re-request a no-op.
+        assert record.levelno == logging.WARNING
+
+
+class _WireRecorder:
+    """Replace only what ib_async's client would SEND. The stream registry,
+    the per-contract Ticker pool and the dedup of repeat requests stay real."""
+
+    def __init__(self, ib):
+        from ib3_harness import make_ready
+        make_ready(ib)          # API-ready, as after a connect; no socket
+        self.sent = []
+        ib.client.reqMktData = lambda req_id, contract, *args: self.sent.append(('reqMktData', req_id, contract.conId))
+        ib.client.cancelMktData = lambda req_id: self.sent.append(('cancelMktData', req_id))
+
+
+class TestRecoveryAgainstTheRealStreamRegistry:
+    """10197 leaves the stream registered at ib_async. ib_async 3 answers a
+    second reqMktData for an instrument that has a live stream with the
+    existing Ticker and sends NOTHING, so a recovery pass that does not cancel
+    first re-arms no feed. Under ib_async 2 the cancel looked the request up
+    in ``wrapper.ticker2ReqId``; that table is gone, the AttributeError was
+    swallowed at DEBUG, and the cancel silently stopped happening."""
+
+    def _streaming(self):
+        rx = _rx()
+        wire = _WireRecorder(rx.ib)
+        contract = Contract(secType='STK', conId=265598, symbol='AAPL', exchange='SMART', currency='USD')
+        first = rx.ib.reqMktData(contract=contract, genericTickList='', snapshot=False, regulatorySnapshot=False)
+        rx._streaming_contracts[hash(contract)] = contract
+        return rx, wire, contract, first
+
+    def test_ib_async_dedups_a_repeat_request_which_is_why_the_cancel_matters(self):
+        rx, wire, contract, first = self._streaming()
+        again = rx.ib.reqMktData(contract=contract, genericTickList='', snapshot=False, regulatorySnapshot=False)
+        assert again is first
+        assert [kind for kind, *_ in wire.sent] == ['reqMktData']
+
+    def test_a_live_stream_is_seen_and_a_snapshot_is_not_one(self):
+        rx, wire, contract, _ = self._streaming()
+        assert rx._has_market_data_stream(contract) is True
+        # any Contract object for the instrument finds it
+        assert rx._has_market_data_stream(Contract(conId=265598)) is True
+        assert rx._has_market_data_stream(Contract(conId=1)) is False
+        other = Contract(secType='STK', conId=4391, symbol='AMD', exchange='SMART', currency='USD')
+        rx.ib.reqMktData(contract=other, genericTickList='', snapshot=True, regulatorySnapshot=False)
+        assert rx._has_market_data_stream(other) is False
+
+    def test_a_recovery_pass_cancels_and_really_sends_a_new_request(self):
+        rx, wire, contract, first = self._streaming()
+        first_req_id = wire.sent[0][1]
+        assert rx._resubscribe_market_data() == 1
+        kinds = [kind for kind, *_ in wire.sent]
+        assert kinds == ['reqMktData', 'cancelMktData', 'reqMktData']
+        assert wire.sent[1] == ('cancelMktData', first_req_id)
+        assert wire.sent[2][1] != first_req_id and wire.sent[2][2] == 265598
+        # ib_async 3 ends a Ticker with its last stream: the new request gets
+        # a NEW Ticker. Nothing in MMR may keep the old object for the feed.
+        current = rx.ib.ticker(contract)
+        assert current is not None and current is not first
+        assert rx._has_market_data_stream(contract) is True
+
+    def test_every_pass_while_dark_sends_again(self):
+        rx, wire, contract, _ = self._streaming()
+        for _ in range(3):
+            rx._resubscribe_market_data()
+        assert [kind for kind, *_ in wire.sent] == ['reqMktData'] + ['cancelMktData', 'reqMktData'] * 3
+
+    def test_the_new_ticker_feeds_the_same_downstream_pipeline(self):
+        # Subscribers hang off pendingTickersEvent and filter on the contract,
+        # so a replaced Ticker object needs no re-subscription anywhere.
+        rx, wire, contract, first = self._streaming()
+        seen = []
+        rx.subscribe_contract(contract).subscribe(on_next=seen.append)
+        rx._resubscribe_market_data()
+        replacement = rx.ib.ticker(contract)
+        replacement.last = 101.5
+        rx.ib.pendingTickersEvent.emit({replacement})
+        assert seen and seen[-1] is replacement and seen[-1].last == 101.5
+
+    def test_tickers_on_an_mmr_connection_are_unset_as_nan(self):
+        import math
+        rx, wire, contract, first = self._streaming()
+        assert math.isnan(first.bid) and math.isnan(first.last) and math.isnan(first.volume)

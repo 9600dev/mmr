@@ -1161,7 +1161,8 @@ class IBIdeaScanner:
 
     Uses IB's scanner API for discovery, ``get_snapshot()`` for price data,
     and ``reqHistoricalData`` for indicator computation (RSI/EMA/SMA).
-    Fundamentals via ``reqFundamentalData``, news via ``reqHistoricalNews``.
+    News via ``reqHistoricalNews``. Fundamentals are NOT available here: IBKR
+    removed them from the TWS API (``scan(fundamentals=True)`` raises).
 
     When explicit tickers or a universe is provided, symbol resolution via IB
     is used instead of the scanner API (which may not support all locations).
@@ -1197,7 +1198,8 @@ class IBIdeaScanner:
         custom_filters : dict, optional
             Override preset filter values.
         fundamentals : bool
-            If True, enrich with financial ratios via IB reqFundamentalData.
+            Not available on this path: IBKR removed fundamental data from the
+            TWS API. True raises ``IdeaScannerError``.
         news : bool
             If True, enrich with news headlines via IB reqHistoricalNews.
         tickers : list of str, optional
@@ -1209,6 +1211,17 @@ class IBIdeaScanner:
             ContractDetails.stockType (+ longName for leverage); summary in
             ``df.attrs['etp_filter']``.
         """
+        if fundamentals:
+            # IBKR stopped serving fundamental data through the TWS API (its
+            # protobuf protocol has no message for it; ib_async 3 removed the
+            # request). Say so before doing any work: returning the scan with
+            # the fundamentals columns silently missing reads as "none of
+            # these companies has fundamentals".
+            raise IdeaScannerError(
+                'fundamentals are not available on the IB path: IBKR removed fundamental '
+                'data from the TWS API. Run the scan without --fundamentals, or use the '
+                'default (Massive / TwelveData) path for US symbols.')
+
         # symbol -> {'is_etp', 'type', 'name', 'source'} from IB stockType.
         self._instrument_meta: Dict[str, Dict[str, Any]] = {}
         # Check location against trading filters before doing any work
@@ -1392,14 +1405,6 @@ class IBIdeaScanner:
         candidates.sort(key=lambda c: c['score'], reverse=True)
         candidates = candidates[:top_n]
 
-        # 10. Optionally enrich with fundamentals (IB ReportSnapshot)
-        if fundamentals and candidates:
-            fund_data = self._fetch_fundamentals(
-                contracts, candidates, consume,
-            )
-            for c in candidates:
-                if c['ticker'] in fund_data:
-                    c.update(fund_data[c['ticker']])
 
         # 11. Optionally enrich with news (IB reqHistoricalNews)
         if news and candidates:
@@ -1614,36 +1619,6 @@ class IBIdeaScanner:
     # ------------------------------------------------------------------
     # Fundamentals (IB ReportSnapshot)
     # ------------------------------------------------------------------
-
-    def _fetch_fundamentals(
-        self,
-        contracts: list,
-        candidates: List[Dict],
-        consume,
-    ) -> Dict[str, Dict[str, Any]]:
-        """Fetch fundamental data via IB reqFundamentalData for each candidate."""
-        # Build symbol → contract lookup from the full contract list
-        contract_by_symbol: Dict[str, Any] = {}
-        for c in contracts:
-            contract_by_symbol[c.symbol] = c
-
-        results: Dict[str, Dict[str, Any]] = {}
-        for cand in candidates:
-            symbol = cand['ticker']
-            contract = contract_by_symbol.get(symbol)
-            if not contract:
-                continue
-            try:
-                xml_str = consume(
-                    self._rpc.rpc(return_type=str).get_fundamental_data(contract, 'ReportSnapshot')
-                )
-                data = parse_report_snapshot(xml_str)
-                if data:
-                    results[symbol] = data
-            except Exception:
-                logger.debug('Fundamentals fetch failed for %s', symbol)
-
-        return results
 
     # ------------------------------------------------------------------
     # News (IB reqHistoricalNews)

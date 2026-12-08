@@ -1,4 +1,5 @@
 from ib_async.contract import Contract, ContractDetails
+from trader.common.ib_compat import num
 from trader.common.helpers import rich_dict
 from trader.common.logging_helper import setup_logging, suppress_external
 from trader.listeners.ibreactive import IBAIORx
@@ -43,7 +44,8 @@ class IBResolver():
             'primaryExchange': details.contract.primaryExchange if details.contract else '',
             'currency': details.contract.currency if details.contract else '',
             'marketName': details.marketName,
-            'minTick': details.minTick,
+            # a float: ib_async 3 reads minTick as a Decimal, and this dict is printed / stored as JSON
+            'minTick': num(details.minTick, 0.0),
             'orderTypes': details.orderTypes,
             'validExchanges': details.validExchanges,
             'priceMagnifier': details.priceMagnifier,

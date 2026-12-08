@@ -31,18 +31,17 @@ dependencies = [
     # Do NOT also list the legacy `eventkit` distribution: both install the same
     # top-level package and overwrite each other, so install order decided which
     # slot layout a build got (see ibreactive._event_slots).
-    # Held on 2.x with ib_async: aeventkit 3 ships with ib_async 3, whose port
-    # (Decimal fields, protobuf, frozen records) is a separate change.
-    "aeventkit>=2.1,<3",
+    # aeventkit 3 is the eventkit ib_async 3 depends on; the two move together.
+    "aeventkit>=3.0.1,<4",
     "exchange-calendars>=4.13",
     "expression>=5.6",
-    # Held at 2.1.x. 2.2.0 already breaks mmr: Ticker gained __slots__ (the
-    # restricted unpickler refuses slot state, so Tickers stop crossing RPC) and
-    # Wrapper.ticker2ReqId / _futures / startReq are gone (ibreactive's stream
-    # cancel relies on the first). 3.x adds Decimal | None numbers, function
-    # order types, polars util.df and the portfolio-contract exchange change.
-    # Lift this cap in the commit that ports to 3.x.
-    "ib_async>=2.1,<2.2",
+    # ib_async 3 (protobuf wire protocol, TWS / IB Gateway 10.51+ only). Capped
+    # below 4: 3.x reads order / execution / position / bar numbers as
+    # Decimal | None and mmr converts them at the boundary (trader/common/
+    # ib_compat.py); 4.0 removes the deprecated `commission` alias and may move
+    # more. Every service and the host CLI must run the SAME major version: RPC
+    # pickles ib_async objects between processes.
+    "ib_async>=3.1,<4",
     "ipython>=9.10",
     "lxml>=6.0",
     "matplotlib>=3.10",
@@ -425,4 +424,9 @@ pytest_add_cli_args_test_selection = [
     # docs/MUTATION_REBALANCE.md).
     "tests/test_rebalance_mutation_kills.py",
     "tests/test_lowfreq_live_mutation_kills.py",
+    # ib_async 3 port (2026-12-08): the order-lifecycle tracker's handling of
+    # None quantities (nothing reported yet) and of the transport-only
+    # `Disconnected` status, fed real ib_async 3 objects. Without this file in
+    # the oracle those lines in order_lifecycle.py are mutated and unobserved.
+    "tests/test_ib_async3_port.py",
 ]

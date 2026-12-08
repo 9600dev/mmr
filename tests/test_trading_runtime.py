@@ -1121,7 +1121,7 @@ class TestCheckOrderMarginNormalizesListStates:
             initMarginBefore=1.0, maintMarginBefore=1.0, equityWithLoanBefore=1.0,
             initMarginChange=1.0, maintMarginChange=1.0, equityWithLoanChange=1.0,
             initMarginAfter=100.0, maintMarginAfter=1.0, equityWithLoanAfter=200.0,
-            commission=1.0)
+            commissionAndFees=1.0)
         return SimpleNamespace(numeric=lambda d: n, warningText='')
 
     def test_a_list_of_states_uses_the_first(self):

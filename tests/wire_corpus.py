@@ -145,23 +145,34 @@ def _same_attrs(a, b, path):
 
 UTC = dt.timezone.utc
 NOW = dt.datetime(2026, 11, 13, 14, 30, 5, 123456, tzinfo=UTC)
+D = decimal.Decimal
 
 # The IB data model. Every class these modules define is wire-eligible and
 # must be on the allowlist (test_every_ib_async_data_class_is_allowlisted).
-IB_DATA_MODULES = ('ib_async.contract', 'ib_async.order', 'ib_async.objects')
+IB_DATA_MODULES = ('ib_async.contract', 'ib_async.order', 'ib_async.objects', 'ib_async.depth')
 
 
 def ib_data_classes():
+    """Every PUBLIC class the IB data modules define.
+
+    Private classes are not data: ib_async 3's ``_CommissionAlias`` is a
+    descriptor declared as a ClassVar (the deprecated ``commission`` name of
+    ``commissionAndFees``) and ``_HasCommissionAndFees`` a typing Protocol.
+    Neither is ever part of an instance's state, so neither is pickled with
+    one (``test_the_commission_alias_never_crosses_the_wire`` pins that).
+    """
     out = []
     for modname in IB_DATA_MODULES:
         module = importlib.import_module(modname)
-        out.extend(obj for _, obj in sorted(vars(module).items())
-                   if isinstance(obj, type) and obj.__module__ == modname)
+        out.extend(obj for name, obj in sorted(vars(module).items())
+                   if isinstance(obj, type) and obj.__module__ == modname and not name.startswith('_'))
     return out
 
 
 def _default_instance(cls):
     """An instance with every required constructor argument filled in."""
+    if issubclass(cls, enum.Enum):
+        return next(iter(cls))
     if issubclass(cls, tuple):
         return cls(*[cls._field_defaults.get(name, 0) for name in cls._fields])
     required = [p for p in inspect.signature(cls).parameters.values()
@@ -180,27 +191,30 @@ def stock():
 def trade():
     from ib_async import (CommissionReport, Execution, Fill, LimitOrder, OrderStatus,
                           PriceCondition, TagValue, Trade, TradeLogEntry)
+    # As ib_async 3 delivers a trade: quantities, prices and money values are
+    # Decimal (an order type builds a plain Order and coerces its numbers).
     order = LimitOrder('BUY', 100, 100.0)
     order.orderRef = 'orb_googl'
     order.orderId = 7
     order.algoStrategy = 'Adaptive'
     order.algoParams = [TagValue('adaptivePriority', 'Normal')]
     order.conditions = [PriceCondition(conId=265598, exch='SMART', price=99.0)]
-    status = OrderStatus(orderId=7, status='Filled', filled=100, remaining=0, avgFillPrice=100.0)
+    status = OrderStatus(orderId=7, status='Filled', filled=D('100'), remaining=D('0'), avgFillPrice=D('100.0'))
     fill = Fill(
         contract=stock(),
-        execution=Execution(execId='e1', time=NOW, side='BOT', shares=100, price=100.0, orderRef='orb_googl'),
-        commissionReport=CommissionReport(execId='e1', commission=1.0, currency='USD'),
+        execution=Execution(execId='e1', time=NOW, side='BOT', shares=D('100'), price=D('100.0'),
+                            cumQty=D('100'), avgPrice=D('100.0'), orderRef='orb_googl'),
+        commissionReport=CommissionReport(execId='e1', commissionAndFees=D('1.0'), currency='USD',
+                                          realizedPNL=D('12.5')),
         time=NOW,
     )
     return Trade(contract=stock(), order=order, orderStatus=status, fills=[fill],
                  log=[TradeLogEntry(time=NOW, status='Filled', message='ok')])
 
 
-def ticker():
-    from ib_async import Ticker
-    from ib_async.objects import DOMLevel, FundamentalRatios, OptionComputation, TickData
-    t = Ticker(contract=stock(), time=NOW)
+def _fill_ticker(t):
+    from ib_async import HaltedStatus, MarketDataType
+    from ib_async.objects import DOMLevel, NewsTick, OptionComputation, TickAttrib, TickData
     t.bid, t.ask, t.last, t.close = 100.0, 100.5, 100.2, 99.0
     t.bidSize, t.askSize, t.lastSize, t.volume = 10.0, 12.0, 5.0, 1_000_000.0
     t.ticks = [TickData(time=NOW, tickType=4, price=100.2, size=5)]
@@ -208,8 +222,27 @@ def ticker():
     t.domAsks = [DOMLevel(price=100.5, size=12, marketMaker='ARCA')]
     t.modelGreeks = OptionComputation(tickAttrib=0, impliedVol=0.3, delta=0.5, optPrice=1.0,
                                       pvDividend=0.0, gamma=0.1, vega=0.2, theta=-0.1, undPrice=100.0)
-    t.fundamentalRatios = FundamentalRatios(PEEXCLXOR=28.5, MKTCAP=3.4e6)
+    # ib_async 3: the market data type IBKR reported, the halt code and the
+    # last price tick's attributes are objects on the Ticker; news is a deque.
+    t.marketDataType = MarketDataType.LIVE
+    t.halted = HaltedStatus.NOT_HALTED
+    t.tickAttrib = TickAttrib(canAutoExecute=True)
+    t.news.append(NewsTick(timeStamp=1, providerCode='BZ', articleId='a1', headline='h', extraData=''))
     return t
+
+
+def ticker():
+    """A Ticker as ib_async builds one by default (unset fields are None)."""
+    from ib_async import Ticker
+    return _fill_ticker(Ticker(contract=stock(), time=NOW))
+
+
+def mmr_ticker():
+    """A Ticker as MMR's connections and vendor streams build one: unset
+    fields are NaN (``ib_compat.IB_DEFAULTS``). This is what the PubSub
+    ``('ticker', Ticker)`` stream and ``get_snapshot`` carry in production."""
+    from trader.common.ib_compat import new_ticker
+    return _fill_ticker(new_ticker(stock(), time=NOW))
 
 
 def _bar_list(cls, *rows):
@@ -417,6 +450,7 @@ def build_corpus():
     from ib_async import (Bag, BracketOrder, ComboLeg, Contract, ContractDetails, Forex, Future, LimitOrder,
                           MarketOrder, Option, Order, StopLimitOrder, StopOrder)
     from ib_async.contract import ScanData
+    from ib_async.order import OrderState
     from ib_async.objects import (AccountValue, BarData, BarDataList, PnL, PnLSingle, PortfolioItem, Position,
                                   RealTimeBar, RealTimeBarList, ScanDataList)
     from ib_async.ticker import TickerUpdateEvent
@@ -443,7 +477,7 @@ def build_corpus():
     add('ib Contract(conId)', lambda: Contract(conId=265598, exchange='SMART'))
     add('ib Bag with ComboLeg', lambda: Bag(symbol='AAPL', exchange='SMART', currency='USD',
                                             comboLegs=[ComboLeg(conId=1, ratio=1, action='BUY', exchange='SMART')]))
-    add('ib ContractDetails', lambda: ContractDetails(contract=stock(), marketName='NMS', minTick=0.01,
+    add('ib ContractDetails', lambda: ContractDetails(contract=stock(), marketName='NMS', minTick=D('0.01'),
                                                       longName='APPLE INC', timeZoneId='US/Eastern',
                                                       tradingHours='20261113:0400-20261113:2000', stockType='COMMON'))
     add('ib Order (TRAIL)', lambda: Order(action='SELL', totalQuantity=5, orderType='TRAIL', trailingPercent=2.0, tif='GTC'))
@@ -454,15 +488,25 @@ def build_corpus():
     add('ib BracketOrder', lambda: BracketOrder(LimitOrder('BUY', 1, 10.0), LimitOrder('SELL', 1, 12.0),
                                                 StopOrder('SELL', 1, 9.0)))
     add('ib Trade (order, status, fill, log, events)', trade)
-    add('ib Ticker (ticks, dom, greeks, ratios, event)', ticker)
+    add('ib Ticker (ticks, dom, greeks, enums, news, event)', ticker)
+    add('mmr Ticker (NaN unset values)', mmr_ticker)
+    add('mmr Ticker (empty)', lambda: __import__('trader.common.ib_compat', fromlist=['x']).new_ticker(stock()))
+    add('ib DepthBook', lambda: mmr_ticker().dom)
     add('ib TickerUpdateEvent', lambda: TickerUpdateEvent('updateEvent'))
-    add('ib Position', lambda: Position('DU1', stock(), 100.0, 99.5))
-    add('ib PortfolioItem', lambda: PortfolioItem(stock(), 100.0, 101.0, 10100.0, 99.5, 150.0, 0.0, 'DU1'))
+    add('ib Position', lambda: Position('DU1', stock(), D('100'), D('99.5')))
+    add('ib PortfolioItem', lambda: PortfolioItem(stock(), D('100'), D('101.0'), D('10100.0'), D('99.5'),
+                                                  D('150.0'), D('0.0'), 'DU1'))
     add('ib PnL', lambda: PnL(account='DU1', dailyPnL=1.0, unrealizedPnL=2.0, realizedPnL=3.0))
-    add('ib PnLSingle', lambda: PnLSingle(account='DU1', conId=265598, dailyPnL=1.0, position=100))
+    add('ib PnL (unset fields)', lambda: PnL(account='DU1'))
+    add('ib PnLSingle', lambda: PnLSingle(account='DU1', conId=265598, dailyPnL=1.0, position=D('100')))
     add('ib AccountValue', lambda: AccountValue('DU1', 'NetLiquidation', '17000.5', 'USD', ''))
-    add('ib BarDataList', lambda: _bar_list(BarDataList, BarData(date=NOW, open=1.0, high=2.0, low=0.5, close=1.5, volume=10)))
-    add('ib RealTimeBarList', lambda: _bar_list(RealTimeBarList, RealTimeBar(time=NOW, open_=1.0, high=2.0, low=0.5, close=1.5)))
+    add('ib BarDataList', lambda: _bar_list(BarDataList, BarData(
+        date=NOW, open=D('1.0'), high=D('2.0'), low=D('0.5'), close=D('1.5'), volume=D('10'), average=D('1.2'))))
+    add('ib RealTimeBarList', lambda: _bar_list(RealTimeBarList, RealTimeBar(
+        time=NOW, open=D('1.0'), high=D('2.0'), low=D('0.5'), close=D('1.5'))))
+    add('ib OrderState (what-if margins)', lambda: OrderState(
+        status='PreSubmitted', initMarginChange='120.5', commissionAndFees=D('1.0'), minCommission=D('0.35')))
+    add('ib Order (unset prices are None)', lambda: Order(orderType='MKT', action='BUY', totalQuantity=3))
     add('ib ScanDataList', lambda: _bar_list(ScanDataList, ScanData(
         rank=0, contractDetails=ContractDetails(contract=stock()), distance='', benchmark='', projection='', legsStr='')))
     add('rpc list[Trade]', lambda: [trade(), trade()])

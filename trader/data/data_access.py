@@ -6,6 +6,7 @@ from durations import Duration
 from ib_async.contract import Contract, ContractDetails
 from pandas.core.base import PandasObject
 from trader.common.helpers import daily_close, daily_open, dateify, market_hours, symbol_to_contract
+from trader.common.ib_compat import num
 from trader.common.logging_helper import setup_logging
 from trader.data.bar_quality import impossible_mask
 from trader.data.store import DateRange
@@ -99,7 +100,10 @@ class SecurityDefinition:
             secIdType=d.contract.secIdType if d.contract else '',
             secId=d.contract.secId if d.contract else '',
             description=d.contract.description if d.contract else '',
-            minTick=d.minTick,
+            # ib_async 3 reads these five as Decimal | None. A definition is
+            # stored (object store: plain values only) and crosses RPC, so
+            # they are floats here, with ib_async 2's default of 0 for unset.
+            minTick=num(d.minTick, 0.0),
             orderTypes=d.orderTypes,
             validExchanges=d.validExchanges,
             priceMagnifier=d.priceMagnifier,
@@ -110,14 +114,14 @@ class SecurityDefinition:
             timeZoneId=d.timeZoneId,
             liquidHours=d.liquidHours,
             stockType=d.stockType,
-            minSize=d.minSize,
-            sizeIncrement=d.sizeIncrement,
-            suggestedSizeIncrement=d.suggestedSizeIncrement,
+            minSize=num(d.minSize, 0.0),
+            sizeIncrement=num(d.sizeIncrement, 0.0),
+            suggestedSizeIncrement=num(d.suggestedSizeIncrement, 0.0),
             bondType=d.bondType,
             couponType=d.couponType,
             callable=d.callable,
             putable=d.putable,
-            coupon=d.coupon,
+            coupon=num(d.coupon, 0.0),
             convertable=d.convertible,
             maturity=d.maturity,
             issueDate=d.issueDate,

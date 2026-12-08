@@ -6,6 +6,7 @@ from ib_async.ticker import Ticker
 from reactivex.abc import DisposableBase
 from reactivex.disposable import Disposable
 from reactivex.observer import Observer
+from trader.common.ib_compat import is_inventory_listing_route, num
 from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import SuccessFail, SuccessFailEnum
 from trader.data.data_access import PortfolioSummary, SecurityDefinition
@@ -37,13 +38,23 @@ _BUDGET_MATCH_TOLERANCE = 0.01
 
 
 def _routed(trader, contract):
-    """Routable copy of a blank-exchange Contract; any other value is returned AS IS.
+    """Routable copy of a broker inventory record; any other value is returned AS IS.
 
-    Position records carry exchange=''; IB rejects market-data and order
-    requests on that shape (321). Only those are replaced, so a caller's
-    contract object keeps its identity whenever it was already routable.
+    Two shapes are replaced, both produced by IB for a contract it reports as
+    held rather than one a caller resolved:
+
+    * ``exchange=''`` — IB rejects market-data and order requests on it (321);
+    * a US stock with its LISTING exchange in ``exchange`` and no
+      ``primaryExchange`` — accepted by IB, and routed to that exchange
+      directly instead of through SMART (see ``is_inventory_listing_route``).
+      Under ib_async 3 this is the shape of every portfolio contract, so a
+      ``close`` built from the book would otherwise leave SMART.
+
+    A caller's contract object keeps its identity whenever it was already
+    routable.
     """
-    if isinstance(contract, Contract) and not (contract.exchange or '').strip():
+    if isinstance(contract, Contract) and (
+            not (contract.exchange or '').strip() or is_inventory_listing_route(contract)):
         return trader.routable_contract(contract)
     return contract
 
@@ -161,7 +172,7 @@ class TraderServiceApi(RPCHandler):
                     sized = self.trader.executioner.helper_create_order(
                         contract, act, tick, equity_amount / rate, None, limit_price,
                         market_order, stop_loss_percentage, algo_name, debug)
-                    quantity = float(sized.order.totalQuantity)
+                    quantity = num(sized.order.totalQuantity)
                     equity_amount = None
                 except Exception as ex:
                     return SuccessFail.fail(error=f'Cannot resolve order quantity: {ex}')
@@ -477,10 +488,6 @@ class TraderServiceApi(RPCHandler):
         return await self.trader.get_history_bars(contract, duration, bar_size)
 
     @rpcmethod
-    async def get_fundamental_data(self, contract: Contract, report_type: str = 'ReportSnapshot') -> str:
-        return await self.trader.get_fundamental_data(contract, report_type)
-
-    @rpcmethod
     async def get_news_headlines(self, conId: int, provider_codes: str = '',
                                   total_results: int = 5) -> list[dict]:
         return await self.trader.get_news_headlines(conId, provider_codes, total_results)
@@ -595,11 +602,13 @@ class TraderServiceApi(RPCHandler):
             return SuccessFail.fail(error='emergency close requires exact conId and finite positive quantity')
         positions = self.trader.get_positions()
         matching = [p for p in positions if p.contract.conId == con_id and p.account == self.trader.ib_account]
-        held = sum(float(p.position) for p in matching)
+        held = sum(num(p.position) for p in matching)
         if not matching or not math.isfinite(held) or held == 0:
             return SuccessFail.fail(error='emergency close has no confirmed broker inventory')
-        # A position record carries exchange=''; IB rejects an order on it
-        # (error 321) and the executor would retry the same shape forever.
+        # A position record is not order-routable as IB reports it: a blank
+        # exchange is rejected (error 321, and the executor would retry the
+        # same shape forever), and a US stock's listing exchange in `exchange`
+        # sends the close there directly instead of through SMART.
         contract = self.trader.routable_contract(matching[0].contract)
         return await self.trader.place_expressive_order(
             contract, 'SELL' if held > 0 else 'BUY', min(quantity, abs(held)),

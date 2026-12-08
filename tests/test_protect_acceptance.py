@@ -144,6 +144,31 @@ async def test_blank_exchange_non_us_listing_routes_to_primary_not_smart(tmp_pat
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('listing', ['NYSE', 'NASDAQ', 'ARCA'])
+async def test_ib_async_3_inventory_contract_is_routed_smart_at_the_chokepoint(tmp_path, listing):
+    """ib_async 3 reports a held US stock with its LISTING exchange in
+    `exchange` and no primaryExchange (measured 2026-12-08). IB accepts an
+    order on that shape and sends it to the exchange directly. Whatever path
+    hands the chokepoint such a record, the order goes out through SMART."""
+    trader = _fast(_coordinated_trader(tmp_path, held=100))
+    inventory_contract = Stock('AUDIT', listing, 'USD', conId=100)
+    assert inventory_contract.primaryExchange == ''
+    result = await trader.place_standalone_order(inventory_contract, 'SELL', 100, 'STP', aux_price=8)
+    assert result.is_success(), result.error
+    assert trader.placed[-1].contract.exchange == 'SMART'
+    assert trader.placed[-1].contract.primaryExchange == listing
+
+
+@pytest.mark.asyncio
+async def test_a_non_us_inventory_contract_keeps_its_listing_route(tmp_path):
+    trader = _fast(_coordinated_trader(tmp_path, held=100))
+    asx = Stock('AUDIT', 'ASX', 'AUD', conId=100)
+    result = await trader.place_standalone_order(asx, 'SELL', 100, 'STP', aux_price=8)
+    assert result.is_success(), result.error
+    assert (trader.placed[-1].contract.exchange, trader.placed[-1].contract.primaryExchange) == ('ASX', '')
+
+
+@pytest.mark.asyncio
 async def test_unroutable_contract_refused_before_cancelling_protection(tmp_path):
     trader = _fast(_coordinated_trader(tmp_path, held=100))
     await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8, order_ref='proposal')

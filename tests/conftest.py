@@ -27,6 +27,64 @@ import numpy as np
 import pandas as pd
 import pytest
 
+
+# ---------------------------------------------------------------------------
+# Opt-in: build ib_async records the way IB DELIVERS them.
+# ---------------------------------------------------------------------------
+# ib_async 3 reads quantities, prices and money values on order statuses,
+# executions, commission reports, positions, portfolio items and bars as
+# Decimal. Most fakes in this suite were written against ib_async 2 and pass
+# floats, which those classes store as given — so a production path that
+# does `float + Decimal` passes here and raises against the broker.
+#
+#     MMR_TEST_IB_DECIMALS=1 uv run python -m pytest tests/ ...
+#
+# coerces the numeric fields of those records to Decimal at construction, as
+# the wire decoder does (a float through its printed form). It is a SWEEP,
+# not a mode the suite is green in: assertions that compare a field with a
+# float literal (`avgCost == 9.2`) fail on the test's own arithmetic. What it
+# is for is the other kind of failure — a TypeError raised from a file under
+# trader/ — which is a real defect. scripts/ib_decimal_sweep.py runs it and
+# reports only those.
+if os.environ.get('MMR_TEST_IB_DECIMALS') == '1':
+    def _install_ib_decimal_records():
+        import dataclasses
+        import functools
+        from decimal import Decimal
+
+        import ib_async
+
+        fields_by_class = {
+            ib_async.OrderStatus: ('filled', 'remaining', 'avgFillPrice', 'lastFillPrice', 'mktCapPrice'),
+            ib_async.Execution: ('shares', 'price', 'cumQty', 'avgPrice'),
+            ib_async.CommissionReport: ('commissionAndFees', 'realizedPNL'),
+            ib_async.Position: ('position', 'avgCost'),
+            ib_async.PortfolioItem: ('position', 'marketPrice', 'marketValue', 'averageCost',
+                                     'unrealizedPNL', 'realizedPNL'),
+            ib_async.BarData: ('open', 'high', 'low', 'close', 'volume', 'average'),
+        }
+
+        def as_delivered(value):
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return value          # None, a Decimal, a deliberately odd test value
+            if isinstance(value, float) and (value != value or value in (float('inf'), float('-inf'))):
+                return value          # NaN / inf are a test's point, never IB's shape
+            return Decimal(str(value))
+
+        for cls, names in fields_by_class.items():
+            original = cls.__init__
+            order = [f.name for f in dataclasses.fields(cls)]
+
+            def patched(self, *args, __original=original, __order=order, __names=names, **kwargs):
+                args = tuple(as_delivered(a) if i < len(__order) and __order[i] in __names else a
+                             for i, a in enumerate(args))
+                kwargs = {k: (as_delivered(v) if k in __names else v) for k, v in kwargs.items()}
+                __original(self, *args, **kwargs)
+
+            cls.__init__ = functools.wraps(original)(patched)
+
+    _install_ib_decimal_records()
+
 # Ensure project root is on sys.path so 'trader' is importable
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:

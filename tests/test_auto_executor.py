@@ -1523,10 +1523,15 @@ def test_native_zero_position_snapshot_allows_an_automated_open_proposal(tmp_pat
     executor = None
     try:
         async def native_zero_positions():
+            # ib_async 3: the in-flight request lives in the request registry
+            # (2.x: wrapper.startReq), and a position's size and cost arrive
+            # as Decimals.
+            from decimal import Decimal
+            from ib_async._requests import SingletonKey
             broker = IB()
-            request = broker.wrapper.startReq('positions')
+            request = broker.wrapper.requests.share(SingletonKey('positions')).future
             broker.wrapper.position(server.ib_account,
-                                    Stock('WDS', 'ASX', 'AUD', conId=1111), 0, 10)
+                                    Stock('WDS', 'ASX', 'AUD', conId=1111), Decimal(0), Decimal(10))
             broker.wrapper.positionEnd()
             rows = await request
             assert broker.wrapper.positions[server.ib_account] == {}
@@ -3211,7 +3216,7 @@ def test_native_one_percent_protection_is_enabled(native_protection_owner, monke
     ctx = native_protection_owner
     monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '1')
     stop, _ = _native_open_with_protection(ctx)
-    assert stop.order.auxPrice == pytest.approx(9.90)
+    assert float(stop.order.auxPrice) == pytest.approx(9.90)
     assert len(ctx.protection_calls) == 1
 
 
@@ -5043,7 +5048,7 @@ def test_native_stock_protection_prices_the_owned_fill_separately_from_manual_co
     # The existing account-cost path produces about $15.77 here. The owned
     # fill is $10, so even a stock stop can sit above this strategy's entry.
     assert stop.order.auxPrice < entry_price
-    assert stop.order.auxPrice == pytest.approx(9.2)
+    assert float(stop.order.auxPrice) == pytest.approx(9.2)
 
 
 def _publish_owned_cost_status(ctx, trade, cumulative, average):
@@ -5082,7 +5087,7 @@ def test_native_filled_open_recovers_later_price_without_attributing_twice(nativ
     assert recovered['ownership_epoch'] == first['ownership_epoch']
     assert len(ctx.server.placed) == 2
     stop = ctx.server.placed[1]
-    assert (stop.order.totalQuantity, stop.order.auxPrice) == (4, 9.2)
+    assert (float(stop.order.totalQuantity), float(stop.order.auxPrice)) == (4, 9.2)
     assert ctx.server.inventory == 104
 
 
@@ -5516,7 +5521,7 @@ def test_native_cancelled_resize_reports_newly_unpriced_owned_cost(
     replacement = ctx.server.placed[-1]
     assert replacement.order.orderId != stop.order.orderId
     assert (replacement.order.action, replacement.order.orderType) == ('SELL', 'STP')
-    assert (replacement.order.totalQuantity, replacement.order.auxPrice) == (6, 9.2)
+    assert (float(replacement.order.totalQuantity), float(replacement.order.auxPrice)) == (6, 9.2)
     assert recovered['protective_order_id'] == replacement.order.orderId
     assert ctx.cancel_calls == [stop.order.orderId] and ctx.server.inventory == 106
     assert ctx.server.inventory - recovered['quantity'] == 100
@@ -5949,6 +5954,10 @@ def test_native_tracked_validation_warning_recovers_owned_fill_proof(
 
             # IB validation warnings on an existing order leave it live.
             # Invoke the installed producer rather than assigning its status.
+            # "Existing" is something ib_async 3 checks: 321 ENDS an order TWS
+            # has not accepted yet, and an accepted one carries the permId TWS
+            # assigned (every working order does).
+            stop.orderStatus.permId = stop.orderStatus.permId or 900_000 + stop.order.orderId
             callback_ib.wrapper.error(
                 stop.order.orderId, 321, 'validation failed for order modification', '')
             assert stop.orderStatus.status == OrderStatus.ValidationError

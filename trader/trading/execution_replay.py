@@ -11,10 +11,18 @@ import asyncio
 
 from ib_async.order import Order, OrderStatus, Trade
 
+from trader.common.ib_compat import forget_unanswered
+
 
 async def replay_execution_history(ib, tracker, timeout: float = 5.0) -> int:
     tracker.begin_replay()
-    completed = await asyncio.wait_for(ib.reqCompletedOrdersAsync(False), timeout)
+    try:
+        completed = await asyncio.wait_for(ib.reqCompletedOrdersAsync(False), timeout)
+    except (asyncio.TimeoutError, asyncio.CancelledError):
+        # A request given up on is withdrawn, or ib_async 3 discards the
+        # answer to the next replay as this one's (ib_compat.forget_unanswered).
+        forget_unanswered(ib, 'completedOrders')
+        raise
     fills = await asyncio.wait_for(ib.reqExecutionsAsync(), timeout)
     trades = list(ib.trades()) + list(completed)
     completed_ids = {id(trade) for trade in completed}

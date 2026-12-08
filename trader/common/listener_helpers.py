@@ -1,6 +1,8 @@
 from ib_async.contract import Contract, Forex, Stock
 from ib_async.ticker import Ticker
-from ib_async.util import df
+# ib_async 3: util.df() returns a polars frame (and needs polars installed);
+# pandasDf() is the pandas builder with the same inputs.
+from ib_async.util import pandasDf as df
 from typing import Any, Awaitable, Dict, List, Optional, Tuple, TypeVar
 
 import asyncio

@@ -102,10 +102,17 @@ def _json_dumps(payload) -> str:
     honest encoding of "not a number".
     """
     import math
+    from decimal import Decimal
 
     def _clean(o):
         if isinstance(o, float):
             return o if math.isfinite(o) else None
+        if isinstance(o, Decimal):
+            # ib_async 3 holds order / position / execution numbers as
+            # Decimal. They are converted where they are read, but one that
+            # reaches here must still leave as a JSON NUMBER: `default=str`
+            # below would write "11" where every reader expects 11.0.
+            return float(o) if o.is_finite() else None
         if isinstance(o, dict):
             return {k: _clean(v) for k, v in o.items()}
         if isinstance(o, (list, tuple)):

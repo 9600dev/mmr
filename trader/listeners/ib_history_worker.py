@@ -3,18 +3,18 @@ from dateutil.tz import gettz
 from ib_async import IB
 from ib_async.contract import Contract
 from trader.common.helpers import dateify, timezoneify, utcify_str
+from trader.common.ib_compat import new_ib, num
 from trader.common.logging_helper import setup_logging
 from trader.data.data_access import SecurityDefinition
 from trader.data.universe import Universe
 from trader.listeners import ib_informational
 from trader.objects import BarSize, WhatToShow
-from typing import List, Optional, Union
+from typing import Any, cast, List, Optional, Union
 
 import asyncio
 import backoff
 import calendar
 import datetime as dt
-import ib_async
 import logging as _logging
 import numpy as np
 import pandas as pd
@@ -86,6 +86,34 @@ def missing_session_days(index, start: dt.datetime, end: dt.datetime, tz_info: s
     present = {_day(ts) for ts in index} if len(index) else set()
     days = pd.date_range(start=_day(start), end=_day(end), freq='D')
     return pd.DatetimeIndex([d for d in days if d not in present and d < today])
+
+
+# The numeric columns of a history frame, in ib_async's BarData field names.
+_BAR_NUMBER_FIELDS = ('open', 'high', 'low', 'close', 'volume', 'average')
+
+
+def bars_to_frame(bars) -> pd.DataFrame:
+    """ib_async ``BarData`` rows as a pandas frame with FLOAT columns.
+
+    ib_async 3 reads a bar's prices, volume and WAP as ``Decimal | None`` and
+    its ``util.df()`` returns a polars frame (2.x: floats, pandas). Passed on
+    as delivered, pandas holds ``object`` columns of Decimals: rolling
+    indicators slow down or raise, ``Decimal`` and ``float`` do not mix in
+    arithmetic, and the bar-quality mask cannot compare them. So the
+    conversion is here, where the bars enter MMR: every price / volume column
+    is float64 (NaN where IB sent no value) and ``barCount`` is an integer.
+
+    Columns and their order are what ``util.df()`` gave under ib_async 2:
+    ``date, open, high, low, close, volume, average, barCount``. ``date``
+    holds what IB sent — ``datetime.date`` for daily-and-longer bars, an
+    aware ``datetime`` for intraday ones.
+    """
+    rows = list(bars or [])
+    frame = pd.DataFrame({'date': [bar.date for bar in rows]})
+    for field in _BAR_NUMBER_FIELDS:
+        frame[field] = pd.Series([num(getattr(bar, field, None)) for bar in rows], dtype='float64')
+    frame['barCount'] = pd.Series([int(getattr(bar, 'barCount', 0) or 0) for bar in rows], dtype='int64')
+    return frame
 
 
 _DAILY_OR_LONGER = {'1 day', '1 week', '1 month'}
@@ -186,7 +214,7 @@ class IBHistoryWorker():
         self.ib_server_address = ib_server_address
         self.ib_server_port = ib_server_port
         self.ib_client_id = ib_client_id
-        self.ib_client: IB = IB()
+        self.ib_client: IB = new_ib()
         # __handle_error logs every errorEvent message itself (classified), so
         # ib_async's raw "Error <code>, reqId ..." line would be a duplicate.
         ib_informational.quiet_handled_errors(self.ib_client)
@@ -396,8 +424,10 @@ class IBHistoryWorker():
                 contract,
                 endDateTime=utcify_str(current_date),
                 durationStr=duration_step_size,
-                barSizeSetting=str(bar_size),
-                whatToShow=str(what_to_show),
+                # ib_async 3 types these as literals of IBKR's documented
+                # values; MMR's BarSize / WhatToShow strings are those values.
+                barSizeSetting=cast(Any, str(bar_size)),
+                whatToShow=cast(Any, str(what_to_show)),
                 useRTH=use_rth_for(bar_size, getattr(contract, 'secType', None)),
                 formatDate=2,
                 keepUpToDate=False,
@@ -438,7 +468,7 @@ class IBHistoryWorker():
                 raise Exception('error_code: {}, error_string: {}'.format(code, msg))
 
             if result:
-                df_result = ib_async.util.df(result).set_index('date')
+                df_result = bars_to_frame(result).set_index('date')
                 df_result['bar_size'] = str(bar_size)
                 df_result['what_to_show'] = int(what_to_show)
                 df_result.rename({'barCount': 'bar_count'}, inplace=True, axis=1)
@@ -458,7 +488,7 @@ class IBHistoryWorker():
                     # Intraday: IB timestamps are absolute (formatDate=2);
                     # convert to the exchange tz for display/keying.
                     df_result.index = pd.to_datetime(df_result.index, utc=False)  # type: ignore
-                    df_result.index = df_result.index.tz_convert(tz_info)
+                    df_result.index = cast(pd.DatetimeIndex, df_result.index).tz_convert(tz_info)
                 df_result.sort_index(ascending=True, inplace=True)
 
                 pd_date = pd.to_datetime(df_result.index[0])
