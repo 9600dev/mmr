@@ -522,6 +522,14 @@ class TestCancel:
         assert result.is_success()
 
 
+def _cancel_ends(trade):
+    """A cancel the broker confirms at once: the order reads Cancelled afterwards."""
+    def cancel(_order_id):
+        trade.orderStatus = FakeOrderStatus(status='Cancelled', filled=0, remaining=0)
+        return SuccessFail.success()
+    return cancel
+
+
 class TestToMarket:
     def test_to_market_cancels_and_replaces(self):
         mock_client = _make_mock_rpc()
@@ -537,7 +545,7 @@ class TestToMarket:
             36: [parent_trade],
             37: [stop_trade],
         }
-        mock_client.rpc.return_value.cancel_order.return_value = SuccessFail.success()
+        mock_client.rpc.return_value.cancel_order.side_effect = _cancel_ends(parent_trade)
         mock_client.rpc.return_value.place_expressive_order.return_value = SuccessFail.success()
         mock_client.rpc.return_value.get_status.return_value = {'require_proposal_approval': False}
 
@@ -564,7 +572,7 @@ class TestToMarket:
         trade = FakeTrade(contract=contract, order=order)
 
         mock_client.rpc.return_value.get_trades.return_value = {10: [trade]}
-        mock_client.rpc.return_value.cancel_order.return_value = SuccessFail.success()
+        mock_client.rpc.return_value.cancel_order.side_effect = _cancel_ends(trade)
         mock_client.rpc.return_value.place_expressive_order.return_value = SuccessFail.success()
         mock_client.rpc.return_value.get_status.return_value = {'require_proposal_approval': False}
 
@@ -603,17 +611,118 @@ class TestToMarket:
         contract = FakeContract(conId=4391, symbol='AMD')
         order = FakeOrder(orderId=11, action='SELL', orderType='LMT',
                           lmtPrice=100.0, totalQuantity=50)
-        mock_client.rpc.return_value.get_trades.return_value = {11: [FakeTrade(contract=contract, order=order)]}
+        resting = FakeTrade(contract=contract, order=order)
+        mock_client.rpc.return_value.get_trades.return_value = {11: [resting]}
         from types import SimpleNamespace
         mock_client.rpc.return_value.get_positions.return_value = [
             SimpleNamespace(contract=contract, position=50.0)]               # long 50: the SELL closes
         mock_client.rpc.return_value.get_status.return_value = {'require_proposal_approval': True}
-        mock_client.rpc.return_value.cancel_order.return_value = SuccessFail.success()
+        mock_client.rpc.return_value.cancel_order.side_effect = _cancel_ends(resting)
         mock_client.rpc.return_value.place_expressive_order.return_value = SuccessFail.success()
 
         mmr = _make_mmr_with_mock(mock_client)
         assert mmr.to_market(11).is_success()
         mock_client.rpc.return_value.cancel_order.assert_called_with(11)
+
+    # --- the cancel is only a REQUEST until the broker confirms it -------------
+    # Found live 2026-12-08: `to-market` of a resting sell limit cancelled the
+    # limit and placed the market order while the limit was still
+    # `PendingCancel`. The server counts that as a working reduction, deferred
+    # the replacement behind it, and the position was left with no exit.
+
+    def _resting_sell(self, mock_client, statuses):
+        """A resting SELL 50 limit (order 11) against a long 50 whose status,
+        read after the cancel, walks through ``statuses`` (the last one stays)."""
+        from types import SimpleNamespace
+        contract = FakeContract(conId=4391, symbol='AMD')
+        order = FakeOrder(orderId=11, action='SELL', orderType='LMT', lmtPrice=100.0, totalQuantity=50)
+        trade = FakeTrade(contract=contract, order=order,
+                          orderStatus=FakeOrderStatus(status='Submitted', filled=0, remaining=50))
+        rpc = mock_client.rpc.return_value
+        rpc.get_positions.return_value = [SimpleNamespace(contract=contract, position=50.0)]
+        rpc.get_status.return_value = {'require_proposal_approval': True}
+        rpc.cancel_order.return_value = SuccessFail.success()
+        rpc.place_expressive_order.return_value = SuccessFail.success()
+        reads = {'n': 0}
+        pending = list(statuses)
+
+        def get_trades():
+            reads['n'] += 1
+            if reads['n'] > 1 and rpc.cancel_order.called:        # reads after the cancel
+                status = pending.pop(0) if len(pending) > 1 else pending[0]
+                trade.orderStatus = status
+            return {11: [trade]}
+        rpc.get_trades.side_effect = get_trades
+        return rpc
+
+    def test_to_market_waits_for_the_broker_to_confirm_the_cancel(self, monkeypatch):
+        import time as _time
+        monkeypatch.setattr(_time, 'sleep', lambda _s: None)
+        mock_client = _make_mock_rpc()
+        rpc = self._resting_sell(mock_client, [
+            FakeOrderStatus(status='PendingCancel', filled=0, remaining=50),
+            FakeOrderStatus(status='PendingCancel', filled=0, remaining=50),
+            FakeOrderStatus(status='Cancelled', filled=0, remaining=50)])
+        placed_at_status = []
+        rpc.place_expressive_order.side_effect = lambda **kw: (
+            placed_at_status.append(rpc.get_trades.side_effect()[11][0].orderStatus.status)
+            or SuccessFail.success())
+
+        assert _make_mmr_with_mock(mock_client).to_market(11).is_success()
+        assert placed_at_status == ['Cancelled']        # never while the limit was PendingCancel
+        assert rpc.place_expressive_order.call_args[1]['quantity'] == 50.0
+
+    def test_to_market_places_nothing_when_the_cancel_is_never_confirmed(self, monkeypatch):
+        import time as _time
+        monkeypatch.setattr(_time, 'sleep', lambda _s: None)
+        mock_client = _make_mock_rpc()
+        rpc = self._resting_sell(mock_client, [FakeOrderStatus(status='PendingCancel', filled=0, remaining=50)])
+        mmr = _make_mmr_with_mock(mock_client)
+        mmr.TO_MARKET_CANCEL_WAIT_S = 0.05
+
+        result = mmr.to_market(11)
+
+        assert not result.is_success()
+        assert 'not confirmed' in result.error and 'PendingCancel' in result.error
+        rpc.place_expressive_order.assert_not_called()
+
+    def test_to_market_places_nothing_when_the_limit_filled_instead(self, monkeypatch):
+        import time as _time
+        monkeypatch.setattr(_time, 'sleep', lambda _s: None)
+        mock_client = _make_mock_rpc()
+        rpc = self._resting_sell(mock_client, [FakeOrderStatus(status='Filled', filled=50, remaining=0)])
+
+        result = _make_mmr_with_mock(mock_client).to_market(11)
+
+        assert not result.is_success()
+        assert 'filled during cancellation' in result.error
+        rpc.place_expressive_order.assert_not_called()
+
+    def test_to_market_replaces_only_what_a_partial_fill_left(self, monkeypatch):
+        import time as _time
+        monkeypatch.setattr(_time, 'sleep', lambda _s: None)
+        mock_client = _make_mock_rpc()
+        rpc = self._resting_sell(mock_client, [FakeOrderStatus(status='Cancelled', filled=20, remaining=30)])
+
+        assert _make_mmr_with_mock(mock_client).to_market(11).is_success()
+        assert rpc.place_expressive_order.call_args[1]['quantity'] == 30.0
+
+    def test_to_market_places_nothing_when_the_outcome_cannot_be_read(self):
+        mock_client = _make_mock_rpc()
+        rpc = self._resting_sell(mock_client, [FakeOrderStatus(status='Cancelled')])
+        first = rpc.get_trades.side_effect
+
+        def get_trades():
+            if rpc.cancel_order.called:
+                raise TimeoutError('get_trades timed out')
+            return first()
+        rpc.get_trades.side_effect = get_trades
+
+        result = _make_mmr_with_mock(mock_client).to_market(11)
+
+        assert not result.is_success()
+        assert 'could not be read' in result.error
+        rpc.place_expressive_order.assert_not_called()
 
     def test_to_market_order_not_found(self):
         mock_client = _make_mock_rpc()
