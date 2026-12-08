@@ -55,16 +55,27 @@ def combined_ic_estimate(mean_ic: float, n_signals: int,
 
     Returns None when the inputs cannot support the estimate. A correlation of
     exactly -1/(k-1) drives the denominator to zero, which is the algebraic
-    edge of a perfectly hedged set rather than an infinite IC.
+    edge of a perfectly hedged set rather than an infinite IC. A count no
+    float can hold, or one so large that the estimate is not a finite number,
+    is the same answer: an int above 1.8e308 raised OverflowError here, and a
+    count of 1e305 over a tiny denominator returned infinity (NaN for a zero
+    IC, which failed the postcondition).
     """
     if n_signals < 1 or not math.isfinite(mean_ic):
         return None
     if not math.isfinite(mean_correlation) or not (-1.0 <= mean_correlation <= 1.0):
         return None
-    denom = 1.0 + (n_signals - 1) * mean_correlation
+    try:
+        count = float(n_signals)
+    except OverflowError:
+        return None
+    denom = 1.0 + (count - 1.0) * mean_correlation
     if denom <= 1e-12:
         return None
-    return abs(mean_ic) * math.sqrt(n_signals / denom)
+    estimate = abs(mean_ic) * math.sqrt(count / denom)
+    if not math.isfinite(estimate):
+        return None
+    return estimate
 
 
 def cross_sectional_zscore(frame: Any, min_names: int = 5) -> Any:
