@@ -1376,6 +1376,11 @@ class MMR:
         """Cancel all open orders."""
         return self._rpc.rpc(return_type=SuccessFail[list[int]]).cancel_all()
 
+    # How long `to_market` waits for the broker to confirm the cancel of the
+    # order it replaces, and the statuses that mean the order has ended.
+    TO_MARKET_CANCEL_WAIT_S = 5.0
+    _ENDED_ORDER_STATUSES = frozenset({'Cancelled', 'ApiCancelled', 'Inactive', 'Filled'})
+
     def to_market(self, order_id: int) -> SuccessFail:
         """Cancel an open limit order and re-place as market, preserving stop-loss children."""
         trades_raw: dict[int, list[Trade]] = self._rpc.rpc(
@@ -1456,17 +1461,43 @@ class MMR:
                        f'({getattr(cancel_result, "error", "?")}); not placing market '
                        f'order to avoid double execution'))
 
-        # Re-read the order to pick up any fill that landed during cancellation and
-        # recompute the still-unfilled quantity. If it fully filled in the window,
-        # there is nothing left to convert.
-        try:
-            trades_after = self._rpc.rpc(
-                return_type=dict[int, list[Trade]]
-            ).get_trades()
-            if trades_after and order_id in trades_after:
-                remaining = _remaining(trades_after[order_id][0])
-        except Exception as ex:
-            logging.warning(f'to_market: could not re-read order #{order_id} after cancel: {ex}')
+        # The cancel above was only REQUESTED: the order stays `PendingCancel`
+        # until the broker confirms (about 0.3 s on a quiet day). Wait for the
+        # order to END before placing anything. Two reasons, both found live
+        # (2026-12-08, `to-market` of a resting sell limit):
+        #   * the server still counts a pending-cancel order as a working
+        #     reduction, so the replacement was DEFERRED behind the very order
+        #     it replaces — the limit was gone and nothing was placed;
+        #   * a cancel that loses the race to a fill would otherwise leave the
+        #     fill AND the market order (the double execution the comment above
+        #     is about).
+        # The same read picks up any fill that landed during cancellation.
+        import time
+        final_status = ''
+        deadline = time.monotonic() + self.TO_MARKET_CANCEL_WAIT_S
+        while True:
+            try:
+                trades_after = self._rpc.rpc(
+                    return_type=dict[int, list[Trade]]
+                ).get_trades()
+            except Exception as ex:
+                return SuccessFail.fail(error=(
+                    f'Order #{order_id}: cancel requested, but its outcome could not be read '
+                    f'({type(ex).__name__}: {ex}); no market order placed. Check `mmr orders`.'))
+            current = (trades_after or {}).get(order_id)
+            if current:
+                final_status = str(getattr(getattr(current[0], 'orderStatus', None), 'status', '') or '')
+                remaining = _remaining(current[0])
+                if final_status == 'Filled':
+                    remaining = 0.0
+            if final_status in self._ENDED_ORDER_STATUSES:
+                break
+            if time.monotonic() >= deadline:
+                return SuccessFail.fail(error=(
+                    f'Order #{order_id}: cancel requested but not confirmed by the broker within '
+                    f'{self.TO_MARKET_CANCEL_WAIT_S:g}s (status {final_status or "unknown"}); no market '
+                    f'order placed, to avoid executing twice. Check `mmr orders`, then `mmr close` or retry.'))
+            time.sleep(0.2)
         if remaining <= 0:
             return SuccessFail.fail(
                 error=f'Order #{order_id} filled during cancellation; nothing left to convert')
