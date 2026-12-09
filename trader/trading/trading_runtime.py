@@ -392,10 +392,7 @@ class Trader():
             self.client.connect()
 
             # Track IB upstream connectivity via error codes
-            self.client.error_subject.subscribe(AnonymousObserver(
-                on_next=self._on_ib_error,
-                on_error=lambda e: None,
-            ))
+            self._watch_ib_status()
 
             # Hard safety gate: refuse to run unless we're pinned to exactly
             # one configured account that IB actually manages (and it matches
@@ -762,6 +759,22 @@ class Trader():
         # A startup replay that timed out leaves replay_required=True, which
         # refuses every open. Keep retrying on the same scheduler.
         self._start_execution_replay_retry()
+
+    def _watch_ib_status(self) -> None:
+        """Follow what IB says about its own connectivity: the error stream
+        (1100 / 1101 / 1102, broken farms) and the "farm is OK" messages,
+        which IBAIORx keeps out of that stream and hands to listeners."""
+        self.client.error_subject.subscribe(AnonymousObserver(
+            on_next=self._on_ib_error,
+            on_error=lambda e: None,
+        ))
+        listeners = self.client.farm_ok_listeners
+        if self._on_farm_ok not in listeners:
+            listeners.append(self._on_farm_ok)
+
+    def _on_farm_ok(self, code: int, message: str) -> None:
+        """A farm's broken spell is over (2104 / 2106 / 2107 / 2158)."""
+        self._farms().note(int(code), str(message or ''), time.monotonic())
 
     def _on_ib_error(self, error: IBAIORxError):
         """Track IB upstream connectivity from error codes.
