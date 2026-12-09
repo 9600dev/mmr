@@ -29,6 +29,7 @@ import tempfile
 from decimal import Decimal
 from unittest.mock import AsyncMock
 
+import numpy as np
 import pytest
 from hypothesis import HealthCheck, event, example, given, settings, strategies as st
 from ib_async import Order, OrderStatus, Position, Stock, Trade
@@ -428,6 +429,61 @@ async def test_the_same_resize_intent_never_sends_twice(resize_on):
     repeat = await TraderServiceApi(trader).resize_position(stock(), 60, client_intent_id='one-trim')
     assert not repeat.is_success() and 'UNKNOWN' in repeat.error
     assert sent(trader) == [('SELL', 40.0)]
+
+
+# ---------------------------------------------------------------------------
+# A target that arrives as a numpy number
+# ---------------------------------------------------------------------------
+#
+# The SDK and the CLI send the target as a Python number. The RPC does not
+# insist on one: a numpy scalar crosses the wire as it was sent (the restricted
+# unpickler admits numpy scalars) and reaches the resize arithmetic unchanged.
+# Beside a position the server read itself - a Python float - that arithmetic
+# is done in doubles for every numpy target but one kind (the next section),
+# and the answers below are the right ones.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target', 'order'), [
+    (100, np.float64(60.0), ('SELL', 40.0, 'MKT')),        # a numpy float64 IS a Python float
+    (-100, np.float64(-60.0), ('BUY', 40.0, 'MKT')),
+    (100, np.float64(0.0), ('SELL', 100.0, 'MKT')),
+])
+async def test_a_numpy_float_target_inside_the_position_is_trimmed_like_any_other(resize_on, held, target, order):
+    result, trader = await resize_on(held, target)
+    assert result.is_success(), result.error
+    assert _new(trader) == [order]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target'), [
+    (100, np.int16(300)),            # grow a long
+    (100, np.int8(-50)),             # through zero
+    (100, np.int8(-128)),            # ... as far as an int8 goes
+    (100, np.float32(100.5)),
+    (100, np.uint64(2 ** 64 - 1)),
+    (-100, np.int16(-300)),          # grow a short
+    (-100, np.int8(50)),             # through zero from the short side
+    (0, np.int16(5)),                # open from flat
+    (0, np.int8(-5)),
+    (0, np.int8(-127)),              # one above the least an int8 can hold
+    (0, np.float64(-128.0)),
+])
+async def test_a_numpy_target_that_grows_or_crosses_zero_is_deferred_like_any_other(resize_on, held, target):
+    result, trader = await resize_on(held, target)
+    assert not result.is_success()
+    assert result.error == ('DEFERRED: coordinated resize supports reductions; '
+                            'use a reviewed proposal to grow')
+    assert trader.placed == [] and submissions(trader) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', [np.float64('nan'), np.float32('inf'), np.float64('-inf')])
+async def test_a_numpy_target_that_is_not_a_number_is_refused_like_any_other(resize_on, target):
+    result, trader = await resize_on(100, target)
+    assert not result.is_success()
+    assert result.error == 'resize requires finite target and exact conId'
+    assert trader.placed == []
+    assert trader.client.ib.reqPositionsAsync.await_count == 0
 
 
 # ---------------------------------------------------------------------------
