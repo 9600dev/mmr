@@ -3,7 +3,9 @@ from trader.common.logging_helper import setup_logging
 from trader.data.data_access import TickData, TickStorage
 from trader.data.event_store import EventType, TradingEvent
 from trader.data.market_data import normalize_historical
-from trader.data.market_session import bar_open_refusal, close_by_on, in_regular_session
+from trader.data.market_session import (
+    bar_open_refusal, close_by_on, in_regular_session, session_bar_mask,
+)
 from trader.strategy.parameters import _coerce_param, _coerce_loose, session_bar_ts
 from trader.data.store import DateRange
 from trader.data.universe import UniverseAccessor
@@ -11,7 +13,7 @@ from trader.objects import Action, BarSize
 from trader.simulation.slippage import FixedBPS, SlippageModel
 from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.strategy import Signal, Strategy, StrategyContext, StrategyState
-from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence
+from typing import Any, Dict, FrozenSet, List, NamedTuple, Optional, Sequence, Tuple, cast
 
 from collections.abc import Iterable
 import datetime as dt
@@ -139,6 +141,37 @@ class BacktestConfig:
     #     the venue closes early (``market_session.close_by_on``).
     # The single-instrument replay only; cross-sectional books trade daily.
     session_calendars: Optional[Dict[int, Optional[str]]] = None
+
+
+def _session_bars_only(frame: pd.DataFrame, calendar_name: str) -> Tuple[pd.DataFrame, int]:
+    """``frame`` without the bars the live runtime never shows a strategy
+    (``market_session.session_bar_mask``), and how many those were.
+
+    A frame whose index carries no timezone is returned as it is: the replay
+    reads such a frame as session wall time, and which instants its rows are
+    cannot be known here. A calendar that cannot be read keeps its day's bars
+    (the mask fails open); a mask that cannot be computed at all keeps the
+    frame - losing every bar would turn a calendar-library fault into "no
+    trades", which looks like a result."""
+    index = frame.index
+    if not isinstance(index, pd.DatetimeIndex) or index.tz is None or frame.empty:
+        return frame, 0
+    try:
+        keep = session_bar_mask(index, calendar_name)
+    except Exception as ex:
+        logging.warning('session bar gate could not be applied (%s): %s; replaying every stored bar',
+                        calendar_name, ex)
+        return frame, 0
+    dropped = int((~keep).sum())
+    return (frame.loc[keep], dropped) if dropped else (frame, 0)
+
+
+def session_rules_apply(config: 'BacktestConfig') -> bool:
+    """Does this run apply the venue-session rules (``session_calendars``)?
+    Only with a calendar AND intraday bars: a daily bar is decided after the
+    close by design, and is a session label rather than an instant."""
+    seconds = _bar_interval_seconds(config.bar_size)
+    return bool(config.session_calendars) and seconds is not None and seconds < 86400
 
 
 def _bar_interval_seconds(bar_size: BarSize) -> Optional[float]:
@@ -576,6 +609,15 @@ class Backtester:
 
         date_range = DateRange(start=self.config.start_date, end=self.config.end_date)
 
+        # Regular-session rules (see BacktestConfig.session_calendars). Off
+        # unless a calendar was supplied AND the bars are intraday: a daily bar
+        # is decided after the close by design.
+        calendars: Dict[int, Optional[str]] = dict(self.config.session_calendars or {})
+        bar_seconds = _bar_interval_seconds(self.config.bar_size)
+        session_rules = session_rules_apply(self.config)
+        # Bars the live runtime would never have shown the strategy, per conid.
+        session_bars_dropped: Dict[int, int] = {}
+
         # Load all historical data for each conid
         all_data: Dict[int, pd.DataFrame] = {}
         for conid in conids:
@@ -586,6 +628,10 @@ class Backtester:
                     normalized = normalize_historical(data)
                     # Drop rows with NaN close prices (e.g. future dates from API)
                     normalized = normalized.dropna(subset=['close'])
+                    if session_rules and calendars.get(conid):
+                        normalized, dropped = _session_bars_only(normalized, cast(str, calendars[conid]))
+                        if dropped:
+                            session_bars_dropped[conid] = dropped
                     if len(normalized) > 0:
                         all_data[conid] = normalized
                     logging.info(f'loaded {len(normalized)} bars for conid {conid}')
@@ -629,13 +675,6 @@ class Backtester:
         # loop; used at the end to compute time_in_market_pct (a list rather
         # than a count so a measurement window can count its own bars).
         in_market: List[bool] = []
-
-        # Regular-session rules (see BacktestConfig.session_calendars). Off
-        # unless a calendar was supplied AND the bars are intraday: a daily bar
-        # is decided after the close by design.
-        calendars: Dict[int, Optional[str]] = dict(self.config.session_calendars or {})
-        bar_seconds = _bar_interval_seconds(self.config.bar_size)
-        session_rules = bool(calendars) and bar_seconds is not None and bar_seconds < 86400
 
         def _sent_outside_regular(conid, signal_ts) -> bool:
             """Would the order for a signal seen on the bar at ``signal_ts`` go
@@ -1128,6 +1167,10 @@ class Backtester:
         if window is not None:
             result.diagnostics.update(
                 self._window_diagnostics(window, all_trades, in_market))
+        if session_bars_dropped:
+            # Stored bars the live runtime never shows a strategy (the US
+            # overnight session, the ASX opening-auction minute): not replayed.
+            result.diagnostics['session_bars_dropped'] = dict(session_bars_dropped)
 
         logging.info(
             f'backtest complete: {len(trades)} trades, '

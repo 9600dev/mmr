@@ -1026,21 +1026,10 @@ class StrategyRuntime():
                 keep.loc[stamp] = (not lookup.evaluable or
                                   (lookup.window is not None and lookup.window[1] <= observed))
         else:
-            # Include adjacent calendar dates for overnight/Asian sessions;
-            # vector comparisons keep this O(bars + sessions), not per tick.
-            days = set(index.date)
-            days |= {day + dt.timedelta(days=offset) for day in list(days) for offset in (-1, 1)}
-            for day in sorted(days):
-                lookup = session_intervals(name, day)
-                if not lookup.evaluable:
-                    keep |= index.date == day
-                elif lookup.window:
-                    intervals = lookup.intervals or (lookup.window,)
-                    for start, end in intervals:
-                        mask = (index >= start) & (index <= end)
-                        if end != lookup.window[1]:
-                            mask &= index < end
-                        keep |= mask
+            # The one rule for which intraday bars a strategy sees; the
+            # backtester applies the same function under live semantics.
+            from trader.data.market_session import session_bar_mask
+            keep = pd.Series(session_bar_mask(index, name), index=index)
         refused = frame.index[~keep.to_numpy()]
         if len(refused):
             self._note_out_of_session(conId, refused[-1])
