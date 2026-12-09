@@ -73,6 +73,20 @@ _ORACLE_EXCLUSIONS = {
     'tests/invariants/test_approved_order.py',
     # Static assertions about the strategy manifest, not kernel behaviour.
     'tests/invariants/test_manifest.py',
+    # The gates on both order paths (2026-12-10). System properties through the
+    # real RPC handlers, Trader and executioner: what they constrain lives in
+    # trading_runtime.py, trader_service_api.py and executioner.py, none of it in
+    # only_mutate, and what verifies THEM is a kill table of hand-written wrong
+    # implementations rather than mutmut. Measured with all three in the oracle:
+    # no further mutant killed in exit_class (29 / 2), order_split (62 / 3) or
+    # risk_gate (600 / 35 with 3 of 638 unfinished; 602 / 36 without them), while
+    # every surviving mutant they cover costs their 70 s and every HANGING one
+    # (order_split has three) holds a worker for that time x mutmut's timeout
+    # multiplier - three were still running after 19 minutes. Move them into the
+    # oracle when a module they drive end to end enters only_mutate.
+    'tests/invariants/test_direct_gate_moving_position.py',
+    'tests/invariants/test_expressive_gate_split.py',
+    'tests/invariants/test_gates_both_paths.py',
 }
 
 
