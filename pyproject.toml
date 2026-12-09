@@ -253,6 +253,11 @@ only_mutate = [
     "trader/trading/gate_evidence.py",
     "trader/trading/reduction_capacity.py",
     "trader/trading/approved_order.py",
+    # The approved-proposal match (WP-04). With require_proposal_approval on it
+    # is the ONLY thing that lets an opening share reach the broker, and it was
+    # eleven conjuncts inline in the RPC handler, where each one - and the whole
+    # match, as bool(proposal) - could be replaced by True with the suite green.
+    "trader/trading/proposal_authorization.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -463,4 +468,9 @@ pytest_add_cli_args_test_selection = [
     # through the real position read, and the capacity arithmetic of working
     # reductions wherever that lives.
     "tests/invariants/test_reduction_coordination_books.py",
+    # WP-04: the spec of the approved-proposal match, and the match through the
+    # real RPC handler and ProposalStore (examples, properties, the differential
+    # against the block as it stood inline, and the kernel-level tables).
+    "tests/invariants/test_proposal_authorization.py",
+    "tests/test_proposal_match_wiring.py",
 ]

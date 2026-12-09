@@ -108,6 +108,12 @@ TARGETS = [
     "trader.trading.reduction_capacity.is_blocking",
     "trader.trading.reduction_capacity.working_quantity",
     "trader.trading.reduction_capacity.reserved_capacity",
+    # WP-04. Both take only booleans and numbers and are CONFIRMED over all
+    # paths (not merely "no counterexample in the budget"); the text-level
+    # comparison beside them is deliberately not contracted, because CrossHair
+    # cannot explore string equality and reported a deleted condition clean.
+    "trader.trading.proposal_authorization.size_approved",
+    "trader.trading.proposal_authorization.proposal_authorizes",
 ]
 
 
