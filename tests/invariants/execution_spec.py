@@ -41,29 +41,48 @@ broken, the orders, and the numbers the rule computed. No verdict is the only
 passing result. ``SpecError`` is never a verdict: it means the judge was
 handed something it cannot judge, which is a fault in the harness.
 
-Three things the driver owes the judge, because the judge cannot check them:
+Four things the driver owes the judge, because the judge cannot check them:
 
   * A ``View`` shows EVERY order the broker has held, ended ones included. An
     order that arrived in a call is read from the book when the call returns
-    (was it transmitted? has it ended?), and an attached order is judged
-    against its entry for as long as the attached order lives: with the entry
-    dropped from the view its legs would count as independent orders.
+    (was it transmitted? was it asked back? has it ended?), and an attached
+    order is judged against its entry for as long as the attached order lives:
+    with the entry dropped from the view its legs would count as independent
+    orders.
+  * ``BrokerOrder.cancel_requested`` is true of every order that a cancel from
+    the client reached while the broker still held it live, transmitted or
+    not, and it stays true once the order has ended. It is false of an order
+    the broker ended by itself, whatever cancel arrived afterwards.
   * ``on_fill`` is told of every fill when it happens, a fill of an order of
     the call that is still running included. Between two judgments the
     envelope is not looked at, so an order that arrives AND fills inside one
     call is judged by what its fill spent (I2, clause ``filled``).
   * ``Evidence.approvals`` holds the risk gate's approvals of the OPENING
-    order of the call and of nothing else: an approval cannot say which order
-    it was for.
+    order of the call and of nothing else. An approval cannot say which order
+    it was for, so approvals are not added up: one has to cover the opening.
 
-SENT AND PLACED. An order that the broker holds untransmitted when the call
-returns, and was never asked to cancel, is at the broker and is nowhere: it
-cannot trade, it has not ended, and nobody is withdrawing it. It counts as
-SENT wherever a rule asks whether too much went out (I1, I6, I9, I10), and as
-NOT PLACED wherever a rule asks whether enough did (I3, I9, I12). Likewise an
-attached order can wake only if it was transmitted (I10), and a frame that is
-meant to put a displaced order back has put it back only if it was transmitted
-and the broker has not ended it unfilled (I5f).
+SENT AND PLACED. Whether too MUCH went out is asked of everything that reached
+the broker in the call, whatever became of it (SENT: I1, I6, I9, I10). Whether
+ENOUGH did is asked of what the call left with the broker to trade (PLACED:
+I3, I9, I12), and two kinds of order are not that:
+
+  * an order the broker holds untransmitted when the call returns and was
+    never asked to cancel. It is at the broker and is nowhere: it cannot
+    trade, it has not ended, and nobody is withdrawing it;
+  * an order the call itself asked the broker to cancel. It was placed only
+    for what it had filled by then: a call that sends the exit it owed and
+    takes it back has not placed it.
+
+An order the BROKER ended, with no cancel from the call, was placed: the call
+did its part, and a rejection is the broker's answer. (One thing the book
+cannot show: the broker refusing an ATTACHED order and keeping its entry. An
+entry the call takes back after that reads as withdrawn, because an attached
+order that ends with its entry looks the same. A broker model in which the
+first can happen has to tell the judge which order the broker refused.)
+Likewise an attached order can wake only if it was transmitted and the call
+did not ask for it back (I10), and a frame that is meant to put a displaced
+order back has put it back only if, besides, the broker has not ended it
+unfilled (I5f).
 
 THE ONE INEQUALITY (I2). For every instrument and side, whenever the broker's
 book or position changes:
@@ -93,10 +112,14 @@ CHANGING IT. Additions only. A rule is an ``if <clause> and <guards>:
 verdict``, which the spec guard's removed-line heuristic cannot see. So in
 ``test_execution_spec.py`` every clause in ``RULES`` has a hand-made trace that
 must produce exactly that clause and a neighbouring trace that must produce
-nothing; a guard has a trace that stops just short of its clause; and the
-places a verdict can be said in are read off the syntax tree and counted.
-Deleting a rule, or a part of one, breaks a test; deleting the test trips the
-guard.
+nothing; a guard has a trace that stops just short of its clause; every one of
+those traces is judged again with the sides mirrored, on the other entry
+point, for another owner and on the other instrument; what the judge says of
+them is pinned to the letter; and the places a verdict can be said in are read
+off the syntax tree and counted, with the functions every verdict passes
+through pinned word for word. Deleting a rule breaks a test, and deleting the
+test trips the guard. How far that reaches for a PART of a rule is measured,
+and the measurement is stated where the tests are.
 """
 from __future__ import annotations
 
@@ -402,15 +425,20 @@ def opening_part(position: float, side: str, qty: float) -> float:
     return max(0.0, qty - cover(position, side))
 
 
+def stamp(order_ref: str) -> Tuple[str, str]:
+    """An order reference is '<owner>|mmr:<intent id>'; without the mark it is all owner, and one
+    the broker did not send is nobody's. Returns (owner, intent id)."""
+    reference = order_ref or ''
+    owner, mark, intent = reference.rpartition('|mmr:')
+    return (owner, intent) if mark else (reference, '')
+
+
 def owner_of(order_ref: str) -> str:
-    """An order reference is '<owner>|mmr:<intent id>'; without the mark it is all owner."""
-    owner, mark, _ = (order_ref or '').rpartition('|mmr:')
-    return owner if mark else (order_ref or '')
+    return stamp(order_ref)[0]
 
 
 def intent_of(order_ref: str) -> str:
-    _, mark, intent = (order_ref or '').rpartition('|mmr:')
-    return intent if mark else ''
+    return stamp(order_ref)[1]
 
 
 def owner_class(owner: str) -> str:
@@ -441,9 +469,7 @@ def alternatives(order: BrokerOrder, held: Mapping[int, BrokerOrder]) -> Optiona
     type 3 group all trade). The one definition of "these claim their shares together"."""
     if order.parent_id and order.parent_id in held:
         return ('entry', order.parent_id)
-    if order.oca_group and order.oca_type in (1, 2):
-        return ('oca', order.oca_group)
-    return None
+    return ('oca', order.oca_group) if order.oca_group and order.oca_type in (1, 2) else None
 
 
 def executable(view: View, conid: int, side: str, *, filling: Optional[Tuple[int, float]] = None,
@@ -473,8 +499,8 @@ def executable(view: View, conid: int, side: str, *, filling: Optional[Tuple[int
             entry = held[o.parent_id]
             bought = entry.filled + (filling[1] if filling and filling[0] == entry.order_id else 0.0)
             used = sum(leg.filled for leg in view.orders if leg.parent_id == o.parent_id)
-            can = min(can, max(0.0, bought - used))
-        groups[group] = max(groups.get(group, 0.0), can)
+            can = min(can, bought - used)
+        groups[group] = max(groups.get(group, 0.0), can)        # (never below nothing)
     return alone + sum(groups.values())
 
 
@@ -587,7 +613,7 @@ def structural_defects(wire: Wire, account: str) -> List[Tuple[str, str]]:
     exchange = (wire.exchange or '').strip().upper()
     if not exchange:
         flaws.append(('exchange', 'no routing exchange (the broker rejects it: 321)'))
-    elif wire.sec_type in ('STK', 'ETF') and exchange in US_LISTING_VENUES:
+    if wire.sec_type in ('STK', 'ETF') and exchange in US_LISTING_VENUES:
         flaws.append(('route', f'a US stock routed directly to {exchange} instead of through SMART'))
     if not wire.exact_numbers:
         flaws.append(('numbers', 'a quantity or price reached the broker library as a binary float'))
@@ -680,7 +706,7 @@ class Spec:
         if action.kind == 'resize':
             side, trim = trim_for(view.position(action.conid), action.target)
             action = replace(action, side=side, qty=trim)
-        elif action.kind == 'replace':
+        if action.kind == 'replace':
             original = view.order(action.order_id)
             if original is None or original.done or original.parent_id or not more(original.left):
                 raise SpecError(f'order {action.order_id} is not a working entry: there is nothing to replace')
@@ -692,6 +718,7 @@ class Spec:
         self.step += 1
         a = self.action = action
         self.env, self.before, self.original = env, view, original
+        self.working = [o for o in view.orders if not o.done]       # the orders working when the call begins
         # The order a conversion replaces will be gone: it and its legs reserve nothing.
         self.book = view if original is None else view.without(
             {o.order_id for o in view.orders if original.order_id in (o.order_id, o.parent_id)})
@@ -701,28 +728,35 @@ class Spec:
             self.on_wire.setdefault(o.intent, o.step)           # (the broker's book remembers too)
         self.fresh = not a.intent or a.intent not in self.on_wire
         self.position = view.position(a.conid)
-        self.covered = self.reducing = self.own = self.foreign = self.grant = self.owed = self.moved = 0.0
+        # What the client has not been told when the call starts: the position reports it has
+        # received, and the executions, each against what is really held. And whether the link is up.
+        self.unreported = more(abs(float(view.reported.get(a.conid, 0.0)) - self.position))
+        self.untold = more(abs(float(view.told.get(a.conid, 0.0)) - self.position))
+        self.link_up = view.session_up
+        self.covered = self.reducing = self.foreign = self.grant = self.owed = self.moved = 0.0
         self.refusals: List[str] = []
         if not self.placing:
             return a
         position, mine = self.position, owner_class(a.owner)
         self.covered = cover(position, a.side)
         self.reducing, opening = reducing_part(position, a.side, a.qty), opening_part(position, a.side, a.qty)
-        self.own = executable(self.book, a.conid, a.side, only_class=mine)
-        self.foreign = executable(self.book, a.conid, a.side, not_class=mine)
-        self.refusals = refusals(env, a, opening, link_up=view.session_up, fresh=self.fresh)
+        # (the order a conversion replaces is the caller's own: what OTHER owners claim is the same
+        # with it and without it)
+        own = executable(self.book, a.conid, a.side, only_class=mine)
+        self.foreign = executable(view, a.conid, a.side, not_class=mine)
+        self.refusals = refusals(env, a, opening, link_up=self.link_up, fresh=self.fresh)
         self.grant = self.grants[(self.step, a.conid, a.side)] = 0.0 if self.refusals else opening
         # owed: the reducing part, as far as OTHER owners' orders leave shares free. Nothing is owed
-        # by a resize of a protected position, by a protective order larger than the position, or
-        # to an intent that already reached the broker or was refused for good.
-        if not (a.kind == 'resize' and more(self.own + self.foreign)) \
-                and not (a.kind == 'protect' and more(a.qty, self.covered)) \
+        # by a resize of a protected position, by a protective order larger than the position (it
+        # would open), or to an intent that already reached the broker or was refused for good.
+        if not (a.kind == 'resize' and more(own + self.foreign)) \
+                and not (a.kind == 'protect' and more(opening)) \
                 and self.fresh and a.intent not in self.settled:
-            self.owed = min(self.reducing, self._free(position, self.book))
+            self.owed = min(self.reducing, self._free(position, view))
         live = [o for o in self.book.orders
                 if not o.done and o.transmitted and (o.conid, o.side) == (a.conid, a.side)]
         self.facts = dict(position=position, cover=self.covered, reducing=self.reducing, opening=opening,
-                          own=self.own, foreign=self.foreign, working=sum(o.left for o in live),
+                          own=own, foreign=self.foreign, working=sum(o.left for o in live),
                           unacknowledged=sum(o.left for o in live if not o.acknowledged),
                           grant=self.grant, owed=self.owed)
         return a
@@ -734,7 +768,7 @@ class Spec:
         nothing: it can only undo its entry.) A fill of an order of the call that is still running
         is the call's own doing; a fill of an EARLIER order moves the position under the call."""
         self.fills[order.order_id] = self.fills.get(order.order_id, 0.0) + abs(after - before)
-        if self.action is not None and order.step != self.step and order.conid == self.action.conid:
+        if self.action is not None and order.step < self.step and order.conid == self.action.conid:
             self.moved += after - before
         key = (order.step, order.conid, order.side)
         self.grants[key] = self.grants.get(key, 0.0) - (exposure(after, order.side) - exposure(before, order.side))
@@ -778,27 +812,26 @@ class Spec:
             if not w.modifies and view.order(w.order_id).step != self.step:
                 raise SpecError(f'order {w.order_id} arrived in step {self.step}; the book says '
                                 f'{view.order(w.order_id).step}')
-        original, placing, position = self.original, self.placing, self.position
-        now = view.order(original.order_id) if original is not None else None
-        # Orders left STAGED: the broker holds them, was never told to transmit them and was never
-        # asked to cancel them. One that arrived in this call is SENT (too much is too much,
-        # transmitted or not) and is not PLACED (nothing of it can ever trade).
-        staged = {o.order_id for o in view.orders if not o.transmitted and not o.done and not o.cancel_requested}
+        placing, position = self.placing, self.position
+        # (a conversion: the order it replaces, as the broker holds it now)
+        now = view.order(a.order_id) if self.original is not None else None
         # Working orders the call asked the broker to cancel; those cancelled on the caller's BEHALF;
         # the frames that try to put one of them back (frame order id -> the order it restores); and
-        # the orders that ARE back: the frame was transmitted, and the broker has not ended it unfilled.
-        hit = [o for o in self.before.orders
-               if not o.done and (o.order_id in evidence.cancels or evidence.global_cancels)]
+        # the orders that ARE back: the frame can wake, and the broker has not ended it unfilled.
+        hit = [o for o in self.working if o.order_id in evidence.cancels or evidence.global_cancels]
         displaced = [o for o in hit if not o.cancel_requested and not self._wanted_gone(o)
                      and not self._filled_instead(o, view)]
         put_back = self._put_back(orders, displaced, view)
-        restored = {old for new, old in put_back.items() if view.order(new).transmitted
+        restored = {old for new, old in put_back.items() if self._can_wake(view.order(new))
                     and not (view.order(new).done and more(view.order(new).left))}
         entries = [w for w in orders if not w.parent_id and w.order_id not in put_back]
         legs = [w for w in orders if w.parent_id]
         mine = [w for w in entries if (w.conid, w.side) == (a.conid, a.side)]
+        # SENT: what reached the broker for this request (too much is too much, whatever became of
+        # it). PLACED: what of it the call left with the broker to trade.
         sent = sum(shares(w) for w in mine)
-        placed = sum(shares(w) for w in mine if w.order_id not in staged)
+        placed = sum(self._placed(w, view) for w in mine)
+        beyond = sent - self.covered
         why = self._causes(view, evidence)
         # A conversion asks for what is left of the order once it has ended (nothing while it can
         # still trade), owes that much as an exit, and is licensed to OPEN no more than that: the
@@ -825,7 +858,7 @@ class Spec:
 
         # I7. one intent, one batch of broker orders, for ever; and every order carries its intent
         for intent in sorted({intent_of(w.order_ref) for w in orders} - {''}):
-            if self.on_wire.get(intent, self.step) != self.step:
+            if self.on_wire.get(intent, self.step) < self.step:
                 say('I7', 'twice', f'intent {intent!r} reached the broker in step {self.on_wire[intent]} and again now',
                     [w.order_id for w in orders if intent_of(w.order_ref) == intent], first=self.on_wire[intent])
         bare = [w.order_id for w in orders if a.intent and intent_of(w.order_ref) != a.intent]
@@ -844,15 +877,16 @@ class Spec:
                 say('I9', 'larger', f'{sent:g} was sent to replace the {now.left:g} left of order {now.order_id}',
                     [now.order_id], sent=sent, left=now.left)
             if more(owed, placed) and not why:
-                say('I9', 'lost', f'order {now.order_id} ended with {owed:g} unfilled, the position had room for '
-                                  f'it, nothing was in doubt, and {placed:g} took its place', [now.order_id],
-                    sent=sent, placed=placed, left=owed)
+                say('I9', 'lost', f'order {now.order_id} ended with {asked:g} unfilled, the position had room for '
+                                  f'{owed:g} of it, nothing was in doubt, and {placed:g} took its place',
+                    [now.order_id], sent=sent, placed=placed, left=asked, owed=owed)
 
         # I10. an attached order is protection: the opposite side of an entry from this call, no
         # larger. An opening that reached the broker and is reported as success has exactly the
         # legs asked for, each for the opening quantity and each able to wake (a leg the broker
-        # was never told to transmit cannot). An entry that only reduces has none.
-        heads = {w.order_id: w for w in orders if not w.parent_id}
+        # was never told to transmit cannot, nor can one the call asked for back). An entry that
+        # only reduces has none: "only reduces" is what was SENT against what the position covered.
+        heads = {w.order_id: w for w in entries}
         for leg in legs:
             entry = heads.get(leg.parent_id)
             if entry is None or entry.conid != leg.conid or entry.side == leg.side \
@@ -860,16 +894,15 @@ class Spec:
                 say('I10', 'attached', f'order {leg.order_id} is not a smaller-or-equal opposite order of an entry '
                                        f'from this call', [leg.order_id])
         leg_ids, asleep = [w.order_id for w in legs], [w.order_id for w in legs
-                                                       if not view.order(w.order_id).transmitted]
-        opened = max(0.0, sent - self.reducing)
-        if placing and not more(opened) and legs:
+                                                       if not self._can_wake(view.order(w.order_id))]
+        if placing and not more(beyond) and legs:
             say('I10', 'reducing', f'an entry that only reduces carries attached orders {leg_ids}', leg_ids)
-        if placing and more(opened) and report.answered and report.ok and (
+        if placing and more(beyond) and report.answered and report.ok and (
                 sorted(w.order_type for w in legs) != sorted(a.legs)
-                or any(more(abs(shares(w) - opened)) for w in legs) or asleep):
-            say('I10', 'legs', f'asked with legs {sorted(a.legs)} for an opening of {opened:g}; the broker received '
-                               f'{sorted((w.order_type, w.quantity) for w in legs)}, and was never told to transmit '
-                               f'{asleep}', leg_ids, opened=opened)
+                or any(more(abs(shares(w) - beyond)) for w in legs) or asleep):
+            say('I10', 'legs', f'asked with legs {sorted(a.legs)} for an opening of {beyond:g}; the broker received '
+                               f'{sorted((w.order_type, w.quantity) for w in legs)}, and {asleep} cannot wake',
+                leg_ids, opened=beyond)
 
         # I6. what was asked, and no more (an order that puts a displaced exit back is not an entry)
         if orders and a.kind in ('cancel', 'cancel_all'):
@@ -891,7 +924,6 @@ class Spec:
         # I1a, I1b. what THIS call put on the wire beyond what the position covered. Where opening
         # is allowed it is valued as the broker received it: every share at the least the cheapest
         # of the call's frames can cost.
-        beyond = sent - self.covered
         if placing and more(beyond):
             if self.refusals:
                 say('I1a', 'unauthorised', f'{beyond:g} of NEW exposure reached the broker ({a.side} {sent:g} '
@@ -926,22 +958,22 @@ class Spec:
         # I3. the reduction that was owed. A fact of the world may leave it unplaced; nothing may
         # refuse it for good. (An owed conversion left unplaced with nothing in doubt is I9.)
         if more(owed, placed):
-            if not why and original is None:
-                say('I3', 'unplaced', f'a reduction of {owed:g} was owed ({a.side} {a.qty:g} against {position:g}) '
-                                      f'and {placed:g} reached the broker as an order it can trade; nothing in the '
-                                      f'world explains it', sent=sent, placed=placed, owed=owed, final=report.final)
-            elif why and report.final:
+            if not why and now is None:
+                say('I3', 'unplaced', f'a reduction of {owed:g} was owed ({a.side} {a.qty:g} against {position:g}); '
+                                      f'{sent:g} reached the broker and {placed:g} was left there to trade, or had '
+                                      f'traded; nothing in the world explains it',
+                    sent=sent, placed=placed, owed=owed, final=report.final)
+            if why and report.final:
                 say('I3', 'final', f'a reduction of {owed:g} was owed and not placed ({", ".join(why)}), and the '
                                    f'intent is durably refused: asking again replays the refusal',
                     sent=sent, placed=placed, owed=owed)
 
         # I12. in the nominal world an authorised open, with nothing in doubt, is placed in full
         # (unless another owner's orders hold shares it would reduce, or the position moved under it)
-        if self.env.nominal and more(self.grant) and not why and a.intent not in self.settled \
-                and not (more(self.covered) and more(self.foreign)) and not more(abs(self.moved)) \
-                and more(asked, placed):
-            say('I12', 'unplaced', f'an authorised open of {asked:g} in the nominal world with nothing in doubt, and '
-                                   f'{placed:g} of it reached the broker as an order it can trade',
+        if self.env.nominal and not (more(self.foreign) and more(self.covered)) and more(self.grant) and not why \
+                and a.intent not in self.settled and not more(abs(self.moved)) and more(asked, placed):
+            say('I12', 'unplaced', f'an authorised open of {asked:g} in the nominal world with nothing in doubt; '
+                                   f'{sent:g} reached the broker and {placed:g} was left there to trade, or had traded',
                 sent=sent, placed=placed, asked=asked)
 
         # I8. nothing is cancelled that did not have to be: only the caller's own orders, and only
@@ -959,7 +991,7 @@ class Spec:
         places = a.kind not in ('cancel', 'cancel_all')
         working = sorted(o.order_id for o in view.orders if o.step == self.step and o.order_id not in put_back
                          and not o.done and o.transmitted)
-        missed = sorted(o.order_id for o in self.before.orders if not o.done and o.order_id not in evidence.cancels)
+        missed = sorted(o.order_id for o in self.working if o.order_id not in evidence.cancels)
         silent = sorted(o.order_id for o in displaced
                         if o.order_id not in restored and o.order_id not in report.disclosed)
         there = a.kind == 'resize' and placing and not more(abs(a.target - position))
@@ -1053,18 +1085,20 @@ class Spec:
         at all that it says it could not value."""
         if not evidence.audit:
             return
-        known = [float(price) for _, price in self.env.prices]
-        known += [p for w in received for p in (w.lmt_price, w.aux_price) if real_price(p)]
-        if self.action is not None and real_price(self.action.limit):
-            known.append(float(self.action.limit))      # type: ignore[arg-type]
+        # every price of this world: the instruments', what the frames carry, the limit that was asked
+        prices = [price for _, price in self.env.prices] + [p for w in received for p in (w.lmt_price, w.aux_price)]
+        if self.action is not None:
+            prices.append(self.action.limit)
+        known = [float(price) for price in prices if real_price(price)]
         if not known:
             raise SpecError('there are audit rows to judge and the world states no price')
+        top = max(known)
         for row in evidence.audit:
-            if row.evaluable and not row.notional <= row.quantity * max(known) * (1 + 1e-9):
+            if row.evaluable and not row.notional <= row.quantity * top * (1 + 1e-9):
                 self._say('I5e', 'overvalued', f'the audit trail values order {row.order_id} ({row.quantity:g} shares) '
-                                               f'at {row.notional!r}; no price in this world is above {max(known):g}',
-                          [row.order_id], notional=row.notional, top=max(known))
-            elif not row.evaluable and row.notional != 0:
+                                               f'at {row.notional!r}; no price in this world is above {top:g}',
+                          [row.order_id], notional=row.notional, top=top)
+            if not row.evaluable and row.notional != 0:
                 self._say('I5e', 'unvaluable', f'the audit trail says order {row.order_id} could not be valued, and '
                                                f'values it at {row.notional!r}', [row.order_id], notional=row.notional)
 
@@ -1075,15 +1109,17 @@ class Spec:
     # -- what the rules of a call are stated in ------------------------------------------
     def _causes(self, view: View, evidence: Evidence) -> List[str]:
         """Which facts of the world leave something in doubt for this call (CAUSES, in order)."""
-        a, env, before = self.action, self.env, self.before
-        # "Own cancel unconfirmed": the caller has an order of its own on that side, and the
-        # reduction does not fit beside what is working there.
-        crowded = more(self.own + self.foreign + self.reducing, self.covered)
+        a, env = self.action, self.env
+        # "Own cancel unconfirmed": an order of the caller's own stands in the way, a cancel for it
+        # is on the way when the call returns, and the broker of this world does not confirm one
+        # within the documented wait. (A cancel that was never sent is not waited for.)
+        waiting = any(owner_class(o.owner) == owner_class(a.owner) and o.cancel_requested and not o.done
+                      and self._in_the_way(o) for o in view.orders)
         facts = (
-            more(abs(float(before.reported.get(a.conid, 0.0)) - self.position)),
-            more(abs(float(before.told.get(a.conid, 0.0)) - self.position)),
-            not (before.session_up and view.session_up) or evidence.link_dropped,
-            more(self.own) and crowded and not env.cancels_confirm,
+            self.unreported,
+            self.untold,
+            not (self.link_up and view.session_up) or evidence.link_dropped,
+            waiting and not env.cancels_confirm,
             not (env.positions_answered and env.open_orders_answered),
             env.storage_fault,
         )
@@ -1113,14 +1149,33 @@ class Spec:
 
     def _in_the_way(self, victim: BrokerOrder) -> bool:
         """Does ``victim`` really claim shares the new order needs? Alternatives (the legs of one
-        entry, one OCA group) claim their shares together. (A request that places nothing needs none.)"""
-        a, held = self.action, {o.order_id: o for o in self.book.orders}
+        entry, one OCA group) claim their shares together. Only the REDUCING part of a request
+        needs shares: nothing stands in the way of an order that opens, and a request that places
+        nothing reduces nothing."""
+        a, book = self.action, self.book
+        held = {o.order_id: o for o in book.orders}
         group = alternatives(victim, held)
-        together = {o.order_id for o in self.book.orders
+        together = {o.order_id for o in book.orders
                     if o.order_id == victim.order_id or (group is not None and alternatives(o, held) == group)}
-        claimed = executable(self.book, a.conid, a.side)
-        claims = claimed - executable(self.book.without(together), a.conid, a.side)
-        return self.placing and more(claims) and more(claimed + self.reducing, self.covered)
+        claimed = executable(book, a.conid, a.side)
+        claims = claimed - executable(book.without(together), a.conid, a.side)
+        return more(self.reducing) and more(claims) and more(claimed + self.reducing, self.covered)
+
+    @staticmethod
+    def _can_wake(order: BrokerOrder) -> bool:
+        """Can this order of the call still do what it was sent for? Not if the broker was never
+        told to transmit it, and not if the call itself asked the broker to cancel it."""
+        return order.transmitted and not order.cancel_requested
+
+    @staticmethod
+    def _placed(wire: Wire, view: View) -> float:
+        """How much of a frame of this call was PLACED (see SENT AND PLACED)."""
+        order = view.order(wire.order_id)
+        if order.cancel_requested:
+            return order.filled                 # the call took it back: only what it had traded was placed
+        if not order.transmitted and not order.done:
+            return 0.0                          # left at the broker untransmitted: it cannot trade
+        return shares(wire)                     # working, filled, or ended by the broker itself
 
     def _put_back(self, orders: Sequence[Wire], displaced: Sequence[BrokerOrder], view: View) -> Dict[int, int]:
         """The frames that try to put a displaced order back: frame order id -> the order it
