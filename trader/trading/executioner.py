@@ -19,6 +19,7 @@ from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action, Basket, ContractOrderPair, ExecutorCondition
 from trader.trading.approved_order import ApprovedOrder, ExitReason, mint_approved_order
+from trader.trading.gate_evidence import record_refusal
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import split_order_reference
@@ -527,7 +528,6 @@ class TradeExecutioner():
             restored = self.trader.opening_restore_error()
             if isinstance(restored, str) and restored:
                 return rx.throw(ValueError(restored))
-            recorded = approved.checks or {}
             # 'fail' is a check that ran and refused. 'unevaluable:' is a check
             # whose INPUT could not be read, which is equally disqualifying for
             # an opening order: the gate has no more idea than we do whether
@@ -536,11 +536,10 @@ class TradeExecutioner():
             # gives the vocabulary teeth rather than leaving it a naming
             # convention. 'skipped:' means the check did not APPLY (forex is
             # not position concentration) and is not disqualifying.
-            failed = sorted(k for k, v in recorded.items()
-                            if str(v).split(':', 1)[0] in ('fail', 'unevaluable'))
-            if not recorded or failed:
-                why = (f'failed or unevaluable checks {failed}' if failed
-                       else 'no gate record (checks was empty)')
+            # The rule itself is gate_evidence.record_refusal: pure, contracted,
+            # symbolically checked and mutation-tested.
+            why = record_refusal(approved.checks)
+            if why is not None:
                 logging.error(
                     'placement refused: exposure-increasing order with %s — %r', why, approved)
                 return rx.throw(ValueError(
