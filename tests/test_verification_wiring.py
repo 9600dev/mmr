@@ -191,6 +191,10 @@ _ORACLE_EXCLUSIONS = {
     'tests/invariants/test_helper_order_argv.py',
     'tests/invariants/test_close_all_liquidation.py',
     'tests/invariants/test_sdk_script_is_one_program.py',
+    # About the contract DECORATORS (they must not patch the process while a
+    # contract is evaluated), which mutmut never mutates: no body mutant can
+    # change its answer.
+    'tests/invariants/test_contracts_leave_the_process_alone.py',
 }
 
 
