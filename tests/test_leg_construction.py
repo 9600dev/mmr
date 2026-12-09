@@ -218,8 +218,13 @@ def _opening_request(draw):
     spec = {'order_type': 'MARKET'} if market else {'order_type': 'LIMIT', 'limit_price': limit}
     spec['tif'] = draw(_TIFS)
     spec['outside_rth'] = draw(st.booleans())
-    below = round(limit - draw(_CENTS), 2)                       # strictly below the entry, > 4.00
-    above = round(limit + draw(_CENTS), 2)                       # strictly above the entry
+    # The legs sit on the right side of the entry: of its limit, or - for a MARKET entry - of
+    # every price the instrument is quoted at (9.98 / 10.00 / 10.02). The request is then one
+    # the server accepts whether or not it judges a MARKET entry against the market (it does
+    # not today: BUG-44), so this property does not start failing the day it does.
+    low, high = (9.98, 10.02) if market else (limit, limit)
+    below = round(low - draw(_CENTS), 2)                         # strictly below the entry, > 4.00
+    above = round(high + draw(_CENTS), 2)                        # strictly above the entry
     if kind == 'BRACKET':
         spec.update(exit_type='BRACKET', stop_loss_price=below if long_entry else above,
                     take_profit_price=above if long_entry else below)
