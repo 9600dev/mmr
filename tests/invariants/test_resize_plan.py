@@ -353,6 +353,12 @@ def test_a_server_resize_sends_at_most_one_order_that_reduces_our_position(case)
        keep=st.integers(min_value=0, max_value=99),
        theirs=st.sampled_from([0.0, 1000.0, -1000.0, 5_000_000.0]),
        book=_book())
+@example(held=100, keep=60, theirs=0.0, book=[('SELL', 'ours', 'this', 'Inactive', 100)])
+@example(held=-100, keep=60, theirs=1000.0,
+         book=[('BUY', 'ours', 'this', 'ApiCancelled', 50), ('BUY', 'ours', 'this', 'Filled', 50)])
+@example(held=100, keep=0, theirs=5_000_000.0,
+         book=[('SELL', 'theirs', 'this', 'Submitted', 100), ('SELL', 'ours', 'other', 'Submitted', 100),
+               ('BUY', 'ours', 'this', 'Submitted', 100)])
 def test_an_unprotected_position_is_trimmed_to_a_target_inside_it(held, keep, theirs, book):
     """PROPERTY 4: the trim that property 3 permits is actually made, and
     lands on the target - whatever another account holds, whatever works on

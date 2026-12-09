@@ -224,6 +224,18 @@ def test_a_quote_without_the_side_the_order_does_not_trade_against_changes_nothi
 @example(drawn=(dict(name='option', action='BUY', held=-3, quantity=5, kind='market', limit=None,
                      bid=4.90, ask=5.10, net_liquidation=100_000.0), 7.0, 'cross'),
          missing=None, last_too=False)
+# A spread wide enough (1.00 / 1.04) that the close - the bid here - and the
+# last trade - the mid-point, 1.02 - fall on either side of the cap. The
+# expressive path values at the last trade and refuses both orders. A direct
+# path that reached for the cheaper of the two would place them:
+#   BUY  100: 142.80 CAD at the last trade, 140.00 at the close, cap 141.23
+#   SELL 100: 142.80 CAD at the last trade, 140.00 at the close, cap 141.40
+@example(drawn=(dict(name='stock', action='BUY', held=0, quantity=100, kind='market', limit=None,
+                     bid=1.00, ask=1.04, net_liquidation=1412.32), 0.97, 'flat'),
+         missing=float('nan'), last_too=False)
+@example(drawn=(dict(name='stock', action='SELL', held=0, quantity=100, kind='market', limit=None,
+                     bid=1.00, ask=1.04, net_liquidation=1414.0), 1.01, 'flat'),
+         missing=float('nan'), last_too=False)
 def test_with_the_side_it_trades_against_unset_the_direct_path_never_places_what_the_expressive_path_refuses(
         drawn, missing, last_too):
     """HALF A, for a quote WITHOUT the side the order trades against but with
