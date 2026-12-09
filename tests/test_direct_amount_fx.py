@@ -174,6 +174,23 @@ async def test_an_amount_that_does_not_cover_one_share_buys_nothing(desk, instru
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True])
+@pytest.mark.parametrize(('held', 'action'), [(0, 'BUY'), (500, 'SELL')])
+async def test_an_amount_cannot_be_sized_for_a_derivative_whose_multiplier_is_unknown(
+        desk, approval, held, action):
+    """An option contract with no multiplier is not 'x1': 2,900 CAD would be
+    406 contracts at 5.10 a "share" where it is 4 at a hundred shares each.
+    It sizes nothing - an exit included, under either policy: an exit of a
+    hundred times the size asked for is not the exit that was asked for."""
+    nameless = option(multiplier='')
+    trader = desk(approval=approval, positions=[(nameless, held)])
+    result = await direct_order(trader, nameless, action, None, amount=2900.0)
+    assert not result.is_success()
+    assert 'multiplier must be a finite number > 0' in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
 async def test_a_quantity_is_not_an_amount_and_is_not_converted(desk):
     trader = desk()
     assert (await direct_order(trader, stock(), 'BUY', 100)).is_success()

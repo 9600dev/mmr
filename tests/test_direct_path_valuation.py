@@ -146,6 +146,37 @@ async def test_an_open_in_a_currency_with_no_exchange_rate_is_refused(desk, limi
     assert trader.placed == []
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('action', 'limit'), [
+    ('BUY', None),           # 1,000 x 5.10 x 1.4 =  7,140 CAD "as shares";  714,000 at x100
+    ('BUY', 5.00),           # 1,000 x 5.00 x 1.4 =  7,000
+    ('SELL', None),          # 1,000 x 4.90 x 1.4 =  6,860
+    ('SELL', 6.00),          # 1,000 x 6.00 x 1.4 =  8,400
+])
+async def test_a_derivative_whose_multiplier_is_unknown_is_refused(desk, action, limit):
+    """An option contract with no multiplier is not 'x1'. A thousand contracts
+    valued as a thousand shares are inside the 10,000 CAD cap, every way this
+    path can price them, and seventy times the cap at a hundred shares a
+    contract. (The expressive path's twin of this test stood alone until a
+    review, 2026-12-10: read as 1.0 here, the unknown multiplier passed.)"""
+    trader = desk()
+    result = await direct_order(trader, option(multiplier=''), action, 1000, limit)
+    assert not result.is_success()
+    assert NO_PRICE in result.error
+    assert trader.placed == [] and submissions(trader) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('action', 'limit'), [('BUY', None), ('BUY', 5.00), ('SELL', None)])
+async def test_one_contract_of_a_derivative_whose_multiplier_is_unknown_is_refused_too(desk, action, limit):
+    """Not a question of size: there is no number of such contracts whose value
+    is known."""
+    trader = desk()
+    result = await direct_order(trader, option(multiplier=''), action, 1, limit)
+    assert not result.is_success() and NO_PRICE in result.error
+    assert trader.placed == []
+
+
 # ---------------------------------------------------------------------------
 # A quote with one side missing
 # ---------------------------------------------------------------------------
@@ -326,6 +357,17 @@ async def test_a_value_handed_to_the_executioner_is_in_the_instruments_currency(
     assert trade is None and TOO_CONCENTRATED in error
 
 
+@pytest.mark.asyncio
+async def test_a_derivative_without_a_multiplier_handed_over_without_a_value_is_not_valued_at_its_limit(desk):
+    """The executioner's fallback multiplies the order's limit by the
+    contract's multiplier as well. With that multiplier unknown, 1,000
+    contracts at 5.00 are not 7,000 CAD."""
+    trader = desk()
+    trade, error = await _through_the_executioner(trader, option(multiplier=''), Action.BUY, 1000, 5.00)
+    assert trade is None and NO_PRICE in error
+    assert trader.placed == [] and submissions(trader) == []
+
+
 # ---------------------------------------------------------------------------
 # The submission record (the daily turnover caps sum it)
 # ---------------------------------------------------------------------------
@@ -353,6 +395,21 @@ async def test_a_submission_that_cannot_be_valued_says_so_rather_than_recording_
     trader.client.ib.tickers = lambda: []                    # nothing in the ticker cache
     assert (await direct_order(trader, stock(), 'SELL', 40)).is_success()
     record, = submissions(trader)
+    assert record.metadata['notional_evaluable'] is False
+    assert record.metadata['notional'] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_an_exit_in_a_derivative_whose_multiplier_is_unknown_is_recorded_as_not_valued(desk):
+    """An exit is never refused, so this one goes out - with a price in the
+    ticker cache (5.00). What the record may not do is file 40 contracts as
+    40 shares' worth (280 CAD)."""
+    nameless = option(multiplier='')
+    trader = desk(positions=[(nameless, 100)])
+    assert (await direct_order(trader, nameless, 'SELL', 40)).is_success()
+    assert sent(trader) == [('SELL', 40.0)]
+    record, = submissions(trader)
+    assert record.metadata['exit_class'] is True
     assert record.metadata['notional_evaluable'] is False
     assert record.metadata['notional'] == 0.0
 
