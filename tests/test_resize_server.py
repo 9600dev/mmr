@@ -34,7 +34,7 @@ from hypothesis import HealthCheck, event, example, given, settings, strategies 
 from ib_async import Order, OrderStatus, Position, Stock, Trade
 
 from gate_money_fixtures import (
-    OTHER_ACCOUNT, close_trader, money_trader, second_stock, sent, stock, submissions,
+    OTHER_ACCOUNT, close_trader, money_trader, option, second_stock, sent, stock, submissions,
 )
 from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -198,6 +198,54 @@ async def test_rows_of_one_instrument_are_summed_and_other_instruments_ignored(r
     assert trader.new_orders[0].contract.conId == 100
 
 
+def _same_ticker_elsewhere():
+    """Two more instruments that are ALSO called 'AUDIT': an option on the
+    stock (conId 200) and a second listing of it on another exchange (conId
+    150). An instrument is its conId; a ticker is only a name."""
+    return option(), Stock('AUDIT', 'ASX', 'AUD', conId=150)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target', 'order'), [
+    (100, 60, ('SELL', 40.0, 'MKT')),
+    (-100, -60, ('BUY', 40.0, 'MKT')),
+])
+async def test_another_instrument_with_the_same_ticker_is_not_this_position(
+        resize_on, held, target, order):
+    """The pinned account holds 1,000 contracts of an option on the stock and
+    is short 300 of a second listing. Told apart by ticker instead of conId
+    they are 700 more "shares": the trim of 100 to 60 becomes SELL 740 - minted
+    exit-class, against a 100-share holding."""
+    async def an_option_and_a_second_listing(trader):
+        contracts, listing = _same_ticker_elsewhere()
+        assert contracts.symbol == listing.symbol == stock().symbol
+        assert len({contracts.conId, listing.conId, stock().conId}) == 3
+        trader.rows.append(Position(trader.ib_account, contracts, 1000.0, 5.0))
+        trader.rows.append(Position(trader.ib_account, listing, -300.0, 14.0))
+
+    result, trader = await resize_on(held, target, prepare=an_option_and_a_second_listing)
+    assert result.is_success(), result.error
+    assert _new(trader) == [order]
+    assert trader.new_orders[0].contract.conId == 100
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', [60, 0, 1000, -60])
+async def test_a_holding_in_another_instrument_of_the_same_ticker_is_not_ours_to_resize(
+        resize_on, target):
+    """Flat in the stock, long 1,000 contracts of its option: a target for the
+    STOCK is a grow from zero (or nothing to do), never a trim of the option."""
+    async def only_the_option(trader):
+        trader.rows.append(Position(trader.ib_account, option(), 1000.0, 5.0))
+
+    result, trader = await resize_on(0, target, prepare=only_the_option)
+    if target == 0:
+        assert result.is_success() and result.obj == {'status': 'UNCHANGED', 'order_ids': []}
+    else:
+        assert not result.is_success() and result.error.startswith('DEFERRED')
+    assert trader.placed == []
+
+
 @pytest.mark.asyncio
 async def test_a_broker_position_delivered_as_a_decimal_is_read_as_a_number(resize_on):
     """ib_async 3 delivers ``Position.position`` as a Decimal."""
@@ -268,12 +316,17 @@ async def test_working_exits_on_the_reducing_side_defer_the_resize_untouched(
     dict(action='BUY'),                              # the other side: an add, not an exit
     dict(action='SELL', account=OTHER_ACCOUNT),      # another account's stop
     dict(action='SELL', contract='other'),           # a stop on another instrument
+    dict(action='SELL', contract='option'),          # ... on an option with the same ticker
+    dict(action='SELL', contract='listing'),         # ... on another listing with the same ticker
     dict(action='SELL', status='Cancelled'),         # no longer working
     dict(action='SELL', status='Filled'),
+    dict(action='SELL', status='ApiCancelled'),
+    dict(action='SELL', status='Inactive'),          # rejected by the broker: it has ended too
 ])
 async def test_orders_that_do_not_protect_this_position_do_not_defer_its_trim(resize_on, bystander):
     async def one_bystander(trader):
-        contract = second_stock() if bystander.get('contract') == 'other' else stock()
+        contract = {'other': second_stock(), 'option': _same_ticker_elsewhere()[0],
+                    'listing': _same_ticker_elsewhere()[1]}.get(bystander.get('contract'), stock())
         _working(trader, contract, bystander['action'], 100,
                  account=bystander.get('account'), status=bystander.get('status', 'Submitted'))
         # The answer to the open-orders request, whatever its status: an order
@@ -370,6 +423,9 @@ def _resize_once(held, target):
     with tempfile.TemporaryDirectory(prefix='mmr-resize-') as directory:
         import pathlib
         trader = money_trader(pathlib.Path(directory), positions=[(stock(), held)])
+        # Beside the other account's 5,000,000 shares, the pinned account's own
+        # holding in an instrument that shares the ticker and not the conId.
+        trader.rows.append(Position(trader.ib_account, option(), 1000.0, 5.0))
         try:
             result = asyncio.run(TraderServiceApi(trader).resize_position(
                 stock(), target, client_intent_id='property'))

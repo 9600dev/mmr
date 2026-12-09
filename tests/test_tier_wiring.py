@@ -22,6 +22,7 @@ The last test is BUG-28: a NaN or infinite threshold switches the tier off.
 """
 
 import asyncio
+import math
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -273,6 +274,81 @@ async def test_the_threshold_is_compared_with_dollars_not_with_the_local_figure(
 
 
 # ---------------------------------------------------------------------------
+# A limit ABOVE the market: each path hands the tier the order's own limit
+# ---------------------------------------------------------------------------
+#
+# The valuation is max(live, limit), and `_tier_notional` is pinned above. What
+# is pinned here is the hand-over: each order path has its own call to the tier
+# (`TradeExecutioner.place_order` for the direct path, `_place_expressive_order`
+# for the other) and passes the limit along itself. With the limit dropped at
+# either call - `None` in its place - every case above still passes, because
+# none of them has a limit above the market, and this goes out with no key:
+#
+#     SELL 10 LIMIT 12.00 on a 9.90 bid, threshold 110 USD
+#     at the market: 99 USD (under)      where it can fill: 120 USD (over)
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('action', 'at_the_market'), [('SELL', 9.90), ('BUY', 10.10)])
+async def test_an_order_whose_limit_is_above_the_market_is_tiered_at_its_limit(
+        desk, path, action, at_the_market):
+    """Ten shares are 99 USD at the bid and 101 at the ask: under a threshold
+    of 110 either way. With a limit of 12.00 the order can fill at 120."""
+    order = ORDER_PATHS[path]
+    trader = desk(threshold=110.0, net_liquidation=10_000_000.0)
+    refused = await order(trader, stock(), action, 10, 12.00)
+    assert not refused.is_success()
+    assert NEEDS_KEY in refused.error and '120.00' in refused.error and '110.00' in refused.error
+    assert trader.placed == [] and submissions(trader) == []
+
+    # the control: the same ten shares with the limit AT the market need no key,
+    # so what refused the order above is its limit and nothing else
+    control = desk(threshold=110.0, net_liquidation=10_000_000.0)
+    assert (await order(control, stock(), action, 10, at_the_market)).is_success()
+    assert sent(control) == [(action, 10.0)]
+
+    keyed = desk(threshold=110.0, net_liquidation=10_000_000.0)
+    assert (await order(keyed, stock(), action, 10, 12.00, approver_key=KEY)).is_success()
+    assert sent(keyed) == [(action, 10.0)]
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_the_opening_half_of_a_flip_is_tiered_at_its_limit_too(desk, path):
+    """Long 10, SELL 20 LIMIT 12.00, threshold 110, no key. The 10 close. The
+    10-share short is 99 USD at the bid and 120 where it can fill."""
+    trader = desk(threshold=110.0, positions=[(stock(), 10)], net_liquidation=10_000_000.0)
+    result = await ORDER_PATHS[path](trader, stock(), 'SELL', 20, 12.00)
+    assert sent(trader) == [('SELL', 10.0)]                  # only the reduction reached the broker
+    outcome = result.execution_outcome if path == 'direct' else result.obj
+    assert outcome['opening']['status'] == 'REJECTED' and outcome['opening']['quantity'] == 10.0
+    assert NEEDS_KEY in outcome['opening']['error'] and '120.00' in outcome['opening']['error']
+
+    control = desk(threshold=110.0, positions=[(stock(), 10)], net_liquidation=10_000_000.0)
+    assert (await ORDER_PATHS[path](control, stock(), 'SELL', 20, 9.90)).is_success()
+    assert sent(control) == [('SELL', 10.0), ('SELL', 10.0)]
+
+
+@BOTH_PATHS
+@pytest.mark.asyncio
+async def test_an_order_exactly_at_the_threshold_needs_no_key(desk, path):
+    """A key is required ABOVE the threshold, not at it. The threshold is set
+    to the server's own figure for this order (101 USD, to the last bit), then
+    to the next number below it."""
+    notional, evaluable = await desk()._tier_notional(stock(), 'BUY', 10, 'MARKET', None)
+    assert evaluable is True and notional == pytest.approx(101.0, rel=1e-12)
+
+    at = desk(threshold=notional)
+    assert (await ORDER_PATHS[path](at, stock(), 'BUY', 10)).is_success()
+    assert sent(at) == [('BUY', 10.0)]
+
+    a_hair_under = desk(threshold=math.nextafter(notional, 0.0))
+    refused = await ORDER_PATHS[path](a_hair_under, stock(), 'BUY', 10)
+    assert not refused.is_success() and NEEDS_KEY in refused.error
+    assert a_hair_under.placed == []
+
+
+# ---------------------------------------------------------------------------
 # The key
 # ---------------------------------------------------------------------------
 
@@ -283,6 +359,11 @@ async def test_the_threshold_is_compared_with_dollars_not_with_the_local_figure(
     (KEY, 'WRONG', False),
     (KEY, '', False),
     (KEY, KEY + ' ', False),
+    (KEY, ' ' + KEY, False),
+    (KEY, KEY.upper(), False),       # the key is compared as it is, not case-folded
+    (KEY, KEY.title(), False),
+    (KEY, KEY[:-1], False),          # nor is the beginning of the key the key
+    (KEY, KEY[1:], False),
     ('', '', False),                 # no key configured: nothing above the threshold opens
     ('', KEY, False),
 ])

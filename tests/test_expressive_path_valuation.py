@@ -27,7 +27,10 @@ and every case is one share either side of the cap, through the real RPC
 handler, intent journal, gates and chokepoint.
 """
 
+from decimal import Decimal
+
 import pytest
+from ib_async import OrderStatus
 from unittest.mock import AsyncMock
 
 from gate_money_fixtures import (
@@ -256,6 +259,25 @@ async def test_working_opening_orders_on_the_same_side_count_toward_the_cap(desk
     assert not refused.is_success() and TOO_CONCENTRATED in refused.error
     assert (await proposal_path_order(trader, stock(), 'BUY', 58, 9.00)).is_success()
     assert sent(trader) == [('BUY', 60.0), ('BUY', 40.0), ('BUY', 58.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unreported', [None, Decimal(0)])
+async def test_an_opening_order_the_broker_has_not_reported_on_yet_counts_toward_the_cap(desk, unreported):
+    """A just-sent order is PendingSubmit, and until TWS reports on it its
+    ``filled`` / ``remaining`` are unset (None in ib_async 3; a native
+    PendingSubmit says 0). It is still 100 shares on their way to the market:
+    counted by ``remaining`` alone it is nothing, and the next BUY is judged
+    as if it did not exist."""
+    trader = desk(net_liquidation=20_000.0)
+    assert (await proposal_path_order(trader, stock(), 'BUY', 100, 9.00)).is_success()
+    first = trader.placed[0]
+    first.orderStatus = OrderStatus(orderId=first.order.orderId, status='PendingSubmit',
+                                    filled=unreported, remaining=unreported)
+    refused = await proposal_path_order(trader, stock(), 'BUY', 59, 9.00)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert (await proposal_path_order(trader, stock(), 'BUY', 58, 9.00)).is_success()
+    assert sent(trader) == [('BUY', 100.0), ('BUY', 58.0)]
 
 
 @pytest.mark.asyncio

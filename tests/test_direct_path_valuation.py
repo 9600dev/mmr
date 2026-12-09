@@ -30,12 +30,15 @@ tests/invariants/test_valuation_path_parity.py and its harmless direction at
 the end of this file.
 """
 
+from decimal import Decimal
+
 import pytest
 import reactivex.operators as ops
+from ib_async import OrderStatus
 from unittest.mock import AsyncMock
 
 from gate_money_fixtures import (
-    base_stock, close_trader, dark, direct_order, money_trader, option, orphan_stock, placed,
+    NAN, base_stock, close_trader, dark, direct_order, money_trader, option, orphan_stock, placed,
     quote, second_stock, sent, stock, submissions,
 )
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
@@ -141,6 +144,79 @@ async def test_an_open_in_a_currency_with_no_exchange_rate_is_refused(desk, limi
     assert not result.is_success()
     assert NO_PRICE in result.error
     assert trader.placed == []
+
+
+# ---------------------------------------------------------------------------
+# A quote with one side missing
+# ---------------------------------------------------------------------------
+#
+# The direct path values a market order at the side it trades against - the
+# ask for a BUY, the bid for a SELL - and at nothing else. The last trade and
+# the close are not read. That is today's rule, pinned here as it is, because
+# it is NOT the expressive path's: `_marketable_price` goes on to the last
+# trade and then the close, so the same order with the same quote is valued
+# and placed there (tests/test_expressive_path_valuation.py::
+# test_a_market_open_is_valued_at_the_first_usable_live_price). The direct
+# path's answer is the cautious one - it refuses an open it could have valued -
+# so this is a second difference between the paths beside BUG-01, in the
+# harmless direction, and one that adopting the expressive rule on the direct
+# path (the fix of BUG-01) changes. When that lands these cases change with it,
+# deliberately: they exist so that it cannot happen unnoticed.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('live', 'action'), [
+    pytest.param(dict(ask=NAN), 'BUY', id='no-ask'),
+    pytest.param(dict(ask=None), 'BUY', id='ask-unset'),
+    pytest.param(dict(ask=-1.0), 'BUY', id='ask-minus-one-is-not-a-price'),
+    pytest.param(dict(ask=0.0), 'BUY', id='ask-zero-is-not-a-price'),
+    pytest.param(dict(ask=float('inf')), 'BUY', id='ask-infinite-is-not-a-price'),
+    pytest.param(dict(ask=None, last=None), 'BUY', id='no-ask-no-last'),
+    pytest.param(dict(bid=NAN), 'SELL', id='no-bid'),
+    pytest.param(dict(bid=-1.0), 'SELL', id='bid-minus-one-is-not-a-price'),
+    pytest.param(dict(bid=0.0, last=NAN), 'SELL', id='no-bid-no-last'),
+])
+async def test_a_market_open_is_refused_when_the_side_it_trades_against_is_unset(desk, live, action):
+    """Five shares, a last trade at 10.00 and a close at 9.50 in the quote:
+    refused, because the side the order trades against is not a price."""
+    trader = desk(quotes={100: quote(stock(), **live)})
+    result = await direct_order(trader, stock(), action, 5)
+    assert not result.is_success()
+    assert NO_PRICE in result.error
+    assert trader.placed == [] and submissions(trader) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('live', 'action', 'fits'), [
+    pytest.param(dict(bid=NAN), 'BUY', 707, id='a-buy-does-not-need-the-bid'),             # 707 x 10.10 x 1.4
+    pytest.param(dict(ask=NAN), 'SELL', 721, id='a-sell-does-not-need-the-ask'),           # 721 x  9.90 x 1.4
+    pytest.param(dict(last=NAN, close=None), 'BUY', 707, id='nor-the-last-trade-nor-the-close'),
+    pytest.param(dict(last=50.0, close=0.01), 'SELL', 721, id='whatever-they-say'),
+])
+async def test_a_market_open_is_valued_at_the_side_it_trades_against_and_nothing_else(
+        desk, live, action, fits):
+    book = {100: quote(stock(), **live)}
+    trader = desk(quotes=book)
+    assert (await direct_order(trader, stock(), action, fits)).is_success()
+    assert sent(trader) == [(action, float(fits))]
+    refused = await direct_order(desk(quotes=book), stock(), action, fits + 1)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book', ['dark', 'one-sided', 'snapshot-fails'])
+async def test_a_buy_limit_is_valued_at_its_limit_whatever_the_quote(desk, book):
+    """Its limit bounds what it can cost: 793 x 9.00 x 1.4 = 9,991.80 CAD."""
+    def server():
+        trader = desk(quotes={100: dark(stock()) if book == 'dark' else quote(stock(), ask=NAN)})
+        if book == 'snapshot-fails':
+            trader.client.get_snapshot = AsyncMock(side_effect=RuntimeError('10197: no market data'))
+        return trader
+
+    trader = server()
+    assert (await direct_order(trader, stock(), 'BUY', 793, 9.00)).is_success()
+    assert placed(trader) == [('BUY', 793.0, 'LMT', 9.00)]
+    refused = await direct_order(server(), stock(), 'BUY', 794, 9.00)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
 
 
 @pytest.mark.asyncio
@@ -320,6 +396,25 @@ async def test_a_working_opening_order_on_the_same_side_counts_toward_the_cap(de
     at 9.00 has room for 58 more shares (158 x 12.60 = 1,990.80), not 59."""
     trader = desk(net_liquidation=20_000.0)
     assert (await direct_order(trader, stock(), 'BUY', 100, 9.00)).is_success()
+    refused = await direct_order(trader, stock(), 'BUY', 59, 9.00)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert (await direct_order(trader, stock(), 'BUY', 58, 9.00)).is_success()
+    assert sent(trader) == [('BUY', 100.0), ('BUY', 58.0)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('unreported', [None, Decimal(0)])
+async def test_an_opening_order_the_broker_has_not_reported_on_yet_counts_toward_the_cap(desk, unreported):
+    """A just-sent order is PendingSubmit, and until TWS reports on it its
+    ``filled`` / ``remaining`` are unset (None in ib_async 3; a native
+    PendingSubmit says 0). It is still 100 shares on their way to the market.
+    Counted by ``remaining`` alone it is nothing, and the second BUY is judged
+    as if the first did not exist: 59 more shares, then 59 more."""
+    trader = desk(net_liquidation=20_000.0)
+    assert (await direct_order(trader, stock(), 'BUY', 100, 9.00)).is_success()
+    first = trader.placed[0]
+    first.orderStatus = OrderStatus(orderId=first.order.orderId, status='PendingSubmit',
+                                    filled=unreported, remaining=unreported)
     refused = await direct_order(trader, stock(), 'BUY', 59, 9.00)
     assert not refused.is_success() and TOO_CONCENTRATED in refused.error
     assert (await direct_order(trader, stock(), 'BUY', 58, 9.00)).is_success()
