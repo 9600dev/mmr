@@ -180,13 +180,19 @@ class _World:
         index = self.stored.index
         return self.stored.loc[(index >= pd.Timestamp(start)) & (index <= pd.Timestamp(end))]
 
-    def first_stored(self):
-        return self.stored.index.min().to_pydatetime() if len(self.stored) else None
+    def stored_span(self):
+        if not len(self.stored):
+            return None
+        return self.stored.index.min().to_pydatetime(), self.stored.index.max().to_pydatetime()
 
     def run(self, start, end, *, intraday=False, now=None, repair_command=''):
+        return self.run_between(_at(start), _at(end, 23), intraday=intraday, now=now or _at(end, 23),
+                                repair_command=repair_command)
+
+    def run_between(self, start, end, *, intraday=False, now=None, repair_command=''):
         return fetch_consistent(
-            fetch=self.fetch, read_stored=self.read_stored, first_stored=self.first_stored,
-            start=_at(start), end=_at(end, 23), now=now or _at(end, 23),
+            fetch=self.fetch, read_stored=self.read_stored, stored_span=self.stored_span,
+            start=start, end=end, now=now or max(end, _at(NEW_TO, 23)),
             intraday=intraday, label='MNST (1 day)', repair_command=repair_command)
 
 
@@ -268,12 +274,47 @@ class TestAnOrdinaryIncrementalFetch:
         with pytest.raises(RuntimeError, match='429'):
             world.run(NEW_FROM, NEW_TO)
 
-    def test_naive_instants_are_refused(self):
+    @pytest.mark.parametrize('naive', ['start', 'end', 'now'])
+    def test_an_instant_with_no_timezone_is_refused(self, naive):
         world = self._world()
-        with pytest.raises(ValueError, match='timezone-aware'):
-            fetch_consistent(fetch=world.fetch, read_stored=world.read_stored, first_stored=world.first_stored,
-                             start=dt.datetime(2026, 8, 10), end=_at(NEW_TO), now=_at(NEW_TO),
-                             intraday=False, label='x')
+        instants = {'start': _at(NEW_FROM), 'end': _at(NEW_TO, 23), 'now': _at(NEW_TO, 23)}
+        instants[naive] = instants[naive].replace(tzinfo=None)
+        with pytest.raises(ValueError, match='^fetch_consistent needs timezone-aware instants$'):
+            fetch_consistent(fetch=world.fetch, read_stored=world.read_stored, stored_span=world.stored_span,
+                             intraday=False, label='x', **instants)
+        assert world.requests == []
+
+    def test_one_stored_bar_beside_the_window_is_already_something_to_compare(self):
+        source = _daily(FIRST, NEW_TO)
+        world = _World(source.loc[pd.Timestamp(LAST_STORED, tz=NY):pd.Timestamp(LAST_STORED, tz=NY)], source)
+        got = world.run(NEW_FROM, NEW_TO)
+        assert got.verdict == BasisVerdict(SAME, None, 1) and len(got.frame) == 3
+        assert world.requests[0][0] == pd.Timestamp(_at(NEW_FROM)) - pd.Timedelta(days=seams.OVERLAP_DAYS)
+
+    def test_a_source_that_answers_none_is_an_empty_frame(self):
+        world = self._world()
+        world.fetch = lambda start, end: None
+        got = world.run(NEW_FROM, NEW_TO)
+        assert isinstance(got.frame, pd.DataFrame) and len(got.frame) == 0
+        assert got.verdict == BasisVerdict(UNKNOWN, None, 0)
+
+    def test_a_single_bar_that_is_only_overlap_is_not_returned_for_writing(self):
+        # the source has one bar in the widened range, and it is a day the store already has
+        source = _daily(FIRST, NEW_TO)
+        world = _World(source.loc[:pd.Timestamp(LAST_STORED, tz=NY)],
+                       source.loc[pd.Timestamp(LAST_STORED, tz=NY):pd.Timestamp(LAST_STORED, tz=NY)])
+        got = world.run(NEW_FROM, NEW_TO)
+        assert len(got.frame) == 0 and got.verdict == BasisVerdict(SAME, None, 1)
+
+    def test_an_empty_answer_has_compared_nothing(self):
+        world = self._world()
+        world.source = world.source.iloc[0:0]
+        assert world.run(NEW_FROM, NEW_TO).verdict == BasisVerdict(UNKNOWN, None, 0)
+
+    def test_a_bar_stamped_exactly_at_the_end_of_the_window_is_part_of_it(self):
+        world = self._world()
+        got = world.run_between(_at(NEW_FROM), _at(NEW_TO, 0))          # midnight: the key of the last daily bar
+        assert [str(stamp.date()) for stamp in got.frame.index] == ['2026-08-10', '2026-08-11', '2026-08-12']
 
 
 class TestBarsThatDisagreeWithoutAPattern:
@@ -335,10 +376,41 @@ class TestAStoredHistoryOnAnotherBasis:
     def test_a_store_that_cannot_say_where_it_starts_is_not_rebuilt_from_the_overlap(self):
         # that would leave June and July on the old basis and move the seam
         world = self._world()
-        world.first_stored = lambda: None
-        with pytest.raises(AdjustmentSeam, match='could not say where its history starts. Nothing written.'):
+        world.stored_span = lambda: None
+        with pytest.raises(AdjustmentSeam,
+                           match='could not say where its history starts and ends. Nothing written.'):
             world.run(NEW_FROM, NEW_TO)
         assert len(world.requests) == 1
+
+    def test_a_gap_in_the_middle_is_rebuilt_to_the_last_stored_bar_not_to_the_overlap(self):
+        # Found by a mutation pass, not by a test: the rebuild stopped ten days after the window,
+        # so a gap in early July left 13 July .. 7 August on the old basis - a seam, moved.
+        source = _daily(FIRST, NEW_TO)
+        stored = _daily(FIRST, LAST_STORED, scale=2.0)
+        stored = stored.drop(stored.loc[pd.Timestamp('2026-07-01', tz=NY):pd.Timestamp('2026-07-02', tz=NY)].index)
+        world = _World(stored, source)
+        got = world.run('2026-07-01', '2026-07-02', now=_at('2026-08-13'))
+        assert got.rebuilt
+        assert got.frame.index.min() == pd.Timestamp(FIRST, tz=NY)
+        assert got.frame.index.max() >= pd.Timestamp(LAST_STORED, tz=NY)
+        after = got.frame.combine_first(world.stored)
+        assert after['close'].pct_change().abs().max() < 0.05
+        assert after.loc[:pd.Timestamp(LAST_STORED, tz=NY), 'close'].equals(
+            source.loc[:pd.Timestamp(LAST_STORED, tz=NY), 'close'])
+
+    def test_the_rebuild_never_asks_for_the_future(self):
+        world = self._world()
+        world.run(NEW_FROM, NEW_TO, now=_at(NEW_TO, 23))
+        assert world.requests[1][1] == pd.Timestamp(_at(NEW_TO, 23))
+
+    def test_a_stored_day_the_source_lacks_after_the_window_in_the_old_stretch_stops_it(self):
+        source = _daily(FIRST, NEW_TO)
+        stored = _daily(FIRST, LAST_STORED, scale=2.0)
+        stored = stored.drop(stored.loc[pd.Timestamp('2026-07-01', tz=NY):pd.Timestamp('2026-07-02', tz=NY)].index)
+        world = _World(stored, source.drop(pd.Timestamp('2026-07-30', tz=NY)))
+        with pytest.raises(AdjustmentSeam, match=r'1 stored bar\(s\) the source no longer returns would stay on '
+                                                 r'the old basis \(first 2026-07-30, last 2026-07-30\)'):
+            world.run('2026-07-01', '2026-07-02', now=_at('2026-08-13'))
 
     def test_a_source_whose_history_starts_later_than_the_store_stops_it(self):
         world = self._world()
@@ -356,7 +428,7 @@ class TestAStoredHistoryOnAnotherBasis:
         world = _World(stored, source)
         got = world.run(FIRST, '2026-07-31', now=_at('2026-09-01'))
         assert got.rebuilt and got.verdict.ratio == pytest.approx(2.0)
-        assert got.frame.index.max() >= pd.Timestamp('2026-08-10', tz=NY)
+        assert got.frame.index.max() == pd.Timestamp('2026-08-31', tz=NY)       # the last stored bar
 
     def test_a_stored_day_the_source_lacks_in_the_old_stretch_stops_it(self):
         world = self._world()
@@ -379,6 +451,8 @@ class TestAStoredHistoryOnAnotherBasis:
         world.stored = stored.drop(stored.loc[pd.Timestamp('2026-07-01', tz=NY):pd.Timestamp('2026-07-02', tz=NY)].index)
         got = world.run('2026-07-01', '2026-07-02', now=_at('2026-10-01'))
         assert got.rebuilt
+        # the rebuild reached past the orphan (so it WAS examined) and does not contain it
+        assert got.frame.index.max() >= pd.Timestamp('2026-09-25', tz=NY)
         assert pd.Timestamp('2026-08-10', tz=NY) not in got.frame.index
 
     def test_a_source_that_returns_nothing_for_the_stored_range_stops_it(self):
@@ -392,6 +466,38 @@ class TestAStoredHistoryOnAnotherBasis:
 
         world.fetch = second_is_empty
         with pytest.raises(AdjustmentSeam, match='returned nothing usable for the stored range from 2026-05-31'):
+            world.run(NEW_FROM, NEW_TO)
+
+    @pytest.mark.parametrize('second', ['none', 'naive'])
+    def test_a_second_answer_that_cannot_be_lined_up_stops_it(self, second):
+        world = self._world()
+        real = world.fetch
+        calls = []
+
+        def odd(start, end):
+            calls.append(start)
+            frame = real(start, end)
+            if len(calls) == 1:
+                return frame
+            return None if second == 'none' else frame.set_axis(frame.index.tz_localize(None))
+
+        world.fetch = odd
+        with pytest.raises(AdjustmentSeam, match='returned nothing usable for the stored range'):
+            world.run(NEW_FROM, NEW_TO)
+
+    def test_a_second_answer_of_one_bar_is_judged_like_any_other(self):
+        # one bar is "usable"; what stops it is everything that bar leaves behind
+        world = self._world()
+        real = world.fetch
+        calls = []
+
+        def one_bar(start, end):
+            calls.append(start)
+            frame = real(start, end)
+            return frame if len(calls) == 1 else frame.iloc[-1:]
+
+        world.fetch = one_bar
+        with pytest.raises(AdjustmentSeam, match='would stay on the old basis'):
             world.run(NEW_FROM, NEW_TO)
 
     def test_a_failure_of_the_second_request_is_the_callers_and_nothing_is_returned(self):
@@ -444,13 +550,14 @@ class TestIntradayBarsAreRefusedNotRebuilt:
 
     def test_without_a_command_it_still_says_what_to_do(self):
         world = _World(self._minutes(self.DAYS[:2], scale=2.0), self._minutes(self.DAYS))
-        with pytest.raises(AdjustmentSeam, match='the history command for this source with --force, '
-                                                 'over the whole stored range'):
+        with pytest.raises(AdjustmentSeam) as refused:
             world.run('2026-08-10', '2026-08-11', intraday=True)
+        assert str(refused.value).endswith('Nothing written. Re-download the stored range: the history command '
+                                           'for this source with --force, over the whole stored range')
 
     def test_a_store_that_cannot_say_where_it_starts_gets_no_made_up_day_count(self):
         world = _World(self._minutes(self.DAYS[:2], scale=2.0), self._minutes(self.DAYS))
-        world.first_stored = lambda: None
+        world.stored_span = lambda: None
         with pytest.raises(AdjustmentSeam) as refused:
             world.run('2026-08-10', '2026-08-11', intraday=True, repair_command='mmr history x --prev_days {days}')
         assert '{days}' not in str(refused.value) and 'over the whole stored range' in str(refused.value)
@@ -476,6 +583,18 @@ class TestWhatIsStoredInsideTheWindowIsNotEvidence:
         got = world.run('2026-07-01', NEW_TO)
         assert got.rebuilt and got.frame.index.min() == pd.Timestamp(FIRST, tz=NY)
 
+    def test_a_stored_bar_stamped_exactly_at_either_edge_is_inside_the_window(self):
+        # a daily bar is keyed at midnight, which is where a window starts
+        source = _daily(FIRST, NEW_TO)
+        stored = _daily(FIRST, LAST_STORED, scale=2.0)
+        world = _World(stored, source)
+        start = pd.Timestamp(FIRST, tz=NY).to_pydatetime()
+        end = pd.Timestamp(LAST_STORED, tz=NY).to_pydatetime()
+        got = world.run_between(start, end)
+        assert got.verdict == BasisVerdict(UNKNOWN, None, 0) and not got.rebuilt
+        assert world.requests == [(pd.Timestamp(start), pd.Timestamp(end))]
+        assert len(got.frame) == len(stored)
+
     def test_old_basis_bars_inside_the_window_with_current_ones_beside_it_are_just_replaced(self):
         source = _daily(FIRST, NEW_TO)
         stored = source.loc[:pd.Timestamp(LAST_STORED, tz=NY)].copy()
@@ -488,34 +607,44 @@ class TestWhatIsStoredInsideTheWindowIsNotEvidence:
 
 class TestStoreReaders:
     class _Tick:
-        def __init__(self, frame, first):
-            self.frame, self.first, self.asked = frame, first, []
+        def __init__(self, frame, span):
+            self.frame, self.span, self.asked = frame, span, []
 
         def read(self, contract, date_range=None):
             self.asked.append((contract, date_range.start, date_range.end))
             return self.frame
 
         def date_summary(self, contract):
-            if isinstance(self.first, Exception):
-                raise self.first
-            return self.first, None
+            if isinstance(self.span, Exception):
+                raise self.span
+            return self.span
 
     def test_it_reads_the_series_it_was_given(self):
         frame = _daily(FIRST, LAST_STORED)
-        tick = self._Tick(frame, _at(FIRST))
-        read_stored, first_stored = seams.store_readers(tick, 4391)
+        tick = self._Tick(frame, (_at(FIRST), _at(LAST_STORED)))
+        read_stored, stored_span = seams.store_readers(tick, 4391)
         assert read_stored(_at(FIRST), _at(LAST_STORED)) is frame
         assert tick.asked == [(4391, _at(FIRST), _at(LAST_STORED))]
-        assert first_stored() == _at(FIRST)
+        assert stored_span() == (_at(FIRST), _at(LAST_STORED))
 
-    def test_a_first_bar_with_no_timezone_is_read_as_utc(self):
-        _, first_stored = seams.store_readers(self._Tick(None, dt.datetime(2026, 6, 1)), 1)
-        assert first_stored() == dt.datetime(2026, 6, 1, tzinfo=UTC)
+    def test_instants_with_no_timezone_are_read_as_utc(self):
+        _, stored_span = seams.store_readers(
+            self._Tick(None, (dt.datetime(2026, 6, 1), dt.datetime(2026, 8, 7))), 1)
+        assert stored_span() == (dt.datetime(2026, 6, 1, tzinfo=UTC), dt.datetime(2026, 8, 7, tzinfo=UTC))
 
-    @pytest.mark.parametrize('first', [None, dt.datetime(1970, 1, 1, tzinfo=UTC), RuntimeError('locked')])
-    def test_a_store_that_cannot_say_answers_none(self, first):
-        _, first_stored = seams.store_readers(self._Tick(None, first), 1)
-        assert first_stored() is None
+    @pytest.mark.parametrize('span', [
+        (None, None), (_at(FIRST), None), (None, _at(LAST_STORED)),
+        (dt.datetime(1970, 1, 1, tzinfo=UTC), dt.datetime(1970, 1, 1, tzinfo=UTC)),
+        RuntimeError('locked'),
+    ])
+    def test_a_store_that_cannot_say_answers_none(self, span):
+        _, stored_span = seams.store_readers(self._Tick(None, span), 1)
+        assert stored_span() is None
+
+    def test_a_history_that_starts_in_1971_is_a_history(self):
+        span = (dt.datetime(1971, 1, 4, tzinfo=UTC), dt.datetime(2026, 8, 7, tzinfo=UTC))
+        _, stored_span = seams.store_readers(self._Tick(None, span), 1)
+        assert stored_span() == span
 
     def test_which_bar_sizes_are_instants(self):
         from trader.objects import BarSize
@@ -523,33 +652,118 @@ class TestStoreReaders:
         assert [seams.is_intraday(size) for size in (BarSize.Days1, BarSize.Weeks1, BarSize.Months1)] == [False] * 3
 
 
-class TestFramesThatCannotBeLinedUp:
-    def test_a_source_frame_with_no_timezone_is_fetched_as_asked_and_not_judged(self):
-        source = _daily(FIRST, NEW_TO)
-        world = _World(source.loc[:pd.Timestamp(LAST_STORED, tz=NY)], source)
-        real = world.fetch
+class TestTheMiddleOfTheAgreeingBars:
+    """A rebase is reported with the MEDIAN ratio. Which bar that is matters
+    only in the last digits - and those are the digits a reader compares."""
 
-        def naive(start, end):
-            frame = real(start, end)
-            return frame.set_axis(frame.index.tz_localize(None))
+    def _verdict(self, logs):
+        source = [100.0 + n for n in range(len(logs))]
+        return basis_verdict([value * math.exp(log) for value, log in zip(source, logs)], source)
 
-        world.fetch = naive
-        got = world.run(NEW_FROM, NEW_TO)
-        assert got.verdict == BasisVerdict(UNKNOWN, None, 0)
-        assert len(world.requests) == 2 and world.requests[1][0] == pd.Timestamp(_at(NEW_FROM))
-        assert len(got.frame) == 3
+    @pytest.mark.parametrize(('logs', 'middle'), [
+        ([0.6920, 0.6925, 0.6930, 0.6936, 0.6940], 0.6930),                                    # five: the third
+        ([0.6920, 0.6924, 0.6927, 0.6930, 0.6933, 0.6937, 0.6940, 0.6943, 0.6946], 0.6933),    # nine: the fifth
+        ([0.6920, 0.6925, 0.6931, 0.6938], (0.6925 + 0.6931) / 2),                             # four: the middle pair
+        ([0.6920, 0.6923, 0.6926, 0.6932, 0.6935, 0.6938], (0.6926 + 0.6932) / 2),             # six: the middle pair
+    ])
+    def test_it_is_the_median(self, logs, middle):
+        verdict = self._verdict(list(reversed(logs)))                # not handed over in order
+        assert verdict.basis == REBASED
+        assert math.log(verdict.ratio) == pytest.approx(middle, abs=1e-9)
 
-    def test_a_store_with_no_timezone_is_not_judged(self):
-        source = _daily(FIRST, NEW_TO)
-        stored = source.loc[:pd.Timestamp(LAST_STORED, tz=NY)]
-        world = _World(stored.set_axis(stored.index.tz_localize(None)), source)
-        world.read_stored = lambda start, end: world.stored
-        got = world.run(NEW_FROM, NEW_TO)
-        assert got.verdict == BasisVerdict(UNKNOWN, None, 0) and len(got.frame) == 3
-        assert world.requests == [(pd.Timestamp(_at(NEW_FROM)), pd.Timestamp(_at(NEW_TO, 23)))]
 
-    def test_a_frame_without_closes_has_nothing_to_compare(self):
-        source = _daily(FIRST, NEW_TO)
-        world = _World(source.loc[:pd.Timestamp(LAST_STORED, tz=NY)].drop(columns=['close']), source)
-        got = world.run(NEW_FROM, NEW_TO)
-        assert got.verdict == BasisVerdict(UNKNOWN, None, 0) and len(got.frame) == 3
+class TestWhatIsAVerdict:
+    """The contract's own predicate. A contract that accepts anything checks
+    nothing."""
+
+    @pytest.mark.parametrize('verdict', [
+        BasisVerdict(SAME, None, 3), BasisVerdict(UNKNOWN, None, 0), BasisVerdict(DIFFERENT, None, 7),
+        BasisVerdict(REBASED, 2.0, 3), BasisVerdict(REBASED, 0.5, 40),
+        BasisVerdict(REBASED, math.exp(seams.REBASE_MINIMUM), 3),
+    ])
+    def test_these_are(self, verdict):
+        assert seams._is_a_verdict(verdict) is True
+
+    @pytest.mark.parametrize('verdict', [
+        BasisVerdict('maybe', None, 3),
+        BasisVerdict('maybe', None, -1),
+        BasisVerdict(SAME, None, -1),
+        BasisVerdict(SAME, 2.0, 3),                       # a ratio on a verdict that is not a rebase
+        BasisVerdict(REBASED, None, 3),
+        BasisVerdict(REBASED, 2.0, seams.MIN_BARS - 1),   # too few bars to say so
+        BasisVerdict(REBASED, 1.001, 3),                  # too close to one to be a rebase
+        BasisVerdict(REBASED, math.exp(seams.REBASE_MINIMUM * 0.99), 3),
+    ])
+    def test_these_are_not(self, verdict):
+        assert seams._is_a_verdict(verdict) is False
+
+
+class TestBarsTheSourceNoLongerReturns:
+    """``_left_on_the_old_basis``: which stored bars a rebuild would leave
+    behind with their old values."""
+
+    DAYS = pd.DatetimeIndex([pd.Timestamp(f'2026-07-{day:02d}', tz='UTC') for day in range(1, 11)])
+
+    def _series(self, values):
+        return pd.Series({self.DAYS[position]: value for position, value in values.items()}).sort_index()
+
+    def _left(self, stored, source):
+        return seams._left_on_the_old_basis(self._series(stored), self._series(source))
+
+    def test_nothing_missing_nothing_left(self):
+        assert self._left({0: 200.0, 1: 202.0}, {0: 100.0, 1: 101.0}) == []
+
+    def test_with_nothing_in_common_every_missing_bar_is_left(self):
+        assert self._left({0: 200.0, 1: 202.0}, {5: 100.0}) == [dt.date(2026, 7, 1), dt.date(2026, 7, 2)]
+
+    def test_a_missing_bar_after_a_current_basis_bar_may_stay(self):
+        assert self._left({0: 100.0, 1: 100.5}, {0: 100.0}) == []
+
+    def test_a_missing_bar_after_an_old_basis_bar_is_left(self):
+        assert self._left({0: 200.0, 1: 201.0}, {0: 100.0}) == [dt.date(2026, 7, 2)]
+
+    def test_it_is_judged_by_the_nearest_earlier_bar(self):
+        # old, current, then the orphan: its neighbour is the current one
+        assert self._left({0: 200.0, 1: 101.0, 2: 101.5}, {0: 100.0, 1: 101.0}) == []
+        # current, old, then the orphan: its neighbour is the old one
+        assert self._left({0: 100.0, 1: 202.0, 2: 203.0}, {0: 100.0, 1: 101.0}) == [dt.date(2026, 7, 3)]
+
+    def test_with_no_earlier_bar_it_is_judged_by_the_first_later_one(self):
+        assert self._left({0: 200.5, 1: 202.0, 2: 102.0}, {1: 101.0, 2: 102.0}) == [dt.date(2026, 7, 1)]
+        assert self._left({0: 100.5, 1: 101.0, 2: 204.0}, {1: 101.0, 2: 102.0}) == []
+
+    def test_a_neighbour_that_is_not_a_price_vouches_for_nothing(self):
+        assert self._left({0: 0.0, 1: 100.5}, {0: 100.0}) == [dt.date(2026, 7, 2)]
+        assert self._left({0: 100.0, 1: 100.5}, {0: float('inf')}) == [dt.date(2026, 7, 2)]
+
+    def test_every_missing_bar_gets_its_own_neighbour(self):
+        stored = {0: 200.0, 1: 201.0, 2: 202.0, 5: 105.0, 6: 105.5}
+        source = {0: 100.0, 2: 101.0, 5: 105.0}
+        assert self._left(stored, source) == [dt.date(2026, 7, 2)]
+
+
+class TestReadingClosesOutOfAFrame:
+    def _frame(self, values, index=None):
+        index = index if index is not None else pd.date_range('2026-07-01', periods=len(values), freq='D', tz=NY)
+        return pd.DataFrame({'close': values}, index=index)
+
+    def test_no_frame_is_no_closes(self):
+        closes = seams._closes(None)
+        assert len(closes) == 0 and str(closes.dtype) == 'float64' and str(closes.index.tz) == 'UTC'
+
+    def test_one_bar_is_one_close(self):
+        closes = seams._closes(self._frame([10.0]))
+        assert closes.tolist() == [10.0]
+        assert closes.index[0] == pd.Timestamp('2026-07-01', tz=NY)
+
+    def test_a_close_that_is_not_a_number_is_left_out(self):
+        assert seams._closes(self._frame([10.0, 'n/a', None, 12.0])).tolist() == [10.0, 12.0]
+
+    def test_two_rows_at_one_instant_are_one_bar_and_the_later_row(self):
+        stamp = pd.Timestamp('2026-07-01', tz=NY)
+        closes = seams._closes(self._frame([10.0, 11.0, 12.0], pd.DatetimeIndex([stamp, stamp, stamp + pd.Timedelta(days=1)])))
+        assert closes.tolist() == [11.0, 12.0]
+
+    def test_a_frame_with_no_timezone_cannot_be_compared(self):
+        assert seams._closes(self._frame([10.0], pd.DatetimeIndex(['2026-07-01']))) is None
+        assert seams._closes(self._frame([10.0], pd.RangeIndex(1))) is None

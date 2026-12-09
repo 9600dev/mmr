@@ -11468,9 +11468,9 @@ def _handle_data_download(args: argparse.Namespace):
                 # it is asked; bars stored before that are on the old basis.
                 # Checked against the stored bars beside this window, so the
                 # two are never written next to each other.
-                read_stored, first_stored = adjustment_seams.store_readers(tickdata, conid)
+                read_stored, stored_span = adjustment_seams.store_readers(tickdata, conid)
                 checked = adjustment_seams.fetch_consistent(
-                    fetch=_fetch, read_stored=read_stored, first_stored=first_stored,
+                    fetch=_fetch, read_stored=read_stored, stored_span=stored_span,
                     start=fetch_start, end=fetch_end, now=now_utc,
                     intraday=adjustment_seams.is_intraday(bar_size),
                     label=f'{symbol} ({bar_size})',
