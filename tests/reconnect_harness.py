@@ -447,6 +447,14 @@ class FakeGateway:
         assert how in ('silent', 'hangup') and nth >= 1
         self._nth_rules.append({'name': name, 'how': how, 'nth': nth, 'left': connections})
 
+    def failures_pending(self) -> List[Tuple[str, str, int]]:
+        """The failures asked for with ``fail`` that no connection has met yet.
+        One can outlive the reconnect it was meant for: of two aimed at the
+        same request, the second waits for a connection that gets that far
+        afresh - and when the first left the request unanswered, the retry
+        ran on the SAME connection, which was already past it."""
+        return [(rule['name'], rule['how'], rule['nth']) for rule in self._nth_rules if rule['left'] > 0]
+
     def _nth_rule(self, session: Session, name: str) -> Optional[str]:
         count = len(session.asked(name))
         for rule in self._nth_rules:
