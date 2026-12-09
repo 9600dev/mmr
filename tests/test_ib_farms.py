@@ -86,13 +86,42 @@ class TestFarmStatus:
     @pytest.mark.parametrize(('code', 'message'), [
         (2104, 'Market data farm connection is OK:usfarm'),
         (2108, 'Market data farm connection is inactive but should be available upon demand.usfarm:usfarm'),
-        (2119, 'Market data farm is connecting:usfarm'),
     ])
     def test_ok_and_inactive_both_end_a_broken_spell(self, code, message):
         farms = FarmStatus()
         farms.note(2103, 'Market data farm connection is broken:usfarm', 1.0)
         assert farms.note(code, message, 2.0) is True
         assert farms.down() == []
+
+    def test_connecting_is_not_connected(self):
+        # what a farm says between broken and OK, after every 1100
+        farms = FarmStatus()
+        farms.note(2103, 'Market data farm connection is broken:usfarm', 1.0)
+        assert farms.note(2119, 'Market data farm is connecting:usfarm', 2.0) is False
+        assert farms.down() == ['usfarm']
+
+    def test_the_sequence_the_gateway_sent_after_1100_ends_with_nothing_broken(self):
+        # 2026-12-09 01:59:11 .. 01:59:20, in order
+        farms = FarmStatus()
+        _replay(farms, CUT)
+        after_1100 = [
+            (2103, 'Market data farm connection is broken:afarm'),
+            (2103, 'Market data farm connection is broken:usfarm'),
+            (2157, 'Sec-def data farm connection is broken:secdefil'),
+            (2105, 'HMDS data farm connection is broken:apachmds'),
+            (2105, 'HMDS data farm connection is broken:ushmds'),
+            (2119, 'Market data farm is connecting:afarm'),
+            (2119, 'Market data farm is connecting:usfarm'),
+            (2106, 'HMDS data farm connection is OK:ushmds'),
+            (2158, 'Sec-def data farm connection is OK:secdefil'),
+            (2104, 'Market data farm connection is OK:usfarm'),
+            (2106, 'HMDS data farm connection is OK:apachmds'),
+            (2104, 'Market data farm connection is OK:afarm'),
+        ]
+        for step, (code, message) in enumerate(after_1100):
+            farms.note(code, message, 400.0 + step)
+        assert farms.down() == []
+        assert farms.every_class_down_for(500.0) is None
 
     def test_each_class_is_ended_by_its_own_codes(self):
         farms = FarmStatus()
@@ -220,8 +249,58 @@ class TestTheTraderShowsThem:
     def test_a_restored_farm_leaves_the_list(self):
         trader = _trader()
         trader._on_ib_error(_error(2103, 'Market data farm connection is broken:usfarm'))
-        trader._on_ib_error(_error(2104, 'Market data farm connection is OK:usfarm'))
+        trader._on_farm_ok(2104, 'Market data farm connection is OK:usfarm')
         assert trader._farms().down() == []
+
+    def test_the_ok_messages_come_from_the_listener_not_the_error_stream(self):
+        """Found live, minutes after the first deploy: the gateway said OK for
+        every farm and the list still read broken. IBAIORx logs the OK codes
+        and does not put them on error_subject - so the code that paired 2104
+        with 2103 had never once run."""
+        from reactivex.subject import Subject
+        from trader.listeners.ibreactive import IBAIORx
+
+        rx = IBAIORx('127.0.0.1', 1, 1)
+        seen = []
+        rx.error_subject.subscribe(on_next=seen.append)
+        trader = _trader()
+        trader.client = rx
+        trader._watch_ib_status()
+        trader._watch_ib_status()                         # a second connect() registers nothing twice
+        assert rx.farm_ok_listeners == [trader._on_farm_ok]
+
+        import asyncio
+        handle = rx._IBAIORx__handle_error
+        asyncio.run(handle(-1, 2103, 'Market data farm connection is broken:usfarm', None))
+        asyncio.run(handle(-1, 2105, 'HMDS data farm connection is broken:ushmds', None))
+        assert trader._farms().down() == ['usfarm', 'ushmds']
+        asyncio.run(handle(-1, 2104, 'Market data farm connection is OK:usfarm', None))
+        asyncio.run(handle(-1, 2107, 'HMDS data farm connection is inactive but should be available upon demand.ushmds:ushmds', None))
+        assert trader._farms().down() == []
+        # the OK codes are still not errors to anybody else
+        assert [error.errorCode for error in seen] == [2103, 2105]
+
+    def test_a_listener_that_raises_does_not_stop_the_others_or_the_handler(self, caplog):
+        from trader.listeners.ibreactive import IBAIORx
+        import asyncio
+
+        rx = IBAIORx('127.0.0.1', 1, 1)
+        heard = []
+
+        def broken(code, message):
+            raise RuntimeError('listener bug')
+
+        rx.farm_ok_listeners.extend([broken, lambda code, message: heard.append((code, message))])
+        with caplog.at_level(logging.WARNING):
+            asyncio.run(rx._IBAIORx__handle_error(-1, 2158, 'Sec-def data farm connection is OK:secdefil', None))
+        assert heard == [(2158, 'Sec-def data farm connection is OK:secdefil')]
+        assert 'farm status listener failed on 2158: listener bug' in caplog.text
+
+    def test_a_wrapper_built_without_init_has_no_listeners_and_does_not_fail(self):
+        from trader.listeners.ibreactive import IBAIORx
+        import asyncio
+        rx = object.__new__(IBAIORx)
+        asyncio.run(rx._IBAIORx__handle_error(-1, 2104, 'Market data farm connection is OK:usfarm', None))
 
     def test_every_class_broken_for_a_minute_is_one_error(self, caplog):
         trader = _trader()

@@ -6,7 +6,8 @@ definitions (``secdefil``) - and reports each one's state through the error
 callback: 2103 / 2105 / 2157 broken, 2104 / 2106 / 2158 OK, 2108 / 2119
 inactive-but-available. One farm hiccuping is routine and is NOT a lost
 connection, which is why none of these codes touches
-``ib_upstream_connected``.
+``ib_upstream_connected``. 2119 "is connecting" is neither: a broken farm
+that says it stays broken until it says OK.
 
 But they were tracked and shown nowhere, and they are the ONLY signal there is
 while the gateway cannot reach IBKR at all. Measured on the paper gateway
@@ -29,8 +30,15 @@ from typing import Dict, List, Optional, Tuple
 MARKET_DATA, HISTORICAL_DATA, SECURITY_DEFINITIONS = 2103, 2105, 2157
 
 BROKEN = (MARKET_DATA, HISTORICAL_DATA, SECURITY_DEFINITIONS)
-# "OK" and "inactive but should be available upon demand" both end a broken spell.
-ENDS = {2104: MARKET_DATA, 2108: MARKET_DATA, 2119: MARKET_DATA,
+# "OK" and "inactive but should be available upon demand" both end a broken
+# spell. 2119 "is connecting" does not: it is what a farm says between broken
+# and OK (seen after every 1100), and a farm that never gets further is not up.
+#
+# The OK codes (2104 / 2106 / 2107 / 2158) are NOT on IBAIORx's error stream:
+# they arrive through its ``farm_ok_listeners``. Found live 2026-12-09, the
+# first time anything read this state: with only the error stream, a farm once
+# reported broken stayed broken for the life of the connection.
+ENDS = {2104: MARKET_DATA, 2108: MARKET_DATA,
         2106: HISTORICAL_DATA, 2107: HISTORICAL_DATA,
         2158: SECURITY_DEFINITIONS}
 

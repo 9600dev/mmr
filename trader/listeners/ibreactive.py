@@ -19,7 +19,7 @@ from trader.common.logging_helper import setup_logging
 from trader.common.reactivex import EventSubject
 from trader.listeners.ib_history_worker import IBHistoryWorker
 from trader.objects import BarSize, TickList, WhatToShow
-from typing import cast, Dict, Iterator, List, Optional, Set, TypeVar, Union
+from typing import Callable, cast, Dict, Iterator, List, Optional, Set, TypeVar, Union
 
 from decimal import Decimal
 
@@ -327,6 +327,9 @@ class IBAIORx():
         # recorded where the request is made. What the 10197 recovery loop
         # re-requests — see _resubscribe_market_data.
         self._streaming_contracts: Dict[int, Contract] = {}
+        # Called with (code, message) for every "farm connection is OK"
+        # message, which error_subject deliberately does not carry.
+        self.farm_ok_listeners: List[Callable[[int, str], None]] = []
         self._md_last_tick_at: float = 0.0
         self._md_retry_task: Optional[asyncio.Task] = None
         self._md_retry_interval: float = 60.0
@@ -480,9 +483,18 @@ class IBAIORx():
 
         if errorCode in ib_informational.FARM_OK_CODES:
             # "farm connection is OK" chatter: logged at DEBUG, never forwarded
-            # to error_subject (it signals nothing to a caller).
+            # to error_subject (it is not an error to any caller). It IS the
+            # only message that ends a farm's broken spell, so whoever tracks
+            # farm state hears it through farm_ok_listeners - found live
+            # 2026-12-09: without it a farm once reported broken stayed
+            # "broken" for the life of the connection.
             logging.log(level, 'ibrx farm status: reqId: %s errorCode: %s errorString: %s',
                         reqId, errorCode, errorString)
+            for listener in list(getattr(self, 'farm_ok_listeners', ())):
+                try:
+                    listener(errorCode, errorString)
+                except Exception as ex:
+                    logging.warning('farm status listener failed on %s: %s', errorCode, ex)
             return
 
         if errorCode == 10197:
