@@ -86,6 +86,9 @@ PRICE_NOTE_SEPARATION = 0.20
 # to repair by arithmetic; more than this after its last bar are not all tried.
 MAX_REFERENCE_GAPS = 4
 MAX_TRAILING_SPLITS = 4
+# Newest stored days the vendor's adjusted series may not have reached yet
+# (see plan_ticker). More than this is a series that stopped, not a late bar.
+MAX_UNPUBLISHED_DAYS = 2
 # The diagnosis of a refusal tries 3**n combinations.
 _HINT_MAX_SPLITS = 8
 
@@ -142,6 +145,9 @@ class TickerPlan:
     unverified_splits: Tuple[dt.date, ...] = ()
     # splits whose presence in the reference needs the unadjusted series
     needs_unadjusted: Tuple[SplitEvent, ...] = ()
+    # newest stored days the vendor's adjusted series has not reached yet: not
+    # judged this run, on the current basis by construction (see plan_ticker)
+    unpublished_days: int = 0
 
     @property
     def rows_to_change(self) -> int:
@@ -418,6 +424,26 @@ def plan_ticker(ticker: str,
     # one that takes the vendor at its word (all applied) first.
     settled = [e for e in splits if e not in lacks and e[0] <= ref_days[-1]]
     trailing = [e for e in splits if e[0] > ref_days[-1]]
+
+    # -- stored days the reference has not reached yet ---------------------------
+    # For some tickers (ETFs, mostly) the vendor publishes a session's ADJUSTED
+    # bar a day after the grouped-daily feed the store is appended from, so the
+    # newest stored day has no reference bar on the night it is written. It
+    # cannot be checked tonight and need not be: it was fetched after the
+    # reference's last bar, and no split of this ticker has executed since (one
+    # that has is `trailing`, and keeps the cautious path), so it is on the
+    # current basis by construction. Refusing it failed the nightly job on a
+    # different ticker every night (2026-12-07: ten, SOXX, MTUM and QUAL among
+    # them; 2026-12-08: SNXX) and left those names out of every market cap
+    # until the bar appeared. A longer tail is a series that has stopped, and a
+    # hole anywhere else is still a refusal.
+    unpublished = [d for d in days if d[0] > ref_days[-1]]
+    if not trailing and 0 < len(unpublished) <= MAX_UNPUBLISHED_DAYS:
+        # (Never every stored day: a split after the first stored day and none
+        # after the reference's last bar means the first stored day is covered.)
+        days = days[:len(days) - len(unpublished)]
+    else:
+        unpublished = []
     if len(trailing) > MAX_TRAILING_SPLITS:
         hypotheses: List[Tuple[SplitEvent, ...]] = [tuple(trailing)]
     else:
@@ -477,7 +503,7 @@ def plan_ticker(ticker: str,
                             factor=_product(reading.missing[i]), residual=reading.residuals[i])
                   for i, state in enumerate(reading.states) if state == _NOTE)
     return TickerPlan(ticker=ticker, verdict=ADJUST if segments else CLEAN, stored_days=n_days,
-                      segments=segments, price_notes=notes)
+                      segments=segments, price_notes=notes, unpublished_days=len(unpublished))
 
 
 def already_applied(segment: Segment, prior: Sequence[AppliedAdjustment]) -> Optional[AppliedAdjustment]:
