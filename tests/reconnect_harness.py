@@ -1,0 +1,894 @@
+"""The connection state machine on the real stack: a harness, not a test.
+
+What is real: ``Trader`` (its ``__init__`` and every driver method it runs:
+``connected_event``, ``setup_subscriptions``, ``disconnected_event``,
+``reconnect``, the pulse, the link probe, ``publish_contract``), ``IBAIORx``
+(``connect_async``, the 10197 loop, ``subscribe_contract_direct``), the order
+book, the order-lifecycle tracker with its threads, and ALL of ib_async 3:
+client, wrapper, decoder, request registry, stream registry, events.
+
+What is not:
+
+``FakeGateway``
+    stands where the TCP socket to IB Gateway is. ``Connection.connectAsync``
+    hands the client an in-memory transport; what the client writes is decoded
+    frame by frame and answered in protobuf frames, so every reply travels
+    through ib_async's own decoder. It can refuse or time out a connection,
+    leave a request unanswered, close the socket when a named request arrives,
+    and push ticks and error codes. Everything the client asked is kept, per
+    connection, in the order it arrived: that record is what the tests read.
+
+``VirtualClockLoop``
+    is an ordinary selector event loop whose clock is a number. It moves only
+    when the loop has nothing left to run and no worker thread owes it a
+    result; then it jumps to the next timer. Every production wait keeps its
+    production value (the 2..120 s backoff, the 10 s connect, the 30 s
+    positions / open-orders bound, the 5 s ping, the 30 s pulse, the 60 s
+    market-data retry) and fires at its own deadline, in order, in
+    microseconds of real time. Nothing in ``trader/`` is patched to make a
+    wait shorter.
+
+``VirtualTime``
+    stands for the module ``time`` inside ``trading_runtime``, ``ibreactive``,
+    ``executioner``, ``order_acceptance`` and ``server_order_journal`` so
+    ``time.monotonic()`` / ``time.time()`` there read the same number as the
+    loop. No assertion in a test that uses this harness depends on the wall
+    clock.
+
+``Wire`` is the three of them together. ``LinkWorld`` adds a trader, wired as
+``Trader.connect()`` wires it (trading_runtime.py 379-395): the wrapper, the
+two connection handlers, the status watcher - and, with ``order_path=True``,
+the event store, the order tracker's journal and the executioner (435-441,
+487-488), which is what an EXIT needs. The ZMQ servers, the RPC server and
+the risk gate are not built: ``Trader.connect()`` itself is another package's
+subject. The first connection is made with ``IBAIORx.connect_async`` (the
+reconnect's own entry) rather than the synchronous ``connect``; both replace
+the IB object, carry its handlers across, and end in ib_async's
+``connectedEvent``.
+
+WHAT THE GATEWAY DOES NOT MODEL, so no test here may lean on it: a broker. It
+acknowledges an order ('Submitted') and a cancel ('Cancelled') when told to,
+and nothing more - no fills, no open orders listed to a new connection, no
+executions. A request it is told to leave unanswered is never answered (a
+real gateway that is merely slow answers late, which ib_async treats
+differently). Message contents are the minimum each decoder path needs.
+"""
+from __future__ import annotations
+
+import asyncio
+import collections
+import importlib
+import selectors
+import struct
+import time as _real_time
+from typing import Any, Callable, Deque, Dict, List, Optional, Tuple
+
+from ib_async import Contract
+from ib_async import _pb_msgids as _M
+from ib_async.client import Client
+from ib_async.connection import Connection
+
+from ib3_harness import MANAGED_ACCOUNTS, NEXT_VALID_ID, handshake_frame, proto_frame
+
+ACCOUNT = 'DU_FAKE'
+CLIENT_ID = 7
+
+# Canonical ids of the messages the gateway SENDS (ib_async/decoder.py).
+IN_TICK_PRICE, IN_ORDER_STATUS, IN_ERROR = 1, 3, 4
+IN_PORTFOLIO_VALUE = 7
+IN_CURRENT_TIME, IN_OPEN_ORDER_END, IN_ACCOUNT_END, IN_EXECUTIONS_END = 49, 53, 54, 55
+IN_SNAPSHOT_END, IN_POSITION, IN_POSITION_END, IN_ACCOUNT_MULTI_END = 57, 61, 62, 74
+IN_COMPLETED_END, IN_CONFIG = 102, 110
+
+# What a client can ask, by the name the scripts and assertions use.
+REQUEST_NAMES: Dict[int, str] = {
+    _M.START_API: 'startApi',
+    _M.REQ_POSITIONS: 'positions',
+    _M.REQ_OPEN_ORDERS: 'openOrders',
+    _M.REQ_ALL_OPEN_ORDERS: 'allOpenOrders',
+    _M.REQ_COMPLETED_ORDERS: 'completedOrders',
+    _M.REQ_ACCT_DATA: 'accountUpdates',
+    _M.REQ_ACCOUNT_UPDATES_MULTI: 'accountUpdatesMulti',
+    _M.REQ_EXECUTIONS: 'executions',
+    _M.REQ_CONFIG: 'config',
+    _M.REQ_CURRENT_TIME: 'currentTime',
+    _M.REQ_MKT_DATA: 'mktData',
+    _M.CANCEL_MKT_DATA: 'cancelMktData',
+    _M.REQ_MARKET_DATA_TYPE: 'marketDataType',
+    _M.REQ_PNL: 'pnl',
+    _M.CANCEL_PNL: 'cancelPnl',
+    _M.REQ_PNL_SINGLE: 'pnlSingle',
+    _M.CANCEL_PNL_SINGLE: 'cancelPnlSingle',
+    _M.PLACE_ORDER: 'placeOrder',
+    _M.CANCEL_ORDER: 'cancelOrder',
+    _M.REQ_IDS: 'ids',
+    _M.REQ_AUTO_OPEN_ORDERS: 'autoOpenOrders',
+}
+
+# The requests setup_subscriptions makes on a connection, in the order it
+# makes them (trading_runtime.py 606-761). The ones ib_async's own connect
+# makes first are a different set ('openOrders', 'accountUpdates', ...).
+SETUP_REQUESTS = ('pnl', 'completedOrders', 'executions', 'positions', 'marketDataType', 'allOpenOrders')
+
+
+def _pb(name: str):
+    return getattr(importlib.import_module(f'ib_async._pb.{name}_pb2'), name)
+
+
+# --------------------------------------------------------------------------------------------- time
+
+class Stalled(RuntimeError):
+    """The loop has nothing to run, no timer and no thread at work: whatever
+    is being awaited can never happen."""
+
+
+class _JumpingSelector:
+    """The real selector, except that waiting for a timer costs no time."""
+
+    def __init__(self) -> None:
+        self._real = selectors.DefaultSelector()
+        self.loop: Optional['VirtualClockLoop'] = None
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    def select(self, timeout: Optional[float] = None):
+        loop = self.loop
+        assert loop is not None
+        if timeout is not None and timeout <= 0:
+            return self._real.select(0)
+        if loop.thread_jobs:
+            # A worker thread owes the loop a result. Wait for it for real, in
+            # short slices, and leave the clock where it is: virtual time must
+            # not run past a deadline while a thread is still working.
+            return self._real.select(0.002)
+        if timeout is None:
+            raise Stalled('nothing to run, no timer and no thread at work')
+        loop.jump_to_next_timer()
+        return self._real.select(0)
+
+
+class VirtualClockLoop(asyncio.SelectorEventLoop):
+    """An event loop whose ``time()`` is a number that jumps to the next timer
+    whenever the loop is otherwise idle."""
+
+    START = 1_000.0
+
+    def __init__(self) -> None:
+        selector = _JumpingSelector()
+        super().__init__(selector)
+        selector.loop = self
+        self._now = self.START
+        self.thread_jobs = 0
+
+    def time(self) -> float:
+        return self._now
+
+    def jump_to_next_timer(self) -> None:
+        scheduled = self._scheduled          # asyncio's timer heap; its head is never a cancelled one here
+        if scheduled:
+            self._now = max(self._now, min(scheduled[0].when(), self._now + 86_400.0))
+
+    def suspend(self, seconds: float) -> None:
+        """The clock moves and nothing ran meanwhile - a stalled or frozen
+        process. Every timer that came due fires late, in order."""
+        self._now += float(seconds)
+
+    def run_in_executor(self, executor, func, *args):
+        future = super().run_in_executor(executor, func, *args)
+        self.thread_jobs += 1
+        future.add_done_callback(self._thread_job_done)
+        return future
+
+    def _thread_job_done(self, _future) -> None:
+        self.thread_jobs -= 1
+
+    def idle(self) -> bool:
+        """Nothing is ready to run and no thread owes a result (timers that
+        lie in the future do not count)."""
+        if self.thread_jobs or self._ready:
+            return False
+        return not (self._scheduled and self._scheduled[0].when() <= self._now)
+
+
+class VirtualTime:
+    """Stands for the module ``time`` in a production module's namespace."""
+
+    EPOCH = 1_800_000_000.0     # an arbitrary instant; only differences are read
+
+    def __init__(self, loop: VirtualClockLoop) -> None:
+        self._loop = loop
+
+    def monotonic(self) -> float:
+        return self._loop.time()
+
+    def time(self) -> float:
+        return self.EPOCH + self._loop.time()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(_real_time, name)
+
+
+# ------------------------------------------------------------------------------------------ gateway
+
+class _Transport:
+    """What asyncio would hand the client's ``Connection`` for a socket."""
+
+    def __init__(self, session: 'Session') -> None:
+        self._session = session
+
+    def write(self, data: bytes) -> None:
+        self._session.received(data)
+
+    def write_eof(self) -> None:
+        pass
+
+    def close(self) -> None:
+        self._session.client_closed()
+
+    def is_closing(self) -> bool:
+        return not self._session.open
+
+
+class Session:
+    """One accepted connection, as the gateway saw it."""
+
+    def __init__(self, gateway: 'FakeGateway', conn: Connection, index: int) -> None:
+        self.gateway = gateway
+        self.conn = conn
+        self.index = index
+        self.open = True
+        self.closed_by: Optional[str] = None          # 'client' | 'gateway'
+        self.opened_at = gateway.loop.time()
+        self.closed_at: Optional[float] = None
+        self.client_id: Optional[int] = None
+        self.mute = False                              # True: the gateway answers nothing at all
+        # (name, detail) for every request the client sent on this connection, in order.
+        self.requests: List[Tuple[str, Any]] = []
+        self.request_times: List[float] = []
+        # What the gateway did with each of them: 'answered', 'silent' (scripted: no
+        # answer), 'hangup' (scripted: the socket was closed instead) or 'noted'
+        # (a request that has no answer, such as a market-data type switch).
+        self.outcomes: List[str] = []
+        # reqId -> (conId, snapshot) for market-data requests that are live.
+        self.market_data: Dict[int, Tuple[int, bool]] = {}
+        self.unhandled: List[int] = []
+
+    # -- what the client did -------------------------------------------------------------------
+    def received(self, data: bytes) -> None:
+        if not self.open or self.mute:
+            return
+        if data.startswith(b'API\0'):
+            self.deliver(handshake_frame(Client.MaxClientVersion, '20261210 09:30:00 EST'))
+            return
+        while data:
+            (length,) = struct.unpack('>I', data[:4])
+            body, data = data[4:4 + length], data[4 + length:]
+            (wire_id,) = struct.unpack('>I', body[:4])
+            self.gateway.handle(self, wire_id - _M.PROTOBUF_MSG_ID, body[4:])
+
+    def client_closed(self) -> None:
+        if not self.open:
+            return
+        self.open = False
+        self.closed_by = 'client'
+        self.closed_at = self.gateway.loop.time()
+        self.gateway.wake()
+        # asyncio reports a transport the application closed on a later pass.
+        self.gateway.loop.call_soon(self.conn.connection_lost, None)
+
+    # -- what the gateway does -----------------------------------------------------------------
+    def deliver(self, *frames: bytes) -> None:
+        """Bytes arriving from the gateway: one packet, on a later loop pass."""
+        self.gateway.loop.call_soon(self._arrive, b''.join(frames))
+
+    def _arrive(self, packet: bytes) -> None:
+        if self.open:
+            self.conn.data_received(packet)
+
+    def close(self) -> None:
+        """The peer closes the socket (a gateway restart, a network drop)."""
+        if not self.open:
+            return
+        self.open = False
+        self.closed_by = 'gateway'
+        self.closed_at = self.gateway.loop.time()
+        self.conn.connection_lost(None)
+        self.gateway.wake()
+
+    # -- reading the record --------------------------------------------------------------------
+    def asked(self, name: str) -> List[Any]:
+        return [detail for kind, detail in self.requests if kind == name]
+
+    def names(self) -> List[str]:
+        return [kind for kind, _detail in self.requests]
+
+    def outcomes_of(self, name: str) -> List[str]:
+        return [outcome for (kind, _detail), outcome in zip(self.requests, self.outcomes) if kind == name]
+
+    def times(self, name: str) -> List[float]:
+        return [at for (kind, _detail), at in zip(self.requests, self.request_times) if kind == name]
+
+    def streams(self) -> Dict[int, int]:
+        """conId -> number of live STREAMING market-data requests for it."""
+        counts: Dict[int, int] = collections.Counter()
+        for con_id, snapshot in self.market_data.values():
+            if not snapshot:
+                counts[con_id] += 1
+        return dict(counts)
+
+    def stream_requests(self) -> List[Tuple[int, int]]:
+        """(conId, market-data type in force) for every streaming request made
+        on this connection, in order. The type is the last one the client set
+        before the request (IB's own default, 1, when it never set one)."""
+        current, out = 1, []
+        for kind, detail in self.requests:
+            if kind == 'marketDataType':
+                current = detail
+            elif kind == 'mktData' and not detail['snapshot']:
+                out.append((detail['conId'], current))
+        return out
+
+
+class FakeGateway:
+    """IB Gateway as far as the wire shows it."""
+
+    def __init__(self, loop: VirtualClockLoop, account: str = ACCOUNT) -> None:
+        self.loop = loop
+        self.account = account
+        self.sessions: List[Session] = []
+        self.attempts: List[float] = []            # loop time of every connection attempt
+        self.attempt_outcomes: List[str] = []
+        # Outcome of the next connection attempts, oldest first; 'ok' when empty.
+        #   'refuse'  the port is closed            (ConnectionRefusedError)
+        #   'timeout' nothing answers the connect   (the client's own 10 s bound)
+        #   'hangup'  accepted, closed before the API handshake finishes
+        #   'mute'    accepted, and nothing is ever answered - not even the handshake
+        #   'oserror' the network is unreachable    (OSError)
+        self.connects: Deque[str] = collections.deque()
+        # True: the gateway is down - every connection attempt is refused until it is False again.
+        self.down = False
+        # request name -> how many of the next ones get NO answer.
+        self.unanswered: Dict[str, int] = collections.defaultdict(int)
+        # request name -> how many of the next ones make the gateway close the socket.
+        self.hangup_on: Dict[str, int] = collections.defaultdict(int)
+        # The same two, aimed at the Nth request of a name on a connection (see ``fail``).
+        self._nth_rules: List[dict] = []
+        # Called with no arguments whenever something happens on the wire.
+        self.observers: List[Callable[[], None]] = []
+        # What the account holds: reported by reqPositions and by the account-update stream.
+        self.positions: List[Tuple[Contract, float, float]] = []       # contract, quantity, average cost
+        # conId -> prices a SNAPSHOT request for it is answered with.
+        self.quotes: Dict[int, Dict[str, float]] = {}
+        # Whether a placed order is acknowledged 'Submitted' and a cancel 'Cancelled'.
+        self.acknowledge_orders = False
+        self.next_order_id = 1
+        self.server_time = 1_800_000_000
+        self._waiters: List[Tuple[Callable[[], bool], asyncio.Future]] = []
+
+    # -- the socket ----------------------------------------------------------------------------
+    def install(self, monkeypatch) -> None:
+        """Every ``IB`` built from here on connects to this gateway."""
+        gateway = self
+
+        async def connect(conn, host, port):
+            await gateway.accept(conn)
+
+        monkeypatch.setattr(Connection, 'connectAsync', connect)
+        # ib_async paces itself to 45 requests a second and re-arms that timer
+        # for the exact instant it runs at; on a clock that does not move by
+        # itself the timer would re-arm forever. Pacing is not under test.
+        monkeypatch.setattr(Client, 'MaxRequests', 0)
+
+    async def accept(self, conn: Connection) -> None:
+        self.attempts.append(self.loop.time())
+        outcome = 'refuse' if self.down else (self.connects.popleft() if self.connects else 'ok')
+        self.attempt_outcomes.append(outcome)
+        self.wake()
+        if outcome == 'refuse':
+            raise ConnectionRefusedError(61, 'Connect call failed (fake gateway: port closed)')
+        if outcome == 'oserror':
+            raise OSError(51, 'Network is unreachable (fake gateway)')
+        if outcome == 'timeout':
+            await self.loop.create_future()        # until the client's own bound gives up
+        if outcome not in ('ok', 'hangup', 'mute'):
+            raise AssertionError(f'unknown connection outcome {outcome!r}')
+        session = Session(self, conn, len(self.sessions))
+        session.mute = outcome == 'mute'
+        self.sessions.append(session)
+        conn.reset()
+        conn.transport = _Transport(session)
+        if outcome == 'hangup':
+            self.loop.call_soon(session.close)
+
+    @property
+    def session(self) -> Session:
+        """The newest accepted connection."""
+        return self.sessions[-1]
+
+    @property
+    def live(self) -> List[Session]:
+        return [session for session in self.sessions if session.open]
+
+    # -- requests ------------------------------------------------------------------------------
+    def handle(self, session: Session, canonical: int, payload: bytes) -> None:
+        name = REQUEST_NAMES.get(canonical)
+        if name is None:
+            session.unhandled.append(canonical)
+            return
+        detail = self._decode(session, name, payload)
+        session.requests.append((name, detail))
+        session.request_times.append(self.loop.time())
+        self.wake()
+        how = self._nth_rule(session, name)
+        if how == 'hangup' or (how is None and self.hangup_on[name] > 0):
+            if how is None:
+                self.hangup_on[name] -= 1
+            session.outcomes.append('hangup')
+            self.loop.call_soon(session.close)
+            return
+        if how == 'silent' or (how is None and self.unanswered[name] > 0):
+            if how is None:
+                self.unanswered[name] -= 1
+            session.outcomes.append('silent')
+            return
+        frames = self._answer(session, name, detail)
+        session.outcomes.append('answered' if frames else 'noted')
+        if frames:
+            session.deliver(*frames)
+
+    def fail(self, name: str, how: str, nth: int, connections: int = 1) -> None:
+        """The ``nth`` request called ``name`` on a connection is left
+        unanswered (``how='silent'``) or makes the gateway close the socket
+        (``how='hangup'``), on the next ``connections`` connections that get
+        that far. ib_async's own connect asks for positions, completed orders
+        and executions once each before setup_subscriptions asks again, so
+        setup's are the SECOND of each on a connection."""
+        assert how in ('silent', 'hangup') and nth >= 1
+        self._nth_rules.append({'name': name, 'how': how, 'nth': nth, 'left': connections})
+
+    def _nth_rule(self, session: Session, name: str) -> Optional[str]:
+        count = len(session.asked(name))
+        for rule in self._nth_rules:
+            if rule['left'] > 0 and rule['name'] == name and rule['nth'] == count:
+                rule['left'] -= 1
+                return rule['how']
+        return None
+
+    def _decode(self, session: Session, name: str, payload: bytes) -> Any:
+        if name == 'startApi':
+            session.client_id = _pb('StartApiRequest').FromString(payload).clientId
+            return session.client_id
+        if name == 'mktData':
+            request = _pb('MarketDataRequest').FromString(payload)
+            session.market_data[request.reqId] = (request.contract.conId, bool(request.snapshot))
+            return {'reqId': request.reqId, 'conId': request.contract.conId,
+                    'snapshot': bool(request.snapshot), 'genericTickList': request.genericTickList}
+        if name == 'cancelMktData':
+            req_id = _pb('CancelMarketData').FromString(payload).reqId
+            session.market_data.pop(req_id, None)
+            return req_id
+        if name == 'marketDataType':
+            return _pb('MarketDataTypeRequest').FromString(payload).marketDataType
+        if name == 'executions':
+            return _pb('ExecutionRequest').FromString(payload).reqId
+        if name == 'accountUpdatesMulti':
+            return _pb('AccountUpdatesMultiRequest').FromString(payload).reqId
+        if name == 'accountUpdates':
+            return _pb('AccountDataRequest').FromString(payload).acctCode
+        if name == 'config':
+            return _pb('ConfigRequest').FromString(payload).reqId
+        if name == 'pnlSingle':
+            return _pb('PnLSingleRequest').FromString(payload).conId
+        if name == 'placeOrder':
+            request = _pb('PlaceOrderRequest').FromString(payload)
+            return {'orderId': request.orderId, 'conId': request.contract.conId,
+                    'action': request.order.action, 'totalQuantity': request.order.totalQuantity,
+                    'orderType': request.order.orderType, 'account': request.order.account,
+                    'orderRef': request.order.orderRef}
+        if name == 'cancelOrder':
+            return _pb('CancelOrderRequest').FromString(payload).orderId
+        return None
+
+    def _contract_into(self, message, contract: Contract) -> None:
+        message.contract.conId = contract.conId
+        message.contract.symbol = contract.symbol
+        message.contract.secType = contract.secType
+        message.contract.exchange = contract.exchange
+        message.contract.currency = contract.currency
+
+    def _answer(self, session: Session, name: str, detail: Any) -> List[bytes]:
+        if name == 'startApi':
+            return [proto_frame(NEXT_VALID_ID, _pb('NextValidId')(orderId=self.next_order_id)),
+                    proto_frame(MANAGED_ACCOUNTS, _pb('ManagedAccounts')(accountsList=f'{self.account},'))]
+        if name == 'positions':
+            frames = []
+            for contract, quantity, average_cost in self.positions:
+                message = _pb('Position')(account=self.account, position=str(quantity), avgCost=average_cost)
+                self._contract_into(message, contract)
+                frames.append(proto_frame(IN_POSITION, message))
+            return frames + [proto_frame(IN_POSITION_END, _pb('PositionEnd')())]
+        if name in ('openOrders', 'allOpenOrders'):
+            return [proto_frame(IN_OPEN_ORDER_END, _pb('OpenOrdersEnd')())]
+        if name == 'completedOrders':
+            return [proto_frame(IN_COMPLETED_END, _pb('CompletedOrdersEnd')())]
+        if name == 'accountUpdates':
+            frames = []
+            for contract, quantity, average_cost in self.positions:
+                message = _pb('PortfolioValue')(
+                    position=str(quantity), marketPrice=average_cost, marketValue=quantity * average_cost,
+                    averageCost=average_cost, unrealizedPNL=0.0, realizedPNL=0.0, accountName=self.account)
+                self._contract_into(message, contract)
+                frames.append(proto_frame(IN_PORTFOLIO_VALUE, message))
+            return frames + [proto_frame(IN_ACCOUNT_END, _pb('AccountDataEnd')(accountName=detail))]
+        if name == 'accountUpdatesMulti':
+            return [proto_frame(IN_ACCOUNT_MULTI_END, _pb('AccountUpdateMultiEnd')(reqId=detail))]
+        if name == 'executions':
+            return [proto_frame(IN_EXECUTIONS_END, _pb('ExecutionDetailsEnd')(reqId=detail))]
+        if name == 'config':
+            return [proto_frame(IN_CONFIG, _pb('ConfigResponse')(reqId=detail))]
+        if name == 'currentTime':
+            self.server_time += 1
+            return [proto_frame(IN_CURRENT_TIME, _pb('CurrentTime')(currentTime=self.server_time))]
+        if name == 'mktData' and detail['snapshot'] and detail['conId'] in self.quotes:
+            quote = self.quotes[detail['conId']]
+            frames = [proto_frame(IN_TICK_PRICE, _pb('TickPrice')(
+                reqId=detail['reqId'], tickType=tick_type, price=quote[field], size='100'))
+                for tick_type, field in ((1, 'bid'), (2, 'ask'), (4, 'last')) if field in quote]
+            session.market_data.pop(detail['reqId'], None)
+            return frames + [proto_frame(IN_SNAPSHOT_END, _pb('TickSnapshotEnd')(reqId=detail['reqId']))]
+        if name == 'placeOrder' and self.acknowledge_orders:
+            return [self._order_status(session, detail['orderId'], 'Submitted', detail['totalQuantity'])]
+        if name == 'cancelOrder' and self.acknowledge_orders:
+            return [self._order_status(session, detail, 'Cancelled', '0')]
+        return []
+
+    def _order_status(self, session: Session, order_id: int, status: str, remaining: str) -> bytes:
+        return proto_frame(IN_ORDER_STATUS, _pb('OrderStatus')(
+            orderId=order_id, status=status, filled='0', remaining=str(remaining),
+            permId=900_000 + order_id, clientId=session.client_id or 0))
+
+    # -- what the gateway says by itself -------------------------------------------------------
+    def tick(self, con_id: int, *, bid: Optional[float] = None, ask: Optional[float] = None,
+             last: Optional[float] = None, session: Optional[Session] = None) -> int:
+        """One packet of prices for every live market-data request of
+        ``con_id`` on the newest (or the given) connection. Returns how many
+        requests it was sent for."""
+        session = session or self.session
+        frames: List[bytes] = []
+        sent = 0
+        for req_id, (requested, _snapshot) in session.market_data.items():
+            if requested != con_id:
+                continue
+            sent += 1
+            for tick_type, price in ((1, bid), (2, ask), (4, last)):
+                if price is not None:
+                    frames.append(proto_frame(IN_TICK_PRICE, _pb('TickPrice')(
+                        reqId=req_id, tickType=tick_type, price=price, size='100')))
+        if frames:
+            session.deliver(*frames)
+        return sent
+
+    def error(self, code: int, message: str, req_id: int = -1, session: Optional[Session] = None) -> None:
+        """An IB message on the error channel: 1100 / 1101 / 1102, 10197, the farm codes."""
+        (session or self.session).deliver(proto_frame(IN_ERROR, _pb('ErrorMessage')(
+            id=req_id, errorCode=code, errorMsg=message)))
+
+    def drop(self) -> None:
+        """Close every open connection from the gateway's side."""
+        for session in list(self.live):
+            session.close()
+
+    # -- waiting for the wire ------------------------------------------------------------------
+    def wake(self) -> None:
+        for observer in list(self.observers):
+            observer()
+        for predicate, future in list(self._waiters):
+            if not future.done() and predicate():
+                future.set_result(None)
+        self._waiters = [(p, f) for p, f in self._waiters if not f.done()]
+
+    async def until(self, predicate: Callable[[], bool]) -> None:
+        """Return as soon as ``predicate`` holds, checked whenever a
+        connection is attempted, a request arrives or a socket closes."""
+        if predicate():
+            return
+        future = self.loop.create_future()
+        self._waiters.append((predicate, future))
+        await future
+
+    def total(self, name: str) -> int:
+        return sum(len(session.asked(name)) for session in self.sessions)
+
+
+# -------------------------------------------------------------------------------------------- world
+
+class Publisher:
+    """Stands for the ZMQ publisher: what was put on it, in order."""
+
+    def __init__(self) -> None:
+        self.published: List[Tuple[str, Any]] = []
+
+    def put(self, item: Tuple[str, Any]) -> None:
+        self.published.append(item)
+
+    def tickers(self, con_id: Optional[int] = None) -> List[Any]:
+        return [value for topic, value in self.published
+                if topic == 'ticker' and (con_id is None or value.contract.conId == con_id)]
+
+    def clear(self) -> None:
+        del self.published[:]
+
+
+class MemoryEvents:
+    """An event store with no file behind it (the order tracker then keeps its
+    journal in a temporary directory of its own)."""
+
+    def __init__(self) -> None:
+        self.events: List[Any] = []
+
+    def append(self, event) -> None:
+        self.events.append(event)
+
+    def query_since(self, since, event_type=None):
+        return [event for event in self.events
+                if event.timestamp >= since and (event_type is None or event.event_type == event_type)]
+
+
+def stock(con_id: int, symbol: Optional[str] = None, exchange: str = 'SMART', currency: str = 'USD') -> Contract:
+    return Contract(secType='STK', conId=con_id, symbol=symbol or f'S{con_id}',
+                    exchange=exchange, currency=currency)
+
+
+def _current_thread_loop() -> Optional[asyncio.AbstractEventLoop]:
+    """The loop set for this thread, without creating one."""
+    policy = asyncio.get_event_loop_policy()
+    return getattr(getattr(policy, '_local', None), '_loop', None)
+
+
+def handler_count(event, handler) -> int:
+    """How many times ``handler`` is connected to the eventkit ``event``."""
+    obj, func = event._split(handler)
+    return sum(1 for slot in event._slots.slots
+               if slot.func is func and ((slot.weakref() if slot.weakref else slot.obj) is obj))
+
+
+class Wire:
+    """The loop, the clock and the gateway: enough to connect real ib_async
+    objects (and an ``IBAIORx``) with no socket.
+
+    ``settle()`` runs everything that can happen with NO time passing,
+    ``advance(s)`` lets ``s`` seconds pass with every timer firing at its own
+    instant, ``until(predicate)`` lets time pass until the gateway sees the
+    predicate hold.
+    """
+
+    def __init__(self, monkeypatch, *, account: str = ACCOUNT) -> None:
+        from trader.data import server_order_journal
+        from trader.listeners import ibreactive
+        from trader.trading import executioner, order_acceptance, trading_runtime
+
+        self._previous_loop = _current_thread_loop()
+        self.loop = VirtualClockLoop()
+        asyncio.set_event_loop(self.loop)
+        self.account = account
+        self.gateway = FakeGateway(self.loop, account)
+        self.gateway.install(monkeypatch)
+        self.clock = VirtualTime(self.loop)
+        monkeypatch.setattr(trading_runtime, 'time', self.clock)
+        monkeypatch.setattr(ibreactive, 'time', self.clock)
+        monkeypatch.setattr(executioner, 'time', self.clock)
+        monkeypatch.setattr(order_acceptance, 'time', self.clock)
+        monkeypatch.setattr(server_order_journal, 'time', self.clock)
+        self.wrappers: List[Any] = []
+        self.errors: List[dict] = []                # what the loop was told nobody handled
+        self.loop.set_exception_handler(lambda _loop, context: self.errors.append(context))
+        self._closed = False
+
+    def wrapper(self, client_id: int = CLIENT_ID):
+        """An ``IBAIORx`` as ``Trader.connect()`` builds it, not yet connected."""
+        from trader.listeners.ibreactive import IBAIORx
+        wrapper = IBAIORx(ib_server_address='127.0.0.1', ib_server_port=4002,
+                          ib_client_id=client_id, ib_account=self.account)
+        self.wrappers.append(wrapper)
+        return wrapper
+
+    # -- running -------------------------------------------------------------------------------
+    def run(self, awaitable):
+        return self.loop.run_until_complete(awaitable)
+
+    def settle(self) -> None:
+        """Run everything that is ready now, and what that makes ready, with
+        no time passing. A result a worker thread owes counts as 'now'."""
+        async def spin():
+            quiet = 0
+            for _ in range(200_000):
+                await asyncio.sleep(0)
+                if self.loop.idle():
+                    quiet += 1
+                    if quiet >= 3:
+                        return
+                else:
+                    quiet = 0
+                    if self.loop.thread_jobs:
+                        _real_time.sleep(0.0005)
+            raise AssertionError('the loop never became idle')
+
+        self.loop.run_until_complete(spin())
+
+    def advance(self, seconds: float) -> None:
+        """Let ``seconds`` pass. Timers fire at their own instants on the way."""
+        self.settle()
+        self.loop.run_until_complete(asyncio.sleep(seconds))
+        self.settle()
+
+    def until(self, predicate: Callable[[], bool], within: float = 7_200.0) -> None:
+        """Let time pass until ``predicate`` holds at the gateway (checked on
+        every connection attempt, request and close); fail the test if
+        ``within`` virtual seconds are not enough."""
+        self.loop.run_until_complete(asyncio.wait_for(self.gateway.until(predicate), within))
+
+    def drop(self) -> None:
+        """The gateway closes the socket. Nothing else has run yet."""
+        self.gateway.drop()
+
+    # -- teardown ------------------------------------------------------------------------------
+    def _before_close(self) -> None:
+        pass
+
+    def _after_tasks(self) -> None:
+        pass
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._before_close()
+            for wrapper in self.wrappers:
+                wrapper._shutdown = True
+            for session in list(self.gateway.live):
+                session.open = False
+            pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
+            for task in pending:
+                task.cancel()
+            if pending:
+                self.loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+            self._after_tasks()
+        finally:
+            try:
+                self.loop.run_until_complete(self.loop.shutdown_default_executor())
+            except Exception:
+                pass
+            self.loop.close()
+            previous = self._previous_loop
+            asyncio.set_event_loop(previous if previous is not None and not previous.is_closed() else None)
+
+
+class LinkWorld(Wire):
+    """A trader wired to a gateway that exists only in memory.
+
+    ``world.start()`` makes the first connection. After that the test says
+    what the gateway does (``world.drop()``, ``gateway.connects``,
+    ``gateway.unanswered``, ``gateway.fail`` ...) and lets time pass;
+    ``world.reconnected()`` lets it pass until the reconnect loop returns.
+    """
+
+    def __init__(self, tmp_path, monkeypatch, *, account: str = ACCOUNT, client_id: int = CLIENT_ID,
+                 order_path: bool = False) -> None:
+        from trader.trading.trading_runtime import Trader
+
+        super().__init__(monkeypatch, account=account)
+        trader = Trader(
+            ib_server_address='127.0.0.1', ib_server_port=4002, trading_runtime_ib_client_id=client_id,
+            ib_account=account, duckdb_path=str(tmp_path / 'mmr.duckdb'), universe_library='Universes',
+            zmq_pubsub_server_address='tcp://127.0.0.1', zmq_pubsub_server_port=1,
+            zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1,
+            zmq_strategy_rpc_server_address='tcp://127.0.0.1', zmq_strategy_rpc_server_port=1,
+            zmq_messagebus_server_address='tcp://127.0.0.1', zmq_messagebus_server_port=1,
+            paper_trading=True)
+        # --- Trader.connect(), lines 379-395, without the servers ---------------------------
+        trader.client = self.wrapper(client_id)
+        trader.data = object()                      # status() only asks whether storage exists
+        trader.contract_subscriptions = {}
+        trader.market_data_subscriptions = {}
+        trader.client.ib.connectedEvent += trader.connected_event
+        trader.client.ib.disconnectedEvent += trader.disconnected_event
+        trader._watch_ib_status()
+        trader.zmq_pubsub_server = Publisher()
+        # -------------------------------------------------------------------------------------
+        trader.proposal_ttl = None                  # the pulse's proposal sweep is not under test
+        trader._startup_reconciled = True           # nor the report-only reconciliation 8 s after start
+        if order_path:
+            # The rest of Trader.connect() an EXIT needs (435-441, 487-488). No
+            # risk gate: an exit is not judged by one, and an open is refused
+            # without one.
+            from trader.trading.executioner import TradeExecutioner
+            trader.event_store = MemoryEvents()
+            trader.order_tracker.set_event_store(trader.event_store)
+            trader.executioner = TradeExecutioner()
+            trader.executioner.connect(trader)
+        self.trader = trader
+        self.client = trader.client
+        self.publisher: Publisher = trader.zmq_pubsub_server
+        self.first_ib = trader.client.ib
+
+    # -- the scenario's verbs ------------------------------------------------------------------
+    def hold(self, contract: Contract, quantity: float, average_cost: float) -> None:
+        """The account holds this (before ``start``). The 'portfolio' universe
+        is taken to list it already: the universe store is not part of this
+        harness, and a known conId is what makes the trader skip it."""
+        self.gateway.positions.append((contract, quantity, average_cost))
+        self.trader._known_portfolio_conids.add(contract.conId)
+
+    def start(self) -> None:
+        """The first connection, through to the end of the first setup."""
+        self.run(self.client.connect_async())
+        self.settle()
+
+    def publish(self, contract: Contract, delayed: bool = False):
+        """A client asks for this instrument's ticks, as strategy_service does:
+        through the RPC method (the socket in front of it is not part of this
+        harness)."""
+        from trader.messaging.trader_service_api import TraderServiceApi
+        return TraderServiceApi(self.trader).publish_contract(contract, delayed)
+
+    @property
+    def ib(self):
+        return self.trader.client.ib
+
+    def reconnecting(self) -> bool:
+        """The trader's own in-progress marker."""
+        return bool(getattr(self.trader, '_reconnecting', False))
+
+    def reconnect_loops(self) -> int:
+        """Invocations of Trader.disconnected_event that have not returned -
+        read off the event loop, not off the trader's marker."""
+        return sum(1 for task in asyncio.all_tasks(self.loop)
+                   if not task.done()
+                   and getattr(task.get_coro(), '__qualname__', '') == 'Trader.disconnected_event')
+
+    def reconnected(self, within: float = 7_200.0) -> None:
+        """Let time pass until every reconnect loop has returned (and the
+        marker, if one is set, is cleared)."""
+        async def wait():
+            while self.reconnect_loops() or self.reconnecting():
+                await asyncio.sleep(0.25)
+
+        self.settle()
+        self.loop.run_until_complete(asyncio.wait_for(wait(), within))
+        self.settle()
+
+    # -- what a test asserts on ----------------------------------------------------------------
+    def set_up(self) -> bool:
+        """Is the CURRENT connection one the trader finished subscribing on?
+        Each item is something setup_subscriptions leaves behind, read where
+        an outsider can see it: the wire and the live IB object's events."""
+        trader, ib = self.trader, self.trader.client.ib
+        if not ib.isConnected() or not self.gateway.sessions or not self.gateway.session.open:
+            return False
+        asked = self.gateway.session.names()
+        return (all(name in asked for name in SETUP_REQUESTS)
+                and getattr(trader, '_positions_synced_ib', None) is ib
+                and self.handlers(ib.orderStatusEvent, trader.order_tracker.on_trade) == 1
+                and self.handlers(ib.execDetailsEvent, trader.order_tracker.on_execution) == 1
+                and self.handlers(ib.orderStatusEvent, trader.book.on_eventkit_update) >= 1)
+
+    def handlers(self, event, handler) -> int:
+        return handler_count(event, handler)
+
+    def probes(self, session: Optional[Session] = None, since: float = 0.0) -> int:
+        """Live requests (reqCurrentTime) the pulse sent on a connection."""
+        session = session or self.gateway.session
+        return sum(1 for at in session.times('currentTime') if at >= since)
+
+    # -- teardown ------------------------------------------------------------------------------
+    def _before_close(self) -> None:
+        for disposable in list(self.trader.disposables):
+            try:
+                disposable.dispose()
+            except Exception:
+                pass
+
+    def _after_tasks(self) -> None:
+        self.trader.order_tracker.close(timeout=1)
