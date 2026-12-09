@@ -176,7 +176,8 @@ def opening_valuation(
 def _marketable_side(bid: Any, ask: Any, action: str) -> Any:
     """What the order trades against: a BUY pays the ask, anything else
     receives the bid. Used by the contract clauses only - the function selects
-    the side itself, so the two are independent statements of one rule."""
+    the side itself (in ``tier_live_price``), so the two are independent
+    statements of one rule."""
     return ask if str(action).strip().upper() == 'BUY' else bid
 
 
@@ -221,6 +222,33 @@ def _tier_not_below_the_market(
         return True
 
 
+def tier_live_price(
+    bid: Any, ask: Any, last: Any, close: Any, action: str, anchor: str = 'marketable',
+) -> Optional[float]:
+    """The live price the tier anchors an order on, or ``None`` when the quote
+    has none: the side the order trades against (the ask for a BUY, the bid
+    for anything else), then the last trade, then the close - the first that
+    is a price. ``anchor='last'`` tries the last trade first.
+
+    The walk is lazy, as it was inline: a field after the first usable one is
+    never looked at, and a field BEFORE it that cannot be coerced at all (an
+    integer too large for a double) raises out of here. That is why this is a
+    function of its own. ``Trader._tier_notional`` walks the quote with it
+    once inside the guard around its snapshot read, so that such a quote is
+    "no live price" and is logged, exactly as when the loop stood there;
+    ``tier_valuation`` is then handed a quote that it can walk without
+    failing.
+    """
+    act = str(action).strip().upper()
+    marketable = ask if act == 'BUY' else bid
+    candidates = (last, marketable) if anchor == 'last' else (marketable, last)
+    for candidate in (*candidates, close):
+        price = _usable_price(candidate)
+        if price is not None:
+            return price
+    return None
+
+
 @deal.ensure(
     lambda _: _.result[0] >= 0.0 and (_.result[1] or _.result[0] == 0.0),
     message='a tier notional is never negative, and a non-evaluable one is 0.0, never a guess')
@@ -257,14 +285,7 @@ def tier_valuation(
     number, or a multiplier that is not one (a derivative whose multiplier is
     unknown arrives as NaN), is not evaluable either.
     """
-    act = str(action).strip().upper()
-    marketable = ask if act == 'BUY' else bid
-    candidates = (last, marketable) if anchor == 'last' else (marketable, last)
-    snapshot_price: Optional[float] = None
-    for candidate in (*candidates, close):
-        snapshot_price = _usable_price(candidate)
-        if snapshot_price is not None:
-            break
+    snapshot_price = tier_live_price(bid, ask, last, close, action, anchor)
 
     limit_val: Optional[float] = None
     if limit_pushes_up and str(order_type).strip().upper() != 'MARKET':

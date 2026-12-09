@@ -28,7 +28,8 @@ from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
-    aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation, tier_valuation,
+    aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation,
+    tier_live_price, tier_valuation,
 )
 from trader.trading import ib_farms
 from trader.trading.ib_farms import FarmStatus
@@ -1934,14 +1935,28 @@ class Trader():
         """
         multiplier = TradeExecutioner._multiplier(contract)
 
-        # The quote, or nothing: a failed snapshot and a snapshot without the
-        # fields are both "no live price".
+        # The quote, or nothing: a failed snapshot, a snapshot without the side
+        # the order trades against, and a field that cannot be read as a
+        # number at all are each "no live price", and each is logged.
+        act = str(action).strip().upper()
         bid = ask = last = close = None
         try:
             tick = await self.client.get_snapshot(contract)
-            bid, ask, last, close = (
-                tick.bid, tick.ask, getattr(tick, 'last', None), getattr(tick, 'close', None))
+            # Only the side the order trades against is read; the other stays
+            # None. A snapshot object that lacks the other side is still a
+            # quote for this order, as it was when the walk was inline here.
+            if act == 'BUY':
+                ask = tick.ask
+            else:
+                bid = tick.bid
+            last, close = getattr(tick, 'last', None), getattr(tick, 'close', None)
+            # Walked once inside this guard, with the selection tier_valuation
+            # itself uses. A field that cannot even be coerced (an integer too
+            # large for a double) raises from the walk, and that must end
+            # here as "no live price", not as an exception out of the tier.
+            tier_live_price(bid, ask, last, close, act, anchor)
         except Exception as ex:
+            bid = ask = last = close = None
             logging.warning(
                 'approver tier: no snapshot price to value order: %s', ex)
 
@@ -1953,7 +1968,7 @@ class Trader():
         # opposite failure preference: best-effort valuation, and record that
         # it could not value rather than refuse to place.
         notional, evaluable = tier_valuation(
-            bid, ask, last, close, action, order_type, limit_price, quantity, multiplier,
+            bid, ask, last, close, act, order_type, limit_price, quantity, multiplier,
             anchor=anchor, limit_pushes_up=limit_pushes_up)
         converted = self.convert_notional(notional, contract.currency, target_currency) if evaluable else None
         return (converted, True) if converted is not None else (0.0, False)
