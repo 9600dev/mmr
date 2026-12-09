@@ -533,6 +533,14 @@ class TraderServiceApi(RPCHandler):
                     compared = authorization.compare(
                         proposal, proposal_id, contract, action, quantity, execution_spec,
                         algo_name, client_intent_id)
+                    if compared.could_not_verify is not None:
+                        # The request agreed with the row in everything up to a
+                        # condition that could not be evaluated - a contract
+                        # that is not one, a quantity that is not a number.
+                        # Written here as one `and` chain, the comparison
+                        # raised at that condition; so does this, and the
+                        # answer below is the one it always was.
+                        raise compared.could_not_verify
                     base_value = None
                     if proposal is not None and authorization.budget_valuation_needed(compared):
                         # Amount is an account-base budget. sdk.approve sized
@@ -543,10 +551,11 @@ class TraderServiceApi(RPCHandler):
                         # independent snapshots. Valuing at the marketable
                         # side with zero tolerance refused every amount-sized
                         # open on any positive spread and failed the proposal.
-                        base_value = authorization.BaseValue(*await self.trader._tier_notional(
+                        base, evaluable = await self.trader._tier_notional(
                             contract, action, quantity, proposal.execution.order_type,
                             proposal.execution.limit_price, target_currency='BASE',
-                            anchor='last', limit_pushes_up=False))
+                            anchor='last', limit_pushes_up=False)
+                        base_value = authorization.BaseValue(base, evaluable)
                     sized = authorization.sized_as_approved(compared, base_value)
                     # The match alone. The age of the proposal is judged below,
                     # after allow_open has been assigned from the match - as it

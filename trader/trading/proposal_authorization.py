@@ -33,10 +33,12 @@ THREE STEPS, AND WHY THEY ARE SEPARATE
 WHAT THE HANDLER KEEPS
     Reading the row, valuing an amount-sized order at the server's own price
     (I/O), the age rule (``proposal_expiry.is_expired``) and the order in
-    which it asks. Its exception structure is unchanged, including the one
-    place where it is wrong: ``allow_open`` is assigned from the match BEFORE
-    the age is judged, so an exception while judging the age leaves the
-    opening authorised (BUG-59a, a strict xfail in
+    which it asks. Its exception structure is unchanged - a comparison that
+    could not be made is raised there, where it used to raise (see
+    ``could_not_verify`` below) - including the one place where that
+    structure is wrong: ``allow_open`` is assigned from the match BEFORE the
+    age is judged, so an exception while judging the age leaves the opening
+    authorised (BUG-59a, a strict xfail in
     ``tests/test_proposal_match_wiring.py``). Nothing here closes that.
 
 WHAT IS COMPARED
@@ -55,22 +57,27 @@ WHAT IS COMPARED
     an amount - a value at the server's own price within the budget; a
     proposal with neither authorises nothing.
 
-EACH FLAG IS ONE CONDITION OF THE INLINE MATCH, EVALUATED ON ITS OWN
+EACH FLAG IS ONE CONDITION OF THE INLINE MATCH, IN THE INLINE ORDER
     The inline code was one ``and`` chain: a condition was evaluated only if
     every earlier one held, and one that could not be evaluated - a contract
     that is not one, a quantity that is not a number, a value whose
     comparison raises - raised out of the chain and was answered "could not
-    be verified". ``compare`` evaluates every condition, each inside
-    ``_holds``: True where the inline condition was true, False where it was
-    false OR could not be evaluated, whatever it raised. The eleven flags are
-    all True exactly when the inline chain was, so the VERDICT is the same
-    for every row and every request, readable or not.
+    be verified: <what it raised>". ``compare`` evaluates every condition, in
+    that order, each on its own: a flag is True where the inline condition
+    was true, False where it was false OR could not be evaluated, whatever
+    it raised. The eleven flags are all True exactly when the inline chain
+    was, so the VERDICT is the same for every row and every request,
+    readable or not.
 
-    The refusal TEXT differs in one direction only. A request on which the
-    inline chain RAISED - it agreed in everything before the condition that
-    cannot be evaluated - is answered "does not match" instead of "could not
-    be verified: <the exception>". A request the chain refused without
-    raising is answered exactly as before.
+    The refusal TEXT is the same too, in both directions. Where the chain
+    RAISED - the request agreed in everything before the condition that
+    cannot be evaluated - ``compare`` hands back what that condition raised
+    (``could_not_verify``) and the handler raises it at the point the chain
+    did: "could not be verified: <the exception>". A condition that cannot
+    be evaluated AFTER an earlier difference was never reached inline: its
+    flag is False, nothing is handed back, and the answer is "does not
+    match". That is why the conditions below stand in the order they were
+    written in the handler, and must stay in it.
 
     Two values to remember, because each made an earlier form of this module
     wrong. ``Decimal('sNaN')`` crosses the RPC wire, and comparing it with a
@@ -79,12 +86,12 @@ EACH FLAG IS ONE CONDITION OF THE INLINE MATCH, EVALUATED ON ITS OWN
     exception. And a contract that LACKS one of its two venue fields does not
     name the venue with the other: the inline chain read both and refused.
 
-    What still raises, as it did inline and at the same point: reading the
-    row's metadata before any condition is evaluated, and ``size_approved``
-    on a row whose own quantity or amount is not a number. The handler
-    answers both "could not be verified". (The row is a ``TradeProposal`` as
-    the store returns one; its ``quantity`` and ``amount`` are read
-    unconditionally, which the dataclass always has.)
+    What raises out of these functions, as it did inline and at the same
+    point: reading the row's metadata before any condition is evaluated, and
+    ``size_approved`` on a row whose own quantity or amount is not a number.
+    The handler answers both "could not be verified". (The row is a
+    ``TradeProposal`` as the store returns one; its ``quantity`` and
+    ``amount`` are read unconditionally, which the dataclass always has.)
 
 NO ``deal.has`` / ``deal.pure`` HERE, ON PURPOSE
     ``deal.has()`` swaps ``sys.stdout``, ``sys.stderr`` and ``socket.socket``
@@ -97,7 +104,7 @@ NO ``deal.has`` / ``deal.pure`` HERE, ON PURPOSE
 
 import math
 
-from typing import Any, Callable, NamedTuple, Optional
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
 
 import deal
 
@@ -137,6 +144,11 @@ class Comparison(NamedTuple):
     approved_quantity: Optional[float]
     approved_amount: Optional[float]    # an account-base budget
     quantity: Any                       # as submitted
+    # What a condition raised when it could not be evaluated although every
+    # condition before it held: the point at which the inline chain raised,
+    # and what it raised. None when every condition could be evaluated, and
+    # when an earlier one had already answered no.
+    could_not_verify: Optional[Exception] = None
 
 
 class BaseValue(NamedTuple):
@@ -149,18 +161,18 @@ _NOTHING_AGREES = Agreement(False, False, False, False, False, False, False, Fal
                             False, False)
 
 
-def _holds(condition: Callable[[], Any]) -> bool:
-    """``condition()`` as a yes or a no; one that cannot be evaluated is a no.
+def _evaluate(condition: Callable[[], Any]) -> Tuple[bool, Optional[Exception]]:
+    """``condition()`` as a yes or a no, and what it raised if it could not be evaluated.
 
-    Whatever it raises: a contract that is not one has no ``conId``
-    (AttributeError), a quantity that is not a number has no sign (TypeError),
-    and ``Decimal('sNaN')`` compared with a number raises
-    ``decimal.InvalidOperation`` (an ArithmeticError).
+    One that cannot be evaluated is a no, whatever it raises: a contract that
+    is not one has no ``conId`` (AttributeError), a quantity that is not a
+    number has no sign (TypeError), and ``Decimal('sNaN')`` compared with a
+    number raises ``decimal.InvalidOperation`` (an ArithmeticError).
     """
     try:
-        return bool(condition())
-    except Exception:
-        return False
+        return bool(condition()), None
+    except Exception as raised:
+        return False, raised
 
 
 def compare(proposal: Any, proposal_id: Any, contract: Any, action: Any, quantity: Any,
@@ -168,27 +180,38 @@ def compare(proposal: Any, proposal_id: Any, contract: Any, action: Any, quantit
     """Hold the request against the stored proposal row (``None`` = no row).
 
     Each flag is one condition of the match as it stood inline in the RPC
-    handler, in the handler's own words, evaluated on its own.
+    handler, in the handler's own words and in the handler's order, evaluated
+    on its own. ``could_not_verify`` is what the inline chain raised, where
+    it raised.
     """
     if not proposal:
         return Comparison(_NOTHING_AGREES, None, None, quantity)
     metadata = proposal.metadata
     expected_intent = str(metadata.get('client_intent_id') or f'proposal:{proposal_id}')
-    agreement = Agreement(
-        approved=_holds(lambda: proposal.status == 'APPROVED'),
-        side=_holds(lambda: proposal.action == action),
-        symbol=_holds(lambda: proposal.symbol == contract.symbol),
-        sec_type=_holds(lambda: proposal.sec_type == contract.secType),
-        con_id=_holds(lambda: metadata.get('con_id', metadata.get('conId')) == contract.conId),
-        execution=_holds(lambda: proposal.execution.to_dict() == execution_spec),
-        currency=_holds(lambda: not proposal.currency or proposal.currency == contract.currency),
-        exchange=_holds(lambda: not proposal.exchange
-                        or proposal.exchange in {contract.exchange, contract.primaryExchange}),
-        owner=_holds(lambda: str(metadata.get('strategy') or 'proposal') == algo_name),
-        intent=_holds(lambda: client_intent_id == expected_intent),
-        quantity_valid=_holds(lambda: math.isfinite(quantity) and quantity > 0),
-    )
-    return Comparison(agreement, proposal.quantity, proposal.amount, quantity)
+    # In the order of the inline chain, which is the order of Agreement's fields.
+    conditions: Dict[str, Callable[[], Any]] = {
+        'approved': lambda: proposal.status == 'APPROVED',
+        'side': lambda: proposal.action == action,
+        'symbol': lambda: proposal.symbol == contract.symbol,
+        'sec_type': lambda: proposal.sec_type == contract.secType,
+        'con_id': lambda: metadata.get('con_id', metadata.get('conId')) == contract.conId,
+        'execution': lambda: proposal.execution.to_dict() == execution_spec,
+        'currency': lambda: not proposal.currency or proposal.currency == contract.currency,
+        'exchange': lambda: (not proposal.exchange
+                             or proposal.exchange in {contract.exchange, contract.primaryExchange}),
+        'owner': lambda: str(metadata.get('strategy') or 'proposal') == algo_name,
+        'intent': lambda: client_intent_id == expected_intent,
+        'quantity_valid': lambda: math.isfinite(quantity) and quantity > 0,
+    }
+    flags: Dict[str, bool] = {}
+    could_not_verify: Optional[Exception] = None
+    for name, condition in conditions.items():
+        holds, raised = _evaluate(condition)
+        if raised is not None and all(flags.values()):
+            could_not_verify = raised           # every condition before this one held
+        flags[name] = holds
+    return Comparison(Agreement(**flags), proposal.quantity, proposal.amount, quantity,
+                      could_not_verify)
 
 
 def identity_agrees(agreement: Agreement) -> bool:
