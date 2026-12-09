@@ -22,10 +22,13 @@ four, each done through public asyncio API:
 
 Threads cannot lose to virtual time: offloaded work is counted from the moment
 it is handed over until the work itself has ended, and while any is in flight
-the selector REALLY waits for it and the clock does not move. Cancelling the
-await does not end the count: a thread that is still working is still working,
-whoever stopped waiting for it. (Work that is cancelled before a thread took it
-never runs, and stops counting at once.)
+the selector REALLY waits for it and the clock does not move, whichever
+executor it was handed to. Cancelling the await does not end the count: a
+thread that is still working is still working, whoever stopped waiting for it.
+(Work that is cancelled before a thread took it never runs, and stops counting
+at once. WHETHER a thread had taken it by then is the one thing here that is
+the machine's business: that race is real, between two real threads, and the
+loop does not hide it. The virtual schedule is the same either way.)
 
 A loop like this never hangs silently. What a real loop would do by blocking
 for ever, this one names:
@@ -271,17 +274,22 @@ class VirtualLoop(asyncio.SelectorEventLoop):
                          virtual seconds, else ``CallHung``
 
     ``listen(host, port, listener)`` registers what ``create_connection`` dials;
-    the loop never opens a real socket.
+    that call never opens a real socket.
     """
 
     START = 100_000.0           # see ``time()``: deadlines are hit exactly from here
+    LONGEST_JUMP = 86_400.0     # the most asyncio asks its selector to wait in one go (``check_interpreter``)
     SPIN_LIMIT = 2_000_000      # passes without the clock moving before Livelock
     THREAD_PATIENCE = 120.0     # REAL seconds before ThreadStalled
     HORIZON = 86_400.0          # VIRTUAL seconds one run_until_complete of the code's own may span
 
-    def __new__(cls, *_args, _checked: bool = False, **_options):
-        # Before there is a loop at all: an interpreter that fails the check leaves no
-        # half-built loop behind for the garbage collector to complain about.
+    def __new__(cls, start: float = START, *, epoch: Optional[float] = None, _checked: bool = False):
+        # Before there is a loop at all: a start that is refused, or an interpreter that fails
+        # the check, leaves no half-built loop behind for the garbage collector to complain about.
+        if not start >= cls.LONGEST_JUMP:
+            raise ValueError(
+                f'the clock cannot start at {start!r}: nearer to zero than the longest jump '
+                f'({cls.LONGEST_JUMP:g}s) it could land an instant past a deadline (see VirtualLoop.time)')
         if not _checked:
             _ensure_interpreter()
         return super().__new__(cls)
@@ -315,10 +323,17 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     def time(self) -> float:
         """Virtual seconds. Starts at ``START`` and only ever jumps to a timer.
 
-        Starting far from zero is what makes every landing exact: for a timer
-        less than ``time()`` seconds away, ``when - now`` is computed without
-        rounding and ``now + (when - now)`` is ``when`` itself, so the clock
-        reads exactly the deadline when the timer runs."""
+        Every landing is exact, and what guarantees it is where the clock
+        starts. A jump is ``now + (when - now)``. asyncio never asks for more
+        than ``LONGEST_JUMP`` in one go, so on a clock that reads at least
+        that much ``when`` is at most twice ``now``: the subtraction is then
+        computed without rounding (Sterbenz) and the sum is ``when`` itself.
+        Near zero it is not. From a clock at 3e-16 a timer for 1.5000000000000002
+        is reached by a jump of 1.5 that lands on 1.5000000000000004, one step
+        PAST its deadline, and no later pass can take that back. (A landing one
+        step short is the harmless case: ``_vfire`` does not run a timer early,
+        and the next jump is exact.) So a clock may not start below
+        ``LONGEST_JUMP``."""
         return self._vnow
 
     @property
@@ -523,8 +538,12 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     async def create_connection(self, protocol_factory, host=None, port=None, **_ignored):
         """An in-memory connection to a registered listener.
 
-        Anything else is refused: a test on this loop cannot reach the network,
-        whatever address the code under test was configured with."""
+        Anything else is refused: code that dials out this way (ib_async does)
+        cannot reach the network from this loop, whatever address it was
+        configured with. This is the ONE way out that is replaced. The loop's
+        other ones (``create_datagram_endpoint``, ``create_server``,
+        ``sock_connect``, a socket opened by hand) are asyncio's own and
+        would reach it."""
         await asyncio.sleep(0)          # a connect never completes inside the call that asked for it
         listener = self._vlisteners.get((host, int(port or 0)))
         if listener is None:
@@ -626,7 +645,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     # -- the end ------------------------------------------------------------------------------
 
     def finish(self) -> None:
-        """Cancel what is still pending, join the default executor, and close."""
+        """Cancel what is pending, finalise open async generators, join the default executor, close."""
         if self.is_closed():
             return
         for task in _in_creation_order(asyncio.all_tasks(self)):
@@ -667,26 +686,30 @@ def _in_creation_order(tasks) -> list:
     Tasks are named ``Task-<n>`` in the order they were created; cancel them in that order."""
     def number(task) -> tuple:
         name = task.get_name()
-        suffix = name.rsplit('-', 1)[-1]
-        return (int(suffix), name) if suffix.isdigit() else (1 << 62, name)
+        suffix = name.rpartition('-')[2]
+        return (int(suffix), name) if suffix.isdigit() else (math.inf, name)    # the unnumbered ones last, by name
     return sorted(tasks, key=number)
 
 
+DEPTH = 64          # how many awaits deep a hung call is described
+
+
 def _suspended_at(task) -> tuple:
-    """Where a pending task is suspended, innermost await first: 'file:line in function'."""
+    """Where a pending task is suspended, innermost await first: 'file:line in function'.
+
+    Followed down through coroutines and generator-based coroutines, as far as there are
+    frames to name (a future has none), and never further than ``DEPTH``: what an object
+    says it is awaiting is only what it SAYS, and a mock answers every such question with
+    another mock, for ever. This runs while a hang is being reported; it must not be one."""
     found = []
     try:
         awaitable = task.get_coro()
-        for _ in range(64):
-            frame = (getattr(awaitable, 'cr_frame', None) or getattr(awaitable, 'gi_frame', None)
-                     or getattr(awaitable, 'ag_frame', None))
+        for _ in range(DEPTH):
+            frame = getattr(awaitable, 'cr_frame', None) or getattr(awaitable, 'gi_frame', None)
             if frame is None:
                 break
             found.append(f'{frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}')
-            awaitable = (getattr(awaitable, 'cr_await', None) or getattr(awaitable, 'gi_yieldfrom', None)
-                         or getattr(awaitable, 'ag_await', None))
-            if awaitable is None:
-                break
+            awaitable = getattr(awaitable, 'cr_await', None) or getattr(awaitable, 'gi_yieldfrom', None)
     except Exception:                   # a description, never a second failure
         pass
     return tuple(reversed(found))
@@ -713,6 +736,8 @@ def check_interpreter(loop_factory: Optional[Callable[[], 'VirtualLoop']] = None
     2. Only a timer pending, ``t`` away: it is asked to wait exactly ``t``.
     3. A timer further away than asyncio will wait in one go (a day) is reached
        in several waits whose sum is its distance, and runs at its deadline.
+       No single wait is longer than ``LONGEST_JUMP``: that is what lets a
+       clock that starts there land exactly on every deadline (``time()``).
     4. Once the selector returns with the clock at a deadline, that timer runs
        in the same pass, so the clock reads exactly the deadline in its callback.
     5. Nothing runnable and nothing pending: it is asked to wait for ever (None).
@@ -745,6 +770,9 @@ def check_interpreter(loop_factory: Optional[Callable[[], 'VirtualLoop']] = None
         jumps = [wait for wait in waits if wait]
         if jumps[:1] != [5.0] or sum(jumps) != far:
             raise mismatch(f'the waits asked for were {jumps!r}')
+        if max(jumps) > loop.LONGEST_JUMP:
+            raise mismatch(f'one wait asked for was {max(jumps):g}s, longer than the {loop.LONGEST_JUMP:g}s '
+                           f'a clock that starts at {loop.start:g} can jump and still land exactly')
         loop.waits = []
         try:
             loop.run_until_complete(loop.create_future())

@@ -271,9 +271,9 @@ def decimal_or_none(text: Any) -> Optional[Decimal]:
 
 
 def decimal_text(value: Decimal) -> str:
-    """A quantity as TWS writes it: plain digits, no exponent, no trailing zeros."""
+    """A quantity as TWS writes it: plain digits, no exponent, no trailing zeros, no signed zero."""
     text = format(value.normalize(), 'f')
-    return '0' if text in ('-0', '') else text
+    return '0' if text == '-0' else text
 
 
 @dataclass
@@ -363,11 +363,20 @@ class OrderFrame:
 
 @dataclass
 class CancelFrame:
-    """One cancel request as the socket carried it: an order id, or a global cancel."""
+    """One cancel request as the socket carried it: an order id, or a global cancel.
+
+    ``outcome`` and ``perm_ids`` are the gateway's: what became of the request ON ARRIVAL,
+    and the broker's own identity of every order it reached. An API order id is not that
+    identity: after a gateway restart one id can name two broker orders, and a judge that
+    asks "which order did this call cancel" must not have to guess.
+    """
     seq: int
-    at: float
+    at: float                           # virtual seconds since the loop was built
     session: int
     client_id: int
     order_id: Optional[int]             # None: a global cancel
     outcome: str = ''                   # requested | staged | refused:10147 | refused:10148 | global
+    # The order the id named at that moment (none: the broker holds no order under it); for a
+    # global cancel, every order of the account that was live then, in the order they arrived.
+    perm_ids: tuple = ()
     tag: Any = None
