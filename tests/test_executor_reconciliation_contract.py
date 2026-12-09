@@ -13,6 +13,7 @@ import pytest
 
 from review.test_review_strategy_contract import TS, make_work
 from test_execution_recovery import recovery
+from test_intent_support import age_opening_fills
 
 
 OWNER = ("orb_test", 1111)
@@ -44,6 +45,7 @@ def open_owned(ctx, *, quantity=40):
 
 
 def confirm_flat(ctx, *keys):
+    age_opening_fills(ctx.executor)         # found flat long after the entry filled
     for _strategy, conid in keys:
         ctx.sdk.broker[conid] = 0
     ctx.executor._snapshot_cache = None

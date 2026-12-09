@@ -83,6 +83,21 @@ def inline_worker(executor):
     return executor
 
 
+def age_opening_fills(executor, seconds=3600.0):
+    """The executor's opening fills were applied ``seconds`` ago.
+
+    A test runs in one instant; a real position is closed elsewhere, or stopped
+    out, long after it was opened. The broker reports a position AFTER the
+    execution that creates it, so for a moment after its own fill the executor
+    does not believe "absent at the broker" (``accept_holding_absent``, found
+    live 2026-12-09). Tests about an external close say that moment is over.
+    """
+    import time
+    for intent in executor.intents.all(kind='OPEN'):
+        if intent['payload'].get('last_fill_at') is not None:
+            executor.intents.update(intent, last_fill_at=time.time() - seconds)
+
+
 def open_owned(executor, quantity=140):
     executor._process_signal(make_work(quantity=quantity))
     position = executor.state.open_position(OWNER, CONID)

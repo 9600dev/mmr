@@ -4,6 +4,7 @@ A native stale close can finish before any physical submission. That known
 history must remain distinct from a legacy order with missing ownership proof.
 """
 from test_execution_recovery import recovery
+from test_intent_support import age_opening_fills
 import pandas as pd
 import pytest
 
@@ -135,6 +136,7 @@ def test_unsent_retirement_preserves_later_cached_exit_progress(
     else:
         # An external account close is reported by a complete position read;
         # no strategy SELL has been submitted for this pending request.
+        age_opening_fills(ctx.executor)     # closed elsewhere long after the entry filled
         ctx.sdk.broker[CONID] = 0
         ctx.executor._snapshot_cache = None
         ctx.executor._execute_close_durable(

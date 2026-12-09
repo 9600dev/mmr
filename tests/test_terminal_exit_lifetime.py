@@ -8,6 +8,7 @@ import pytest
 
 from review.test_review_strategy_contract import FakeResult, TS, make_work
 from test_execution_recovery import recovery
+from test_intent_support import age_opening_fills
 from trader.objects import Action
 from trader.strategy.auto_executor import AutoExecutor, BarWork
 from trader.strategy.execution_queue import ExecutionWorkQueue
@@ -40,6 +41,7 @@ def test_terminal_explicit_close_cannot_close_a_later_unrelated_entry(
     # when an independent external sale has removed the original position.
     monkeypatch.setattr(sdk, 'positions', complete_positions)
     executor._process_signal(make_work(quantity=140))
+    age_opening_fills(executor)             # the exit comes long after the entry filled
     sdk.fill_next = None if completion == 'filled' else 0
     executor._process_signal(make_work(action=Action.SELL,
                                        bar_ts=TS + pd.Timedelta(seconds=1)))
