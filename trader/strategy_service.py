@@ -3,6 +3,7 @@ from trader.common.logging_helper import LogLevels, prune_old_logs, set_all_log_
 from trader.common.loop_health import configure_event_loop
 from trader.container import Container, default_config_path
 from trader.strategy.strategy_runtime import StrategyRuntime
+from trader.trading.supervision_policy import EXIT, restart_decision, WAIT
 
 import asyncio
 import click
@@ -14,6 +15,7 @@ logging = setup_logging(module_name='strategy_service')
 
 MAX_RUNTIME_RESTARTS = 5
 RESTART_DELAY_BASE = 5
+RESTART_DELAY_CAP = 60
 
 
 @click.command()
@@ -72,24 +74,33 @@ def main(simulation: bool,
 
         def on_runtime_done(task: asyncio.Task):
             nonlocal restart_count, is_stopping
-            if is_stopping:
-                return
-            ex = task.exception() if not task.cancelled() else None
-            if ex is None:
-                logging.info('strategy_runtime task completed normally')
+            # What follows this ending is decided by the pure, contracted
+            # supervision_policy.restart_decision. The task's exception is
+            # asked for only where it was before: not while stopping (it is
+            # then left unretrieved) and not from a cancelled task (asking
+            # raises).
+            cancelled = task.cancelled()
+            ex = None if is_stopping or cancelled else task.exception()
+            decision = restart_decision(
+                stopping=is_stopping, cancelled=cancelled, crashed=ex is not None,
+                restart_count=restart_count, max_restarts=MAX_RUNTIME_RESTARTS,
+                delay_base=RESTART_DELAY_BASE, delay_cap=RESTART_DELAY_CAP)
+            if decision.action == WAIT:
+                if not is_stopping:
+                    logging.info('strategy_runtime task completed normally')
                 return
 
-            restart_count += 1
+            restart_count = decision.restart_count
             logging.error('strategy_runtime crashed (attempt {}/{}): {}'.format(
                 restart_count, MAX_RUNTIME_RESTARTS, ex))
 
-            if restart_count > MAX_RUNTIME_RESTARTS:
+            if decision.action == EXIT:
                 logging.error('strategy_runtime exceeded max restarts ({}), stopping service'.format(
                     MAX_RUNTIME_RESTARTS))
                 loop.call_soon(stop_loop, loop)
                 return
 
-            delay = min(RESTART_DELAY_BASE * restart_count, 60)
+            delay = decision.delay
             logging.info('restarting strategy_runtime in {}s'.format(delay))
             loop.call_later(delay, _start_runtime)
 
