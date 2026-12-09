@@ -1,0 +1,457 @@
+"""After anything the link can do, the trader is connected AND subscribed on the
+connection it has now - or it is still trying, on schedule.
+
+A trading service that is "connected" and deaf is worse than one that is
+down: the socket is up, every status flag is green, and no fill, no order
+status, no position and no tick arrives. The connection driver exists to make
+that state unreachable. It does so through statement order and two flags, and
+until this file nothing checked it for a sequence longer than one failed
+connect.
+
+THE HARMS
+
+* DEAF: the socket is up, nothing is retrying, and the current connection was
+  never (re)subscribed - no order tracker on its events, positions not read
+  from it, open orders not read, no heartbeat.
+* IDLE: the socket is down (or the gateway is unreachable) and nothing is
+  trying to reconnect, or the tries stop coming.
+* STORM / STALL: the waits between attempts are not 2, 4, 8, 16, 32, 64 and
+  then 120 s - shorter hammers a gateway that is restarting, longer leaves the
+  book unwatched for no reason; after the process itself was frozen for more
+  than three times a wait (of 8 s or more), the sequence starts again.
+* TWICE: more than one reconnect at work, or more than one heartbeat, order
+  tracker or driver handler on the live connection.
+* INHERITED: the new connection is believed to have said what the old one
+  said - its broken farms, its "IBKR connection lost".
+* TRIGGER-HAPPY: a connection that had answered is closed for silence before
+  four requests in a row went unanswered on it.
+* UNDEAD: after shutdown, something connects again.
+
+The system under test is the real driver on the real stack
+(``tests/reconnect_harness.py``): ``Trader.connected_event``,
+``setup_subscriptions``, ``disconnected_event``, ``reconnect``, the pulse and
+its link probe, ``IBAIORx.connect_async``, and all of ib_async, over a gateway
+in memory. Every production wait keeps its value; the clock is virtual. The
+model is a few lines of arithmetic written here (the backoff table and the
+sleep rule), not imported from the implementation.
+
+Two regions are deliberately not generated, because the properties are false
+there today and are pinned elsewhere as strict expected failures: the
+unanswered-probe count carried into a fresh connection (BUG-104 - so
+TRIGGER-HAPPY is stated only for a connection that has answered at least
+once), and the book's handler being attached more than once (BUG-105 - so
+TWICE does not count the book). The first connect is made cleanly: a setup
+that fails at the FIRST connect is never retried (BUG-69, another package).
+And the service is shut down only while it is connected, so UNDEAD is stated
+for that case alone: a shutdown DURING an outage does not end the reconnect
+loop today (pinned by name, as it behaves, in
+``tests/test_reconnect_loop_retry.py``).
+"""
+from __future__ import annotations
+
+import shutil
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from hypothesis import Phase, settings
+from hypothesis import strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
+
+from reconnect_harness import LinkWorld, stock
+
+AAPL = stock(265598, 'AAPL')
+BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
+NVDA = stock(4815747, 'NVDA')
+SILENT_PROBES_BEFORE_RECONNECT = 4
+
+FARMS = {2103: 'Market data farm connection is broken:usfarm',
+         2105: 'HMDS data farm connection is broken:ushmds',
+         2157: 'Sec-def data farm connection is broken:secdefil'}
+FARM_NAME = {2103: 'usfarm', 2105: 'ushmds', 2157: 'secdefil'}
+
+# How a connection attempt can fail, and what goes wrong after one succeeds
+# (the request setup_subscriptions is waiting on, what happens to it, which
+# one of that name on the connection it is).
+CONNECT_FAILURES = ['refuse', 'timeout', 'hangup', 'oserror']
+SETUP_FAILURES = [('allOpenOrders', 'silent', 1), ('positions', 'silent', 2),
+                  ('allOpenOrders', 'hangup', 1), ('positions', 'hangup', 2),
+                  ('executions', 'hangup', 2), ('completedOrders', 'hangup', 2)]
+
+
+def wait_before(attempt: int) -> int:
+    """The spec's table: seconds the loop waits before its nth attempt."""
+    return [2, 4, 8, 16, 32, 64][attempt - 1] if attempt <= 6 else 120
+
+
+class Outage:
+    """The attempts an outage must show while every one of them is refused -
+    the model, in the spec's own arithmetic."""
+
+    def __init__(self, dropped_at: float, first_attempt_index: int) -> None:
+        self.attempt = 1                        # the attempt whose wait is in progress
+        self.wait_started = dropped_at
+        self.first = first_attempt_index        # index into gateway.attempts
+        self.expected: list[float] = []
+
+    def time_passed_until(self, now: float) -> None:
+        while self.wait_started + wait_before(self.attempt) <= now:
+            self._attempted(self.wait_started + wait_before(self.attempt))
+
+    def woke_at(self, now: float) -> None:
+        """The clock jumped to ``now`` with nothing running in between."""
+        wait = wait_before(self.attempt)
+        if self.wait_started + wait > now:
+            return                              # the freeze ended inside the wait: nothing is late
+        if now - self.wait_started > wait * 3 and wait > 4:
+            self.attempt = 1                    # "we slept": start the sequence again
+        self._attempted(now)
+
+    def _attempted(self, at: float) -> None:
+        self.expected.append(at)
+        self.attempt += 1
+        self.wait_started = at
+
+
+class ReconnectDriver(RuleBasedStateMachine):
+
+    @initialize()
+    def a_trader_connected_and_subscribed(self) -> None:
+        self.directory = Path(tempfile.mkdtemp(prefix='reconnect-driver-'))
+        self.monkeypatch = pytest.MonkeyPatch()
+        self.world = world = LinkWorld(self.directory, self.monkeypatch)
+        world.hold(AAPL, 100.0, 150.25)
+        world.hold(BHP, -40.0, 45.5)
+        world.trader.zmq_rpc_server = SimpleNamespace(close=lambda: None)    # shutdown closes it; not under test
+        world.start()
+        world.publish(NVDA)
+        world.publish(BHP, delayed=True)
+        self.outage: Outage | None = None       # set while the gateway is unreachable
+        self.shut_down = False
+        self.farms_reported: set[str] = set()   # on the CURRENT connection
+        self.upstream_lost = False              # 1100 received on the CURRENT connection
+        self.forced: set[int] = set()           # connections the machine itself had closed (1101, shutdown)
+        self.frozen_recently = False
+        self.attempts_at_shutdown: int | None = None
+        self.connections_seen = len(world.gateway.sessions)
+
+    def teardown(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is not None:
+            world.close()
+            self.monkeypatch.undo()
+            shutil.rmtree(self.directory, ignore_errors=True)
+
+    # -- helpers ---------------------------------------------------------------------------------
+    @property
+    def gateway(self):
+        return self.world.gateway
+
+    def _note_new_connections(self) -> None:
+        """The model's half of INHERITED: whatever the previous connection
+        said is forgotten the moment there is a new one."""
+        if len(self.gateway.sessions) != self.connections_seen:
+            self.connections_seen = len(self.gateway.sessions)
+            self.farms_reported = set()
+            self.upstream_lost = False
+
+    def _reach_quiescence(self) -> None:
+        """Let time pass until the reconnect loop (if any) has returned -
+        which it must, within two hours, whenever the gateway is reachable."""
+        self.world.reconnected(within=7_200.0)
+        self._note_new_connections()
+
+    # -- the link ----------------------------------------------------------------------------------
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(connect_failures=st.lists(st.sampled_from(CONNECT_FAILURES), max_size=3),
+          setup_failures=st.lists(st.sampled_from(SETUP_FAILURES), max_size=2, unique=True))
+    def the_socket_drops_and_the_reconnect_meets_trouble(self, connect_failures, setup_failures) -> None:
+        self.world.settle()
+        self.gateway.connects.extend(connect_failures)
+        for name, how, nth in setup_failures:
+            self.gateway.fail(name, how, nth)
+        before = len(self.gateway.attempts)
+        self.world.drop()
+        self._reach_quiescence()
+        # Of two failures aimed at one request, the second can still be
+        # waiting: when the first left the request unanswered, setup was run
+        # again on the SAME connection, which was already past it. It is met
+        # here, on the next connection, so that no rule leaves trouble behind
+        # for another (the outage rules count attempts exactly).
+        for _ in setup_failures:
+            if not self.gateway.failures_pending():
+                break
+            self.world.drop()
+            self._reach_quiescence()
+        assert self.gateway.failures_pending() == []                        # every scripted failure was met
+        attempts = self.gateway.attempts[before:]
+        assert len(attempts) >= len(connect_failures) + 1
+        # no wait between tries is longer than two minutes plus the try itself
+        # (a connect nobody answers takes 10 s; a setup nobody answers 30 s)
+        gaps = [later - earlier for earlier, later in zip(attempts, attempts[1:])]
+        assert all(2 <= gap <= 120 + 10 + 30 + 30 for gap in gaps), gaps
+        assert self.gateway.connects == type(self.gateway.connects)()       # every scripted failure was met
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule()
+    def the_gateway_goes_down(self) -> None:
+        self.world.settle()
+        self.gateway.down = True
+        self.outage = Outage(self.world.loop.time(), len(self.gateway.attempts))
+        self.world.drop()
+        self.world.settle()
+
+    @precondition(lambda self: self.outage is not None)
+    @rule()
+    def the_gateway_comes_back(self) -> None:
+        outage = self.outage
+        self.gateway.down = False
+        sessions = len(self.gateway.sessions)
+        self.world.until(lambda: len(self.gateway.sessions) > sessions, within=300.0)
+        outage.time_passed_until(self.world.loop.time())
+        self._reach_quiescence()
+        assert self.gateway.attempts[outage.first:] == outage.expected, (
+            'the attempts of this outage were not made when the backoff says')
+        self.outage = None
+
+    @rule(seconds=st.sampled_from([1.0, 29.0, 31.0, 61.0, 125.0, 400.0]))
+    def time_passes(self, seconds) -> None:
+        world = self.world
+        world.settle()
+        session = self.gateway.session
+        steady = self.outage is None and not self.shut_down and world.set_up()
+        probes_before = world.probes(session)
+        world.advance(seconds)
+        if self.outage is not None:
+            self.outage.time_passed_until(world.loop.time())
+            return
+        if self.shut_down:
+            return
+        self._reach_quiescence()                # a silent link may have been closed and reconnected meanwhile
+        if steady and self.gateway.session is session and not self.frozen_recently:
+            # ONE heartbeat: a live request every 30 s, neither none nor two
+            sent = world.probes(session) - probes_before
+            assert seconds // 30 <= sent <= seconds // 30 + 1, (
+                f'{sent} live requests in {seconds:.0f}s on one connection')
+        self.frozen_recently = False
+
+    @precondition(lambda self: not self.shut_down)
+    @rule(seconds=st.sampled_from([5.0, 20.0, 50.0, 200.0, 1000.0]))
+    def the_process_is_frozen(self, seconds) -> None:
+        """The clock moves and nothing ran: a laptop lid, a paused container."""
+        world = self.world
+        world.settle()
+        world.loop.suspend(seconds)
+        if self.outage is not None:
+            self.outage.woke_at(world.loop.time())
+            world.settle()
+            self.outage.time_passed_until(world.loop.time())
+        else:
+            world.settle()
+            self._reach_quiescence()
+        self.frozen_recently = True
+
+    # -- what IB says ------------------------------------------------------------------------------
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(silent=st.integers(min_value=1, max_value=5))
+    def the_next_live_requests_get_no_answer(self, silent) -> None:
+        self.gateway.unanswered['currentTime'] += silent
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(code=st.sampled_from(sorted(FARMS)))
+    def a_farm_is_reported_broken(self, code) -> None:
+        self.gateway.error(code, FARMS[code])
+        self.world.settle()
+        self.farms_reported.add(FARM_NAME[code])
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(code=st.sampled_from([1100, 1102, 1101]))
+    def ib_reports_its_own_connectivity(self, code) -> None:
+        session = self.gateway.session
+        self.gateway.error(code, {1100: 'Connectivity between IB and TWS has been lost.',
+                                  1102: 'Connectivity between IB and TWS has been restored - data maintained.',
+                                  1101: 'Connectivity between IB and TWS has been restored - data lost.'}[code])
+        self.world.settle()
+        if code == 1100:
+            self.upstream_lost = True
+        elif code == 1102:
+            self.upstream_lost = False
+        else:                                   # data lost: the trader bounces the socket itself
+            self.forced.add(session.index)
+            self._reach_quiescence()
+            assert session.closed_by == 'client' and self.gateway.session is not session
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule()
+    def the_service_shuts_down(self) -> None:
+        world = self.world
+        world.settle()
+        self.forced.add(self.gateway.session.index)
+        world.run(world.trader.shutdown())
+        world.settle()
+        self.shut_down = True
+        self.attempts_at_shutdown = len(self.gateway.attempts)
+
+    # -- the properties --------------------------------------------------------------------------
+    @invariant()
+    def connected_and_subscribed_or_still_trying(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is None or self.shut_down:
+            return
+        if self.outage is None:
+            assert world.reconnect_loops() == 0 and not world.reconnecting(), 'a reconnect never finished'
+            assert world.ib.isConnected(), 'IDLE: disconnected with nothing reconnecting'
+            assert world.set_up(), 'DEAF: connected, nothing retrying, and this connection was never subscribed'
+            session = self.gateway.session
+            assert session.streams() == {NVDA.conId: 1, BHP.conId: 1}, 'the tickers were not asked for again'
+            assert sorted(session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
+        else:
+            assert not world.ib.isConnected()
+            assert world.reconnect_loops() == 1, 'IDLE: the gateway is unreachable and nothing is trying'
+            assert world.reconnecting(), 'the in-progress marker is not set while the loop is at work'
+            made = self.gateway.attempts[self.outage.first:]
+            assert made == self.outage.expected[:len(made)] and len(made) == len(self.outage.expected), (
+                f'attempts at {made}, the backoff says {self.outage.expected}')
+
+    @invariant()
+    def nothing_is_there_twice(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is None or self.shut_down or self.outage is not None:
+            return
+        trader, ib = world.trader, world.ib
+        assert world.reconnect_loops() <= 1
+        for event, handler in ((ib.connectedEvent, trader.connected_event),
+                               (ib.disconnectedEvent, trader.disconnected_event),
+                               (ib.orderStatusEvent, trader.order_tracker.on_trade),
+                               (ib.execDetailsEvent, trader.order_tracker.on_execution),
+                               (ib.errorEvent, world.client._IBAIORx__handle_error),
+                               (ib.pendingTickersEvent, world.client._note_market_data)):
+            assert world.handlers(event, handler) == 1
+        # the account PnL feed: one callback - none while IB says its own link to IBKR is lost
+        assert len(ib.pnlEvent) == (0 if self.upstream_lost else 1)
+        assert len(self.gateway.live) == 1, 'more than one socket is open at the gateway'
+
+    @invariant()
+    def the_current_connection_is_believed_only_for_what_it_said(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is None or self.shut_down or self.outage is not None:
+            return
+        trader = world.trader
+        assert trader._farms().down() == sorted(self.farms_reported), 'INHERITED: farms'
+        assert trader._ib_upstream_connected is (not self.upstream_lost), 'INHERITED: IBKR connectivity'
+        assert trader._positions_synced_ib is world.ib
+
+    @invariant()
+    def a_connection_that_answered_is_closed_for_silence_only_after_four_misses_in_a_row(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is None:
+            return
+        for session in self.gateway.sessions:
+            if session.closed_by != 'client' or session.index in self.forced:
+                continue
+            outcomes = session.outcomes_of('currentTime')
+            assert outcomes and outcomes[-1] == 'silent', (
+                f'connection {session.index} was closed by the trader while IB was answering it: {outcomes}')
+            if 'answered' in outcomes:
+                last_answer = len(outcomes) - 1 - outcomes[::-1].index('answered')
+                assert len(outcomes) - 1 - last_answer >= SILENT_PROBES_BEFORE_RECONNECT, outcomes
+
+    @invariant()
+    def after_shutdown_nothing_connects_again(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is None or not self.shut_down:
+            return
+        assert len(self.gateway.attempts) == self.attempts_at_shutdown, 'UNDEAD: a connection attempt after shutdown'
+        assert self.gateway.live == [] and world.reconnect_loops() == 0
+
+    @invariant()
+    def nothing_failed_where_nobody_was_looking(self) -> None:
+        world = getattr(self, 'world', None)
+        if world is not None and not self.shut_down:
+            assert world.errors == []
+
+
+# No shrinking: every example boots a trader, and a failing sequence of at most
+# twelve steps is short enough to read as it is.
+ReconnectDriver.TestCase.settings = settings(
+    max_examples=30, stateful_step_count=12, deadline=None,
+    phases=(Phase.explicit, Phase.reuse, Phase.generate))
+TestReconnectDriver = ReconnectDriver.TestCase
+
+
+# ------------------------------------------------------------------------------- pinned sequences
+
+INVARIANTS = ('connected_and_subscribed_or_still_trying', 'nothing_is_there_twice',
+              'the_current_connection_is_believed_only_for_what_it_said',
+              'a_connection_that_answered_is_closed_for_silence_only_after_four_misses_in_a_row',
+              'after_shutdown_nothing_connects_again', 'nothing_failed_where_nobody_was_looking')
+
+
+def _run(*steps) -> ReconnectDriver:
+    """One sequence, by hand: every property is checked after every step."""
+    state = ReconnectDriver()
+    try:
+        state.a_trader_connected_and_subscribed()
+        for step in (lambda machine: None,) + steps:
+            step(state)
+            for name in INVARIANTS:
+                getattr(state, name)()
+    finally:
+        state.teardown()
+    return state
+
+
+@pytest.mark.parametrize('request_name, nth', [('allOpenOrders', 1), ('positions', 2)])
+def test_trouble_scripted_for_one_reconnect_is_met_there_and_not_in_a_later_outage(request_name, nth):
+    """Found by the machine, against its own first draft. Setup's request is
+    left unanswered, so setup is run again on the SAME connection - and the
+    hangup aimed at that request is still waiting. Left behind, it struck the
+    first connection of a LATER outage, whose attempts are counted exactly:
+    one attempt was expected and two were made (a false alarm about the
+    driver, raised by the model). The rule now meets it where it was asked
+    for: the unanswered request, a second drop, the hangup, a clean setup."""
+    def trouble(machine):
+        before = len(machine.gateway.sessions)
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(
+            connect_failures=[], setup_failures=[(request_name, 'silent', nth), (request_name, 'hangup', nth)])
+        new = machine.gateway.sessions[before:]
+        # the unanswered request, then - on the next connection - the hangup, then a clean one
+        assert [session.outcomes_of(request_name)[nth - 1] for session in new] == ['silent', 'hangup', 'answered']
+
+    state = _run(trouble,
+                 lambda machine: machine.the_gateway_goes_down(),
+                 lambda machine: machine.time_passes(seconds=29.0),
+                 lambda machine: machine.the_gateway_comes_back())
+    assert state.gateway.failures_pending() == []
+
+
+def test_a_hangup_and_then_an_unanswered_request_are_met_within_one_outage():
+    def trouble(machine):
+        before = len(machine.gateway.sessions)
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(
+            connect_failures=['refuse'], setup_failures=[('allOpenOrders', 'hangup', 1), ('allOpenOrders', 'silent', 1)])
+        new = machine.gateway.sessions[before:]
+        assert [session.outcomes_of('allOpenOrders') for session in new] == [['hangup'], ['silent', 'answered']]
+
+    _run(trouble, lambda machine: machine.the_gateway_goes_down(), lambda machine: machine.the_gateway_comes_back())
+
+
+# ------------------------------------------------------------------------- the model's own arithmetic
+
+def test_the_backoff_table_is_two_doubling_to_sixty_four_then_two_minutes():
+    assert [wait_before(n) for n in range(1, 11)] == [2, 4, 8, 16, 32, 64, 120, 120, 120, 120]
+
+
+@pytest.mark.parametrize('frozen_for, expected', [
+    (600.0, [2, 6, 14, 614, 618, 626, 642]),        # inside the 16 s wait: late, and the sequence restarts
+    (10.0, [2, 6, 14, 30, 62]),                     # the freeze ended inside the wait: nothing changes
+    (48.0, [2, 6, 14, 62, 94]),                     # exactly three times the wait: late, no restart
+    (48.5, [2, 6, 14, 62.5, 66.5, 74.5, 90.5]),     # just over: restart
+])
+def test_the_models_sleep_rule(frozen_for, expected):
+    outage = Outage(0.0, 0)
+    outage.time_passed_until(14.0)                  # three refused attempts; the 16 s wait has just begun
+    outage.woke_at(14.0 + frozen_for)
+    outage.time_passed_until(100.0 if frozen_for < 100 else 650.0)
+    assert outage.expected == expected
