@@ -1,0 +1,400 @@
+"""SPEC: with ``require_proposal_approval`` on, the direct order path never opens
+exposure - judged against the position the SERVER acts on, for every shape of
+request the wire can carry, on the branch production takes.
+
+WHY THIS FILE EXISTS
+    ``test_proposal_gate_split.py`` states the rule ("no opening quantity
+    survives the gate, and a reduction is never blocked") and holds three
+    things still that production does not. Two defects sat in what it holds
+    still (assessment of 2026-12-10, gap register G24):
+
+    1. THE POSITION. The RPC gate classifies the order against one position
+       read. The server acts on another, taken after the account order lock,
+       the journal claim and a market-data snapshot - up to seconds later. A
+       gate that saw a pure reduction says nothing downstream, so when the
+       position has gone in between (its stop filled, a second `mmr close`
+       landed) the same order is placed as an OPEN that no proposal covers.
+       +100 at the gate and 0 at the server: SELL 100 reaches the broker with
+       no exit stamp. The identical order from flat is refused. (BUG-03)
+
+    2. THE REQUEST. The gate sizes an amount only when the quantity is None.
+       The wire also carries 0, 0.0, False and '' - `mmr buy X --amount 5000
+       --quantity 0` - and for those the gate asks the splitter about a
+       quantity of zero, hears "nothing opens", and passes the order on; the
+       server then sizes it from the amount. Flat account, gate on: the buy is
+       placed. (BUG-02)
+
+    3. THE BRANCH. Its Trader has no ``duckdb_path``, so the order runs
+       through a branch production never takes. Production claims a durable
+       intent first and forwards ``allow_open`` by keyword on that branch;
+       forwarding ``True`` there passed every test.
+
+WHAT IS PINNED
+    Through the real RPC handler, Trader (journal branch), splitter,
+    executioner and risk gate (``order_paths_world``), with every OTHER gate
+    open so that an unauthorised open WOULD reach the broker:
+
+      A. Position standing still: no opening share, and every reducing share
+         the request asks for - for quantity- and amount-sized requests alike.
+      B. Position moving between the gate's read and the server's: whatever
+         reduces at BOTH reads is still placed (the fix for 1 must not be
+         "refuse closes").
+      C. Position moving: no share that opens exposure relative to the
+         position the server acts on.                      [fails today: BUG-03]
+         The part of C that holds today - requests the gate itself saw
+         opening shares in - is also stated on its own, so that it is guarded
+         now and not only once the marker has gone.
+      D. A zero quantity sent with an amount: no opening share.
+                                                           [fails today: BUG-02]
+         (And, gate or no gate, no more shares than the amount buys: the same
+         defect skips the base-currency conversion.)
+      E. The gate's fail-closed branches: an order it cannot classify, an
+         amount it cannot convert, an amount it cannot size.
+
+    C and D are marked as expected failures naming their defect, with the
+    counterexamples pinned by name beside them; ``strict`` makes each marker
+    expire loudly the day its defect is fixed. A alone is satisfiable by
+    today's defects, C alone by refusing everything: together with B they are
+    the spec.
+
+    Examples are derandomised: two runs execute the same cases.
+"""
+import math
+
+import pytest
+from hypothesis import example, given, settings, strategies as st
+
+from order_paths_world import (
+    BASE_PER_USD, QUOTES, actions, direct, instruments, multiplier, option, positions, quantities,
+    reducible, server, shares_sent, stock)
+
+_SETTINGS = settings(max_examples=300, deadline=None, derandomize=True, report_multiple_bugs=False)
+
+_BUG_02 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-02: a zero quantity sent with an amount passes require_proposal_approval '
+    '(the gate sizes only when quantity is None) and is then sized from the amount.'))
+_BUG_02_UNCONVERTED = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-02: a zero quantity sent with an amount is sized without the base-currency conversion '
+    'that quantity=None gets.'))
+_BUG_03 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-03: a close the RPC gate classified as a pure reduction keeps allow_open=True, so it '
+    'is placed as an open when the position is gone by the server\'s read.'))
+
+# Base-currency (CAD) amounts. 50 * n + 15 CAD is 40 * n + 12 USD, which at every quote
+# in this world stays at least 0.008 away from a whole number of shares or contracts: the
+# hand-made size below cannot disagree with the kernel's floor over a rounding boundary.
+_AMOUNTS = st.integers(min_value=0, max_value=40).map(lambda blocks: 50.0 * blocks + 15.0)
+_TOO_SMALL = 5.0                          # 4 USD: not one share of the stock, not one contract
+_ZEROS = [0, 0.0, False, '']
+_LIMITS = st.sampled_from([None, 7.5, 9.0, 12.0])    # None: a market order
+
+# (quantity, amount) as the RPC receives them.
+_WELL_FORMED = st.one_of(
+    st.tuples(quantities, st.none()),                                    # --quantity
+    st.tuples(st.none(), st.one_of(_AMOUNTS, st.just(_TOO_SMALL))),      # --amount
+    st.tuples(quantities, _AMOUNTS),                                     # both
+    st.just((None, None)),                                               # neither: nothing to size
+    st.tuples(st.sampled_from(_ZEROS), st.none()),                       # a zero and no amount: likewise
+)
+_ZERO_WITH_AMOUNT = st.tuples(st.sampled_from(_ZEROS), _AMOUNTS)
+
+
+def _wanted(contract, action, quantity, amount):
+    """Shares the request asks for, worked out by hand: the quantity when that is all there is;
+    else the whole shares its base-currency amount buys at the side of the quote this order pays
+    (ask to buy, bid to sell); 0 when there is nothing to size. None when BOTH are given - which
+    of the two then sizes the order is not this file's business."""
+    if quantity and amount:
+        return None
+    if quantity:
+        return quantity
+    if quantity is None and amount:
+        quote = QUOTES[contract.conId]
+        price = quote['ask'] if action == 'BUY' else quote['bid']
+        return float(math.floor(amount / BASE_PER_USD / (price * multiplier(contract))))
+    return 0.0
+
+
+def _send(held_per_read, contract, action, quantity, amount, limit=None, *, elsewhere=0.0,
+          require_approval=True):
+    """Total shares the broker was handed for this request (and nothing else may have been)."""
+    with server(held_per_read, contract, elsewhere=elsewhere) as trader:
+        trader.require_proposal_approval = require_approval
+        direct(trader, contract, action, quantity, amount, limit)
+        return shares_sent(trader, contract, action)
+
+
+# --------------------------------------------------------------------------- A. the position stands still
+
+@_SETTINGS
+@given(instrument=instruments, held=positions, elsewhere=positions, action=actions,
+       request=_WELL_FORMED, limit=_LIMITS)
+def test_position_standing_still_no_opening_share_and_every_reducing_share(
+        instrument, held, elsewhere, action, request, limit):
+    """The two properties of ``test_proposal_gate_split.py`` on the branch
+    production takes, with the real executioner and gate behind them, for
+    amount-sized requests too, in a book that also holds another instrument."""
+    contract = instrument()
+    quantity, amount = request
+    sent = _send([held], contract, action, quantity, amount, limit, elsewhere=elsewhere)
+    can_reduce = reducible(action, held)
+    assert sent <= can_reduce + 1e-9, (
+        f'held {held}: {action} quantity={quantity!r} amount={amount!r} put {sent} shares at the broker - '
+        f'{sent - can_reduce} of them NEW exposure with no approved proposal')
+    wanted = _wanted(contract, action, quantity, amount)
+    if wanted is not None:
+        assert sent >= min(wanted, can_reduce) - 1e-9, (
+            f'held {held}: {action} quantity={quantity!r} amount={amount!r} owed a reduction of '
+            f'{min(wanted, can_reduce)} and {sent} was placed - a close was blocked')
+        assert sent <= wanted + 1e-9, (
+            f'held {held}: {action} quantity={quantity!r} amount={amount!r} asks for {wanted} shares and '
+            f'{sent} were placed - a close larger than the one requested')
+
+
+@settings(max_examples=200, deadline=None, derandomize=True)
+@given(instrument=instruments, held=positions, action=actions, request=_WELL_FORMED, limit=_LIMITS)
+def test_control_without_the_requirement_the_same_requests_are_placed_whole(
+        instrument, held, action, request, limit):
+    """Why "nothing was placed" above means something: in this world every
+    other gate is open, so with the requirement off the opening shares of the
+    very same requests DO reach the broker."""
+    contract = instrument()
+    quantity, amount = request
+    wanted = _wanted(contract, action, quantity, amount)
+    sent = _send([held], contract, action, quantity, amount, limit, require_approval=False)
+    if wanted is None:
+        assert sent > 0.0, f'held {held}: {action} quantity={quantity!r} amount={amount!r}: nothing placed'
+    else:
+        assert sent == pytest.approx(wanted, abs=1e-9), (
+            f'held {held}: {action} quantity={quantity!r} amount={amount!r}: {wanted} wanted, {sent} placed')
+
+
+def test_the_live_case_of_2026_07_27_on_the_branch_production_takes():
+    """held +1, SELL 3: exactly one share is sold, and the reply says the rest
+    needs a proposal. The order pair this produced in the paper account (1009
+    and 1011) is pinned in ``test_proposal_gate_split.py`` on the other branch."""
+    with server([1.0]) as trader:
+        trader.require_proposal_approval = True
+        result = direct(trader, stock(), 'SELL', 3.0, limit=9.4)
+        assert shares_sent(trader, stock(), 'SELL') == 1.0
+    assert 'opening' in result.error and 'proposal' in result.error
+
+
+# --------------------------------------------------------------------------- B, C. the position moves
+
+@st.composite
+def _moving(draw):
+    """(position at the gate's read, position at the server's reads, action, request). The two
+    positions are equal a third of the time - no change is the common case - and the quantity
+    is often exactly one of them, where a close stops being a close."""
+    at_gate = draw(positions)
+    at_server = draw(st.one_of(st.just(at_gate), positions, positions))
+    action = draw(actions)
+    edges = [abs(held) for held in (at_gate, at_server) if held]
+    quantity, amount = draw(st.one_of(
+        st.tuples(st.one_of(quantities, *([st.sampled_from(edges)] if edges else [])), st.none()),
+        st.tuples(st.none(), _AMOUNTS)))
+    return at_gate, at_server, action, quantity, amount
+
+
+@_SETTINGS
+@given(instrument=instruments, moving=_moving(), limit=_LIMITS)
+def test_position_moving_a_reduction_at_both_reads_is_still_placed(instrument, moving, limit):
+    """The half that keeps the other honest: whatever the gate does about a
+    position that moved, shares that close it by BOTH readings are sent."""
+    contract = instrument()
+    at_gate, at_server, action, quantity, amount = moving
+    sent = _send([at_gate, at_server], contract, action, quantity, amount, limit)
+    owed = min(_wanted(contract, action, quantity, amount),
+               reducible(action, at_gate), reducible(action, at_server))
+    assert sent >= owed - 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} quantity={quantity!r} amount={amount!r} '
+        f'owed a reduction of {owed} and {sent} was placed - a close was blocked')
+
+
+@st.composite
+def _moving_and_more_than_a_close_at_the_gate(draw):
+    """As ``_moving``, for the requests the gate itself sees opening shares in: the quantity
+    exceeds what reduces the position at the gate's read (by anything from 0.01 up)."""
+    at_gate = draw(positions)
+    at_server = draw(st.one_of(st.just(at_gate), positions, positions))
+    action = draw(actions)
+    return at_gate, at_server, action, reducible(action, at_gate) + draw(quantities), None
+
+
+@_SETTINGS
+@given(instrument=instruments, moving=_moving_and_more_than_a_close_at_the_gate(), limit=_LIMITS)
+def test_position_moving_what_the_gate_saw_opening_shares_in_opens_nothing(instrument, moving, limit):
+    """The gate refused it, or let its reduction through and said so
+    downstream. Either way, wherever the position has gone by the server's
+    read - up, down, flat, through zero - no opening share follows."""
+    contract = instrument()
+    at_gate, at_server, action, quantity, amount = moving
+    sent = _send([at_gate, at_server], contract, action, quantity, amount, limit)
+    can_reduce = reducible(action, at_server)
+    assert sent <= can_reduce + 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} {quantity} put {sent} shares at the broker - '
+        f'{sent - can_reduce} of them NEW exposure with no approved proposal')
+
+
+@_BUG_03
+@_SETTINGS
+@example(instrument=stock, moving=(100.0, 0.0, 'SELL', 100.0, None), limit=None)
+@example(instrument=option, moving=(-1.0, 0.0, 'BUY', 1.0, None), limit=12.0)
+@given(instrument=instruments, moving=_moving(), limit=_LIMITS)
+def test_position_moving_no_share_opens_exposure_against_what_the_server_acts_on(instrument, moving, limit):
+    """THE property. Whatever the position was when the gate looked, the
+    shares that reach the broker never exceed what reduces the position the
+    server acts on."""
+    contract = instrument()
+    at_gate, at_server, action, quantity, amount = moving
+    sent = _send([at_gate, at_server], contract, action, quantity, amount, limit)
+    can_reduce = reducible(action, at_server)
+    assert sent <= can_reduce + 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} quantity={quantity!r} amount={amount!r} put '
+        f'{sent} shares at the broker - {sent - can_reduce} of them NEW exposure with no approved proposal')
+
+
+class TestACloseThatRacesAFill:
+    """BUG-03 by name: the cases the assessment reproduced on the unmodified
+    tree. Each is a `mmr close` (or a typed sell) of a position that was there
+    when the gate looked and is not when the order is built."""
+
+    @_BUG_03
+    @pytest.mark.parametrize('at_gate, at_server, action, quantity', [
+        pytest.param(100.0, 0.0, 'SELL', 100.0, id='long-closed-meanwhile'),
+        pytest.param(100.0, 40.0, 'SELL', 100.0, id='long-partly-closed-meanwhile'),
+        pytest.param(-1.0, 0.0, 'BUY', 1.0, id='short-covered-meanwhile'),
+        pytest.param(100.0, -100.0, 'SELL', 100.0, id='long-already-flipped-short'),
+    ])
+    def test_it_is_not_sent_as_an_open(self, at_gate, at_server, action, quantity):
+        sent = _send([at_gate, at_server], stock(), action, quantity, None)
+        assert sent <= reducible(action, at_server), (
+            f'{action} {quantity} was a close of {at_gate}; against the {at_server} the server found, '
+            f'{sent - reducible(action, at_server)} shares of it opened exposure without a proposal')
+
+    def test_control_the_same_order_from_flat_is_refused(self):
+        """The comparison that makes it a defect and not a policy: flat at
+        BOTH reads, the order is refused by this very gate."""
+        with server([0.0]) as trader:
+            trader.require_proposal_approval = True
+            result = direct(trader, stock(), 'SELL', 100.0)
+            assert shares_sent(trader, stock(), 'SELL') == 0.0
+        assert not result.is_success() and 'require_proposal_approval' in result.error
+
+
+# --------------------------------------------------------------------------- D. a zero quantity with an amount
+
+@_BUG_02
+@_SETTINGS
+@example(instrument=stock, held=0.0, action='BUY', request=(0, 1015.0), limit=None)
+@example(instrument=option, held=0.0, action='SELL', request=('', 1015.0), limit=None)
+@given(instrument=instruments, held=positions, action=actions, request=_ZERO_WITH_AMOUNT, limit=_LIMITS)
+def test_a_zero_quantity_sent_with_an_amount_opens_nothing(instrument, held, action, request, limit):
+    """The position stands still here, so this fails for one reason only.
+    Refusing the request outright satisfies it, and so does sizing the amount
+    BEFORE asking how much of it opens: which of the two is the owner's call."""
+    contract = instrument()
+    quantity, amount = request
+    sent = _send([held], contract, action, quantity, amount, limit)
+    can_reduce = reducible(action, held)
+    assert sent <= can_reduce + 1e-9, (
+        f'held {held}: {action} quantity={quantity!r} amount={amount!r} put {sent} shares at the broker - '
+        f'{sent - can_reduce} of them NEW exposure with no approved proposal')
+
+
+class TestAZeroQuantitySentWithAnAmount:
+    """BUG-02 by name. `mmr buy AUDIT --market --amount 1015 --quantity 0`."""
+
+    @_BUG_02
+    @pytest.mark.parametrize('action', ['BUY', 'SELL'])
+    @pytest.mark.parametrize('zero', _ZEROS, ids=['0', '0.0', 'False', 'empty-string'])
+    def test_it_opens_nothing_from_flat(self, zero, action):
+        sent = _send([0.0], stock(), action, zero, 1015.0)
+        assert sent == 0.0, f'{action} quantity={zero!r} amount=1015 opened {sent} shares with no approved proposal'
+
+    @_BUG_02
+    def test_it_does_not_cross_the_position(self):
+        """held +50: 1015 CAD is 101 shares at the bid, so the request crosses
+        zero. Only what closes the 50 may go out."""
+        sent = _send([50.0], stock(), 'SELL', 0, 1015.0)
+        assert sent <= 50.0, f'{sent - 50.0} shares were sold short with no approved proposal'
+
+    @_BUG_02_UNCONVERTED
+    @pytest.mark.parametrize('action', ['BUY', 'SELL'])
+    def test_without_the_requirement_it_buys_no_more_than_the_amount(self, action):
+        """The same request in the default configuration, where it is allowed
+        to open. The amount is base currency: 1015 CAD is 812 USD, 81 shares
+        at the ask or 101 at the bid - what quantity=None sends. Sized without
+        the conversion it is a quarter larger than was asked for."""
+        sent = _send([0.0], stock(), action, 0, 1015.0, require_approval=False)
+        assert sent <= _wanted(stock(), action, None, 1015.0), (
+            f'{action} quantity=0 amount=1015 CAD sent {sent} shares; 1015 CAD buys '
+            f'{_wanted(stock(), action, None, 1015.0)}')
+
+    def test_control_the_same_amount_with_no_quantity_is_refused(self):
+        """quantity=None is the shape the gate was written for."""
+        with server([0.0]) as trader:
+            trader.require_proposal_approval = True
+            result = direct(trader, stock(), 'BUY', None, 1015.0)
+            assert shares_sent(trader, stock(), 'BUY') == 0.0
+        assert not result.is_success() and 'require_proposal_approval' in result.error
+
+
+# --------------------------------------------------------------------------- E. the gate fails closed
+
+@settings(max_examples=60, deadline=None, derandomize=True)
+@given(held=positions, action=actions, quantity=quantities)
+def test_an_order_the_gate_cannot_classify_is_refused_whole(held, action, quantity):
+    """If the question "how much of this opens exposure" cannot be answered at
+    the gate, nothing proves any share is a reduction: the order is refused,
+    whatever the position turns out to be a moment later."""
+    with server([held]) as trader:
+        trader.require_proposal_approval = True
+        classify, asked = trader.split_for_order, []
+
+        def fails_once(contract, action, quantity):
+            asked.append(action)
+            if len(asked) == 1:
+                raise RuntimeError('position read exploded')
+            return classify(contract, action, quantity)
+
+        trader.split_for_order = fails_once
+        result = direct(trader, stock(), action, quantity)
+        assert shares_sent(trader, stock(), action) == 0.0, (
+            f'held {held}: {action} {quantity} was placed although the gate could not classify it')
+    assert not result.is_success() and 'require_proposal_approval' in result.error
+
+
+@pytest.mark.parametrize('held, action', [(500.0, 'SELL'), (-500.0, 'BUY')])
+def test_an_amount_that_cannot_be_converted_is_refused(held, action):
+    """An amount is base currency. With no exchange rate for the instrument's
+    currency it has no size - a rate of 1 would close a quarter more shares
+    than asked here, and far more in yen. A reduction, so that the refusal can
+    only be about the amount."""
+    with server([held]) as trader:
+        trader.require_proposal_approval = True
+        rows = trader.client.ib.accountValues()
+        trader.client.ib.accountValues = lambda: [row for row in rows if row.tag != 'ExchangeRate']
+        result = direct(trader, stock(), action, None, 1015.0)
+        assert shares_sent(trader, stock(), action) == 0.0
+    assert not result.is_success() and 'FX rate' in result.error
+
+
+def test_an_amount_the_gate_cannot_size_is_refused():
+    """The quote fails once, at the gate. If the gate let the unsized request
+    through, the server - whose own quote works - would size it and open."""
+    with server([0.0]) as trader:
+        trader.require_proposal_approval = True
+        quote, asked = trader.client.get_snapshot, []
+
+        async def fails_once(contract, delayed=False):
+            asked.append(contract.conId)
+            if len(asked) == 1:
+                raise RuntimeError('10197: no market data')
+            return await quote(contract, delayed)
+
+        trader.client.get_snapshot = fails_once
+        result = direct(trader, stock(), 'BUY', None, 1015.0)
+        assert shares_sent(trader, stock(), 'BUY') == 0.0
+    assert not result.is_success() and 'Cannot resolve order quantity' in result.error
