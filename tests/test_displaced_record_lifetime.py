@@ -137,6 +137,80 @@ async def test_a_restored_stop_never_takes_the_working_exits_past_the_position(t
 
 
 @pytest.mark.asyncio
+async def test_a_restored_bracket_leg_leaves_its_parent_and_its_oca_group_behind(tmp_path):
+    """The stop cancelled to make room was the leg of a bracket: the order ib_async holds
+    for it names the entry as its parent (long since filled) and the bracket's OCA group.
+    Put back, it is an order of its own. The test above cannot see this - its stop never
+    had a parent - and a clone that kept both fields passed every test (S05 D11)."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _protect(stack)
+        leg = broker.trades[stop_id].order
+        leg.parentId, leg.ocaGroup = 4711, 'bracket-4711'
+        broker.on_exchange(lambda sent: sent.order_type == 'LMT', broker.reject())
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'LMT', limit_price=12.5)
+
+        assert not result.is_success() and 're-placed' in result.error
+        (restored,) = broker.working(audit())
+        assert (restored.order_type, restored.quantity, restored.aux_price) == ('STP', 100.0, 8.25)
+        assert (restored.parent_id, restored.oca_group) == (0, '')
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# An answer that has not come yet is not a rejection
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_replacement_the_broker_has_not_answered_is_placed_and_nothing_is_put_back(tmp_path):
+    """No verdict inside the acceptance window: the new stop may well be working. The reply
+    is a success that names the stop it replaced. Read as a rejection it would put the old
+    stop back beside a replacement that is live (S07 d61)."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _protect(stack)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.silent)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert result.is_success(), result.error
+        assert broker.status(result.obj.order.orderId) == 'PendingSubmit'
+        (line,) = result.warnings
+        assert f'(order {stop_id})' in line and broker.status(stop_id) == 'Cancelled'
+        assert [s.order_type for s in broker.sent] == ['STP', 'TRAIL']
+        assert broker.cancels == [stop_id]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_a_restored_stop_the_broker_has_not_answered_counts_as_put_back(tmp_path):
+    """The replacement is rejected and the old stop is sent again; its verdict does not
+    arrive inside the window. It is reported as re-placed, by its new id. Reported as lost,
+    the operator is told the position is unprotected and places another stop beside one
+    that is working (S07 d62)."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _protect(stack)
+        broker.on_exchange(lambda sent: sent.order_type == 'LMT', broker.reject())
+        broker.on_exchange(lambda sent: sent.order_type == 'STP', broker.silent)      # the stop, sent again
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'LMT', limit_price=12.5)
+
+        assert not result.is_success() and 'REJECTED' in result.error
+        (restored,) = broker.working(audit())
+        assert restored.order_id != stop_id and broker.status(restored.order_id) == 'PendingSubmit'
+        assert f're-placed as [{restored.order_id}]' in result.error and 'UNPROTECTED' not in result.error
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
 async def test_an_exception_after_the_send_reports_the_cancelled_stop_and_restores_nothing(tmp_path):
     """The real chokepoint runs - the stop is cancelled, the replacement is at the exchange -
     and then an exception escapes the placement. The replacement's fate is not known to the

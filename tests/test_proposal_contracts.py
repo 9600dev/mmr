@@ -18,6 +18,17 @@ table, not by the symbolic check.
 (3): ``deal.has()`` and ``deal.pure`` are deliberately absent. They replace
 ``sys.stdout``, ``sys.stderr`` and ``socket.socket`` process-wide while the
 function runs; these functions run inside trader_service, beside other threads.
+And no postcondition reads an argument the body did not read on that call, so
+a contract cannot raise where the function did not: shown below with a price
+that fails the test the moment anything compares it.
+
+The last sections are what the first mutation pass over proposal.py
+(2026-12-10) still found free once the spec files were in: that an order with
+nothing to judge is answered before any price is read, the text of the refusal
+for an unreadable trigger, and - for ``ExecutionSpec.validate``, which the
+standing pass cannot mutate (it skips a decorated class) and which was
+measured in a scratch copy - the wording of each structural refusal and the
+value that cannot be compared.
 """
 import socket
 import sys
@@ -26,7 +37,7 @@ import deal
 import pytest
 
 from trader.trading import proposal
-from trader.trading.proposal import exit_geometry_errors, protective_trigger_error
+from trader.trading.proposal import ExecutionSpec, _price, exit_geometry_errors, protective_trigger_error
 
 
 def _refused_by(function, wrong_answer, *args, **kwargs):
@@ -185,3 +196,121 @@ def test_the_trigger_contract_refuses_the_answer_of_each_wrong_body(wrong_body, 
     right = protective_trigger_error(*arguments)
     assert (right is None) != (wrong_answer is None) or wrong_answer == ''
     assert _refused_by(protective_trigger_error, right, *arguments) == []
+
+
+# ---------------------------------------------------------------------------
+# neither the body nor a contract reads an argument the call has no use for
+# ---------------------------------------------------------------------------
+
+class _Unread(float):
+    """A price that fails the test the moment anything compares it."""
+
+    def _read(self, other):
+        raise AssertionError('a price was read that this call has no use for')
+
+    __lt__ = __le__ = __gt__ = __ge__ = _read
+
+
+UNREAD = _Unread(5.0)
+
+
+def test_the_marker_price_does_fail_a_call_that_reads_it():
+    with pytest.raises(AssertionError, match='no use for'):
+        exit_geometry_errors('BUY', 'LIMIT', UNREAD, 'STOP_LOSS', stop_loss_price=8.25)
+    with pytest.raises(AssertionError, match='no use for'):
+        protective_trigger_error('SELL', 'STP', 7.0, UNREAD)
+
+
+@pytest.mark.parametrize('action, exit_type', [
+    ('BUY', 'NONE'), ('SELL', 'NONE'), ('BUY', ''), ('SELL', ''), ('BUY', None), ('SELL', None),
+    ('HOLD', 'BRACKET'), ('', 'STOP_LOSS'), (None, 'TRAILING_STOP'),
+])
+def test_an_order_with_nothing_to_judge_is_answered_without_reading_a_price(action, exit_type):
+    """No exit legs, or a side that is not BUY or SELL: there is nothing to judge, so neither
+    the body nor a postcondition looks at a price. An order that carries no legs cannot be
+    refused - or fail - for what its price fields hold."""
+    assert exit_geometry_errors(action, 'LIMIT', UNREAD, exit_type, UNREAD, UNREAD, UNREAD, UNREAD, UNREAD) == []
+
+
+def test_only_a_limit_entry_has_its_limit_read_and_only_a_trailing_stop_its_distance():
+    assert exit_geometry_errors('BUY', 'MARKET', UNREAD, 'STOP_LOSS', stop_loss_price=8.25,
+                                trailing_stop_percent=UNREAD, trailing_stop_amount=UNREAD,
+                                reference_price=10.0) == []
+    refused = exit_geometry_errors('SELL', 'MARKET', UNREAD, 'BRACKET', take_profit_price=12.5,
+                                   stop_loss_price=8.25, trailing_stop_percent=UNREAD,
+                                   trailing_stop_amount=UNREAD)
+    assert len(refused) == 1 and 'inverted' in refused[0]
+
+
+@pytest.mark.parametrize('arguments, answer', [
+    (('HOLD', 'STP', UNREAD, UNREAD), "action must be BUY or SELL, got 'HOLD'"),
+    (('SELL', 'TRAIL', 5.5, UNREAD), None),
+    (('BUY', 'TRAIL', 100.0, UNREAD), 'trailing percent 100 must be below 100 — a trail that wide can never trigger'),
+    (('SELL', 'MKT', 5.5, UNREAD), "unsupported protective order type 'MKT'"),
+    (('SELL', 'STP', None, UNREAD), 'STP value must be a finite positive number, got None'),
+])
+def test_a_trigger_judged_without_the_market_never_reads_it(arguments, answer):
+    assert protective_trigger_error(*arguments) == answer
+
+
+# ---------------------------------------------------------------------------
+# what a refusal says, where no other test read it
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('order_type, named', [('STP', 'STP'), ('lmt', 'LMT'), ('Trail', 'TRAIL'), ('', ''), (None, '')])
+def test_the_refusal_of_an_unreadable_trigger_names_the_type_it_was_given_and_nothing_else(order_type, named):
+    assert protective_trigger_error('SELL', order_type, float('nan'), 7.72) == (
+        f'{named} value must be a finite positive number, got nan')
+
+
+WORDING = [
+    (dict(order_type='STOP'), "unsupported order_type 'STOP'"),
+    (dict(exit_type='OCO'), "unsupported exit_type 'OCO'"),
+    (dict(tif='DAYS'), "unsupported time in force 'DAYS'"),
+    (dict(tif='GTD'), 'GTD requires good_till_date'),
+    (dict(outside_rth='yes'), 'outside_rth must be a boolean'),
+    (dict(allow_overnight=1), 'allow_overnight must be a boolean'),
+    (dict(order_type='LIMIT', limit_price=0), 'limit_price must be finite and positive'),
+    (dict(take_profit_price=float('nan')), 'take_profit_price must be finite and positive'),
+    (dict(stop_loss_price=-1.0), 'stop_loss_price must be finite and positive'),
+    (dict(trailing_stop_percent=True), 'trailing_stop_percent must be finite and positive'),
+    (dict(trailing_stop_amount=float('inf')), 'trailing_stop_amount must be finite and positive'),
+    (dict(trailing_stop_percent=5.5, trailing_stop_amount=1.25), 'specify only one trailing stop distance'),
+    (dict(order_type='LIMIT'), 'LIMIT order requires limit_price'),
+    (dict(exit_type='BRACKET', stop_loss_price=8.25), 'BRACKET exit requires take_profit_price'),
+    (dict(exit_type='BRACKET', take_profit_price=12.5), 'BRACKET exit requires stop_loss_price'),
+    (dict(exit_type='STOP_LOSS'), 'STOP_LOSS exit requires stop_loss_price'),
+    (dict(order_type='LIMIT', limit_price=10.0, exit_type='TRAILING_STOP'),
+     'TRAILING_STOP exit requires trailing_stop_percent or trailing_stop_amount'),
+    (dict(exit_type='TRAILING_STOP', trailing_stop_percent=5.5),
+     'TRAILING_STOP exit cannot be attached to a MARKET order (IB requires LIMIT or STOP-LIMIT parent)'),
+]
+
+
+@pytest.mark.parametrize('fields, refusal', WORDING, ids=[case[1][:48] for case in WORDING])
+def test_a_spec_that_breaks_one_rule_is_refused_once_in_these_words(fields, refusal):
+    """What `mmr propose` prints and the server returns. One broken rule, one refusal, and
+    the same answer with a side (the legs are only judged on a structurally valid spec)."""
+    assert ExecutionSpec(**fields).validate() == [refusal]
+    assert ExecutionSpec(**fields).validate(action='BUY', reference_price=10.0) == [refusal]
+
+
+class _Incomparable(float):
+    """A number that cannot be ordered against another (the comparison raises TypeError)."""
+
+    def _refuse(self, other):
+        raise TypeError('this value has no order')
+
+    __lt__ = __le__ = __gt__ = __ge__ = _refuse
+
+
+def test_a_value_that_cannot_be_compared_is_not_a_price():
+    """The readers answer "not a finite positive number" for a value whose comparison raises;
+    they neither let the exception out nor let the value through."""
+    odd = _Incomparable(5.0)
+    assert _price(odd) is None
+    assert ExecutionSpec(exit_type='STOP_LOSS', stop_loss_price=odd).validate() == [
+        'stop_loss_price must be finite and positive']
+    assert exit_geometry_errors('BUY', 'LIMIT', 10.0, 'STOP_LOSS', stop_loss_price=odd) == []
+    assert protective_trigger_error('SELL', 'STP', odd, 7.72) == (
+        f'STP value must be a finite positive number, got {odd!r}')
