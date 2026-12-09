@@ -88,10 +88,21 @@ def _opening_not_below_what_it_can_fill_at(
     the price the order can fill at x the multiplier - its limit for a BUY
     limit, the live price for everything else. Silent about inputs it cannot
     express (a multiplier that is not a non-negative number, a value that is
-    not a number: the caller's currency conversion refuses those)."""
+    not a number: the caller's currency conversion refuses those).
+
+    Also silent when the live price or the multiplier is a number whose
+    arithmetic is not Python's own (a numpy 32-bit float, a fixed-width
+    integer, an exact rational). The function multiplies by those two as they
+    are handed in and this clause restates the bound in doubles, so for such
+    a number they are two different calculations and can differ in the last
+    place. The order path hands in floats (``_marketable_price`` and
+    ``TradeExecutioner._multiplier`` both return one)."""
     try:
         value, evaluable = result
         if not evaluable or math.isnan(value):
+            return True
+        if not (isinstance(multiplier, (int, float))
+                and (live_price is None or isinstance(live_price, (int, float)))):
             return True
         size, scale = abs(float(quantity)), float(multiplier)
         if not (math.isfinite(size) and math.isfinite(scale) and scale >= 0):
@@ -172,11 +183,23 @@ def _marketable_side(bid: Any, ask: Any, action: str) -> Any:
 def _tier_used_a_live_price(
     bid: Any, ask: Any, last: Any, close: Any, action: str, result: Tuple[float, bool],
 ) -> bool:
-    """Contract clause: an evaluable tier notional rests on a live price."""
+    """Contract clause: an evaluable tier notional rests on a live price.
+
+    A field that cannot be coerced at all (an integer too large for a double)
+    is not a price, and is not an error HERE: the function's walk is lazy and,
+    with ``anchor='last'``, may have stopped at the last trade without ever
+    looking at the side this clause tries first. Letting the coercion raise
+    out of the clause was a new exception where the function - and the inline
+    code before it - returned a number."""
     if not result[1]:
         return True
-    return any(_usable_price(candidate) is not None
-               for candidate in (_marketable_side(bid, ask, action), last, close))
+    for candidate in (_marketable_side(bid, ask, action), last, close):
+        try:
+            if _usable_price(candidate) is not None:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def _tier_not_below_the_market(
@@ -275,9 +298,17 @@ def _never_below_the_order_itself(
     order_value: float, result: float,
 ) -> bool:
     """Contract clause: an order that ADDS to the position is never judged on
-    fewer shares than its own. Silent about inputs it cannot express."""
+    fewer shares than its own. Silent about inputs it cannot express - which
+    includes any number whose arithmetic is not Python's own (a numpy 32-bit
+    float, a fixed-width integer, an exact rational): the function computes
+    with its arguments as they are handed in, this clause restates the floor
+    in doubles, and for such a number the two can differ in the last place.
+    The order path hands in floats."""
     try:
-        if held is None or not all(math.isfinite(x) for x in (held, quantity, pending, order_value)):
+        if held is None or not all(isinstance(x, (int, float))
+                                   for x in (held, quantity, pending, order_value)):
+            return True
+        if not all(math.isfinite(x) for x in (held, quantity, pending, order_value)):
             return True
         if quantity <= 0 or pending < 0 or order_value < 0:
             return True
