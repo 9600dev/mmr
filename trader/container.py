@@ -1,5 +1,6 @@
 from pathlib import Path
 from trader.config import MMRConfig
+from trader.trading.service_identity import resolve_identity
 from typing import ClassVar, Dict, Optional, Set, Type
 
 import inspect
@@ -104,10 +105,14 @@ class Container():
 
         # Sync auto-resolved values back to the raw config dict so that
         # Container.resolve() picks them up (it reads from self.configuration).
-        self.configuration['ib_account'] = self.mmr_config.ib.account
-        self.configuration['ib_server_port'] = self.mmr_config.ib.server_port
-        self.configuration['paper_trading'] = self.mmr_config.paper_trading
-        self.configuration['trading_mode'] = self.mmr_config.trading_mode
+        # The account, port, paper flag and normalised mode are the ones the
+        # pure trader.trading.service_identity.resolve_identity gives for this
+        # file and this environment - the function from_yaml() has just used.
+        identity = resolve_identity(self.configuration, os.environ)
+        self.configuration['ib_account'] = identity.account
+        self.configuration['ib_server_port'] = identity.port
+        self.configuration['paper_trading'] = identity.paper_trading
+        self.configuration['trading_mode'] = identity.mode
         self.configuration['massive_api_key'] = self.mmr_config.massive.api_key
         self.configuration['massive_feed'] = self.mmr_config.massive.feed
         self.configuration['massive_delayed'] = self.mmr_config.massive.delayed

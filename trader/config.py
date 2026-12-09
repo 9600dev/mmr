@@ -1,4 +1,5 @@
 from dataclasses import dataclass, field, fields
+from trader.trading.service_identity import resolve_identity
 from typing import Any, Dict, Optional
 
 import os
@@ -189,29 +190,17 @@ class MMRConfig:
         # 'paper ' (trailing space), 'PAPER' or an empty TRADING_MODE all
         # selected the live account and the live port. Normalise, and refuse
         # anything that is not one of the two modes.
-        mode = str(config.trading_mode or '').strip().lower()
-        if mode not in ('paper', 'live'):
-            raise ValueError(
-                f"trading_mode must be 'paper' or 'live', got {config.trading_mode!r} — "
-                f"refusing to guess which account to trade")
-        config.trading_mode = mode
-
-        # Derive paper_trading flag from trading_mode
-        config.paper_trading = config.trading_mode == 'paper'
-
-        # Auto-resolve active account from trading_mode unless IB_ACCOUNT env var is set.
-        if not os.getenv('IB_ACCOUNT'):
-            if config.trading_mode == 'paper':
-                config.ib.account = config.ib.paper_account
-            else:
-                config.ib.account = config.ib.live_account
-
-        # Auto-resolve active port from trading_mode unless IB_SERVER_PORT env var is set.
-        if not os.getenv('IB_SERVER_PORT'):
-            if config.trading_mode == 'paper':
-                config.ib.server_port = config.ib.paper_port
-            else:
-                config.ib.server_port = config.ib.live_port
+        #
+        # The rule - the normalised mode, the paper flag derived from it, the
+        # active account (the mode's, unless IB_ACCOUNT is set) and the active
+        # port (the mode's, unless IB_SERVER_PORT is set) - is the pure,
+        # contracted trader.trading.service_identity.resolve_identity. It reads
+        # the same keys the loop above read, by the same precedence.
+        identity = resolve_identity(raw, os.environ)
+        config.trading_mode = identity.mode
+        config.paper_trading = identity.paper_trading
+        config.ib.account = identity.account
+        config.ib.server_port = identity.port
 
         # Resolve duckdb paths: expand ~ first, then resolve relative paths against project root
         from trader.container import mmr_root
