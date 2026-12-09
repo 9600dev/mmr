@@ -5,6 +5,8 @@ from typing import Any, Dict, List, Optional
 import datetime as dt
 import math
 
+import deal
+
 
 class ProposalStatus(str, Enum):
     PENDING = 'PENDING'
@@ -38,6 +40,76 @@ def _price(value: Any) -> Optional[float]:
     return None
 
 
+# CONTRACTS (2026-12-10). ``exit_geometry_errors`` and ``protective_trigger_error``
+# are pure and decide whether an exit leg or a protective trigger is on the
+# wrong side of a price. Each carries ``deal`` postconditions stating what is
+# true of its answer TODAY; they run on every call, and
+# scripts/crosshair_check.py lists both. They are postconditions only
+# (``deal.ensure``), deliberately:
+#
+#   * no ``deal.has()`` / ``deal.pure``. Those patch ``sys.stdout``,
+#     ``sys.stderr`` and ``socket.socket`` process-wide for the duration of the
+#     call, which another thread can observe (and two threads can leave in
+#     place); these functions run inside trader_service.
+#   * no ``deal.safe`` / ``deal.raises``. An input that makes a body raise
+#     today (a non-string action) must raise the same exception tomorrow.
+#
+# Every lambda evaluates ``_price`` only on a value the body itself has already
+# passed through ``_price`` on that path, so a contract can never raise where
+# the function did not.
+#
+# The vocabulary of the exit-geometry contract. These are module-level lambdas
+# rather than functions on purpose: the mutation pass mutates function bodies
+# and never a contract, and these are the contract. ``_`` is deal's view of one
+# call: the arguments by name (defaults applied) and ``result``.
+_judged = lambda _: (_.action or '').upper() in ('BUY', 'SELL') and _.exit_type not in (None, '', 'NONE')  # noqa: E731
+_long = lambda _: (_.action or '').upper() == 'BUY'  # noqa: E731
+# the price a leg is judged against: the limit of a LIMIT entry, else a current quote, else unknown
+_entry = lambda _: (_price(_.limit_price) if _.order_type == 'LIMIT' else None) or _price(_.reference_price)  # noqa: E731
+_stop = lambda _: _price(_.stop_loss_price) if _.exit_type in ('BRACKET', 'STOP_LOSS') else None  # noqa: E731
+_target = lambda _: _price(_.take_profit_price) if _.exit_type == 'BRACKET' else None  # noqa: E731
+_trail_percent = lambda _: _price(_.trailing_stop_percent) if _.exit_type == 'TRAILING_STOP' else None  # noqa: E731
+_trail_amount = lambda _: _price(_.trailing_stop_amount) if _.exit_type == 'TRAILING_STOP' else None  # noqa: E731
+# ``leg`` is at or past ``level`` in the given direction; never true of an unknown
+_reaches = lambda leg, level, upward: (  # noqa: E731
+    leg is not None and level is not None and (leg >= level if upward else leg <= level))
+# the five ways a leg is on the wrong side (boundaries included)
+_stop_through_entry = lambda _: _reaches(_stop(_), _entry(_), _long(_))  # noqa: E731
+_target_through_entry = lambda _: _reaches(_target(_), _entry(_), not _long(_))  # noqa: E731
+_bracket_inverted = lambda _: _reaches(_stop(_), _target(_), _long(_))  # noqa: E731
+_trail_never_triggers = lambda _: _reaches(_trail_percent(_), 100.0, True)  # noqa: E731
+_trail_through_zero = lambda _: _long(_) and _reaches(_trail_amount(_), _entry(_), True)  # noqa: E731
+
+
+@deal.ensure(
+    lambda _: all(isinstance(reason, str) and len(reason) > 0 for reason in _.result),
+    message='every refusal says why')
+@deal.ensure(
+    lambda _: len(_.result) == 0 or _judged(_),
+    message='refused an order that has no exit legs to judge, or whose side is not BUY or SELL')
+# Acceptance IMPLIES each of these. A body loosened into accepting a leg on the
+# wrong side violates one of them at runtime.
+@deal.ensure(
+    lambda _: len(_.result) > 0 or not _judged(_) or not _stop_through_entry(_),
+    message='accepted a stop at or beyond the entry: it triggers the moment the entry fills')
+@deal.ensure(
+    lambda _: len(_.result) > 0 or not _judged(_) or not _target_through_entry(_),
+    message='accepted a take-profit at or inside the entry: it exits at once at no profit')
+@deal.ensure(
+    lambda _: len(_.result) > 0 or not _judged(_) or not _bracket_inverted(_),
+    message='accepted a bracket whose stop is at or beyond its take-profit')
+@deal.ensure(
+    lambda _: len(_.result) > 0 or not _judged(_) or not _trail_never_triggers(_),
+    message='accepted a trailing percent of 100 or more: it can never trigger')
+@deal.ensure(
+    lambda _: len(_.result) > 0 or not _judged(_) or not _trail_through_zero(_),
+    message='accepted a trailing amount at or above the entry: the stop sits at or below zero')
+# ... and a refusal IMPLIES one of them: unknown is never treated as wrong.
+@deal.ensure(
+    lambda _: len(_.result) == 0 or not _judged(_) or (
+        _stop_through_entry(_) or _target_through_entry(_) or _bracket_inverted(_)
+        or _trail_never_triggers(_) or _trail_through_zero(_)),
+    message='refused exit legs none of which is on the wrong side')
 def exit_geometry_errors(
     action: str,
     order_type: str,
@@ -128,6 +200,49 @@ def exit_geometry_errors(
     return errors
 
 
+# The vocabulary of the protective-trigger contract (module-level lambdas, as above).
+_trigger_side = lambda _: (_.action or '').upper()  # noqa: E731
+_trigger_kind = lambda _: (_.order_type or '').upper()  # noqa: E731
+# A stop is wrong when the market has already reached it (a SELL stop at or above the market,
+# a BUY stop at or below); a take-profit is the mirror image.
+_trigger_already_reached = lambda _: _reaches(  # noqa: E731
+    _price(_.trigger), _price(_.market_price), (_trigger_side(_) == 'SELL') == (_trigger_kind(_) == 'STP'))
+
+
+@deal.ensure(
+    lambda _: _.result is None or (isinstance(_.result, str) and len(_.result) > 0),
+    message='a refusal says why')
+# Acceptance (None) IMPLIES each of these.
+@deal.ensure(
+    lambda _: _.result is not None or _trigger_side(_) in ('BUY', 'SELL'),
+    message='accepted a protective order whose side is neither BUY nor SELL')
+@deal.ensure(
+    lambda _: _.result is not None or _trigger_kind(_) in ('STP', 'LMT', 'TRAIL'),
+    message='accepted a protective order type that is not STP, LMT or TRAIL')
+@deal.ensure(
+    lambda _: _.result is not None or _price(_.trigger) is not None,
+    message='accepted a trigger that is not a finite positive number')
+@deal.ensure(
+    lambda _: _.result is not None or _trigger_kind(_) != 'TRAIL' or not _reaches(_price(_.trigger), 100.0, True),
+    message='accepted a trailing percent of 100 or more: it can never trigger')
+@deal.ensure(
+    lambda _: (_.result is not None or _trigger_kind(_) not in ('STP', 'LMT')
+               or _price(_.market_price) is not None),
+    message='accepted a stop or take-profit without a market price to judge it against')
+@deal.ensure(
+    lambda _: (_.result is not None or _trigger_kind(_) not in ('STP', 'LMT')
+               or not _trigger_already_reached(_)),
+    message='accepted a trigger the market has already reached: it executes at once')
+# ... and a refusal IMPLIES one of them: a trigger on the right side is never refused.
+@deal.ensure(
+    lambda _: (_.result is None
+               or _trigger_side(_) not in ('BUY', 'SELL')
+               or _price(_.trigger) is None
+               or (_trigger_kind(_) == 'TRAIL' and _reaches(_price(_.trigger), 100.0, True))
+               or _trigger_kind(_) not in ('STP', 'LMT', 'TRAIL')
+               or (_trigger_kind(_) in ('STP', 'LMT')
+                   and (_price(_.market_price) is None or _trigger_already_reached(_)))),
+    message='refused a protective order that is on the right side of a known market')
 def protective_trigger_error(
     action: str,
     order_type: str,
