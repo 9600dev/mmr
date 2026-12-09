@@ -20,7 +20,9 @@ does: the Trade for an order the session knows, ``None`` otherwise.
 
 The book holds what an all-clients open-order read delivers at connect: this
 client's orders (client id 7 here), another API client's (9), and manual TWS
-orders (client id 0, order id 0).
+orders (client id 0, order id 0). An order is a stop, a trailing stop, a
+limit or a market order that has not filled: a cancel goes by the number,
+whatever the order is.
 """
 import logging
 from types import SimpleNamespace
@@ -38,16 +40,18 @@ ACCOUNT = 'DU_CANCEL_SCOPE'
 OWN, OTHER, TWS = 7, 9, 0
 WORKING = ('Submitted', 'PreSubmitted', 'PendingSubmit')
 ENDED = ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive')
+KINDS = ('STP', 'TRAIL', 'LMT', 'MKT')
+_PRICE = {'STP': {'auxPrice': 20.5}, 'TRAIL': {'trailingPercent': 5.0}, 'LMT': {'lmtPrice': 31.25}, 'MKT': {}}
 
 AMD = Contract(secType='STK', conId=4391, symbol='AMD', exchange='SMART', currency='USD')
 BHP = Contract(secType='STK', conId=4036812, symbol='BHP', exchange='ASX', currency='AUD')
 
 
 def _trade(order_id, client_id=OWN, status='Submitted', *, contract=AMD, action='SELL', quantity=10,
-           owner='orb_amd'):
+           owner='orb_amd', kind='STP'):
     order = Order(orderId=order_id, clientId=client_id, permId=9000 + 10 * order_id + client_id,
-                  action=action, totalQuantity=quantity, orderType='STP', auxPrice=20.5,
-                  account=ACCOUNT, orderRef=owner, tif='GTC')
+                  action=action, totalQuantity=quantity, orderType=kind,
+                  account=ACCOUNT, orderRef=owner, tif='GTC', **_PRICE[kind])
     return Trade(contract, order, OrderStatus(orderId=order_id, clientId=client_id, status=status,
                                               remaining=quantity))
 
@@ -103,8 +107,9 @@ def _are(sent, *orders):
 # cancel <id>
 # ---------------------------------------------------------------------------
 
-def test_cancelling_an_own_working_order_sends_exactly_that_order_once():
-    mine, bystander = _trade(11), _trade(12, contract=BHP, action='BUY', owner='global')
+@pytest.mark.parametrize('kind', KINDS)
+def test_cancelling_an_own_working_order_sends_exactly_that_order_once(kind):
+    mine, bystander = _trade(11, kind=kind), _trade(12, contract=BHP, action='BUY', owner='global', kind='LMT')
     trader, session = _runtime(mine, bystander)
 
     answer = trader.cancel_order(11)
@@ -159,21 +164,37 @@ def test_a_cancel_the_broker_session_does_not_know_is_reported_as_failed():
     assert not reply.is_success()
 
 
-_arrival = st.tuples(st.sampled_from([OWN, OWN, OTHER, TWS]), st.integers(min_value=0, max_value=4),
-                     st.sampled_from(WORKING + ENDED))
+def _placed_by(numbers):
+    """Who placed an order and under what number. An order of this client
+    always carries one (1 and up). Another API client numbers its own from 1
+    too, so the numbers collide; and an order this client did not place can
+    be reported with no number at all (0): a manual TWS order always is."""
+    return st.one_of(st.tuples(st.just(OWN), numbers), st.tuples(st.just(OWN), numbers),
+                     st.tuples(st.sampled_from([OTHER, TWS]), st.one_of(st.just(0), numbers, numbers)))
+
+
+_arrival = st.tuples(_placed_by(st.integers(min_value=1, max_value=4)), st.sampled_from(WORKING + ENDED),
+                     st.sampled_from(KINDS))
 
 
 @settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(arrivals=st.lists(_arrival, min_size=1, max_size=10),
        requested=st.integers(min_value=0, max_value=5))
 def test_a_cancel_only_ever_names_this_clients_order_of_the_requested_number(arrivals, requested):
-    """For ALL books -- including ids that collide across client ids and
-    orders that have no id -- the order handed to the broker carries this
-    client's id and the requested number, or nothing is handed over. And when
-    the newest entry under that number is this client's WORKING order, it IS
-    handed over: the guard may not be satisfied by never cancelling. (What a
-    cancel of an order that has already ended should do is not stated here.)"""
-    trades = [_trade(order_id, client_id, status) for client_id, order_id, status in arrivals]
+    """For ALL books -- including numbers that collide across client ids and
+    orders that have no number -- the order handed to the broker carries this
+    client's id and the requested number, or nothing is handed over.
+
+    When no order of this client carries that number, nothing is handed
+    over. When the newest entry under it is this client's WORKING order, that
+    order IS handed over: the guard may not be satisfied by never
+    cancelling.
+
+    Not stated here: what a cancel of an order that has already ended should
+    do (BUG-50), and what happens to this client's order when ANOTHER
+    client's order of the same number reached the book after it -- today it
+    is refused, because the book is keyed by the bare number (BUG-46)."""
+    trades = [_trade(order_id, client_id, status, kind=kind) for (client_id, order_id), status, kind in arrivals]
     trader, session = _runtime(*trades)
 
     answer = trader.cancel_order(requested)
@@ -181,10 +202,12 @@ def test_a_cancel_only_ever_names_this_clients_order_of_the_requested_number(arr
     assert all(order.clientId == OWN and order.orderId == requested for order in session.sent), (
         f'cancel {requested} was sent for {_identities(session.sent)}')
     assert len(session.sent) <= 1
-    newest = next((trade for trade in reversed(trades) if trade.order.orderId == requested), None)
-    if newest is None or newest.order.clientId != OWN:
-        assert session.sent == [] and answer is None
-    elif newest.orderStatus.status in WORKING:
+    under_the_number = [trade for trade in trades if trade.order.orderId == requested]
+    if not any(trade.order.clientId == OWN for trade in under_the_number):
+        assert session.sent == [] and answer is None, (
+            f'no order of this client is numbered {requested}, yet {_identities(session.sent)} was sent')
+    elif under_the_number[-1].order.clientId == OWN and under_the_number[-1].orderStatus.status in WORKING:
+        newest = under_the_number[-1]
         assert _are(session.sent, newest.order)
         assert answer is newest
 
@@ -194,23 +217,25 @@ def test_a_cancel_only_ever_names_this_clients_order_of_the_requested_number(arr
 # ---------------------------------------------------------------------------
 
 def test_cancel_all_cancels_every_own_working_order_and_reports_them():
-    stops = [_trade(1), _trade(2, status='PreSubmitted', contract=BHP, action='BUY'), _trade(5, owner='global')]
+    stops = [_trade(1), _trade(2, status='PreSubmitted', contract=BHP, action='BUY', kind='TRAIL'),
+             _trade(5, owner='global', kind='MKT'), _trade(6, owner='', kind='LMT')]
     trader, session = _runtime(*stops)
 
     result = TraderServiceApi(trader).cancel_all()
 
     assert _are(session.sent, *[trade.order for trade in stops]), (
-        f'cancels sent for {_identities(session.sent)}, the book holds working orders 1, 2 and 5')
+        f'cancels sent for {_identities(session.sent)}, the book holds working orders 1, 2, 5 and 6')
     assert result.is_success(), result.error
-    assert result.obj == [1, 2, 5]
+    assert result.obj == [1, 2, 5, 6]
 
 
 def test_cancel_all_reports_an_order_it_could_not_cancel():
     """One working order whose cancel the broker session cannot place: the
-    answer is a failure naming it, and the other order was still cancelled."""
+    answer -- the one the RPC caller receives -- is a failure naming it, and
+    the other order was still cancelled."""
     trader, session = _runtime(_trade(1), _trade(2), unknown_to_the_session={2})
 
-    result = trader.cancel_all()
+    result = TraderServiceApi(trader).cancel_all()
 
     assert _identities(session.sent) == [(OWN, 1), (OWN, 2)]
     assert not result.is_success(), 'a cancel that did not go through was reported as success'
@@ -231,27 +256,33 @@ def test_cancel_all_never_sends_a_cancel_for_an_order_this_client_did_not_place(
     assert _are(session.sent, mine.order), f'cancels sent for {_identities(session.sent)}'
 
 
-_book_entry = st.tuples(st.sampled_from([OWN, OWN, OTHER, TWS]), st.integers(min_value=0, max_value=6),
-                        st.sampled_from(WORKING))
+_book_entry = st.tuples(_placed_by(st.integers(min_value=1, max_value=6)), st.sampled_from(WORKING),
+                        st.sampled_from(KINDS))
 
 
 @settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(entries=st.lists(_book_entry, min_size=0, max_size=8, unique_by=lambda entry: entry[1]))
+@given(entries=st.lists(_book_entry, min_size=0, max_size=8, unique_by=lambda entry: entry[0][1]))
 def test_cancel_all_reaches_every_own_working_order_and_no_one_elses(entries):
     """For ALL books of working orders with distinct numbers: every order
     this client placed is sent to the broker exactly once, and nothing else
-    is. (Colliding numbers are the cancel-by-id property above.)"""
-    trades = [_trade(order_id, client_id, status) for client_id, order_id, status in entries]
+    is. When the book holds nobody else's order, the reply the RPC caller
+    receives is a success listing exactly those numbers. (What the reply says
+    beside another client's order is BUG-50, below; colliding numbers are the
+    cancel-by-id property above.)"""
+    trades = [_trade(order_id, client_id, status, kind=kind) for (client_id, order_id), status, kind in entries]
     trader, session = _runtime(*trades)
 
-    trader.cancel_all()
+    result = TraderServiceApi(trader).cancel_all()
 
     own = [trade.order for trade in trades if trade.order.clientId == OWN]
     assert sorted(_identities(session.sent)) == sorted(_identities(own))
     assert all(any(sent is order for sent in session.sent) for order in own)
+    if len(own) == len(trades):
+        assert result.is_success() and sorted(result.obj) == sorted(order.orderId for order in own), (
+            f'the book holds only this client\'s working orders, yet the reply is {result.error or result.obj}')
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-50: cancel_all walks every order the book has ever held, so an order that already '
     'Filled or was Cancelled is sent a cancel and counted as cancelled'))
 @pytest.mark.parametrize('ended', ENDED)
@@ -266,7 +297,7 @@ def test_cancel_all_sends_nothing_for_an_order_that_has_already_ended(ended):
     assert result.is_success() and result.obj == [1]
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-50: one order of another client (or a manual TWS order) in the book makes cancel_all '
     'report failure although every order it may cancel was cancelled'))
 @pytest.mark.parametrize('client_id,order_id', [(OTHER, 3), (TWS, 0)])
