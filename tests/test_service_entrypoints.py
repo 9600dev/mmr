@@ -453,6 +453,12 @@ def _wait_timeouts(function: ast.AST) -> list:
     return [ast.literal_eval(keyword.value) for call in waits for keyword in call.keywords if keyword.arg == 'timeout']
 
 
+TRACKER = 'order tracker: flush, then two worker joins'
+TRADER_SERVICE = 'trader_service: pending tasks, then cancelled tasks (after trader.shutdown returned)'
+STRATEGY_SERVICE = 'strategy_service: cancelled tasks'
+LAUNCHER = 'launcher: polls before SIGKILL'
+
+
 def stop_budgets() -> dict:
     """Seconds, from the four places that each decide one of them."""
     close = inspect.signature(OrderLifecycleTracker.close).parameters['timeout'].default
@@ -464,23 +470,15 @@ def stop_budgets() -> dict:
     cleanup = re.search(r'^cleanup\(\) \{$.*?^\}$', (ROOT / 'start_mmr.sh').read_text(), re.S | re.M).group(0)
     (polls,) = re.findall(r'while \[ \$WAIT -lt (\d+) \]; do', cleanup)
     (poll_seconds,) = re.findall(r'^\s*sleep (\d+)$', cleanup, re.M)
-    return {
-        'order tracker: flush, then two worker joins': [close] * tracker_waits,
-        'trader_service: pending tasks, then cancelled tasks (after trader.shutdown returned)': trader_waits,
-        'strategy_service: cancelled tasks': strategy_waits,
-        'launcher: polls before SIGKILL': int(polls) * int(poll_seconds),
-    }
+    return {TRACKER: [close] * tracker_waits, TRADER_SERVICE: trader_waits, STRATEGY_SERVICE: strategy_waits,
+            LAUNCHER: int(polls) * int(poll_seconds)}
 
 
 class TestTheStopBudgets:
     def test_today_the_four_budgets_are_these(self):
         """A named pin, so that changing any of them is a decision somebody made."""
-        assert stop_budgets() == {
-            'order tracker: flush, then two worker joins': [5.0, 5.0, 5.0],
-            'trader_service: pending tasks, then cancelled tasks (after trader.shutdown returned)': [5, 2],
-            'strategy_service: cancelled tasks': [30],
-            'launcher: polls before SIGKILL': 10,
-        }
+        assert stop_budgets() == {TRACKER: [5.0, 5.0, 5.0], TRADER_SERVICE: [5, 2], STRATEGY_SERVICE: [30],
+                                  LAUNCHER: 10}
 
     def test_shutdown_closes_the_tracker_with_its_own_default_budget(self):
         shutdown = _function(ROOT / 'trader/trading/trading_runtime.py', 'Trader', 'shutdown')
@@ -496,11 +494,9 @@ class TestTheStopBudgets:
         'tracker alone may flush for 15 s inside trader.shutdown, and strategy_service waits 30 s for its tasks)'))
     def test_no_supervisor_kills_a_service_before_its_own_flush_budget_has_elapsed(self):
         budgets = stop_budgets()
-        launcher = budgets['launcher: polls before SIGKILL']
-        trader = (sum(budgets['order tracker: flush, then two worker joins'])
-                  + sum(budgets['trader_service: pending tasks, then cancelled tasks (after trader.shutdown returned)']))
-        strategy = sum(budgets['strategy_service: cancelled tasks'])
-        assert launcher >= trader and launcher >= strategy, (launcher, trader, strategy)
+        trader = sum(budgets[TRACKER]) + sum(budgets[TRADER_SERVICE])
+        strategy = sum(budgets[STRATEGY_SERVICE])
+        assert budgets[LAUNCHER] >= trader and budgets[LAUNCHER] >= strategy, (budgets[LAUNCHER], trader, strategy)
 
 
 # --------------------------------------------------------------------------------------------

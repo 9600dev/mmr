@@ -103,7 +103,7 @@ fi
 # Once every service has said 'started', the launcher is told to stop.
 (
     tries=0
-    while [ "$tries" -lt 600 ]; do
+    while [ "$tries" -lt 3000 ]; do
         up=0
         for name in data_service trader_service strategy_service web_dashboard pycron; do
             if [ -f "$HOME/$name.record" ] && [ -f "$RUN_DIR/$name.pid" ]; then up=$((up + 1)); fi

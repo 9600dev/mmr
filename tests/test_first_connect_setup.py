@@ -23,7 +23,7 @@ import traceback
 import pytest
 
 import trader.trader_service as trader_service
-from trader_connect_harness import POSITIONS, Stage
+from trader_connect_harness import DENIED_SYMBOL, MAX_OPEN_ORDERS, POSITIONS, Stage
 
 REQUEST_BOUND_S = 0.5
 
@@ -114,6 +114,18 @@ class TestTodayAFailedFirstSetupIsNeverRunAgain:
         assert sorted(float(position.position) for position in trader.get_positions()) == [-40.0, 140.0]
         assert trader.book.get_open_order_count() == 0
         assert len(trader.disposables) > 0               # what was subscribed before the failure stays subscribed
+
+
+@pytest.mark.parametrize('unanswered', ['positions', 'openOrders'])
+def test_after_a_failed_first_setup_an_open_is_still_judged_by_the_services_own_gate(stage, unanswered):
+    """The half of the start that connect() itself does stays in force whatever happens to the
+    setup: RPC was bound with the gate, its limits and the on-disk filter already built."""
+    trader = _connect_and_let_the_first_setup_fail(stage, unanswered)
+    gate = trader.risk_gate
+    assert gate.limits.max_open_orders == MAX_OPEN_ORDERS
+    assert gate.check_instrument(DENIED_SYMBOL, 'SMART', 'STK', primary_exchange='NASDAQ').approved is False
+    assert gate.check_instrument('AMD', 'SMART', 'STK', primary_exchange='NASDAQ').approved is True
+    assert trader.executioner.trader is trader and trader.order_tracker._journal is not None
 
 
 def test_contrast_the_same_failure_inside_the_reconnect_loop_is_retried(stage):
