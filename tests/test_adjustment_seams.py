@@ -767,3 +767,35 @@ class TestReadingClosesOutOfAFrame:
     def test_a_frame_with_no_timezone_cannot_be_compared(self):
         assert seams._closes(self._frame([10.0], pd.DatetimeIndex(['2026-07-01']))) is None
         assert seams._closes(self._frame([10.0], pd.RangeIndex(1))) is None
+
+
+class TestFramesThatCannotBeLinedUp:
+    def test_a_source_frame_with_no_timezone_is_fetched_as_asked_and_not_judged(self):
+        source = _daily(FIRST, NEW_TO)
+        world = _World(source.loc[:pd.Timestamp(LAST_STORED, tz=NY)], source)
+        real = world.fetch
+
+        def naive(start, end):
+            frame = real(start, end)
+            return frame.set_axis(frame.index.tz_localize(None))
+
+        world.fetch = naive
+        got = world.run(NEW_FROM, NEW_TO)
+        assert got.verdict == BasisVerdict(UNKNOWN, None, 0)
+        assert len(world.requests) == 2 and world.requests[1][0] == pd.Timestamp(_at(NEW_FROM))
+        assert len(got.frame) == 3
+
+    def test_a_store_with_no_timezone_is_not_judged(self):
+        source = _daily(FIRST, NEW_TO)
+        stored = source.loc[:pd.Timestamp(LAST_STORED, tz=NY)]
+        world = _World(stored.set_axis(stored.index.tz_localize(None)), source)
+        world.read_stored = lambda start, end: world.stored
+        got = world.run(NEW_FROM, NEW_TO)
+        assert got.verdict == BasisVerdict(UNKNOWN, None, 0) and len(got.frame) == 3
+        assert world.requests == [(pd.Timestamp(_at(NEW_FROM)), pd.Timestamp(_at(NEW_TO, 23)))]
+
+    def test_a_frame_without_closes_has_nothing_to_compare(self):
+        source = _daily(FIRST, NEW_TO)
+        world = _World(source.loc[:pd.Timestamp(LAST_STORED, tz=NY)].drop(columns=['close']), source)
+        got = world.run(NEW_FROM, NEW_TO)
+        assert got.verdict == BasisVerdict(UNKNOWN, None, 0) and len(got.frame) == 3
