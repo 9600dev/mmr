@@ -1,0 +1,395 @@
+"""An exit in flight when the socket closes: what it is told, what it leaves
+reserved, and how many orders reach the wire.
+
+``Trader.reconnect()`` takes no order lock, and a peer can close the socket at
+any moment, so a placement can meet a closed socket at every ``await`` it has.
+The rules that then apply are pinned one by one elsewhere (the intent journal,
+the phantom-reservation rule, 'one intent is never sent twice'); what no test
+did was close a socket under an order, or run the reconnect beside one.
+
+Here an exit goes through the real path - ``place_expressive_order``, the real
+executioner, the durable intent journal, the order tracker - and out through
+real ib_async, and the socket is closed at a named instant
+(``tests/reconnect_harness.py``; nothing below ib_async is real, so "sent"
+means a PlaceOrderRequest frame the gateway decoded). The account holds a long
+position in USD and a short one in AUD: the exits are a SELL and a BUY to
+cover.
+
+For each instant: the class of the reply, what the journal holds, and the
+frames on the wire. Three statements of the form "for ALL instants":
+
+* at most one order is sent for one intent, however often it is retried;
+* an answer that says "nothing was sent" is true;
+* a later exit is not deferred behind a send that never left the process -
+  which today's contract does not promise (UNSURE-02, owner decision 21).
+"""
+import asyncio
+
+import pytest
+
+from reconnect_harness import CLIENT_ID, LinkWorld, stock
+
+AAPL = stock(265598, 'AAPL')                                    # long 100, USD
+BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')     # short 40, AUD
+MARKET = {'order_type': 'MARKET'}
+EXITS = [pytest.param(AAPL, 'SELL', 100, id='sell the long'),
+         pytest.param(BHP, 'BUY', 40, id='cover the short')]
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    world = LinkWorld(tmp_path, monkeypatch, order_path=True)
+    world.hold(AAPL, 100.0, 150.25)
+    world.hold(BHP, -40.0, 45.5)
+    world.gateway.acknowledge_orders = True
+    world.start()
+    yield world
+    world.close()
+
+
+def _exit(world, contract, action, quantity, intent):
+    return world.run(world.trader.place_expressive_order(contract, action, quantity, MARKET,
+                                                         client_intent_id=intent))
+
+
+def _sent(world, intent=None):
+    """(connection index, order id) of every order frame the gateway received
+    (for one intent, when given)."""
+    return [(session.index, frame['orderId'])
+            for session in world.gateway.sessions for frame in session.asked('placeOrder')
+            if intent is None or frame['orderRef'].endswith(f'|mmr:{intent}')]
+
+
+def _journal(world, intent):
+    row = world.trader.server_order_journal().get(intent)
+    return row['status'], [order['orderId'] for order in row['orders']]
+
+
+def _reserved(world, contract, action) -> float:
+    return world.run(world.trader.unobserved_reduction_quantity(contract, action))
+
+
+# ------------------------------------------------- 1. the socket is already down at id allocation
+
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_socket_already_down_the_exit_is_refused_with_nothing_reserved_and_nothing_sent(
+        world, contract, action, quantity):
+    world.gateway.connects.extend(['refuse'] * 3)
+    world.drop()
+    world.settle()
+
+    refused = _exit(world, contract, action, quantity, 'exit-while-down')
+
+    assert not refused.is_success()
+    assert refused.not_submitted is True, 'this answer can say so: no order id was even allocated'
+    assert _journal(world, 'exit-while-down') == ('REJECTED', [])
+    assert _sent(world) == [] and _reserved(world, contract, action) == 0.0
+
+    # the link comes back
+    world.reconnected()
+    assert world.set_up()
+    again = _exit(world, contract, action, quantity, 'exit-while-down')
+    assert not again.is_success() and again.error == refused.error, 'a REJECTED intent replays its refusal'
+    assert _sent(world) == [], 'the refused intent was sent after all'
+    assert _journal(world, 'exit-while-down') == ('REJECTED', [])
+    fresh = _exit(world, contract, action, quantity, 'exit-after-the-outage')
+    assert fresh.is_success()
+    assert [connection for connection, _ in _sent(world, 'exit-after-the-outage')] == [1]
+    assert len(_sent(world)) == 1
+
+
+def test_today_a_replayed_refusal_no_longer_says_that_nothing_was_sent(world):
+    """Pinned by name, not endorsed. The first answer carries not_submitted;
+    the same stored refusal replayed for the same intent id does not
+    (trading_runtime.py:2327-2329), although the journal row still shows no
+    order was ever reserved."""
+    world.gateway.connects.append('refuse')
+    world.drop()
+    world.settle()
+    first = _exit(world, AAPL, 'SELL', 100, 'exit-while-down')
+    replayed = _exit(world, AAPL, 'SELL', 100, 'exit-while-down')
+    assert (first.not_submitted, replayed.not_submitted) == (True, False)
+    assert _journal(world, 'exit-while-down') == ('REJECTED', []) and _sent(world) == []
+
+
+# ------------------------------------------- 2. it closes between the reservation and the send
+
+def _cut_after_the_reservation(world, contract, action, quantity, intent, close):
+    trader = world.trader
+    real = trader.reserve_broker_order
+
+    async def reserve_then_the_socket_closes(order, is_exit=False, contract=None):
+        await real(order, is_exit=is_exit, contract=contract)
+        close()
+
+    trader.reserve_broker_order = reserve_then_the_socket_closes
+    try:
+        return _exit(world, contract, action, quantity, intent)
+    finally:
+        trader.reserve_broker_order = real
+
+
+CLOSERS = [pytest.param('the gateway closes it', id='peer close'),
+           pytest.param('reconnect() closes it', id='forced reconnect')]
+
+
+def _closer(world, how):
+    return world.drop if how == 'the gateway closes it' else world.trader.reconnect
+
+
+@pytest.mark.parametrize('how', CLOSERS)
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_UNSURE_02_an_exit_cut_between_reservation_and_send_holds_its_shares_until_an_operator_settles(
+        world, contract, action, quantity, how):
+    """Today's documented contract, pinned by name (docs/STRATEGY_EXECUTION_
+    CONTRACT.md, 'Operator release of a deferred state'): an unconfirmed send
+    keeps its capacity, and a claim older than the current session's replay is
+    never released by absence. A send cut by the reconnect always predates the
+    next replay - so the next exit of those shares waits for an operator,
+    although no frame ever left the process."""
+    cut = _cut_after_the_reservation(world, contract, action, quantity, 'exit-cut', _closer(world, how))
+
+    assert not cut.is_success()
+    assert 'UNKNOWN' in cut.error and 'did not return a receipt: Not connected' in cut.error
+    status, order_ids = _journal(world, 'exit-cut')
+    assert status == 'UNKNOWN' and len(order_ids) == 1
+    assert _sent(world) == [], 'nothing left the process'
+    assert world.ib.trades() == []                          # ib_async records a Trade only after its send
+
+    world.reconnected()
+    assert world.set_up()
+    assert _reserved(world, contract, action) == quantity
+    # the same intent is never sent twice, and a new one for the same shares is deferred
+    assert not _exit(world, contract, action, quantity, 'exit-cut').is_success()
+    world.advance(300)                                      # well past the phantom rule's 30 s grace
+    later = _exit(world, contract, action, quantity, 'exit-next-bar')
+    assert not later.is_success() and later.error.startswith('DEFERRED:')
+    assert later.not_submitted is True
+    assert f'exit-cut/{CLIENT_ID}/{order_ids[0]}' in later.error and 'mmr reservations' in later.error
+    assert _sent(world) == []
+
+    # the documented way out
+    settled = world.run(world.trader.settle_order_reservation(
+        'exit-cut', CLIENT_ID, order_ids[0], 'the send raised Not connected: nothing reached IB'))
+    assert settled['settled'] is True
+    after = _exit(world, contract, action, quantity, 'exit-after-settle')
+    assert after.is_success()
+    assert [connection for connection, _ in _sent(world)] == [1], 'exactly one order, on the live connection'
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'decision needed: 21 (UNSURE-02) - ib_async 3 sends before it records the Trade, so a synchronous '
+    '"Not connected" from placeOrder proves nothing left the process; today the answer is UNKNOWN and '
+    'never says so.'))
+def test_an_exit_whose_send_was_refused_by_a_closed_socket_is_told_nothing_was_sent(world):
+    cut = _cut_after_the_reservation(world, AAPL, 'SELL', 100, 'exit-cut', world.drop)
+    assert _sent(world) == []
+    assert cut.not_submitted is True
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'decision needed: 21 (UNSURE-02) - after a routine reconnect the next exit of the same shares is '
+    'DEFERRED behind a send that never left the process, until an operator runs `mmr reservations settle`.'))
+def test_after_the_reconnect_the_next_exit_is_not_deferred_behind_a_send_that_never_left(world):
+    _cut_after_the_reservation(world, BHP, 'BUY', 40, 'exit-cut', world.drop)
+    world.reconnected()
+    world.advance(300)
+    assert _sent(world) == []
+    later = _exit(world, BHP, 'BUY', 40, 'exit-next-bar')
+    assert later.is_success(), later.error
+
+
+# --------------------------------------------- 3. it closes while the order is on its way
+
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_the_order_leaves_and_the_socket_closes_before_any_answer(world, contract, action, quantity):
+    """The frame reached the gateway; no status ever came back. The reply is
+    success (the order may be working) and the claim stays. After the
+    reconnect the gateway here says nothing about that order - neither open
+    nor completed - and while its fate is unknown neither the same intent nor
+    a new one sends a second order for those shares."""
+    world.gateway.hangup_on['placeOrder'] = 1
+
+    result = _exit(world, contract, action, quantity, 'exit-in-flight')
+
+    assert result.is_success()
+    status, order_ids = _journal(world, 'exit-in-flight')
+    assert status == 'SUBMITTED' and len(order_ids) == 1
+    assert _sent(world) == [(0, order_ids[0])]
+    assert result.obj[0].orderStatus.status == 'Disconnected'       # ib_async's transport marker, not a broker status
+
+    world.reconnected()
+    again = _exit(world, contract, action, quantity, 'exit-in-flight')
+    assert not again.is_success() and 'already claimed' in again.error
+    assert _reserved(world, contract, action) == quantity
+    later = _exit(world, contract, action, quantity, 'exit-next-bar')
+    assert not later.is_success() and later.error.startswith('DEFERRED:')
+    assert _sent(world) == [(0, order_ids[0])], 'a second order was sent for the same shares'
+
+
+# ----------------------------------------------------------- 4. it closes after the order was accepted
+
+def test_the_order_is_accepted_and_then_the_socket_closes(world):
+    """The order is working at the broker when the link goes. The session's
+    own record of it turns 'Disconnected' - a fact about the transport, which
+    must not be read as the order having ended - and until the broker reports
+    on it again its shares stay claimed and its intent stays spent."""
+    result = _exit(world, AAPL, 'SELL', 100, 'exit-accepted')
+    trade = result.obj[0]
+    assert result.is_success() and trade.orderStatus.status == 'Submitted'
+    order_id = trade.order.orderId
+    assert _journal(world, 'exit-accepted') == ('SUBMITTED', [order_id]) and _sent(world) == [(0, order_id)]
+
+    world.drop()
+    world.settle()
+
+    # the session marks it Disconnected; the book still counts it as open, and the
+    # tracker keeps the BROKER's last word
+    assert trade.orderStatus.status == 'Disconnected'
+    assert world.trader.book.get_open_order_count() == 1
+    assert world.trader.order_tracker.latest_status(order_id, trade=trade) == 'Submitted'
+
+    world.reconnected()
+    assert not _exit(world, AAPL, 'SELL', 100, 'exit-accepted').is_success()
+    assert _reserved(world, AAPL, 'SELL') == 100
+    assert _sent(world) == [(0, order_id)]
+
+
+# ------------------------------------------------- 5. it closes after a cancel, before its answer
+
+def test_the_socket_closes_after_the_exits_own_stop_was_asked_to_cancel(world):
+    """The exit must first retire the working stop that reserves the same
+    shares. The cancel goes out, the socket closes before it is confirmed:
+    the exit itself is never sent, and its answer says so."""
+    stop = world.run(world.trader.place_standalone_order(
+        AAPL, 'SELL', 100, 'STP', aux_price=138.25, client_intent_id='protective-stop'))
+    assert stop.is_success()
+    (_, stop_id), = _sent(world)
+    world.gateway.hangup_on['cancelOrder'] = 1
+
+    result = _exit(world, AAPL, 'SELL', 100, 'exit-after-cancel')
+
+    assert not result.is_success()
+    assert result.error == 'UNKNOWN: competing reduction cancellation not confirmed'
+    assert result.not_submitted is True
+    assert _journal(world, 'exit-after-cancel') == ('RETRYABLE', [])
+    assert world.gateway.sessions[0].asked('cancelOrder') == [stop_id]
+    assert _sent(world) == [(0, stop_id)], 'the exit was sent although its stop was not known to be cancelled'
+
+
+# ----------------------------------------------- the real reconnect beside a placement that is held
+
+def _park(world, where):
+    """Hold the next placement at a named point. Returns (parked, release)."""
+    trader = world.trader
+    parked, release = asyncio.Event(), asyncio.Event()
+    if where == 'between the reservation and the send':
+        real = trader.reserve_broker_order
+
+        async def held(order, is_exit=False, contract=None):
+            await real(order, is_exit=is_exit, contract=contract)
+            parked.set()
+            await release.wait()
+
+        trader.reserve_broker_order = held
+    else:                                                   # 'before an order id is allocated'
+        real = trader.unobserved_reduction_quantity
+
+        async def held(contract, action):
+            parked.set()
+            await release.wait()
+            return await real(contract, action)
+
+        trader.unobserved_reduction_quantity = held
+    return parked, release
+
+
+PARKED_AT = ['before an order id is allocated', 'between the reservation and the send']
+
+
+@pytest.mark.parametrize('where', PARKED_AT)
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_a_placement_held_across_a_whole_reconnect_sends_one_order_on_the_new_connection(
+        world, where, contract, action, quantity):
+    """The reconnect does not wait for the order lock: it closes the socket,
+    reconnects and re-subscribes while the placement holds the lock. When the
+    placement goes on, its one order goes out on the live connection - never
+    on the dead IB object, never twice."""
+    trader, gateway = world.trader, world.gateway
+    old_ib = world.ib
+    parked, release = _park(world, where)
+    placement = world.loop.create_task(
+        trader.place_expressive_order(contract, action, quantity, MARKET, client_intent_id='exit-held'))
+    world.run(parked.wait())
+    assert trader._order_lock.locked()
+
+    trader.reconnect()                                      # what a 1101 or a silent link does
+    world.reconnected()
+
+    assert world.set_up() and world.ib is not old_ib, 'the reconnect waited for the placement'
+    assert trader._order_lock.locked() and not placement.done()
+    assert _sent(world) == []
+    release.set()
+    result = world.run(placement)
+
+    assert result.is_success(), result.error
+    status, order_ids = _journal(world, 'exit-held')
+    assert status == 'SUBMITTED' and len(order_ids) == 1
+    assert _sent(world) == [(1, order_ids[0])], 'one order, on the new connection'
+    assert gateway.sessions[0].asked('placeOrder') == []
+    assert old_ib.trades() == [] and [t.order.orderId for t in world.ib.trades()] == order_ids
+    # and the intent stays spent
+    assert not _exit(world, contract, action, quantity, 'exit-held').is_success()
+    assert len(_sent(world)) == 1
+
+
+@pytest.mark.parametrize('where, reply, journal', [
+    ('before an order id is allocated', 'refused, nothing sent', ('REJECTED', 0)),
+    ('between the reservation and the send', 'UNKNOWN', ('UNKNOWN', 1)),
+])
+def test_a_placement_that_goes_on_while_the_socket_is_still_down_sends_nothing(world, where, reply, journal):
+    trader = world.trader
+    parked, release = _park(world, where)
+    placement = world.loop.create_task(
+        trader.place_expressive_order(AAPL, 'SELL', 100, MARKET, client_intent_id='exit-held'))
+    world.run(parked.wait())
+    world.gateway.connects.extend(['refuse'] * 3)
+
+    trader.reconnect()
+    world.settle()
+    assert world.reconnecting() and not world.ib.isConnected()
+    release.set()
+    result = world.run(placement)
+
+    assert not result.is_success()
+    assert result.not_submitted is (reply == 'refused, nothing sent')
+    assert ('UNKNOWN' in result.error) is (reply == 'UNKNOWN')
+    status, order_ids = _journal(world, 'exit-held')
+    assert (status, len(order_ids)) == journal
+    assert _sent(world) == []
+    world.reconnected()
+    assert world.set_up() and _sent(world) == []
+
+
+def test_today_an_order_reserved_before_the_reconnect_goes_out_under_its_old_id(world):
+    """Pinned by name, not endorsed. The id was allocated on the OLD
+    connection's counter; the order is sent with it on the new connection,
+    whose own counter is only raised above the journal's highest id when the
+    NEXT order id is allocated (``_floor_order_ids``). ib_async draws request
+    ids and order ids from that one counter - here the next request id the new
+    connection would hand out equals the order id just used."""
+    trader = world.trader
+    parked, release = _park(world, 'between the reservation and the send')
+    placement = world.loop.create_task(
+        trader.place_expressive_order(AAPL, 'SELL', 100, MARKET, client_intent_id='exit-held'))
+    world.run(parked.wait())
+    trader.reconnect()
+    world.reconnected()
+    release.set()
+    assert world.run(placement).is_success()
+    (connection, order_id), = _sent(world)
+    assert connection == 1
+    assert world.ib.client._reqIdSeq == order_id            # the next id ib_async allocates on this connection
+    # the floor is applied when the next ORDER is allocated, and then ids move past it
+    assert _exit(world, BHP, 'BUY', 40, 'cover').is_success()
+    assert _sent(world, 'cover') == [(1, order_id + 1)]
