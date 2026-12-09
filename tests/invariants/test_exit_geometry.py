@@ -1,0 +1,721 @@
+"""No exit leg that fires on arrival; no exit refused for its legs.
+
+THE HARM. A protective stop at or beyond the entry price is not protection:
+it triggers the moment the entry fills and sells (or covers) at market. A
+take-profit at or inside the entry is the same thing in limit form. Both were
+accepted until 2026-11-14 (`propose F BUY --limit 5 --stop-loss 50`,
+`--bracket 3 20` on a BUY @ 5, found live on paper): the spec checked that
+each price was finite and positive, never how the prices relate to each other
+or to the direction of the trade.
+
+THE OTHER HARM. The same rule applied to an order that CLOSES a position
+refuses an exit over legs that are never placed (a closing entry has its legs
+dropped). An exit is never refused.
+
+WHAT IS PINNED
+
+  A. ``exit_geometry_errors`` (pure). For ALL sides, entry types and prices:
+     accepted implies a stop strictly on the losing side of the entry, a target
+     strictly on the winning side, a bracket that is not inverted, a trail
+     that can trigger - boundaries included: AT the entry is wrong. And the
+     converse, because "unknown is never treated as wrong": a refusal implies
+     one of those. A LIMIT entry is judged against its limit (a buy limit
+     fills at or below it); a MARKET entry against a quote when there is one.
+  B. ``ExecutionSpec.validate`` (pure). Each structural rule, at its boundary,
+     and exhaustively over a finite abstraction of the fields.
+  C. Where the rule is ENFORCED: at ``propose`` (nothing is stored) and again
+     server-side in ``place_expressive_order`` (nothing is sent) for an
+     OPENING entry; never for a closing one, at either place.
+
+Until 2026-12-10 section A had eight examples (every ``>=`` could be made
+strict, and the SELL inverted-bracket and trailing-amount rules deleted),
+five of the structural rules were executed by no test, and nothing in C was
+tested at all: the server refusal could be removed, or applied to exits, and
+the propose gate disabled or inverted, with the suite green (register gap G46;
+S04 'no_geometry' / 'geometry_on_exits' / 'geo_boundaries', S09 P1-P13,
+S17-S19).
+
+The server judges a MARKET entry's legs against nothing, although it fetches
+the price moments later: BUG-44, stated at the end as a strict xfail.
+"""
+import asyncio
+import itertools
+import math
+import tempfile
+from pathlib import Path
+
+import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
+
+from staged_broker import audit, staged_stack
+from trader.sdk import MMR
+from trader.trading.proposal import ExecutionSpec, exit_geometry_errors
+
+BUG_44 = ("BUG-44: the server never judges a MARKET entry's exit legs against the market, although it "
+          'fetches the live price moments later for the concentration check')
+
+_SETTINGS = settings(max_examples=300, deadline=None)
+_PRICES = st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False)
+_SIDES = st.sampled_from(['BUY', 'SELL'])
+
+
+def _errors(action, order_type='LIMIT', limit=None, exit_type='NONE', target=None, stop=None,
+            trail_percent=None, trail_amount=None, reference=None):
+    return exit_geometry_errors(action, order_type, limit, exit_type, take_profit_price=target,
+                                stop_loss_price=stop, trailing_stop_percent=trail_percent,
+                                trailing_stop_amount=trail_amount, reference_price=reference)
+
+
+# ===========================================================================
+# A. The geometry kernel
+# ===========================================================================
+
+# ---- the stop --------------------------------------------------------------
+
+@_SETTINGS
+@given(side=_SIDES, exit_type=st.sampled_from(['STOP_LOSS', 'BRACKET']), entry=_PRICES, stop=_PRICES,
+       limit_entry=st.booleans())
+def test_an_accepted_stop_is_strictly_on_the_losing_side_of_the_entry(side, exit_type, entry, stop, limit_entry):
+    """Whichever way the entry price is known - the limit of a LIMIT entry, or a quote for a
+    MARKET one - a stop at or through it is refused, and one strictly short of it is not
+    refused on that account."""
+    known = dict(order_type='LIMIT', limit=entry) if limit_entry else dict(order_type='MARKET', reference=entry)
+    errors = _errors(side, exit_type=exit_type, stop=stop, **known)
+    fires_on_fill = stop >= entry if side == 'BUY' else stop <= entry
+    assert bool(errors) == fires_on_fill
+    if fires_on_fill:
+        assert any('stop_loss_price' in reason for reason in errors)
+
+
+@_SETTINGS
+@given(side=_SIDES, exit_type=st.sampled_from(['STOP_LOSS', 'BRACKET']), entry=_PRICES)
+def test_a_stop_exactly_at_the_entry_is_refused_and_one_float_short_of_it_is_not(side, exit_type, entry):
+    short_of = math.nextafter(entry, 0.0 if side == 'BUY' else math.inf)
+    for known in (dict(order_type='LIMIT', limit=entry), dict(order_type='MARKET', reference=entry)):
+        assert _errors(side, exit_type=exit_type, stop=entry, **known)
+        if short_of > 0:
+            assert not _errors(side, exit_type=exit_type, stop=short_of, **known)
+
+
+# ---- the take-profit -------------------------------------------------------
+
+@_SETTINGS
+@given(side=_SIDES, entry=_PRICES, target=_PRICES, limit_entry=st.booleans())
+def test_an_accepted_target_is_strictly_on_the_winning_side_of_the_entry(side, entry, target, limit_entry):
+    known = dict(order_type='LIMIT', limit=entry) if limit_entry else dict(order_type='MARKET', reference=entry)
+    errors = _errors(side, exit_type='BRACKET', target=target, **known)       # no stop given: only the target is judged
+    exits_at_no_profit = target <= entry if side == 'BUY' else target >= entry
+    assert bool(errors) == exits_at_no_profit
+    if exits_at_no_profit:
+        assert any('take_profit_price' in reason for reason in errors)
+
+
+# ---- the bracket as a whole --------------------------------------------------
+
+@_SETTINGS
+@given(side=_SIDES, stop=_PRICES, target=_PRICES)
+def test_an_inverted_bracket_is_refused_even_when_no_entry_price_is_known(side, stop, target):
+    """A MARKET entry with no quote has no price of its own - but a bracket whose stop is at
+    or beyond its target is wrong at every price."""
+    errors = _errors(side, order_type='MARKET', exit_type='BRACKET', stop=stop, target=target)
+    inverted = stop >= target if side == 'BUY' else stop <= target
+    assert bool(errors) == inverted
+    if inverted:
+        assert any('bracket is inverted' in reason for reason in errors)
+
+
+@_SETTINGS
+@given(side=_SIDES, entry=_PRICES, stop=_PRICES, target=_PRICES, limit_entry=st.booleans())
+def test_an_accepted_bracket_straddles_the_entry(side, entry, stop, target, limit_entry):
+    known = dict(order_type='LIMIT', limit=entry) if limit_entry else dict(order_type='MARKET', reference=entry)
+    errors = _errors(side, exit_type='BRACKET', stop=stop, target=target, **known)
+    straddles = stop < entry < target if side == 'BUY' else target < entry < stop
+    assert (not errors) == straddles
+
+
+# ---- trailing stops ----------------------------------------------------------
+
+@_SETTINGS
+@given(side=_SIDES, entry=_PRICES, percent=st.floats(min_value=0.01, max_value=1e4, allow_nan=False))
+def test_a_trailing_percent_is_accepted_exactly_when_it_is_below_one_hundred(side, entry, percent):
+    errors = _errors(side, limit=entry, exit_type='TRAILING_STOP', trail_percent=percent)
+    assert bool(errors) == (percent >= 100)
+    assert not _errors(side, limit=entry, exit_type='TRAILING_STOP', trail_percent=math.nextafter(100.0, 0.0))
+    assert _errors(side, limit=entry, exit_type='TRAILING_STOP', trail_percent=100.0)
+
+
+@_SETTINGS
+@given(entry=_PRICES, amount=_PRICES, limit_entry=st.booleans())
+def test_a_trailing_amount_that_puts_a_long_stop_at_or_below_zero_is_refused(entry, amount, limit_entry):
+    known = dict(order_type='LIMIT', limit=entry) if limit_entry else dict(order_type='MARKET', reference=entry)
+    long_errors = _errors('BUY', exit_type='TRAILING_STOP', trail_amount=amount, **known)
+    assert bool(long_errors) == (amount >= entry)
+    if long_errors:
+        assert any('trailing_stop_amount' in reason for reason in long_errors)
+    # a short's trailing stop sits ABOVE the entry: no amount puts it through zero
+    assert not _errors('SELL', exit_type='TRAILING_STOP', trail_amount=amount, **known)
+
+
+# ---- which price the legs are judged against ---------------------------------
+
+@_SETTINGS
+@given(side=_SIDES, limit=_PRICES, quote=_PRICES, stop=_PRICES)
+def test_a_limit_entry_is_judged_against_its_limit_whatever_the_quote_says(side, limit, quote, stop):
+    """A buy limit fills at or BELOW its price, so a stop on the wrong side of the limit is on
+    the wrong side of every possible fill - and a quote elsewhere neither rescues nor condemns it."""
+    with_quote = _errors(side, order_type='LIMIT', limit=limit, exit_type='STOP_LOSS', stop=stop, reference=quote)
+    without = _errors(side, order_type='LIMIT', limit=limit, exit_type='STOP_LOSS', stop=stop)
+    assert bool(with_quote) == bool(without)
+
+
+@_SETTINGS
+@given(side=_SIDES, stop=_PRICES, target=_PRICES, percent=st.floats(min_value=0.01, max_value=99.99),
+       amount=_PRICES, junk=st.sampled_from([None, 0, -1.0, float('nan'), float('inf'), True, '10']))
+def test_unknown_is_never_treated_as_wrong(side, stop, target, percent, amount, junk):
+    """No limit, no usable quote: a lone stop, a lone target and a trailing stop cannot be
+    judged and are not refused. (Only the bracket's own ordering can be - above.)"""
+    unknown = dict(order_type='MARKET', limit=junk, reference=junk)
+    assert not _errors(side, exit_type='STOP_LOSS', stop=stop, **unknown)
+    assert not _errors(side, exit_type='BRACKET', target=target, **unknown)
+    assert not _errors(side, exit_type='BRACKET', stop=stop, **unknown)
+    assert not _errors(side, exit_type='TRAILING_STOP', trail_percent=percent, **unknown)
+    assert not _errors(side, exit_type='TRAILING_STOP', trail_amount=amount, **unknown)
+    # a MARKET entry's stray limit_price is not an entry price either
+    assert not _errors(side, order_type='MARKET', limit=0.01 if side == 'BUY' else 1e9,
+                       exit_type='STOP_LOSS', stop=stop)
+
+
+@_SETTINGS
+@given(action=st.sampled_from(['BUY', 'SELL', 'HOLD', '', None, ' BUY']),
+       exit_type=st.sampled_from(['NONE', '', None]),
+       limit=st.one_of(st.none(), _PRICES), stop=st.one_of(st.none(), _PRICES),
+       target=st.one_of(st.none(), _PRICES), quote=st.one_of(st.none(), _PRICES))
+def test_an_order_with_no_exit_legs_has_nothing_to_refuse(action, exit_type, limit, stop, target, quote):
+    assert _errors(action, limit=limit, exit_type=exit_type, stop=stop, target=target, trail_percent=500.0,
+                   trail_amount=1e9, reference=quote) == []
+
+
+@pytest.mark.parametrize('action', ['HOLD', '', None, ' BUY', 'BUYSELL'])
+def test_a_side_that_is_not_buy_or_sell_is_not_judged_here(action):
+    """The side is refused elsewhere (structurally, before any broker interaction); this
+    function answers only about legs, and has no direction to judge them in."""
+    assert _errors(action, limit=10.0, exit_type='BRACKET', stop=50.0, target=1.0) == []
+
+
+def test_the_side_is_read_case_insensitively():
+    assert _errors('buy', limit=10.0, exit_type='STOP_LOSS', stop=50.0)
+    assert _errors('Sell', limit=10.0, exit_type='STOP_LOSS', stop=5.0)
+
+
+# ---- the pinned counterexamples ------------------------------------------------
+
+@pytest.mark.parametrize('label, arguments', [
+    ('the 2026-11-14 defect: BUY @ 5 with a stop at 50',
+     dict(action='BUY', limit=5.0, exit_type='STOP_LOSS', stop=50.0)),
+    ('the 2026-11-14 defect: --bracket 3 20 on a BUY @ 5 (target 3 is below the entry)',
+     dict(action='BUY', limit=5.0, exit_type='BRACKET', target=3.0, stop=20.0)),
+    ('P1 BUY stop exactly AT the entry', dict(action='BUY', limit=10.0, exit_type='STOP_LOSS', stop=10.0)),
+    ('P2 SELL stop exactly AT the entry', dict(action='SELL', limit=10.0, exit_type='STOP_LOSS', stop=10.0)),
+    ('P3 BUY target exactly AT the entry',
+     dict(action='BUY', limit=10.0, exit_type='BRACKET', target=10.0, stop=5.0)),
+    ('P4 SELL target exactly AT the entry',
+     dict(action='SELL', limit=10.0, exit_type='BRACKET', target=10.0, stop=15.0)),
+    ('P5 a trail of exactly 100%', dict(action='BUY', limit=10.0, exit_type='TRAILING_STOP', trail_percent=100)),
+    ('P6 a trailing amount equal to the entry',
+     dict(action='BUY', limit=10.0, exit_type='TRAILING_STOP', trail_amount=10.0)),
+    ('BUY bracket with stop == target and no entry price',
+     dict(action='BUY', order_type='MARKET', exit_type='BRACKET', target=9.0, stop=9.0)),
+    ('SELL bracket with stop == target and no entry price',
+     dict(action='SELL', order_type='MARKET', exit_type='BRACKET', target=9.0, stop=9.0)),
+    ('SELL inverted bracket and no entry price (target above the stop)',
+     dict(action='SELL', order_type='MARKET', exit_type='BRACKET', target=12.0, stop=8.0)),
+    ('a MARKET entry judged against the quote',
+     dict(action='BUY', order_type='MARKET', exit_type='STOP_LOSS', stop=150.0, reference=100.0)),
+], ids=lambda value: value if isinstance(value, str) else '')
+def test_each_of_these_is_refused(label, arguments):
+    assert _errors(**arguments), label
+
+
+@pytest.mark.parametrize('arguments', [
+    dict(action='BUY', limit=10.0, exit_type='BRACKET', target=12.5, stop=8.25),
+    dict(action='SELL', limit=10.0, exit_type='BRACKET', target=7.5, stop=11.75),
+    dict(action='BUY', order_type='MARKET', exit_type='BRACKET', target=12.5, stop=8.25, reference=10.0),
+    dict(action='BUY', limit=10.0, exit_type='TRAILING_STOP', trail_amount=9.99),
+    dict(action='SELL', limit=10.0, exit_type='TRAILING_STOP', trail_amount=500.0),
+    dict(action='BUY', limit=10.0, exit_type='TRAILING_STOP', trail_percent=99.9),
+])
+def test_each_of_these_is_accepted(arguments):
+    assert _errors(**arguments) == []
+
+
+# ---- every combination of a small lattice --------------------------------------
+
+_LATTICE = [None, 8.0, 10.0, 12.0]
+
+
+def _wrong_legs(action, order_type, limit, exit_type, target, stop, trail_percent, trail_amount, reference):
+    """The spec's own statement of which legs are wrong, over the lattice (plain numbers only)."""
+    side = (action or '').upper()
+    if side not in ('BUY', 'SELL') or exit_type in (None, '', 'NONE'):
+        return set()
+    long_entry = side == 'BUY'
+    entry = limit if (order_type == 'LIMIT' and limit is not None) else reference
+    wrong = set()
+    if exit_type in ('BRACKET', 'STOP_LOSS') and stop is not None and entry is not None:
+        if (stop >= entry) if long_entry else (stop <= entry):
+            wrong.add('stop')
+    if exit_type == 'BRACKET' and target is not None and entry is not None:
+        if (target <= entry) if long_entry else (target >= entry):
+            wrong.add('target')
+    if exit_type == 'BRACKET' and stop is not None and target is not None:
+        if (stop >= target) if long_entry else (stop <= target):
+            wrong.add('inverted')
+    if exit_type == 'TRAILING_STOP':
+        if trail_percent is not None and trail_percent >= 100:
+            wrong.add('trail percent')
+        if long_entry and entry is not None and trail_amount is not None and trail_amount >= entry:
+            wrong.add('trail amount')
+    return wrong
+
+
+def _lattice_cases():
+    for action, order_type in itertools.product(['BUY', 'SELL', 'sell', 'HOLD'], ['MARKET', 'LIMIT']):
+        # legs priced against the entry. The trailing fields are decoys: they must be ignored.
+        for exit_type in ('BRACKET', 'STOP_LOSS', 'NONE', ''):
+            for limit, reference, stop, target in itertools.product(_LATTICE, repeat=4):
+                yield action, order_type, limit, exit_type, target, stop, 150.0, 12.0, reference
+        # trailing stops. Here the stop and the target are the decoys.
+        for limit, reference, percent, amount in itertools.product(
+                _LATTICE, _LATTICE, [None, 50.0, 100.0, 150.0], _LATTICE):
+            yield action, order_type, limit, 'TRAILING_STOP', 12.0, 8.0, percent, amount, reference
+
+
+def test_every_ordering_of_the_prices_agrees_with_the_rule_as_written():
+    """The kernel only ever asks which of two prices is the larger. Three levels and "not
+    given", assigned in every way to the limit, the quote, the stop and the target, are
+    therefore EVERY case there is: each weak ordering of the entry, the stop and the target
+    (ties included), with each of them present or absent, for every side, spelling, entry
+    type and exit type - 10,240 calls. Accepted exactly when no leg is on the wrong side."""
+    checked = refused = 0
+    for case in _lattice_cases():
+        action, order_type, limit, exit_type, target, stop, trail_percent, trail_amount, reference = case
+        errors = exit_geometry_errors(
+            action, order_type, limit, exit_type, take_profit_price=target, stop_loss_price=stop,
+            trailing_stop_percent=trail_percent, trailing_stop_amount=trail_amount, reference_price=reference)
+        wrong = _wrong_legs(*case)
+        assert bool(errors) == bool(wrong), (case, errors, wrong)
+        if wrong & {'stop'}:
+            assert any('stop_loss_price' in reason for reason in errors), (case, errors)
+        if wrong & {'target'}:
+            assert any('take_profit_price' in reason for reason in errors), (case, errors)
+        checked += 1
+        refused += bool(errors)
+    assert checked == 4 * 2 * (4 * 4 ** 4 + 4 * 4 * 4 * 4) and 0 < refused < checked
+
+
+# ===========================================================================
+# B. ExecutionSpec.validate: the structural rules
+# ===========================================================================
+
+ORDER_TYPES = ('MARKET', 'LIMIT')
+EXIT_TYPES = ('NONE', 'BRACKET', 'STOP_LOSS', 'TRAILING_STOP')
+TIFS = ('DAY', 'GTC', 'IOC', 'FOK', 'GTD', 'OPG')
+PRICE_FIELDS = ('limit_price', 'take_profit_price', 'stop_loss_price', 'trailing_stop_percent',
+                'trailing_stop_amount')
+NOT_A_PRICE = (0, 0.0, -1, -0.01, float('nan'), float('inf'), float('-inf'), True, False, '10', [10.0])
+
+VALID = {
+    'a market order': ExecutionSpec(),
+    'a limit order': ExecutionSpec(order_type='LIMIT', limit_price=10.0),
+    'a bracket': ExecutionSpec(order_type='LIMIT', limit_price=10.0, exit_type='BRACKET',
+                               take_profit_price=12.5, stop_loss_price=8.25),
+    'a market bracket': ExecutionSpec(exit_type='BRACKET', take_profit_price=12.5, stop_loss_price=8.25),
+    'a stop-loss': ExecutionSpec(exit_type='STOP_LOSS', stop_loss_price=8.25),
+    'a trailing percent': ExecutionSpec(order_type='LIMIT', limit_price=10.0, exit_type='TRAILING_STOP',
+                                        trailing_stop_percent=5.5),
+    'a trailing amount': ExecutionSpec(order_type='LIMIT', limit_price=10.0, exit_type='TRAILING_STOP',
+                                       trailing_stop_amount=0.75),
+    'good till a date': ExecutionSpec(order_type='LIMIT', limit_price=10.0, tif='GTD',
+                                      good_till_date='20261218 16:00:00 US/Eastern'),
+}
+
+
+@pytest.mark.parametrize('label', list(VALID))
+def test_each_documented_shape_is_valid(label):
+    assert VALID[label].validate() == []
+
+
+@pytest.mark.parametrize('tif', TIFS)
+def test_every_documented_time_in_force_is_accepted(tif):
+    spec = ExecutionSpec(tif=tif, good_till_date='20261218 16:00:00 US/Eastern' if tif == 'GTD' else None)
+    assert spec.validate() == []
+
+
+def _one_reason_naming(errors, word):
+    return len(errors) == 1 and word in errors[0]
+
+
+@pytest.mark.parametrize('label, change, names', [
+    ('P7 an unknown time in force', dict(tif='WHENEVER'), 'time in force'),
+    ('P7 a lowercase time in force', dict(tif='gtc'), 'time in force'),
+    ('P7 an empty time in force', dict(tif=''), 'time in force'),
+    ('P10 GTD without a date', dict(tif='GTD'), 'good_till_date'),
+    ('P10 GTD with an empty date', dict(tif='GTD', good_till_date=''), 'good_till_date'),
+    ('P11 an unknown order type', dict(order_type='STOP'), 'order_type'),
+    ('P11 a lowercase order type', dict(order_type='market'), 'order_type'),
+    ('P12 an unknown exit type', dict(exit_type='OCO'), 'exit_type'),
+    ('P13 outside_rth that is not a boolean', dict(outside_rth='yes'), 'outside_rth'),
+    ('P13 outside_rth that is 1', dict(outside_rth=1), 'outside_rth'),
+    ('allow_overnight that is not a boolean', dict(allow_overnight='true'), 'allow_overnight'),
+    ('P16 LIMIT without a price', dict(order_type='LIMIT'), 'limit_price'),
+    ('BRACKET without a stop', dict(exit_type='BRACKET', take_profit_price=12.5), 'stop_loss_price'),
+    ('BRACKET without a target', dict(exit_type='BRACKET', stop_loss_price=8.25), 'take_profit_price'),
+    ('STOP_LOSS without a stop', dict(exit_type='STOP_LOSS'), 'stop_loss_price'),
+    ('TRAILING_STOP without a distance',
+     dict(order_type='LIMIT', limit_price=10.0, exit_type='TRAILING_STOP'), 'trailing_stop_percent'),
+    ('TRAILING_STOP on a MARKET parent',
+     dict(exit_type='TRAILING_STOP', trailing_stop_percent=5.5), 'MARKET'),
+    ('P9 both trailing distances',
+     dict(order_type='LIMIT', limit_price=10.0, exit_type='TRAILING_STOP', trailing_stop_percent=5.5,
+          trailing_stop_amount=0.75), 'one trailing'),
+], ids=lambda value: value if isinstance(value, str) and ' ' in value else '')
+def test_each_structural_rule_refuses_alone(label, change, names):
+    """One thing wrong with an otherwise valid spec: exactly one reason, naming the field."""
+    errors = ExecutionSpec(**change).validate()
+    assert _one_reason_naming(errors, names), (label, errors)
+
+
+@pytest.mark.parametrize('field', PRICE_FIELDS)
+@pytest.mark.parametrize('value', NOT_A_PRICE, ids=repr)
+def test_every_price_field_must_be_a_finite_positive_number_when_given(field, value):
+    """P8. NaN compares false with everything, True is an int, '10' is a string: each of
+    them would reach the broker as a price."""
+    base = dict(order_type='LIMIT', limit_price=10.0)
+    errors = ExecutionSpec(**{**base, field: value}).validate()
+    assert any(field in reason and 'finite and positive' in reason for reason in errors), (field, value, errors)
+    # and no geometry is computed on a spec that is not even structurally valid
+    assert ExecutionSpec(**{**base, field: value}).validate(action='BUY') == errors
+
+
+def _structural_faults(order_type, exit_type, tif, date, outside_rth, allow_overnight, prices):
+    """The spec's own count of the rules a combination breaks (one reason per broken rule)."""
+    limit, target, stop, percent, amount = prices
+    faults = 0
+    faults += order_type not in ORDER_TYPES
+    faults += exit_type not in EXIT_TYPES
+    faults += tif not in TIFS
+    faults += tif == 'GTD' and not date
+    faults += not isinstance(outside_rth, bool)
+    faults += not isinstance(allow_overnight, bool)
+    faults += sum(1 for value in prices if value == 'bad')
+    faults += percent is not None and amount is not None
+    faults += order_type == 'LIMIT' and limit is None
+    if exit_type == 'BRACKET':
+        faults += target is None
+        faults += stop is None
+    faults += exit_type == 'STOP_LOSS' and stop is None
+    if exit_type == 'TRAILING_STOP':
+        faults += percent is None and amount is None
+        faults += order_type == 'MARKET'
+    return faults
+
+
+def test_every_combination_of_field_classes_breaks_exactly_the_rules_it_breaks():
+    """Exhaustive over a finite abstraction: each enumerated field takes every valid value
+    class and an invalid one; each price is absent, a valid number or not a number. 87,480
+    specs; a spec is valid exactly when it breaks no rule, and it gives one reason per rule."""
+    price_values = {None: None, 'ok': 10.0, 'bad': float('nan')}
+    checked = valid = 0
+    for order_type, exit_type, tif, date, outside_rth, allow_overnight in itertools.product(
+            ('MARKET', 'LIMIT', 'STOP'), EXIT_TYPES + ('OCO',), ('DAY', 'GTD', 'WHENEVER'),
+            (None, '20261218 16:00:00 US/Eastern'), (True, 'yes'), (False, 0)):
+        for prices in itertools.product((None, 'ok', 'bad'), repeat=5):
+            spec = ExecutionSpec(
+                order_type=order_type, exit_type=exit_type, tif=tif, good_till_date=date,
+                outside_rth=outside_rth, allow_overnight=allow_overnight,
+                **{field: price_values[value] for field, value in zip(PRICE_FIELDS, prices)})
+            errors = spec.validate()
+            faults = _structural_faults(order_type, exit_type, tif, date, outside_rth, allow_overnight, prices)
+            assert len(errors) == faults, (spec, errors)
+            checked += 1
+            valid += not errors
+    assert checked == 3 * 5 * 3 * 2 * 2 * 2 * 3 ** 5 and 0 < valid < checked
+
+
+@_SETTINGS
+@given(action=st.sampled_from(['BUY', 'SELL', 'HOLD', None]), quote=st.one_of(st.none(), _PRICES),
+       limit=st.one_of(st.none(), _PRICES), stop=st.one_of(st.none(), _PRICES),
+       target=st.one_of(st.none(), _PRICES),
+       exit_type=st.sampled_from(EXIT_TYPES), order_type=st.sampled_from(ORDER_TYPES))
+def test_with_a_side_the_legs_are_judged_and_only_on_a_structurally_valid_spec(
+        action, quote, limit, stop, target, exit_type, order_type):
+    spec = ExecutionSpec(order_type=order_type, limit_price=limit, exit_type=exit_type,
+                         take_profit_price=target, stop_loss_price=stop)
+    structural = spec.validate()
+    judged = spec.validate(action=action, reference_price=quote)
+    if structural or action is None:
+        assert judged == structural
+    else:
+        assert judged == exit_geometry_errors(
+            action, order_type, limit, exit_type, take_profit_price=target, stop_loss_price=stop,
+            trailing_stop_percent=None, trailing_stop_amount=None, reference_price=quote)
+
+
+# ===========================================================================
+# C. Where the rule is enforced
+# ===========================================================================
+
+OWNER = 'orb_audit'
+
+
+class _Sdk:
+    """A real ``MMR`` with a real proposal store, whose RPC answers the one question ``propose``
+    asks about the book (the positions of the stack next to it) and whose quote is fixed."""
+
+    def __init__(self, stack, directory, quote):
+        outer = self
+
+        class Rpc:
+            is_setup = True
+
+            def rpc(self, return_type=None):
+                class Calls:
+                    def get_positions(self):
+                        return stack.trader.get_positions()
+
+                    def __getattr__(self, name):
+                        raise ConnectionError(f'{name} is not part of this test')
+                return Calls()
+
+        mmr = MMR.__new__(MMR)
+        mmr._client = Rpc()
+        mmr._position_map, mmr._contract_map = {}, {}
+        mmr._container = type('Container', (), {
+            'config_file': str(directory / 'trader.yaml'),
+            'config': staticmethod(lambda: {'duckdb_path': str(directory / 'proposals.duckdb')})})()
+        mmr.snapshot = lambda symbol, **kwargs: dict(outer.quote)
+        self.mmr, self.quote = mmr, quote
+
+    def propose(self, action, spec, quantity=37):
+        return self.mmr.propose('AUDIT', action, quantity=quantity, execution=ExecutionSpec.from_dict(dict(spec)),
+                                metadata={'con_id': audit().conId, 'strategy': OWNER})
+
+    def stored(self):
+        return self.mmr._proposal_store().query(limit=100)
+
+
+@st.composite
+def _wrong_side_limit_spec(draw):
+    """(side, spec) for a LIMIT entry with at least one leg at or through the entry."""
+    side = draw(_SIDES)
+    long_entry = side == 'BUY'
+    limit = draw(st.integers(min_value=500, max_value=2000)) / 100.0
+    off = draw(st.integers(min_value=0, max_value=400)) / 100.0          # 0 = exactly AT the entry
+    far = draw(st.integers(min_value=1, max_value=400)) / 100.0
+    wrong_stop = limit + off if long_entry else max(0.01, limit - off)
+    wrong_target = max(0.01, limit - off) if long_entry else limit + off
+    good_stop = max(0.01, limit - far) if long_entry else limit + far
+    good_target = limit + far if long_entry else max(0.01, limit - far)
+    kind = draw(st.sampled_from(['stop', 'bracket stop', 'bracket target', 'trail percent', 'trail amount']))
+    spec = {'order_type': 'LIMIT', 'limit_price': limit}
+    if kind == 'stop':
+        spec.update(exit_type='STOP_LOSS', stop_loss_price=wrong_stop)
+    elif kind == 'bracket stop':
+        spec.update(exit_type='BRACKET', stop_loss_price=wrong_stop, take_profit_price=good_target)
+    elif kind == 'bracket target':
+        spec.update(exit_type='BRACKET', stop_loss_price=good_stop, take_profit_price=wrong_target)
+    elif kind == 'trail percent':
+        spec.update(exit_type='TRAILING_STOP', trailing_stop_percent=100.0 + off)
+    else:
+        side = 'BUY'                                                        # the amount rule is the long's
+        spec.update(exit_type='TRAILING_STOP', trailing_stop_amount=limit + off)
+    return side, spec
+
+
+async def _place(directory, held, side, quantity, spec):
+    stack = staged_stack(directory, held=held, gate=True)
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), side, quantity, dict(spec), algo_name=OWNER, client_intent_id='geometry')
+        return result, stack.broker, stack.journal('geometry')
+    finally:
+        stack.close()
+
+
+_SERVER = settings(max_examples=80, deadline=None,
+                   suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
+
+
+@_SERVER
+@given(request=_wrong_side_limit_spec(), quantity=st.integers(min_value=1, max_value=200))
+def test_the_server_sends_nothing_for_an_opening_entry_whose_leg_fires_on_arrival(request, quantity):
+    side, spec = request
+    with tempfile.TemporaryDirectory() as directory:
+        result, broker, row = asyncio.run(_place(Path(directory), 0, side, quantity, spec))
+    assert not result.is_success() and 'Invalid execution spec' in str(result.error)
+    assert broker.sent == []
+    assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+
+
+@_SERVER
+@given(request=_wrong_side_limit_spec(), held=st.integers(min_value=1, max_value=500),
+       part=st.integers(min_value=1, max_value=100))
+def test_the_server_never_refuses_a_closing_entry_for_its_legs(request, held, part):
+    """The same specs, on an entry that reduces the live position: placed, as ONE order -
+    the legs are dropped, so there is nothing on the wrong side of anything."""
+    side, spec = request
+    signed = held if side == 'SELL' else -held
+    quantity = max(1, held * part // 100)
+    with tempfile.TemporaryDirectory() as directory:
+        result, broker, row = asyncio.run(_place(Path(directory), signed, side, quantity, spec))
+    assert result.is_success(), result.error
+    (only,) = broker.sent
+    assert (only.action, only.quantity, only.parent_id, only.order_type) == (side, float(quantity), 0, 'LMT')
+    assert row['status'] == 'SUBMITTED'
+
+
+@pytest.mark.asyncio
+async def test_the_refusal_names_the_leg_and_a_corrected_spec_is_placed(tmp_path):
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        wrong = await stack.api.place_expressive_order(
+            audit(), 'BUY', 37, {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS',
+                                 'stop_loss_price': 50.0}, algo_name=OWNER)
+        assert not wrong.is_success()
+        assert 'stop_loss_price 50' in wrong.error and 'limit entry 10' in wrong.error
+        assert stack.broker.sent == []
+        right = await stack.api.place_expressive_order(
+            audit(), 'BUY', 37, {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS',
+                                 'stop_loss_price': 8.25}, algo_name=OWNER)
+        assert right.is_success(), right.error
+        assert [(s.order_type, s.aux_price) for s in stack.broker.sent] == [('LMT', None), ('STP', 8.25)]
+    finally:
+        stack.close()
+
+
+# ---- propose ---------------------------------------------------------------------
+
+WRONG_SIDE_LIMIT = {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 50.0}
+WRONG_SIDE_MARKET = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': 50.0}
+RIGHT_SIDE_MARKET = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': 8.25}
+QUOTE = {'last': 10.0, 'bid': 9.98, 'ask': 10.02}
+
+
+@pytest.mark.parametrize('spec, why', [
+    (WRONG_SIDE_LIMIT, 'a stop above a BUY limit entry'),
+    (WRONG_SIDE_MARKET, 'a MARKET entry is judged against the quote (10.00)'),
+    ({'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'BRACKET',
+      'take_profit_price': 3.0, 'stop_loss_price': 2.0}, 'a target below the entry'),
+], ids=['limit', 'market-quote', 'bracket-target'])
+def test_propose_stores_nothing_whose_leg_fires_on_arrival(tmp_path, spec, why):
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        with pytest.raises(ValueError, match='Invalid execution spec'):
+            sdk.propose('BUY', spec)
+        assert sdk.stored() == [], why
+    finally:
+        stack.close()
+
+
+def test_propose_stores_a_closing_proposal_whatever_its_legs_say(tmp_path):
+    """SELL against a held long: the server will drop the legs, so propose must not refuse
+    the close over them (and a refused close proposal is an exit that was not made)."""
+    stack = staged_stack(tmp_path, held=100)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        wrong_for_a_sell = {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS',
+                            'stop_loss_price': 5.0}                    # below a SELL entry: the wrong side
+        proposal_id, _leverage, _snapshot = sdk.propose('SELL', wrong_for_a_sell)
+        (stored,) = sdk.stored()
+        assert stored.id == proposal_id and (stored.action, stored.status) == ('SELL', 'PENDING')
+        # ... while the same legs on a SELL that OPENS a short are refused
+        stack.broker.hold(audit(), 0)
+        with pytest.raises(ValueError, match='Invalid execution spec'):
+            sdk.propose('SELL', wrong_for_a_sell)
+        assert len(sdk.stored()) == 1
+    finally:
+        stack.close()
+
+
+def test_propose_cannot_judge_a_market_entry_without_a_quote_and_does_not_guess(tmp_path):
+    stack = staged_stack(tmp_path)
+    try:
+        sdk = _Sdk(stack, tmp_path, {})                                # no last, no bid/ask
+        sdk.propose('BUY', WRONG_SIDE_MARKET)
+        assert len(sdk.stored()) == 1                                  # unknown is never treated as wrong
+        with pytest.raises(ValueError, match='inverted'):               # but an inverted bracket still is
+            sdk.propose('BUY', {'order_type': 'MARKET', 'exit_type': 'BRACKET',
+                                'take_profit_price': 8.0, 'stop_loss_price': 12.0})
+    finally:
+        stack.close()
+
+
+@pytest.mark.parametrize('label, spec', [
+    ('an unknown time in force', {'tif': 'WHENEVER'}),
+    ('a LIMIT with no price', {'order_type': 'LIMIT'}),
+    ('a NaN stop', {'exit_type': 'STOP_LOSS', 'stop_loss_price': float('nan')}),
+    ('a trailing stop on a MARKET parent', {'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5}),
+])
+def test_propose_stores_nothing_structurally_invalid(tmp_path, label, spec):
+    stack = staged_stack(tmp_path)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        with pytest.raises(ValueError, match='Invalid execution spec'):
+            sdk.propose('BUY', spec)
+        assert sdk.stored() == [], label
+    finally:
+        stack.close()
+
+
+@pytest.mark.parametrize('symbol', ['', '   ', None])
+def test_propose_refuses_a_proposal_with_no_symbol(tmp_path, symbol):
+    stack = staged_stack(tmp_path)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        with pytest.raises(ValueError, match='symbol is required'):
+            sdk.mmr.propose(symbol, 'BUY', quantity=37, metadata={'con_id': audit().conId})
+        assert sdk.stored() == []
+    finally:
+        stack.close()
+
+
+def test_what_propose_accepts_the_server_places(tmp_path):
+    """One spec through both doors: stored by propose, then placed by the server with its legs."""
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        sdk.propose('BUY', RIGHT_SIDE_MARKET)
+        (stored,) = sdk.stored()
+        result = asyncio.run(stack.api.place_expressive_order(
+            audit(), stored.action, stored.quantity, stored.execution.to_dict(), algo_name=OWNER))
+        assert result.is_success(), result.error
+        assert [(s.order_type, s.action, s.aux_price) for s in stack.broker.sent] == [
+            ('MKT', 'BUY', None), ('STP', 'SELL', 8.25)]
+    finally:
+        stack.close()
+
+
+# ===========================================================================
+# BUG-44, as the behaviour it should be
+# ===========================================================================
+
+@pytest.mark.xfail(strict=True, reason=BUG_44)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, spec', [
+    ('BUY', WRONG_SIDE_MARKET),
+    ('BUY', {'order_type': 'MARKET', 'exit_type': 'BRACKET', 'take_profit_price': 60.0, 'stop_loss_price': 50.0}),
+    ('SELL', {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': 5.0}),
+], ids=['buy-stop-above-the-market', 'buy-bracket-above-the-market', 'sell-stop-below-the-market'])
+async def test_the_server_judges_a_market_entry_against_its_own_quote(tmp_path, side, spec):
+    """AUDIT is quoted 9.98 / 10.02 (last 10.00) by the server's own snapshot, which it reads
+    moments later to value the order. BUY 37 MARKET with a stop at 50: today the entry and a
+    SELL STP at 50 are both placed - a round trip at market for a raw RPC caller, or for a
+    proposal whose market moved through its stop before it was approved."""
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        result = await stack.api.place_expressive_order(audit(), side, 37, dict(spec), algo_name=OWNER)
+        assert not result.is_success() and 'Invalid execution spec' in str(result.error)
+        assert stack.broker.sent == []
+    finally:
+        stack.close()
