@@ -1,0 +1,118 @@
+"""Which IB data farms the gateway says are broken, and for how long.
+
+IB Gateway reaches IBKR through several "farms" - market data (``usfarm``,
+``afarm``), historical data (``ushmds``, ``apachmds``) and security
+definitions (``secdefil``) - and reports each one's state through the error
+callback: 2103 / 2105 / 2157 broken, 2104 / 2106 / 2158 OK, 2108 / 2119
+inactive-but-available. One farm hiccuping is routine and is NOT a lost
+connection, which is why none of these codes touches
+``ib_upstream_connected``.
+
+But they were tracked and shown nowhere, and they are the ONLY signal there is
+while the gateway cannot reach IBKR at all. Measured on the paper gateway
+(10.53.1b), 2026-12-09, with the gateway's internet cut for five minutes and
+the API link left up: every farm was reported broken within a minute; the
+gateway kept answering the liveness probe (``reqCurrentTime`` is answered
+locally); and 1100 "connectivity lost" arrived 40 seconds AFTER the network
+came back, followed by 1102. For those five minutes ``status`` read
+connected, upstream connected, answering.
+
+So: the names of the broken farms are part of ``status`` and the pulse, and
+every CLASS of farm being broken at once, for a while, is said once at ERROR.
+That is still not ``ib_upstream_connected = False`` - only IB's own 1100 is.
+"""
+
+from __future__ import annotations
+
+from typing import Dict, List, Optional, Tuple
+
+MARKET_DATA, HISTORICAL_DATA, SECURITY_DEFINITIONS = 2103, 2105, 2157
+
+BROKEN = (MARKET_DATA, HISTORICAL_DATA, SECURITY_DEFINITIONS)
+# "OK" and "inactive but should be available upon demand" both end a broken spell.
+ENDS = {2104: MARKET_DATA, 2108: MARKET_DATA, 2119: MARKET_DATA,
+        2106: HISTORICAL_DATA, 2107: HISTORICAL_DATA,
+        2158: SECURITY_DEFINITIONS}
+
+# Every class broken for this long is worth one ERROR. Single farms flap for a
+# few seconds at a time (2026-12-09: apachmds broken and OK 6 ms apart).
+ALL_CLASSES_DOWN_ALERT_S = 60.0
+
+
+def farm_name(message: str) -> str:
+    """``usfarm`` from ``Market data farm connection is broken:usfarm``; ''
+    when the message names none."""
+    text = str(message or '')
+    if ':' not in text:
+        return ''
+    return text.rsplit(':', 1)[1].strip()
+
+
+class FarmStatus:
+    """The farms currently reported broken on ONE gateway connection."""
+
+    def __init__(self) -> None:
+        self._down: Dict[Tuple[int, str], float] = {}
+        self._messages: Dict[Tuple[int, str], str] = {}
+        self._alerted = False
+
+    def note(self, code: int, message: str, now: float) -> bool:
+        """Record one farm message. True when ``code`` was a farm code."""
+        name = farm_name(message)
+        if code in BROKEN:
+            self._down.setdefault((code, name), now)
+            self._messages[(code, name)] = str(message or '')
+            return True
+        if code in ENDS:
+            kind = ENDS[code]
+            # A message that names no farm speaks for its whole class.
+            for key in [key for key in self._down if key[0] == kind and (not name or key[1] == name)]:
+                del self._down[key]
+                self._messages.pop(key, None)
+            return True
+        return False
+
+    def reset(self) -> None:
+        """A new gateway connection: it states its farms' states again."""
+        self._down.clear()
+        self._messages.clear()
+        self._alerted = False
+
+    def by_code(self) -> Dict[int, str]:
+        """``{broken code: IB's message}`` for each class with a broken farm
+        (the message of the farm that broke first)."""
+        out: Dict[int, str] = {}
+        for key in sorted(self._down, key=lambda key: self._down[key], reverse=True):
+            out[key[0]] = self._messages.get(key, '')
+        return out
+
+    def down(self) -> List[str]:
+        """Names of the farms reported broken, sorted (a farm that was not
+        named is shown by its code)."""
+        return sorted({name or f'code {code}' for code, name in self._down})
+
+    def every_class_down_for(self, now: float) -> Optional[float]:
+        """Seconds since ALL three classes have had a broken farm at the same
+        time; None when some class has none."""
+        since = []
+        for kind in BROKEN:
+            starts = [start for (code, _), start in self._down.items() if code == kind]
+            if not starts:
+                return None
+            since.append(min(starts))
+        return max(0.0, now - max(since))
+
+    def alert(self, now: float) -> Optional[str]:
+        """``'lost'`` the first time every class has been down for
+        ``ALL_CLASSES_DOWN_ALERT_S``, ``'back'`` the first time after that
+        when it no longer is, else None. One of each per spell."""
+        outage = self.every_class_down_for(now)
+        if outage is not None and outage >= ALL_CLASSES_DOWN_ALERT_S:
+            if not self._alerted:
+                self._alerted = True
+                return 'lost'
+            return None
+        if outage is None and self._alerted:
+            self._alerted = False
+            return 'back'
+        return None

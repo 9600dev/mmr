@@ -3879,6 +3879,10 @@ class MMR:
                 if svc_status['ib_answering'] is False:
                     result['ib_silent_s'] = svc_status.get('ib_silent_s')
                     result['ib_answering_error'] = svc_status.get('ib_answering_error', '')
+            # Data farms the gateway reports broken. With every farm listed
+            # the gateway has probably lost IBKR, and nothing above shows it.
+            if svc_status.get('ib_farms_down'):
+                result['ib_farms_down'] = list(svc_status['ib_farms_down'])
         except Exception:
             pass
 

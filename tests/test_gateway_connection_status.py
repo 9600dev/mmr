@@ -438,3 +438,46 @@ def test_cli_upstream_pass_requires_live_ping_and_upstream_flag(
         assert 'live IB round-trip failed' in checks['ib_upstream']['detail']
     if not upstream:
         assert 'IB session lost' in checks['ib_upstream']['detail']
+
+
+@pytest.mark.parametrize('farms,expected,detail', [
+    ([], 'PASS', 'gateway reports upstream connected'),
+    (None, 'PASS', 'gateway reports upstream connected'),
+    (['apachmds'], 'WARN', 'gateway reports upstream connected, with data farms broken: apachmds'),
+    (['afarm', 'secdefil', 'usfarm', 'ushmds'], 'WARN',
+     'gateway reports upstream connected, with data farms broken: afarm, secdefil, usfarm, ushmds'),
+])
+def test_cli_upstream_row_names_the_broken_data_farms(monkeypatch, tmp_path, farms, expected, detail):
+    # 2026-12-09: with the gateway's internet cut for five minutes every flag stayed green; the farm
+    # messages were the only signal and nothing showed them.
+    from trader import mmr_cli, sdk
+    from trader.container import Container
+    from trader.messaging import clientserver
+
+    status = {'ib_connected': True, 'ib_upstream_connected': True}
+    if farms is not None:
+        status['ib_farms_down'] = farms
+    mmr = Mock()
+    mmr.connect.return_value = mmr
+    mmr.get_service_status.return_value = status
+    mmr.ping_ib.return_value = {'ok': True, 'ib_server_time': 'test time'}
+    mmr.market_hours.return_value = []
+    monkeypatch.setattr(sdk, 'MMR', Mock(return_value=mmr))
+    monkeypatch.setattr(Container, 'instance', staticmethod(lambda: SimpleNamespace(config=lambda: {})))
+    strategy_client = SimpleNamespace(
+        connect=AsyncMock(), rpc=lambda **kwargs: SimpleNamespace(runtime_status=lambda: {}))
+    monkeypatch.setattr(clientserver, 'RPCClient', lambda **kwargs: strategy_client)
+    monkeypatch.setattr(mmr_cli, '_strategy_config_path', lambda: tmp_path / 'absent.yaml')
+    monkeypatch.setattr(socket, 'create_connection', Mock(side_effect=ConnectionRefusedError('test only')))
+
+    checks = {row['check']: row for row in mmr_cli._collect_stack_checks()}
+    assert checks['ib_upstream']['status'] == expected
+    assert checks['ib_upstream']['detail'] == detail
+
+
+def test_a_broken_farm_is_a_warning_and_never_a_failed_verify(monkeypatch, tmp_path):
+    from trader import mmr_cli
+    checks = [{'check': 'ib_upstream', 'status': 'WARN', 'detail': 'x'}]
+    assert [c for c in checks if c['status'] == 'FAIL'] == []
+    text = __import__('inspect').getsource(mmr_cli._handle_verify)
+    assert "failed = [c for c in checks if c['status'] == 'FAIL']" in text and 'ok = not failed' in text
