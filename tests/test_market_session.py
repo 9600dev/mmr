@@ -1434,8 +1434,29 @@ class TestSessionBarMask:
 
     def test_bars_with_no_timezone_are_refused(self):
         naive = pd.date_range('2026-12-09 00:00', periods=5, freq='1min')
-        with pytest.raises(ValueError, match='timezone-aware'):
+        with pytest.raises(ValueError, match='^session_bar_mask needs a timezone-aware index$'):
             session_bar_mask(naive, 'NYSE')
+
+    def test_bars_whose_session_is_the_day_before_their_own_date_are_found(self):
+        # 00:00-00:59 UTC on the 10th is 19:00-19:59 New York on the 9th: the 9th's post-market.
+        # The frame holds no bar dated the 9th, so only the neighbouring day's session can keep them.
+        index = pd.date_range('2026-12-10 00:00', '2026-12-10 00:59', freq='1min', tz='UTC')
+        assert session_bar_mask(index, 'NYSE').all()
+
+    def test_bars_whose_session_is_the_day_after_their_own_date_are_found(self):
+        # 23:00-23:59 UTC on the 8th is 10:00-10:59 Sydney on the 9th: the 9th's ASX session.
+        index = pd.date_range('2026-12-08 23:00', '2026-12-08 23:59', freq='1min', tz='UTC')
+        assert session_bar_mask(index, 'ASX').all()
+
+    def test_a_neighbouring_day_is_one_day_away_not_two(self):
+        # Saturday 00:30 UTC is Friday 19:30 New York (kept); Sunday 00:30 UTC is nobody's session.
+        friday_post = pd.DatetimeIndex([pd.Timestamp('2026-12-12 00:30', tz='UTC')])
+        sunday = pd.DatetimeIndex([pd.Timestamp('2026-12-13 00:30', tz='UTC')])
+        assert session_bar_mask(friday_post, 'NYSE').tolist() == [True]
+        assert session_bar_mask(sunday, 'NYSE').tolist() == [False]
+        # and Monday 23:30 UTC on the 7th is Tuesday's ASX session; Sunday 23:30 UTC is Monday's
+        assert session_bar_mask(pd.DatetimeIndex([pd.Timestamp('2026-12-05 23:30', tz='UTC')]), 'ASX').tolist() == [False]
+        assert session_bar_mask(pd.DatetimeIndex([pd.Timestamp('2026-12-06 23:30', tz='UTC')]), 'ASX').tolist() == [True]
 
     def test_an_empty_frame_has_an_empty_answer(self):
         empty = pd.DatetimeIndex([], tz='UTC')

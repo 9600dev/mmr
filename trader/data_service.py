@@ -123,9 +123,9 @@ class DataService:
         another basis and could not be re-downloaded whole."""
         from trader.data import adjustment_seams
         zone = security.timeZoneId or 'US/Eastern'
-        read_stored, first_stored = adjustment_seams.store_readers(tick_data, security)
+        read_stored, stored_span = adjustment_seams.store_readers(tick_data, security)
         checked = adjustment_seams.fetch_consistent(
-            fetch=fetch, read_stored=read_stored, first_stored=first_stored,
+            fetch=fetch, read_stored=read_stored, stored_span=stored_span,
             start=dateify(date_range.start, timezone=zone, make_sod=True),
             end=dateify(date_range.end, timezone=zone, make_eod=True),
             now=dt.datetime.now(dt.timezone.utc),

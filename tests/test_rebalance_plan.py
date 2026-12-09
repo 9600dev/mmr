@@ -210,7 +210,7 @@ def test_a_list_answer_that_fails_prices_nothing_and_is_not_retried_name_by_name
     pricer.fail = True
     assert plan_module.fetch_prices(pricer, ['AAPL', 'MSFT']) == {'AAPL': None, 'MSFT': None}
     assert pricer.asked == [['AAPL', 'MSFT']]
-    assert 'rebalance: pricing 2 names failed: get_snapshots_batch timed out' in caplog.text
+    assert caplog.messages == ['rebalance: pricing 2 names failed: get_snapshots_batch timed out']
 
 
 def test_no_names_is_still_one_question_with_an_empty_answer():
@@ -224,7 +224,7 @@ def test_a_one_at_a_time_source_asks_each_name_once_and_a_failure_is_that_names_
     assert plan_module.price_each(pricer, ['MSFT', 'NVDA', 'DEAD', 'AAPL']) == {
         'MSFT': 400.0, 'NVDA': None, 'DEAD': None, 'AAPL': 200.0}
     assert pricer.asked == ['MSFT', 'NVDA', 'DEAD', 'AAPL']
-    assert 'rebalance: pricing NVDA failed: snapshot timed out' in caplog.text
+    assert caplog.messages == ['rebalance: pricing NVDA failed: snapshot timed out']
 
 
 def test_unpriceable_ticker_refuses_the_whole_plan():

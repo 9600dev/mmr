@@ -147,6 +147,18 @@ class TestTheHistoryCommandPath:
         assert _same_series(stored, _daily(ALL)['close'])
         assert stored.pct_change().abs().max() < 0.05
 
+    def test_a_gap_in_the_middle_of_an_old_basis_history_rebuilds_all_of_it(self, service, store):
+        # found by a mutation pass: the rebuild used to stop ten days after the window
+        gap = STORED[20:22]
+        _seed(store, _daily([day for day in STORED if day not in gap], scale=2.0))
+        result = self._pull(service, store, first=gap[0], last=gap[-1])
+        assert result['ok'] and result['rebuilt'] is True
+        stored = _closes(store)
+        assert stored.pct_change().abs().max() < 0.05
+        expected = _daily(ALL)['close']
+        assert _same_series(stored, expected.loc[:stored.index.max()])
+        assert stored.index.max().tz_convert(NY).date() >= STORED[-1]
+
     def test_without_the_check_the_same_run_would_have_stored_a_seam(self, store, source):
         # the control: what the store looked like on 2026-12-09 for six series
         _seed(store, _daily(STORED, scale=2.0))

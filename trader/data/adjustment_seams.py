@@ -45,7 +45,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass
-from typing import Callable, List, NamedTuple, Optional, Sequence
+from typing import Callable, List, NamedTuple, Optional, Sequence, Tuple
 
 import deal
 import pandas as pd
@@ -157,7 +157,7 @@ def fetch_consistent(
     *,
     fetch: Callable[[dt.datetime, dt.datetime], pd.DataFrame],
     read_stored: Callable[[dt.datetime, dt.datetime], pd.DataFrame],
-    first_stored: Callable[[], Optional[dt.datetime]],
+    stored_span: Callable[[], Optional[Tuple[dt.datetime, dt.datetime]]],
     start: dt.datetime,
     end: dt.datetime,
     now: dt.datetime,
@@ -169,10 +169,10 @@ def fetch_consistent(
     beside it (module docstring).
 
     ``fetch(start, end)`` returns the source's bars; ``read_stored(start,
-    end)`` returns what the store holds and ``first_stored()`` the instant of
-    its first bar. All instants are timezone-aware. What comes back is what
-    the caller should write; ``AdjustmentSeam`` means write nothing. An error
-    from ``fetch`` propagates unchanged.
+    end)`` returns what the store holds and ``stored_span()`` the instants of
+    its first and last bars. All instants are timezone-aware. What comes back
+    is what the caller should write; ``AdjustmentSeam`` means write nothing.
+    An error from ``fetch`` propagates unchanged.
     """
     if start.tzinfo is None or end.tzinfo is None or now.tzinfo is None:
         raise ValueError('fetch_consistent needs timezone-aware instants')
@@ -215,24 +215,28 @@ def fetch_consistent(
     ratio = float(verdict.ratio or 1.0)
     found = (f'{label}: the stored history is on another basis than the source '
              f'(stored / source = {ratio:.6g} on {verdict.compared} bars beside this window)')
-    first = first_stored()
+    span = stored_span()
     if intraday:
-        days = (now - first).days + 2 if first is not None else None
+        days = (now - span[0]).days + 2 if span is not None else None
         command = (repair_command.replace('{days}', str(days)) if repair_command and days is not None
                    else 'the history command for this source with --force, over the whole stored range')
         raise AdjustmentSeam(f'{found}. Nothing written. Re-download the stored range: {command}')
 
-    if first is None:
-        # Rebuilding from the overlap would leave everything before it on the
-        # old basis and move the seam where nothing looks for it.
-        raise AdjustmentSeam(f'{found}; the store could not say where its history starts. '
+    if span is None:
+        # Rebuilding from the overlap would leave everything outside it on
+        # the old basis and move the seam where nothing looks for it.
+        raise AdjustmentSeam(f'{found}; the store could not say where its history starts and ends. '
                              f'Nothing written.')
-    # A day of margin: a daily bar is keyed at the venue's midnight.
+    # The WHOLE stored range, not the window and its overlap: a gap in the
+    # middle of a history has old-basis bars on both sides, as far as they go.
+    # A day of margin each way: a daily bar is keyed at the venue's midnight.
+    first, last = span
     whole_start = min(wide_start, first - dt.timedelta(days=1))
-    whole = fetch(whole_start, wide_end)
+    whole_end = max(wide_end, min(last + dt.timedelta(days=1), max(now, wide_end)))
+    whole = fetch(whole_start, whole_end)
     whole_closes = _closes(whole)
     whole_index = _utc(whole.index) if whole is not None and len(whole) else None
-    everything = _closes(read_stored(whole_start, wide_end))
+    everything = _closes(read_stored(whole_start, whole_end))
     if whole_closes is None or whole_index is None or len(whole_closes) == 0 or everything is None:
         raise AdjustmentSeam(f'{found}; the source returned nothing usable for the stored range '
                              f'from {whole_start.date()}. Nothing written.')
@@ -277,24 +281,27 @@ def _left_on_the_old_basis(stored: pd.Series, source: pd.Series) -> List[dt.date
 
 
 def store_readers(tick_data, contract):
-    """``(read_stored, first_stored)`` for ``fetch_consistent`` over one
+    """``(read_stored, stored_span)`` for ``fetch_consistent`` over one
     series of a ``TickData`` store."""
     from trader.data.store import DateRange
+
+    def aware(instant: dt.datetime) -> dt.datetime:
+        return instant if instant.tzinfo is not None else instant.replace(tzinfo=dt.timezone.utc)
 
     def read_stored(start: dt.datetime, end: dt.datetime) -> pd.DataFrame:
         return tick_data.read(contract, date_range=DateRange(start=start, end=end))
 
-    def first_stored() -> Optional[dt.datetime]:
+    def stored_span() -> Optional[Tuple[dt.datetime, dt.datetime]]:
         try:
-            first, _ = tick_data.date_summary(contract)
+            first, last = tick_data.date_summary(contract)
         except Exception:
             return None
         # date_summary answers 1970-01-01 for a series it cannot find.
-        if first is None or first.year <= 1970:
+        if first is None or last is None or first.year <= 1970:
             return None
-        return first if first.tzinfo is not None else first.replace(tzinfo=dt.timezone.utc)
+        return aware(first), aware(last)
 
-    return read_stored, first_stored
+    return read_stored, stored_span
 
 
 def is_intraday(bar_size) -> bool:
