@@ -36,6 +36,7 @@ touches ~/.config/mmr or ~/.local/share/mmr.
 from __future__ import annotations
 
 import datetime as dt
+import re
 from dataclasses import dataclass
 from decimal import Decimal
 from types import SimpleNamespace
@@ -106,6 +107,19 @@ def _number(value) -> Optional[float]:
     return num_or_none(value)
 
 
+def names_order(reply, order_id: int) -> bool:
+    """Does a reply name this broker order?
+
+    ``reply`` is a server result - its warnings AND its error text are read, wherever a
+    reply chooses to say it - or a text, or a list of lines. An order is named as
+    ``(order N)`` or as N in a bracketed list of order ids, the two forms the server uses.
+    A bare number is not enough: it would also match a quantity or a price."""
+    if hasattr(reply, 'is_success'):
+        reply = [*(getattr(reply, 'warnings', None) or []), getattr(reply, 'error', None) or '']
+    text = ' '.join(str(line) for line in reply) if isinstance(reply, (list, tuple)) else str(reply or '')
+    return re.search(rf'\(order {int(order_id)}\)|\[(?:\d+, )*{int(order_id)}(?:, \d+)*\]', text) is not None
+
+
 class StagedBroker:
     """The far side of the IB adapter, with staging, a book and scripted faults."""
 
@@ -129,6 +143,8 @@ class StagedBroker:
         self._send_faults: list[tuple[Callable[[Sent], bool], BaseException, bool]] = []
         self._verdicts: list[tuple[Callable[[Sent], bool], Callable[[Trade], None]]] = []
         self._cancel_script: Optional[Callable[[Trade], bool]] = None
+        self._fills_on_cancel: set[int] = set()
+        self._cancelled_as = 'Cancelled'
         self._ids = iter(range(1, 100_000))
         self._allocated = 0                          # order ids handed out so far
         self._id_refusals: dict[int, int] = {}       # 1-based allocation -> zeros still to answer
@@ -205,6 +221,17 @@ class StagedBroker:
         """cancelOrder leaves the order ``PendingCancel`` unless ``confirm(trade)`` says the
         broker confirms it at once."""
         self._cancel_script = confirm
+
+    def confirms_cancels_as(self, status: str):
+        """The status word a confirmed cancel ends an order with: ``Cancelled`` (the default),
+        ``ApiCancelled`` (an order the broker had not yet acknowledged) or ``Inactive``."""
+        assert status in TERMINAL and status != 'Filled'
+        self._cancelled_as = status
+
+    def fills_before_its_cancel(self, order_id: int):
+        """The exchange fills what is left of this order in the instant before a cancel for it
+        arrives: the cancel loses the race and finds the order ``Filled``."""
+        self._fills_on_cancel.add(int(order_id))
 
     # verdicts ---------------------------------------------------------------
     def reject(self, status: str = 'Inactive', code: int = 201, message: str = 'Order rejected - reason: test',
@@ -327,11 +354,14 @@ class StagedBroker:
         trade = self.trades.get(order.orderId)
         if trade is None or trade.orderStatus.status in TERMINAL:
             return trade
+        if order.orderId in self._fills_on_cancel:
+            self.fill(order.orderId)
+            return trade
         if self._cancel_script is not None and not self._cancel_script(trade):
             trade.orderStatus.status = 'PendingCancel'
             self.trader.order_tracker.on_trade(trade)
             return trade
-        self._end(trade, 'Cancelled')
+        self._end(trade, self._cancelled_as)
         self._end_children(trade)
         self._mark('cancel', int(order.orderId))
         return trade
@@ -415,8 +445,7 @@ class Stack:
 
 
 def staged_stack(tmp_path, *, held: float = 0, other_held: float = 0, gate: bool = False,
-                 verdict_wait: float = 0.25, base_currency: str = 'USD',
-                 usd_rate: Optional[float] = None) -> Stack:
+                 verdict_wait: float = 0.25) -> Stack:
     """The real stack for one test.
 
     ``held`` / ``other_held``: signed positions in AUDIT (conId 100) and OTHER (conId 200),
@@ -443,10 +472,8 @@ def staged_stack(tmp_path, *, held: float = 0, other_held: float = 0, gate: bool
     broker.quote(second, bid=19.9, ask=20.1, last=20.0)
     broker.quote(audit_call(), bid=1.9, ask=2.1, last=2.0)
 
-    rows = [SimpleNamespace(tag='NetLiquidation', currency=base_currency, account=ACCOUNT, value='100000'),
-            SimpleNamespace(tag='NetLiquidation', currency=base_currency, account=OTHER_ACCOUNT, value='9000000')]
-    if usd_rate is not None:
-        rows.append(SimpleNamespace(tag='ExchangeRate', currency='USD', account=ACCOUNT, value=str(usd_rate)))
+    rows = [SimpleNamespace(tag='NetLiquidation', currency='USD', account=ACCOUNT, value='100000'),
+            SimpleNamespace(tag='NetLiquidation', currency='USD', account=OTHER_ACCOUNT, value='9000000')]
     trader.client.ib.accountValues = lambda: rows
 
     if gate:

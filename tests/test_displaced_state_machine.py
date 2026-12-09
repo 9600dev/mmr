@@ -20,28 +20,37 @@ request on two held instruments -
                                 working exits have been cancelled, nothing was sent
 
 and between requests the exchange may fill a working order. After every
-request three things must hold:
+request these must hold:
 
   1. every order the request caused to be SENT is for the request's own
      instrument, and is either the order that was asked for or the re-placement
      of an exit this very request cancelled;
   2. no reducing order is sent for an instrument that is flat;
   3. the working exits of an instrument never add up to more than is held;
-  4. nothing the request cancelled is left on record for a later request to find.
+  4. nothing the request cancelled is left on record for a later request to find;
+  5. EVERY exit the request cancelled is named in its reply, or was put back by
+     it on its own terms for what was left of it. A request cancels all of the
+     caller's working exits, and the sequences here leave two of them working
+     often enough that a reply naming one of two, a restore of one of two and a
+     record of one of two each fail this machine.
 
 With the expressive path in the mix the machine finds BUG-05 (the record of
 what a placement cancelled outlives it, and a later refused request for another
 instrument re-places the old stop - or, found by this machine and not in the
-register, an old MARKET close), so that machine is a strict xfail. The same
-machine without the expressive requests passes today and is what notices a
-regression in the two paths that do read the record.
+register, an old MARKET close; and an `approve` names nothing it cancelled), so
+that machine is a strict xfail. The same machine without the expressive
+requests passes today and is what notices a regression in the two paths that
+do read the record.
 
 Invariant 4 names the mechanism rather than the harm, on purpose: 1 and 2 need
 a specific three-request sequence that random generation finds in about one
 run in three (measured over 40 seeds), which would make the strict xfail
-flaky. 4 fails on the first accepted `approve` that cancels anything, so the
-xfail is reliable; when the record is gone from the executioner altogether it
-holds trivially and 1-3 remain.
+flaky. 4 - and 5 - fail on the first accepted `approve` that cancels anything,
+so the xfail is reliable; when the record is gone from the executioner
+altogether 4 holds trivially and the others remain. The xfail does expire:
+with the expressive path made to read the record (names on success, through a
+flip too; put back or named on failure) this machine passes - measured
+2026-12-10 against a scratch copy with that change applied.
 """
 import asyncio
 import shutil
@@ -52,7 +61,7 @@ import pytest
 from hypothesis import HealthCheck, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 
-from staged_broker import audit, other, staged_stack
+from staged_broker import TERMINAL, audit, names_order, other, staged_stack
 
 BUG_05 = ('BUG-05: the displaced-order record outlives the placement that set it; a later refused '
           'request re-places an old stop, for another instrument and on a position that may be flat')
@@ -91,6 +100,7 @@ class DisplacedRecordMachine(RuleBasedStateMachine):
         broker = self.broker
         held_before = {name: broker.held(c) for name, c in self.contracts.items()}
         sent_before, cancels_before = len(broker.sent), len(broker.cancels)
+        there_before = set(broker.trades)
         if outcome == 'refused-after-coordination':
             broker.no_order_id()
         try:
@@ -121,6 +131,28 @@ class DisplacedRecordMachine(RuleBasedStateMachine):
                 f'for {name}, which is flat')
         if outcome != 'accepted' and not result.is_success():
             assert all(order.con_id == contract.conId for order in new)
+
+        # 5. every exit this request cancelled is named in its reply, or was put back by it for
+        #    what was left of it - ALL of them: coordination cancels every working exit of the caller
+        put_back = [] if result.is_success() else [
+            order for order in new if broker.status(order.order_id) not in TERMINAL]
+        for order_id in broker.cancels[cancels_before:]:
+            if order_id not in there_before or broker.status(order_id) == 'Filled':
+                continue                                  # not an exit that was working before, or it traded instead
+            trade = broker.trades[order_id]
+            gone = broker.record(order_id)
+            left = float(trade.order.totalQuantity) - float(trade.orderStatus.filled or 0)
+            terms = (gone.con_id, gone.order_type, gone.action, gone.aux_price, gone.limit_price, left)
+            again = next((order for order in put_back
+                          if (order.con_id, order.order_type, order.action, order.aux_price,
+                              order.limit_price, order.quantity) == terms), None)
+            if again is not None:
+                put_back.remove(again)                    # one re-placement accounts for one cancelled exit
+                continue
+            assert names_order(result, order_id), (
+                f'request {self.calls} ({wanted[0]} {symbol}, {outcome}) cancelled {gone.order_type} '
+                f'{gone.action} {left:g} {gone.symbol} (order {order_id}), did not put it back, and '
+                f'its reply does not name it: {result.warnings!r} {result.error!r}')
         return result
 
     # ------------------------------------------------------------------ rules
