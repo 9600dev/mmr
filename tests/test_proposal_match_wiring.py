@@ -20,19 +20,26 @@ The file has five parts:
 
 1. the exact order is placed, and one refusal per condition of the match -
    for the owner and the idempotency key also the NEAR MISSES of the approved
-   text (another case, padding, a cut, a longer one): a comparison that
-   forgives any of them hands the approval to another owner or spends it twice;
+   text (another case, padding, a cut, a longer one), and for every price of
+   the execution spec the near misses of the approved number (one ulp, one
+   cent, one percent, half - each way): a comparison that forgives any of
+   them hands the approval to another owner, spends it twice, or places an
+   order at a price nobody reviewed;
 2. the same statement quantified: ANY non-empty set of perturbations is
    refused, and under one approval ANY sequence of requests places at most the
    one exact order;
 3. a differential check of the handler against a transcription of the
    authorization block as it stood at a46ee8a - the evidence that moving the
-   decision into ``trader.trading.proposal_authorization`` changed no verdict;
+   decision into ``trader.trading.proposal_authorization`` changed no
+   verdict, no word of a refusal, nothing that is asked of the trader and
+   nothing that is forwarded to the placement path - and, on the real stack,
+   that an intent claimed by the block is the same intent to the handler;
 4. the defects of this block, pinned as strict xfails: BUG-56, BUG-59, and
    two the gap register does not hold ('WP-04 finding 1': one approval is
    spent once per spelling of its id; 'WP-04 finding 3': a request that
    matches and cannot be placed spends the approval);
-5. the pure module itself: which flag each difference turns off.
+5. the pure module itself: which flag each difference turns off, and what it
+   hands back when a condition cannot be evaluated.
 
 No outcome here depends on the wall clock: every stored row is dated from
 ``NOW``, and wherever a time to live is set the age is judged at ``NOW``
@@ -42,14 +49,16 @@ No outcome here depends on the wall clock: every stored row is dated from
 import asyncio
 import contextlib
 import copy
+import dataclasses
 import datetime as dt
+import itertools
 import math
 import tempfile
 
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Callable, Dict, List, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional, Tuple
 from unittest import mock
 
 import numpy as np
@@ -71,6 +80,9 @@ from trader.trading.risk_gate import RiskGate, RiskInputs, RiskLimits
 
 MISMATCH = ('Opening authorization refused: proposal is not APPROVED or does not match '
             'the exact submitted contract, quantity and execution')
+# How a request is answered when it agreed with the row in everything up to a
+# condition that could not be evaluated: with what that condition raised.
+UNVERIFIED = 'Opening authorization refused: approved proposal could not be verified: '
 DAY = dt.timedelta(hours=24)
 # Every stored row is dated from this instant, and wherever a time to live is
 # set the age is judged at it (``_clock``): no outcome depends on the wall clock.
@@ -283,6 +295,28 @@ def _cut_short(text: str) -> str:
     return text.strip()[:-1]
 
 
+def _moved(price: float) -> Dict[str, float]:
+    """``price`` moved a little and moved a lot, each way: none of the results IS ``price``.
+
+    One ulp is the nearest number there is; one cent the nearest price a
+    venue quotes; one percent is "about the same" to a tolerance; half and
+    half as much again are another order by any reading. A comparison of
+    prices that is not exact equality accepts some of them - and a limit a
+    cent above the approved one is paid, a stop a percent below it is a
+    larger loss, and nobody reviewed either.
+    """
+    return {
+        'one ulp higher': math.nextafter(price, math.inf),
+        'one ulp lower': math.nextafter(price, -math.inf),
+        'one cent higher': price + 0.01,
+        'one cent lower': price - 0.01,
+        'one percent higher': price * 1.01,
+        'one percent lower': price * 0.99,
+        'half as much again': price * 1.5,
+        'half': price * 0.5,
+    }
+
+
 # Each entry differs from the approved order in ONE condition of the match.
 #
 # The respellings compose: in any combination, and whatever else has been done
@@ -306,8 +340,9 @@ PERTURBATIONS: Dict[str, Perturbation] = {
     'no conId at all': Perturbation(contract={'conId': 0}),
     'the conId as text': Perturbation(contract={'conId': '100'}),
     'a proposal that recorded no conId': Perturbation(drop_metadata=('con_id',)),
-    # 6. execution spec
+    # 6. execution spec - the approved limit is 10.50; moved far, and moved a little (see _moved)
     'the limit moved': Perturbation(spec={'limit_price': 99.0}),
+    **{f'the limit {how}': Perturbation(spec={'limit_price': limit}) for how, limit in _moved(10.5).items()},
     'a market order instead of the limit': Perturbation(spec={'order_type': 'MARKET'}),
     'another time in force': Perturbation(spec={'tif': 'DAY'}),
     'an exit leg added': Perturbation(spec={'exit_type': 'STOP_LOSS', 'stop_loss_price': 9.0}),
@@ -483,33 +518,49 @@ def _over_the_wire(request: Dict[str, Any]) -> Dict[str, Any]:
     return clientserver.unpack(clientserver.pack(message))['kwargs']
 
 
+async def _as_the_block_answered(trader, request: Dict[str, Any]):
+    """What the authorization block at a46ee8a decided for ``request`` on this trader and its store.
+
+    ``(allow_open, reason, where it swallowed an exception)`` - the block is
+    transcribed in part 3 of this file. The contract is routed first, as the
+    handler routed it before the block ran.
+    """
+    arguments = dict(request, contract=trader_service_api._routed(trader, request['contract']))
+    return await _authorization_block_at_a46ee8a(
+        trader, ProposalStore(trader.duckdb_path).get, now=NOW, **arguments)
+
+
 _SIGNALLING_NAN_REQUESTS = [
-    # (what is sent, the stored row, the arguments, the contract, the execution spec)
-    ('a PENDING row, a signalling NaN conId', dict(status='PENDING'), {}, dict(conId=Decimal('sNaN')), {}),
-    ('the other side, a signalling NaN conId', {}, dict(action='SELL'), dict(conId=Decimal('sNaN')), {}),
-    ('another symbol, a signalling NaN conId', {}, {}, dict(symbol='AUDIX', conId=Decimal('sNaN')), {}),
-    ('a PENDING row, a signalling NaN limit', dict(status='PENDING'), {}, {}, dict(limit_price=Decimal('sNaN'))),
+    # (what is sent, the stored row, the arguments, the contract, the execution spec, did the block raise)
+    ('a PENDING row, a signalling NaN conId', dict(status='PENDING'), {}, dict(conId=Decimal('sNaN')), {}, False),
+    ('the other side, a signalling NaN conId', {}, dict(action='SELL'), dict(conId=Decimal('sNaN')), {}, False),
+    ('another symbol, a signalling NaN conId', {}, {}, dict(symbol='AUDIX', conId=Decimal('sNaN')), {}, False),
+    ('a PENDING row, a signalling NaN limit', dict(status='PENDING'), {}, {},
+     dict(limit_price=Decimal('sNaN')), False),
     ('another security type, a signalling NaN flag', {}, {}, dict(secType='CFD'),
-     dict(outside_rth=Decimal('sNaN'))),
+     dict(outside_rth=Decimal('sNaN')), False),
     # ... and with nothing else wrong: the block raised on these, and said "could not be verified"
-    ('only a signalling NaN conId', {}, {}, dict(conId=Decimal('sNaN')), {}),
-    ('only a signalling NaN limit', {}, {}, {}, dict(limit_price=Decimal('sNaN'))),
-    ('only a signalling NaN quantity', {}, dict(quantity=Decimal('sNaN')), {}, {}),
+    ('only a signalling NaN conId', {}, {}, dict(conId=Decimal('sNaN')), {}, True),
+    ('only a signalling NaN limit', {}, {}, {}, dict(limit_price=Decimal('sNaN')), True),
+    ('only a signalling NaN quantity', {}, dict(quantity=Decimal('sNaN')), {}, {}, True),
 ]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('label,row_over,request_over,contract_over,spec_over', _SIGNALLING_NAN_REQUESTS,
-                         ids=[case[0] for case in _SIGNALLING_NAN_REQUESTS])
-async def test_a_signalling_nan_from_the_wire_is_refused_as_a_mismatch(
-        trader, label, row_over, request_over, contract_over, spec_over):
+@pytest.mark.parametrize('label,row_over,request_over,contract_over,spec_over,the_block_raised',
+                         _SIGNALLING_NAN_REQUESTS, ids=[case[0] for case in _SIGNALLING_NAN_REQUESTS])
+async def test_a_signalling_nan_from_the_wire_is_refused_in_the_words_of_the_block(
+        trader, label, row_over, request_over, contract_over, spec_over, the_block_raised):
     """``Decimal('sNaN')`` raises ArithmeticError when it is compared with a number.
 
     The first five were refused by the inline block WITHOUT raising - an
-    earlier condition was already false - and the answer must be the block's,
-    word for word. The first form of the extraction compared everything,
-    swallowed TypeError / ValueError only, and answered them "could not be
-    verified: [<class 'decimal.InvalidOperation'>]".
+    earlier condition was already false and the chain never reached the
+    comparison: "does not match". On the last three the request agrees in
+    everything before the signalling NaN, the block raised there, and said
+    "could not be verified: <what it raised>". The answer must be the
+    block's, word for word, both ways. The first form of the extraction
+    answered all eight "could not be verified"; the second, all eight "does
+    not match".
     """
     proposal = _proposal()
     pid = _store(trader, proposal, status=row_over.get('status', 'APPROVED'))
@@ -520,8 +571,15 @@ async def test_a_signalling_nan_from_the_wire_is_refused_as_a_mismatch(
                                 *delivered['execution_spec'].values())
             if isinstance(value, Decimal) and value.is_snan()]
     assert snan, 'the signalling NaN did not survive the wire: this test has lost its point'
+    allowed, reason, swallowed = await _as_the_block_answered(trader, copy.deepcopy(delivered))
+    assert not allowed and (swallowed == IN_THE_CONDITIONS) is the_block_raised, label
+
     result = await TraderServiceApi(trader).place_expressive_order(**delivered)
-    assert result.error == MISMATCH, label
+    assert result.error == f'Opening authorization refused: {reason}', label
+    if the_block_raised:
+        assert result.error.startswith(UNVERIFIED) and len(result.error) > len(UNVERIFIED), label
+    else:
+        assert result.error == MISMATCH, label
     assert _nothing_reached_the_broker(trader), label
 
 
@@ -530,11 +588,12 @@ async def test_a_trade_log_row_sent_as_the_contract_opens_nothing_and_spends_not
     """``trader.objects.TradeLogSimple`` has a symbol, a security type, a conId, a currency and
     an exchange - and no listing exchange. It is not a contract, and the wire delivers it.
 
-    The inline block read both venue fields and refused. The first form of
-    the extraction let the one field the object has speak for the one it
-    lacks: the request passed the match, the placement path failed on a
-    missing attribute and filed the approval's intent REJECTED - terminal for
-    that key - so the approved order itself could no longer be placed.
+    The inline block read both venue fields, raised on the one that is not
+    there, and refused: "could not be verified". The first form of the
+    extraction let the one field the object has speak for the one it lacks:
+    the request passed the match, the placement path failed on a missing
+    attribute and filed the approval's intent REJECTED - terminal for that
+    key - so the approved order itself could no longer be placed.
     """
     proposal = _proposal(metadata={'con_id': 100})              # names the venue NASDAQ
     pid = _store(trader, proposal)
@@ -545,7 +604,9 @@ async def test_a_trade_log_row_sent_as_the_contract_opens_nothing_and_spends_not
     api = TraderServiceApi(trader)
 
     refused = await api.place_expressive_order(**delivered)
-    assert refused.error == MISMATCH
+    assert refused.error == UNVERIFIED + "'TradeLogSimple' object has no attribute 'primaryExchange'"
+    _, reason, swallowed = await _as_the_block_answered(trader, delivered)
+    assert refused.error == f'Opening authorization refused: {reason}' and swallowed == IN_THE_CONDITIONS
     assert _nothing_reached_the_broker(trader)
 
     # the approval is still there to be spent, once, on its own order
@@ -702,6 +763,123 @@ async def test_one_approval_is_one_order_of_one_owner_whatever_is_tried_around_i
     assert reference == f'mmr:{exact["client_intent_id"]}'
 
 
+# -- ... at the approved prices: the near misses of a number ----------------------------------
+# The execution spec is compared whole, and its prices are numbers. A comparison
+# that takes a price within a tolerance of the approved one for the approved one
+# passed every test this file had: the only price ever changed was the limit,
+# from 10.50 to 99.00. Through the real stack that comparison places a LIMIT at
+# 11.00 - and at 10.51, and at 10.499999 - for an approved 10.50. Here every
+# price an approved order can carry is moved by one ulp, one cent, one percent
+# and a half, each way, and each of those is another order.
+
+_PRICED_ORDERS: Dict[str, Dict[str, ExecutionSpec]] = {
+    # the entry is a limit at 10.50 in each; a long's stop sits below it and its target above,
+    # a short's the other way round
+    'BUY': {
+        'a bracket': ExecutionSpec(order_type='LIMIT', limit_price=10.5, exit_type='BRACKET',
+                                   take_profit_price=12.0, stop_loss_price=9.0, tif='GTC'),
+        'a stop loss': ExecutionSpec(order_type='LIMIT', limit_price=10.5, exit_type='STOP_LOSS',
+                                     stop_loss_price=9.25, tif='GTC'),
+        'a trailing stop by percent': ExecutionSpec(order_type='LIMIT', limit_price=10.5, exit_type='TRAILING_STOP',
+                                                    trailing_stop_percent=2.0, tif='GTC'),
+        'a trailing stop by amount': ExecutionSpec(order_type='LIMIT', limit_price=10.5, exit_type='TRAILING_STOP',
+                                                   trailing_stop_amount=0.75, tif='GTC'),
+    },
+    'SELL': {
+        'a bracket': ExecutionSpec(order_type='LIMIT', limit_price=10.5, exit_type='BRACKET',
+                                   take_profit_price=9.0, stop_loss_price=12.0, tif='GTC'),
+    },
+}
+# The entries of an execution spec that are numbers, written out (ExecutionSpec's Optional[float] fields).
+_NUMERIC_ENTRIES = ('limit_price', 'take_profit_price', 'stop_loss_price', 'trailing_stop_percent',
+                    'trailing_stop_amount')
+_PRICE_NEAR_MISSES = [
+    (action, order, entry, how)
+    for action, orders in _PRICED_ORDERS.items() for order, spec in orders.items()
+    for entry in _NUMERIC_ENTRIES if entry in spec.to_dict()
+    for how in _moved(1.0)]
+
+
+def _legs(trader) -> List[tuple]:
+    """Every order sent, with the prices it carries: (side, type, limit, stop / trail amount, trail percent)."""
+    def price(value):
+        return None if value is None else float(value)
+    return [(t.order.action, t.order.orderType, price(t.order.lmtPrice), price(t.order.auxPrice),
+             price(t.order.trailingPercent)) for t in trader.placed]
+
+
+def test_the_numeric_entries_are_every_number_an_execution_spec_holds():
+    """Walked: a price added to ExecutionSpec must be moved here like the others."""
+    numbers = {field.name for field in dataclasses.fields(ExecutionSpec) if field.type == Optional[float]}
+    assert numbers == set(_NUMERIC_ENTRIES)
+    carried = {entry for orders in _PRICED_ORDERS.values() for spec in orders.values() for entry in spec.to_dict()}
+    assert set(_NUMERIC_ENTRIES) <= carried, 'an entry no priced order above carries is never moved'
+
+
+def test_a_moved_price_is_another_price():
+    """Guard the guard: eight moves, each way, none of them the price - for every approved price."""
+    prices = {spec.to_dict()[entry] for orders in _PRICED_ORDERS.values() for spec in orders.values()
+              for entry in _NUMERIC_ENTRIES if entry in spec.to_dict()} | {10.5}
+    assert prices == {10.5, 12.0, 9.0, 9.25, 2.0, 0.75}
+    for price in prices:
+        moved = _moved(price)
+        assert len(moved) == 8 == len(set(moved.values())) and price not in moved.values()
+        assert all(math.isfinite(value) and value > 0 for value in moved.values())
+        assert sum(value > price for value in moved.values()) == 4
+        assert abs(moved['one ulp higher'] - price) < 1e-14 and abs(moved['one ulp lower'] - price) < 1e-14
+        assert moved['one cent higher'] - price == pytest.approx(0.01) == price - moved['one cent lower']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action,order,expected', [
+    ('BUY', 'a bracket', [('BUY', 'LMT', 10.5, None, None), ('SELL', 'LMT', 12.0, None, None),
+                          ('SELL', 'STP', None, 9.0, None)]),
+    ('BUY', 'a stop loss', [('BUY', 'LMT', 10.5, None, None), ('SELL', 'STP', None, 9.25, None)]),
+    ('BUY', 'a trailing stop by percent', [('BUY', 'LMT', 10.5, None, None), ('SELL', 'TRAIL', None, None, 2.0)]),
+    ('BUY', 'a trailing stop by amount', [('BUY', 'LMT', 10.5, None, None), ('SELL', 'TRAIL', None, 0.75, None)]),
+    ('SELL', 'a bracket', [('SELL', 'LMT', 10.5, None, None), ('BUY', 'LMT', 9.0, None, None),
+                           ('BUY', 'STP', None, 12.0, None)]),
+])
+async def test_the_exact_priced_order_is_placed_at_the_approved_prices(trader, action, order, expected):
+    """The control for the refusals below: entry and legs go out, each at the price that was approved."""
+    proposal = _proposal(action, execution=_PRICED_ORDERS[action][order])
+    pid = _store(trader, proposal)
+    result = await TraderServiceApi(trader).place_expressive_order(**_wire(pid, proposal))
+    assert result.is_success(), result.error
+    assert _legs(trader) == expected
+    assert {float(t.order.totalQuantity) for t in trader.placed} == {7.0}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action,order,entry,how', _PRICE_NEAR_MISSES,
+                         ids=[f'{action} {order}: {entry} {how}' for action, order, entry, how in _PRICE_NEAR_MISSES])
+async def test_a_price_moved_a_little_or_a_lot_is_another_order(trader, action, order, entry, how):
+    """Each number of the approved spec, moved each way by one ulp, one cent, one percent and a half.
+
+    Refused as a mismatch - not by the geometry of the legs, which several of
+    these would also break - and nothing reaches the broker; the approval is
+    still there, and its own order is then placed at the approved prices.
+    """
+    approved = _PRICED_ORDERS[action][order]
+    proposal = _proposal(action, execution=approved)
+    pid = _store(trader, proposal)
+    exact = _wire(pid, proposal)
+    price = exact['execution_spec'][entry]
+    moved = _moved(price)[how]
+    assert moved != price
+    api = TraderServiceApi(trader)
+
+    refused = await api.place_expressive_order(
+        **dict(exact, execution_spec={**exact['execution_spec'], entry: moved}))
+    assert refused.error == MISMATCH, (entry, price, moved, _legs(trader))
+    assert _nothing_reached_the_broker(trader), (entry, price, moved, _legs(trader))
+
+    placed = await api.place_expressive_order(**exact)
+    assert placed.is_success(), placed.error
+    assert _legs(trader)[0] == (action, 'LMT', 10.5, None, None)
+    assert price in {value for leg in _legs(trader) for value in leg[2:]}
+
+
 # -- the amount budget, at a non-unit FX rate and with a multiplier -----------------------
 
 def _option() -> Contract:
@@ -800,6 +978,98 @@ async def test_an_amount_proposal_the_server_cannot_value_authorises_nothing(tmp
         _close(trader)
 
 
+# -- ... valued for the side the order is on -------------------------------------------------
+# The budget is valued at the last trade, and where there is none at the side the
+# order would trade at: the ask for a BUY, the bid for a SELL. Every budget case
+# above has a last trade or no price at all, so the side never decided anything:
+# the handler could ask for the valuation of the OTHER side and every test passed.
+# The quote is 1.95 / 2.10; the budget is 28,000 CAD and admits 28,280.
+
+def _has_not_traded(trader) -> None:
+    """The option has a bid and an ask and has never traded: no last, no close."""
+    nan = float('nan')
+    quote = SimpleNamespace(contract=_option(), last=nan, close=nan, ask=2.10, bid=1.95)
+    trader.client.get_snapshot.return_value = quote
+    trader.client.ib.tickers = lambda: [quote]
+
+
+async def _budget_request(trader, action: str, contracts: float, age: Optional[dt.timedelta] = None):
+    proposal = dataclasses.replace(_budget_proposal(), action=action)
+    pid = _store(trader, proposal, age=age)
+    return await TraderServiceApi(trader).place_expressive_order(
+        **_wire(pid, proposal, contract=_option(), quantity=contracts))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action,contracts,authorised', [
+    ('BUY', 100.0, False),      # at the ask: 100 x 2.10 x 100 x 1.40 = 29,400 CAD. At the bid it would be 27,300.
+    ('BUY', 95.0, True),        # at the ask: 27,930 CAD
+    ('SELL', 102.0, True),      # at the bid: 102 x 1.95 x 100 x 1.40 = 27,846 CAD. At the ask it would be 29,988.
+    ('SELL', 104.0, False),     # at the bid: 28,392 CAD
+])
+async def test_without_a_last_trade_the_budget_is_valued_on_the_side_the_order_trades_at(
+        tmp_path, action, contracts, authorised):
+    """A BUY pays the ask and a SELL receives the bid: valued on the other side, a BUY of 100
+    contracts fits a budget it exceeds by five percent, and a SELL the budget covers is refused."""
+    trader = _budget_trader(tmp_path)
+    try:
+        _has_not_traded(trader)
+        result = await _budget_request(trader, action, contracts)
+        if authorised:
+            assert result.is_success(), result.error
+            assert _sent(trader) == [(300, action, contracts, 'MKT')]
+        else:
+            assert result.error == MISMATCH
+            assert _nothing_reached_the_broker(trader)
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('contracts,authorised', [
+    (100.0, True),      # at the last trade (2.00): 28,000 CAD
+    (102.0, False),     # at the last trade: 28,560 CAD - over. At the bid (1.95) it would be 27,846 and pass.
+])
+async def test_a_sell_is_budgeted_at_the_last_trade_too_not_at_the_bid(tmp_path, contracts, authorised):
+    """The anchor is the last trade for both sides: it is the price the approver sized at."""
+    trader = _budget_trader(tmp_path)
+    try:
+        result = await _budget_request(trader, 'SELL', contracts)
+        if authorised:
+            assert result.is_success(), result.error
+            assert _sent(trader) == [(300, 'SELL', contracts, 'MKT')]
+        else:
+            assert result.error == MISMATCH
+            assert _nothing_reached_the_broker(trader)
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('age,authorised', [
+    (dt.timedelta(hours=1), True),
+    (dt.timedelta(hours=24), True),                             # exactly its time to live
+    (dt.timedelta(hours=24, microseconds=1), False),
+    (dt.timedelta(days=35), False),
+])
+async def test_an_amount_proposal_goes_stale_like_any_other(tmp_path, age, authorised):
+    """Sized by an amount or by a quantity, a proposal past its time to live may not open:
+    its budget was approved against prices that are as old as it is."""
+    trader = _budget_trader(tmp_path)
+    trader.proposal_ttl = DAY
+    try:
+        with _clock(NOW):
+            result = await _budget_request(trader, 'BUY', 100.0, age=age)
+        if authorised:
+            assert result.is_success(), result.error
+            assert _sent(trader) == [(300, 'BUY', 100.0, 'MKT')]
+        else:
+            assert 'is older than proposal_ttl_hours (24h;' in str(result.error), result.error
+            assert _nothing_reached_the_broker(trader)
+    finally:
+        _close(trader)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('evaluable,authorised', [
     ('yes', True), (1, True), (np.bool_(True), True), ('', False), (0, False), (None, False),
@@ -894,6 +1164,24 @@ async def test_a_proposal_opens_only_within_its_time_to_live(trader, age, ttl, a
         result = await TraderServiceApi(trader).place_expressive_order(**_wire(pid, proposal))
     assert result.is_success() is authorised, result.error
     assert bool(trader.placed) is authorised
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('ttl', [24, 24.0, '24h'])
+@pytest.mark.parametrize('label', ['one share more', 'the other side', 'another strategy', 'the limit one cent higher'])
+async def test_a_mismatch_opens_nothing_whether_or_not_the_age_can_be_judged(trader, ttl, label):
+    """The age rule raises on a time to live that is not a timedelta (the BUG-59a setting).
+
+    A request that is NOT the approved order never reaches it: refused as a
+    mismatch, and nothing is sent. With the match collapsed to "a row
+    exists", the age block is entered, raises, and - because allow_open was
+    already assigned - BUY 8 goes out for an approved 7.
+    """
+    trader.proposal_ttl = ttl
+    pid, request = _perturbed(trader, [label])
+    result = await TraderServiceApi(trader).place_expressive_order(**request)
+    assert result.error == MISMATCH, (label, ttl, _sent(trader))
+    assert _nothing_reached_the_broker(trader), (label, ttl, _sent(trader))
 
 
 # -- reductions need no proposal ---------------------------------------------------------
@@ -1095,6 +1383,11 @@ SIZING = 'while judging the size'
 AFTER_THE_MATCH_WAS_ASSIGNED = 'after the match was assigned'
 
 
+def _described(value: Any) -> Tuple[str, str]:
+    """A value as its type and its repr: ``np.True_`` and ``True`` are equal and are not the same thing."""
+    return f'{type(value).__module__}.{type(value).__qualname__}', repr(value)
+
+
 class _GateOnlyTrader:
     """Everything the authorization block touches on the trader, and nothing that places.
 
@@ -1108,12 +1401,20 @@ class _GateOnlyTrader:
         self.proposal_ttl = ttl
         self._valuation = valuation
         self._reducible = reducible
-        self.valuations = 0
+        self.asked: list = []           # every valuation asked for: of which order, and how
         self.forwarded: list = []
 
+    @property
+    def valuations(self) -> int:
+        return len(self.asked)
+
     async def _tier_notional(self, contract, action, quantity, order_type, limit_price, **kwargs):
+        # WHICH order is valued is part of the question: the side decides whether the ask or
+        # the bid stands in for a missing last trade.
+        self.asked.append((type(contract).__name__, _described(getattr(contract, 'conId', None)),
+                           _described(action), _described(quantity), _described(order_type),
+                           _described(limit_price), sorted(kwargs.items())))
         assert kwargs == dict(target_currency='BASE', anchor='last', limit_pushes_up=False)
-        self.valuations += 1
         if isinstance(self._valuation, Exception):
             raise self._valuation
         return self._valuation
@@ -1206,19 +1507,23 @@ _UNREADABLE_VALUES = [lambda: _SNAN, lambda: _Unreadable(KeyError), lambda: _Unr
 
 
 @st.composite
-def _rows(draw, missing=True):
+def _rows(draw, missing=True, sized_by=('quantity', 'quantity', 'amount', 'amount', 'both', 'neither')):
     """A stored row as ProposalStore.get returns one (or None: no such row)."""
     if missing and draw(st.integers(0, 11)) == 0:
         return None
     metadata: Dict[str, Any] = {}
-    key = draw(st.sampled_from(['con_id', 'con_id', 'con_id', 'conId', None]))
-    if key:
-        metadata[key] = draw(st.sampled_from([100, 100, 100, 101, 100.0, '100', None]))
+    recorded = st.sampled_from([100, 100, 100, 101, 100.0, '100', None])
+    key = draw(st.sampled_from(['con_id', 'con_id', 'con_id', 'conId', 'under both keys', None]))
+    if key == 'under both keys':        # not a row any writer produces: `con_id` is the one that is read
+        metadata['conId'] = draw(recorded)
+        metadata['con_id'] = draw(recorded)
+    elif key:
+        metadata[key] = draw(recorded)
     if draw(st.booleans()):
         metadata['strategy'] = draw(st.sampled_from(['orb_audit', 'orb_audit', '', 0, 'proposal']))
     if draw(st.integers(0, 3)) == 0:
         metadata['client_intent_id'] = draw(st.sampled_from(['custom-key', '', 0]))
-    sized = draw(st.sampled_from(['quantity', 'quantity', 'amount', 'amount', 'both', 'neither']))
+    sized = draw(st.sampled_from(list(sized_by)))
     return TradeProposal(
         symbol=draw(_SYMBOLS), action=draw(_SIDES),
         quantity=draw(_FLOATS) if sized in ('quantity', 'both') else None,
@@ -1233,10 +1538,21 @@ def _rows(draw, missing=True):
 
 
 _GARBAGE = st.sampled_from([None, 'seven', [7.0], {'a': 1}, True, 10 ** 400, Decimal('7'), b'7', 7])
+# The approved quantity as numpy delivers a number: the size verdict on it is a numpy bool, not a bool.
+_NUMPY_NUMBERS = [lambda: np.int64(7), lambda: np.float32(7.0), lambda: np.float64(7.0), lambda: np.array(7.0),
+                  lambda: np.array([7.0]), lambda: np.int64(8), lambda: np.float64('nan')]
 
 
 def _spec_of(row: TradeProposal) -> Dict[str, Any]:
     return (row.execution if row.execution is not None else ExecutionSpec()).to_dict()
+
+
+def _with_a_price_moved(spec: Dict[str, Any], how: str) -> Dict[str, Any]:
+    """``spec`` with its first price moved (see ``_moved``); one with no price gets a limit near 10.50."""
+    for entry in _NUMERIC_ENTRIES:
+        if isinstance(spec.get(entry), float):
+            return {**spec, entry: _moved(spec[entry])[how]}
+    return {**spec, 'limit_price': _moved(10.5)[how]}
 
 
 @st.composite
@@ -1281,7 +1597,9 @@ def _requests(draw, row):
                         ['AUDIT', 'OTHER', 'STK', 'OPT', 100, 101, 0, 'USD', 'AUD', '', None, [100], '100']))
                 setattr(request['contract'], field, value)
         elif field == 'quantity':
-            request['quantity'] = draw(st.one_of(_FLOATS, _GARBAGE, unreadable.map(lambda make: make())))
+            request['quantity'] = draw(st.one_of(
+                _FLOATS, _GARBAGE, unreadable.map(lambda make: make()),
+                st.sampled_from(_NUMPY_NUMBERS).map(lambda make: make())))
         elif field == 'execution_spec':
             spec = request['execution_spec']
             request['execution_spec'] = draw(st.sampled_from([
@@ -1289,6 +1607,9 @@ def _requests(draw, row):
                 lambda: {}, lambda: None, lambda: 'MARKET', lambda: [1],
                 lambda: {**spec, 'limit_price': _SNAN}, lambda: {**spec, 'outside_rth': _SNAN},
                 lambda: {**spec, 'tif': _Unreadable(KeyError)}, lambda: _Unreadable(RuntimeError),
+                # a price moved a little: another order
+                lambda: _with_a_price_moved(spec, 'one ulp higher'), lambda: _with_a_price_moved(spec, 'one cent lower'),
+                lambda: _with_a_price_moved(spec, 'one percent higher'), lambda: _with_a_price_moved(spec, 'half'),
             ]))()
         elif field == 'action':
             request['action'] = draw(st.sampled_from(
@@ -1299,6 +1620,9 @@ def _requests(draw, row):
                 [lambda: 'proposal', lambda: 'orb_audit', lambda: 'custom-key', lambda: 'proposal:7',
                  lambda: '', lambda: None, lambda: 0, lambda: 'PROPOSAL', lambda: 'proposal:7 ',
                  lambda: _Unreadable(KeyError)]))()
+    if isinstance(request['quantity'], float) and draw(st.integers(0, 5)) == 0:
+        # the same size as numpy spells it: equal to what it was, and the size verdict on it is numpy's
+        request['quantity'] = draw(st.sampled_from([np.float64, np.float32, np.array]))(request['quantity'])
     return request
 
 
@@ -1308,6 +1632,11 @@ _VALUATIONS = st.sampled_from([
     # `evaluable` is read for its truth, as it was inline: a yes that is not True, a no that is not False
     (1000.0, 'yes'), (1000.0, 1), (np.float64(1000.0), np.bool_(True)), (1000.0, ''), (1000.0, 0),
     (1000.0, None),
+    # a numpy base: the budget comparison answers with a numpy bool, which is what the block forwarded
+    (np.float64(1000.0), True), (np.float64(999.0), True), (np.float32(1000.0), True),
+    (np.float64(2000.0), True), (np.array([1000.0]), True),
+    # not a pair at all (only a stub returns one): the block raised while unpacking it, and said so
+    (1000.0,), (1000.0, True, 'extra'), None, 'ab',
 ])
 
 
@@ -1351,74 +1680,41 @@ def _with_spec(case, **entries):
 
 _LIMIT = ExecutionSpec(order_type='LIMIT', limit_price=10.5, tif='GTC')
 _AS_REVIEWED: Dict[str, Any] = dict(required=True, ttl=DAY, valuation=(0.0, False), reducible=0.0)
+_WITH_A_REDUCTION: Dict[str, Any] = dict(_AS_REVIEWED, reducible=5.0)
+_NUMPY_BOOL = _described(np.True_)[0]       # numpy's bool, whatever this numpy calls it - never 'builtins.bool'
 
 
-@given(case=_cases(), required=st.sampled_from([True, True, True, False]), ttl=_TTLS,
-       valuation=_VALUATIONS, reducible=st.sampled_from([0.0, 0.0, 5.0]))
-# the four shapes the property distinguishes, so none of them rests on luck:
-@example(case=_exact_case(), required=True, ttl=DAY, valuation=(0.0, False), reducible=0.0)
-@example(case=_exact_case(quantity=None, amount=1000.0), required=True, ttl=DAY,
-         valuation=(1010.0, True), reducible=0.0)
-@example(case=_with(_exact_case(), quantity=None), required=True, ttl=DAY,
-         valuation=(0.0, False), reducible=0.0)
-@example(case=_exact_case(), required=True, ttl=24, valuation=(0.0, False), reducible=0.0)
-@example(case=_exact_case(created_at=NOW - dt.timedelta(days=35)), required=True, ttl=DAY,
-         valuation=(0.0, False), reducible=5.0)
-# The counterexamples of record: what the first form of the extraction answered differently
-# from the block. A signalling NaN where a number belongs - beside an earlier difference (the
-# block never reached it: "does not match") and alone (the block raised on it) ...
-@example(case=_with_contract(_exact_case(status='PENDING'), conId=_SNAN), **_AS_REVIEWED)
-@example(case=_with_contract(_with(_exact_case(), action='SELL'), conId=_SNAN), **_AS_REVIEWED)
-@example(case=_with_contract(_exact_case(symbol='OTHER'), conId=_SNAN), **_AS_REVIEWED)
-@example(case=_with_contract(_exact_case(), conId=_SNAN), **_AS_REVIEWED)
-@example(case=_with_spec(_exact_case(status='PENDING', execution=_LIMIT), limit_price=_SNAN), **_AS_REVIEWED)
-@example(case=_with_spec(_exact_case(execution=_LIMIT), limit_price=_SNAN), **_AS_REVIEWED)
-@example(case=_with_spec(_exact_case(), outside_rth=_SNAN), **_AS_REVIEWED)
-@example(case=_with(_exact_case(), quantity=_SNAN), **_AS_REVIEWED)
-# ... a value whose comparison raises something else again ...
-@example(case=_with_contract(_exact_case(status='PENDING'), conId=_Unreadable(KeyError)), **_AS_REVIEWED)
-@example(case=_with_contract(_exact_case(), symbol=_Unreadable(RuntimeError)), **_AS_REVIEWED)
-# ... an object that has only some of a contract's fields: the block refused it, the first form
-# of the extraction let the one venue field it has speak for the one it lacks ...
-@example(case=_with(_exact_case(exchange='NASDAQ'), contract=_trade_log_row()), **_AS_REVIEWED)
-@example(case=_with(_exact_case(exchange='NASDAQ'), contract=SimpleNamespace(
-    symbol='AUDIT', secType='STK', conId=100, currency='USD', primaryExchange='NASDAQ')), **_AS_REVIEWED)
-@example(case=_with(_exact_case(exchange='NASDAQ'), contract=_UnreadableListing()), **_AS_REVIEWED)
-@example(case=_with(_exact_case(exchange='NASDAQ', status='PENDING'), contract=_UnreadableListing()),
-         **_AS_REVIEWED)
-@example(case=_with(_exact_case(), contract=_trade_log_row()), **_AS_REVIEWED)      # no venue named: passes
-# ... a row without an execution spec, and a valuation that says yes without saying True.
-@example(case=_exact_case(execution=None), **_AS_REVIEWED)
-@example(case=_exact_case(execution=None, status='PENDING'), **_AS_REVIEWED)
-@example(case=_exact_case(quantity=None, amount=1000.0), required=True, ttl=DAY,
-         valuation=(1000.0, 'yes'), reducible=0.0)
-@example(case=_exact_case(quantity=None, amount=1000.0), required=True, ttl=DAY,
-         valuation=(np.float64(1000.0), np.bool_(True)), reducible=0.0)
-@settings(max_examples=3000, deadline=None,
-          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
-def test_the_handler_gives_the_verdicts_of_the_block_as_it_stood_at_a46ee8a(
-        case, required, ttl, valuation, reducible):
-    """For ALL stored rows and ALL requests, well-formed or not, readable or not.
+def _budgeted(valuation, **setting) -> Dict[str, Any]:
+    return dict(_AS_REVIEWED, valuation=valuation, **setting)
 
-    Evidence for one change - moving the decision out of the handler - and
-    nothing more: when the match is changed on purpose (BUG-56, say), the
-    transcription has done its work and goes with the change.
 
-    * where the block swallowed no exception: the same verdict, the same
-      refusal text, the same valuation I/O;
-    * where it swallowed one IN THE CONDITIONS - the request agreed in
-      everything before a condition that could not be evaluated - the
-      handler refuses as the block did, and says "does not match" where the
-      block said "could not be verified". That is the one difference the
-      extraction makes, and it goes one way only: the line above covers
-      every request the block refused WITHOUT raising;
-    * where it swallowed one while reading the row or judging the size
-      (a valuation that raised): the same refusal, the same text;
-    * where it swallowed one after ``allow_open`` was assigned - the BUG-59a
-      shape - the handler authorises no more than the block did. That it
-      still authorises as MUCH is the defect, and is pinned where a defect
-      belongs: by the strict xfail at the end of this file, which would turn
-      red had moving the decision closed it.
+def _answers_as_the_block_did(case, required, ttl, valuation, reducible) -> List[str]:
+    """Run one (row, request) through the transcribed block and through the handler, and compare.
+
+    Wherever the block gave an answer the handler gives the same one:
+
+    * the same verdict;
+    * the same words - to the caller when the request is refused, and in the
+      log when a reduction is forwarded and only the log says why the rest
+      was refused. "Does not match" where the block compared and found a
+      difference; "could not be verified: <what was raised>" where it raised
+      - while reading the row, in a condition that could not be evaluated
+      (reached only when everything before it agreed), or while judging the
+      size;
+    * the same valuation asked of the trader - as often, and for the same
+      order;
+    * the same OBJECT forwarded as ``allow_open``. The block forwarded its
+      size verdict unconverted, which for a numpy quantity or a numpy
+      valuation is a numpy bool, and the placement path hashes it into the
+      durable intent fingerprint.
+
+    The one case set apart is an exception swallowed after ``allow_open``
+    was assigned - the BUG-59a shape. There the handler must authorise no
+    more than the block did. That it still authorises as MUCH is the defect,
+    and is pinned where a defect belongs: by the strict xfail at the end of
+    this file, which would turn red had moving the decision closed it.
+
+    Returns what happened, as labels (the property reports them as events).
     """
     row, request = case
     reference_trader = _GateOnlyTrader(required, ttl, valuation, reducible)
@@ -1429,31 +1725,327 @@ def test_the_handler_gives_the_verdicts_of_the_block_as_it_stood_at_a46ee8a(
     trader = _GateOnlyTrader(required, ttl, valuation, reducible)
     with mock.patch.object(ProposalStore, '__init__', lambda self, path: None), \
             mock.patch.object(ProposalStore, 'get', lambda self, proposal_id: copy.deepcopy(row)), \
+            mock.patch.object(trader_service_api.logging, 'warning') as warning, \
             _clock(NOW):
         result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**copy.deepcopy(request)))
+    logged = [call.args[1] for call in warning.call_args_list
+              if call.args[0] == 'proposal authorization refused opening remainder: %s']
 
-    event('reference: ' + ('authorised' if allow_open else 'refused')
-          + (f', exception swallowed {swallowed}' if swallowed else ''))
-    if reference_trader.valuations:
-        event('reference: the order was valued by the server')
     handler_allows = bool(trader.forwarded) and bool(trader.forwarded[0]['allow_open'])
     if swallowed == AFTER_THE_MATCH_WAS_ASSIGNED:
         assert handler_allows <= bool(allow_open), (row, request)
     else:
         assert handler_allows is bool(allow_open), (row, request, swallowed, result.error)
+        # the words, wherever they go
+        assert logged == ([] if allow_open else [reason]), (row, request, swallowed)
+        # and the verdict itself, as the object it is
+        for forwarded in trader.forwarded:
+            assert _described(forwarded['allow_open']) == _described(allow_open), (row, request, swallowed)
     if not handler_allows:
         if reducible <= 0:          # nothing to reduce: the request is refused at the RPC
             assert not trader.forwarded and not result.is_success()
-            if swallowed == IN_THE_CONDITIONS:
-                assert result.error == MISMATCH, (row, request, reason)
-            elif swallowed != AFTER_THE_MATCH_WAS_ASSIGNED:
+            if swallowed != AFTER_THE_MATCH_WAS_ASSIGNED:
                 assert result.error == f'Opening authorization refused: {reason}', (row, request, swallowed)
             else:
                 assert str(result.error).startswith('Opening authorization refused: ')
         else:                       # the reduction goes on, with nothing allowed to open
             forwarded, = trader.forwarded
             assert not forwarded['allow_open']
-    assert trader.valuations == reference_trader.valuations, (row, request, swallowed)
+    assert trader.asked == reference_trader.asked, (row, request, swallowed)
+
+    labels = ['reference: ' + ('authorised' if allow_open else 'refused')
+              + (f', exception swallowed {swallowed}' if swallowed else '')]
+    if reference_trader.valuations:
+        labels.append('reference: the order was valued by the server')
+    if trader.forwarded:
+        labels.append(f'forwarded: allow_open is a {_described(trader.forwarded[0]["allow_open"])[0]}')
+    return labels
+
+
+# The cases of record: the shapes the property distinguishes, so that none of them rests on luck,
+# and every request an earlier form of the extraction answered differently from the block.
+# label -> (the stored row and the request, the setting, what must be seen to have happened)
+_OF_RECORD: Dict[str, tuple] = {
+    'the exact order': (_exact_case(), _AS_REVIEWED, 'reference: authorised'),
+    'an amount proposal valued one percent over its budget': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((1010.0, True)), 'reference: authorised'),
+    'a quantity that is None': (
+        _with(_exact_case(), quantity=None), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'a time to live that is a number of hours (the BUG-59a setting)': (
+        _exact_case(), dict(_AS_REVIEWED, ttl=24),
+        f'reference: authorised, exception swallowed {AFTER_THE_MATCH_WAS_ASSIGNED}'),
+    'a proposal five weeks old, beside a reduction': (
+        _exact_case(created_at=NOW - dt.timedelta(days=35)), _WITH_A_REDUCTION, 'reference: refused'),
+    # What the FIRST form of the extraction answered differently. A signalling NaN where a number
+    # belongs - beside an earlier difference (the block never reached it: "does not match") ...
+    'a PENDING row and a signalling NaN conId': (
+        _with_contract(_exact_case(status='PENDING'), conId=_SNAN), _AS_REVIEWED, 'reference: refused'),
+    'the other side and a signalling NaN conId': (
+        _with_contract(_with(_exact_case(), action='SELL'), conId=_SNAN), _AS_REVIEWED, 'reference: refused'),
+    'another symbol and a signalling NaN conId': (
+        _with_contract(_exact_case(symbol='OTHER'), conId=_SNAN), _AS_REVIEWED, 'reference: refused'),
+    'a PENDING row and a signalling NaN limit': (
+        _with_spec(_exact_case(status='PENDING', execution=_LIMIT), limit_price=_SNAN), _AS_REVIEWED,
+        'reference: refused'),
+    'a PENDING row and a conId that cannot be read': (
+        _with_contract(_exact_case(status='PENDING'), conId=_Unreadable(KeyError)), _AS_REVIEWED,
+        'reference: refused'),
+    # ... and alone, where the block raised on it: "could not be verified". The SECOND form of the
+    # extraction answered these "does not match".
+    'only a signalling NaN conId': (
+        _with_contract(_exact_case(), conId=_SNAN), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'only a signalling NaN limit': (
+        _with_spec(_exact_case(execution=_LIMIT), limit_price=_SNAN), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'only a signalling NaN flag of the spec': (
+        _with_spec(_exact_case(), outside_rth=_SNAN), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'only a signalling NaN quantity': (
+        _with(_exact_case(), quantity=_SNAN), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'only a symbol that cannot be read': (
+        _with_contract(_exact_case(), symbol=_Unreadable(RuntimeError)), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'only a signalling NaN conId, beside a reduction (the log line alone says why)': (
+        _with_contract(_exact_case(), conId=_SNAN), _WITH_A_REDUCTION,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'only a quantity that is text, beside a reduction': (
+        _with(_exact_case(), quantity='seven'), _WITH_A_REDUCTION,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    # An object that has only some of a contract's fields: the block refused it, the first form of
+    # the extraction let the one venue field it has speak for the one it lacks.
+    'a trade-log row for a proposal that names its venue': (
+        _with(_exact_case(exchange='NASDAQ'), contract=_trade_log_row()), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'an object without a route for a proposal that names its venue': (
+        _with(_exact_case(exchange='NASDAQ'), contract=SimpleNamespace(
+            symbol='AUDIT', secType='STK', conId=100, currency='USD', primaryExchange='NASDAQ')), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'a listing exchange that raises for a proposal that names its venue': (
+        _with(_exact_case(exchange='NASDAQ'), contract=_UnreadableListing()), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'a listing exchange that raises, and a PENDING row': (
+        _with(_exact_case(exchange='NASDAQ', status='PENDING'), contract=_UnreadableListing()), _AS_REVIEWED,
+        'reference: refused'),
+    'a trade-log row for a proposal that names no venue (it passes the match)': (
+        _with(_exact_case(), contract=_trade_log_row()), _AS_REVIEWED, 'reference: authorised'),
+    # A row without an execution spec, and a valuation that says yes without saying True.
+    'a row without an execution spec': (
+        _exact_case(execution=None), _AS_REVIEWED, f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'a PENDING row without an execution spec': (
+        _exact_case(execution=None, status='PENDING'), _AS_REVIEWED, 'reference: refused'),
+    "a valuation whose 'evaluable' is the text yes": (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((1000.0, 'yes')), 'reference: authorised'),
+    'a valuation of numpy numbers': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((np.float64(1000.0), np.bool_(True))),
+        f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    # What the SECOND form answered differently and no test saw: the approved quantity, or the
+    # valuation, as a numpy number. The block forwarded its size verdict - a numpy bool.
+    'the approved quantity as a numpy integer': (
+        _with(_exact_case(), quantity=np.int64(7)), _AS_REVIEWED, f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    'the approved quantity as a numpy float32': (
+        _with(_exact_case(), quantity=np.float32(7.0)), _AS_REVIEWED, f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    'the approved quantity as a 0-d array': (
+        _with(_exact_case(), quantity=np.array(7.0)), _AS_REVIEWED, f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    'the approved quantity as an array of one (not a number: the block raised on it)': (
+        _with(_exact_case(), quantity=np.array([7.0])), _AS_REVIEWED,
+        f'reference: refused, exception swallowed {IN_THE_CONDITIONS}'),
+    'a budget valued within, as an array of one (the verdict forwarded is an array)': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((np.array([1000.0]), True)),
+        'forwarded: allow_open is a numpy.ndarray'),
+    'another quantity as a numpy integer, beside a reduction': (
+        _with(_exact_case(), quantity=np.int64(8)), _WITH_A_REDUCTION, f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    'a budget valued within, as a numpy float': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((np.float64(1000.0), True)),
+        f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    'a budget valued over, as a numpy float, beside a reduction': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((np.float64(2000.0), True), reducible=5.0),
+        f'forwarded: allow_open is a {_NUMPY_BOOL}'),
+    # A valuation that is not a pair (only a stub returns one), and a price moved by one ulp.
+    'a valuation of three values': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted((1000.0, True, 'extra')),
+        f'reference: refused, exception swallowed {SIZING}'),
+    'a valuation that is None': (
+        _exact_case(quantity=None, amount=1000.0), _budgeted(None),
+        f'reference: refused, exception swallowed {SIZING}'),
+    'the limit one ulp above the approved one': (
+        _with_spec(_exact_case(execution=_LIMIT), limit_price=math.nextafter(10.5, math.inf)), _AS_REVIEWED,
+        'reference: refused'),
+}
+
+
+@pytest.mark.parametrize('label', list(_OF_RECORD))
+def test_a_case_of_record_is_answered_as_the_block_answered_it(label):
+    case, setting, expected = _OF_RECORD[label]
+    happened = _answers_as_the_block_did(case, **setting)
+    assert expected in happened, happened
+
+
+def test_a_numpy_verdict_is_forwarded_as_the_numpy_bool_it_is():
+    """The plainest statement of it: 7 == np.int64(7) is numpy's True, and that is what goes on."""
+    assert _NUMPY_BOOL != _described(True)[0]
+    row, request = _with(_exact_case(), quantity=np.int64(7))
+    trader = _GateOnlyTrader(**_AS_REVIEWED)
+    with mock.patch.object(ProposalStore, '__init__', lambda self, path: None), \
+            mock.patch.object(ProposalStore, 'get', lambda self, proposal_id: copy.deepcopy(row)), \
+            _clock(NOW):
+        asyncio.run(TraderServiceApi(trader).place_expressive_order(**copy.deepcopy(request)))
+    forwarded, = trader.forwarded
+    assert type(forwarded['allow_open']) is np.bool_ and forwarded['allow_open']
+    assert _described(forwarded['allow_open']) != _described(True)
+
+
+# The generated cases, by the kind of row they start from: each family gets its own share,
+# whatever seed the run is given, and no one test is long.
+_FAMILIES: Dict[str, Dict[str, Any]] = {
+    'a row sized by a quantity': dict(missing=False, sized_by=('quantity',)),
+    'a row sized by an amount': dict(missing=False, sized_by=('amount',)),
+    'a row sized by both or by neither': dict(missing=False, sized_by=('both', 'neither')),
+    'any row, or none': dict(missing=True),
+}
+
+
+@pytest.mark.parametrize('family', list(_FAMILIES))
+@given(data=st.data(), required=st.sampled_from([True, True, True, False]), ttl=_TTLS,
+       valuation=_VALUATIONS, reducible=st.sampled_from([0.0, 0.0, 5.0]))
+@settings(max_examples=750, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+def test_the_handler_answers_as_the_block_did_at_a46ee8a(family, data, required, ttl, valuation, reducible):
+    """For ALL stored rows and ALL requests, well-formed or not, readable or not.
+
+    Evidence for one change - moving the decision out of the handler - and
+    nothing more: when the match is changed on purpose (BUG-56, say), the
+    transcription has done its work and goes with the change. What "the
+    same answer" means is stated on ``_answers_as_the_block_did``. Three
+    thousand generated cases, 750 for each kind of row.
+    """
+    row = data.draw(_rows(**_FAMILIES[family]), label='the stored row')
+    request = data.draw(_requests(row), label='the request')
+    for label in _answers_as_the_block_did((row, request), required, ttl, valuation, reducible):
+        event(label)
+
+
+# -- ... on the real stack: the words of a refusal --------------------------------------------
+# A request that is not the approved order is refused "does not match". One that agrees with
+# the row in everything up to a condition the block could not evaluate - a contract that is not
+# one, a quantity that is not a number - made the block raise there, and is refused "could not
+# be verified: <what it raised>". The words are the operator's only account of why.
+
+_WORDS = {
+    # what is sent in place of the approved request            -> did the block raise on it
+    'no quantity': (dict(quantity=None), True),
+    'a quantity that is text': (dict(quantity='seven'), True),
+    'a quantity in a list': (dict(quantity=[7.0]), True),
+    'no contract': (dict(contract=None), True),
+    'a ticker where the contract belongs': (dict(contract='AUDIT'), True),
+    'a conId where the contract belongs': (dict(contract=100), True),
+    'a mapping where the contract belongs': (dict(contract={'symbol': 'AUDIT', 'conId': 100}), True),
+    # the same, beside a difference that comes EARLIER in the block: it never reached them
+    'the other side, and no contract': (dict(action='SELL', contract=None), False),
+    'another owner, and a quantity that is text': (dict(algo_name='orb_other', quantity='seven'), False),
+    'another key, and no quantity': (dict(client_intent_id='proposal:999999', quantity=None), False),
+    # ... and beside one that comes LATER: the block raised before it got there
+    'no contract, and another owner': (dict(contract=None, algo_name='orb_other'), True),
+    # a plain difference, for the control
+    'one share more': (dict(quantity=8.0), False),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('label', sorted(_WORDS))
+async def test_a_refusal_is_worded_as_the_block_worded_it(trader, label):
+    """Through the real handler and store - and the approval is still there afterwards."""
+    over, the_block_raised = _WORDS[label]
+    proposal = _proposal()
+    pid = _store(trader, proposal)
+    request = _wire(pid, proposal, **over)
+    allowed, reason, swallowed = await _as_the_block_answered(trader, request)
+    assert not allowed and (swallowed == IN_THE_CONDITIONS) is the_block_raised, label
+    api = TraderServiceApi(trader)
+
+    refused = await api.place_expressive_order(**request)
+    assert refused.error == f'Opening authorization refused: {reason}', label
+    assert refused.error.startswith(UNVERIFIED) is the_block_raised, refused.error
+    assert (refused.error == MISMATCH) is not the_block_raised, refused.error
+    assert _nothing_reached_the_broker(trader), label
+
+    placed = await api.place_expressive_order(**_wire(pid, proposal))
+    assert placed.is_success(), placed.error
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+
+
+# -- ... and an intent claimed by the block is the same intent to the handler ----------------
+# What the handler forwards as ``allow_open`` is hashed, with the rest of the request, into the
+# fingerprint the intent journal keeps: a retry with the same fingerprint is the same intent
+# ("already claimed - reconcile"), any other is refused as another payload under a used id.
+# The block forwarded its size verdict unconverted. For a quantity the wire delivers as a
+# numpy number that verdict is numpy's True; the second form of the extraction forwarded
+# Python's, json wrote `true` where it had written "np.True_", and an intent claimed before
+# that change was a stranger after it.
+
+async def _handled_as_at_a46ee8a(trader, request: Dict[str, Any]):
+    """``TraderServiceApi.place_expressive_order`` as it stood at a46ee8a, on the real trader:
+    route the contract, run the authorization block (transcribed above), refuse or forward."""
+    contract = trader_service_api._routed(trader, request['contract'])
+    allow_open, reason, _ = await _authorization_block_at_a46ee8a(
+        trader, ProposalStore(trader.duckdb_path).get, contract, request['action'], request['quantity'],
+        request['execution_spec'], request['algo_name'], request['client_intent_id'],
+        request['proposal_id'], now=NOW)
+    if not allow_open:
+        plan = trader.split_for_order(contract, request['action'], request['quantity'])
+        if plan.reduce_qty <= 0:
+            return SuccessFail.fail(error=f'Opening authorization refused: {reason}')
+    return await trader.place_expressive_order(
+        contract=contract, action=request['action'], quantity=request['quantity'],
+        execution_spec=request['execution_spec'], algo_name=request['algo_name'], approver_key='',
+        client_intent_id=request['client_intent_id'], allow_open=allow_open)
+
+
+_SEVEN = {
+    'a float': lambda: 7.0,                             # the control: what sdk.approve sends
+    # numpy numbers the wire delivers as they were sent (a float64 arrives as a float)
+    'a numpy integer': lambda: np.int64(7),
+    'a numpy float32': lambda: np.float32(7.0),
+    'a 0-d array': lambda: np.array(7.0),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claimed_by', ['the block', 'the handler'])
+@pytest.mark.parametrize('sized_by', ['a quantity', 'an amount'])
+@pytest.mark.parametrize('quantity', sorted(_SEVEN))
+async def test_an_intent_claimed_on_one_side_of_the_extraction_is_the_same_intent_on_the_other(
+        trader, quantity, sized_by, claimed_by):
+    """One approval, one intent - across the deploy that moved the decision, in either direction.
+
+    The approved order is placed by one form of the handler and retried
+    through the other. The retry must be recognised as the intent it is:
+    answered "already claimed", never "reused with a different payload", and
+    nothing more is sent.
+    """
+    proposal = _proposal() if sized_by == 'a quantity' else _proposal(quantity=None, amount=70.0)
+    pid = _store(trader, proposal)
+    delivered = _over_the_wire(_wire(pid, proposal, quantity=_SEVEN[quantity]()))
+    assert type(delivered['quantity']) is type(_SEVEN[quantity]()), 'the wire changed the number it was given'
+
+    async def as_the_block_did():
+        return await _handled_as_at_a46ee8a(trader, copy.deepcopy(delivered))
+
+    async def as_the_handler_does():
+        return await TraderServiceApi(trader).place_expressive_order(**copy.deepcopy(delivered))
+
+    claim, retry = ((as_the_block_did, as_the_handler_does) if claimed_by == 'the block'
+                    else (as_the_handler_does, as_the_block_did))
+    placed = await claim()
+    assert placed.is_success(), placed.error
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+
+    again = await retry()
+    assert str(again.error).startswith('UNKNOWN') and 'already claimed' in str(again.error), again.error
+    assert 'different account or payload' not in str(again.error)
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
 
 
 # --------------------------------------------------------------------------- 4. defects
@@ -1919,3 +2511,198 @@ def test_a_decision_that_broke_its_contract_raises_instead_of_answering():
     with mock.patch.object(authorization, 'identity_agrees', lambda agreement: True):
         with pytest.raises(deal.PostContractError, match='other side'):
             authorization.proposal_authorizes(everything_but_the_side, True, False)
+
+
+# -- what could not be verified, and when it is said -------------------------------------------
+# compare() hands back what a condition raised when - and only when - every condition before
+# it held: that is where the inline `and` chain raised, and the handler raises it there. The
+# order below is the order in which the block wrote its conditions, written out. Evaluated in
+# any other order, a request with an earlier difference would be answered "could not be
+# verified", or one the block could not verify, "does not match".
+
+# condition -> (how to make it FALSE, where a value that cannot be read makes it RAISE)
+_IN_THE_ORDER_OF_THE_BLOCK: Dict[str, Tuple[tuple, tuple]] = {
+    'approved': (('row', 'status', 'PENDING'), ('row', 'status')),
+    'side': (('request', 'action', 'SELL'), ('request', 'action')),
+    'symbol': (('contract', 'symbol', 'AUDIX'), ('contract', 'symbol')),
+    'sec_type': (('contract', 'secType', 'CFD'), ('contract', 'secType')),
+    'con_id': (('contract', 'conId', 101), ('contract', 'conId')),
+    'execution': (('request', 'execution_spec', {'order_type': 'LIMIT', 'limit_price': 10.5}),
+                  ('request', 'execution_spec')),
+    'currency': (('contract', 'currency', 'AUD'), ('contract', 'currency')),
+    'exchange': (('contract', 'primaryExchange', 'NYSE'), ('contract', 'primaryExchange')),
+    'owner': (('request', 'algo_name', 'orb_other'), ('request', 'algo_name')),
+    'intent': (('request', 'client_intent_id', 'proposal:8'), ('request', 'client_intent_id')),
+    'quantity_valid': (('request', 'quantity', float('nan')), ('request', 'quantity')),
+}
+_CONDITIONS = list(_IN_THE_ORDER_OF_THE_BLOCK)
+# one kind of exception per condition, so that WHICH condition's is handed back can be told
+_RAISES = dict(zip(_CONDITIONS, [KeyError, RuntimeError, ArithmeticError, ZeroDivisionError, OSError, LookupError,
+                                 AssertionError, RecursionError, NotImplementedError, EOFError, BufferError]))
+
+
+def _hinted_case():
+    """A row that names its currency and its venue, so that every condition is asked, and its own order."""
+    return _exact_case(currency='USD', exchange='NASDAQ')
+
+
+def _set(case, where: str, name: str, value: Any):
+    row, request = case
+    if where == 'row':
+        row = copy.copy(row)
+        setattr(row, name, value)
+        return row, request
+    if where == 'contract':
+        return _with_contract((row, request), **{name: value})
+    return _with((row, request), **{name: value})
+
+
+def _differing_at(case, condition: str):
+    return _set(case, *_IN_THE_ORDER_OF_THE_BLOCK[condition][0])
+
+
+def _unreadable_at(case, condition: str):
+    return _set(case, *_IN_THE_ORDER_OF_THE_BLOCK[condition][1], _Unreadable(_RAISES[condition]))
+
+
+def _compare_case(case) -> authorization.Comparison:
+    row, request = case
+    arguments = {name: value for name, value in request.items() if name != 'proposal_id'}
+    return authorization.compare(row, request['proposal_id'], **arguments)
+
+
+def test_the_conditions_are_the_agreement_in_the_order_the_block_wrote_them():
+    assert tuple(_CONDITIONS) == authorization.Agreement._fields
+    assert _off(_compare_case(_hinted_case()).agreement) == []
+    assert _compare_case(_hinted_case()).could_not_verify is None
+
+
+@pytest.mark.parametrize('condition', _CONDITIONS)
+def test_each_condition_can_be_made_false_and_can_be_made_impossible_to_evaluate(condition):
+    """Guard the guard for the pairs below - and the two plain statements: a difference hands
+    nothing back, a condition that cannot be evaluated hands back what it raised."""
+    differing = _compare_case(_differing_at(_hinted_case(), condition))
+    assert _off(differing.agreement) == [condition]
+    assert differing.could_not_verify is None
+
+    unreadable = _compare_case(_unreadable_at(_hinted_case(), condition))
+    assert _off(unreadable.agreement) == [condition]
+    assert type(unreadable.could_not_verify) is _RAISES[condition]
+    assert unreadable.could_not_verify.args == ('this value cannot be read',)
+
+
+_PAIRS = list(itertools.combinations(_CONDITIONS, 2))
+
+
+@pytest.mark.parametrize('earlier,later', _PAIRS, ids=[f'{earlier} before {later}' for earlier, later in _PAIRS])
+def test_what_a_condition_raised_is_handed_back_only_if_everything_before_it_agreed(earlier, later):
+    """For every pair of conditions, in the block's order."""
+    # an earlier difference, then a condition that cannot be evaluated: the chain never reached it
+    compared = _compare_case(_unreadable_at(_differing_at(_hinted_case(), earlier), later))
+    assert _off(compared.agreement) == [earlier, later]
+    assert compared.could_not_verify is None
+
+    # a condition that cannot be evaluated, then a later difference: the chain raised there
+    compared = _compare_case(_differing_at(_unreadable_at(_hinted_case(), earlier), later))
+    assert _off(compared.agreement) == [earlier, later]
+    assert type(compared.could_not_verify) is _RAISES[earlier]
+
+    # two that cannot be evaluated: the chain raised at the first
+    compared = _compare_case(_unreadable_at(_unreadable_at(_hinted_case(), earlier), later))
+    assert _off(compared.agreement) == [earlier, later]
+    assert type(compared.could_not_verify) is _RAISES[earlier]
+
+
+def test_no_row_and_no_difference_hand_nothing_back():
+    request = {key: value for key, value in _exact_case()[1].items() if key != 'proposal_id'}
+    assert authorization.compare(None, 7, **request).could_not_verify is None
+    assert authorization.compare(None, 7, **dict(request, quantity=_Unreadable(KeyError))).could_not_verify is None
+    assert _compared().could_not_verify is None
+    # the default: a Comparison built without one says nothing could not be verified
+    everything = authorization.Agreement(*([True] * len(authorization.Agreement._fields)))
+    assert authorization.Comparison(everything, 7.0, None, 7.0).could_not_verify is None
+
+
+def test_what_is_handed_back_is_what_the_condition_raised_itself():
+    """The very exception - the handler raises it, and its text is the operator's answer."""
+    snan = Decimal('sNaN')
+    compared = _compared(contract=_contract(conId=snan))
+    assert type(compared.could_not_verify).__name__ == 'InvalidOperation'
+    compared = _compared(contract=_trade_log_row(), row=_exact_case(exchange='NASDAQ')[0])
+    assert isinstance(compared.could_not_verify, AttributeError)
+    assert str(compared.could_not_verify) == "'TradeLogSimple' object has no attribute 'primaryExchange'"
+    compared = _compared(quantity='seven')
+    assert isinstance(compared.could_not_verify, TypeError)
+
+
+# -- today's rule for an object that is not a contract ------------------------------------------
+
+_CONTRACT_FIELDS = ('secType', 'conId', 'currency', 'exchange', 'primaryExchange')
+_MISSING = [missing for size in range(1, len(_CONTRACT_FIELDS) + 1)
+            for missing in itertools.combinations(_CONTRACT_FIELDS, size)]
+
+
+_HINTS = {'no hints': dict(), 'a currency named': dict(currency='USD'), 'a venue named': dict(exchange='NASDAQ'),
+          'both named': dict(currency='USD', exchange='NASDAQ')}
+
+
+def _asked_for(hints: Dict[str, str]) -> set:
+    """The fields a row with these hints asks of a contract."""
+    asked = {'secType', 'conId'}
+    if hints.get('currency'):
+        asked.add('currency')
+    if hints.get('exchange'):
+        asked |= {'exchange', 'primaryExchange'}
+    return asked
+
+
+_LACKING = [(missing, hints) for missing in _MISSING for hints in _HINTS]
+_LACKING_WHAT_IS_ASKED_FOR = [(missing, hints) for missing, hints in _LACKING
+                              if set(missing) & _asked_for(_HINTS[hints])]
+_LACKING_ONLY_WHAT_IS_NOT = [case for case in _LACKING if case not in _LACKING_WHAT_IS_ASKED_FOR]
+
+
+def _held_against(missing, hints) -> authorization.Comparison:
+    row = _exact_case(**_HINTS[hints])[0]
+    return _compared(row, contract=_lacking(*missing))
+
+
+@pytest.mark.parametrize('missing,hints', _LACKING_WHAT_IS_ASKED_FOR,
+                         ids=[f'{hints}: no {", ".join(missing)}' for missing, hints in _LACKING_WHAT_IS_ASKED_FOR])
+def test_an_object_that_lacks_what_the_row_asks_of_a_contract_is_refused(missing, hints):
+    """For every set of fields an object can lack and every combination of hints: the security
+    type and the conId always, the currency when the row names one, BOTH venue fields when it
+    names a venue. (The invariant, case by case.)"""
+    compared = _held_against(missing, hints)
+    assert authorization.identity_agrees(compared.agreement) is False
+    assert authorization.sized_as_approved(compared, None) is False
+    assert not authorization.proposal_authorizes(compared.agreement, True, False)
+
+
+@pytest.mark.parametrize('missing,hints', _LACKING_ONLY_WHAT_IS_NOT,
+                         ids=[f'{hints}: no {", ".join(missing)}' for missing, hints in _LACKING_ONLY_WHAT_IS_NOT])
+def test_today_an_object_that_lacks_only_what_the_row_does_not_ask_for_passes_the_match(missing, hints):
+    """TODAY's rule, and not an invariant: an object that is not a contract gets through the
+    match when it has every field the row asks for. It then fails in the placement path with
+    the approval spent ('WP-04 finding 3', a strict xfail above). A fix that makes the match
+    ask for a contract turns every row of this test into a refusal, and no row of the one
+    before it."""
+    compared = _held_against(missing, hints)
+    assert authorization.identity_agrees(compared.agreement) is True
+    assert authorization.sized_as_approved(compared, None) is True
+
+
+def test_the_two_tests_above_cover_every_set_of_missing_fields():
+    assert len(_LACKING) == 31 * 4 == len(_LACKING_WHAT_IS_ASKED_FOR) + len(_LACKING_ONLY_WHAT_IS_NOT)
+    # seven sets with no hints, three when a currency is named, one when a venue is, none with both
+    assert len(_LACKING_ONLY_WHAT_IS_NOT) == 11 and (('currency',), 'no hints') in _LACKING_ONLY_WHAT_IS_NOT
+
+
+def test_a_row_that_records_its_conid_under_both_keys_is_read_under_con_id():
+    """``con_id`` is the key the approver writes and reads (sdk.approve); ``conId`` is the older
+    spelling. No writer produces a row with both; if one existed, ``con_id`` is the instrument."""
+    row = _exact_case(metadata={'con_id': 100, 'conId': 101})[0]
+    assert _off(_compared(row).agreement) == []
+    assert _off(_compared(row, contract=_contract(conId=101)).agreement) == ['con_id']
+    older = _exact_case(metadata={'conId': 101})[0]
+    assert _off(_compared(older, contract=_contract(conId=101)).agreement) == []
