@@ -2749,6 +2749,13 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     f'The socket still reports connected: the link to the gateway may be dead. '
                     f'Run [cyan]mmr verify[/cyan].'
                 )
+            if not _json_mode and result.get('ib_farms_down'):
+                console.print(
+                    f'\n[bold yellow]IB data farms reported broken:[/bold yellow] '
+                    f'{", ".join(str(name) for name in result["ib_farms_down"])}\n'
+                    f'[dim]One farm is routine. Every farm at once means the gateway has probably lost '
+                    f'IBKR - IB reports that (1100) only when it reconnects.[/dim]'
+                )
             if not _json_mode and not result.get('ib_upstream_connected', True):
                 console.print(
                     f'\n[bold red]IB Gateway is not connected to IBKR servers[/bold red]\n'
@@ -6781,6 +6788,13 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
         elif not ib_ping_ok:
             record('ib_upstream', 'FAIL',
                    'upstream unverified: live IB round-trip failed')
+        elif service_status.get('ib_farms_down'):
+            # Not a FAIL: one farm hiccuping is routine. Every farm at once is
+            # the gateway cut off from IBKR, which IB reports (1100) only when
+            # it reconnects.
+            record('ib_upstream', 'WARN',
+                   'gateway reports upstream connected, with data farms broken: '
+                   + ', '.join(str(name) for name in service_status['ib_farms_down']))
         else:
             record('ib_upstream', 'PASS', 'gateway reports upstream connected')
         if not service_status.get('storage_connected', True):

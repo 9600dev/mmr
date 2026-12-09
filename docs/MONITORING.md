@@ -189,6 +189,15 @@ Reads:
   (re)start or a history re-prime is normally priming, not a feed fault. A
   count that keeps RISING for an instrument that should be trading means its
   venue is mapped wrongly in `market_session._EXCHANGE_CALENDARS`.
+- `farms_down=[usfarm,ushmds,...]` at the end of the trader pulse (present
+  only when the gateway reports a data farm broken). One name is routine and
+  clears in seconds. **Every farm listed, with the ERROR `every class of IB
+  data farm ... has been reported broken for Ns`, means the gateway has lost
+  IBKR** - and that ERROR is the only alert there is: the gateway still
+  answers the liveness probe, so `ib_connected`, `ib_upstream` and
+  `ib_answering` all stay True, and IB's own 1100 arrives only when the
+  gateway reconnects (measured 2026-12-09: 40 s after a five-minute outage
+  ended). `mmr status` lists the farms; `mmr verify` shows them as a WARN.
 - `dropped_ticks` **rising** → the 1,024-slot publisher queue is saturating
   (dill-packing tickers slower than IB delivers them); the broadcast keeps
   running but subscribers are missing ticks. Before 2026-09-14 a single full

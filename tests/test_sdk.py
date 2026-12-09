@@ -1401,6 +1401,30 @@ class TestMarketHours:
         assert 'TSE' in exchange_names
 
 
+class TestStatusNamesBrokenFarms:
+    def _status(self, service_status):
+        mock_client = _make_mock_rpc()
+        mock_client.rpc.return_value.get_ib_account.return_value = 'DU123456'
+        mock_client.rpc.return_value.get_status.return_value = service_status
+        mock_client.rpc.return_value.get_account_values.return_value = {}
+        mmr = _make_mmr_with_mock(mock_client)
+        _stub_proposal_store(mmr)
+        return mmr.status()
+
+    def test_broken_farms_are_passed_through_by_name(self):
+        result = self._status({'ib_upstream_connected': True, 'ib_answering': True,
+                               'ib_farms_down': ['afarm', 'usfarm']})
+        assert result['ib_farms_down'] == ['afarm', 'usfarm']
+        assert result['ib_upstream_connected'] is True
+
+    @pytest.mark.parametrize('service_status', [
+        {'ib_upstream_connected': True, 'ib_farms_down': []},
+        {'ib_upstream_connected': True},
+    ])
+    def test_with_none_broken_the_key_is_absent(self, service_status):
+        assert 'ib_farms_down' not in self._status(service_status)
+
+
 class TestSnapshotsBySymbol:
     """One batch for a list of symbols, keyed by the symbol as asked; one bad
     name never costs the others their quote."""

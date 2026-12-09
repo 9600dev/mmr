@@ -26,6 +26,8 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.exit_class import reduces_exposure
+from trader.trading import ib_farms
+from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_math import order_notional
 from trader.trading.order_reference import split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
@@ -316,6 +318,9 @@ class Trader():
         self._ib_upstream_connected: bool = True
         self._ib_upstream_error: str = ''
         self._ib_upstream_ib: Any = None
+        # Farms the gateway reports broken (trader/trading/ib_farms.py): the
+        # only signal there is while the gateway itself cannot reach IBKR.
+        self._ib_farms = FarmStatus()
         self._ib_ping_completed: tuple[Any, float] | None = None
         # Read once, here, so a malformed value refuses to start the service
         # instead of surfacing in a pulse hours later.
@@ -768,7 +773,7 @@ class Trader():
            that clears ``ib_upstream_connected``; local socket loss also
            makes the upstream session unavailable.
 
-        2. **2103 / 2105 / 2157**: per-data-farm status messages. IB
+        2. **2103 / 2105 / 2157** (and the codes that end them): per-data-farm status messages. IB
            Gateway has multiple farms (``usfarm``, ``euhmds``,
            ``cashfarm``, ``usfuture``, ...) and sends these warnings
            any time one farm briefly hiccups. Other farms stay up,
@@ -777,9 +782,9 @@ class Trader():
            broken" warnings in the CLI while the user could see real-
            time P&L updating normally.
 
-        We now track per-farm state as an informational dict so callers
-        can surface "warning: usfarm hiccuped" without falsely reporting
-        a full disconnect."""
+        Per-farm state is tracked by name (``ib_farms.FarmStatus``) and
+        shown in ``status()`` and the pulse, without reporting a full
+        disconnect."""
         code = error.errorCode
         msg = error.errorString
 
@@ -812,19 +817,15 @@ class Trader():
                     'IB restored upstream connectivity with DATA LOST (1101) — forcing a '
                     'reconnect so market data, positions and PnL are resubscribed')
                 self._schedule_reconnect()
-        elif code in (2103, 2105, 2157):
-            # Informational farm hiccup. Track so callers can query
-            # ``_ib_farms_down`` if they really want farm-level detail,
-            # but leave ``_ib_upstream_connected`` alone.
-            if not hasattr(self, '_ib_farms_down'):
-                self._ib_farms_down = {}
-            self._ib_farms_down[code] = msg
-            logging.info('IB farm warning (code %d, informational): %s', code, msg)
-        elif code in (2104, 2106, 2158):
-            if hasattr(self, '_ib_farms_down'):
-                # 2104 ↔ 2103, 2106 ↔ 2105, 2158 ↔ 2157
-                self._ib_farms_down.pop(code - 1, None)
-            logging.info('IB farm restored (code %d): %s', code, msg)
+        elif self._farms().note(code, msg, time.monotonic()):
+            # A farm's state, by name. Informational: one farm hiccuping is
+            # routine and ``_ib_upstream_connected`` is left alone. The names
+            # are in status() and the pulse, and every class of farm broken at
+            # once is said at ERROR by the pulse (see ib_farms).
+            if code in ib_farms.BROKEN:
+                logging.info('IB farm warning (code %d, informational): %s', code, msg)
+            else:
+                logging.info('IB farm restored (code %d): %s', code, msg)
 
     @log_method
     async def connected_event(self):
@@ -837,6 +838,8 @@ class Trader():
             self._ib_upstream_ib = ib
             self._ib_upstream_connected = True
             self._ib_upstream_error = ''
+            # A new connection is told its farms' states again.
+            self._farms().reset()
         # Replacement IB objects can arrive while a prior setup is unwinding.
         # Bind the account feed before coalescing or awaiting other setup work.
         self._ensure_account_pnl_subscription()
@@ -4390,9 +4393,10 @@ class Trader():
             book = getattr(self, 'book', None)
             ib_connected = self.client.ib.isConnected()
             tracker = getattr(self, 'order_tracker', None)
+            farms_down = self._farms().down()
             logging.info(
                 'pulse ib_connected=%s ib_upstream=%s open_orders=%s dropped_ticks=%d '
-                'replay_required=%s unsettled_reservations=%s ib_answering=%s',
+                'replay_required=%s unsettled_reservations=%s ib_answering=%s%s',
                 ib_connected,
                 bool(ib_connected and self._ib_upstream_connected),
                 book.get_open_order_count() if book is not None else 0,
@@ -4405,7 +4409,11 @@ class Trader():
                 # socket; neither changes when the link itself goes dead. This
                 # one is the answer to a live request (see _probe_link).
                 self.link_state()['answering'],
+                # Only when there is something to say, so a healthy pulse
+                # reads as it always has.
+                f' farms_down=[{",".join(farms_down)}]' if farms_down else '',
             )
+            self._say_farm_outage()
         except Exception as ex:
             logging.warning('pulse failed: %s', ex)
         self._probe_link()
@@ -4418,6 +4426,37 @@ class Trader():
                 asyncio.get_event_loop().run_in_executor(None, self.sweep_stale_proposals)
             except RuntimeError:
                 pass
+
+    def _farms(self) -> FarmStatus:
+        """The farm tracker (created on first use for a Trader built without
+        ``__init__``, as the test doubles are)."""
+        farms = getattr(self, '_ib_farms', None)
+        if farms is None:
+            farms = self._ib_farms = FarmStatus()
+        return farms
+
+    @property
+    def _ib_farms_down(self) -> Dict[int, str]:
+        """``{2103 / 2105 / 2157: IB's message}`` for each class of farm with
+        one reported broken - the shape this was first kept in."""
+        return self._farms().by_code()
+
+    def _say_farm_outage(self, now: Optional[float] = None) -> None:
+        """Once per spell: every class of IB data farm has been broken for a
+        minute (ERROR), and later that it no longer is (WARNING)."""
+        farms = self._farms()
+        current = time.monotonic() if now is None else now
+        change = farms.alert(current)
+        if change == 'lost':
+            logging.error(
+                'every class of IB data farm (market data, historical data, security definitions) '
+                'has been reported broken for %ds: %s. The gateway still answers, so every status '
+                'flag reads healthy - but it has probably lost its connection to IBKR, and IB says '
+                'so (1100) only when it reconnects.',
+                int(farms.every_class_down_for(current) or 0), ', '.join(farms.down()))
+        elif change == 'back':
+            logging.warning('IB data farms are no longer all reported broken%s',
+                            f' (still broken: {", ".join(farms.down())})' if farms.down() else '')
 
     # ------------------------------------------------------------------
     # Is IB answering? (found 2026-11-16 with the network to the gateway
@@ -4664,6 +4703,10 @@ class Trader():
         if link['answering'] is False:
             status['ib_silent_s'] = round(link['silent_s'], 1)
             status['ib_answering_error'] = link['error']
+        # Farms the gateway reports broken, by name. Not a disconnect by
+        # itself; with every farm listed it is the gateway cut off from IBKR,
+        # which no other field here shows (see ib_farms).
+        status['ib_farms_down'] = self._farms().down()
         # Unsettled physical reservations known to this process — from the
         # cache the last complete journal read left behind (maintained by
         # reserve/unreserve/settle), NOT a fresh SQLite read: status() must
