@@ -29,6 +29,13 @@ against a position that is gone; they are strict xfails naming BUG-04.
 
 The owner's working exit is not always a stop: the displacement is run for a
 take-profit limit, a trailing stop and a market order that has not filled.
+Nor is the new exit always a market order: through ``protect`` it is a stop,
+a trailing stop or a take-profit limit, and each of them is run beside each
+kind of working exit, the owner's and another owner's.
+
+The reservations are counted twice, before the cancel and after it. What an
+earlier send of unknown outcome holds is what it holds at the second count:
+the broker may have reported its fate in between.
 
 A test here scripts the broker, so each one checks that the broker did what
 was scripted. Those checks raise ``HarnessError``, never ``AssertionError``,
@@ -41,7 +48,7 @@ from decimal import Decimal
 
 import pytest
 import reactivex.operators as ops
-from ib_async import Position, Stock
+from ib_async import OrderStatus, Position, Stock, Trade
 
 from review.test_review_order_contract import _coordinated_trader, _stock
 from trader.common.ib_compat import new_market_order
@@ -458,6 +465,136 @@ async def test_a_working_exit_that_is_not_a_stop_and_fills_instead_of_cancelling
 
 
 # ---------------------------------------------------------------------------
+# Whatever kind of order the new exit is: `protect` places a stop, a trailing
+# stop or a take-profit limit
+# ---------------------------------------------------------------------------
+# Every exit above is a market order (approve, direct) or a trailing stop.
+# `mmr protect` places any of three kinds through place_standalone_order, and
+# each of them is a second executable reduction of the same shares until the
+# order it replaces is gone -- a take-profit limit as much as a stop.
+
+PROTECTIVE_KINDS = ('STP', 'TRAIL', 'LMT')
+
+
+async def _protect_as(trader, kind, quantity, owner=''):
+    """What `mmr protect` sends for ``owner``: a stop (--stop), a trailing
+    stop (--trailing-stop-pct) or a take-profit limit (--take-profit), priced
+    on the side of a market near 10 where an order of that kind rests."""
+    action, _ = _side(trader.inventory)
+    selling = action == 'SELL'
+    price = {'STP': {'aux_price': 8.5 if selling else 11.5}, 'TRAIL': {'trailing_percent': 5},
+             'LMT': {'limit_price': 12.5 if selling else 7.5}}[kind]
+    return await trader.place_standalone_order(_stock(), action, quantity, kind, order_ref=owner, **price)
+
+
+async def _resting(trader, kind, quantity, owner=''):
+    """A working exit of ``owner`` of any of the four kinds."""
+    if kind == 'STP':
+        return await _protect(trader, quantity, owner=owner)
+    return await _working_exit(trader, kind, quantity, owner=owner)
+
+
+def _executable(trader):
+    """What can still execute on AUDIT: every order there that has not ended."""
+    return sum(float(t.order.totalQuantity) - float(t.orderStatus.filled or 0) for t in trader.placed
+               if t.contract.conId == _stock().conId
+               and t.orderStatus.status not in ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive'))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('resting', ['STP', 'TRAIL', 'LMT', 'MKT'])
+@pytest.mark.parametrize('kind', PROTECTIVE_KINDS)
+async def test_a_protective_order_of_any_kind_replaces_the_owners_working_exit_for_the_same_shares(
+        make, held, resting, kind):
+    """The operator's working exit holds the whole position and the operator
+    protects the whole position again -- with a stop, a trailing stop or a
+    take-profit limit. The new order replaces the old one: the old one is
+    cancelled first, ONE order of the kind asked for goes out, and what can
+    execute never exceeds the position. Left beside each other the two could
+    both execute: twice the position, the second half of it an opening
+    nobody asked for."""
+    trader = make(held)
+    size, (action, _) = abs(held), _side(held)
+    old = await _resting(trader, resting, size)
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+
+    result = await _protect_as(trader, kind, size)
+
+    assert _executable(trader) <= size, (
+        f'{_executable(trader):g} can execute against {size} held: {_book(trader)}')
+    assert result.is_success(), result.error
+    assert old.orderStatus.status == 'Cancelled', f'the working {resting} order was left in place: {_book(trader)}'
+    assert _sent_after(trader, 2) == [(kind, action, size)], _book(trader)
+    assert bystander.orderStatus.status == 'Submitted'
+    assert trader.client.ib.cancelOrder.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('resting', ['STP', 'TRAIL', 'LMT', 'MKT'])
+@pytest.mark.parametrize('kind', PROTECTIVE_KINDS)
+async def test_a_protective_order_of_any_kind_waits_behind_another_owners_working_exit(make, held, resting, kind):
+    """A strategy's working exit holds the whole position. The operator's
+    stop, trailing stop or take-profit for the same shares is refused
+    DEFERRED: nothing is sent and the strategy's order is not cancelled."""
+    trader = make(held)
+    size = abs(held)
+    theirs = await _resting(trader, resting, size, owner='orb_other')
+
+    result = await _protect_as(trader, kind, size)
+
+    assert not result.is_success() and 'DEFERRED' in result.error, result.error
+    assert _sent_after(trader, 1) == [], f'{kind} sent beside another owner\'s {resting}: {_book(trader)}'
+    assert theirs.orderStatus.status == 'Submitted'
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('kind', PROTECTIVE_KINDS)
+async def test_a_protective_order_of_any_kind_is_cut_to_what_another_owner_leaves_free(make, held, kind):
+    """A strategy's stop holds two fifths of the position; the operator's own
+    stop holds the rest. A new protective order for everything displaces the
+    operator's stop and is cut to the three fifths the strategy's stop does
+    not hold -- whichever kind it is."""
+    trader = make(held)
+    size, (action, _) = abs(held), _side(held)
+    theirs = await _protect(trader, size * 2 // 5, owner='orb_other')
+    mine = await _protect(trader, size * 3 // 5)
+
+    result = await _protect_as(trader, kind, size)
+
+    assert _executable(trader) <= size, (
+        f'{_executable(trader):g} can execute against {size} held: {_book(trader)}')
+    assert result.is_success(), result.error
+    assert _sent_after(trader, 2) == [(kind, action, size * 3 // 5)], _book(trader)
+    assert (theirs.orderStatus.status, mine.orderStatus.status) == ('Submitted', 'Cancelled')
+    assert trader.client.ib.cancelOrder.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('kind', PROTECTIVE_KINDS)
+async def test_a_protective_order_of_any_kind_that_fits_beside_the_working_exits_cancels_nothing(make, held, kind):
+    """The complement: the operator's stop holds two fifths, a strategy's
+    another fifth. A protective order for the remaining two fifths fits
+    beside both, goes out whole, and nothing is cancelled for it."""
+    trader = make(held)
+    size, (action, _) = abs(held), _side(held)
+    theirs = await _protect(trader, size // 5, owner='orb_other')
+    mine = await _protect(trader, size * 2 // 5)
+
+    result = await _protect_as(trader, kind, size * 2 // 5)
+
+    assert result.is_success(), result.error
+    assert _sent_after(trader, 2) == [(kind, action, size * 2 // 5)], _book(trader)
+    assert (theirs.orderStatus.status, mine.orderStatus.status) == ('Submitted', 'Submitted')
+    assert _executable(trader) == size
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
 # What the pass says it displaced
 # ---------------------------------------------------------------------------
 
@@ -556,6 +693,33 @@ async def test_the_exit_is_not_sent_until_the_cancel_is_confirmed(make, held):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('answer', ['Cancelled', 'ApiCancelled', 'Inactive'])
+async def test_the_cancel_is_confirmed_by_whichever_status_says_the_order_has_ended(make, door, held, answer):
+    """IB ends a cancelled order as Cancelled, as ApiCancelled (the cancel
+    reached it before the exchange had the order) or as Inactive. Each of
+    them means the stop can no longer execute: the wait is over and the exit
+    goes out for the whole position. An answer the wait did not recognise
+    would leave the exit unsent with its stop already gone."""
+    trader = make(held)
+    stop = await _protect(trader, abs(held))
+    trader.executioner._cancel_wait_timeout = 0.5
+
+    def ends(order):
+        stop.orderStatus.status = answer
+        trader.order_tracker.on_trade(stop)
+
+    trader.client.ib.cancelOrder.side_effect = ends
+
+    result = await _exit(trader, door, abs(held))
+
+    assert result.is_success(), result.error
+    assert _sent_after(trader, 1) == [('MKT', _side(held)[0], abs(held))], _book(trader)
+    assert trader.client.ib.cancelOrder.call_count == 1
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('door', ['approve', 'protect'])
 async def test_a_cancel_that_is_never_confirmed_sends_nothing_and_does_not_claim_a_cancel(make, door):
     """The stop is still working at the broker (PendingCancel). Nothing may be
@@ -614,6 +778,141 @@ async def test_a_fill_reported_while_the_reservations_are_read_is_seen_by_the_ca
         f'{size * 2 // 5} sent beside a stop of {size * 3 // 5} on a position of {size * 3 // 5}')
     trader.client.ib.cancelOrder.assert_not_called()
     assert foreign.orderStatus.status == 'Submitted'
+
+
+# ---------------------------------------------------------------------------
+# An earlier send whose outcome was unknown, and becomes known while the
+# cancel is pending
+# ---------------------------------------------------------------------------
+
+async def _lost_send(trader, quantity, owner='orb_lost'):
+    """An earlier protective order whose receipt never came back: the
+    reservation journal holds its claim on the shares, the session holds no
+    Trade for it. Returns the order as it would have reached the broker."""
+    action, trigger = _side(trader.inventory)
+    send = trader.client.subscribe_place_order.side_effect
+    handed_over = []
+
+    async def no_receipt(contract, order):
+        handed_over.append(order)
+        raise ConnectionError('send outcome unavailable')
+
+    trader.client.subscribe_place_order.side_effect = no_receipt
+    result = await trader.place_standalone_order(_stock(), action, quantity, 'STP', aux_price=trigger,
+                                                 order_ref=owner, client_intent_id='lost-send')
+    trader.client.subscribe_place_order.side_effect = send
+    _require(not result.is_success() and len(handed_over) == 1, f'the send was not lost: {result.error}')
+    claimed = await trader.unobserved_reduction_quantity(_stock(), action)
+    _require(claimed == quantity, f'the journal holds a claim of {claimed}, not {quantity}')
+    return handed_over[0]
+
+
+def _the_broker_reports(trader, order, fate):
+    """The lost order turns up in the broker's own words: it filled (and the
+    position with it), it was never accepted, or it is working after all."""
+    total = Decimal(str(order.totalQuantity))
+    order.clientId = trader.trading_runtime_ib_client_id
+    if fate == 'filled':
+        status = OrderStatus(orderId=order.orderId, clientId=order.clientId, status='Filled', filled=total,
+                             remaining=Decimal(0), avgFillPrice=9.0)
+        trader.inventory += -float(total) if order.action == 'SELL' else float(total)
+    elif fate == 'working after all':
+        status = OrderStatus(orderId=order.orderId, clientId=order.clientId, status='PreSubmitted',
+                             filled=Decimal(0), remaining=total)
+    else:
+        status = OrderStatus(orderId=order.orderId, clientId=order.clientId, status=fate, filled=Decimal(0),
+                             remaining=Decimal(0))
+    trade = Trade(_stock(), order, status)
+    if fate == 'working after all':
+        trader.placed.append(trade)         # the session reports it among its open trades from now on
+    trader.order_tracker.on_trade(trade)
+    return trade
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('fate,fifths_closed', [
+    ('filled', 3),                  # two fifths were sold by it: the three that are left
+    ('Cancelled', 5),               # it never traded and never will: everything
+    ('Inactive', 5),
+    ('working after all', 3),       # it holds its two fifths as any other owner's stop does
+])
+async def test_an_earlier_send_whose_fate_becomes_known_while_the_cancel_is_pending_is_counted_for_what_it_holds_then(
+        make, door, held, fate, fifths_closed):
+    """Two fifths of the position are claimed by an earlier send whose
+    outcome is unknown; the operator's stop holds the other three, and the
+    operator closes everything. While the stop's cancel is pending the broker
+    reports what became of the earlier order.
+
+    The close is sized against what that order holds THEN, not against the
+    claim it stood for before: once the order has ended the claim holds
+    nothing (the close would otherwise be cut by two fifths for an order that
+    no longer exists, with the stop already cancelled), and when it turns out
+    to be working it holds its shares once, not twice."""
+    trader = make(held)
+    size, (action, _) = abs(held), _side(held)
+    lost = await _lost_send(trader, size * 2 // 5)
+    stop = await _protect(trader, size * 3 // 5)
+    confirm = trader.client.ib.cancelOrder.side_effect
+    seen = []
+
+    def cancel(order):
+        seen.append(_the_broker_reports(trader, lost, fate))
+        confirm(order)
+
+    trader.client.ib.cancelOrder.side_effect = cancel
+
+    result = await _exit(trader, door, size)
+
+    _require(len(seen) == 1 and stop.orderStatus.status == 'Cancelled',
+             f'the broker did not report the earlier order during the cancel: {_book(trader)}')
+    sent = [entry for entry in _sent_after(trader, 1) if entry[0] == 'MKT']
+    assert result.is_success(), result.error
+    assert sent == [('MKT', action, size * fifths_closed // 5)], (
+        f'the earlier order {fate}: {size * fifths_closed // 5} could be closed, the close sent {sent}')
+    assert _executable(trader) <= abs(trader.inventory), (
+        f'{_executable(trader):g} can execute against {abs(trader.inventory):g} held: {_book(trader)}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('was,now', [(-60, 100), (100, -60)])
+async def test_an_earlier_send_on_the_other_side_holds_none_of_the_shares_an_exit_wants(make, door, was, now):
+    """An earlier cover (or sale) of unknown outcome was sent while the
+    position was on the other side of flat; the position has since reversed.
+    That claim is on the OTHER side now: executed, it could only add to what
+    is held. It holds none of the shares an exit of the new position wants,
+    so the exit goes out whole and is not cut for it."""
+    trader = make(was)
+    await _lost_send(trader, abs(was) * 2 // 5)
+    trader.inventory = now
+
+    result = await _exit(trader, door, abs(now))
+
+    assert result.is_success(), result.error
+    assert _sent_after(trader, 0) == [('MKT', _side(now)[0], abs(now))], _book(trader)
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('held', [100, -60])
+async def test_what_is_reserved_on_another_instrument_holds_none_of_this_instruments_shares(make, door, held):
+    """OTHER is held too and has its own working stop, placed through the
+    real path and so with its own reservation in the journal. Nothing is
+    working on AUDIT. A close of AUDIT goes out whole: what is reserved for
+    another instrument is not counted against this one, and that stop is not
+    touched."""
+    trader = make(held)
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+
+    result = await _exit(trader, door, abs(held))
+
+    assert result.is_success(), result.error
+    assert _sent_after(trader, 1) == [('MKT', _side(held)[0], abs(held))], _book(trader)
+    assert bystander.orderStatus.status == 'Submitted'
+    trader.client.ib.cancelOrder.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -832,5 +1131,30 @@ async def test_an_exit_that_no_group_protects_from_the_working_stop_displaces_it
     assert stop.orderStatus.status == 'Cancelled', f'{why}, yet the stop was left working: {_book(trader)}'
     assert _sent_after(trader, 1) == [('MKT', action, size)], _book(trader)
     assert trader.client.ib.cancelOrder.call_count == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('oca_type', [1, 2])
+async def test_an_exit_joining_a_group_that_already_holds_more_than_the_position_does_not_go_out_beside_it(
+        make, held, oca_type):
+    """The stop was placed for the whole position and two fifths have since
+    been sold elsewhere: the group already holds more than is there. A
+    smaller exit joining that group adds nothing to what the group can
+    execute -- which is still its larger leg, the stop, and still too much.
+    So the stop gives way and the exit goes out alone. Counting the group as
+    gone because an exit has joined it would leave the oversized stop
+    working beside the exit."""
+    trader = make(held)
+    size, (action, _) = abs(held), _side(held)
+    stop = _in_group(await _protect(trader, size), 'hand-off', oca_type)
+    trader.inventory = held * 3 // 5
+
+    await _send_at_the_chokepoint(trader, action, size // 5, 'hand-off', oca_type)
+
+    assert _executable(trader) <= abs(trader.inventory), (
+        f'{_executable(trader):g} can execute against {abs(trader.inventory)} held: {_book(trader)}')
+    assert stop.orderStatus.status == 'Cancelled', _book(trader)
+    assert _sent_after(trader, 1) == [('MKT', action, size // 5)], _book(trader)
 
 
