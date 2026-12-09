@@ -132,9 +132,6 @@ def test_the_watcher_sees_a_replacement_when_there_is_one():
     assert _replaced_during(plain, (1,)) == []
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'R-01: @deal.has() / @deal.pure replace socket.socket, sys.stdout and sys.stderr process-wide '
-    'during every contracted call; another thread that logs or opens a socket then raises'))
 @pytest.mark.parametrize('module, name, arguments', HOT_PATH, ids=[f'{m.rsplit(".", 1)[1]}.{n}' for m, n, _ in HOT_PATH])
 def test_a_contracted_call_never_replaces_the_process_streams_or_the_socket_class(module, name, arguments):
     function = getattr(importlib.import_module(module), name)
@@ -147,9 +144,6 @@ def test_the_hot_path_list_is_made_of_contracted_functions():
     assert [(m, n) for m, n, _ in HOT_PATH if (m, n) not in contracted] == []
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'R-01: production functions carry deal Has contracts (@deal.has() / @deal.pure), '
-    'which patch the process while they are evaluated'))
 def test_no_production_function_carries_a_contract_that_patches_the_process():
     functions = _contracted_functions()
     assert len(functions) >= 30, 'the scan found too few contracted functions to mean anything'
@@ -162,8 +156,6 @@ def test_no_production_function_carries_a_contract_that_patches_the_process():
     assert offenders == []
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'R-01: trader/ names deal.has / deal.pure, the decorators that patch the process at runtime'))
 def test_nothing_under_trader_names_the_patching_decorators():
     offenders = []
     for path in sorted((REPO / 'trader').rglob('*.py')):
