@@ -34,6 +34,13 @@ One asymmetry is stated here rather than tested: the direct path
 reduction before it sends the opening half, so a rejection that arrives AFTER
 the acknowledgement is invisible to it. The expressive path waits (up to 8 s)
 and is tested below. That difference is reported to the owner, not pinned.
+
+The last section asks all of it again in a SECOND INSTRUMENT: an option on the
+same ticker, 100 shares a contract, held beside a larger position in the stock
+and beside another account's, with the stock's own stops working throughout.
+The first sections are one instrument in one account, and a guard that held
+for the stock alone - "after a failed reduction, stop, if this is a stock" -
+passed every one of them (review of 2026-12-10).
 """
 import datetime as dt
 from decimal import Decimal
@@ -41,7 +48,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
-from ib_async import Order, OrderStatus, Position, Stock, Trade
+from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
 from review.test_review_order_contract import _coordinated_trader
 from trader.data.event_store import EventStore, EventType
@@ -381,3 +388,238 @@ async def test_an_opening_half_the_gates_refused_is_reported_rejected(
         assert not result.is_success()
     assert _journal(trader, 'flip-half-refused')['status'] == 'PARTIAL'
     assert _submissions(trader) == [(action, reduction, True)]
+
+
+# --------------------------------------------------------------------------- a second instrument
+#
+# The flip is now in an option on the same ticker: its own conId, 100 shares a contract.
+# The account holds a larger position in the stock on the same side, protected by stops of
+# the very owner whose stops hold the option below; another account holds both instruments
+# on the other side and has a stop working in the option. None of that is the option's - a
+# position or an order in one instrument, or one account, must never count for another.
+
+def _option():
+    return Option('AUDIT', '20271217', 20, 'C', 'SMART', multiplier='100', currency='USD', conId=200)
+
+
+# (path, held, action, quantity, reduction, opening), in contracts.
+_OPTION_FLIPS = [
+    pytest.param('direct', -30.5, 'BUY', 50.25, 30.5, 19.75, id='direct-short'),
+    pytest.param('direct', 12.0, 'SELL', 20.0, 12.0, 8.0, id='direct-long'),
+    pytest.param('expressive', -30.5, 'BUY', 50.25, 30.5, 19.75, id='expressive-short'),
+    pytest.param('expressive', 12.0, 'SELL', 20.0, 12.0, 8.0, id='expressive-long'),
+]
+
+
+def _stop_on(contract, trader, order_id, action, quantity, **whose):
+    """``_working_stop``, on ``contract``."""
+    trade = _working_stop(trader, order_id, action, quantity, **whose)
+    trade.contract = contract
+    return trade
+
+
+@pytest.fixture
+def option_book(server):
+    """Factory for the server above holding ``held`` contracts of the option. Positions are
+    read as production reads them - ``Trader.get_positions`` over the broker's report, which
+    lists the other account's rows too, first."""
+    def make(held):
+        trader = server(0)
+        del trader.get_positions                         # the stub above: use Trader.get_positions
+        broker = trader.client.ib
+        trader._positions_synced_ib = broker             # this connection has synced: empty means flat
+        side = 1 if held > 0 else -1
+        rows = [Position(_OTHER_ACCOUNT, _option(), Decimal(-5000 * side), Decimal('7')),
+                Position(_OTHER_ACCOUNT, _stock(), Decimal(-40 * side), Decimal('7')),
+                Position(trader.ib_account, _stock(), Decimal(500 * side), Decimal('7')),
+                Position(trader.ib_account, _option(), Decimal(str(held)), Decimal('7'))]
+        broker.positions = lambda account='': [row for row in rows if not account or row.account == account]
+        quotes = {100: SimpleNamespace(contract=_stock(), bid=8.0, ask=10.0, last=9.0, close=9.5),
+                  200: SimpleNamespace(contract=_option(), bid=1.5, ask=2.5, last=2.0, close=2.25)}
+
+        async def snapshot(contract, delayed=False):
+            return quotes[contract.conId]
+
+        trader.client.get_snapshot = snapshot
+        broker.tickers = lambda: list(quotes.values())
+        closing = 'SELL' if held > 0 else 'BUY'
+        _working_stop(trader, 7201, closing, 300, owner='orb_other')            # the stock's own stops
+        _working_stop(trader, 7202, closing, 200, owner='orb_other')
+        _stop_on(_option(), trader, 7299, closing, abs(held), owner='orb_other', account=_OTHER_ACCOUNT)
+        return trader
+
+    return make
+
+
+async def _option_flip(trader, path, action, quantity, intent):
+    api = TraderServiceApi(trader)
+    if path == 'direct':
+        return await api.place_order_simple(
+            _option(), action, equity_amount=None, quantity=quantity, limit_price=None,
+            market_order=True, client_intent_id=intent)
+    return await api.place_expressive_order(
+        _option(), action, quantity, ExecutionSpec().to_dict(), client_intent_id=intent)
+
+
+def _nothing_else_was_touched(trader, standing):
+    """Every order that was working before the flip still is and nobody asked to cancel it,
+    and whatever was sent is in the option, for the pinned account."""
+    assert [trade.orderStatus.status for trade in standing] == ['Submitted'] * len(standing)
+    asked_to_cancel = {call.args[0].orderId for call in trader.client.ib.cancelOrder.call_args_list}
+    assert not asked_to_cancel & {trade.order.orderId for trade in standing}
+    for trade in trader.placed[len(standing):]:
+        assert (trade.contract.conId, trade.order.account) == (200, trader.ib_account)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path, held, action, quantity, reduction, opening', _OPTION_FLIPS)
+async def test_control_in_the_option_both_halves_go_out_past_the_stops_in_the_stock(
+        option_book, path, held, action, quantity, reduction, opening):
+    """What makes the failures below findings: here nothing holds the option, and the flip
+    goes out whole - although stops of ``orb_other`` hold every share of the stock, and the
+    other account has a stop of exactly this size in the option."""
+    trader = option_book(held)
+    standing = list(trader.placed)
+    sends = _broker(trader)
+
+    result = await _option_flip(trader, path, action, quantity, 'option-control')
+
+    assert sends == [(action, reduction), (action, opening)], result.error
+    outcome = _outcome(result)
+    assert outcome['reduction']['status'] == 'SUBMITTED' and outcome['opening']['status'] == 'SUBMITTED'
+    assert _submissions(trader) == sorted([(action, reduction, True), (action, opening, False)])
+    assert _journal(trader, 'option-control')['status'] == 'SUBMITTED'
+    _nothing_else_was_touched(trader, standing)
+
+
+def _another_owner_holds_every_contract(trader, action, reduction):
+    quarter = reduction / 4                              # two stops of different sizes, no rounding
+    _stop_on(_option(), trader, 7301, action, quarter, owner='orb_other')
+    _stop_on(_option(), trader, 7302, action, reduction - quarter, owner='orb_other')
+    return _broker(trader)
+
+
+def _the_order_book_is_unreadable(trader, action, reduction):
+    def unreadable():
+        raise ConnectionError('socket closed')
+
+    trader.client.ib.openTrades = unreadable
+    return _broker(trader)
+
+
+def _the_send_raises(trader, action, reduction):
+    return _broker(trader, lose_send=1, error=ConnectionError('socket closed'))
+
+
+def _the_send_times_out(trader, action, reduction):
+    return _broker(trader, lose_send=1, error=TimeoutError('no receipt'))
+
+
+def _the_broker_rejects_it(trader, action, reduction):
+    return _broker(trader, reject_send=1)
+
+
+# what becomes of the reduction -> (how; the paths it is asked on; how many orders the broker
+# is handed; what the reply says; what the journal says - None: only that it does not say
+# "sent"). The direct path does not wait for the broker's verdict (module docstring).
+_FAILED_REDUCTIONS = {
+    'another owner holds every contract': (
+        _another_owner_holds_every_contract, ('direct', 'expressive'), 0, 'deferred', 'RETRYABLE'),
+    'the order book is unreadable': (
+        _the_order_book_is_unreadable, ('direct', 'expressive'), 0, 'deferred', 'RETRYABLE'),
+    'the send raises': (_the_send_raises, ('direct', 'expressive'), 1, 'unknown', 'UNKNOWN'),
+    'the send times out': (_the_send_times_out, ('direct', 'expressive'), 1, 'unknown', 'UNKNOWN'),
+    'the broker rejects it': (_the_broker_rejects_it, ('expressive',), 1, 'rejected', None),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure, path, held, action, quantity, reduction, opening', [
+    pytest.param(failure, *flip.values, id=f'{flip.id}-{failure.replace(" ", "-")}')
+    for failure, (_, paths, *_) in _FAILED_REDUCTIONS.items()
+    for flip in _OPTION_FLIPS if flip.values[0] in paths])
+async def test_in_the_option_a_flip_whose_reduction_fails_sends_nothing_else(
+        option_book, failure, path, held, action, quantity, reduction, opening):
+    """Sent after a reduction that failed, the opening half is ``opening`` contracts - a
+    hundred shares each - of new exposure on top of a position nobody closed."""
+    arrange, _, handed, says, journaled = _FAILED_REDUCTIONS[failure]
+    trader = option_book(held)
+    sends = arrange(trader, action, reduction)
+    standing = list(trader.placed)
+
+    result = await _option_flip(trader, path, action, quantity, 'option-flip')
+
+    assert sends == [(action, reduction)] * handed, (
+        f'{failure}: the broker was handed {sends}; all it may see of this flip is its reduction, '
+        f'{"once" if handed else "and not even that"}')
+    assert not result.is_success()
+    assert says in (result.error or '').lower()
+    assert not handed or not getattr(result, 'not_submitted', False)     # never "nothing was sent" after a send
+    claim = _journal(trader, 'option-flip')
+    assert claim['status'] not in ('SUBMITTED', 'PARTIAL')
+    assert journaled is None or claim['status'] == journaled
+    _nothing_else_was_touched(trader, standing)
+
+    # Asked again under the same intent, with nothing changed: still nothing more.
+    again = await _option_flip(trader, path, action, quantity, 'option-flip')
+    assert sends == [(action, reduction)] * handed and not again.is_success()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path, held, action, quantity, reduction, opening', _OPTION_FLIPS)
+async def test_in_the_option_the_deferred_flip_goes_out_whole_once_the_other_owner_is_gone(
+        option_book, path, held, action, quantity, reduction, opening):
+    trader = option_book(held)
+    sends = _another_owner_holds_every_contract(trader, action, reduction)
+    assert not (await _option_flip(trader, path, action, quantity, 'option-retried')).is_success()
+    for stop in trader.placed[-2:]:
+        stop.orderStatus.status = 'Cancelled'            # their owner retired them
+
+    result = await _option_flip(trader, path, action, quantity, 'option-retried')
+
+    assert sends == [(action, reduction), (action, opening)], result.error
+    assert _journal(trader, 'option-retried')['status'] == 'SUBMITTED'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path, held, action, quantity, reduction, opening', _OPTION_FLIPS)
+async def test_in_the_option_an_opening_half_whose_send_failed_is_reported_unknown(
+        option_book, path, held, action, quantity, reduction, opening):
+    trader = option_book(held)
+    standing = list(trader.placed)
+    sends = _broker(trader, lose_send=2, error=ConnectionError('socket closed'))
+
+    result = await _option_flip(trader, path, action, quantity, 'option-half-lost')
+
+    assert sends == [(action, reduction), (action, opening)]
+    outcome = _outcome(result)
+    assert (outcome['reduction']['status'], outcome['reduction']['quantity']) == ('SUBMITTED', reduction)
+    assert (outcome['opening']['status'], outcome['opening']['quantity']) == ('UNKNOWN', opening)
+    reply = result.error or ''
+    assert 'PARTIAL' in reply and 'UNKNOWN' in reply, f'the reply does not say what became of the halves: {reply!r}'
+    assert not getattr(result, 'not_submitted', False)
+    assert _journal(trader, 'option-half-lost')['status'] == 'UNKNOWN'
+    _nothing_else_was_touched(trader, standing)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path, held, action, quantity, reduction, opening', _OPTION_FLIPS)
+async def test_in_the_option_an_opening_half_the_gates_refused_is_reported_rejected(
+        option_book, path, held, action, quantity, reduction, opening):
+    """The filter denies options, not the ticker: the stock could be traded."""
+    trader = option_book(held)
+    trader.risk_gate.trading_filter = TradingFilter(deny_sec_types=['OPT'])
+    standing = list(trader.placed)
+    sends = _broker(trader)
+
+    result = await _option_flip(trader, path, action, quantity, 'option-half-refused')
+
+    assert sends == [(action, reduction)]                # the close is never refused by the filter
+    outcome = _outcome(result)
+    assert (outcome['reduction']['status'], outcome['reduction']['quantity']) == ('SUBMITTED', reduction)
+    assert (outcome['opening']['status'], outcome['opening']['quantity']) == ('REJECTED', opening)
+    reply = result.error or ''
+    assert 'PARTIAL' in reply and 'sec_type' in reply, f'the reply does not say what was refused and why: {reply!r}'
+    assert _journal(trader, 'option-half-refused')['status'] == 'PARTIAL'
+    assert _submissions(trader) == [(action, reduction, True)]
+    _nothing_else_was_touched(trader, standing)
