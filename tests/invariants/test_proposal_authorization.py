@@ -491,9 +491,11 @@ class TestARequestThatCannotBeReadIsARefusal:
     def test_a_contract_that_lacks_what_identifies_it_is_refused(self, approved, missing):
         """A missing attribute equals nothing - not even a field the proposal left empty.
 
-        It still authorises only where what is missing was not needed: a
-        currency the proposal does not name, one of the two venue fields when
-        the other is the venue it names.
+        It still authorises only where what is missing is not asked for: a
+        currency the proposal does not name, a venue field when the proposal
+        names no venue. A proposal that names a venue asks for BOTH venue
+        fields, the route and the listing exchange: an object that lacks
+        either is not a contract, and the one it has does not speak for it.
         """
         contract = approved.request['contract']
         present = {name: getattr(contract, name) for name in _IDENTIFYING if name not in missing}
@@ -501,7 +503,7 @@ class TestARequestThatCannotBeReadIsARefusal:
         row = approved.row
         identified = not (missing & {'secType', 'conId'})
         currency = not row.currency or 'currency' not in missing
-        venue = not row.exchange or row.exchange in (present.get('exchange'), present.get('primaryExchange'))
+        venue = not row.exchange or not (missing & {'exchange', 'primaryExchange'})
         assert _authorised(row, approved.proposal_id, approved.with_request(contract=partial)) is (
             identified and currency and venue)
 
