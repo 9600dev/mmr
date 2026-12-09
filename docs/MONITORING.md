@@ -265,10 +265,15 @@ arrives after the competing session is genuinely gone (~5+ min).
 - `ib_answering=False`, or the ERROR `IB has not answered a live request for
   Ns ... while the socket reports connected=True` (logged once, after two
   unanswered requests; `IB is answering again after Ns of silence` closes it).
-  The link between MMR and the gateway is dead or the gateway is hung. MMR
-  does NOT reconnect by itself for this: if it does not clear within a few
-  minutes, restart the stack (`./docker.sh -r` for the gateway). `mmr status`
-  shows the same as `ib_answering` / `ib_silent_s`.
+  The link between MMR and the gateway is dead or the gateway is hung. Since
+  2026-12-09 MMR closes the socket and reconnects by itself after four
+  unanswered requests (about 90 s; `IB silent for 90s (4 unanswered requests)
+  ... closing it and reconnecting`). If the reconnect attempts then fail with
+  IB 326 "client id is already in use", the gateway is still holding the dead
+  connection: it clears when the gateway's own TCP timeout drops it, and the
+  backoff (up to 120 s between attempts) rides that out. Restart the gateway
+  (`./docker.sh -r`) only if it does not clear. `mmr status` shows the same
+  as `ib_answering` / `ib_silent_s`.
 - `raised on_prices … disabling it` — a strategy crashed and was disabled;
   it will NOT re-enable itself.
 - Gateway recovery restarts (`[gateway recovery]` in
