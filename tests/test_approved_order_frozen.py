@@ -46,10 +46,22 @@ def _option():
     return Option('AUDIT', '20271217', 12.5, 'C', 'SMART', multiplier='100', currency='USD', conId=200)
 
 
-def _open_token():
+def _open_token(reason=None):
     order = new_limit_order('BUY', 7, 9.5, account='DU_REVIEW_FAKE', tif='DAY', orderRef='orb_review')
     record = {'concentration': 'pass', 'leverage': 'skipped:forex-cash'}
-    return mint_approved_order(_option(), order, is_exit=False, checks=record), order, record
+    return mint_approved_order(_option(), order, is_exit=False, checks=record, exit_reason=reason), order, record
+
+
+def _open_token_as_the_order_paths_mint_it():
+    """Both order paths mint every OPENING entry with is_exit=False AND
+    exit_reason=POSITION_CLASSIFIED (pinned at the real sink in
+    tests/test_chokepoint_sink_evidence.py, section 6): the opening token that
+    exists in production states a reason."""
+    return _open_token(ExitReason.POSITION_CLASSIFIED)[0]
+
+
+_KINDS = [lambda: _open_token()[0], _open_token_as_the_order_paths_mint_it, lambda: _exit_token()[0]]
+_KIND_IDS = ['open', 'open-as-the-order-paths-mint-it', 'exit']
 
 
 def _exit_token(reason=ExitReason.VALIDATED_STANDALONE):
@@ -93,6 +105,15 @@ def test_every_exit_reason_survives_minting(reason):
     assert token.exit_reason is reason
 
 
+@pytest.mark.parametrize('reason', [*ExitReason, None], ids=lambda r: r.value if r else 'no-reason')
+def test_an_opening_token_carries_the_reason_it_was_minted_with_and_stays_an_opening(reason):
+    """A reason does not make a token an exit, and an opening token does not
+    lose its reason: mint records exactly the decision it was handed."""
+    token, _order, _record = _open_token(reason)
+    assert token.is_exit is False
+    assert token.exit_reason is reason
+
+
 def test_exit_reasons_are_the_three_documented_rules():
     assert {reason.name: reason.value for reason in ExitReason} == {
         'POSITION_CLASSIFIED': 'position_classified',
@@ -115,7 +136,7 @@ def test_a_token_minted_without_a_record_gets_its_own_empty_one():
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize('field', FIELDS)
-@pytest.mark.parametrize('make', [lambda: _open_token()[0], lambda: _exit_token()[0]], ids=['open', 'exit'])
+@pytest.mark.parametrize('make', _KINDS, ids=_KIND_IDS)
 def test_no_field_can_be_rebound_after_minting(make, field):
     token = make()
     before = _snapshot(token)
@@ -144,7 +165,7 @@ def test_an_exit_claim_cannot_be_relabelled_after_minting():
 
 
 @pytest.mark.parametrize('field', FIELDS)
-@pytest.mark.parametrize('make', [lambda: _open_token()[0], lambda: _exit_token()[0]], ids=['open', 'exit'])
+@pytest.mark.parametrize('make', _KINDS, ids=_KIND_IDS)
 def test_no_field_can_be_deleted_after_minting(make, field):
     token = make()
     before = _snapshot(token)
@@ -231,13 +252,16 @@ def test_repr_names_the_side_the_quantity_the_instrument_and_the_claim():
         assert repr(token) == f'ApprovedOrder(SELL 37.5 AUDIT, {label})'
 
 
-def test_repr_of_an_opening_token_ignores_a_stray_exit_reason():
-    """`open` is decided by is_exit alone: a reason passed with is_exit=False
-    does not make the log line read like an exit."""
-    order = new_limit_order('BUY', 7, 9.5)
-    token = mint_approved_order(_stock(), order, is_exit=False, checks={'concentration': 'pass'},
-                                exit_reason=ExitReason.PROTECTIVE_CHILD)
-    assert repr(token) == 'ApprovedOrder(BUY 7 AUDIT, open)'
+def test_repr_of_an_opening_token_ignores_the_exit_reason_it_states():
+    """`open` is decided by is_exit alone. Every opening entry the order paths
+    mint states POSITION_CLASSIFIED, so this is the repr in the `placement
+    refused` line of every refused opening order: a stated reason must not
+    make it read like an exit."""
+    for reason in ExitReason:
+        order = new_limit_order('BUY', 7, 9.5)
+        token = mint_approved_order(_stock(), order, is_exit=False, checks={'concentration': 'pass'},
+                                    exit_reason=reason)
+        assert repr(token) == 'ApprovedOrder(BUY 7 AUDIT, open)'
 
 
 def test_repr_survives_a_payload_with_no_symbol_action_or_quantity():

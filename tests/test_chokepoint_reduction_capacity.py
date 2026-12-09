@@ -403,6 +403,68 @@ async def test_an_exit_in_another_group_or_of_another_type_gets_no_such_credit(m
 
 
 @pytest.mark.asyncio
+async def test_a_joining_exit_is_credited_its_own_quantity_not_the_whole_group(make):
+    """The same branch, and the amount of the credit: min(new order, what the
+    group's working members reserve). A joining order stands in for at most
+    ITSELF among the group's alternatives. Both examples above join with an
+    order as large as the group's working member, where the two readings
+    agree; here the joining SELL is 20 against a working 60, beside 50 more
+    elsewhere - a book that already reserves 110 of the 100 held. Credited its
+    own 20, 90 stay reserved and 90 + 20 does not fit: the exit is deferred
+    behind the other owner's orders and nothing is sent or cancelled. Credited
+    the whole group (60), 50 + 20 would read as fitting and the order would go
+    out beside a book that already exceeds the position."""
+    trader = make()
+    _report(trader, _working(trader.ib_account, 9001, 60, oca_group='g', oca_type=1),
+            _working(trader.ib_account, 9002, 50))
+    joining = new_stop_order('SELL', 20, 8.25, account=trader.ib_account, tif='GTC', orderRef='global',
+                             ocaGroup='g', ocaType=1)
+    errors = await _spend_exit(trader, joining)
+    assert len(errors) == 1 and str(errors[0]).startswith('DEFERRED: ') and 'UNKNOWN' not in str(errors[0])
+    assert '9001 (owner ' in str(errors[0]) and '9002 (owner ' in str(errors[0])
+    assert trader.placed == []
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_a_joining_exit_larger_than_its_group_is_credited_only_what_the_group_reserves(make):
+    """The other bound of the same min(): a SELL 50 joining a group whose
+    working member is 30, beside 60 more elsewhere (90 of 100 reserved). It is
+    an alternative to 30 shares, not to 50: credited 30, 60 + 50 does not fit
+    and the order is clamped. Credited its own 50 it would go out whole, and
+    the worst case would be max(50, 30) + 60 = 110 against 100. (As it behaves
+    today the clamp leaves 10 - it does not apply the credit a second time;
+    anything up to 40 would keep the worst case inside the position.)"""
+    trader = make()
+    _report(trader, _working(trader.ib_account, 9001, 30, oca_group='g', oca_type=1),
+            _working(trader.ib_account, 9002, 60))
+    joining = new_stop_order('SELL', 50, 8.25, account=trader.ib_account, tif='GTC', orderRef='global',
+                             ocaGroup='g', ocaType=1)
+    assert await _spend_exit(trader, joining) == []
+    assert _sent(trader) == [('STP', 'SELL', 10.0)]
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_an_exit_joining_a_group_without_overfill_protection_gets_no_credit(make):
+    """The credit is for BLOCKING groups only, on the new order's side of the
+    comparison too (the coordinator classifies the new order itself, beside
+    the kernel's classification of the working ones). A SELL 60 that joins a
+    working ocaType 3 group - same name, same type - is an addition to its
+    sibling, not an alternative: 60 + 30 are reserved and it is cut to the 10
+    they leave. Read as an alternative it would go out whole, 150 working
+    against 100."""
+    trader = make()
+    _report(trader, _working(trader.ib_account, 9001, 60, oca_group='g', oca_type=3),
+            _working(trader.ib_account, 9002, 30))
+    joining = new_stop_order('SELL', 60, 8.25, account=trader.ib_account, tif='GTC', orderRef='global',
+                             ocaGroup='g', ocaType=3)
+    assert await _spend_exit(trader, joining) == []
+    assert _sent(trader) == [('STP', 'SELL', 10.0)]
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_the_brokers_reported_remainder_counts_when_it_is_the_larger(make):
     """A stop this session knows as 60 was raised to 100 at the broker: its
     status says 100 remain. The whole position is reserved."""
@@ -651,12 +713,17 @@ def test_a_claim_reserves_its_quantity_less_confirmed_fills_and_its_visible_rema
 
 
 @pytest.mark.asyncio
-async def test_an_unseen_part_filled_send_reserves_only_its_unfilled_remainder(make):
+@pytest.mark.parametrize('requested, sent', [(50, 50.0), (80, 50.0)],
+                         ids=['fits-beside-the-claim', 'clamped-around-the-claim'])
+async def test_an_unseen_part_filled_send_reserves_only_its_unfilled_remainder(make, requested, sent):
     """Through the real reservation reader. A strategy's stop for 100 filled 40
     and then dropped out of the session's order list (a reconnect) while the
     tracker's last word is still 'working': 60 can execute, not 100. On the 110
     left, another owner's close of 50 fits beside it and goes out whole; the
-    ledger counting the 40 that already filled would have cut it to 10."""
+    ledger counting the 40 that already filled would have cut it to 10. A
+    close of 80 does not fit and is cut to the 50 the claim leaves: the claim
+    is not only computed, it reaches the coordinator (with the claim dropped
+    from the reservation, all 80 would go out beside the unseen 60)."""
     trader = make(held=150)
     stop = await trader.place_standalone_order(_stock(), 'SELL', 100, 'STP', aux_price=8,
                                                order_ref='orb_x', client_intent_id='stop-1')
@@ -673,7 +740,7 @@ async def test_an_unseen_part_filled_send_reserves_only_its_unfilled_remainder(m
     assert await trader.unobserved_reduction_quantity(_stock(), 'SELL') == 60.0
     assert trader._unobserved_reservation_detail == [
         dict(intent_id='stop-1', client_id=7, order_id=working.order.orderId, quantity=60.0)]
-    result = await _exit(trader, 50, owner='global', intent='close-50')
+    result = await _exit(trader, requested, owner='global', intent='close-beside-the-claim')
     assert result.is_success(), result.error
-    assert _sent(trader)[-1] == ('MKT', 'SELL', 50.0)
+    assert _sent(trader)[-1] == ('MKT', 'SELL', sent)
     trader.client.ib.cancelOrder.assert_not_called()

@@ -10,8 +10,9 @@ real ``margin_checks``, real risk gate, real lifecycle tracker) with only the
 IB adapter replaced.
 
 They pass on the code as it stood at a46ee8a and are the before/after net for
-moving the evidence rule into ``trader/trading/gate_evidence.py``: this file,
-unedited, must pass on both sides of that extraction.
+moving the evidence rule into ``trader/trading/gate_evidence.py``: this file
+must pass, unedited, on the code before that extraction and after it (every
+revision of the file is run against both).
 
 What is pinned
   * an opening token is sent iff its record is non-empty and holds no check
@@ -22,15 +23,30 @@ What is pinned
   * the restore marker refuses an opening at the sink ITSELF (it is also
     refused upstream, in ``Trader.margin_checks``, which is what every other
     test of the marker observes);
-  * on the direct path a margin refusal stops the order BEFORE the sink, and
-    the sink refuses the record such an order would have carried. Two layers,
-    each shown to hold without the other.
+  * on both order paths a margin refusal stops the order BEFORE the sink, and
+    with that refusal lost the sink refuses the token the path then mints. Two
+    layers, each shown to hold without the other.
+
+The opening token is the one the order paths mint
+  Both paths mint every OPENING entry as ``is_exit=False`` WITH
+  ``exit_reason=POSITION_CLASSIFIED`` (the reason names the rule that
+  classified the order, whichever way it answered; pinned in section 6). A
+  token that states no reason is one no order path produces. The first
+  revision of this file spent only that kind, and a sink that skipped the
+  restore marker and the evidence rule for any token that states a reason -
+  i.e. for every opening order production sends - passed all of it. So every
+  opening-token test here runs under each reason a token can state, and the
+  two-layer tests run the real order path up to and including its own mint.
+  An opening token is also SENT as an opening whatever reason it states: its
+  submission is recorded without the exit-class stamp, which is what the
+  order-rate and turnover budgets count.
 
 Fixtures are deliberately not unit: two instruments (a stock and an option
 with multiplier 100), a long and a short position, limit, market and stop
 orders, fractional quantities, records with several dimensions.
 """
 import asyncio
+import dataclasses
 from unittest.mock import AsyncMock
 
 import pytest
@@ -39,8 +55,10 @@ from ib_async import Option
 
 from review.test_review_order_contract import _coordinated_trader, _stock, _trader
 from trader.common.ib_compat import new_limit_order, new_market_order, new_stop_order
+from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.approved_order import ExitReason, mint_approved_order
+from trader.trading.risk_gate import RiskGate, RiskLimits
 
 
 # The record the real APPROVE branch mints today (see
@@ -53,6 +71,16 @@ _REFUSAL = ('placement refused: exposure-increasing order reached the IB chokepo
 _NO_RECORD = _REFUSAL.format(why='no gate record (checks was empty)')
 _RESTORE_REFUSAL = ('broker reconciliation is required after database restore; new exposure is disabled '
                     '(review `mmr execution-snapshot`, then `mmr restore-marker ack --reason "..."`)')
+
+# Everything a token can say about WHY it would be an exit. The first is what
+# both order paths state on every entry they mint, opening entries included.
+_REASONS = [ExitReason.POSITION_CLASSIFIED, ExitReason.PROTECTIVE_CHILD,
+            ExitReason.VALIDATED_STANDALONE, None]
+
+
+def _stating(reason):
+    """Parametrize id for the reason an OPENING token states."""
+    return f'stating-{reason.value}' if reason else 'stating-no-reason'
 
 
 def _named(*names):
@@ -101,8 +129,36 @@ def harness():
         trader.order_tracker.close(timeout=1)
 
 
+def _close_coordinated(trader):
+    trader.order_tracker.close(timeout=1)
+    journal = getattr(trader, '_server_order_journal', None)
+    if journal is not None:
+        journal.journal.close()
+
+
+@pytest.fixture
+def gated(tmp_path):
+    """A coordinated trader (durable journals beside its database, a broker
+    book that reports working orders, holding 100) with the real risk gate,
+    and the path its restore marker would have. No marker is written."""
+    trader = _coordinated_trader(tmp_path)
+    trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)
+    yield trader, tmp_path / 'BROKER_RECONCILIATION_REQUIRED.json'
+    _close_coordinated(trader)
+
+
+@pytest.fixture
+def restored(tmp_path):
+    """A coordinated trader whose database directory carries the restore marker."""
+    trader = _coordinated_trader(tmp_path)
+    marker = tmp_path / 'BROKER_RECONCILIATION_REQUIRED.json'
+    marker.write_text('{}')
+    yield trader, marker
+    _close_coordinated(trader)
+
+
 # ---------------------------------------------------------------------------
-# 1. Opening tokens: the record decides
+# 1. Opening tokens: the record decides, whatever reason the token states
 # ---------------------------------------------------------------------------
 
 _REFUSED_RECORDS = [
@@ -156,11 +212,13 @@ _SENT_RECORDS = [
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('reason', _REASONS, ids=_stating)
 @pytest.mark.parametrize('record, refusal', _REFUSED_RECORDS, ids=[repr(r)[:60] for r, _ in _REFUSED_RECORDS])
-async def test_opening_token_without_passing_evidence_is_not_sent(harness, record, refusal):
+async def test_opening_token_without_passing_evidence_is_not_sent(harness, record, refusal, reason):
     trader = harness()
     for contract, order in _opening_orders(trader.ib_account):
-        sent, error = await _spend(trader, mint_approved_order(contract, order, is_exit=False, checks=record))
+        sent, error = await _spend(trader, mint_approved_order(
+            contract, order, is_exit=False, checks=record, exit_reason=reason))
         assert sent == [], f'{order.action} {order.totalQuantity} {contract.secType} reached the broker'
         assert type(error) is ValueError and str(error) == refusal
     assert trader.placed == [] and trader.client.subscribe_place_order.await_count == 0
@@ -169,27 +227,58 @@ async def test_opening_token_without_passing_evidence_is_not_sent(harness, recor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('reason', _REASONS, ids=_stating)
 @pytest.mark.parametrize('record', _SENT_RECORDS, ids=[repr(r)[:60] for r in _SENT_RECORDS])
-async def test_opening_token_with_a_record_that_holds_no_failed_or_unevaluable_check_is_sent(harness, record):
+async def test_opening_token_with_a_record_that_holds_no_failed_or_unevaluable_check_is_sent(
+        harness, record, reason):
     trader = harness()
     for index, (contract, order) in enumerate(_opening_orders(trader.ib_account)):
-        sent, error = await _spend(trader, mint_approved_order(contract, order, is_exit=False, checks=record))
+        sent, error = await _spend(trader, mint_approved_order(
+            contract, order, is_exit=False, checks=record, exit_reason=reason))
         assert error is None
         (trade,) = sent
         assert trade.order is order and trade.contract.conId == contract.conId
         assert len(trader.placed) == index + 1
+    # ... and it is sent AS AN OPENING, whatever reason it states. Each
+    # submission is recorded without the exit-class stamp (stamped submissions
+    # are left out of the order-rate and turnover budgets), nothing else is
+    # written (a sink that read the reason as an exit claim records a stale
+    # claim against the flat position), and no working order is touched.
+    events = trader.event_store.events
+    assert [event.event_type for event in events] == [EventType.ORDER_SUBMITTED] * 3
+    assert [event.metadata.get('exit_class') for event in events] == [None] * 3
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reason', _REASONS, ids=_stating)
+async def test_an_opening_token_is_never_coordinated_as_a_reduction(gated, reason):
+    """Coordination against the working orders on the same side is for exits:
+    it clamps, defers, and cancels the caller's own orders so that reductions
+    never exceed the position. An opening order that adds to a long beside its
+    owner's working order on that side is none of that. With 100 held, a BUY 60
+    working and a BUY 70 behind it (130 on the buy side: more than the position,
+    which is where a reduction would be clamped or its sibling cancelled), both
+    go out whole and nothing is cancelled, whatever reason the tokens state."""
+    trader, _marker = gated               # holds 100, no marker
+    quantities = []
+    for quantity in (60, 70):
+        order = new_limit_order('BUY', quantity, 9.5, account=trader.ib_account, tif='DAY', orderRef='orb_review')
+        sent, error = await _spend(trader, mint_approved_order(
+            _stock(), order, is_exit=False, checks=dict(_REAL_RECORD), exit_reason=reason))
+        assert error is None, f'an opening BUY {quantity} was refused: {error}'
+        quantities += [float(trade.order.totalQuantity) for trade in sent]
+    assert quantities == [60.0, 70.0]
+    assert [trade.orderStatus.status for trade in trader.placed] == ['Submitted', 'Submitted']
+    trader.client.ib.cancelOrder.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
 # 2. Exit tokens: the record never decides
 # ---------------------------------------------------------------------------
 
-_EXIT_REASONS = [ExitReason.POSITION_CLASSIFIED, ExitReason.PROTECTIVE_CHILD,
-                 ExitReason.VALIDATED_STANDALONE, None]
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize('reason', _EXIT_REASONS, ids=lambda r: r.value if r else 'unattributed')
+@pytest.mark.parametrize('reason', _REASONS, ids=lambda r: r.value if r else 'unattributed')
 @pytest.mark.parametrize('held, action', [(40, 'SELL'), (-40, 'BUY')])
 async def test_exit_token_is_sent_whatever_its_record_says(harness, held, action, reason):
     """Every record that refuses an opening, on a long and on a short position,
@@ -242,17 +331,19 @@ _RECORDS = st.one_of(st.none(), st.dictionaries(_NAMES, _VALUES, max_size=6))
 
 
 @settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(record=_RECORDS, which=st.integers(min_value=0, max_value=2))
-def test_the_sink_decides_exactly_as_the_inline_rule_did(record, which):
-    """Differential: for ALL records, the real sink sends an opening order iff the
-    rule as written at a46ee8a authorises it, and refuses with the same text."""
+@given(record=_RECORDS, which=st.integers(min_value=0, max_value=2), reason=st.sampled_from(_REASONS))
+def test_the_sink_decides_exactly_as_the_inline_rule_did(record, which, reason):
+    """Differential: for ALL records, and whatever reason the opening token
+    states, the real sink sends an opening order iff the rule as written at
+    a46ee8a authorises it, and refuses with the same text."""
     expected = _refusal_as_written_at_a46ee8a(record)
 
     async def run():
         trader = _trader()
         try:
             contract, order = _opening_orders(trader.ib_account)[which]
-            sent, error = await _spend(trader, mint_approved_order(contract, order, is_exit=False, checks=record))
+            sent, error = await _spend(trader, mint_approved_order(
+                contract, order, is_exit=False, checks=record, exit_reason=reason))
             return [t.order for t in sent], error, order
         finally:
             trader.order_tracker.close(timeout=1)
@@ -275,8 +366,8 @@ _MALFORMED = st.one_of(
 
 
 @settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
-@given(record=_MALFORMED)
-def test_the_sink_treats_a_malformed_record_exactly_as_the_inline_rule_did(record):
+@given(record=_MALFORMED, reason=st.sampled_from(_REASONS))
+def test_the_sink_treats_a_malformed_record_exactly_as_the_inline_rule_did(record, reason):
     """Differential, for records no mint site produces (unsortable names, not a
     mapping): the real sink sends, refuses or RAISES exactly as the inline rule
     did. Nothing reaches the broker unless that rule authorised it."""
@@ -289,7 +380,7 @@ def test_the_sink_treats_a_malformed_record_exactly_as_the_inline_rule_did(recor
         trader = _trader()
         try:
             contract, order = _opening_orders(trader.ib_account)[0]
-            token = mint_approved_order(contract, order, is_exit=False, checks=record)
+            token = mint_approved_order(contract, order, is_exit=False, checks=record, exit_reason=reason)
             try:
                 sent, error = await _spend(trader, token)
             except Exception as ex:   # noqa: BLE001
@@ -311,35 +402,25 @@ def test_the_sink_treats_a_malformed_record_exactly_as_the_inline_rule_did(recor
 # 4. The restore marker, at the sink itself
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def restored(tmp_path):
-    """A coordinated trader whose database directory carries the restore marker."""
-    trader = _coordinated_trader(tmp_path)
-    marker = tmp_path / 'BROKER_RECONCILIATION_REQUIRED.json'
-    marker.write_text('{}')
-    yield trader, marker
-    trader.order_tracker.close(timeout=1)
-    journal = getattr(trader, '_server_order_journal', None)
-    if journal is not None:
-        journal.journal.close()
-
-
 @pytest.mark.asyncio
 async def test_restore_marker_refuses_an_opening_token_at_the_sink(restored):
     """A token minted with a complete passing record never met
     ``Trader.margin_checks`` (the upstream copy of this refusal). The sink
-    refuses it on its own; with the marker gone the same token is sent."""
+    refuses it on its own, whatever reason the token states; with the marker
+    gone the same tokens are sent."""
     trader, marker = restored
-    for contract, order in _opening_orders(trader.ib_account):
-        sent, error = await _spend(trader, mint_approved_order(
-            contract, order, is_exit=False, checks=dict(_REAL_RECORD)))
-        assert sent == [] and type(error) is ValueError and str(error) == _RESTORE_REFUSAL
+    for reason in _REASONS:
+        for contract, order in _opening_orders(trader.ib_account):
+            sent, error = await _spend(trader, mint_approved_order(
+                contract, order, is_exit=False, checks=dict(_REAL_RECORD), exit_reason=reason))
+            assert sent == [] and type(error) is ValueError and str(error) == _RESTORE_REFUSAL, reason
     assert trader.placed == []
     marker.unlink()
-    contract, order = _opening_orders(trader.ib_account)[0]
-    sent, error = await _spend(trader, mint_approved_order(
-        contract, order, is_exit=False, checks=dict(_REAL_RECORD)))
-    assert error is None and [t.order for t in sent] == [order]
+    for reason in _REASONS:
+        contract, order = _opening_orders(trader.ib_account)[0]
+        sent, error = await _spend(trader, mint_approved_order(
+            contract, order, is_exit=False, checks=dict(_REAL_RECORD), exit_reason=reason))
+        assert error is None and [t.order for t in sent] == [order], reason
 
 
 @pytest.mark.asyncio
@@ -359,11 +440,12 @@ async def test_an_unreadable_restore_marker_refuses_an_opening_token(restored):
     trader, marker = restored
     marker.unlink()
     marker.symlink_to(marker)
-    contract, order = _opening_orders(trader.ib_account)[0]
-    sent, error = await _spend(trader, mint_approved_order(
-        contract, order, is_exit=False, checks=dict(_REAL_RECORD)))
-    assert sent == [] and type(error) is ValueError
-    assert str(error).startswith('broker reconciliation marker cannot be read: ')
+    for reason in _REASONS:
+        contract, order = _opening_orders(trader.ib_account)[0]
+        sent, error = await _spend(trader, mint_approved_order(
+            contract, order, is_exit=False, checks=dict(_REAL_RECORD), exit_reason=reason))
+        assert sent == [] and type(error) is ValueError, reason
+        assert str(error).startswith('broker reconciliation marker cannot be read: ')
     closing = new_market_order('SELL', 5, account=trader.ib_account, tif='DAY', orderRef='global')
     sent, error = await _spend(trader, mint_approved_order(
         _stock(), closing, is_exit=True, exit_reason=ExitReason.VALIDATED_STANDALONE))
@@ -371,8 +453,11 @@ async def test_an_unreadable_restore_marker_refuses_an_opening_token(restored):
 
 
 # ---------------------------------------------------------------------------
-# 5. Two layers on the direct path, each holding alone
+# 5. Two layers on each order path, each holding alone
 # ---------------------------------------------------------------------------
+
+_PATHS = ['direct', 'expressive']
+
 
 def _watch_sink(trader):
     """Record every token handed to the real sink (which still runs)."""
@@ -385,6 +470,14 @@ def _watch_sink(trader):
 
     trader.executioner.subscribe_place_order_direct = watched
     return tokens
+
+
+async def _open_through(trader, path):
+    """An opening BUY 3 through one of the two real order paths."""
+    if path == 'direct':
+        return await TraderServiceApi(trader).place_order_simple(
+            _stock(), 'BUY', equity_amount=None, quantity=3, limit_price=None, market_order=True)
+    return await trader.place_expressive_order(_stock(), 'BUY', 3, {'order_type': 'MARKET'})
 
 
 _MARGIN_FAILURES = [
@@ -403,17 +496,20 @@ _MARGIN_FAILURES = [
 ]
 _MARGIN_IDS = ['whatif-raises', 'whatif-empty', 'leverage-breach']
 
+# What the risk gate itself records for the order above, every dimension passing.
+_GATE_PASSES = {name: state for name, state in _REAL_RECORD.items() if name not in ('leverage', 'margin_cushion')}
+
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('path', _PATHS)
 @pytest.mark.parametrize('whatif, refusal, _left', _MARGIN_FAILURES, ids=_MARGIN_IDS)
-async def test_a_margin_refusal_stops_a_direct_open_before_the_sink(harness, whatif, refusal, _left):
+async def test_a_margin_refusal_stops_an_open_before_the_sink(harness, path, whatif, refusal, _left):
     """The upstream layer alone: no token is minted, nothing reaches the sink,
     and the answer is the MARGIN refusal (not the sink's backstop wording)."""
     trader = harness()
     trader.check_order_margin = AsyncMock(**whatif)
     tokens = _watch_sink(trader)
-    result = await TraderServiceApi(trader).place_order_simple(
-        _stock(), 'BUY', equity_amount=None, quantity=3, limit_price=None, market_order=True)
+    result = await _open_through(trader, path)
     assert not result.is_success()
     assert result.error == refusal
     assert 'placement refused' not in result.error
@@ -422,21 +518,73 @@ async def test_a_margin_refusal_stops_a_direct_open_before_the_sink(harness, wha
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('path', _PATHS)
 @pytest.mark.parametrize('whatif, _refusal, left', _MARGIN_FAILURES, ids=_MARGIN_IDS)
-async def test_the_sink_refuses_the_record_a_margin_refusal_leaves(harness, whatif, _refusal, left):
-    """The backstop alone: the record the direct path would mint if it ignored
-    its own margin refusal — the gate's passes merged with what the REAL
-    ``margin_checks`` recorded — is refused by the sink."""
+async def test_with_the_margin_refusal_lost_the_sink_alone_stops_the_open(harness, path, whatif, _refusal, left):
+    """The backstop alone, on the REAL order path and on the token that path
+    mints. The real ``Trader.margin_checks`` runs, refuses, and writes the
+    record it writes; the refusal is then LOST on the way (the verdict the
+    order path reads back says approved), which is what a deleted or inverted
+    `if not margin_result.approved` amounts to. The path goes on through the
+    risk gate, mints its own opening token - not an exit, stating
+    POSITION_CLASSIFIED, carrying the gate's passes merged with the margin
+    record - and hands it to the sink. The sink is now the only thing between
+    the order and the broker, and it refuses, naming the check."""
     trader = harness()
     trader.check_order_margin = AsyncMock(**whatif)
-    order = new_market_order('BUY', 3, account=trader.ib_account, tif='DAY', orderRef='global')
-    margin = await trader.margin_checks(_stock(), order)
-    assert not margin.approved and margin.checks == left
-    gate_passes = {name: state for name, state in _REAL_RECORD.items()
-                   if name not in ('leverage', 'margin_cushion')}
-    sent, error = await _spend(trader, mint_approved_order(
-        _stock(), order, is_exit=False, checks={**gate_passes, **margin.checks}))
-    assert sent == [] and str(error) == _named('leverage')
+    real_margin_checks = trader.margin_checks
+    verdicts = []
+
+    async def refusal_lost(contract, order):
+        verdict = await real_margin_checks(contract, order)
+        verdicts.append(verdict)
+        return dataclasses.replace(verdict, approved=True)
+
+    trader.margin_checks = refusal_lost
+    tokens = _watch_sink(trader)
+    result = await _open_through(trader, path)
+    (verdict,) = verdicts
+    assert not verdict.approved and verdict.checks == left, 'the upstream layer did refuse'
+    (token,) = tokens
+    assert token.is_exit is False and token.exit_reason is ExitReason.POSITION_CLASSIFIED
+    assert token.checks == {**_GATE_PASSES, **left}
+    assert not result.is_success()
+    assert result.error == _named('leverage')
+    assert trader.placed == [] and trader.client.subscribe_place_order.await_count == 0
+    assert trader.event_store.events == [], 'the refused opening wrote a submission to the audit trail'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', _PATHS)
+async def test_a_restore_marker_that_appears_after_the_gates_ran_stops_the_open_at_the_sink(gated, path):
+    """The sink's own marker check, on the token the order path itself mints.
+    The upstream copy of this refusal (``Trader.margin_checks``) runs first and
+    finds no marker; the marker is written before the order reaches the sink
+    (a database restored while an order sits between its gates and its send).
+    Every gate approved and the record is complete and passing: the marker is
+    the only reason left to refuse, and the sink is the only place left to do
+    it."""
+    trader, marker = gated
+    real_margin_checks = trader.margin_checks
+    verdicts = []
+
+    async def then_the_database_is_restored(contract, order):
+        verdict = await real_margin_checks(contract, order)
+        verdicts.append(verdict)
+        marker.write_text('{}')
+        return verdict
+
+    trader.margin_checks = then_the_database_is_restored
+    tokens = _watch_sink(trader)
+    result = await _open_through(trader, path)
+    (verdict,) = verdicts
+    assert verdict.approved, 'the upstream layer saw no marker and approved'
+    (token,) = tokens
+    assert token.is_exit is False and token.exit_reason is ExitReason.POSITION_CLASSIFIED
+    assert token.checks == _REAL_RECORD
+    assert not result.is_success()
+    assert result.error.endswith(_RESTORE_REFUSAL), result.error
+    assert trader.placed == [] and trader.client.subscribe_place_order.await_count == 0
 
 
 # ---------------------------------------------------------------------------
@@ -444,20 +592,20 @@ async def test_the_sink_refuses_the_record_a_margin_refusal_leaves(harness, what
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('path', ['direct', 'expressive'])
+@pytest.mark.parametrize('path', _PATHS)
 async def test_an_approved_open_reaches_the_sink_with_the_gates_own_record(harness, path):
     """Both order paths hand the sink an opening token whose record is the risk
-    gate's verdict plus the margin verdict, every dimension passing."""
+    gate's verdict plus the margin verdict, every dimension passing - and which
+    STATES AN EXIT REASON although it is not an exit: the reason says which
+    rule classified the order, not what the rule answered. That, not a token
+    without a reason, is the opening token every test above has to cover."""
     trader = harness()
     tokens = _watch_sink(trader)
-    if path == 'direct':
-        result = await TraderServiceApi(trader).place_order_simple(
-            _stock(), 'BUY', equity_amount=None, quantity=3, limit_price=None, market_order=True)
-    else:
-        result = await trader.place_expressive_order(_stock(), 'BUY', 3, {'order_type': 'MARKET'})
+    result = await _open_through(trader, path)
     assert result.is_success(), result.error
     (token,) = tokens
     assert token.is_exit is False
+    assert token.exit_reason is ExitReason.POSITION_CLASSIFIED
     assert token.checks == _REAL_RECORD
     (trade,) = trader.placed
     assert trade.order is token.order and (trade.order.action, float(trade.order.totalQuantity)) == ('BUY', 3.0)
