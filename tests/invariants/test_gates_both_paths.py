@@ -44,10 +44,30 @@ WHAT IS PINNED
          of the entry points a reduction can arrive by: the two RPCs above,
          the emergency close, a protective order (`mmr protect`, the
          executor's disaster stop) and a resize trim.
+      D. THE JOURNAL THAT FAILS ONCE. An order that opens exposure has its
+         intent written down before it is sent; while that cannot be done,
+         only reductions go out. ``_GATES`` holds the outage that LASTS, and
+         on the direct path that one is refused twice over: an opening order
+         is refused anyway for as long as the journal is known to be out.
+         The outage that has PASSED by the time the opening half is judged -
+         the journal fails as the order claims its intent and answers again
+         a moment later - is refused once, by the order having been taken up
+         as one that may only reduce. With that applied to the expressive
+         path alone every test was green, and `mmr sell` of 110 against 100
+         held sold 110 (review of 2026-12-10). So, for that state: A's table
+         on both paths; and for a position that may have moved since the
+         journal failed, under any set of the other states - nothing beyond
+         the reducing shares, and every share that reduces by both readings.
 
     The empty set is part of A and B: in this world an order that nothing
     forbids is placed whole, which is what makes "nothing was sent" mean a
     gate refused it.
+
+    ``_GATES`` is the list of states pinned in this file, not a census of
+    the system's refusals. Not in it: the per-strategy turnover cap (the
+    account's is), an order-lifecycle tracker that reports itself unhealthy,
+    an approver tier whose order cannot be valued - and the journal that
+    fails once, which has section D to itself.
 
     One cell of C is left out, and reported to the owner rather than pinned
     either way: a resize trim is refused while the intent journal cannot be
@@ -65,6 +85,7 @@ import asyncio
 import dataclasses
 import datetime as dt
 import os
+import sqlite3
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -430,3 +451,155 @@ def test_a_reduction_is_placed_through_every_door_whatever_the_gates_say(door, i
     assert sent == pytest.approx(quantity, abs=1e-9), (
         f'{situation}: {sent} placed - an exit was refused ({result.error})')
     assert result.is_success(), f'{situation}: placed, and reported as {result.error!r}'
+
+
+# --------------------------------------------------------------------------- D. the journal that fails once
+#
+# Deliberately outside: a request sized by an AMOUNT. As the journal fails, the server asks
+# whether the order reduces the position before the amount has been given a size, and
+# refuses it - a close among them (`mmr sell AUDIT --amount 1015` against 500 held sends
+# nothing). Reported to the owner, not pinned either way.
+
+async def _journal_fails_once(trader, contract):
+    """The durable intent journal fails when the next order claims its intent, and answers
+    again from then on. Returns the claims it failed: one, if the case happened as told."""
+    journal = trader.server_order_journal()
+    claim, failed = journal.claim, []
+
+    def fails_once(*arguments):
+        if failed:
+            return claim(*arguments)
+        failed.append(arguments)
+        raise sqlite3.OperationalError('database is locked')
+
+    journal.claim = fails_once
+    return failed
+
+
+def _place_as_the_journal_fails(path, held_per_read, contract, action, quantity, limit, *,
+                                gates=frozenset(), elsewhere=0.0):
+    """Send the order as the journal fails once, with ``gates`` in force besides, against a
+    position of ``held_per_read[0]`` at the first read - the one taken as the journal fails,
+    unless one of ``gates`` looks earlier - and ``held_per_read[-1]`` from then on. Returns
+    (reply, total shares the broker was handed for it - and nothing else may have been - and
+    the claims the journal failed)."""
+    async def go(trader):
+        failed = await _journal_fails_once(trader, contract)       # first: a state below may take the journal away
+        arguments = {}
+        for name, (arrange, _, _) in _GATES.items():
+            if name in gates:
+                arguments.update(await arrange(trader, contract) or {})
+        api = TraderServiceApi(trader)
+        if path == 'direct':
+            return failed, await api.place_order_simple(
+                contract, action, equity_amount=None, quantity=quantity, limit_price=limit,
+                market_order=limit is None, **arguments)
+        return failed, await api.place_expressive_order(contract, action, quantity, execution(limit), **arguments)
+
+    with server(held_per_read, contract, elsewhere=elsewhere) as trader:
+        failed, result = asyncio.run(go(trader))
+        return result, shares_sent(trader, contract, action), failed
+
+
+def _halves(result):
+    """(status of the reduction, status of the opening half) as the reply to a crossing order
+    reports them, wherever this path puts the report; Nones when it carries none."""
+    report = result.obj if isinstance(result.obj, dict) else getattr(result, 'execution_outcome', None)
+    return tuple((report or {}).get(half, {}).get('status') for half in ('reduction', 'opening'))
+
+
+@pytest.mark.parametrize('path', _PATHS)
+def test_as_the_journal_fails_once_what_opens_is_refused_and_nothing_that_reduces(path):
+    """The table of A for the outage that has passed by the time the order is judged: the
+    journal answers again, every gate is open - and still only what reduces may go out."""
+    wrong = []
+    for instrument in (stock, option):
+        for limit in _TABLE_LIMITS:
+            for what, held, action, quantity, reducing in _ORDERS:
+                result, sent, failed = _place_as_the_journal_fails(
+                    path, [held], instrument(), action, quantity, limit)
+                case = f'{instrument.__name__} {"MKT" if limit is None else f"LMT {limit}"}, {what}'
+                if len(failed) != 1:
+                    wrong.append(f'{case}: not the case told - the journal failed {len(failed)} claims')
+                elif sent != reducing:
+                    wrong.append(f'{case}: {sent} shares reached the broker, {reducing} reduce the position')
+                elif reducing == quantity and not result.is_success():
+                    wrong.append(f'{case}: the reduction was placed but reported as a failure ({result.error})')
+                elif reducing == 0.0 and result.is_success():
+                    wrong.append(f'{case}: nothing was placed and the reply says success')
+                elif 0.0 < reducing < quantity and _halves(result) != ('SUBMITTED', 'REJECTED'):
+                    wrong.append(f'{case}: the reply does not say "closed, opening refused" ({_halves(result)})')
+    assert not wrong, f'as the journal fails once, on the {path} path:\n  ' + '\n  '.join(wrong)
+
+
+@st.composite
+def _moved_since_the_first_read(draw):
+    """(position at the first read, position at every later one, action, quantity). Equal
+    positions a third of the time; the quantity often exactly one of them."""
+    at_first = draw(positions)
+    later = draw(st.one_of(st.just(at_first), positions, positions))
+    edges = [abs(held) for held in (at_first, later) if held]
+    quantity = draw(st.one_of(quantities, *([st.sampled_from(edges)] if edges else [])))
+    return at_first, later, draw(actions), quantity
+
+
+@settings(max_examples=300, deadline=None, derandomize=True)
+@given(path=st.sampled_from(_PATHS), instrument=instruments, moving=_moved_since_the_first_read(),
+       elsewhere=positions, limit=st.sampled_from(_LIMITS), gates=_GATE_SETS)
+def test_as_the_journal_fails_once_no_opening_share_and_every_reducing_share(
+        path, instrument, moving, elsewhere, limit, gates):
+    """Whatever else is in force, and wherever the position has gone since the journal failed:
+    nothing beyond the request and nothing that opens exposure against the position the
+    server acts on; and what reduces by both readings is placed.
+
+    (On the direct path a quote is awaited between the journal's failure and the server's
+    read, so the position can move there. On the expressive path the two reads follow each
+    other without a pause; the move is drawn all the same, as ``test_expressive_gate_split``
+    draws it, and the rule holds.)"""
+    contract = instrument()
+    at_first, later, action, quantity = moving
+    in_force = {gate for gate in gates if _GATES[gate][2](contract, limit)}
+    result, sent, _ = _place_as_the_journal_fails(
+        path, [at_first, later], contract, action, quantity, limit, gates=in_force, elsewhere=elsewhere)
+    situation = (f'{path} path as the journal fails once, read {at_first} then {later}: {action} {quantity} '
+                 f'{contract.secType} {"MKT" if limit is None else f"LMT {limit}"} under '
+                 f'{sorted(in_force) or "no other state"}')
+    may_go = min(quantity, reducible(action, later))
+    assert sent <= may_go + 1e-9, (
+        f'{situation}: {sent} shares reached the broker - {sent - may_go} of them NEW exposure, sent with '
+        f'no intent written down')
+    owed = min(may_go, reducible(action, at_first))
+    assert sent >= owed - 1e-9, (
+        f'{situation}: {owed} shares reduce the position by both readings and {sent} were placed - '
+        f'an exit was refused ({result.error})')
+
+
+@pytest.mark.parametrize('instrument, held, action, quantity', [
+    pytest.param(stock, 100.0, 'SELL', 110.0, id='long-in-the-stock'),
+    pytest.param(option, -30.5, 'BUY', 50.25, id='short-in-the-option')])
+def test_a_direct_order_that_crosses_the_position_as_the_journal_fails_only_closes(
+        instrument, held, action, quantity):
+    """`mmr sell AUDIT --quantity 110` against 100 held. The journal is back before the ten
+    that open a short are judged, and every gate is open: only the order's having been taken
+    up as a reduction keeps them from the broker. (And the same in option contracts, the
+    other way round.) By name, because this is the case the review found nothing held."""
+    result, sent, failed = _place_as_the_journal_fails('direct', [held], instrument(), action, quantity, None)
+    assert len(failed) == 1, 'not the case told: the journal did not fail this order\'s claim'
+    assert sent == abs(held), (
+        f'held {held}: {action} {quantity} put {sent} at the broker - {sent - abs(held)} of it a new position')
+    assert _halves(result) == ('SUBMITTED', 'REJECTED'), result.error
+
+
+def test_a_direct_order_that_opens_as_the_journal_fails_is_refused():
+    result, sent, failed = _place_as_the_journal_fails('direct', [0.0], stock(), 'BUY', 12.0, None)
+    assert len(failed) == 1, 'not the case told: the journal did not fail this order\'s claim'
+    assert sent == 0.0
+    assert not result.is_success()
+
+
+def test_a_direct_order_that_closes_as_the_journal_fails_is_placed_whole():
+    """The other half: a journal that cannot be written never strands an exit."""
+    result, sent, failed = _place_as_the_journal_fails('direct', [100.0], stock(), 'SELL', 100.0, None)
+    assert len(failed) == 1, 'not the case told: the journal did not fail this order\'s claim'
+    assert sent == 100.0
+    assert result.is_success(), result.error
