@@ -2176,6 +2176,56 @@ async def test_a_request_that_cannot_be_placed_does_not_spend_the_approval(trade
     assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')], _sent(trader)
 
 
+# The same defect from the side of the execution spec. A number that EQUALS the approved one and
+# is not of its type - the limit 10.5 as a Decimal or a float32, a flag as the number 1 - makes
+# the submitted spec equal to the approved one, so the match passes; the placement path then
+# refuses the spec as invalid, and the approval's intent stays claimed under THAT payload.
+_EQUAL_AND_NOT_THE_SAME = [
+    ('limit_price', Decimal('10.5')), ('limit_price', np.float32(10.5)), ('outside_rth', 1),
+]
+_EQUAL_IDS = ['the approved limit as a Decimal', 'the approved limit as a float32', 'a flag of the spec as the number 1']
+
+
+def _spec_with(exact: Dict[str, Any], entry: str, value: Any) -> Dict[str, Any]:
+    """The approved request with one entry of its spec respelled, as the wire delivers it."""
+    return _over_the_wire(dict(exact, execution_spec={**exact['execution_spec'], entry: value}))
+
+
+@pytest.mark.parametrize('entry,value', _EQUAL_AND_NOT_THE_SAME, ids=_EQUAL_IDS)
+def test_a_number_of_another_type_equals_the_approved_one_and_crosses_the_wire(entry, value):
+    """The precondition of the defect below, stated where it can fail on its own."""
+    exact = _wire(1, _proposal(metadata={'con_id': 100}))
+    delivered = _spec_with(exact, entry, value)
+    assert delivered['execution_spec'] == exact['execution_spec']
+    assert type(delivered['execution_spec'][entry]) is type(value) is not type(exact['execution_spec'][entry])
+    row = _exact_case(execution=_proposal().execution)[0]
+    assert _off(_compared(row, execution_spec=delivered['execution_spec']).agreement) == []
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'WP-04 finding 3 (not in the gap register), from the side of the execution spec: a spec that '
+    'EQUALS the approved one and is not it - the limit as a Decimal or a float32, a flag as the '
+    'number 1 - passes the match and is refused by the placement path as invalid; the approval\'s '
+    'intent stays claimed under that payload, and the approved order itself is then answered '
+    '"intent ID reused with a different account or payload"'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('entry,value', _EQUAL_AND_NOT_THE_SAME, ids=_EQUAL_IDS)
+async def test_a_spec_that_equals_the_approved_one_and_cannot_be_placed_does_not_spend_the_approval(
+        trader, entry, value):
+    """One approval, one order. "The match asks for a contract and a float" does not repair this
+    face of the defect: here the contract is a contract and the quantity a float."""
+    proposal = _proposal(metadata={'con_id': 100})
+    pid = _store(trader, proposal)
+    exact = _wire(pid, proposal)
+    api = TraderServiceApi(trader)
+    try:
+        await api.place_expressive_order(**_spec_with(exact, entry, value))
+    except Exception:
+        pass                    # a request that died on the way has placed nothing either
+    await api.place_expressive_order(**exact)
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')], _sent(trader)
+
+
 # --------------------------------------------------------------------------- 5. the pure module
 # What the handler asks of trader.trading.proposal_authorization, checked where
 # the wire cannot reach: which flag each difference turns off, and that a
