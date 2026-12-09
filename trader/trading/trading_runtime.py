@@ -26,6 +26,7 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.exit_class import reduces_exposure
+from trader.trading.gate_valuation import aggregate_exposure, exposure_readable
 from trader.trading import ib_farms
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_math import order_notional
@@ -1686,21 +1687,26 @@ class Trader():
 
     def aggregate_position_value(self, contract: Contract, action: str,
                                  quantity: float, order_value: float) -> float:
-        """Post-order exposure including same-direction working openings."""
+        """Post-order exposure including same-direction working openings.
+
+        The arithmetic - and "unreadable is NaN, not flat" - is the pure,
+        contracted ``gate_valuation.aggregate_exposure``; this method reads
+        the position and the working-order book for it.
+        """
         held = self._signed_position(int(contract.conId or 0))
-        if held is None or not math.isfinite(held) or quantity <= 0:
-            return float('nan')
-        sign = 1 if str(action).upper() == 'BUY' else -1
         pending = 0.0
-        for trade in self.working_trades(contract):
-            order = trade.order
-            if str(order.action).upper() == str(action).upper():
-                # Not orderStatus.remaining alone: a native PendingSubmit
-                # reports remaining=0 until IB acknowledges it, which read a
-                # just-submitted same-direction open as no exposure at all.
-                # Same treatment as the reduction coordinator.
-                pending += _working_reduction_quantity(trade)
-        return abs(held + sign * (quantity + pending)) * (order_value / quantity)
+        # The book is only read for an exposure that can be computed: with the
+        # position unreadable the answer is NaN whatever is working.
+        if exposure_readable(held, quantity):
+            for trade in self.working_trades(contract):
+                order = trade.order
+                if str(order.action).upper() == str(action).upper():
+                    # Not orderStatus.remaining alone: a native PendingSubmit
+                    # reports remaining=0 until IB acknowledges it, which read a
+                    # just-submitted same-direction open as no exposure at all.
+                    # Same treatment as the reduction coordinator.
+                    pending += _working_reduction_quantity(trade)
+        return aggregate_exposure(held, action, quantity, pending, order_value)
 
     def _live_submitted_trades(self) -> list:
         """Locally submitted trades that can still be believed.
