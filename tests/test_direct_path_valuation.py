@@ -356,7 +356,7 @@ async def test_an_open_is_refused_when_the_position_cannot_be_read(desk):
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-01: the direct path values an opening order at the client\'s limit price first, so a '
     'MARKET order carrying a stray limit ABOVE the market is refused for a value it will never have'))
 async def test_a_market_order_is_valued_at_the_market_whatever_limit_rides_along(desk):

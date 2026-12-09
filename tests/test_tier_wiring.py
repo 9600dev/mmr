@@ -391,7 +391,7 @@ def test_a_server_built_with_a_real_threshold_refuses_a_large_open_without_the_k
     assert asyncio.run(server.enforce_approver_tier(stock(), 'BUY', 1_000_000, 'MARKET', None, KEY)) is None
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-28: a NaN or +inf approver_required_above_usd is stored unvalidated; every comparison '
     'with it is False, so the tier never asks for a key'))
 @pytest.mark.parametrize('threshold', [NAN, float('inf')])
