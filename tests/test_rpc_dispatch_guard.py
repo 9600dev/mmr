@@ -261,3 +261,100 @@ def test_the_generator_reaches_both_sides(service):
     graph = set(_OBJECT_GRAPH)
     assert service.endpoints <= graph
     assert graph - service.endpoints
+
+
+# ----------------------------------------------------------------------------- the stock client
+
+class _Loopback:
+    """Stands where the client's DEALER socket stands: the request the REAL client packs is
+    handed to the REAL server's dispatch, and the reply the server packs is handed back.
+    No network; both halves of the wire format are exercised."""
+
+    def __init__(self, server: cs.RPCServer):
+        self._server = server
+        self._loop = asyncio.new_event_loop()
+        self._replies: List[list] = []
+        server.socket = self
+
+    # the server's side
+    async def send_multipart(self, frames):
+        self._replies.append([frames[-1]])
+
+    # the client's side
+    def poll(self, timeout=None, flags=None):
+        return True
+
+    def send(self, payload, flags=0):
+        self._loop.run_until_complete(self._server._handle_request(b'peer', cs.unpack(payload)))
+
+    def recv_multipart(self, flags=0):
+        return self._replies.pop(0)
+
+    def close(self, linger=0):
+        self._loop.close()
+
+
+def _client_of(instance) -> cs.RPCClient:
+    server = cs.RPCServer(instance=instance, zmq_rpc_server_port=1)
+    client = cs.RPCClient(zmq_server_port=1, timeout=5)
+    client.socket = _Loopback(server)
+    client.is_setup = True
+    client._served = server
+    return client
+
+
+def _hang_up(client: cs.RPCClient) -> None:
+    client.socket.close()
+    client.socket = None
+    client.ctx.term()
+    client._served.ctx.term()
+
+
+class _Adder(cs.RPCHandler):
+    def __init__(self):
+        self.backdoor_calls = 0
+
+    @cs.rpcmethod
+    def add(self, a: int, b: int) -> int:
+        return a + b
+
+    def backdoor(self):
+        self.backdoor_calls += 1
+
+
+def test_the_stock_client_reaches_a_registered_endpoint():
+    """The control: the loopback carries a real call and a real answer."""
+    service = _Adder()
+    client = _client_of(service)
+    try:
+        assert client.rpc().add(2, 3) == 5
+        with pytest.raises(AttributeError):
+            client.rpc().backdoor()
+        assert service.backdoor_calls == 0
+    finally:
+        _hang_up(client)
+
+
+@pytest.mark.parametrize('route', [
+    lambda rpc: rpc.trader.red_button(),
+    lambda rpc: rpc.trader.cancel_all(),
+    lambda rpc: rpc.trader.place_order_simple('contract', 'BUY', None, 100.0, None, True),
+    lambda rpc: rpc.trader.client.ib.reqGlobalCancel(),
+    lambda rpc: rpc.trader.client.ib.placeOrder('contract', 'order'),
+    lambda rpc: rpc.trader.executioner.subscribe_place_order_direct('token'),
+    lambda rpc: rpc.trader(),
+    lambda rpc: rpc._placement_deadline_s(),
+], ids=['trader.red_button', 'trader.cancel_all', 'trader.place_order_simple',
+        'trader.client.ib.reqGlobalCancel', 'trader.client.ib.placeOrder',
+        'trader.executioner.subscribe_place_order_direct', 'trader', '_placement_deadline_s'])
+def test_attribute_chaining_on_the_stock_client_reaches_nothing(route):
+    """``RPCClient`` turns ``rpc().a.b.c()`` into the method name 'a.b.c'. Typing one more
+    attribute is all it takes to ASK for the Trader's own methods; the answer is no."""
+    calls: List[str] = []
+    client = _client_of(TraderServiceApi(_Recorder(calls, 'service')))
+    try:
+        with pytest.raises(AttributeError, match='RPC method'):
+            route(client.rpc())
+        assert calls == []
+    finally:
+        _hang_up(client)

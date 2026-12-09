@@ -144,6 +144,28 @@ async def test_the_order_is_routed_not_sent_to_the_listing_exchange(harness):
     await TraderServiceApi(trader).emergency_close_position(AUDIT, 100.0, 'orb_audit', 'emergency:1')
     contract = trader.placed[0].contract
     assert (contract.conId, contract.exchange, contract.primaryExchange) == (AUDIT, 'SMART', 'NASDAQ')
+    # ... on a copy: what the broker reported is what the book still says.
+    reported = next(row.contract for row in trader.rows
+                    if row.account == ACCOUNT and row.contract.conId == AUDIT)
+    assert (reported.exchange, reported.primaryExchange) == ('NASDAQ', '')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('listing', ['', 'NASDAQ'],
+                         ids=['no exchange at all', 'only the listing, as primaryExchange'])
+async def test_a_record_that_names_no_exchange_is_still_closed(harness, listing):
+    """IB rejects an order on a contract with no exchange (error 321) and the executor
+    retries the same shape for ever, so the close goes out on a routable copy of the
+    record. With no exchange in either field the placement path itself refuses the raw
+    record: there the endpoint's own routing is all that makes the exit placeable."""
+    record = Stock('AUDIT', '', 'USD', conId=AUDIT, primaryExchange=listing)
+    trader = harness([Position(ACCOUNT, record, Decimal('100'), 10.0)])
+    result = await TraderServiceApi(trader).emergency_close_position(AUDIT, 100.0, 'orb_audit', 'emergency:1')
+    assert result.is_success(), result.error
+    assert _sent(trader) == [(AUDIT, 'SELL', 100.0, 'MKT')]
+    contract = trader.placed[0].contract
+    assert (contract.conId, contract.exchange, contract.primaryExchange) == (AUDIT, 'SMART', listing)
+    assert record.exchange == ''        # the broker's own record is left as it was reported
 
 
 @pytest.mark.asyncio
