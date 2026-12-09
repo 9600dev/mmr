@@ -24,5 +24,10 @@ third_party
 .pytest_cache
 # Mutation testing generates altered source trees; they are never runtime code.
 mutants
+# Coverage measurements (scripts/coverage_gate.py).
+.coverage_gate
+.coverage
+# Agent worktrees are whole copies of the repository, virtualenvs included.
+.claude
 __pycache__
 logs

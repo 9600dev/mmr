@@ -44,3 +44,7 @@ docs/OPERATIONAL_STATE.md
 
 # Local smoke-test reports (contain account/positions; repo is public)
 docs/SMOKE_TEST_*.md
+
+# Coverage measurements (scripts/coverage_gate.py run) - regenerable, never committed.
+.coverage_gate/
+.coverage
