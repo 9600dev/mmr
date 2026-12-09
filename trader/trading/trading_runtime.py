@@ -25,6 +25,7 @@ from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
+from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
     aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation, tier_valuation,
@@ -4194,10 +4195,14 @@ class Trader():
             latest_tick = new_ticker(contract)
 
         if quantity is None and equity_amount is not None:
-            base_per_local = self.convert_notional(1.0, contract.currency)
-            if base_per_local is None or base_per_local <= 0:
-                return rx.throw(ValueError('Cannot size base-currency amount: FX rate unavailable'))
-            equity_amount = equity_amount / base_per_local
+            # An amount is in the ACCOUNT's base currency. Dividing it by the
+            # base-per-instrument rate is the pure, contracted
+            # base_amount.local_amount; no usable rate sizes nothing (a
+            # missing rate is never a rate of one).
+            local = local_amount(equity_amount, self.convert_notional(1.0, contract.currency))
+            if local is None:
+                return rx.throw(ValueError(NO_RATE))
+            equity_amount = local
 
         contract_order = self.executioner.helper_create_order(
             contract,
