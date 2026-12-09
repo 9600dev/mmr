@@ -507,6 +507,23 @@ async def test_the_budget_is_valued_at_the_last_trade_not_at_the_ask(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_a_limit_above_the_last_trade_does_not_use_up_the_budget(tmp_path):
+    """The approver sized the quantity at the last trade (2.00); the limit is the most the
+    order may pay, not what was budgeted at. Valued at the limit (2.20) the exact budget
+    quantity would be 30,800 CAD and the approved order refused."""
+    trader = _budget_trader(tmp_path)
+    try:
+        proposal = _budget_proposal(execution=ExecutionSpec(order_type='LIMIT', limit_price=2.20))
+        pid = _store(trader, proposal)
+        result = await TraderServiceApi(trader).place_expressive_order(
+            **_wire(pid, proposal, contract=_option(), quantity=100.0))
+        assert result.is_success(), result.error
+        assert _sent(trader) == [(300, 'BUY', 100.0, 'LMT')]
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('why', ['no price', 'no FX rate'])
 async def test_an_amount_proposal_the_server_cannot_value_authorises_nothing(tmp_path, why):
     trader = _budget_trader(tmp_path)
