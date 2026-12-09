@@ -1,0 +1,241 @@
+"""A sandbox in which the REAL launcher scripts run, whole, and reach nothing real.
+
+Shared by tests/test_launcher_mode.py, tests/test_entrypoint_mode.py and
+tests/test_compose_mode.py (wave-2 register, gap G111): the shell lines that decide paper or
+live in production - start_mmr.sh's default, export and trading_mode rewrite, the container
+entrypoint's mode -> port mapping - were covered by ``bash -n`` and nothing else.
+
+How a script is run here
+
+    * The script text is the repository's, byte for byte (the entrypoint has its one
+      hard-coded directory, /home/trader, re-rooted into the sandbox - see ``entrypoint``).
+      It is copied into the sandbox so that ``$MMR_DIR`` and ``./docker.sh`` are the sandbox's.
+    * HOME is a directory under pytest's tmp_path, so every file the script reads, edits or
+      creates (trader.yaml, .mmr_env, the run directory, the logs) is there.
+    * PATH is ONE directory, built here: a CLOSED WORLD. It holds links to the handful of
+      harmless system tools the scripts use (sed, grep, mkdir ...), a ``sleep`` cut to 20 ms,
+      and RECORDERS in place of everything that could reach a running system: ``uv`` and
+      ``python3`` (how the services and the CLI are launched), ``nc`` (the port probes),
+      ``docker``, ``podman``, ``getent``, ``pgrep``, ``chown``. Anything not listed is
+      "command not found" - a test fails loudly instead of running the operator's docker.
+    * A recorder appends one JSON line per invocation: its argv, its whole environment and
+      its working directory. That is what a launched service would have been given.
+    * A recorder standing in for a long-lived service stays up, as a service does, until the
+      sandbox is torn down (the whole process group is killed), so the launcher's supervision
+      loop sits where it sits in production and nothing depends on timing.
+
+docker, uv, the ``mmr`` command and the network are never touched.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Optional
+
+REPO = Path(__file__).resolve().parents[1]
+START_MMR = REPO / 'start_mmr.sh'
+ENTRYPOINT = REPO / 'scripts' / 'docker-entrypoint.sh'
+COMPOSE = REPO / 'docker-compose.yml'
+
+# The interpreter the scripts' own shebang names, when the machine has it.
+BASH = '/bin/bash' if os.access('/bin/bash', os.X_OK) else shutil.which('bash')
+AVAILABLE = sys.platform != 'win32' and BASH is not None
+
+# Harmless tools the scripts call, passed through to the real binary.
+PASS_THROUGH = ('sed', 'grep', 'awk', 'cat', 'mkdir', 'rm', 'cp', 'mv', 'date', 'touch', 'head',
+                'tail', 'tr', 'dirname', 'basename', 'env', 'chmod')
+# Everything that could reach a real system is replaced by a recorder.
+RECORDED = ('uv', 'python3', 'nc', 'docker', 'podman', 'getent', 'pgrep', 'chown')
+SERVICES = ('trader.data_service', 'trader.trader_service', 'trader.strategy_service')
+LONG_LIVED = SERVICES + ('web.app', 'pycron.pycron')
+
+_RECORDER = r'''
+import json, os, sys, time
+name, args = sys.argv[1], sys.argv[2:]
+root = os.path.dirname(os.path.abspath(__file__))
+line = json.dumps({'cmd': name, 'argv': args, 'env': dict(os.environ), 'cwd': os.getcwd()}) + '\n'
+fd = os.open(os.path.join(root, 'calls.jsonl'), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+os.write(fd, line.encode())
+os.close(fd)
+if name in ('uv', 'python3'):
+    rest = args[2:] if name == 'uv' and args[:2] == ['run', 'python'] else args
+    if rest[:1] == ['-c']:
+        print('CONNECTED')              # start_mmr.sh's IB handshake probe
+        sys.exit(0)
+    module = rest[1] if rest[:1] == ['-m'] and len(rest) > 1 else ''
+    if module in %(long_lived)r:
+        time.sleep(300)                 # a service: up until the sandbox is torn down
+        # Nobody tore it down (the test runner died): raise the launcher's own shutdown flag
+        # so its supervision loops end instead of restarting this recorder for ever.
+        run_dir = os.path.join(os.environ.get('HOME', root), '.local', 'share', 'mmr', 'run')
+        if os.path.isdir(run_dir):
+            open(os.path.join(run_dir, 'start_mmr.shutdown'), 'w').close()
+    sys.exit(0)
+if name == 'nc':                        # nc -z -w 1 <host> <port>
+    closed_file = os.path.join(root, 'closed_ports')
+    closed = open(closed_file).read().split() if os.path.exists(closed_file) else []
+    sys.exit(1 if args[-1] in closed else 0)
+if name == 'getent':                    # getent hosts <name>
+    print('10.11.12.13 ' + args[-1])
+    sys.exit(0)
+sys.exit(1 if name in ('docker', 'podman', 'pgrep') else 0)     # no runtime, nothing running
+'''
+
+
+@dataclass
+class Run:
+    returncode: Optional[int]           # None: still up when the sandbox was torn down
+    output: str
+    calls: list = field(default_factory=list)
+
+    def launches(self) -> dict:
+        """module -> the record of its FIRST launch (python -m <module>), in launch order."""
+        found: dict = {}
+        for call in self.calls:
+            if call['cmd'] not in ('uv', 'python3'):
+                continue
+            argv = call['argv']
+            rest = argv[2:] if call['cmd'] == 'uv' and argv[:2] == ['run', 'python'] else argv
+            if rest[:1] == ['-m'] and len(rest) > 1:
+                found.setdefault(rest[1], {**call, 'arguments': rest[2:]})
+        return found
+
+    def services(self) -> dict:
+        launches = self.launches()
+        return {module: launches[module] for module in SERVICES if module in launches}
+
+    def probes(self) -> list:
+        """(host, port) of every TCP probe, in order."""
+        return [(call['argv'][-2], call['argv'][-1]) for call in self.calls if call['cmd'] == 'nc']
+
+    def commands(self, name: str) -> list:
+        return [call for call in self.calls if call['cmd'] == name]
+
+    def banner(self, label: str) -> Optional[str]:
+        """The value start_mmr.sh printed beside ``label`` in its 'Starting Services' block."""
+        for line in self.output.splitlines():
+            if line.strip().startswith(label):
+                return line.strip()[len(label):].strip()
+        return None
+
+
+class Sandbox:
+    def __init__(self, root: Path):
+        self.root = root
+        self.home = root / 'home'
+        self.app = self.home / 'mmr'                      # /home/trader/mmr in the container
+        self.bin = root / 'bin'
+        self.config_dir = self.home / '.config' / 'mmr'
+        self.trader_yaml = self.config_dir / 'trader.yaml'
+        self.calls_file = root / 'calls.jsonl'
+        for directory in (self.app, self.bin, self.config_dir):
+            directory.mkdir(parents=True)
+        (root / 'recorder.py').write_text(_RECORDER % {'long_lived': LONG_LIVED})
+        for tool in PASS_THROUGH:
+            real = shutil.which(tool)
+            assert real, f'this machine has no `{tool}`'
+            (self.bin / tool).symlink_to(real)
+        # `sleep` is cut to 20 ms whatever it is asked for: the launcher's waits (8 s, 5 s,
+        # 3 s, its 2 s supervision poll) are not what is under test, and nothing here depends
+        # on how long they take. Not zero, so the supervision loop never spins.
+        self._executable(self.bin / 'sleep', f'#!/bin/sh\nexec {shutil.which("sleep")} 0.02\n')
+        for name in RECORDED:
+            self._executable(self.bin / name,
+                             f'#!/bin/sh\nexec {sys.executable} -IS {root / "recorder.py"} {name} "$@"\n')
+        # start_mmr.sh calls ./docker.sh for the gateway container; the sandbox's records and stops.
+        self._executable(self.app / 'docker.sh',
+                         f'#!/bin/sh\nexec {sys.executable} -IS {root / "recorder.py"} docker.sh "$@"\n')
+        self.launcher = self.app / 'start_mmr.sh'
+        shutil.copyfile(START_MMR, self.launcher)         # the real script, byte for byte
+        self.launcher.chmod(0o755)
+
+    @staticmethod
+    def _executable(path: Path, text: str) -> None:
+        path.write_text(text)
+        path.chmod(0o755)
+
+    # ── files ────────────────────────────────────────────────────────────────────────────────
+    def write_yaml(self, first_line: str, path: Optional[Path] = None) -> Path:
+        path = path or self.trader_yaml
+        path.write_text(f'{first_line}\nib_paper_account: DU111\nib_live_account: U999\n'
+                        'ib_paper_port: 7497\nib_live_port: 7496\n')
+        return path
+
+    def close_ports(self, *ports) -> None:
+        (self.root / 'closed_ports').write_text(' '.join(str(port) for port in ports))
+
+    def entrypoint(self, start_mmr_stub: bool) -> Path:
+        """The real entrypoint with the container's home directory re-rooted here.
+
+        /home/trader is hard-coded in scripts/docker-entrypoint.sh (the file it writes, the
+        script it execs). That one string is replaced by the sandbox HOME; nothing else is
+        touched. With ``start_mmr_stub`` the script it execs is a recorder, so the entrypoint
+        runs to its end; without, it execs the real start_mmr.sh copied above."""
+        text = ENTRYPOINT.read_text()
+        assert text.count('/home/trader') >= 5, 'the entrypoint no longer names /home/trader'
+        script = self.root / 'docker-entrypoint.sh'
+        script.write_text(text.replace('/home/trader', str(self.home)))
+        if start_mmr_stub:
+            self._executable(self.launcher,
+                             f'#!/bin/sh\nexec {sys.executable} -IS {self.root / "recorder.py"} start_mmr.sh "$@"\n')
+        return script
+
+    # ── running ──────────────────────────────────────────────────────────────────────────────
+    def run(self, script: Path, *args: str, env: Optional[dict] = None, stdin: str = '',
+            until: Optional[Callable[[Run], bool]] = None, timeout: float = 120.0) -> Run:
+        """Run ``script`` under the sandbox environment plus ``env`` (what the invoking shell
+        had exported). Without ``until`` the script is expected to end by itself; with it, the
+        script is left running until ``until(run so far)`` holds and then torn down."""
+        environment = {'PATH': str(self.bin), 'HOME': str(self.home), 'LC_ALL': 'C', **(env or {})}
+        output_file = self.root / 'output.txt'
+        with open(output_file, 'w') as output:
+            process = subprocess.Popen(
+                [BASH, str(script), *args], cwd=str(self.root), env=environment,
+                stdin=subprocess.PIPE, stdout=output, stderr=subprocess.STDOUT,
+                text=True, start_new_session=True)
+            try:
+                process.stdin.write(stdin)
+                process.stdin.close()
+                deadline = time.monotonic() + timeout
+                while process.poll() is None:
+                    if until is not None and until(self._so_far(None, output_file)):
+                        break
+                    if time.monotonic() > deadline:
+                        raise AssertionError(
+                            f'{script.name} {" ".join(args)} neither ended nor reached the awaited '
+                            f'state in {timeout:.0f}s:\n{output_file.read_text()}\n{self._so_far(None, output_file).calls}')
+                    time.sleep(0.02)
+            finally:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)      # leave nothing behind
+                except (ProcessLookupError, PermissionError):
+                    pass
+                process.wait()
+        returncode = process.returncode if process.returncode is not None and process.returncode >= 0 else None
+        return self._so_far(returncode, output_file)
+
+    def _so_far(self, returncode: Optional[int], output_file: Path) -> Run:
+        calls = []
+        if self.calls_file.exists():
+            for line in self.calls_file.read_text().splitlines():
+                try:
+                    calls.append(json.loads(line))
+                except ValueError:          # a record still being written
+                    break
+        return Run(returncode, output_file.read_text(errors='replace'), calls)
+
+
+def services_are_up(run: Run) -> bool:
+    """Every trading service and the dashboard have been launched (host mode)."""
+    return set(SERVICES + ('web.app',)) <= set(run.launches())
+
+
+def container_services_are_up(run: Run) -> bool:
+    return set(LONG_LIVED) <= set(run.launches())

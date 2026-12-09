@@ -1,0 +1,661 @@
+"""Which account, port and mode a process resolves: every precedence rule by example, and the
+whole lattice of mode inputs against the answers recorded before the rule was extracted.
+
+WHY THIS FILE EXISTS (wave-2 register: gap G86, defects BUG-86 / BUG-87 / BUG-89)
+
+    ``MMRConfig.from_yaml`` and the write-back in ``Container.__init__`` decide which IB account
+    and port a service connects to and whether it believes it is trading paper. Before this
+    file the suite called ``from_yaml`` 79 times and never with ``TRADING_MODE`` in the
+    environment - the one input compose, the container entrypoint and ``start_mmr.sh`` all use -
+    and built a ``Container`` 57 times, never with ``TRADER_CONFIG`` different from its argument.
+    Eleven wrong implementations of the precedence passed every test that executed the code:
+    the environment's mode ignored, an explicit path beating ``TRADER_CONFIG``, each write-back
+    dropped, the paper flag written back inverted, the live account written back in every
+    mode, the empty-variable rule flipped in either layer, YAML beating the environment.
+
+WHAT IS HERE
+
+    * One example per precedence rule, through the REAL ``MMRConfig.from_yaml``, the REAL
+      ``Container`` and the REAL ``Trader`` / ``StrategyRuntime`` constructors - the way
+      ``trader_service.py`` and ``strategy_service.py`` build them. Nothing is stubbed.
+    * The lattice: (mode in the YAML) x TRADING_MODE x PAPER_TRADING x IB_ACCOUNT x
+      IB_SERVER_PORT, 1,260 cells, each resolved through that same real path and compared with
+      ``identity_lattice_a46ee8a.tsv`` - the answers recorded at commit a46ee8a, BEFORE
+      ``trader/trading/service_identity.py`` existed. It is the evidence that the extraction
+      changed nothing; a difference names the cell.
+    * Edge inputs the lattice does not have (a junk port, a mode that is not text, an account
+      that is a number), with the answers of the same commit written out.
+
+    Everything in this file passes on the unmodified code and is unchanged by the extraction.
+    The properties (and the two that fail today, BUG-86 and BUG-87) are in
+    ``tests/invariants/test_service_identity.py``.
+
+THE RECORDED TABLE IS NOT A SPEC. It pins what the code DID, hazards included (an absent or null
+``trading_mode`` is live: BUG-87). When a deliberate change moves a cell, dump the new table
+(``MMR_DUMP_IDENTITY_LATTICE=/some/file pytest tests/test_identity_precedence.py -k lattice``),
+read the diff, and replace the file as a reviewed act.
+"""
+import inspect
+import itertools
+import os
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+import trader.strategy.strategy_runtime as runtime_module
+from trader.config import MMRConfig
+from trader.container import Container, ContainerResolutionError
+from trader.strategy.auto_executor import AutoExecutor
+from trader.strategy.strategy_runtime import StrategyRuntime
+from trader.trading.trading_runtime import AccountNotPinnedError, Trader
+
+RECORDED = Path(__file__).with_name('identity_lattice_a46ee8a.tsv')
+
+# Deliberately not the unit fixture: two accounts of each kind (the YAML's and the
+# environment's) and host-style ports in the YAML against the gateway container's in the
+# environment, so no cell can be right by coincidence.
+PAPER_ACCOUNT, LIVE_ACCOUNT = 'DU111', 'U999'
+PAPER_PORT, LIVE_PORT = 7497, 7496
+
+BASE_YAML = f"""\
+ib_server_address: 127.0.0.1
+ib_paper_account: {PAPER_ACCOUNT}
+ib_live_account: {LIVE_ACCOUNT}
+ib_paper_port: {PAPER_PORT}
+ib_live_port: {LIVE_PORT}
+trading_runtime_ib_client_id: 905
+strategy_runtime_ib_client_id: 907
+universe_library: Universes
+zmq_pubsub_server_address: tcp://127.0.0.1
+zmq_pubsub_server_port: 1
+zmq_rpc_server_address: tcp://127.0.0.1
+zmq_rpc_server_port: 1
+zmq_strategy_rpc_server_address: tcp://127.0.0.1
+zmq_strategy_rpc_server_port: 1
+zmq_messagebus_server_address: tcp://127.0.0.1
+zmq_messagebus_server_port: 1
+strategies_directory: strategies
+strategy_config_file: strategy_runtime.yaml
+"""
+
+# ── the lattice ──────────────────────────────────────────────────────────────────────────────
+# label -> the line(s) appended to the YAML / the value of the variable (None = not set).
+YAML_MODE = {
+    'absent': '',
+    'null': 'trading_mode:\n',
+    'paper': 'trading_mode: paper\n',
+    'live': 'trading_mode: live\n',
+    'Paper': 'trading_mode: Paper\n',
+    ' live ': 'trading_mode: " live "\n',
+    'junk': 'trading_mode: papr\n',
+}
+ENV_TRADING_MODE = {'unset': None, 'empty': '', 'paper': 'paper', 'live': 'live', 'Paper': 'Paper'}
+ENV_PAPER_TRADING = {'unset': None, 'true': 'true', 'false': 'false'}
+ENV_IB_ACCOUNT = {'unset': None, 'empty': '', 'D-id': 'DU222', 'U-id': 'U888'}
+ENV_IB_SERVER_PORT = {'unset': None, 'paper-port': '4004', 'live-port': '4003'}
+LATTICE_VARIABLES = (
+    ('TRADING_MODE', ENV_TRADING_MODE),
+    ('PAPER_TRADING', ENV_PAPER_TRADING),
+    ('IB_ACCOUNT', ENV_IB_ACCOUNT),
+    ('IB_SERVER_PORT', ENV_IB_SERVER_PORT),
+)
+
+
+def lattice_cells():
+    """Every cell as (labels, yaml label, {variable: value or None}), in file order."""
+    for labels in itertools.product(YAML_MODE, *(values for _, values in LATTICE_VARIABLES)):
+        env = {name: values[label] for (name, values), label in zip(LATTICE_VARIABLES, labels[1:])}
+        yield labels, labels[0], env
+
+
+def _configuration_environment() -> frozenset:
+    """Every variable either layer could read while building these objects: the upper-cased
+    name of each YAML key ``from_yaml`` maps and of each constructor parameter
+    ``Container.resolve`` fills. Cleared before every test so the developer's shell (or a
+    service's) cannot decide an answer."""
+    names = {key.upper() for key in MMRConfig()._FLAT_KEY_MAP}
+    for cls in (Trader, StrategyRuntime):
+        names |= {name.upper() for name in inspect.signature(cls.__init__).parameters if name != 'self'}
+    return frozenset(names | {'TRADER_CONFIG', 'MMR_APPROVER_KEY', 'MMR_LINK_RECONNECT_PROBES',
+                              'MASSIVE_API_KEY', 'TWELVEDATA_API_KEY'})
+
+
+CONFIGURATION_ENVIRONMENT = _configuration_environment()
+
+
+class Stack:
+    """What the two services build, built the way they build it.
+
+    trader_service.py:    container = Container.create(config); container.resolve(Trader, simulation=...)
+    strategy_service.py:  container = Container.create(config); container.resolve(StrategyRuntime); .connect()
+
+    ``Container(path)`` is ``Container.create(path)`` without the process-wide singleton.
+    """
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.tmp_path, self.monkeypatch = tmp_path, monkeypatch
+        self._executor_flags = {}
+
+    def write(self, name: str, tail: str = '', base: str = BASE_YAML) -> str:
+        path = self.tmp_path / name
+        path.write_text(base + f'duckdb_path: {self.tmp_path / "mmr.duckdb"}\n'
+                               f'history_duckdb_path: {self.tmp_path / "history.duckdb"}\n' + tail)
+        return str(path)
+
+    def env(self, **values) -> None:
+        for name, value in values.items():
+            if value is None:
+                self.monkeypatch.delenv(name, raising=False)
+            else:
+                self.monkeypatch.setenv(name, value)
+
+    @staticmethod
+    def trader(container: Container) -> Trader:
+        return container.resolve(Trader, simulation=False)
+
+    @staticmethod
+    def runtime(container: Container) -> StrategyRuntime:
+        return container.resolve(StrategyRuntime)
+
+    def executor_paper(self, runtime: StrategyRuntime) -> bool:
+        """The paper flag of the REAL AutoExecutor the REAL ``connect()`` builds for this runtime.
+
+        ``connect()`` costs about 40 ms (it opens the stores), so the answer is kept per
+        distinct runtime: the three constructor arguments below are the only ones that differ
+        between two runtimes resolved from these files, whatever the environment says.
+        """
+        key = (runtime.paper_trading, runtime.trading_mode, runtime.ib_server_port)
+        if key not in self._executor_flags:
+            runtime.connect()
+            assert isinstance(runtime.auto_executor, AutoExecutor)
+            self._executor_flags[key] = runtime.auto_executor.paper_trading
+            runtime.auto_executor.stop()        # never started: nothing was submitted to it
+        return self._executor_flags[key]
+
+
+@pytest.fixture
+def stack(tmp_path, monkeypatch):
+    for name in CONFIGURATION_ENVIRONMENT:
+        monkeypatch.delenv(name, raising=False)
+    # connect() constructs these three endpoint classes; none is bound or connected by it, and
+    # a test must not leave ZMQ contexts behind. Everything else in connect() is real.
+    for name in ('RPCClient', 'RPCServer', 'MessageBusClient'):
+        monkeypatch.setattr(runtime_module, name, MagicMock())
+    monkeypatch.setattr(runtime_module.bus, 'StrategyServiceApi', MagicMock())
+    return Stack(tmp_path, monkeypatch)
+
+
+def written_back(container: Container) -> tuple:
+    """(mode, account, port, paper flag) as the dict ``Container.resolve`` reads holds them."""
+    config = container.config()
+    return (config['trading_mode'], config['ib_account'], config['ib_server_port'], config['paper_trading'])
+
+
+def typed(container: Container) -> tuple:
+    config = container.typed_config()
+    return (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 1. TRADING_MODE in the environment - the input production uses
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestTheEnvironmentsModeDecides:
+    """docker-compose.yml, scripts/docker-entrypoint.sh and start_mmr.sh all hand the services
+    their mode as TRADING_MODE in the environment. It beats the YAML key."""
+
+    def test_live_in_the_environment_beats_paper_in_the_yaml(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(TRADING_MODE='live')
+        config = MMRConfig.from_yaml(path)
+        assert (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading) == \
+            ('live', LIVE_ACCOUNT, LIVE_PORT, False)
+
+    def test_paper_in_the_environment_beats_live_in_the_yaml(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: live\n')
+        stack.env(TRADING_MODE='paper')
+        config = MMRConfig.from_yaml(path)
+        assert (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading) == \
+            ('paper', PAPER_ACCOUNT, PAPER_PORT, True)
+
+    def test_the_trader_and_the_runtime_are_built_for_the_environments_mode(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(TRADING_MODE='live')
+        container = Container(path)
+        trader, runtime = stack.trader(container), stack.runtime(container)
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == (LIVE_ACCOUNT, LIVE_PORT, False)
+        assert (runtime.paper_trading, runtime.trading_mode) == (False, 'live')
+        assert stack.executor_paper(runtime) is False
+
+    @pytest.mark.parametrize('spelling', ['Live', ' live', 'LIVE\t', 'live\n'])
+    def test_the_environments_mode_is_trimmed_and_lowered_like_the_yamls(self, stack, spelling):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(TRADING_MODE=spelling)
+        assert written_back(Container(path)) == ('live', LIVE_ACCOUNT, LIVE_PORT, False)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 2. Which file is read: TRADER_CONFIG against an explicit path
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestWhichFileIsRead:
+    """``TRADER_CONFIG`` overrides the config file path (documented), including a path handed
+    to the Container explicitly - which is what ``--config`` becomes. Pinned by name: it is
+    today's rule, and one of the three readers of BUG-89."""
+
+    def _two_files(self, stack):
+        named_by_environment = stack.write(
+            'environment.yaml', 'trading_mode: paper\n',
+            base=BASE_YAML.replace(PAPER_ACCOUNT, 'DU_ENVIRONMENT_FILE'))
+        named_by_argument = stack.write(
+            'argument.yaml', 'trading_mode: live\n',
+            base=BASE_YAML.replace(LIVE_ACCOUNT, 'U_ARGUMENT_FILE'))
+        return named_by_environment, named_by_argument
+
+    def test_trader_config_beats_an_explicit_path(self, stack):
+        named_by_environment, named_by_argument = self._two_files(stack)
+        stack.env(TRADER_CONFIG=named_by_environment)
+        container = Container(named_by_argument)
+        assert container.config_file == named_by_environment
+        assert written_back(container) == ('paper', 'DU_ENVIRONMENT_FILE', PAPER_PORT, True)
+        assert stack.trader(container).ib_account == 'DU_ENVIRONMENT_FILE'
+
+    def test_without_trader_config_the_explicit_path_is_read(self, stack):
+        _, named_by_argument = self._two_files(stack)
+        container = Container(named_by_argument)
+        assert container.config_file == named_by_argument
+        assert written_back(container) == ('live', 'U_ARGUMENT_FILE', LIVE_PORT, False)
+
+    def test_an_empty_trader_config_is_not_a_path(self, stack):
+        _, named_by_argument = self._two_files(stack)
+        stack.env(TRADER_CONFIG='')
+        assert Container(named_by_argument).config_file == named_by_argument
+
+    def test_a_trader_config_that_names_no_file_refuses(self, stack):
+        _, named_by_argument = self._two_files(stack)
+        stack.env(TRADER_CONFIG=str(stack.tmp_path / 'missing.yaml'))
+        with pytest.raises(ValueError, match='TRADER_CONFIG set incorrectly'):
+            Container(named_by_argument)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 3. The write-back: what Container.resolve hands the constructors
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestTheWriteBack:
+    """``Container.resolve`` reads a plain dict. The resolved account, port, paper flag and
+    normalised mode reach a constructor only because ``Container.__init__`` writes them back
+    into it. Each of the four is asserted in BOTH modes, on the dict and on the object built."""
+
+    @pytest.mark.parametrize('tail, expected', [
+        ('trading_mode: paper\n', ('paper', PAPER_ACCOUNT, PAPER_PORT, True)),
+        ('trading_mode: live\n', ('live', LIVE_ACCOUNT, LIVE_PORT, False)),
+        # the mode written back is the NORMALISED one, not the operator's spelling
+        ('trading_mode: "  Paper "\n', ('paper', PAPER_ACCOUNT, PAPER_PORT, True)),
+        ('trading_mode: LIVE\n', ('live', LIVE_ACCOUNT, LIVE_PORT, False)),
+    ])
+    def test_the_dict_holds_the_resolved_identity_and_agrees_with_the_typed_config(self, stack, tail, expected):
+        container = Container(stack.write('trader.yaml', tail))
+        assert written_back(container) == expected
+        assert typed(container) == expected
+
+    def test_a_yaml_paper_trading_or_ib_account_key_is_overwritten_not_believed(self, stack):
+        """The YAML cannot state the paper flag or the active account beside the mode."""
+        container = Container(stack.write(
+            'trader.yaml', 'trading_mode: live\npaper_trading: true\nib_account: DU_STATED\nib_server_port: 5555\n'))
+        assert written_back(container) == ('live', LIVE_ACCOUNT, LIVE_PORT, False)
+        trader = stack.trader(container)
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == (LIVE_ACCOUNT, LIVE_PORT, False)
+
+    @pytest.mark.parametrize('tail, account, port, paper', [
+        ('trading_mode: paper\n', PAPER_ACCOUNT, PAPER_PORT, True),
+        ('trading_mode: live\n', LIVE_ACCOUNT, LIVE_PORT, False),
+    ])
+    def test_the_trader_is_built_with_the_modes_account_port_and_paper_flag(self, stack, tail, account, port, paper):
+        trader = stack.trader(Container(stack.write('trader.yaml', tail)))
+        assert (trader.ib_account, trader.ib_server_port) == (account, port)
+        assert trader.paper_trading is paper
+
+    @pytest.mark.parametrize('tail, paper, mode', [
+        ('trading_mode: paper\n', True, 'paper'),
+        ('trading_mode: live\n', False, 'live'),
+        ('trading_mode: Paper\n', True, 'paper'),
+    ])
+    def test_the_runtime_and_its_executor_are_built_with_the_modes_paper_flag(self, stack, tail, paper, mode):
+        runtime = stack.runtime(Container(stack.write('trader.yaml', tail)))
+        assert runtime.paper_trading is paper           # gates the load of paper_only strategies
+        assert runtime.trading_mode == mode             # decides AutoExecutor(paper_trading=...)
+        assert runtime.ib_server_port == (PAPER_PORT if paper else LIVE_PORT)
+        assert stack.executor_paper(runtime) is paper
+
+    def test_in_live_mode_the_real_pin_accepts_the_live_account_and_refuses_the_paper_one(self, stack):
+        trader = stack.trader(Container(stack.write('trader.yaml', 'trading_mode: live\n')))
+        assert trader._assert_account_pinned([LIVE_ACCOUNT]) == LIVE_ACCOUNT
+        with pytest.raises(AccountNotPinnedError):
+            trader._assert_account_pinned([PAPER_ACCOUNT])
+
+    def test_in_paper_mode_the_real_pin_accepts_the_paper_account_and_refuses_the_live_one(self, stack):
+        trader = stack.trader(Container(stack.write('trader.yaml', 'trading_mode: paper\n')))
+        assert trader._assert_account_pinned([PAPER_ACCOUNT]) == PAPER_ACCOUNT
+        with pytest.raises(AccountNotPinnedError):
+            trader._assert_account_pinned([LIVE_ACCOUNT])
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 4. An EMPTY variable: a value in from_yaml, unset in Container.resolve
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestAnEmptyVariable:
+    """The two layers disagree about ``VAR=''`` and both halves are load-bearing: compose
+    forwards ``IB_ACCOUNT: ${IB_ACCOUNT:-}``, i.e. an EMPTY variable, into every container
+    whose .env does not name an account."""
+
+    def test_from_yaml_an_empty_trading_mode_refuses_even_when_the_yaml_names_a_mode(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(TRADING_MODE='')
+        with pytest.raises(ValueError, match="trading_mode must be 'paper' or 'live', got ''"):
+            MMRConfig.from_yaml(path)
+
+    def test_from_yaml_an_empty_per_mode_account_blanks_the_yamls(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_PAPER_ACCOUNT='')
+        config = MMRConfig.from_yaml(path)
+        assert config.ib.paper_account == '' and config.ib.account == ''
+        # ... which the real pin then refuses: the service does not start on a blank account
+        trader = stack.trader(Container(path))
+        assert trader.ib_account == ''
+        with pytest.raises(AccountNotPinnedError, match='no ib_account configured'):
+            trader._assert_account_pinned([PAPER_ACCOUNT])
+
+    def test_from_yaml_an_empty_port_variable_refuses_to_start(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_SERVER_PORT='')
+        with pytest.raises(ValueError, match='invalid literal for int'):
+            MMRConfig.from_yaml(path)
+
+    def test_an_empty_ib_account_is_no_account_in_either_layer(self, stack):
+        """The one variable both layers read as unset when empty - compose's default."""
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_ACCOUNT='')
+        container = Container(path)
+        assert written_back(container) == ('paper', PAPER_ACCOUNT, PAPER_PORT, True)
+        assert stack.trader(container).ib_account == PAPER_ACCOUNT
+
+    def test_container_resolve_an_empty_variable_cannot_blank_a_yaml_value(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_ACCOUNT='', PAPER_TRADING='', IB_SERVER_ADDRESS='', UNIVERSE_LIBRARY='')
+        # from_yaml takes the last two as values (the typed config is blanked) ...
+        assert MMRConfig.from_yaml(path).ib.server_address == ''
+        # ... the constructor parameters are filled from the YAML all the same
+        trader = stack.trader(Container(path))
+        assert trader.ib_account == PAPER_ACCOUNT
+        assert trader.paper_trading is True                 # not a refusal to parse '' as a bool
+        assert trader.ib_server_address == '127.0.0.1'
+        assert trader.universe_library == 'Universes'
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 5. Environment over YAML for a key present in BOTH
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestEnvironmentOverYamlForAKeyPresentInBoth:
+    """The existing 'env overrides' examples use a YAML WITHOUT the key, which a rule of 'the
+    YAML wins when it has the key' also passes. Here both name a value and they differ."""
+
+    def test_from_yaml_identity_keys(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_PAPER_ACCOUNT='DU_FROM_ENV', IB_PAPER_PORT='4004',
+                  IB_LIVE_ACCOUNT='U_FROM_ENV', IB_LIVE_PORT='4003')
+        config = MMRConfig.from_yaml(path)
+        assert (config.ib.paper_account, config.ib.paper_port) == ('DU_FROM_ENV', 4004)
+        assert (config.ib.live_account, config.ib.live_port) == ('U_FROM_ENV', 4003)
+        assert (config.ib.account, config.ib.server_port) == ('DU_FROM_ENV', 4004)
+        stack.env(TRADING_MODE='live')
+        config = MMRConfig.from_yaml(path)
+        assert (config.ib.account, config.ib.server_port) == ('U_FROM_ENV', 4003)
+
+    def test_from_yaml_a_key_that_is_not_about_identity(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_SERVER_ADDRESS='10.9.8.7', ZMQ_RPC_SERVER_PORT='4242')
+        config = MMRConfig.from_yaml(path)
+        assert config.ib.server_address == '10.9.8.7'
+        assert config.zmq.rpc_server_port == 4242
+
+    def test_container_resolve(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_SERVER_ADDRESS='10.9.8.7', TRADING_RUNTIME_IB_CLIENT_ID='77')
+        trader = stack.trader(Container(path))
+        assert (trader.ib_server_address, trader.trading_runtime_ib_client_id) == ('10.9.8.7', 77)
+
+    def test_ib_account_and_ib_server_port_override_what_the_mode_chose(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_ACCOUNT='DU222', IB_SERVER_PORT='4004')
+        container = Container(path)
+        assert written_back(container) == ('paper', 'DU222', 4004, True)
+        trader = stack.trader(container)
+        assert (trader.ib_account, trader.ib_server_port) == ('DU222', 4004)
+        assert stack.runtime(container).ib_server_port == 4004
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 6. PAPER_TRADING and the raw TRADING_MODE: what reaches a constructor past the write-back
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestWhatReachesAConstructorPastTheWriteBack:
+    """``Container.resolve`` lets the environment variable of ANY constructor parameter beat
+    the dict, so two more inputs decide who believes paper. Pinned as today's rule; that
+    nothing compares the results is BUG-86 (tests/invariants/test_service_identity.py)."""
+
+    def test_paper_trading_overrides_the_flag_of_the_trader_and_of_the_runtime_but_not_the_identity(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(PAPER_TRADING='false')
+        container = Container(path)
+        assert written_back(container) == ('paper', PAPER_ACCOUNT, PAPER_PORT, True)     # unchanged
+        assert stack.trader(container).paper_trading is False
+        runtime = stack.runtime(container)
+        assert runtime.paper_trading is False
+        assert runtime.trading_mode == 'paper' and stack.executor_paper(runtime) is True  # the executor is not told
+
+    def test_a_malformed_paper_trading_refuses_the_constructor_not_the_container(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(PAPER_TRADING='flase')
+        container = Container(path)                                      # a CLI process still loads
+        with pytest.raises(ContainerResolutionError, match='PAPER_TRADING'):
+            stack.trader(container)
+        with pytest.raises(ContainerResolutionError, match='PAPER_TRADING'):
+            stack.runtime(container)
+
+    def test_the_runtime_is_given_the_environments_mode_as_typed_the_trader_the_normalised_one(self, stack):
+        """The fail-closed direction (register G34): 'Paper' is paper for the trader and NOT
+        paper for the executor, which then asks for the live arm."""
+        path = stack.write('trader.yaml', 'trading_mode: live\n')
+        stack.env(TRADING_MODE='Paper')
+        container = Container(path)
+        assert written_back(container) == ('paper', PAPER_ACCOUNT, PAPER_PORT, True)
+        assert stack.trader(container).paper_trading is True
+        runtime = stack.runtime(container)
+        assert runtime.trading_mode == 'Paper' and runtime.paper_trading is True
+        assert stack.executor_paper(runtime) is False
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 7. The lattice against the answers recorded at a46ee8a
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def answer_through_the_real_stack(stack: Stack, path: str) -> str:
+    """One cell's answer, as text: what the Container resolved and what each consumer was
+    built with. The environment is the caller's."""
+    try:
+        container = Container(path)
+    except ValueError as refusal:
+        return f'REFUSED {type(refusal).__name__}: {refusal}'
+    mode, account, port, paper = written_back(container)
+    assert typed(container) == (mode, account, port, paper), 'the dict and the typed config disagree'
+    trader, runtime = stack.trader(container), stack.runtime(container)
+    try:
+        trader._assert_account_pinned([trader.ib_account])      # a gateway that manages exactly this account
+        pin = 'ok'
+    except AccountNotPinnedError:
+        pin = 'refused'
+    return (f'identity mode={mode} account={account} port={port} paper={paper}'
+            f' | trader account={trader.ib_account} port={trader.ib_server_port} paper={trader.paper_trading} pin={pin}'
+            f' | runtime paper={runtime.paper_trading} mode={runtime.trading_mode!r}'
+            f' | executor paper={stack.executor_paper(runtime)}')
+
+
+def lattice_through_the_real_stack(stack: Stack) -> dict:
+    paths = {label: stack.write(f'lattice_{index}.yaml', tail)
+             for index, (label, tail) in enumerate(YAML_MODE.items())}
+    answers = {}
+    for labels, yaml_label, env in lattice_cells():
+        stack.env(**env)
+        answers[labels] = answer_through_the_real_stack(stack, paths[yaml_label])
+    return answers
+
+
+def read_recorded() -> dict:
+    rows = {}
+    for line in RECORDED.read_text(encoding='utf-8').splitlines():
+        if line and not line.startswith('#'):
+            *labels, answer = line.split('\t')
+            rows[tuple(labels)] = answer
+    return rows
+
+
+def render(answers: dict) -> str:
+    head = ('# What each cell of the identity lattice resolved to at commit a46ee8a, through the real\n'
+            '# MMRConfig.from_yaml, Container, Trader and StrategyRuntime (tests/test_identity_precedence.py).\n'
+            '# Recorded BEFORE trader/trading/service_identity.py was extracted; not a spec - see that file.\n'
+            '# yaml trading_mode\tTRADING_MODE\tPAPER_TRADING\tIB_ACCOUNT\tIB_SERVER_PORT\tanswer\n')
+    return head + ''.join('\t'.join(labels) + '\t' + answer + '\n' for labels, answer in answers.items())
+
+
+class TestTheLatticeAgainstTheRecordedAnswers:
+    def test_every_cell_resolves_today_as_it_did_before_the_extraction(self, stack):
+        answers = lattice_through_the_real_stack(stack)
+        dump = os.environ.get('MMR_DUMP_IDENTITY_LATTICE')
+        if dump:
+            Path(dump).write_text(render(answers), encoding='utf-8')
+        recorded = read_recorded()
+        assert list(answers) == list(recorded), 'the lattice and the recorded table have different cells'
+        moved = [f'{labels}:\n      recorded {recorded[labels]}\n      today    {answers[labels]}'
+                 for labels in answers if answers[labels] != recorded[labels]]
+        assert not moved, f'{len(moved)} of {len(answers)} cells changed:\n' + '\n'.join(moved[:12])
+
+    def test_the_recorded_table_is_the_whole_lattice_and_nothing_else(self):
+        recorded = read_recorded()
+        assert len(recorded) == 7 * 5 * 3 * 4 * 3 == 1260
+        assert list(recorded) == [labels for labels, _, _ in lattice_cells()]
+
+    def test_the_recorded_table_is_not_vacuous(self):
+        """Every kind of answer is present, so a table of one repeated line cannot pass."""
+        recorded = read_recorded()
+        answers = set(recorded.values())
+        assert sum(answer.startswith('REFUSED') for answer in recorded.values()) == 288
+        assert len(answers) == 56
+        for fragment in ('mode=paper', 'mode=live', f'account={PAPER_ACCOUNT}', f'account={LIVE_ACCOUNT}',
+                         'account=DU222', 'account=U888', f'port={PAPER_PORT}', f'port={LIVE_PORT}',
+                         'port=4004', 'port=4003', 'pin=ok', 'pin=refused', "mode='Paper'",
+                         'executor paper=True', 'executor paper=False'):
+            assert any(fragment in answer for answer in answers), fragment
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 8. Edge inputs the lattice does not have, with the answers of a46ee8a written out
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+IDENTITY = 'identity'
+EDGES = [
+    # (yaml tail, environment, expected) - expected is (mode, account, port, paper) or an exception
+    # the per-mode accounts and ports, from either source
+    ('trading_mode: paper\n', {'IB_PAPER_ACCOUNT': 'DU_E', 'IB_LIVE_ACCOUNT': 'U_E'}, ('paper', 'DU_E', PAPER_PORT, True)),
+    ('trading_mode: live\n', {'IB_PAPER_ACCOUNT': 'DU_E', 'IB_LIVE_ACCOUNT': 'U_E'}, ('live', 'U_E', LIVE_PORT, False)),
+    ('trading_mode: paper\n', {'IB_PAPER_PORT': '14004', 'IB_LIVE_PORT': '14003'}, ('paper', PAPER_ACCOUNT, 14004, True)),
+    ('trading_mode: live\n', {'IB_PAPER_PORT': '14004', 'IB_LIVE_PORT': '14003'}, ('live', LIVE_ACCOUNT, 14003, False)),
+    ('trading_mode: live\n', {'IB_LIVE_ACCOUNT': ''}, ('live', '', LIVE_PORT, False)),
+    # IB_ACCOUNT / IB_SERVER_PORT beat whatever the mode chose, from either source
+    ('trading_mode: paper\n', {'IB_ACCOUNT': 'U888', 'IB_PAPER_ACCOUNT': 'DU_E'}, ('paper', 'U888', PAPER_PORT, True)),
+    ('trading_mode: live\n', {'IB_SERVER_PORT': ' 4004 ', 'IB_LIVE_PORT': '14003'}, ('live', LIVE_ACCOUNT, 4004, False)),
+    # a YAML `ib_account` / `ib_server_port` is never the answer ...
+    ('trading_mode: paper\nib_account: U_STATED\nib_server_port: 5555\n', {}, ('paper', PAPER_ACCOUNT, PAPER_PORT, True)),
+    # ... but a YAML `ib_server_port` that is not a number still refuses to start
+    ('trading_mode: paper\nib_server_port: abc\n', {}, ValueError),
+    ('trading_mode: paper\nib_server_port: abc\n', {'IB_SERVER_PORT': '4004'}, ('paper', PAPER_ACCOUNT, 4004, True)),
+    # ports that are not whole numbers
+    ('trading_mode: paper\n', {'IB_SERVER_PORT': 'abc'}, ValueError),
+    ('trading_mode: paper\n', {'IB_PAPER_PORT': 'abc'}, ValueError),
+    ('trading_mode: paper\n', {'IB_LIVE_PORT': ''}, ValueError),                 # the OTHER mode's port
+    ('trading_mode: paper\nib_paper_port: 4004.9\n', {}, ('paper', PAPER_ACCOUNT, 4004, True)),
+    ('trading_mode: paper\nib_paper_port: true\n', {}, ('paper', PAPER_ACCOUNT, 1, True)),
+    ('trading_mode: paper\nib_paper_port: .inf\n', {}, OverflowError),
+    ('trading_mode: paper\nib_paper_port: .nan\n', {}, ValueError),
+    ('trading_mode: paper\nib_live_port: [4003]\n', {}, TypeError),
+    # accounts that are not text
+    ('trading_mode: paper\nib_paper_account: 12345\n', {}, ('paper', '12345', PAPER_PORT, True)),
+    ('trading_mode: live\nib_live_account: true\n', {}, ('live', 'True', LIVE_PORT, False)),
+    # a mode that is not text is read through str() and refused
+    ('trading_mode: true\n', {}, ValueError),
+    ('trading_mode: 5\n', {}, ValueError),
+    ('trading_mode: [paper]\n', {}, ValueError),
+    ('trading_mode: {paper: live}\n', {}, ValueError),
+    ('trading_mode: ""\n', {}, ValueError),
+    ('trading_mode: " "\n', {}, ValueError),
+    ('trading_mode: paper live\n', {}, ValueError),
+    # a junk port is reported before a junk mode (the order the keys are read in)
+    ('trading_mode: papr\n', {'IB_SERVER_PORT': 'abc'}, ValueError),
+]
+EDGE_MESSAGES = {
+    8: "invalid literal for int() with base 10: 'abc'",
+    10: "invalid literal for int() with base 10: 'abc'",
+    11: "invalid literal for int() with base 10: 'abc'",
+    12: "invalid literal for int() with base 10: ''",
+    15: 'cannot convert float infinity to integer',
+    16: 'cannot convert float NaN to integer',
+    17: "int() argument must be a string, a bytes-like object or a real number, not 'list'",
+    20: "trading_mode must be 'paper' or 'live', got 'True' — refusing to guess which account to trade",
+    21: "trading_mode must be 'paper' or 'live', got '5' — refusing to guess which account to trade",
+    22: "trading_mode must be 'paper' or 'live', got \"['paper']\" — refusing to guess which account to trade",
+    23: "trading_mode must be 'paper' or 'live', got \"{'paper': 'live'}\" — refusing to guess which account to trade",
+    24: "trading_mode must be 'paper' or 'live', got '' — refusing to guess which account to trade",
+    25: "trading_mode must be 'paper' or 'live', got ' ' — refusing to guess which account to trade",
+    26: "trading_mode must be 'paper' or 'live', got 'paper live' — refusing to guess which account to trade",
+    27: "invalid literal for int() with base 10: 'abc'",
+}
+
+
+def _without_the_accounts_and_ports() -> str:
+    return '\n'.join(line for line in BASE_YAML.splitlines()
+                     if not line.startswith(('ib_paper_', 'ib_live_'))) + '\n'
+
+
+class TestEdgeInputs:
+    @pytest.mark.parametrize('index', range(len(EDGES)))
+    def test_from_yaml_and_the_container_answer_as_they_did(self, stack, index):
+        tail, env, expected = EDGES[index]
+        path = stack.write('trader.yaml', tail)
+        stack.env(**env)
+        if isinstance(expected, tuple):
+            config = MMRConfig.from_yaml(path)
+            assert (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading) == expected
+            assert type(config.ib.server_port) is int and type(config.ib.account) is str
+            assert written_back(Container(path)) == expected
+        else:
+            for build in (MMRConfig.from_yaml, Container):
+                with pytest.raises(expected) as refusal:
+                    build(path)
+                assert type(refusal.value) is expected
+                assert str(refusal.value) == EDGE_MESSAGES[index]
+
+    def test_every_refusal_has_its_message_written_out(self):
+        assert sorted(EDGE_MESSAGES) == [i for i, (_, _, expected) in enumerate(EDGES)
+                                         if not isinstance(expected, tuple)]
+
+    @pytest.mark.parametrize('tail, expected', [
+        ('trading_mode: paper\n', ('paper', '', 7497, True)),
+        ('trading_mode: live\n', ('live', '', 7496, False)),
+    ])
+    def test_a_file_without_accounts_or_ports_resolves_a_blank_account_on_the_host_ports(self, stack, tail, expected):
+        """config.py's own defaults: no account at all (the pin refuses it) and TWS's ports."""
+        path = stack.write('trader.yaml', tail, base=_without_the_accounts_and_ports())
+        assert written_back(Container(path)) == expected
