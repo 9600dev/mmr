@@ -16,16 +16,24 @@ and venue hints, quoted at bid != ask != last; the amount cases use an option
 (multiplier 100) on a CAD-base account with USD at 1.40; a second account's
 rows sit beside the pinned account's.
 
-The file has four parts:
+The file has five parts:
 
-1. the exact order is placed, and one refusal per condition of the match;
+1. the exact order is placed, and one refusal per condition of the match -
+   for the owner and the idempotency key also the NEAR MISSES of the approved
+   text (another case, padding, a cut, a longer one): a comparison that
+   forgives any of them hands the approval to another owner or spends it twice;
 2. the same statement quantified: ANY non-empty set of perturbations is
    refused, and under one approval ANY sequence of requests places at most the
    one exact order;
 3. a differential check of the handler against a transcription of the
    authorization block as it stood at a46ee8a - the evidence that moving the
    decision into ``trader.trading.proposal_authorization`` changed no verdict;
-4. the defects of this block, pinned as strict xfails (BUG-56, BUG-59).
+4. the defects of this block, pinned as strict xfails (BUG-56, BUG-59);
+5. the pure module itself: which flag each difference turns off.
+
+No outcome here depends on the wall clock: every stored row is dated from
+``NOW``, and wherever a time to live is set the age is judged at ``NOW``
+(``_clock``).
 """
 
 import asyncio
@@ -38,7 +46,7 @@ import tempfile
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Dict, NamedTuple, Optional
+from typing import Any, Callable, Dict, List, NamedTuple, Optional
 from unittest import mock
 
 import numpy as np
@@ -60,6 +68,10 @@ from trader.trading.risk_gate import RiskGate, RiskInputs, RiskLimits
 MISMATCH = ('Opening authorization refused: proposal is not APPROVED or does not match '
             'the exact submitted contract, quantity and execution')
 DAY = dt.timedelta(hours=24)
+# Every stored row is dated from this instant, and wherever a time to live is
+# set the age is judged at it (``_clock``): no outcome depends on the wall clock.
+NOW = dt.datetime(2026, 12, 8, 15, 0, 0)
+FRESH = dt.timedelta(hours=1)
 
 
 # --------------------------------------------------------------------------- harness
@@ -142,18 +154,44 @@ _WALK = {   # how production reaches each status (proposal_transitions)
 
 def _store(trader, proposal: TradeProposal, status='APPROVED',
            age: Optional[dt.timedelta] = None) -> int:
-    """Persist the proposal and walk the real state machine to ``status``."""
+    """Persist the proposal and walk the real state machine to ``status``.
+
+    The row is dated ``age`` (an hour, unless given) before ``NOW``, the
+    instant ``_clock`` pins: how old a proposal is never depends on when the
+    test runs.
+    """
     store = ProposalStore(trader.duckdb_path)
     pid = store.add(proposal)
     current = 'PENDING'
     for following in _WALK[status]:
         assert store.try_transition(pid, current, following)
         current = following
-    if age is not None:
-        store.db.execute('UPDATE trade_proposals SET created_at = ? WHERE id = ?',
-                         [dt.datetime.now() - age, pid], fetch='none')
+    store.db.execute('UPDATE trade_proposals SET created_at = ? WHERE id = ?',
+                     [NOW - (FRESH if age is None else age), pid], fetch='none')
     assert store.get(pid).status == status
     return pid
+
+
+@contextlib.contextmanager
+def _clock(now: dt.datetime):
+    """Pin the instant the handler judges a proposal's age at."""
+    shim = SimpleNamespace(datetime=SimpleNamespace(now=lambda: now), timedelta=dt.timedelta)
+    with mock.patch.object(trader_service_api, 'dt', shim):
+        yield
+
+
+def _near_misses(text: str) -> List[str]:
+    """Spellings a careless comparison takes for ``text``: another case, padding, a cut, a longer one.
+
+    None of them IS ``text``. An owner or an idempotency key compared without
+    regard to case or surrounding whitespace, or by its beginning, accepts
+    one of them.
+    """
+    variants = [text.upper(), text.lower(), text.title(), text.swapcase(), text.capitalize(),
+                ' ' + text, text + ' ', f' {text} ', text + '\n', text + '\t', '\t' + text,
+                text + '\u00a0', text + '\u200b', text.strip(), text.lstrip(), text.rstrip(),
+                text[:-1], text[1:], text + text[-1], text + ':2']
+    return sorted({variant for variant in variants if variant != text})
 
 
 _APPROVED_CONTRACT: Any = object()
@@ -218,9 +256,35 @@ class Perturbation(NamedTuple):
     drop_spec: tuple = ()                             # entries removed from it
     request: Dict[str, Any] = {}                      # other arguments of the RPC
     flip_side: bool = False
+    respell: Dict[str, Callable[[str], str]] = {}     # a text argument of the RPC, spelled another way
+
+
+def _upper(text: str) -> str:
+    return text.upper()
+
+
+def _then_a_space(text: str) -> str:
+    return text + ' '
+
+
+def _after_a_space(text: str) -> str:
+    return ' ' + text
+
+
+def _then_a_newline(text: str) -> str:
+    return text + '\n'
+
+
+def _cut_short(text: str) -> str:
+    return text.strip()[:-1]
 
 
 # Each entry differs from the approved order in ONE condition of the match.
+#
+# The respellings compose: in any combination, and whatever else has been done
+# to the argument, the result is never the approved text again (an upper-cased
+# letter stays one, padding only lengthens, and the cut is taken from the
+# text without its padding).
 PERTURBATIONS: Dict[str, Perturbation] = {
     # 1. status
     'the proposal is still PENDING': Perturbation(status='PENDING'),
@@ -236,6 +300,7 @@ PERTURBATIONS: Dict[str, Perturbation] = {
     'another security type on the same conId': Perturbation(contract={'secType': 'CFD'}),
     'the same symbol on another conId': Perturbation(contract={'conId': 101}),
     'no conId at all': Perturbation(contract={'conId': 0}),
+    'the conId as text': Perturbation(contract={'conId': '100'}),
     'a proposal that recorded no conId': Perturbation(drop_metadata=('con_id',)),
     # 6. execution spec
     'the limit moved': Perturbation(spec={'limit_price': 99.0}),
@@ -247,14 +312,22 @@ PERTURBATIONS: Dict[str, Perturbation] = {
     'an entry of the spec left out': Perturbation(drop_spec=('tif',)),
     # 7. currency and 8. venue the proposal names
     'another currency than the proposal names': Perturbation(contract={'currency': 'AUD'}),
+    'a contract that states no currency': Perturbation(contract={'currency': ''}),
     'another venue than the proposal names': Perturbation(
         contract={'exchange': 'ASX', 'primaryExchange': 'ASX'}),
-    # 9. owner
+    # 9. owner - another one, and the approved one spelled almost the same
     'the operator instead of the owning strategy': Perturbation(request={'algo_name': 'proposal'}),
     'another strategy': Perturbation(request={'algo_name': 'orb_other'}),
-    # 10. idempotency key
+    'the owning strategy in upper case': Perturbation(respell={'algo_name': _upper}),
+    'the owning strategy followed by a space': Perturbation(respell={'algo_name': _then_a_space}),
+    'the owning strategy after a space': Perturbation(respell={'algo_name': _after_a_space}),
+    # 10. idempotency key - another one, and the approved one spelled almost the same
     'the key of another proposal': Perturbation(request={'client_intent_id': 'proposal:999999'}),
     'no idempotency key': Perturbation(request={'client_intent_id': ''}),
+    'the key in upper case': Perturbation(respell={'client_intent_id': _upper}),
+    'the key followed by a space': Perturbation(respell={'client_intent_id': _then_a_space}),
+    'the key followed by a newline': Perturbation(respell={'client_intent_id': _then_a_newline}),
+    'the key cut short': Perturbation(respell={'client_intent_id': _cut_short}),
     # 11. quantity is a finite positive number; then the size
     'one share more': Perturbation(request={'quantity': 8.0}),
     'a fraction less': Perturbation(request={'quantity': 6.999}),
@@ -297,9 +370,17 @@ def _perturbed(trader, labels, action='BUY'):
         request.update(item.request)
         if item.flip_side:
             request['action'] = 'SELL' if action == 'BUY' else 'BUY'
+    _respell(request, chosen)
     request['contract'] = _audit(**contract_fields)
     request['execution_spec'] = spec
     return pid, request
+
+
+def _respell(request: Dict[str, Any], chosen) -> None:
+    """Apply the respellings last, to whatever the argument has become."""
+    for item in chosen:
+        for argument, spell in item.respell.items():
+            request[argument] = spell(request[argument])
 
 
 @pytest.mark.asyncio
@@ -309,7 +390,8 @@ async def test_a_request_that_differs_in_one_condition_opens_nothing(trader, lab
     """One row per condition: refused at the RPC, and the broker is sent nothing."""
     trader.proposal_ttl = DAY
     pid, request = _perturbed(trader, [label], action)
-    result = await TraderServiceApi(trader).place_expressive_order(**request)
+    with _clock(NOW):
+        result = await TraderServiceApi(trader).place_expressive_order(**request)
     assert not result.is_success(), (label, _sent(trader))
     assert _nothing_reached_the_broker(trader), (label, _sent(trader))
     assert str(result.error).startswith('Opening authorization refused: '), result.error
@@ -324,18 +406,19 @@ async def test_the_refusal_says_which_rule_refused(trader):
     trader.proposal_ttl = DAY
     api = TraderServiceApi(trader)
 
-    pid, request = _perturbed(trader, ['one share more'])
-    assert (await api.place_expressive_order(**request)).error == MISMATCH
+    with _clock(NOW):
+        pid, request = _perturbed(trader, ['one share more'])
+        assert (await api.place_expressive_order(**request)).error == MISMATCH
 
-    pid, request = _perturbed(trader, ['no proposal id'])
-    assert (await api.place_expressive_order(**request)).error == (
-        'Opening authorization refused: an approved proposal ID is required')
+        pid, request = _perturbed(trader, ['no proposal id'])
+        assert (await api.place_expressive_order(**request)).error == (
+            'Opening authorization refused: an approved proposal ID is required')
 
-    pid, request = _perturbed(trader, ['a proposal older than its time to live'])
-    error = (await api.place_expressive_order(**request)).error
-    assert error.startswith(
-        f'Opening authorization refused: proposal #{pid} is older than proposal_ttl_hours (24h; created ')
-    assert error.endswith(') — re-propose with current prices')
+        pid, request = _perturbed(trader, ['a proposal older than its time to live'])
+        error = (await api.place_expressive_order(**request)).error
+    assert error == (
+        f'Opening authorization refused: proposal #{pid} is older than proposal_ttl_hours '
+        f'(24h; created 2026-12-07 09:00:00) — re-propose with current prices')
     assert _nothing_reached_the_broker(trader)
 
 
@@ -446,6 +529,90 @@ async def test_an_approval_places_its_order_once(trader):
     assert not again.is_success() and 'UNKNOWN' in again.error and 'already claimed' in again.error
     assert rekeyed.error == MISMATCH
     assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+
+
+# -- ... for one owner, under one key: the near misses ---------------------------------
+# The owner decides whose order this is (its orderRef, whose working exits it
+# may displace, whose turnover it counts against) and the key decides whether
+# it is a SECOND order. Both are text an RPC peer chooses. A comparison that
+# forgives case or surrounding whitespace accepts 'ORB_AUDIT' for 'orb_audit'
+# and 'proposal:1 ' for 'proposal:1' - and the intent journal, which keys by
+# the exact text, then sees a fresh key: one approval, two orders.
+
+_OWNERS_AND_KEYS = [
+    ('orb_audit', None), ('orb_audit', 'orb_audit:100:open:17'), (None, None), (None, 'manual-2026-12-08-a'),
+]
+_OWNER_AND_KEY_IDS = ['a strategy, the key derived from the id', 'a strategy, a key of its own',
+                      'the operator, the key derived from the id', 'the operator, a key of its own']
+
+
+def _owned(owner: Optional[str], own_key: Optional[str]) -> TradeProposal:
+    metadata: Dict[str, Any] = {'con_id': 100}
+    if owner is not None:
+        metadata['strategy'] = owner
+    if own_key is not None:
+        metadata['client_intent_id'] = own_key
+    return _proposal(metadata=metadata)
+
+
+def test_the_near_misses_are_near_and_are_misses():
+    """Guard the guard: each family has another case, padding on either side, a cut and a longer one."""
+    for text in ('orb_audit', 'proposal', 'proposal:1', 'orb_audit:100:open:17', 'manual-2026-12-08-a'):
+        near = _near_misses(text)
+        assert text not in near and len(near) >= 12
+        assert text.upper() in near and f'{text} ' in near and f' {text}' in near
+        assert text[:-1] in near and any(variant.startswith(text) and variant.strip() != text for variant in near)
+        assert {variant.strip().lower() for variant in near} >= {text}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner,own_key', _OWNERS_AND_KEYS, ids=_OWNER_AND_KEY_IDS)
+async def test_a_near_miss_of_the_owner_or_of_the_key_opens_nothing(trader, owner, own_key):
+    """Each near miss alone, as the first and only request under the approval."""
+    proposal = _owned(owner, own_key)
+    pid = _store(trader, proposal)
+    api = TraderServiceApi(trader)
+    exact = _wire(pid, proposal)
+    assert exact['algo_name'] == (owner or 'proposal')
+    assert exact['client_intent_id'] == (own_key or f'proposal:{pid}')
+    for argument in ('algo_name', 'client_intent_id'):
+        for near in _near_misses(exact[argument]):
+            refused = await api.place_expressive_order(**dict(exact, **{argument: near}))
+            assert refused.error == MISMATCH, (argument, near, _sent(trader))
+            assert _nothing_reached_the_broker(trader), (argument, near, _sent(trader))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('owner,own_key', _OWNERS_AND_KEYS, ids=_OWNER_AND_KEY_IDS)
+async def test_one_approval_is_one_order_of_one_owner_whatever_is_tried_around_it(trader, owner, own_key):
+    """The sequence: every near miss, the approved order, every near miss again.
+
+    Exactly one order reaches the broker, it carries the approved owner's
+    name, and it was claimed under the approved key.
+    """
+    proposal = _owned(owner, own_key)
+    pid = _store(trader, proposal)
+    api = TraderServiceApi(trader)
+    exact = _wire(pid, proposal)
+    around = [dict(exact, **{argument: near})
+              for argument in ('algo_name', 'client_intent_id') for near in _near_misses(exact[argument])]
+
+    for request in around:
+        assert (await api.place_expressive_order(**request)).error == MISMATCH
+    assert _nothing_reached_the_broker(trader)
+
+    placed = await api.place_expressive_order(**exact)
+    assert placed.is_success(), placed.error
+    assert placed.client_intent_id == exact['client_intent_id']
+
+    for request in around:
+        again = await api.place_expressive_order(**request)
+        assert again.error == MISMATCH, (request['algo_name'], request['client_intent_id'])
+
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+    owner_of_the_order, _, reference = trader.placed[0].order.orderRef.partition('|')
+    assert owner_of_the_order == exact['algo_name']
+    assert reference == f'mmr:{exact["client_intent_id"]}'
 
 
 # -- the amount budget, at a non-unit FX rate and with a multiplier -----------------------
@@ -576,17 +743,6 @@ async def test_a_mismatched_amount_proposal_never_asks_for_a_price(tmp_path):
 
 # -- the age rule, at its boundary, on a pinned clock -------------------------------------
 
-NOW = dt.datetime(2026, 12, 8, 15, 0, 0)
-
-
-@contextlib.contextmanager
-def _clock(now: dt.datetime):
-    """Pin the instant the handler judges a proposal's age at."""
-    shim = SimpleNamespace(datetime=SimpleNamespace(now=lambda: now), timedelta=dt.timedelta)
-    with mock.patch.object(trader_service_api, 'dt', shim):
-        yield
-
-
 def _dated(trader, proposal, created_at) -> int:
     pid = _store(trader, proposal)
     ProposalStore(trader.duckdb_path).db.execute(
@@ -676,7 +832,8 @@ def test_any_set_of_perturbations_opens_nothing(labels, action):
         trader.proposal_ttl = DAY
         try:
             pid, request = _perturbed(trader, sorted(labels), action)
-            result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**request))
+            with _clock(NOW):
+                result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**request))
             assert not result.is_success(), (sorted(labels), _sent(trader))
             assert _nothing_reached_the_broker(trader), (sorted(labels), _sent(trader))
         finally:
@@ -717,6 +874,7 @@ def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_or
                         request.update(item.request)
                         if item.flip_side:
                             request['action'] = 'SELL' if action == 'BUY' else 'BUY'
+                    _respell(request, [PERTURBATIONS[label] for label in sorted(labels)])
                     request['contract'] = _audit(**contract_fields)
                     request['execution_spec'] = spec
                     outcomes.append((await api.place_expressive_order(**request)).is_success())
@@ -1156,10 +1314,21 @@ _ONE_FLAG = {
     'the security type': ({}, dict(contract=_contract(secType='CFD')), 'sec_type'),
     'the conId': ({}, dict(contract=_contract(conId=101)), 'con_id'),
     'the execution spec': ({}, dict(execution_spec={**ExecutionSpec().to_dict(), 'tif': 'GTC'}), 'execution'),
+    'the conId as text': ({}, dict(contract=_contract(conId='100')), 'con_id'),
     'the currency the row names': (dict(currency='AUD'), {}, 'currency'),
+    'a contract that states no currency': (dict(currency='USD'), dict(contract=_contract(currency='')), 'currency'),
+    'a contract whose currency is None': (dict(currency='USD'), dict(contract=_contract(currency=None)), 'currency'),
     'the venue the row names': (dict(exchange='ASX'), {}, 'exchange'),
+    'a contract that names no venue': (
+        dict(exchange='NASDAQ'), dict(contract=_contract(exchange='', primaryExchange='')), 'exchange'),
+    'a contract whose venues are None': (
+        dict(exchange='NASDAQ'), dict(contract=_contract(exchange=None, primaryExchange=None)), 'exchange'),
     'the owner': ({}, dict(algo_name='orb_audit'), 'owner'),
+    'the owner in another case': ({}, dict(algo_name='PROPOSAL'), 'owner'),
+    'the owner followed by a space': ({}, dict(algo_name='proposal '), 'owner'),
     'the idempotency key': ({}, dict(client_intent_id='proposal:8'), 'intent'),
+    'the idempotency key in another case': ({}, dict(client_intent_id='PROPOSAL:7'), 'intent'),
+    'the idempotency key followed by a space': ({}, dict(client_intent_id='proposal:7 '), 'intent'),
     'a quantity that is not a number': ({}, dict(quantity=float('nan')), 'quantity_valid'),
 }
 
@@ -1177,6 +1346,15 @@ def test_every_flag_has_a_difference_that_turns_it_off():
 
 
 def test_the_expected_key_is_the_rows_own_or_derived_from_the_id_the_request_names():
+    """How the key is derived TODAY - which is the mechanism of 'WP-04 finding 1'.
+
+    The last two lines pin that the derived key follows the proposal id AS
+    THE REQUEST SPELLS IT (row #7 named as 8 expects 'proposal:8'). That is
+    what lets one approval be spent once per spelling of its id
+    (``test_an_approval_is_spent_once_however_its_id_is_spelled``, a strict
+    xfail). A fix that derives the key from the row's own id makes that xfail
+    pass and THIS test fail on those two lines: change them with the fix.
+    """
     own = _exact_case(metadata={'con_id': 100, 'client_intent_id': 'orb:100:open:3'})[0]
     assert _off(_compared(own, client_intent_id='orb:100:open:3').agreement) == []
     assert _off(_compared(own, client_intent_id='proposal:7').agreement) == ['intent']
@@ -1190,6 +1368,34 @@ def test_the_owner_is_the_rows_strategy_or_the_operator():
     assert _off(_compared(owned).agreement) == ['owner']
     blank = _exact_case(metadata={'con_id': 100, 'strategy': ''})[0]
     assert _off(_compared(blank).agreement) == []            # an empty owner is the operator
+
+
+@pytest.mark.parametrize('owner', ['orb_audit', 'ORB_Audit', ' orb audit ', None],
+                         ids=['a strategy', 'in mixed case', 'stored with padding', 'the operator'])
+def test_a_near_miss_of_the_owner_turns_off_the_owner_flag_and_no_other(owner):
+    """The owner is compared as the exact text: no case folding, no trimming, no prefix."""
+    metadata: Dict[str, Any] = {'con_id': 100}
+    if owner is not None:
+        metadata['strategy'] = owner
+    row = _exact_case(metadata=metadata)[0]
+    approved = owner or 'proposal'
+    assert _off(_compared(row, algo_name=approved).agreement) == []
+    for near in _near_misses(approved):
+        assert _off(_compared(row, algo_name=near).agreement) == ['owner'], near
+
+
+@pytest.mark.parametrize('own_key', ['orb:100:open:3', ' Padded Key ', None],
+                         ids=['a key of its own', 'stored with padding', 'derived from the id'])
+def test_a_near_miss_of_the_key_turns_off_the_intent_flag_and_no_other(own_key):
+    """So is the idempotency key: a key that differs by a space is another key, and another order."""
+    metadata: Dict[str, Any] = {'con_id': 100}
+    if own_key is not None:
+        metadata['client_intent_id'] = own_key
+    row = _exact_case(metadata=metadata)[0]
+    approved = own_key or 'proposal:7'
+    assert _off(_compared(row, client_intent_id=approved).agreement) == []
+    for near in _near_misses(approved):
+        assert _off(_compared(row, client_intent_id=near).agreement) == ['intent'], near
 
 
 def test_a_venue_hint_is_satisfied_by_the_route_or_by_the_listing_exchange():
