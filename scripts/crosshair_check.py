@@ -240,6 +240,7 @@ TARGETS = [
     # with the rule as it was written inline: tests/test_identity_precedence.py
     # (sections 8b and 9) and tests/invariants/test_service_identity.py.
     ("trader.trading.service_identity.resolve_identity", 10),
+    "trader.trading.supervision_policy.restart_decision",
 ]
 
 

@@ -366,6 +366,11 @@ only_mutate = [
     # account the operator did not choose, and the inline rule had examples
     # only - never one with TRADING_MODE in the environment.
     "trader/trading/service_identity.py",
+    # WP-21 (verification plan, wave 2): what strategy_service does when its
+    # runtime task ends - restart a new generation, give up, or nothing. Lived
+    # inline in a module no test imported; 'never restart', 'restart without
+    # limit or delay' and 'restart a cancelled runtime' passed the suite.
+    "trader/trading/supervision_policy.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -746,4 +751,6 @@ pytest_add_cli_args_test_selection = [
     # examples with the table recorded before the extraction.
     "tests/invariants/test_service_identity.py",
     "tests/test_identity_precedence.py",
+    # WP-21: the supervision policy's spec (every ending, every limit).
+    "tests/invariants/test_supervision_policy.py",
 ]
