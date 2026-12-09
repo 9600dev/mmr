@@ -53,6 +53,22 @@ CONTRACTS
     postconditions state the rule in a form that shares no expression with
     the body, so a change to the body is a contract violation at runtime and
     a counterexample for CrossHair.
+
+    A postcondition must not ask more of a record than the rule does. The
+    inline rule read a record through two things only, its truthiness and
+    ``items()``, and so do the postconditions: an object that offers nothing
+    else of a mapping (no ``values()``, no ``len()``) is judged exactly as it
+    was inline. (Two of them read ``values()`` when this module was first
+    extracted; such an object then raised ``AttributeError`` out of the
+    chokepoint where the inline rule had answered. No mint site produces one
+    — the record is a dict on both order paths — but it was a difference.)
+
+    What a contract cannot avoid is reading the record AGAIN, after the body
+    has answered. A record that answers a second read differently — an
+    ``items()`` that can be consumed once, a state whose ``str()`` changes —
+    can therefore fail a postcondition where the inline rule returned its
+    answer. The call then raises: the function never returns an answer the
+    inline rule would not have given, and nothing is placed.
 """
 
 from typing import Mapping, Optional
@@ -90,14 +106,14 @@ def disqualifies(value: object) -> bool:
 @deal.ensure(
     lambda _: _.result is not None or not any(
         str(state) in ('fail', 'unevaluable') or str(state).startswith(('fail:', 'unevaluable:'))
-        for state in (_.checks or {}).values()),
+        for _name, state in (_.checks or {}).items()),
     message='authorised an opening order whose record holds a failed or unevaluable check')
 # Refusing IMPLIES a reason. Without this half a body that refuses everything
 # satisfies the two above; today's rule refuses nothing else.
 @deal.ensure(
     lambda _: _.result is None or not _.checks or any(
         str(state) in ('fail', 'unevaluable') or str(state).startswith(('fail:', 'unevaluable:'))
-        for state in _.checks.values()),
+        for _name, state in _.checks.items()),
     message='refused a record that is not empty and holds no failed or unevaluable check')
 @deal.ensure(
     lambda _: _.result is None or all(
