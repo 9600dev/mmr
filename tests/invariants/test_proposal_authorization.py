@@ -764,21 +764,28 @@ class TestARequestThatCannotBeReadIsARefusal:
     def test_a_contract_that_lacks_what_identifies_it_is_refused(self, approved, missing):
         """A missing attribute equals nothing - not even a field the proposal left empty.
 
-        It still authorises only where what is missing is not asked for: a
-        currency the proposal does not name, a venue field when the proposal
-        names no venue. A proposal that names a venue asks for BOTH venue
-        fields, the route and the listing exchange: an object that lacks
-        either is not a contract, and the one it has does not speak for it.
+        What the proposal asks for must be there: the security type and the
+        conId always, the currency when it names one, and - when it names a
+        venue - BOTH venue fields, the route and the listing exchange: an
+        object that lacks either is not a contract, and the one it has does
+        not speak for it.
+
+        Nothing is said here about an object that lacks only what the
+        proposal does NOT ask for. It is not a contract either; refusing it
+        harms nobody, and today's answer for it (authorised) is pinned as
+        today's in ``tests/test_proposal_match_wiring.py``.
         """
         contract = approved.request['contract']
         present = {name: getattr(contract, name) for name in _IDENTIFYING if name not in missing}
         partial = type('PartialContract', (), present)()
         row = approved.row
-        identified = not (missing & {'secType', 'conId'})
-        currency = not row.currency or 'currency' not in missing
-        venue = not row.exchange or not (missing & {'exchange', 'primaryExchange'})
-        assert _authorised(row, approved.proposal_id, approved.with_request(contract=partial)) is (
-            identified and currency and venue)
+        asked_for = {'secType', 'conId'}
+        if row.currency:
+            asked_for.add('currency')
+        if row.exchange:
+            asked_for |= {'exchange', 'primaryExchange'}
+        assume(missing & asked_for)
+        assert not _authorised(row, approved.proposal_id, approved.with_request(contract=partial))
 
     def test_pinned_a_proposal_with_nothing_recorded_does_not_match_a_contract_with_nothing(self):
         """No conId recorded and no conId sent are not 'the same conId'."""
