@@ -53,6 +53,105 @@ def _usable_price(value: Any) -> Optional[float]:
 
 
 # ---------------------------------------------------------------------------
+# The value of an opening order, for the concentration check
+# ---------------------------------------------------------------------------
+
+def _limit_bound(order_type: str, limit_price: Any) -> Optional[float]:
+    """The order's own limit as a number, when its order type carries one.
+
+    A MARKET order has none, whatever ``limit_price`` rides along in its spec.
+    """
+    if order_type != 'MARKET' and limit_price:
+        try:
+            return float(limit_price)
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def opening_needs_live_price(action: str, order_type: str, limit_price: Any) -> bool:
+    """Does valuing this opening order need a live price?
+
+    Everything does except a BUY with a limit, whose limit bounds what it can
+    cost. The caller asks this BEFORE requesting a snapshot, so a BUY limit is
+    valued without one: no wait of seconds under the account order lock, and
+    dark market data does not stop it.
+    """
+    return not (_limit_bound(order_type, limit_price) is not None and action == 'BUY')
+
+
+def _opening_not_below_what_it_can_fill_at(
+    action: str, order_type: str, limit_price: Any, live_price: Any,
+    quantity: float, multiplier: float, result: Tuple[float, bool],
+) -> bool:
+    """Contract clause: an evaluable opening value is never below quantity x
+    the price the order can fill at x the multiplier - its limit for a BUY
+    limit, the live price for everything else. Silent about inputs it cannot
+    express (a multiplier that is not a non-negative number, a value that is
+    not a number: the caller's currency conversion refuses those)."""
+    try:
+        value, evaluable = result
+        if not evaluable or math.isnan(value):
+            return True
+        size, scale = abs(float(quantity)), float(multiplier)
+        if not (math.isfinite(size) and math.isfinite(scale) and scale >= 0):
+            return True
+        limit = _limit_bound(order_type, limit_price)
+        if limit is not None and action == 'BUY':
+            return not (math.isfinite(limit) and limit > 0) or value >= size * limit * scale
+        live = _usable_price(live_price)
+        return live is None or value >= size * live * scale
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+@deal.ensure(
+    lambda _: _.result[1] or _.result[0] == 0.0,
+    message='a non-evaluable opening value must be reported as 0.0, never guessed')
+@deal.ensure(
+    lambda _: (not opening_needs_live_price(_.action, _.order_type, _.limit_price)
+               or _.live_price is not None or _.result == (0.0, False)),
+    message='an order that can fill above its limit was valued without a live price')
+@deal.ensure(
+    lambda _: _opening_not_below_what_it_can_fill_at(
+        _.action, _.order_type, _.limit_price, _.live_price, _.quantity, _.multiplier, _.result),
+    message='an opening order was valued below what it can fill at')
+def opening_valuation(
+    action: str, order_type: str, limit_price: Optional[float], live_price: Optional[float],
+    quantity: float, multiplier: float,
+) -> Tuple[float, bool]:
+    """The value of an OPENING order in the instrument's currency, as
+    ``(value, evaluable)``, for the concentration check.
+
+    * A BUY limit fills at or BELOW its price: the limit bounds it, and it is
+      valued at ``quantity x limit x multiplier`` wherever the market is.
+    * Anything else - a MARKET order, a SELL that opens a short - can fill at
+      or ABOVE the live price. A sell limit is a floor and says nothing about
+      the size of the position (``SELL 400 --limit 1`` on a $50 stock was
+      valued at $400 and filled as a $20,000 short), so it is valued at
+      ``max(live, limit)``; with no live price it is NOT evaluable and the
+      open is refused.
+
+    ``live_price`` is the live marketable price or ``None``; it is not looked
+    at for a BUY limit (``opening_needs_live_price``).
+
+    The value is the raw product: a multiplier that is NaN (a derivative whose
+    multiplier is unknown), zero or negative comes back as it multiplies out,
+    flagged evaluable. The caller converts it to the base currency with
+    ``Trader.convert_notional``, which refuses a value that is not a
+    non-negative number; that step is what makes such an order unevaluable.
+    """
+    limit_value = _limit_bound(order_type, limit_price)
+    if limit_value is not None and action == 'BUY':
+        # A buy limit fills at or BELOW its price: the limit bounds it.
+        return (abs(float(quantity) * limit_value) * multiplier, True)
+    if live_price is not None:
+        price = max(live_price, limit_value) if limit_value is not None else live_price
+        return (abs(float(quantity)) * price * multiplier, True)
+    return (0.0, False)
+
+
+# ---------------------------------------------------------------------------
 # The approver tier's notional
 # ---------------------------------------------------------------------------
 

@@ -26,7 +26,9 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.exit_class import reduces_exposure
-from trader.trading.gate_valuation import aggregate_exposure, exposure_readable, tier_valuation
+from trader.trading.gate_valuation import (
+    aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation, tier_valuation,
+)
 from trader.trading import ib_farms
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_reference import split_order_reference
@@ -3490,36 +3492,18 @@ class Trader():
 
             multiplier = TradeExecutioner._multiplier(contract)
 
-            # Concentration needs a notional. LIMIT orders carry their own
-            # price; MARKET orders are valued off a snapshot so the check is
-            # evaluable (previously they silently skipped it). No usable
-            # price → not evaluable → the gate refuses the open.
-            position_value = 0.0
-            position_value_evaluable = False
-            limit_value: Optional[float] = None
-            if spec.order_type != 'MARKET' and spec.limit_price:
-                try:
-                    limit_value = float(spec.limit_price)
-                except (TypeError, ValueError):
-                    limit_value = None
-            if limit_value is not None and action == 'BUY':
-                # A buy limit fills at or BELOW its price: the limit bounds it.
-                position_value = abs(float(quantity) * limit_value) * multiplier
-                position_value_evaluable = True
-            else:
-                # MARKET orders, and a SELL that opens a short. A sell limit
-                # fills at or ABOVE its price, so the client's limit is a floor
-                # and says nothing about the size of the position: `SELL 400
-                # --limit 1` on a $50 stock was valued at $400 (well inside a
-                # 10% position cap) and filled as a $20,000 short. Value
-                # it at max(limit, live price), as the approver tier already
-                # does; with no live price it is not evaluable and the open is
-                # refused.
+            # Concentration needs a notional. The rule is the pure, contracted
+            # gate_valuation.opening_valuation: a BUY limit carries its own
+            # bound; a MARKET order, and a SELL that opens a short (a sell
+            # limit is a floor, not a valuation), are valued off the live
+            # price at max(limit, live), as the approver tier already does.
+            # No usable price → not evaluable → the gate refuses the open.
+            # The snapshot is only requested for an order that needs it.
+            live: Optional[float] = None
+            if opening_needs_live_price(action, spec.order_type, spec.limit_price):
                 live = await self._marketable_price(contract, action)
-                if live is not None:
-                    price = max(live, limit_value) if limit_value is not None else live
-                    position_value = abs(float(quantity)) * price * multiplier
-                    position_value_evaluable = True
+            position_value, position_value_evaluable = opening_valuation(
+                action, spec.order_type, spec.limit_price, live, quantity, multiplier)
 
             converted = self.convert_notional(position_value, contract.currency)
             position_value_evaluable = position_value_evaluable and converted is not None
