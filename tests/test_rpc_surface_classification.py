@@ -13,12 +13,19 @@ The table below is that enumeration. For every endpoint it states
 * the OPERATIONS it performs on the service object behind it (the Trader, the
   StrategyRuntime and its executor, the DataService), read from the source.
 
-and the tests hold the source to it four ways:
+and the tests hold the source to it five ways:
 
 1. the walked ``@rpcmethod`` set equals the table - an unclassified endpoint
    fails the suite;
-2. the operations an endpoint performs (AST, with local aliases and the
-   module's own helpers resolved) are exactly its row;
+2. the operations an endpoint performs, read from its source, are exactly its
+   row. Every spelling of the service object that can be followed is followed
+   - ``self.trader``, an alias of it, ``getattr(self, 'trader')``, the object
+   handed to a helper of the module or reached through another method of the
+   class - and a use that cannot be followed fails the suite instead of being
+   passed over (2b says which spellings are which). So that ``self`` is the
+   only way to that object, the rest of each API module is pinned as well: no
+   wrapper around the constructor's argument, no decorator around an
+   endpoint, no name from outside but the ones listed (2c);
 3. a class may only use the doors of its class: a READ endpoint touches no
    order, cancel, strategy-control or reconciliation door and writes nothing;
 4. run against the real stack, no endpoint outside the two GATED_OPEN ones can
@@ -244,85 +251,228 @@ def test_exactly_two_endpoints_may_open_exposure():
 
 # ----------------------------------------------------------------------------- 2. the source
 
-def _chain(node: ast.AST) -> Optional[List[str]]:
-    parts: List[str] = []
-    while isinstance(node, ast.Attribute):
-        parts.append(node.attr)
-        node = node.value
-    if isinstance(node, ast.Name):
-        parts.append(node.id)
-        return list(reversed(parts))
-    return None
-
-
-def _named_attribute(node: ast.AST, roots) -> Optional[Tuple[str, str]]:
-    """``getattr(<root>, 'name', ...)`` / ``hasattr(<root>, 'name')`` -> (root, name)."""
+def _named_getattr(node: Optional[ast.AST]) -> Optional[Tuple[str, ast.AST, str]]:
+    """``getattr(x, 'name'[, default])`` / ``hasattr(x, 'name')`` -> (which, x, 'name')."""
     if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
-            and node.func.id in ('getattr', 'hasattr') and len(node.args) >= 2
+            and node.func.id in ('getattr', 'hasattr') and 2 <= len(node.args) <= 3 and not node.keywords
             and isinstance(node.args[1], ast.Constant) and isinstance(node.args[1].value, str)):
-        target = _chain(node.args[0])
-        if target and '.'.join(target) in roots:
-            return '.'.join(target), node.args[1].value
+        return node.func.id, node.args[0], node.args[1].value
     return None
 
 
 class _Endpoint:
-    """What one endpoint does to the service object, read from its source."""
+    """What one endpoint does to the service object, read from its source.
 
-    def __init__(self, function: ast.AST, root: str, helpers: Dict[str, ast.FunctionDef]):
+    The service object is reached through ``self.<root>`` and through nothing
+    else, and every way of naming it that can be followed IS followed:
+
+        self.trader.x                           getattr(self.trader, 'x')
+        service = self.trader; service.x        getattr(self, 'trader').x
+        gate = self.trader.risk_gate; gate.y    (service := self.trader).x
+        _routed(self.trader, contract)          a helper of the module: its body is read
+        self._other()                           another method of the class: its body is read
+
+    Every use that cannot be followed is REFUSED (``unfollowed``), not passed
+    over: the object put in a tuple, handed to a function of another module,
+    returned, bound by a loop or a ``with``, picked by a condition, reached
+    by a computed name - and ``self`` used as anything but ``self.<name>``.
+    An earlier form of this scan followed a local name only when it stood
+    for a PART of the object (``x = self.trader.book``). An alias of the
+    object itself was not followed and not refused, so a READ endpoint could
+    write ``service = self.trader`` and reach an order door through
+    ``service`` behind any condition the fixed arguments do not take, with
+    every test green.
+
+    ``operations`` are the dotted paths touched on the service object;
+    ``unfollowed`` says where the source could not be read to the end.
+    """
+
+    def __init__(self, function: ast.AST, root: str, helpers: Dict[str, ast.FunctionDef],
+                 methods: Optional[Dict[str, ast.AST]] = None, aliases: Optional[Dict[str, str]] = None,
+                 self_name: Optional[str] = 'self', active: Tuple[str, ...] = ()):
         self.function = function
-        # names that stand for (a part of) the service object inside this function
-        self.roots: Dict[str, str] = {f'self.{root}': ''}
-        for node in ast.walk(function):
-            if (isinstance(node, ast.Assign) and len(node.targets) == 1
-                    and isinstance(node.targets[0], ast.Name)):
-                named = _named_attribute(node.value, self.roots)
-                chain = _chain(node.value) if isinstance(node.value, ast.Attribute) else None
-                if named:
-                    self.roots[node.targets[0].id] = self._join(self.roots[named[0]], named[1])
-                elif chain and '.'.join(chain[:2]) == f'self.{root}' and len(chain) > 2:
-                    self.roots[node.targets[0].id] = '.'.join(chain[2:])
+        self.root = root
+        self.helpers = helpers
+        self.methods = methods or {}
+        self.self_name = self_name
+        # local names that stand for (a part of) the service object: name -> dotted path ('' = the object)
+        self.aliases: Dict[str, str] = dict(aliases or {})
+        self.unfollowed: List[str] = []
+        self._parent = {child: parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
+        self._active = active
+        self._followed: Set[Tuple[str, str]] = set()
+        self._bind_aliases()
         found: Set[str] = set()
         inner: Set[str] = set()
         for node in ast.walk(function):
-            if isinstance(node, ast.Attribute):
-                name = self._resolve(_chain(node))
-                if name:
-                    found.add(name)
-                    below = self._resolve(_chain(node.value)) if isinstance(node.value, ast.Attribute) else None
-                    if below:
-                        inner.add(below)
-            named = _named_attribute(node, self.roots)
-            if named:
-                found.add(self._join(self.roots[named[0]], named[1]))
-            # the service object handed to one of the module's own helpers
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in helpers:
-                helper = helpers[node.func.id]
-                for position, argument in enumerate(node.args):
-                    if self._resolve(_chain(argument)) == '' and position < len(helper.args.args):
-                        parameter = helper.args.args[position].arg
-                        for inside in ast.walk(helper):
-                            below = _chain(inside) if isinstance(inside, ast.Attribute) else None
-                            if below and below[0] == parameter:
-                                found.add('.'.join(below[1:]))
+            self._read(node, found, inner)
         found.discard('')
         self.operations = frozenset(found - inner)
+
+    # -- what an expression stands for --------------------------------------------------
 
     @staticmethod
     def _join(prefix: str, name: str) -> str:
         return f'{prefix}.{name}' if prefix else name
 
-    def _resolve(self, chain: Optional[List[str]]) -> Optional[str]:
-        """The dotted operation a name chain denotes on the service object ('' = the object itself)."""
-        if not chain:
-            return None
-        for size in (2, 1):
-            head = '.'.join(chain[:size])
-            if head in self.roots and len(chain) >= size:
-                rest = '.'.join(chain[size:])
-                prefix = self.roots[head]
-                return self._join(prefix, rest) if rest else prefix
+    def _is_self(self, node: Optional[ast.AST]) -> bool:
+        return self.self_name is not None and isinstance(node, ast.Name) and node.id == self.self_name
+
+    def denotes(self, node: Optional[ast.AST]) -> Optional[str]:
+        """The part of the service object ``node`` evaluates to, as a dotted path ('' = the object itself)."""
+        if isinstance(node, ast.Name):
+            return self.aliases.get(node.id)
+        if isinstance(node, ast.NamedExpr):
+            return self.denotes(node.value)
+        if isinstance(node, ast.Attribute):
+            if self._is_self(node.value):
+                return '' if node.attr == self.root else None
+            base = self.denotes(node.value)
+            return None if base is None else self._join(base, node.attr)
+        named = _named_getattr(node)
+        if named and named[0] == 'getattr':
+            if self._is_self(named[1]):
+                return '' if named[2] == self.root else None
+            base = self.denotes(named[1])
+            return None if base is None else self._join(base, named[2])
         return None
+
+    def _bind_aliases(self) -> None:
+        """Names a plain assignment binds to (a part of) the service object - to a fixed point."""
+        grew = True
+        while grew:
+            grew = False
+            for node in ast.walk(self.function):
+                if (isinstance(node, ast.Assign) and len(node.targets) == 1
+                        and isinstance(node.targets[0], ast.Name)):
+                    name, value = node.targets[0].id, node.value
+                elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name) and node.value is not None:
+                    name, value = node.target.id, node.value
+                elif isinstance(node, ast.NamedExpr):
+                    name, value = node.target.id, node.value
+                else:
+                    continue
+                path = self.denotes(value)
+                if path is None:
+                    continue
+                if name not in self.aliases:
+                    self.aliases[name] = path
+                    grew = True
+                elif self.aliases[name] != path:
+                    self._refuse(node, f'{name!r} stands for two different parts of the service object')
+
+    # -- reading one node ---------------------------------------------------------------
+
+    def _refuse(self, node: Optional[ast.AST], why: str) -> None:
+        where = ast.unparse(node)[:90] if node is not None else '?'
+        message = f'{why}: `{where}`'
+        if message not in self.unfollowed:
+            self.unfollowed.append(message)
+
+    def _read(self, node: ast.AST, found: Set[str], inner: Set[str]) -> None:
+        # 1. the operations: every attribute path, and every getattr / hasattr by a literal name
+        if isinstance(node, ast.Attribute):
+            path = self.denotes(node)
+            if path:
+                found.add(path)
+                below = self.denotes(node.value) if isinstance(node.value, ast.Attribute) else None
+                if below:
+                    inner.add(below)
+        named = _named_getattr(node)
+        if named:
+            base = self.denotes(named[1])
+            if base is not None:
+                found.add(self._join(base, named[2]))
+        # 2. the object itself, wherever it stands
+        if self.denotes(node) == '':
+            stored = isinstance(node, (ast.Name, ast.Attribute)) and not isinstance(node.ctx, ast.Load)
+            if stored and isinstance(node, ast.Name):
+                pass                                        # an alias being bound: read where it is used
+            elif stored:
+                self._refuse(self._parent.get(node, node), 'the slot that holds the service object is written')
+            elif not self._can_be_followed(node, found):
+                self._refuse(self._parent.get(node, node),
+                             'the service object is used in a way the scan cannot follow')
+        # 3. `self`, as anything but `self.<name>`
+        if self._is_self(node) and isinstance(node.ctx, ast.Load):                  # type: ignore[attr-defined]
+            parent = self._parent.get(node)
+            named_parent = _named_getattr(parent)
+            if isinstance(parent, ast.Attribute) and parent.value is node:
+                if parent.attr == self.root:
+                    pass
+                elif parent.attr in self.methods:
+                    self._follow_method(parent.attr, found)
+                else:
+                    self._refuse(parent, 'neither the service object nor a method of the API class')
+            elif not (named_parent and named_parent[1] is node and named_parent[2] == self.root):
+                self._refuse(parent, '`self` is used as a value, so what is done to it cannot be followed')
+
+    def _can_be_followed(self, node: ast.AST, found: Set[str]) -> bool:
+        """``node`` is the service object itself: is what happens to it here something the scan reads?"""
+        parent = self._parent.get(node)
+        if isinstance(parent, ast.Attribute) and parent.value is node:
+            return True                                     # the base of an attribute path: an operation
+        named = _named_getattr(parent)
+        if named and named[1] is node:
+            return True                                     # getattr(<it>, 'name'): an operation
+        if (isinstance(parent, ast.Assign) and parent.value is node and len(parent.targets) == 1
+                and isinstance(parent.targets[0], ast.Name)):
+            return True                                     # a plain alias, bound in _bind_aliases
+        if isinstance(parent, ast.AnnAssign) and parent.value is node and isinstance(parent.target, ast.Name):
+            return True
+        if isinstance(parent, ast.NamedExpr) and parent.value is node:
+            return True                                     # the walrus is an alias, and is itself looked at
+        if isinstance(parent, ast.Compare) and all(isinstance(op, (ast.Is, ast.IsNot)) for op in parent.ops):
+            return True                                     # `is None` asks nothing of it
+        if isinstance(parent, ast.keyword):
+            parent = self._parent.get(parent)               # `helper(trader=<it>)`
+        if isinstance(parent, ast.Call):
+            return self._follow_helper(parent, node, found)
+        return False
+
+    def _follow_helper(self, call: ast.Call, argument: ast.AST, found: Set[str]) -> bool:
+        """The service object handed to one of the module's own functions: read that function too."""
+        if not (isinstance(call.func, ast.Name) and call.func.id in self.helpers):
+            return False
+        helper = self.helpers[call.func.id]
+        positional = [parameter.arg for parameter in helper.args.posonlyargs + helper.args.args]
+        if any(argument is given for given in call.args):
+            position = next(index for index, given in enumerate(call.args) if given is argument)
+            if position >= len(positional) or any(isinstance(given, ast.Starred) for given in call.args[:position]):
+                return False
+            parameter = positional[position]
+        else:
+            keyword = next((keyword for keyword in call.keywords if keyword.value is argument), None)
+            names = positional + [parameter.arg for parameter in helper.args.kwonlyargs]
+            if keyword is None or keyword.arg not in names:
+                return False
+            parameter = keyword.arg
+        if helper.name not in self._active and (helper.name, parameter) not in self._followed:
+            self._followed.add((helper.name, parameter))
+            self._merge(_Endpoint(helper, self.root, self.helpers, {}, {parameter: ''}, None,
+                                  self._active + (helper.name,)), f'{helper.name}()', found)
+        return True
+
+    def _follow_method(self, name: str, found: Set[str]) -> None:
+        """``self.<method>``: what that method does to the service object is done by this endpoint."""
+        if name in self._active or (name, 'self') in self._followed:
+            return
+        self._followed.add((name, 'self'))
+        method = self.methods[name]
+        decorators = {ast.unparse(decorator) for decorator in method.decorator_list}     # type: ignore[attr-defined]
+        parameters = method.args.posonlyargs + method.args.args                          # type: ignore[attr-defined]
+        unbound = bool(decorators & {'staticmethod', 'classmethod'}) or not parameters
+        self._merge(_Endpoint(method, self.root, self.helpers, self.methods, {},
+                              None if unbound else parameters[0].arg, self._active + (name,)),
+                    f'self.{name}()', found)
+
+    def _merge(self, inside: '_Endpoint', where: str, found: Set[str]) -> None:
+        found.update(inside.operations)
+        for message in inside.unfollowed:
+            if f'in {where}: {message}' not in self.unfollowed:
+                self.unfollowed.append(f'in {where}: {message}')
+
+    # -- what the tests ask -------------------------------------------------------------
 
     def writes(self) -> List[str]:
         """Assignments, setattr and delattr aimed at the service object or a part of it."""
@@ -330,7 +480,7 @@ class _Endpoint:
         for node in ast.walk(self.function):
             if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
                     and node.func.id in ('setattr', 'delattr') and node.args):
-                target = self._resolve(_chain(node.args[0]))
+                target = self.denotes(node.args[0])
                 if target is not None:
                     found.append(f'{node.func.id}({target or "<service>"}, ...)')
             targets: List[ast.AST] = []
@@ -342,29 +492,36 @@ class _Endpoint:
                 targets = list(node.targets)
             for target in targets:
                 base = target.value if isinstance(target, ast.Subscript) else target
-                if isinstance(base, ast.Attribute) and self._resolve(_chain(base)) is not None:
+                if isinstance(base, ast.Attribute) and self.denotes(base) is not None:
                     found.append(f'assignment to {ast.unparse(target)}')
         return found
 
     def calls_of(self, operation: str) -> List[ast.Call]:
         return [node for node in ast.walk(self.function)
-                if isinstance(node, ast.Call) and self._resolve(_chain(node.func)) == operation]
+                if isinstance(node, ast.Call) and self.denotes(node.func) == operation]
+
+
+def _is_endpoint(item: ast.AST) -> bool:
+    return isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
+        (isinstance(decorator, ast.Name) and decorator.id == 'rpcmethod')
+        or (isinstance(decorator, ast.Attribute) and decorator.attr == 'rpcmethod')
+        for decorator in item.decorator_list)
+
+
+def _class_in_source(api_class) -> Tuple[ast.Module, ast.ClassDef]:
+    tree = ast.parse(pathlib.Path(inspect.getsourcefile(api_class)).read_text())
+    found, = [node for node in ast.walk(tree) if isinstance(node, ast.ClassDef) and node.name == api_class.__name__]
+    return tree, found
 
 
 def _endpoints_in_source(api_class) -> Dict[str, _Endpoint]:
     root = SURFACE[api_class][1]
-    tree = ast.parse(pathlib.Path(inspect.getsourcefile(api_class)).read_text())
+    tree, class_node = _class_in_source(api_class)
     helpers = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
-    found = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ClassDef) and node.name == api_class.__name__:
-            for item in node.body:
-                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and any(
-                        (isinstance(d, ast.Name) and d.id == 'rpcmethod')
-                        or (isinstance(d, ast.Attribute) and d.attr == 'rpcmethod')
-                        for d in item.decorator_list):
-                    found[item.name] = _Endpoint(item, root, helpers)
-    return found
+    methods = {item.name: item for item in class_node.body
+               if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return {item.name: _Endpoint(item, root, helpers, methods)
+            for item in class_node.body if _is_endpoint(item)}
 
 
 _SOURCE = {api: _endpoints_in_source(api) for api in APIS}
@@ -385,6 +542,328 @@ def test_an_endpoint_performs_exactly_the_operations_of_its_row(api_class, name)
         f'{api_class.__name__}.{name} now touches {sorted(performed - declared)} '
         f'and no longer touches {sorted(declared - performed)} on the service object. '
         f'Check its class still holds, then update its row.')
+
+
+@pytest.mark.parametrize('api_class,name', ROWS, ids=_IDS)
+def test_an_endpoint_uses_the_service_object_only_in_ways_the_scan_can_follow(api_class, name):
+    """What the scan cannot read to the end, it does not pass: the row above is then the whole truth."""
+    unfollowed = _SOURCE[api_class][name].unfollowed
+    assert unfollowed == [], (
+        f'{api_class.__name__}.{name}: {unfollowed}. The operations of an endpoint are read from its '
+        f'source, and this use of the service object (or of `self`) hides what is done with it. Write '
+        f'`self.{SURFACE[api_class][1]}.<operation>` (or a plain alias of it) so the row can be checked.')
+
+
+# -- 2b. the scan, on every spelling of a door -------------------------------------------
+
+def _parsed(body: str, helpers: str = '', methods: str = '') -> _Endpoint:
+    """An endpoint with this body, in a class that may have other methods, in a module that may have helpers."""
+    source = helpers + 'class Api:\n' + ''.join(
+        f'    {line}\n' for line in methods.strip().splitlines()) + (
+        '    @rpcmethod\n    async def endpoint(self, contract=None, name=None):\n' + ''.join(
+            f'        {line}\n' for line in body.strip().splitlines()))
+    tree = ast.parse(source)
+    class_node, = [node for node in tree.body if isinstance(node, ast.ClassDef)]
+    module_helpers = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    class_methods = {item.name: item for item in class_node.body
+                     if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return _Endpoint(class_methods['endpoint'], 'trader', module_helpers, class_methods)
+
+
+# Ways of reaching `cancel_all` that the scan FOLLOWS: the door shows among the operations.
+_FOLLOWED = [
+    "self.trader.cancel_all()",
+    "if contract == 'never':\n    self.trader.cancel_all()",
+    # the three spellings that passed every test: an alias of the object, behind a condition or not ...
+    "service = self.trader\nservice.cancel_all()",
+    "service = self.trader\nif service.ib_account == 'DU_FLATTEN':\n    service.cancel_all()",
+    "service = self.trader\nif contract == 'open':\n    await service.cancel_all()",
+    # ... and the object taken from `self` by name
+    "getattr(self, 'trader').cancel_all()",
+    "if contract == 'open':\n    await getattr(self, 'trader').cancel_all()",
+    "getattr(getattr(self, 'trader'), 'cancel_all')()",
+    "getattr(self.trader, 'cancel_all')()",
+    "getattr(self.trader, 'cancel_all', None)()",
+    "first = self.trader\nsecond = first\nthird = second\nthird.cancel_all()",
+    "service: object = self.trader\nservice.cancel_all()",
+    "(service := self.trader).cancel_all()",
+    "if (service := self.trader) is not None:\n    service.cancel_all()",
+    "service = getattr(self, 'trader')\nservice.cancel_all()",
+    "cancel = self.trader.cancel_all\ncancel()",
+    "door = getattr(self.trader, 'cancel_all', None)\ndoor()",
+    "await asyncio.to_thread(self.trader.cancel_all)",
+    "service = self.trader\nawait asyncio.to_thread(service.cancel_all)",
+    "return [self.trader.cancel_all() for _ in range(1)]",
+    "def later():\n    return self.trader.cancel_all()\nreturn later()",
+    "handler = lambda: self.trader.cancel_all()\nreturn handler()",
+]
+
+# Ways the scan cannot follow, and therefore REFUSES - whether or not a door is behind them.
+_REFUSED = [
+    "me = self\nme.trader.cancel_all()",
+    "vars(self)['trader'].cancel_all()",
+    "self.__dict__['trader'].cancel_all()",
+    "self.__getattribute__('trader').cancel_all()",
+    "getattr(self, name).cancel_all()",
+    "getattr(self, 'tra' + 'der').cancel_all()",
+    "getattr(self.trader, name)()",
+    "getattr(self.trader, 'cancel' + '_all')()",
+    "[self.trader][0].cancel_all()",
+    "(self.trader,)[0].cancel_all()",
+    "service, _ = self.trader, None\nservice.cancel_all()",
+    "for service in (self.trader,):\n    service.cancel_all()",
+    "with contextlib.nullcontext(self.trader) as service:\n    service.cancel_all()",
+    "(lambda service: service.cancel_all())(self.trader)",
+    "(lambda me: me.trader.cancel_all())(self)",
+    "service = self.trader if contract else None\nservice.cancel_all()",
+    "service = self.trader or None\nservice.cancel_all()",
+    "service = contract or self.trader\nservice.cancel_all()",
+    "holder = {'service': self.trader}\nholder['service'].cancel_all()",
+    "import operator\noperator.attrgetter('trader')(self).cancel_all()",
+    "import operator\noperator.attrgetter('trader.cancel_all')(self)()",
+    "import operator\noperator.methodcaller('cancel_all')(self.trader)",
+    "import functools\nfunctools.partial(getattr, self.trader)('cancel_all')()",
+    "type(self.trader).cancel_all(self.trader)",
+    "type(self)._other(self)",
+    "def go():\n    return self.trader\ngo().cancel_all()",
+    "def go(service=self.trader):\n    service.cancel_all()\ngo()",
+    "return self.trader",
+    "print(self.trader)",
+    "somewhere_else(self.trader)",
+    "somewhere_else(self)",
+    "self.other.cancel_all()",
+    "self.other_api.trader.cancel_all()",
+    "service = self.trader\nservice = self.trader.book",
+    "del self.trader",
+]
+
+
+@pytest.mark.parametrize('body', _FOLLOWED)
+def test_a_door_reached_by_a_spelling_the_scan_follows_is_among_the_operations(body):
+    """Guard the guard: written into any endpoint, each of these fails that endpoint's row."""
+    endpoint = _parsed(body)
+    assert 'cancel_all' in endpoint.operations, (body, sorted(endpoint.operations))
+    assert endpoint.unfollowed == [], (body, endpoint.unfollowed)
+
+
+@pytest.mark.parametrize('body', _REFUSED)
+def test_a_use_of_the_service_object_the_scan_cannot_follow_is_refused(body):
+    """Guard the guard: written into any endpoint, each of these fails that endpoint outright."""
+    endpoint = _parsed(body)
+    assert endpoint.unfollowed != [], (body, sorted(endpoint.operations))
+
+
+def test_the_service_object_handed_to_a_helper_or_to_another_method_is_followed_there():
+    helpers = ('def _through(trader, contract):\n    return trader.cancel_all()\n\n'
+               'def _aliased(contract, service=None):\n    other = service\n    return other.cancel_all()\n\n'
+               'def _passed_on(trader):\n    return _through(trader, None)\n\n'
+               'def _lost(trader):\n    return somewhere_else(trader)\n\n'
+               'def _innocent(trader, contract):\n    return trader.routable_contract(contract)\n\n')
+    methods = ('def _plain(self):\n    return self.trader.cancel_all()\n'
+               'def _indirect(self):\n    return self._plain()\n'
+               'def _hides(self):\n    return [self.trader]\n'
+               '@staticmethod\ndef _static():\n    return 1\n'
+               '@property\ndef service(self):\n    return self.trader\n')
+    for body in ('_through(self.trader, contract)', '_through(contract=contract, trader=self.trader)',
+                 '_aliased(contract, self.trader)', '_aliased(contract, service=self.trader)',
+                 '_passed_on(self.trader)', 'service = self.trader\n_passed_on(service)',
+                 'self._plain()', 'self._indirect()', 'method = self._plain\nmethod()'):
+        endpoint = _parsed(body, helpers, methods)
+        assert 'cancel_all' in endpoint.operations and endpoint.unfollowed == [], (body, endpoint.unfollowed)
+    for body in ('_lost(self.trader)', 'self._hides()', 'self.service.cancel_all()',
+                 '_through(*[self.trader, contract])', '_through(self.trader, contract, self.trader)',
+                 '_through(nobody=self.trader)', 'self._static(self.trader)'):
+        endpoint = _parsed(body, helpers, methods)
+        assert endpoint.unfollowed != [], (body, sorted(endpoint.operations))
+    for body in ('_innocent(self.trader, contract)', 'self._static()'):
+        endpoint = _parsed(body, helpers, methods)
+        assert 'cancel_all' not in endpoint.operations and endpoint.unfollowed == [], body
+    assert _parsed('_innocent(self.trader, contract)', helpers, methods).operations == {'routable_contract'}
+
+
+# -- 2c. nothing reaches the endpoints from the side ----------------------------------------
+# The scan reads what an endpoint does with `self`. It is the whole truth only if `self` is the
+# only way to the service object, so the rest of each API module is pinned as well: the class
+# holds its constructor, its endpoints and the helpers listed here; the constructor stores the
+# object it is given and nothing else; an endpoint is decorated as an endpoint and not wrapped;
+# and the functions of the module name nothing from outside but the names listed below.
+
+_OTHER_METHODS: Dict[type, FrozenSet[str]] = {
+    TraderServiceApi: frozenset({'_placement_deadline_s'}),     # a static read of a constant
+    StrategyServiceApi: frozenset(),
+    DataServiceApi: frozenset(),
+}
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_an_api_class_holds_its_constructor_its_endpoints_and_nothing_else(api_class):
+    """No ``__getattr__``, no property that stands in for the service object, no class attribute."""
+    root = SURFACE[api_class][1]
+    _, class_node = _class_in_source(api_class)
+    assert [ast.unparse(base) for base in class_node.bases] == ['RPCHandler'] and not class_node.keywords
+    unexpected = []
+    for item in class_node.body:
+        if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant):
+            continue                                            # a docstring or a comment in a string
+        if not isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            unexpected.append(ast.unparse(item)[:80])
+        elif item.name == '__init__':
+            parameters = [parameter.arg for parameter in item.args.args]
+            assert len(parameters) == 2 and not item.decorator_list, 'the constructor takes the service object'
+            statement, = item.body
+            assert isinstance(statement, (ast.Assign, ast.AnnAssign)), ast.unparse(statement)
+            target = statement.targets[0] if isinstance(statement, ast.Assign) else statement.target
+            assert ast.unparse(target) == f'self.{root}', ast.unparse(statement)
+            assert isinstance(statement.value, ast.Name) and statement.value.id == parameters[1], (
+                'the constructor stores the object it is given - not a wrapper around it')
+        elif _is_endpoint(item):
+            assert len(item.decorator_list) == 1, (
+                f'{item.name}: an endpoint wrapped by another decorator runs code this file does not read')
+        elif item.name not in _OTHER_METHODS[api_class]:
+            unexpected.append(f'def {item.name}')
+    assert unexpected == [], (
+        f'{api_class.__name__} holds {unexpected}: classify it (an endpoint is decorated @rpcmethod; '
+        f'any other method goes into _OTHER_METHODS and is read with the endpoints that call it)')
+    assert {item.name for item in class_node.body if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))} \
+        >= _OTHER_METHODS[api_class]
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_an_api_module_runs_nothing_at_import_but_its_imports_and_its_logger(api_class):
+    """Nothing re-wraps an endpoint once the class is built, and nothing is kept at module level."""
+    tree, class_node = _class_in_source(api_class)
+    other = []
+    for statement in tree.body:
+        if isinstance(statement, (ast.Import, ast.ImportFrom, ast.FunctionDef)) or statement is class_node:
+            continue
+        if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Constant):
+            continue                                            # the module's docstring
+        if ast.unparse(statement).startswith('logging = setup_logging(module_name='):
+            continue
+        other.append(ast.unparse(statement)[:80])
+    assert other == [], (
+        f'{pathlib.Path(inspect.getsourcefile(api_class)).name} runs {other} when it is imported: code '
+        f'outside the functions of the module is not read by this file')
+
+
+# Builtins that hand back an object nobody named, or run text: `locals()['self']`, `super()`.
+_REACHES_WITHOUT_NAMING = frozenset({'locals', 'globals', 'vars', 'eval', 'exec', 'compile', '__import__',
+                                     'super', 'dir', 'open', 'input', 'breakpoint'})
+# Attributes that lead from a function, a frame or a bound method back to its objects.
+_REFLECTION = frozenset({'f_locals', 'f_globals', 'f_back', 'cr_frame', 'gi_frame', 'ag_frame', 'tb_frame',
+                         '__self__', '__closure__', '__globals__', '__wrapped__', '__func__', '__subclasses__'})
+
+# What the functions of each API module may name beyond their own arguments, locals and the builtins.
+_NAMES_FROM_THE_MODULE: Dict[type, FrozenSet[str]] = {
+    TraderServiceApi: frozenset({
+        'SuccessFail', 'Trade', 'Optional',                         # what is returned, and a type in a cast
+        'asyncio', 'math', 'dt', 'logging', 'num', 'ops',           # plumbing: no reference to any service
+        'Observer', 'Disposable', 'DisposableBase',                 # the observer place_order_simple waits on
+        '_routed', 'Contract', 'is_inventory_listing_route',        # the routing helper and what it reads
+    }),
+    StrategyServiceApi: frozenset({'SuccessFail', 'StrategyConfig', 'StrategyState', 'asyncio'}),
+    DataServiceApi: frozenset(),
+}
+# What they import inside a function body.
+_IMPORTED_INSIDE: Dict[type, FrozenSet[str]] = {
+    TraderServiceApi: frozenset({
+        'dataclasses.asdict',
+        'trader.data.proposal_store.ProposalStore',                 # the approved row, read by its id
+        'trader.trading.proposal_authorization',                    # the pure match
+        'trader.data.proposal_expiry.is_expired', 'trader.data.proposal_expiry.describe_ttl',
+        'trader.trading.risk_gate.coerce_limit',                    # validation of a limit value
+        'trader.trading.executioner.describe_displaced',            # wording for a result
+        'trader.trading.executioner.TradeExecutioner',              # for one static constant, in _placement_deadline_s
+        'trader.trading.trading_runtime.Action',                    # an enum
+    }),
+    StrategyServiceApi: frozenset(),
+    DataServiceApi: frozenset(),
+}
+
+
+def _from_outside(function: ast.AST) -> Tuple[Set[str], Set[str], Set[str]]:
+    """(names a function body reads without binding them, what it imports itself, reflection attributes)."""
+    bound: Set[str] = set()
+    read: Set[str] = set()
+    imported: Set[str] = set()
+    reflection: Set[str] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.arg):
+            bound.add(node.arg)
+    for statement in function.body:                                                 # type: ignore[attr-defined]
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Name):
+                (read if isinstance(node.ctx, ast.Load) else bound).add(node.id)
+            elif isinstance(node, (ast.Import, ast.ImportFrom)):
+                module = node.module if isinstance(node, ast.ImportFrom) else None
+                for alias in node.names:
+                    bound.add((alias.asname or alias.name).split('.')[0])
+                    imported.add(f'{module}.{alias.name}' if module else alias.name)
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                bound.add(node.name)
+            elif isinstance(node, ast.ExceptHandler) and node.name:
+                bound.add(node.name)
+            elif isinstance(node, ast.Attribute) and node.attr in _REFLECTION:
+                reflection.add(node.attr)
+            elif isinstance(node, ast.Global):
+                # a module-level name is how a reference outlives the request that took it
+                reflection.update(f'global {name}' for name in node.names)
+    return read - bound, imported, reflection
+
+
+def _functions_of(api_class) -> List[ast.AST]:
+    """Every function of the API module that runs for a request: the endpoints, the other
+    methods of the class and the module's helpers (the constructor is pinned above)."""
+    tree, class_node = _class_in_source(api_class)
+    return [node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))] + [
+        item for item in class_node.body
+        if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name != '__init__']
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_the_functions_of_an_api_module_name_nothing_from_outside_but_what_is_listed(api_class):
+    """A new name is a new way in or out - the trading runtime's module, a container that hands
+    out the live Trader, ``locals()``: it is looked at, then listed."""
+    import builtins
+    named: Set[str] = set()
+    imported: Set[str] = set()
+    for function in _functions_of(api_class):
+        free, inside, reflection = _from_outside(function)
+        assert not (free & _REACHES_WITHOUT_NAMING), (function.name, sorted(free & _REACHES_WITHOUT_NAMING))
+        assert not reflection, (function.name, sorted(reflection))
+        named |= {name for name in free if not hasattr(builtins, name)}
+        imported |= inside
+    assert named == _NAMES_FROM_THE_MODULE[api_class], (
+        f'{api_class.__name__}: now names {sorted(named - _NAMES_FROM_THE_MODULE[api_class])} and no longer '
+        f'{sorted(_NAMES_FROM_THE_MODULE[api_class] - named)}. A name from outside an endpoint is a way to reach '
+        f'something other than `self.{SURFACE[api_class][1]}`: check what it is, then list it.')
+    assert imported == _IMPORTED_INSIDE[api_class], (
+        f'{api_class.__name__}: now imports {sorted(imported - _IMPORTED_INSIDE[api_class])} and no longer '
+        f'{sorted(_IMPORTED_INSIDE[api_class] - imported)} inside a function.')
+
+
+@pytest.mark.parametrize('body,what', [
+    ("locals()['self'].trader.cancel_all()", 'locals'),
+    ("vars()['self'].trader.cancel_all()", 'vars'),
+    ("eval('self.trader.cancel_all()')", 'eval'),
+    ("exec('self.trader.cancel_all()')", 'exec'),
+    ("super().__getattribute__('trader').cancel_all()", 'super'),
+    ("globals()['runtime'].Trader.cancel_all(None)", 'globals'),
+    ("__import__('gc').get_objects()", '__import__'),
+    ("runtime.Trader.cancel_all(None)", 'runtime'),
+    ("Container().resolve(Trader).cancel_all()", 'Container'),
+    ("import gc\nreturn gc.get_referrers(contract)", 'gc'),
+    ("from trader.container import Container\nreturn Container()", 'trader.container.Container'),
+    ("return asyncio.current_task().get_coro().cr_frame.f_locals['self'].trader", 'cr_frame'),
+    ("return contract.method.__self__", '__self__'),
+    ("global _KEPT\n_KEPT = self.trader\nreturn None", 'global _KEPT'),
+])
+def test_a_name_that_leads_to_the_service_object_from_the_side_is_seen(body, what):
+    """Guard the guard for the test above: none of these names `self.trader`, and each is caught."""
+    free, imported, reflection = _from_outside(_parsed(body).function)
+    assert what in (free | imported | reflection), (body, free, imported, reflection)
+    allowed = _NAMES_FROM_THE_MODULE[TraderServiceApi] | _IMPORTED_INSIDE[TraderServiceApi]
+    assert what not in allowed
 
 
 # ----------------------------------------------------------------------------- 3. the classes
@@ -563,8 +1042,9 @@ _TARGETS = st.one_of(
     st.floats(min_value=-400.0, max_value=400.0, allow_nan=False),
     st.sampled_from([0.0, 10.0, -10.0, 60.0, -60.0, 100.0, -100.0, 250.0, -250.0, 1e9, -1e9,
                      float('nan'), float('inf'), float('-inf')]))
-# Weighted towards what a real caller sends, so a good share of the calls are
-# ACCEPTED and the property is about orders that were placed, not only refusals.
+# Anything a peer can send. About one such call in nine is accepted (Hypothesis statistics, 400
+# examples: 11.5% sent an order); the well-formed reductions are generated apart, below, so that
+# the property is about orders that were placed and not only about refusals.
 _SIDES = st.sampled_from(['SELL', 'SELL', 'SELL', 'BUY', 'BUY', 'BUY', 'buy', 'sell', 'SHORT', ''])
 _PROTECTIVE = st.one_of(
     st.fixed_dictionaries(dict(order_type=st.just('STP'), aux_price=st.sampled_from([8.0, 12.0]))),
@@ -608,17 +1088,56 @@ def test_the_generated_calls_cover_every_reduce_only_endpoint():
     assert generated == {name for name, (kind, _) in TRADER_ENDPOINTS.items() if kind == REDUCE_ONLY}
 
 
-@given(held=st.sampled_from([0.0, 100.0, 100.0, -100.0, -100.0, 37.0, -37.0]), call=_CALLS)
+@st.composite
+def _a_reduction_of(draw, held: float):
+    """A well-formed reduction of a position of ``held``: (endpoint, arguments, what must reach the broker)."""
+    size = abs(held)
+    reducing = 'SELL' if held > 0 else 'BUY'
+    part = draw(st.sampled_from([1.0, 10.0, size // 2, size - 1.0, size]))
+    endpoint = draw(st.sampled_from(['place_standalone_order', 'resize_position', 'emergency_close_position']))
+    if endpoint == 'place_standalone_order':
+        protective = draw(st.sampled_from([
+            dict(order_type='STP', aux_price=8.0 if held > 0 else 12.0),       # a stop on the losing side
+            dict(order_type='LMT', limit_price=11.0 if held > 0 else 9.0),     # a target on the winning side
+            dict(order_type='TRAIL', trailing_percent=2.0)]))
+        return endpoint, dict(action=reducing, quantity=part, tif='GTC', **protective), (reducing, part)
+    if endpoint == 'resize_position':
+        remaining = draw(st.sampled_from([1.0, 10.0, size // 2, size - 1.0]))   # smaller, on the same side
+        return endpoint, dict(target_quantity=math.copysign(remaining, held)), (reducing, size - remaining)
+    asked = draw(st.sampled_from([1.0, part, size, size + 1.0, 1e9]))           # more than is held is clamped to it
+    return (endpoint, dict(con_id=100, quantity=asked, strategy_name='orb_audit', client_intent_id='e-1'),
+            (reducing, min(asked, size)))
+
+
+@st.composite
+def _books_and_calls(draw):
+    """(position, endpoint, arguments, what must be sent - or None where any reduction or nothing is right)."""
+    held = draw(st.sampled_from([0.0, 100.0, 100.0, -100.0, -100.0, 37.0, -37.0]))
+    if held and draw(st.booleans()):
+        endpoint, arguments, expected = draw(_a_reduction_of(held))
+        return held, endpoint, arguments, expected
+    endpoint, arguments = draw(_CALLS)
+    return held, endpoint, arguments, None
+
+
+@given(case=_books_and_calls())
 @settings(max_examples=400, deadline=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
-def test_no_reduce_only_endpoint_can_add_exposure(held, call):
+def test_no_reduce_only_endpoint_can_add_exposure(case):
     """For ALL positions (flat, long, short) and ALL arguments.
 
     Whatever a reduce-only endpoint is sent, what reaches the broker reduces
     the position: nothing on a flat account, nothing on the side that adds,
     and never more than is held.
+
+    Two kinds of call, in about equal number on a held position. Anything a
+    peer can send - mostly malformed, mostly refused: what is sent, if
+    anything, reduces. And well-formed reductions - a stop, a target, a
+    trail, a trim, an emergency close: each MUST go out, for exactly what it
+    asks (an emergency close for more than is held, for what is held), so
+    the property is not satisfied by an endpoint that sends nothing.
     """
-    name, arguments = call
+    held, name, arguments, expected = case
     with tempfile.TemporaryDirectory(prefix='wp04-surface-') as directory:
         trader = _coordinated_trader(pathlib.Path(directory), held=held)
         trader.require_proposal_approval = True
@@ -638,12 +1157,15 @@ def test_no_reduce_only_endpoint_can_add_exposure(held, call):
             asyncio.run(run())
             sent = [(trade.order.action, float(trade.order.totalQuantity)) for trade in trader.placed]
             event(f'{name}: ' + ('sent an order' if sent else 'sent nothing'))
+            event('a well-formed reduction' if expected is not None else 'anything a peer can send')
             if held == 0:
                 assert sent == [], (name, arguments, sent)
             reducing = 'SELL' if held > 0 else 'BUY'
             assert all(action == reducing for action, _ in sent), (held, name, arguments, sent)
             assert all(math.isfinite(quantity) and quantity > 0 for _, quantity in sent), sent
             assert sum(quantity for _, quantity in sent) <= abs(held) + 1e-9, (held, name, arguments, sent)
+            if expected is not None:
+                assert sent == [expected], (held, name, arguments, sent)
         finally:
             _close(trader)
 
@@ -779,10 +1301,12 @@ class _Flow:
         """``node`` is the service object, a part of it, or a value obtained from one."""
         if node is None:
             return False
+        if self.endpoint.denotes(node) is not None:     # the object or a part of it, by any followed spelling
+            return True
         if isinstance(node, ast.Name):
-            return node.id in self.names or self.endpoint._resolve([node.id]) is not None
+            return node.id in self.names
         if isinstance(node, ast.Attribute):
-            return self.endpoint._resolve(_chain(node)) is not None or self.from_the_service(node.value)
+            return self.from_the_service(node.value)
         if isinstance(node, (ast.Subscript, ast.Await, ast.Starred)):
             return self.from_the_service(node.value)
         if isinstance(node, ast.NamedExpr):
