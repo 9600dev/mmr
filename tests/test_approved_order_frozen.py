@@ -181,6 +181,20 @@ def test_construction_without_the_mint_key_is_refused():
         assert str(refused.value) == MINT_ONLY
 
 
+def test_a_token_built_with_nothing_but_its_payload_is_the_gated_kind():
+    """The constructor's own defaults (mint always states them): NOT an exit,
+    an empty record, no exit reason — i.e. the kind the sink refuses unless it
+    carries passing evidence. A default of ``is_exit=True`` would turn every
+    omission into an ungated order."""
+    order = new_limit_order('BUY', 7, 9.5)
+    token = ApprovedOrder(approved_order._MINT_KEY, contract=_stock(), order=order)
+    assert token.is_exit is False
+    assert token.checks == {}
+    assert token.exit_reason is None
+    assert token.order is order and token.contract.conId == 100
+    assert repr(token) == 'ApprovedOrder(BUY 7 AUDIT, open)'
+
+
 def test_the_key_is_positional_only_and_the_payload_keyword_only():
     order = new_limit_order('BUY', 7, 9.5)
     with pytest.raises(TypeError):
