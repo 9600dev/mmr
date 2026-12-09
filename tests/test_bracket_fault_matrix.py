@@ -35,7 +35,7 @@ are stated here as the correct behaviour and marked xfail(strict).
 """
 import pytest
 
-from staged_broker import audit, staged_stack
+from staged_broker import audit, other, staged_stack
 
 OWNER = 'orb_audit'
 QUANTITY = 23
@@ -164,15 +164,21 @@ async def test_what_a_failed_leg_leaves_behind(tmp_path, exit_type, leg, kind, s
             entry_id = sent_ids[0]
             assert entry_id not in at_exchange or set(sent_ids) <= set(at_exchange)
 
-        # 2. In EVERY cell and at EVERY instant: an entry at the exchange has all of its legs
-        #    at the exchange with it.
-        if sent_ids:
-            entry_id, leg_ids = sent_ids[0], set(sent_ids[1:])
+        # 2. At EVERY instant: an entry at the exchange has all of its legs at the exchange
+        #    with it - counted against the legs the SHAPE has, not the ones that happened to
+        #    be sent, so that a cell in which a leg was refused or lost still asks the question
+        #    (nothing else is at the exchange in this test). This is about what MMR SENDS and in
+        #    which order. The one thing it cannot be asked of is a leg the BROKER ends after the
+        #    group has arrived: for a moment the entry is there without it whatever MMR does
+        #    next, and what MMR must then do is asserted above (1. and the last branch).
+        broker_ended_a_leg = kind == 'rejected' and position > 0
+        if sent_ids and not broker_ended_a_leg:
+            entry_id = sent_ids[0]
             for event, order_id, working_then, _staged_then in broker.timeline:
-                if entry_id in working_then and len(sent_ids) == len(legs):
-                    assert leg_ids <= working_then, (
-                        f'after {event} of order {order_id} the entry was at the exchange without '
-                        f'{sorted(leg_ids - working_then)}')
+                if entry_id in working_then:
+                    assert len(working_then - {entry_id}) == len(legs) - 1, (
+                        f'after {event} of order {order_id} the entry was at the exchange with '
+                        f'{len(working_then - {entry_id})} of its {len(legs) - 1} legs')
 
         # 3. A reply that is not UNKNOWN, or that says "rolled back", leaves nothing behind.
         if 'UNKNOWN' not in error or 'rolled back' in error:
@@ -182,6 +188,34 @@ async def test_what_a_failed_leg_leaves_behind(tmp_path, exit_type, leg, kind, s
         #    "nothing was sent" is said only when none was.
         assert (row['status'] == 'UNKNOWN') == bool(reserved)
         assert bool(getattr(result, 'not_submitted', False)) == (not reserved)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exit_type', ['BRACKET', 'STOP_LOSS', 'TRAILING_STOP'])
+async def test_a_rollback_cancels_what_this_placement_staged_and_no_other_order(tmp_path, exit_type):
+    """The matrix above has nothing else at the broker. Here 100 shares are already held
+    under a stop and another instrument has a working stop of its own, and a protected add
+    to the position fails at its transmitting leg. The rollback cancels what THIS placement
+    staged; the two standing stops are not its to touch."""
+    buy, _sell, legs = SHAPES[exit_type]
+    stack = staged_stack(tmp_path, held=100, other_held=50, gate=True)
+    broker = stack.broker
+    try:
+        held_stop = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25, order_ref=OWNER)
+        elsewhere = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', aux_price=15.5, order_ref=OWNER)
+        assert held_stop.is_success() and elsewhere.is_success()
+        standing = [held_stop.obj.order.orderId, elsewhere.obj.order.orderId]
+        broker.no_order_id(nth=len(legs))                  # the transmitting leg is refused
+
+        result = await stack.api.place_expressive_order(
+            audit(), 'BUY', QUANTITY, dict(buy), algo_name=OWNER, client_intent_id='add')
+
+        assert not result.is_success() and 'rolled back' in str(result.error)
+        staged_by_it = [s.order_id for s in broker.sent[2:]]
+        assert len(staged_by_it) == len(legs) - 1 and broker.cancels == list(reversed(staged_by_it))
+        assert [s.order_id for s in broker.working()] == standing and broker.staged() == []
     finally:
         stack.close()
 

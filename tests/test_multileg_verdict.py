@@ -29,7 +29,7 @@ import asyncio
 import pytest
 from ib_async import OrderStatus
 
-from staged_broker import audit, staged_stack
+from staged_broker import audit, other, staged_stack
 
 OWNER = 'orb_audit'
 BRACKET = {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'BRACKET',
@@ -76,6 +76,33 @@ async def test_a_rejected_entry_leaves_none_of_its_legs_working(tmp_path, spec, 
         assert broker.working() == [] and broker.staged() == []
         assert [broker.status(s.order_id) for s in broker.sent] == [status] + ['Cancelled'] * (len(broker.sent) - 1)
         assert stack.journal('rejected')['status'] == 'UNKNOWN'
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('spec', [BRACKET, STOP, TRAIL], ids=['bracket', 'stop-loss', 'trailing'])
+async def test_a_rejected_entry_takes_down_its_own_group_and_no_other_order(tmp_path, spec):
+    """100 shares are already held under a stop, and another instrument has a working stop
+    of its own. An add to the position - a new protected entry - is rejected by the broker.
+    What MMR cancels is the group of THAT placement: the stop that protects the shares
+    already held, and the other instrument's order, are not its to touch."""
+    stack = staged_stack(tmp_path, held=100, other_held=50, gate=True)
+    broker = stack.broker
+    try:
+        held_stop = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=8.25, order_ref=OWNER)
+        elsewhere = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP', aux_price=15.5, order_ref=OWNER)
+        assert held_stop.is_success() and elsewhere.is_success()
+        standing = [held_stop.obj.order.orderId, elsewhere.obj.order.orderId]
+        broker.on_exchange(_entry, broker.reject(end_children=False))
+
+        result = await stack.api.place_expressive_order(
+            audit(), 'BUY', 23, dict(spec), algo_name=OWNER, client_intent_id='add')
+
+        assert not result.is_success() and 'rejected by IB' in str(result.error)
+        group = [s.order_id for s in broker.sent[2:]]
+        assert len(group) >= 2 and sorted(broker.cancels) == sorted(group)
+        assert [s.order_id for s in broker.working()] == standing and broker.staged() == []
     finally:
         stack.close()
 

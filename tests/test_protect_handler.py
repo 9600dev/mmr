@@ -30,21 +30,28 @@ from trader.data.data_access import PortfolioSummary
 from ib_async import Stock
 
 
+AVERAGE_COST = {'AUDIT': 7.5, 'OTHER': 26.0}      # what was paid; never what a trigger is judged against
+
+
 class Command:
     """The stack, an SDK wired to it, and what the last command printed."""
 
     def __init__(self, stack, capsys, marks):
         self.stack, self.broker, self.capsys = stack, stack.broker, capsys
         self.rpc_calls = []
+        self.sdk_calls = []
         client = _make_mock_rpc()
         rpc = client.rpc.return_value
         # The portfolio as IB reports it: a US stock carries its LISTING exchange as the
-        # route and no primaryExchange (ib_async 3). Marks are what the handler judges against.
+        # route and no primaryExchange (ib_async 3). Marks are what the handler judges against;
+        # the average costs are deliberately somewhere else (the long was bought at 7.50 and
+        # is marked 10.00, the short was sold at 26.00 and is marked 20.00), so that a trigger
+        # judged against what was PAID gets another answer than one judged against the market.
         rpc.get_portfolio_summary.side_effect = lambda: [
             PortfolioSummary(Stock('AUDIT', 'NYSE', 'USD', conId=audit().conId), self.broker.held(audit()),
-                             marks.get('AUDIT'), 0.0, 10.0, 0.0, 0.0, ACCOUNT, 0.0),
+                             marks.get('AUDIT'), 0.0, AVERAGE_COST['AUDIT'], 0.0, 0.0, ACCOUNT, 0.0),
             PortfolioSummary(Stock('OTHER', 'NASDAQ', 'USD', conId=other().conId), self.broker.held(other()),
-                             marks.get('OTHER'), 0.0, 20.0, 0.0, 0.0, ACCOUNT, 0.0)]
+                             marks.get('OTHER'), 0.0, AVERAGE_COST['OTHER'], 0.0, 0.0, ACCOUNT, 0.0)]
 
         def place_standalone_order(**kwargs):
             self.rpc_calls.append(kwargs)
@@ -52,6 +59,13 @@ class Command:
 
         rpc.place_standalone_order.side_effect = place_standalone_order
         self.sdk = _make_mmr_with_mock(client)
+        place_protective_order = self.sdk.place_protective_order
+
+        def handed_to_the_sdk(**kwargs):                            # the real method, with a record of the call
+            self.sdk_calls.append(kwargs)
+            return place_protective_order(**kwargs)
+
+        self.sdk.place_protective_order = handed_to_the_sdk
 
     def protect(self, *argv):
         """Run `mmr --json protect <argv>`; return the JSON document it printed."""
@@ -140,6 +154,12 @@ def test_the_broker_holds_the_protection_that_was_asked_for(command, argv, expec
     # routed through SMART on the position's own conId, whatever shape the portfolio row had
     (call,) = command.rpc_calls
     assert call['contract'].conId == expected[-1]
+    # ... and the handler NAMED that listing to the SDK. The SDK's contract cache is keyed by
+    # ticker; the conId is what ties the order to the row whose size and mark the handler
+    # read. With one position per ticker a handler that passed no conId places the same order
+    # (two positions sharing a ticker are register gap G54 / BUG-33).
+    (handed,) = command.sdk_calls
+    assert handed['con_id'] == expected[-1] and handed['symbol'] == expected[0]
     assert cli._exit_code == 0
 
 
@@ -193,4 +213,21 @@ def test_a_second_protect_reports_the_stop_it_replaced(command):
     assert len(second['replaced']) == 1
     assert 'cancelled working STP SELL 100 AUDIT stop 8.25' in second['replaced'][0]
     assert f"(order {first['order_id']})" in second['replaced'][0]
+    assert command.at_the_broker() == [('AUDIT', 'TRAIL', 'SELL', 100.0, None, None, 5.5, 'GTC', 100)]
+
+
+def test_a_protect_that_replaces_a_stop_and_a_take_profit_reports_both(command):
+    """A stop for 60 and a take-profit for 40 fit in the position together; a trailing stop
+    for the whole of it cancels both, and `replaced` has a line for each - by order id, with
+    that order's own type, size and price."""
+    stop = command.protect('AUDIT', '--stop', '8.25', '--quantity', '60')
+    target = command.protect('AUDIT', '--take-profit', '12.5', '--quantity', '40')
+    assert stop['success'] and target['success'] and target['replaced'] == []
+    trail = command.protect('AUDIT', '--trail', '5.5')
+    assert trail['success'] is True, trail
+    assert len(trail['replaced']) == 2
+    (stop_line,) = [line for line in trail['replaced'] if f"(order {stop['order_id']})" in line]
+    (target_line,) = [line for line in trail['replaced'] if f"(order {target['order_id']})" in line]
+    assert 'cancelled working STP SELL 60 AUDIT stop 8.25' in stop_line
+    assert 'cancelled working LMT SELL 40 AUDIT limit 12.5' in target_line
     assert command.at_the_broker() == [('AUDIT', 'TRAIL', 'SELL', 100.0, None, None, 5.5, 'GTC', 100)]

@@ -179,7 +179,7 @@ async def test_a_position_that_cannot_be_read_protects_nothing(tmp_path):
 _FAULTS = ['none'] * 6 + [
     'position unreadable', 'position flat', 'wrong side', 'lowercase side', 'no such side',
     'a hair too large', 'one percent too large', 'twice the position', 'zero size', 'negative size',
-    'NaN size', 'infinite size', 'unsupported type', 'lowercase type', 'no price']
+    'NaN size', 'infinite size', 'unsupported type', 'lowercase type', 'no price', 'price in another field']
 
 
 @st.composite
@@ -202,6 +202,8 @@ def _standalone_request(draw):
                   'lowercase type': 'stp'}.get(fault, draw(st.sampled_from(['STP', 'TRAIL', 'LMT'])))
     price = 0 if fault == 'no price' else draw(st.sampled_from([8.25, 12.5]))
     aux, limit, trail = (price, 0, 0) if order_type != 'LMT' else (0, price, 0)
+    if fault == 'price in another field':
+        aux, limit = limit, aux                  # a stop with only a limit price, a limit with only a stop price
     if order_type == 'TRAIL' and draw(st.booleans()):
         aux, trail = 0, 5.5 if price else 0
     if fault == 'position unreadable':
@@ -247,6 +249,12 @@ def test_a_standalone_order_reaches_the_broker_only_if_it_reduces_its_position_a
         assert sent.con_id == (audit() if target == 'AUDIT' else other()).conId
         assert sent.order_type == order_type and order_type in ('STP', 'TRAIL', 'LMT')
         assert (sent.account, sent.transmit, sent.parent_id) == (ACCOUNT, True, 0)
+        # ... with ITS price, in the field its type reads it from (a trailing stop with no
+        # distance is the owner's decision 12 and is not stated here)
+        if sent.order_type == 'STP':
+            assert aux > 0 and (sent.aux_price, sent.limit_price) == (aux, None)
+        elif sent.order_type == 'LMT':
+            assert limit > 0 and (sent.limit_price, sent.aux_price) == (limit, None)
     else:
         assert not result.is_success()
     # ... and a well-formed protective order for at most the position IS placed (nothing else
@@ -289,6 +297,31 @@ async def test_each_order_type_carries_its_price_in_the_field_the_broker_reads(t
             ('GTC', True, 'orb_audit'), ('GTC', True, ''), ('GTC', True, ''), ('DAY', False, '')]
         assert {(s.account, s.transmit, s.parent_id, s.con_id) for s in stack.broker.sent} == {
             (ACCOUNT, True, 0, audit().conId)}
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('order_type, elsewhere', [
+    ('STP', {'limit_price': 8.25}), ('STP', {'trailing_percent': 8.25}),
+    ('LMT', {'aux_price': 12.5}), ('LMT', {'trailing_percent': 12.5}),
+], ids=['stop-with-only-a-limit', 'stop-with-only-a-percent', 'limit-with-only-a-stop', 'limit-with-only-a-percent'])
+async def test_a_price_given_in_another_types_field_is_not_this_orders_price(tmp_path, order_type, elsewhere):
+    """A stop's trigger is its stop price and a take-profit's price is its limit. Given only
+    in the other field the order has no price: it is refused before the broker sees it and
+    before the working stop it would replace is touched - not sent at whatever number the
+    other field held. (Until 2026-12-10 a price was never given ONLY in the wrong field, so
+    a stop that fell back on the limit price passed every test.)"""
+    stack = staged_stack(tmp_path, held=100)
+    try:
+        working = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'STP', aux_price=7.5)
+        assert working.is_success(), working.error
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, order_type, **elsewhere)
+
+        assert not result.is_success() and 'structurally malformed' in result.error
+        assert [(s.order_type, s.aux_price) for s in stack.broker.sent] == [('STP', 7.5)]
+        assert stack.broker.cancels == [] and stack.broker.status(working.obj.order.orderId) == 'Submitted'
     finally:
         stack.close()
 

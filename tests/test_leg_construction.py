@@ -104,18 +104,25 @@ _CASES = ([('BUY', name, spec, legs) for name, (spec, legs) in BUY_SPECS.items()
           + [('SELL', name, spec, legs) for name, (spec, legs) in SELL_SPECS.items()])
 
 
-def _as_sent(broker):
-    """The broker's record in the shape of the tables above."""
-    entry_id = broker.sent[0].order_id if broker.sent else None
+def _rows(sent):
+    """A group of orders as sent, in the shape of the tables above (ENTRY = the first of them)."""
+    entry_id = sent[0].order_id if sent else None
     return [(s.order_type, s.action, s.quantity, s.limit_price, s.aux_price, s.trailing_percent,
              ENTRY if s.parent_id == entry_id and s.parent_id else (s.parent_id or None),
-             s.transmit, s.tif) for s in broker.sent]
+             s.transmit, s.tif) for s in sent]
+
+
+def _as_sent(broker):
+    """The broker's record in the shape of the tables above."""
+    return _rows(broker.sent)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('action, name, spec, legs', _CASES, ids=[f'{a}-{n}' for a, n, _s, _l in _CASES])
 async def test_the_broker_is_sent_exactly_these_orders_in_this_order(tmp_path, action, name, spec, legs):
-    stack = staged_stack(tmp_path, gate=True)
+    # AUDIT is flat, so the entry opens. The OTHER instrument holds a position this side would
+    # CLOSE: read for the wrong instrument, the entry would be taken for an exit and lose its legs.
+    stack = staged_stack(tmp_path, gate=True, other_held=-50 if action == 'BUY' else 50)
     try:
         result = await stack.api.place_expressive_order(
             audit(), action, QUANTITY, dict(spec), algo_name=OWNER, client_intent_id='legs')
@@ -226,7 +233,10 @@ def _opening_request(draw):
 
 
 async def _place(directory, held, action, quantity, spec, owner):
-    stack = staged_stack(directory, held=held, gate=True)
+    # The other instrument always holds what would make the opposite classification true: a
+    # position this side closes when AUDIT is flat, the mirror of AUDIT's when it is held.
+    closes = 50 if action.strip().upper() == 'SELL' else -50
+    stack = staged_stack(directory, held=held, other_held=-held if held else closes, gate=True)
     try:
         result = await stack.api.place_expressive_order(audit(), action, quantity, dict(spec), algo_name=owner)
         return result, stack.broker
@@ -346,6 +356,59 @@ def test_for_all_closing_entries_exactly_one_order_goes_out(request, held, fract
 
 
 # ---------------------------------------------------------------------------
+# An order that crosses the position: the reduction alone, then the remainder with its legs
+# ---------------------------------------------------------------------------
+
+HELD = 100                                   # against which QUANTITY more is asked for
+# (position, side, the spec and its group as the tables above have them: for QUANTITY shares)
+_FLIPS = ([(HELD, 'SELL', name, spec, legs) for name, (spec, legs) in SELL_SPECS.items()]
+          + [(-HELD, 'BUY', name, spec, legs) for name, (spec, legs) in BUY_SPECS.items()])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held, action, name, spec, legs', _FLIPS, ids=[f'{a}-{n}' for _h, a, n, _s, _l in _FLIPS])
+async def test_a_position_crossing_order_is_the_reduction_alone_and_then_the_remainder_with_its_legs(
+        tmp_path, held, action, name, spec, legs):
+    """SELL 137 with 100 held is two things: 100 that close the long and 37 that open a short.
+    The reduction goes first, as ONE transmitting order with no legs (an opposite-side child
+    of an order that closes a position would open a new one). The remainder is the protected
+    entry the spec describes, for ITS size: legs for 37, attached to the opening entry - not
+    for 137, not attached to the reduction, and not missing. (The tests of the split that
+    existed all carry ``exit_type='NONE'``: none sent a position-crossing order with legs.)"""
+    stack = staged_stack(tmp_path, held=held, gate=True)
+    broker = stack.broker
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), action, HELD + QUANTITY, dict(spec), algo_name=OWNER, client_intent_id='flip')
+        assert result.is_success(), result.error
+        reduction, opening = broker.sent[0], broker.sent[1:]
+        entry = legs[0]
+        assert _rows([reduction]) == [(entry[0], action, HELD, entry[3], None, None, None, True, entry[8])]
+        assert _rows(opening) == legs
+
+        assert {s.owner for s in broker.sent} == {OWNER} and {s.account for s in broker.sent} == {ACCOUNT}
+        assert {s.con_id for s in broker.sent} == {audit().conId} and {s.intent for s in broker.sent} == {'flip'}
+        # the reduction was at the exchange before anything of the remainder was sent; the
+        # opening entry was never there without every one of its legs
+        opening_entry, opening_legs = opening[0].order_id, {s.order_id for s in opening[1:]}
+        assert broker.timeline[0] == ('sent', reduction.order_id, {reduction.order_id}, frozenset())
+        for event, order_id, at_exchange, _staged in broker.timeline:
+            if opening_entry in at_exchange:
+                assert opening_legs <= at_exchange, f'after {event} of order {order_id}'
+        assert [s.order_id for s in broker.working()] == [s.order_id for s in broker.sent] and broker.staged() == []
+        # the reply and the journal say which orders are which half
+        outcome = result.execution_outcome
+        assert outcome['reduction'] == {'status': 'SUBMITTED', 'quantity': float(HELD), 'order_ids': [reduction.order_id]}
+        assert outcome['opening'] == {'status': 'SUBMITTED', 'quantity': float(QUANTITY),
+                                      'order_ids': [s.order_id for s in opening]}
+        assert [t.order.orderId for t in result.obj] == [s.order_id for s in broker.sent]
+        row = stack.journal('flip')
+        assert row['status'] == 'SUBMITTED' and [o['orderId'] for o in row['orders']] == [s.order_id for s in broker.sent]
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
 # Time in force of the entry and of its legs
 # ---------------------------------------------------------------------------
 
@@ -366,8 +429,12 @@ async def test_a_gtd_entry_carries_its_good_till_date(tmp_path):
         stack.close()
 
 
+_LEGGED_LIMIT = ['bracket', 'stop-loss', 'trailing-percent', 'trailing-amount']     # every copy of the leg builder
+
+
 @pytest.mark.asyncio
-async def test_owner_decision_unsure_01_today_the_legs_of_a_gtd_entry_expire_with_it(tmp_path):
+@pytest.mark.parametrize('name', _LEGGED_LIMIT)
+async def test_owner_decision_unsure_01_today_the_legs_of_a_gtd_entry_expire_with_it(tmp_path, name):
     """RECORDED FOR THE OWNER, not endorsed (register UNSURE-01, decision 12).
 
     Protective legs are good-till-cancelled so that a filled position keeps its stop from
@@ -377,13 +444,49 @@ async def test_owner_decision_unsure_01_today_the_legs_of_a_gtd_entry_expire_wit
     deliberately; the comment three lines above it says the opposite), and it had no test
     either way. Whichever way the owner decides, this test is the place to change.
     """
+    spec, legs = BUY_SPECS[name]
     stack = staged_stack(tmp_path, gate=True)
     try:
         result = await stack.api.place_expressive_order(
-            audit(), 'BUY', QUANTITY, {'order_type': 'LIMIT', 'limit_price': 10.0, 'tif': 'GTD',
-                                       'good_till_date': GTD_DATE, 'exit_type': 'BRACKET',
-                                       'take_profit_price': 12.5, 'stop_loss_price': 8.25}, algo_name=OWNER)
+            audit(), 'BUY', QUANTITY, dict(spec, tif='GTD', good_till_date=GTD_DATE), algo_name=OWNER)
         assert result.is_success(), result.error
-        assert [(s.tif, s.good_till_date) for s in stack.broker.sent] == [('GTD', GTD_DATE)] * 3
+        assert [(s.tif, s.good_till_date) for s in stack.broker.sent] == [('GTD', GTD_DATE)] * len(legs)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tif', ['DAY', 'GTC', 'IOC'])
+@pytest.mark.parametrize('name', _LEGGED_LIMIT)
+async def test_only_a_gtd_order_carries_a_good_till_date(tmp_path, name, tif):
+    """A spec can hold a date beside any time in force (one edited from GTD to DAY keeps it).
+    It means something on a GTD order and nowhere else: the entry goes out without it, and
+    so do its legs, which are good-till-cancelled. Until 2026-12-10 the legs of an entry
+    that was not GTD could carry the spec's date with every test green."""
+    spec, legs = BUY_SPECS[name]
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), 'BUY', QUANTITY, dict(spec, tif=tif, good_till_date=GTD_DATE), algo_name=OWNER)
+        assert result.is_success(), result.error
+        assert [(s.tif, s.good_till_date) for s in stack.broker.sent] == [(tif, '')] + [('GTC', '')] * (len(legs) - 1)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('name', _LEGGED_LIMIT)
+async def test_a_regular_hours_only_entry_has_regular_hours_only_legs(tmp_path, name):
+    """The legs carry the entry's regular-hours restriction: a take-profit that may fill in
+    the extended session is not what an order restricted to the regular one asked for. One
+    example per copy of the leg builder (the property above draws the flag at random, and
+    was the only test that read it on a leg)."""
+    spec, legs = BUY_SPECS[name]
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), 'BUY', QUANTITY, dict(spec, outside_rth=False), algo_name=OWNER)
+        assert result.is_success(), result.error
+        assert [s.outside_rth for s in stack.broker.sent] == [False] * len(legs)
     finally:
         stack.close()
