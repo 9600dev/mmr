@@ -4,6 +4,7 @@ The state, journals and recovery consumers are real. Broker observations use
 the explicit completeness adapter from the shared recovery fixture.
 """
 from test_execution_recovery import recovery
+from test_intent_support import age_opening_fills
 import logging
 
 import pytest
@@ -46,6 +47,7 @@ def test_unsent_exit_rotates_identity_for_captured_add_after_external_flat(retry
     # account position, including the fixture's manual100. This test makes
     # no assertion that those deliberately removed manual shares survive.
     addition.update(status="Cancelled", filled=0)
+    age_opening_fills(ctx.executor)         # flattened elsewhere long after the entry filled
     ctx.sdk.broker[CONID] = 0
     ctx.executor._snapshot_cache = None
     ctx.executor._reconciled = False

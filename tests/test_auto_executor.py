@@ -232,6 +232,20 @@ class TestAutoExecState:
 # AutoExecutor worker pipeline — fake SDK, direct (synchronous) processing
 # ---------------------------------------------------------------------------
 
+def _age_opening_fills(ex, seconds=3600.0):
+    """The executor's opening fills were applied ``seconds`` ago.
+
+    Tests run in one instant; a real position is closed elsewhere, or stopped
+    out, long after it was opened. The broker reports a position after the
+    execution that creates it, so for a moment after its own fill the executor
+    does not believe "absent" (accept_holding_absent) - these tests are about
+    what happens once that moment is over."""
+    import time as _time
+    for intent in ex.intents.all(kind='OPEN'):
+        if intent['payload'].get('last_fill_at') is not None:
+            ex.intents.update(intent, last_fill_at=_time.time() - seconds)
+
+
 class FakeResult:
     def __init__(self, ok=True, obj=None, error=None):
         self._ok = ok
@@ -496,6 +510,7 @@ class TestAutoExecutorPipeline:
     def test_close_when_broker_flat_marks_external(self, executor):
         ex, sdk = executor
         ex._process_signal(make_work())
+        _age_opening_fills(ex)                  # half an hour later, as the bar says
         sdk.broker[1111] = 0.0
         sdk.positions_complete = True
         ex._process_signal(make_work(
@@ -5370,6 +5385,7 @@ def test_native_startup_retains_ownership_until_terminal_protective_fill_is_chec
         return snapshot(**kwargs)
 
     monkeypatch.setattr(ctx.rpc, 'execution_snapshot', unavailable_protective_history)
+    _age_opening_fills(ctx.manager)             # a stop fills long after its entry
     ctx.manager.intents.journal.close()
     with _constructed_executor(ctx.path, event_store=ctx.events,
                                sdk_factory=lambda: ctx.sdk) as restarted:
@@ -6229,6 +6245,7 @@ class TestConfirmedAbsent:
             return snapshot, complete
 
         ex._position_snapshot = read
+        ex._seconds_since_opening_fill = lambda conid: None    # no fill of ours to race with
         return ex, seen
 
     def test_the_cached_snapshot_is_dropped_before_the_read(self):
@@ -6265,6 +6282,130 @@ class TestConfirmedAbsent:
     def test_the_instrument_is_looked_up_by_integer_conid(self):
         ex, _ = self._executor({1111: 100.0})
         assert ex._confirmed_absent('1111') is False        # a text conId is still that instrument
+
+    # --- the position report trails the execution (live, 2026-12-09) ---------
+
+    def _just_filled(self, age, monkeypatch, grace=None):
+        ex, _ = self._executor({2222: 100.0})               # complete, non-empty, and no 1111 yet
+        asked = []
+        ex._seconds_since_opening_fill = lambda conid: asked.append(conid) or age
+        ex._warned_once = set()
+        if grace is not None:
+            monkeypatch.setenv('MMR_POSITION_REPORT_GRACE_S', grace)
+        else:
+            monkeypatch.delenv('MMR_POSITION_REPORT_GRACE_S', raising=False)
+        return ex, asked
+
+    def test_a_holding_filled_a_moment_ago_is_not_absent(self, monkeypatch, caplog):
+        ex, asked = self._just_filled(0.38, monkeypatch)
+        with caplog.at_level(logging.INFO):
+            assert ex._confirmed_absent('1111') is False
+            assert ex._confirmed_absent(1111) is False
+        assert asked == [1111, 1111]
+        said = [r.getMessage() for r in caplog.records if 'position report trails' in r.getMessage()]
+        assert len(said) == 1, 'said once per instrument, not every pass'
+        assert 'conId 1111' in said[0] and '0.4s after its opening fill' in said[0] and 'after 60s' in said[0]
+
+    @pytest.mark.parametrize(('age', 'absent'), [(59.9, False), (60.0, True), (3600.0, True)])
+    def test_absence_is_believed_once_the_fill_is_a_minute_old(self, monkeypatch, age, absent):
+        ex, _ = self._just_filled(age, monkeypatch)
+        assert ex._confirmed_absent(1111) is absent
+
+    def test_the_grace_is_configurable(self, monkeypatch):
+        ex, _ = self._just_filled(5.0, monkeypatch, grace='2')
+        assert ex._confirmed_absent(1111) is True
+        ex, _ = self._just_filled(5.0, monkeypatch, grace='10')
+        assert ex._confirmed_absent(1111) is False
+
+    @pytest.mark.parametrize('raw', ['soon', '-5', 'nan', 'inf'])
+    def test_a_malformed_grace_is_the_default_not_zero(self, monkeypatch, raw):
+        ex, _ = self._just_filled(5.0, monkeypatch, grace=raw)
+        assert ex.position_report_grace_seconds == 60.0
+        assert ex._confirmed_absent(1111) is False
+
+    def test_a_grace_of_zero_is_honoured(self, monkeypatch):
+        ex, _ = self._just_filled(0.0, monkeypatch, grace='0')
+        assert ex.position_report_grace_seconds == 0.0 and ex._confirmed_absent(1111) is True
+
+    def test_a_holding_the_broker_still_reports_never_asks_about_fills(self, monkeypatch):
+        ex, asked = self._just_filled(0.1, monkeypatch)
+        ex._position_snapshot = lambda: ({1111: 3.0}, True)
+        assert ex._confirmed_absent(1111) is False and asked == []
+
+
+class TestAHoldingSurvivesAPositionReportThatTrailsItsFill:
+    """Paper, ASX, 2026-12-09: 3 BHP bought, the fill applied, and the next
+    management pass - 0.38 s later - read a complete book that did not list
+    BHP yet. The holding was marked CLOSED_EXTERNALLY and left at the broker
+    with no stop and no exit; the next signal bought 3 more."""
+
+    def test_the_holding_and_its_stop_are_kept(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        assert ex.state.open_position('orb_test', 1111)['protective_order_id'] == 900
+        sdk.broker[1111] = 0.0                  # the broker has not reported the new position yet
+        sdk.broker[2222] = 5.0                  # ...in a book that is otherwise complete
+        sdk.positions_complete = True
+        ex.manage_positions()
+        position = ex.state.open_position('orb_test', 1111)
+        assert position is not None and position['quantity'] == 140.0
+        assert sdk.cancel_calls == [], 'the stop of a holding that is there must not be cancelled'
+        sdk.broker[1111] = 140.0                # the report arrives
+        ex.manage_positions()
+        assert ex.state.open_position('orb_test', 1111)['protective_order_id'] == 900
+        assert len(sdk.propose_calls) == 1 and sdk.cancel_calls == []
+
+    def test_the_next_signal_does_not_buy_again(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.broker[1111] = 0.0
+        sdk.broker[2222] = 5.0
+        sdk.positions_complete = True
+        ex.manage_positions()
+        ex._last_exec.clear()                   # the cooldown is not what must stop it
+        ex._process_signal(make_work(bar_ts=TS + pd.Timedelta(minutes=6)))
+        assert [call['action'] for call in sdk.propose_calls] == ['BUY']
+
+    def test_a_holding_still_absent_after_the_grace_is_retired(self, executor):
+        """Bounded: a position that really was closed elsewhere must not keep
+        its attribution (and block opens) for ever."""
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.broker[1111] = 0.0
+        sdk.broker[2222] = 5.0
+        sdk.positions_complete = True
+        _age_opening_fills(ex, seconds=61.0)
+        ex.manage_positions()
+        assert ex.state.open_position('orb_test', 1111) is None
+        assert sdk.cancel_calls == [900]
+
+    def test_the_fill_time_is_recorded_when_the_holding_grows(self, executor):
+        import time as _time
+        ex, sdk = executor
+        before = _time.time()
+        ex._process_signal(make_work())
+        stamps = [i['payload'].get('last_fill_at') for i in ex.intents.all(kind='OPEN')]
+        assert len(stamps) == 1 and before <= stamps[0] <= _time.time()
+        age = ex._seconds_since_opening_fill(1111)
+        assert age is not None and 0 <= age < 5
+        assert ex._seconds_since_opening_fill(2222) is None          # nothing of ours there
+
+    def test_the_newest_fill_of_any_strategy_on_the_instrument_counts(self, executor):
+        import time as _time
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        _age_opening_fills(ex, seconds=500.0)
+        assert 499 <= ex._seconds_since_opening_fill(1111) < 505
+        other = ex.intents.create('another_strategy', 1111, 'OPEN',
+                                  dict(bar_ts='2026-07-06T10:39:00+00:00', last_fill_at=_time.time() - 2.0))
+        assert other['strategy'] == 'another_strategy'
+        assert 1.5 <= ex._seconds_since_opening_fill(1111) < 10
+
+    @pytest.mark.parametrize('bad', [None, 'yesterday', True, float('nan'), float('inf')])
+    def test_an_unreadable_fill_time_is_no_fill_time(self, executor, bad):
+        ex, sdk = executor
+        ex.intents.create('orb_test', 1111, 'OPEN', dict(bar_ts='2026-07-06T10:39:00+00:00', last_fill_at=bad))
+        assert ex._seconds_since_opening_fill(1111) is None
 
 
 class TestRetryBackoff:
@@ -6885,6 +7026,13 @@ class TestCancelIsConfirmedInTheSamePass:
         _slow_cancel(sdk, confirmed_after_reads=1)
         assert ex._cancel_order(900) is False and self.slept == []
 
+    def test_a_zero_poll_interval_polls_without_sleeping(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        ex.CANCEL_CONFIRM_POLL_S = 0
+        _slow_cancel(sdk, confirmed_after_reads=2)
+        assert ex._cancel_order(900) is True and self.slept == []
+
     def test_a_refused_cancel_is_not_waited_on(self, executor):
         ex, sdk = executor
         ex._process_signal(make_work())
@@ -6967,6 +7115,7 @@ class TestOperatorClose:
     def test_a_holding_already_gone_at_the_broker_is_retired_without_an_order(self, executor):
         ex, sdk = executor
         ex._process_signal(make_work())
+        _age_opening_fills(ex)
         sdk.broker[1111] = 0.0                                               # sold in TWS
         sdk.broker[2222] = 5.0                                               # the account still holds something
         report = ex.operator_close('orb_test', 1111)
@@ -6997,6 +7146,164 @@ class TestOperatorClose:
         assert ex.state.open_position('orb_test', 1111) is not None
         pending = [row for row in ex.list_execution_intents('orb_test', 1111) if row['kind'] == 'CLOSE']
         assert pending and pending[0]['reason'] == 'operator close'
+
+    # --- what it says ----------------------------------------------------------
+
+    def test_the_request_is_logged_with_its_holding_and_reason(self, executor, caplog):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        with caplog.at_level(logging.INFO):
+            ex.operator_close('orb_test', 1111, '  flatten  ')
+        said = [r.getMessage() for r in caplog.records]
+        assert 'auto-executor: operator close requested for orb_test conId 1111 (140 attributed) - flatten' in said
+        assert sdk.propose_calls[-1]['metadata']['close_reason'] == 'operator close: flatten'
+
+    def test_without_a_reason_neither_the_log_nor_the_order_invents_one(self, executor, caplog):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        with caplog.at_level(logging.INFO):
+            ex.operator_close('orb_test', 1111)
+        said = [r.getMessage() for r in caplog.records]
+        assert 'auto-executor: operator close requested for orb_test conId 1111 (140 attributed)' in said
+        assert sdk.propose_calls[-1]['metadata']['close_reason'] == 'operator close'
+
+    def test_the_report_is_exactly_this(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        report = ex.operator_close('orb_test', 1111)
+        close, = ex.intents.all(kind='CLOSE')
+        assert report == dict(strategy='orb_test', conid=1111, quantity=140.0, status='SUBMITTED',
+                              order_ids=[1010], intent_id=close['intent_id'],
+                              emergency_pending=False, detail='')
+        assert report['emergency_pending'] is False
+
+    def test_it_reconciles_this_holding_first(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        seen = []
+        reconcile = ex._reconcile_intents
+        ex._reconcile_intents = lambda *args: seen.append(args) or reconcile(*args)
+        ex.operator_close('orb_test', 1111)
+        assert seen[0] == ('orb_test', 1111)
+
+    # --- when it cannot be sent ------------------------------------------------
+
+    def test_a_close_deferred_behind_someone_elses_working_order_says_so(self, executor):
+        """The operator's own resting sell reserves the shares: the strategy's
+        stop is left in place (the holding keeps its protection) and the
+        report names the order in the way."""
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.open_orders.append(dict(orderId=950, orderRef='global|mmr:direct:x', conId=1111, status='Submitted',
+                                    action='SELL', orderType='LMT', totalQuantity=140, filled=0,
+                                    clientIntentId='direct:x'))
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'DEFERRED' and report['order_ids'] == []
+        assert report['detail'].startswith('DEFERRED: SELL 140 not placed')
+        assert '950 (owner global)' in report['detail']
+        assert sdk.cancel_calls == [] and ex.state.open_position('orb_test', 1111) is not None
+
+    def test_a_refused_close_reports_the_refusal_not_a_platitude(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.approve_results[101] = FakeResult(ok=False, error='broker refused the close')
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'PENDING' and report['order_ids'] == []
+        assert 'broker refused the close' in report['detail']
+        assert 'durable request' not in report['detail']
+        assert ex.state.open_position('orb_test', 1111) is not None
+
+    def test_a_pending_close_keeps_the_attributed_quantity_and_says_how_to_follow_it(self, executor, monkeypatch):
+        monkeypatch.setattr(auto_executor_module.time, 'sleep', lambda _s: None)
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        _slow_cancel(sdk, confirmed_after_reads=None)
+        report = ex.operator_close('orb_test', 1111)
+        assert report['detail'] == ('the close is a durable request and is retried every management pass; '
+                                    '`mmr strategies intents --strategy orb_test` shows what it waits for')
+        pending, = [row for row in ex.list_execution_intents('orb_test', 1111) if row['kind'] == 'CLOSE']
+        assert pending['quantity'] == 140.0 and report['intent_id'] == pending['intent_id']
+
+    # --- an entry still being resolved -----------------------------------------
+
+    @staticmethod
+    def _entry_in_flight(ex, strategy='orb_test', conid=1111, kind='OPEN'):
+        return ex.intents.create(strategy, conid, kind,
+                                 dict(bar_ts='2026-07-06T10:39:00+00:00', quantity=140.0), status='SUBMITTING')
+
+    def test_an_entry_still_in_flight_can_be_closed_and_the_close_waits_for_it(self, executor):
+        """Nothing is attributed yet, but an entry of this strategy is on its
+        way: the operator's close is accepted and waits for that entry to be
+        resolved. It is PENDING - not CLOSED, which is what "no holding" used
+        to be read as."""
+        ex, sdk = executor
+        self._entry_in_flight(ex)
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'PENDING' and report['quantity'] == 0.0 and report['order_ids'] == []
+        assert report['detail'].startswith('the close is a durable request')
+        assert sdk.propose_calls == []
+
+    @pytest.mark.parametrize(('strategy', 'conid', 'kind'), [
+        ('another_strategy', 1111, 'OPEN'),      # someone else's entry
+        ('orb_test', 2222, 'OPEN'),              # this strategy's entry in another instrument
+        ('orb_test', 1111, 'PROTECTIVE'),        # not an entry at all
+    ])
+    def test_only_this_strategys_own_entry_in_this_instrument_counts(self, executor, strategy, conid, kind):
+        ex, sdk = executor
+        self._entry_in_flight(ex, strategy, conid, kind)
+        with pytest.raises(AutoExecutionError, match='no attributed OPEN holding'):
+            ex.operator_close('orb_test', 1111)
+
+    # --- whose close the report describes --------------------------------------
+
+    @staticmethod
+    def _foreign_close(ex, strategy, conid, kind='CLOSE', status='FILLED'):
+        """A close that is not this request's, stamped as the most recently
+        updated row so a careless "latest" would pick it."""
+        import json as _json
+        import time as _time
+        with ex.intents.journal.transaction() as conn:
+            conn.execute('INSERT INTO execution_intents VALUES (?, ?, ?, ?, ?, ?, ?)',
+                         [f'auto-foreign-{strategy}-{conid}-{kind}', strategy, conid, kind, status,
+                          _json.dumps(dict(bar_ts='2026-07-06T10:39:00+00:00', order_ids=[9999],
+                                           deferred_at=1.0, deferred_reason='not yours', error='not yours')),
+                          _time.time() + 1000.0])
+
+    @pytest.mark.parametrize(('strategy', 'conid', 'kind'), [
+        ('another_strategy', 1111, 'CLOSE'),
+        ('orb_test', 2222, 'CLOSE'),
+        ('orb_test', 1111, 'PROTECTIVE'),
+    ])
+    def test_another_holdings_or_another_kinds_row_is_not_reported(self, executor, strategy, conid, kind):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        self._foreign_close(ex, strategy, conid, kind)
+        report = ex.operator_close('orb_test', 1111)
+        assert report['order_ids'] == [1010] and report['detail'] == ''
+
+    def test_a_close_that_finished_earlier_is_history_not_this_requests_outcome(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        ex._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+        earlier, = ex.intents.all(kind='CLOSE')
+        assert earlier['payload']['order_ids'] == [1010]
+        self._entry_in_flight(ex)
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'PENDING' and report['order_ids'] == []
+        assert report['intent_id'] != earlier['intent_id']
+
+    def test_an_emergency_exit_still_pending_is_not_reported_as_closed(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        _age_opening_fills(ex)
+        sdk.broker[1111] = 0.0
+        sdk.broker[2222] = 5.0
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'CLOSED'
+        with ex._view_lock:
+            ex._emergency_exits[('orb_test', 1111)] = {'pending': True}
+        again = ex._operator_close_report('orb_test', 1111, 140.0)
+        assert again['status'] == 'PENDING' and again['emergency_pending'] is True
 
     def test_it_runs_on_the_worker_when_called_from_another_thread(self, executor):
         ex, sdk = executor

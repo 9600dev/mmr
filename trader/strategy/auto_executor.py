@@ -351,6 +351,40 @@ def accept_empty_broker_read(
     return elapsed >= float(grace_seconds)
 
 
+def accept_holding_absent(
+    seconds_since_opening_fill: Optional[float],
+    grace_seconds: float,
+) -> bool:
+    """May "the broker does not list this instrument" be believed for a
+    holding whose opening fill this executor applied itself?
+
+    The broker reports an EXECUTION before it reports the POSITION that
+    execution creates. In between, a complete and otherwise correct position
+    read does not list the instrument. Found live 2026-12-09 (paper, ASX): 3
+    BHP bought, the fill applied, and 0.38 s later the management pass read
+    fifteen holdings and no BHP, re-read to be sure, and marked its own new
+    holding CLOSED_EXTERNALLY - shares at the broker with no stop and no time
+    exit, attribution gone for good, and the next signal bought again.
+
+    ``seconds_since_opening_fill`` is None for a holding with no recorded fill
+    time (opened before fill times were recorded, or adopted): there is no fill
+    of ours to race with, so the answer is what it always was. Otherwise
+    absence is believed only once the fill is at least ``grace_seconds`` old.
+    The wait is bounded on purpose - a stale attribution blocks new opens, so
+    a holding that really was closed elsewhere must still be retired - and
+    anything unreadable closes nothing.
+    """
+    if seconds_since_opening_fill is None:
+        return True
+    try:
+        age, grace = float(seconds_since_opening_fill), float(grace_seconds)
+    except (TypeError, ValueError):
+        return False
+    if not math.isfinite(age) or not math.isfinite(grace):
+        return False
+    return age >= grace
+
+
 def check_time_exit(
     bar_ts: Any,
     bars_held: int,
@@ -1013,6 +1047,18 @@ class AutoExecutor:
             return 120.0
 
     @property
+    def position_report_grace_seconds(self) -> float:
+        """How long after this executor applied an opening fill "the broker
+        does not list the instrument" is not believed (see
+        ``accept_holding_absent``). Malformed or negative values fall back to
+        the default rather than to zero - zero restores the race."""
+        try:
+            value = float(os.environ.get('MMR_POSITION_REPORT_GRACE_S', '') or 60.0)
+        except ValueError:
+            return 60.0
+        return value if math.isfinite(value) and value >= 0 else 60.0
+
+    @property
     def protective_stop_pct(self) -> float:
         """Disaster-stop distance (%) below entry for a broker-side GTC stop
         on every attributed open. This is NOT trade management — strategy
@@ -1260,26 +1306,37 @@ class AutoExecutor:
         held = float(position['quantity']) if position else 0.0
         logging.info('auto-executor: operator close requested for %s conId %s (%s attributed)%s',
                      strategy, conid, f'{held:g}', f' - {reason}' if reason else '')
+        # Closes that had already FINISHED before this request are history,
+        # not its outcome (the report below must not read their order ids).
+        finished_before = frozenset(
+            row['intent_id'] for row in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE')
+            if row['status'] in TERMINAL)
         self._execute_close(strategy, conid, self._now_utc(), held,
                             reason='operator close' + (f': {reason}' if reason else ''))
-        return self._operator_close_report(strategy, conid, held)
+        return self._operator_close_report(strategy, conid, held, finished_before)
 
-    def _operator_close_report(self, strategy: str, conid: int, held: float) -> dict:
-        closes = self.intents.all(strategy=strategy, conid=conid, kind='CLOSE')
-        latest = closes[-1] if closes else None          # ordered by last update
+    def _operator_close_report(self, strategy: str, conid: int, held: float,
+                               finished_before: frozenset = frozenset()) -> dict:
+        # This request's close: the one it created, or the pending one it
+        # advanced. Ordered by last update, so the newest is last.
+        mine = [row for row in self.intents.all(strategy=strategy, conid=conid, kind='CLOSE')
+                if row['intent_id'] not in finished_before]
+        latest = mine[-1] if mine else None
         payload = latest['payload'] if latest else {}
         order_ids = [int(oid) for oid in payload.get('order_ids', []) or []]
         with self._view_lock:
             emergency = (strategy, conid) in self._emergency_exits
         still_held = self.state.open_position(strategy, conid) is not None
+        entering = bool(self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True))
+        finished = latest is not None and latest['status'] in TERMINAL
         if order_ids:
             status = 'SUBMITTED'
-        elif not still_held and not emergency:
+        elif finished and not still_held and not entering and not emergency:
             status = 'CLOSED'           # nothing left to sell (already flat at the broker)
         elif payload.get('deferred_at') is not None:
             status = 'DEFERRED'
         else:
-            status = 'PENDING'
+            status = 'PENDING'          # includes a close waiting on an entry still being resolved
         detail = str(payload.get('deferred_reason') or payload.get('error') or '')
         if status == 'PENDING' and not detail:
             detail = ('the close is a durable request and is retried every management pass; '
@@ -2954,7 +3011,31 @@ class AutoExecutor:
         if not complete:
             return False
         held = broker.get(int(conid), 0.0)
-        return math.isfinite(held) and held <= 0
+        if not (math.isfinite(held) and held <= 0):
+            return False
+        # A fresh read is not enough: the broker reports an execution before
+        # the position it creates, so right after one of our own opening fills
+        # even a fresh, complete read does not list the instrument yet.
+        age = self._seconds_since_opening_fill(int(conid))
+        if not accept_holding_absent(age, self.position_report_grace_seconds):
+            self._warn_once(('position-report-lag', int(conid)), logging.info,
+                            'auto-executor: conId %s is not in the broker position read %.1fs after its '
+                            'opening fill was applied; the position report trails the execution, so the '
+                            'holding is kept (absence is believed after %.0fs)',
+                            conid, age, self.position_report_grace_seconds)
+            return False
+        return True
+
+    def _seconds_since_opening_fill(self, conid: int) -> Optional[float]:
+        """Age of the newest opening fill this executor applied for the
+        instrument (any strategy: the broker position is per instrument), or
+        None when no fill time is recorded."""
+        newest = None
+        for intent in self.intents.all(conid=int(conid), kind='OPEN'):
+            at = intent['payload'].get('last_fill_at')
+            if isinstance(at, (int, float)) and not isinstance(at, bool) and math.isfinite(at):
+                newest = at if newest is None else max(newest, at)
+        return None if newest is None else time.time() - float(newest)
 
     def _execution_snapshot(self, intent=None):
         sdk = self._get_sdk()
@@ -3122,6 +3203,11 @@ class AutoExecutor:
         now = time.time()
         if not unchanged:
             stamp = dict(terminal_observed_at=now) if status in ('FILLED', 'CANCELLED') else {}
+            if delta and intent['kind'] == 'OPEN':
+                # When the holding last GREW. The broker's position report
+                # trails its execution report, so "absent" is not believed
+                # for a while after this (_confirmed_absent).
+                stamp['last_fill_at'] = now
             self.intents.update(intent, status=status, cumulative_filled=cumulative, **stamp)
             self._log_terminal(intent, status, cumulative, quote_notional if cost_evaluable else None)
         elif status == 'CANCELLED' and not intent['payload'].get('reconciled_terminal'):

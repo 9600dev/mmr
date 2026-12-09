@@ -31,6 +31,7 @@ from trader.trading.strategy import Signal
 # is frozen by the _freeze_bar_age fixture below rather than taken from the
 # wall clock, so the same code always produces the same result.
 from trader.strategy import auto_executor as auto_executor_module
+from test_intent_support import age_opening_fills
 
 TS = pd.Timestamp('2026-07-06 10:39:00')
 
@@ -298,7 +299,9 @@ class TestResizeThenExecutor:
             state_running=True))
         # Resize is external to strategy fill attribution. Independent
         # management reconciles the residual attribution against confirmed
-        # flat broker state after the strategy's actual close fill.
+        # flat broker state after the strategy's actual close fill - once the
+        # entry's own fill is old enough for "flat" to be believed.
+        age_opening_fills(ex)
         ex.manage_positions()
         assert ex.state.open_position('probe', CONID) is None
         assert [o for o in broker.live_orders() if o['conId'] == CONID] == [], (
@@ -322,6 +325,7 @@ class TestResizeThenExecutor:
             strategy_name='probe', conid=CONID, action=Action.SELL,
             bar_ts=TS + pd.Timedelta(minutes=2), bar_size_seconds=60.0, auto_execute=True,
             state_running=True))
+        age_opening_fills(ex)
         ex.manage_positions()
         assert ex.state.open_position('probe', CONID) is None
         assert [o for o in broker.live_orders() if o['conId'] == CONID] == []
