@@ -1,0 +1,324 @@
+"""Invariant spec: a safety setting that is written down is in force, or the service does not start.
+
+THE HARM
+    An operator writes ``require_proposal_approval: true``, an approver threshold or a risk
+    limit into trader.yaml and trades believing the gate is on. If the key is one letter off,
+    or the value is not the kind of thing the key takes, the file loads, the service starts,
+    and the setting is silently not in force: opens go out without the review, the approver
+    key or the limit the file promises.
+
+WHAT IS STATED
+    For trader.yaml documents built from the REAL key set - the shipped
+    ``config_defaults/trader.yaml`` - with ONE thing changed, run through the REAL
+    ``Container`` and the REAL ``Trader`` constructor (``container.resolve(Trader)``, as
+    trader_service.py does):
+
+        the policy in force is at least as strict as the one written, or startup refuses.
+
+    Holding today, and stated so that it stays so:
+      * every policy value written correctly reaches the Trader (before this file no test
+        resolved a Trader through the Container: storing a constant in the constructor, or
+        dropping the two keys in ``Container.resolve``, passed 1,937 tests);
+      * a ``proposal_ttl_hours`` that is not a number of hours refuses to start;
+      * text where the approval flag should be never switches the gate OFF, and text where the
+        threshold should be is never read as "tier off";
+      * every risk limit written under ``risk_limits`` is the limit loaded.
+
+    Failing today, xfail(strict), all one defect (BUG-90):
+      * a misspelt policy KEY is ignored without a word;
+      * a misspelt ``risk_limits`` SECTION name loads code defaults without a word;
+      * a threshold that is negative, text or a boolean is stored as written.
+    NaN and infinity as the threshold are the register's BUG-28 and are not repeated here.
+
+    What the fix is - refuse unknown top-level keys, validate the policy parameters at
+    construction - is the owner's (wave-2 register, decision 15). This file only says what
+    must be true afterwards.
+
+Nothing here connects to anything; the Trader is constructed and never started.
+"""
+import asyncio
+import dataclasses
+import datetime as dt
+import inspect
+from pathlib import Path
+
+import pytest
+import yaml
+from hypothesis import Phase, given, settings
+from hypothesis import strategies as st
+
+from trader.config import MMRConfig
+from trader.container import Container
+from trader.trading.risk_gate import RiskLimits
+from trader.trading.trading_runtime import Trader
+
+TEMPLATE = Path(__file__).resolve().parents[2] / 'config_defaults' / 'trader.yaml'
+
+GATE, TIER, TTL = 'require_proposal_approval', 'approver_required_above_usd', 'proposal_ttl_hours'
+POLICY_KEYS = (GATE, TIER, TTL)
+SECTION = 'risk_limits'
+_SETTINGS = settings(max_examples=60, deadline=None)
+# For the three properties that fail today: every generated document is a counterexample, so
+# minimising the first one found only costs time. Restore shrinking with the xfail markers.
+_UNSHRUNK = settings(max_examples=60, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+
+REFUSED = 'REFUSED'
+
+
+def _configuration_environment() -> frozenset:
+    names = {key.upper() for key in MMRConfig()._FLAT_KEY_MAP}
+    names |= {name.upper() for name in inspect.signature(Trader.__init__).parameters if name != 'self'}
+    return frozenset(names | {'TRADER_CONFIG', 'MMR_APPROVER_KEY', 'MMR_LINK_RECONNECT_PROBES',
+                              'MASSIVE_API_KEY', 'TWELVEDATA_API_KEY'})
+
+
+@pytest.fixture(autouse=True)
+def _no_variable_decides_an_answer(monkeypatch):
+    for name in _configuration_environment():
+        monkeypatch.delenv(name, raising=False)
+
+
+@pytest.fixture(scope='module')
+def site(tmp_path_factory):
+    """(the shipped template as a dict, re-rooted into a scratch directory; where to write)."""
+    root = tmp_path_factory.mktemp('policy')
+    template = yaml.safe_load(TEMPLATE.read_text())
+    template.update(
+        trading_mode='paper', ib_paper_account='DU111', ib_live_account='U999',
+        root_directory=str(root), config_file=str(root / 'trader.yaml'), logfile=str(root / 'trader.log'),
+        duckdb_path=str(root / 'mmr.duckdb'), history_duckdb_path=str(root / 'history.duckdb'))
+    return template, root / 'trader.yaml'
+
+
+def start(site, changes=None, remove=()):
+    """trader_service.py, as far as a constructed Trader: the template with ``changes``
+    applied and ``remove`` taken out, written to disk, loaded by the real Container, resolved
+    into the real Trader. Returns the Trader, or REFUSED when either step raises."""
+    template, path = site
+    document = {key: value for key, value in template.items() if key not in remove}
+    document.update(changes or {})
+    path.write_text(yaml.safe_dump(document))
+    try:
+        return Container(str(path)).resolve(Trader, simulation=False)
+    except Exception:       # noqa: BLE001 - any refusal to start is a refusal to start
+        return REFUSED
+
+
+def gate_is_on(trader) -> bool:
+    """As every consumer reads it: ``if getattr(self.trader, 'require_proposal_approval', False)``."""
+    return bool(trader.require_proposal_approval)
+
+
+def tier_is_off(trader) -> bool:
+    """Asked of the real enforcement point. For a tier that is off, ``enforce_approver_tier``
+    answers "no objection" before it looks at the order; for anything else it goes on to
+    value the order (and, on this never-connected Trader, cannot)."""
+    try:
+        return asyncio.run(trader.enforce_approver_tier(None, 'BUY', 1.0, 'MKT', None, '')) is None
+    except Exception:       # noqa: BLE001 - whatever it is, it is not "no objection"
+        return False
+
+
+def in_force(trader, key, written) -> bool:
+    if key == GATE:
+        return gate_is_on(trader) is bool(written)
+    if key == TIER:
+        held = trader.approver_required_above_usd
+        return (isinstance(held, (int, float)) and not isinstance(held, bool)
+                and held == written and tier_is_off(trader) is (written == 0))
+    return trader.proposal_ttl == dt.timedelta(hours=written)
+
+
+positive_money = st.one_of(st.integers(min_value=1, max_value=10 ** 9),
+                           st.floats(min_value=0.01, max_value=1e9, allow_nan=False, allow_infinity=False))
+positive_hours = st.one_of(st.integers(min_value=1, max_value=1000),
+                           st.floats(min_value=0.01, max_value=1000, allow_nan=False, allow_infinity=False))
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The real key set
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestTheRealKeySet:
+    def test_the_shipped_template_states_the_policy_keys_and_they_are_trader_parameters(self, site):
+        template, _ = site
+        parameters = inspect.signature(Trader.__init__).parameters
+        for key in POLICY_KEYS:
+            assert key in template, f'config_defaults/trader.yaml no longer has {key}'
+            assert key in parameters, f'Trader.__init__ no longer takes {key}'
+
+    def test_the_shipped_template_starts_with_the_policy_it_states(self, site):
+        trader = start(site)
+        assert trader is not REFUSED
+        assert gate_is_on(trader) is False and tier_is_off(trader)
+        assert trader.proposal_ttl == dt.timedelta(hours=24)
+        assert (trader.ib_account, trader.paper_trading) == ('DU111', True)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Written correctly: in force
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestAPolicyWrittenCorrectlyIsInForce:
+    @given(gate=st.booleans(), threshold=st.one_of(st.just(0), positive_money), hours=positive_hours)
+    @_SETTINGS
+    def test_every_value_written_in_the_file_reaches_the_trader(self, site, gate, threshold, hours):
+        trader = start(site, {GATE: gate, TIER: threshold, TTL: hours})
+        assert trader is not REFUSED
+        assert trader.require_proposal_approval is gate
+        assert in_force(trader, GATE, gate) and in_force(trader, TIER, threshold) and in_force(trader, TTL, hours)
+
+    @given(threshold=positive_money)
+    @_SETTINGS
+    def test_a_written_threshold_switches_the_tier_on(self, site, threshold):
+        trader = start(site, {TIER: threshold})
+        assert trader is not REFUSED and not tier_is_off(trader)
+
+    @pytest.mark.parametrize('variable, value, key, expected', [
+        ('REQUIRE_PROPOSAL_APPROVAL', 'true', GATE, True),
+        ('REQUIRE_PROPOSAL_APPROVAL', 'false', GATE, False),
+        ('APPROVER_REQUIRED_ABOVE_USD', '2500.5', TIER, 2500.5),
+        ('PROPOSAL_TTL_HOURS', '2', TTL, 2.0),
+    ])
+    def test_the_environment_variable_of_a_policy_key_beats_the_file(
+            self, site, monkeypatch, variable, value, key, expected):
+        opposite = {GATE: not expected, TIER: 9_999_999, TTL: 500}[key]
+        monkeypatch.setenv(variable, value)
+        trader = start(site, {key: opposite})
+        assert trader is not REFUSED and in_force(trader, key, expected)
+
+    @given(limits=st.fixed_dictionaries({
+        'max_position_size_pct': st.floats(min_value=0.001, max_value=1.0),
+        'max_daily_loss': st.floats(min_value=1.0, max_value=1e6),
+        'max_open_orders': st.integers(min_value=1, max_value=500),
+        'max_signals_per_hour': st.integers(min_value=1, max_value=500),
+        'max_leverage': st.floats(min_value=0.1, max_value=4.0),
+        'min_margin_cushion': st.floats(min_value=0.0, max_value=1.0),
+        'max_daily_open_notional': st.floats(min_value=0.0, max_value=1e7),
+        'max_daily_open_notional_per_strategy': st.floats(min_value=0.0, max_value=1e7),
+    }))
+    @_SETTINGS
+    def test_every_risk_limit_written_under_its_section_is_the_limit_loaded(self, site, limits):
+        assert set(limits) == {field.name for field in dataclasses.fields(RiskLimits)}
+        trader = start(site, {SECTION: limits})
+        assert trader is not REFUSED
+        assert dataclasses.asdict(RiskLimits.load(str(site[1]))) == limits
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Written wrongly: refused, or at least as strict - the cases that hold today
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+not_hours = st.one_of(
+    st.sampled_from(['soon', '24h', 'one day', 'twenty-four', '1,5', 'nan', 'inf', '-inf', 'true']),
+    st.sampled_from([float('nan'), float('inf'), float('-inf'), True, False]),
+    st.lists(st.integers(), max_size=2), st.dictionaries(st.text(max_size=3), st.integers(), max_size=1))
+
+text_for_a_flag = st.one_of(
+    st.sampled_from(['false', 'False', 'no', 'off', '0', 'true', 'yes', 'on', '1', 'enabled', 'disabled', 'ture']),
+    st.text(min_size=1, max_size=8))
+
+
+class TestWrittenWronglyAndRefusedOrStricter:
+    @given(hours=not_hours)
+    @_SETTINGS
+    def test_a_time_to_live_that_is_not_a_number_of_hours_refuses_to_start(self, site, hours):
+        assert start(site, {TTL: hours}) is REFUSED
+
+    @given(text=text_for_a_flag)
+    @_SETTINGS
+    def test_text_where_the_approval_flag_should_be_never_switches_the_gate_off(self, site, text):
+        """Today any non-empty text is truthy - 'false' included - so the gate is ON:
+        stricter than written, by accident. Refusing the text is equally fine; reading it
+        as off is not."""
+        trader = start(site, {GATE: text})
+        assert trader is REFUSED or gate_is_on(trader)
+
+    @given(text=st.one_of(st.sampled_from(['5,000', '5000', '$5000', '5k', '5e3', 'five thousand', '0', '']),
+                          st.text(min_size=1, max_size=8)))
+    @_SETTINGS
+    def test_text_where_the_threshold_should_be_is_never_read_as_tier_off(self, site, text):
+        """A text threshold reaches the Trader unchanged (BUG-90, below) but cannot be
+        COMPARED with a number: the tier check raises instead of waving the order through,
+        and the same comparison in Trader.connect() ends startup. Never a silent OFF."""
+        if text == '':
+            return                  # an empty value is "nothing written": the documented OFF
+        trader = start(site, {TIER: text})
+        assert trader is REFUSED or not tier_is_off(trader)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Written wrongly and silently not in force: BUG-90
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def one_slip_of_the_hand(key: str, known):
+    """``key`` with one letter dropped, doubled or swapped with its neighbour, an underscore
+    typed as a hyphen, or a letter added at the end - and not, by chance, another real key."""
+    def slip(kind, position, extra):
+        i = position % len(key)
+        if kind == 'drop':
+            return key[:i] + key[i + 1:]
+        if kind == 'double':
+            return key[:i] + key[i] + key[i:]
+        if kind == 'swap':
+            j = position % (len(key) - 1)
+            return key[:j] + key[j + 1] + key[j] + key[j + 2:]
+        if kind == 'hyphen':
+            underscores = [n for n, letter in enumerate(key) if letter == '_']
+            n = underscores[position % len(underscores)]
+            return key[:n] + '-' + key[n + 1:]
+        return key + extra
+    return st.builds(slip, st.sampled_from(['drop', 'double', 'swap', 'hyphen', 'append']),
+                     st.integers(min_value=0, max_value=200), st.sampled_from(['_', 's', 'd', 'e'])
+                     ).filter(lambda slipped: slipped != key and slipped not in known)
+
+
+STRICT = {GATE: True, TIER: 5000, TTL: 1.5}
+
+
+def misspelt_policy_keys(known):
+    return st.sampled_from(POLICY_KEYS).flatmap(
+        lambda key: st.tuples(st.just(key), one_slip_of_the_hand(key, known)))
+
+
+class TestWrittenWronglyAndSilentlyNotInForce:
+    @pytest.mark.xfail(strict=True, reason='BUG-90: a top-level trader.yaml key that matches no constructor parameter is '
+                                           'ignored without a log record at any level, so `require_proposal_aproval: true` '
+                                           'leaves the gate off and `approver_required_above_usd_: 5000` the tier off')
+    @given(data=st.data())
+    @_UNSHRUNK
+    def test_a_misspelt_policy_key_refuses_to_start_or_is_in_force(self, site, data):
+        template, _ = site
+        key, misspelt = data.draw(misspelt_policy_keys(frozenset(template)))
+        trader = start(site, {misspelt: STRICT[key]}, remove=(key,))
+        assert trader is REFUSED or in_force(trader, key, STRICT[key]), \
+            f'`{misspelt}: {STRICT[key]}` started with {key} not in force'
+
+    @pytest.mark.xfail(strict=True, reason='BUG-90: a misspelt risk_limits SECTION name (`risk_limit:`) loads the code '
+                                           'defaults with no log record at any level; only a typo INSIDE the '
+                                           'section is reported')
+    @given(data=st.data())
+    @_UNSHRUNK
+    def test_a_misspelt_risk_limits_section_refuses_to_start_or_is_in_force(self, site, data):
+        template, path = site
+        misspelt = data.draw(one_slip_of_the_hand(SECTION, frozenset(template) | {SECTION}))
+        written = {'max_open_orders': 1, 'max_daily_loss': 50.0}        # stricter than the defaults (15 / 1000.0)
+        trader = start(site, {misspelt: written})
+        loaded = RiskLimits.load(str(path))
+        assert trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0), \
+            f'`{misspelt}:` started on max_open_orders={loaded.max_open_orders}, max_daily_loss={loaded.max_daily_loss}'
+
+    @pytest.mark.xfail(strict=True, reason='BUG-90: YAML values reach Trader.__init__ untyped and '
+                                           'approver_required_above_usd is stored with no validation: a negative '
+                                           'threshold switches the tier off, and text or a boolean is kept as written')
+    @given(written=st.one_of(
+        st.integers(min_value=-10 ** 9, max_value=-1),
+        st.floats(max_value=-0.01, min_value=-1e9, allow_nan=False, allow_infinity=False),
+        st.sampled_from(['5,000', '5000', '$5000', '5k', 'five thousand']),
+        st.just(True)))
+    @_UNSHRUNK
+    def test_a_threshold_that_is_not_an_amount_refuses_to_start(self, site, written):
+        """Negative, text, a boolean: none of them is a threshold. The Trader must not be
+        constructed holding one (the risk limits already refuse all three: coerce_limit)."""
+        trader = start(site, {TIER: written})
+        assert trader is REFUSED, f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}'

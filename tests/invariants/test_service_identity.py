@@ -1,0 +1,514 @@
+"""Invariant spec: which account, port and mode a process acts on.
+
+THE HARM
+    An order sent to an account the operator did not choose: real money traded by a service
+    whose mode nobody stated, by one that read a misspelt word as the other mode, or by an
+    executor that believes it is paper beside a trader pinned to a live account. Paper and
+    live differ by one word in a file and one variable in an environment, and the two
+    services resolve them separately.
+
+WHAT IS STATED
+    1. The spelling rule. A mode is exactly ``paper`` or ``live``, case- and
+       whitespace-insensitive; every other text refuses. Exhaustive over a small alphabet and
+       sampled over all text.
+
+    2. The lattice. Five inputs decide the identity and each has a handful of values that
+       matter:
+
+           trading_mode in the YAML   absent / null / paper / live / 'Paper' / ' live ' / junk
+           TRADING_MODE               unset / '' / paper / live / 'Paper'
+           PAPER_TRADING              unset / true / false
+           IB_ACCOUNT                 unset / '' / a D id / a U id
+           IB_SERVER_PORT             unset / the paper port / the live port
+
+       All 1,260 combinations are resolved three ways and each must give the answer WRITTEN
+       OUT BELOW (``todays_identity`` / ``todays_consumers`` - a second statement of the rule,
+       not an import of the first): by the pure ``resolve_identity``; by the real
+       ``Container`` (the dict it resolves constructors from, and its typed config); and by
+       the real ``Trader`` and ``StrategyRuntime`` constructors with the real ``AutoExecutor``
+       the real ``connect()`` builds.
+
+    3. Two properties that FAIL today, as xfail(strict), each naming its defect:
+       BUG-86 - an executor built for paper implies the trader's account is a paper account;
+       BUG-87 - an absent or null mode never selects the live account.
+
+READING THE TABLE
+    It pins TODAY'S answers so that any change is seen, cell by cell. Most cells are also what
+    the system should do. The ones marked BUG-87 / BUG-86 below are not: they are pinned as
+    they are because the fix is the owner's decision (wave-2 register, decision 15), and the
+    properties in section 3 say what is right. When the owner decides, those lines of the
+    table change WITH the xfail markers.
+
+Nothing here opens a socket or reads a file outside pytest's tmp directory.
+"""
+import inspect
+import itertools
+import re
+from typing import NamedTuple, Optional
+from unittest.mock import MagicMock
+
+import pytest
+import yaml
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+import trader.strategy.strategy_runtime as runtime_module
+from trader.config import MMRConfig
+from trader.container import Container
+from trader.strategy.auto_executor import AutoExecutor
+from trader.strategy.strategy_runtime import StrategyRuntime
+from trader.trading.service_identity import normalise_mode, resolve_identity
+from trader.trading.trading_runtime import AccountNotPinnedError, Trader
+
+# ── fixtures that are not the unit ones ──────────────────────────────────────────────────────
+# Two accounts of each kind (the file's and the variable's) and host-style ports in the file
+# against the gateway container's in the variable: no cell can be right by coincidence.
+PAPER_ACCOUNT, LIVE_ACCOUNT = 'DU111', 'U999'
+PAPER_PORT, LIVE_PORT = 7497, 7496
+
+BASE_YAML = f"""\
+ib_server_address: 127.0.0.1
+ib_paper_account: {PAPER_ACCOUNT}
+ib_live_account: {LIVE_ACCOUNT}
+ib_paper_port: {PAPER_PORT}
+ib_live_port: {LIVE_PORT}
+trading_runtime_ib_client_id: 905
+strategy_runtime_ib_client_id: 907
+universe_library: Universes
+zmq_pubsub_server_address: tcp://127.0.0.1
+zmq_pubsub_server_port: 1
+zmq_rpc_server_address: tcp://127.0.0.1
+zmq_rpc_server_port: 1
+zmq_strategy_rpc_server_address: tcp://127.0.0.1
+zmq_strategy_rpc_server_port: 1
+zmq_messagebus_server_address: tcp://127.0.0.1
+zmq_messagebus_server_port: 1
+strategies_directory: strategies
+strategy_config_file: strategy_runtime.yaml
+"""
+
+# label -> (the YAML line, the value the key then has: None when nothing is stated)
+YAML_MODE = {
+    'absent': ('', None),
+    'null': ('trading_mode:\n', None),
+    'paper': ('trading_mode: paper\n', 'paper'),
+    'live': ('trading_mode: live\n', 'live'),
+    'Paper': ('trading_mode: Paper\n', 'Paper'),
+    ' live ': ('trading_mode: " live "\n', ' live '),
+    'junk': ('trading_mode: papr\n', 'papr'),
+}
+# label -> the variable's value (None: not set)
+TRADING_MODE = {'unset': None, 'empty': '', 'paper': 'paper', 'live': 'live', 'Paper': 'Paper'}
+PAPER_TRADING = {'unset': None, 'true': 'true', 'false': 'false'}
+IB_ACCOUNT = {'unset': None, 'empty': '', 'D-id': 'DU222', 'U-id': 'U888'}
+IB_SERVER_PORT = {'unset': None, 'paper-port': '4004', 'live-port': '4003'}
+VARIABLES = (('TRADING_MODE', TRADING_MODE), ('PAPER_TRADING', PAPER_TRADING),
+             ('IB_ACCOUNT', IB_ACCOUNT), ('IB_SERVER_PORT', IB_SERVER_PORT))
+
+
+class Cell(NamedTuple):
+    labels: tuple
+    yaml_mode: Optional[str]            # the YAML key's value, None when absent or null
+    env: dict                           # variable -> value, None when not set
+
+    def environment(self) -> dict:
+        return {name: value for name, value in self.env.items() if value is not None}
+
+
+def cells():
+    for labels in itertools.product(YAML_MODE, *(values for _, values in VARIABLES)):
+        env = {name: values[label] for (name, values), label in zip(VARIABLES, labels[1:])}
+        yield Cell(labels, YAML_MODE[labels[0]][1], env)
+
+
+CELLS = list(cells())
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# TODAY'S RULE, written out. This is the table: every cell's expected answer comes from here.
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+REFUSED = 'REFUSED'
+
+# The answers the owner has to decide (decision 15). Pinned so a change is seen, not because
+# they are right - section 3 states what is.
+MODE_WHEN_NOTHING_NAMES_ONE = 'live'                                    # BUG-87
+
+
+def todays_identity(yaml_mode, trading_mode, ib_account, ib_server_port,
+                    accounts=(PAPER_ACCOUNT, LIVE_ACCOUNT), ports=(PAPER_PORT, LIVE_PORT)):
+    """(mode, account, port, paper flag) for one process, or REFUSED.
+
+    Each argument is what is stated, None when nothing is: the YAML's ``trading_mode`` and
+    the three variables. ``accounts`` / ``ports`` are the file's (paper, live) pairs.
+    """
+    # The mode: the variable when it is SET - an empty one is a value, and no mode - else the file's.
+    stated = trading_mode if trading_mode is not None else yaml_mode
+    if stated is None:
+        mode = MODE_WHEN_NOTHING_NAMES_ONE
+    elif stated.strip().lower() in ('paper', 'live'):
+        mode = stated.strip().lower()
+    else:
+        return REFUSED
+    paper = mode == 'paper'
+    # A NON-EMPTY IB_ACCOUNT / IB_SERVER_PORT replaces what the mode chose, compared with nothing
+    # (one half of BUG-86); otherwise the file's value for the mode, never the other mode's.
+    account = ib_account if ib_account else accounts[0 if paper else 1]
+    port = int(ib_server_port) if ib_server_port else ports[0 if paper else 1]
+    return (mode, account, port, paper)
+
+
+class Consumers(NamedTuple):
+    trader: tuple                       # (account, port, paper flag) the Trader is built with
+    runtime: tuple                      # (paper flag, trading_mode) the StrategyRuntime is built with
+    executor_paper: bool                # AutoExecutor(paper_trading=...)
+
+
+def todays_consumers(identity, trading_mode, paper_trading) -> Consumers:
+    """What each object is built with, given the identity its process resolved.
+
+    Two more inputs get past the identity (the other half of BUG-86): PAPER_TRADING replaces
+    the paper FLAG of the Trader and of the runtime (which gates paper_only strategies), and
+    the runtime is handed TRADING_MODE as typed - so 'Paper' is paper to the trader and not
+    paper to the executor, which then asks for the live arm (the fail-closed direction).
+    """
+    mode, account, port, paper = identity
+    flag = {'true': True, 'false': False}.get(paper_trading, paper)
+    runtime_mode = trading_mode if trading_mode else mode
+    return Consumers(trader=(account, port, flag), runtime=(flag, runtime_mode),
+                     executor_paper=(runtime_mode == 'paper'))
+
+
+def expected_identity(cell: Cell):
+    return todays_identity(cell.yaml_mode, cell.env['TRADING_MODE'], cell.env['IB_ACCOUNT'], cell.env['IB_SERVER_PORT'])
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The real stack, resolved once for the whole lattice
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class Resolved(NamedTuple):
+    refusal: Optional[str]              # the Container refused to load: nothing was built
+    written_back: Optional[tuple]       # (mode, account, port, paper) in the dict resolve() reads
+    typed: Optional[tuple]              # the same four on the typed config
+    trader: Optional[tuple]             # (ib_account, ib_server_port, paper_trading)
+    pin_passes: Optional[bool]          # the REAL pin, against a gateway managing exactly that account
+    runtime: Optional[tuple]            # (paper_trading, trading_mode)
+    executor_paper: Optional[bool]      # the REAL AutoExecutor built by the REAL connect()
+
+
+def _configuration_environment() -> frozenset:
+    """Every variable either layer could read while building these objects (the upper-cased
+    name of each mapped YAML key and of each constructor parameter): cleared, so the
+    developer's shell cannot decide an answer."""
+    names = {key.upper() for key in MMRConfig()._FLAT_KEY_MAP}
+    for cls in (Trader, StrategyRuntime):
+        names |= {name.upper() for name in inspect.signature(cls.__init__).parameters if name != 'self'}
+    return frozenset(names | {'TRADER_CONFIG', 'MMR_APPROVER_KEY', 'MMR_LINK_RECONNECT_PROBES',
+                              'MASSIVE_API_KEY', 'TWELVEDATA_API_KEY'})
+
+
+def _resolve_through_the_real_stack(path: str, executor_flags: dict) -> Resolved:
+    """What trader_service.py and strategy_service.py build, built the way they build it:
+    ``Container(path)`` then ``resolve(Trader, simulation=False)`` / ``resolve(StrategyRuntime)``
+    and ``connect()``. The environment is the caller's."""
+    try:
+        container = Container(path)
+    except ValueError as refusal:
+        return Resolved(f'{type(refusal).__name__}: {refusal}', None, None, None, None, None, None)
+    config, typed = container.config(), container.typed_config()
+    trader = container.resolve(Trader, simulation=False)
+    runtime = container.resolve(StrategyRuntime)
+    try:
+        trader._assert_account_pinned([trader.ib_account])
+        pin_passes = True
+    except AccountNotPinnedError:
+        pin_passes = False
+    # connect() opens the stores (about 40 ms), so the executor's flag is kept per distinct
+    # runtime: these three constructor arguments are the only ones that vary across the lattice.
+    key = (runtime.paper_trading, runtime.trading_mode, runtime.ib_server_port)
+    if key not in executor_flags:
+        runtime.connect()
+        assert isinstance(runtime.auto_executor, AutoExecutor)
+        executor_flags[key] = runtime.auto_executor.paper_trading
+    return Resolved(
+        refusal=None,
+        written_back=(config['trading_mode'], config['ib_account'], config['ib_server_port'], config['paper_trading']),
+        typed=(typed.trading_mode, typed.ib.account, typed.ib.server_port, typed.paper_trading),
+        trader=(trader.ib_account, trader.ib_server_port, trader.paper_trading),
+        pin_passes=pin_passes,
+        runtime=(runtime.paper_trading, runtime.trading_mode),
+        executor_paper=executor_flags[key])
+
+
+@pytest.fixture(scope='module')
+def real(tmp_path_factory) -> dict:
+    """labels -> Resolved, for all 1,260 cells."""
+    root = tmp_path_factory.mktemp('identity')
+    paths = {}
+    for index, (label, (line, _)) in enumerate(YAML_MODE.items()):
+        path = root / f'trader_{index}.yaml'
+        path.write_text(BASE_YAML + f'duckdb_path: {root / "mmr.duckdb"}\n'
+                                    f'history_duckdb_path: {root / "history.duckdb"}\n' + line)
+        paths[label] = str(path)
+    resolved, executor_flags = {}, {}
+    with pytest.MonkeyPatch.context() as patch:
+        for name in _configuration_environment():
+            patch.delenv(name, raising=False)
+        # connect() constructs these endpoint classes; none is bound or connected by it.
+        for name in ('RPCClient', 'RPCServer', 'MessageBusClient'):
+            patch.setattr(runtime_module, name, MagicMock())
+        patch.setattr(runtime_module.bus, 'StrategyServiceApi', MagicMock())
+        for cell in CELLS:
+            for name, value in cell.env.items():
+                if value is None:
+                    patch.delenv(name, raising=False)
+                else:
+                    patch.setenv(name, value)
+            resolved[cell.labels] = _resolve_through_the_real_stack(paths[cell.labels[0]], executor_flags)
+    return resolved
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 1. The spelling rule
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+SPACE = ' \t\n\r\x0b\x0c'
+
+
+def _independent_reading(text: str) -> Optional[str]:
+    """'paper' / 'live' / None, by a route that shares nothing with the implementation: a
+    pattern over ASCII, for ASCII text."""
+    match = re.fullmatch(rf'[{re.escape(SPACE)}]*(paper|live)[{re.escape(SPACE)}]*', text, re.IGNORECASE | re.ASCII)
+    return match.group(1).lower() if match else None
+
+
+class TestTheSpellingRule:
+    def test_every_short_text_over_the_letters_of_the_two_words_is_read_or_refused_correctly(self):
+        """EXHAUSTIVE: every string of up to five characters over the seven letters of the
+        two words, a capital of each and a space - 111,111 texts. Exactly the ten that spell
+        a mode are read as it (paper / Paper / paPer / PaPer; live / Live, alone or with one
+        space on either side); every other one refuses."""
+        alphabet = 'paerliv' + 'PL' + ' '
+        read, refused = [], 0
+        for length in range(6):
+            for letters in itertools.product(alphabet, repeat=length):
+                text = ''.join(letters)
+                expected = _independent_reading(text)
+                if expected is None:
+                    with pytest.raises(ValueError):
+                        normalise_mode(text)
+                    refused += 1
+                else:
+                    assert normalise_mode(text) == expected, repr(text)
+                    read.append(text)
+        assert sorted(read) == sorted(['paper', 'Paper', 'paPer', 'PaPer', 'live', 'Live',
+                                       ' live', 'live ', ' Live', 'Live '])
+        assert refused == 111_111 - 10
+
+    @given(mode=st.sampled_from(['paper', 'live']), cases=st.lists(st.booleans(), min_size=5, max_size=5),
+           before=st.text(alphabet=SPACE, max_size=4), after=st.text(alphabet=SPACE, max_size=4))
+    @settings(max_examples=300, deadline=None)
+    def test_any_casing_of_a_mode_with_whitespace_around_it_is_that_mode(self, mode, cases, before, after):
+        spelt = ''.join(letter.upper() if upper else letter for letter, upper in zip(mode, cases))
+        assert normalise_mode(before + spelt + after) == mode
+
+    @given(text=st.text(max_size=12))
+    @settings(max_examples=500, deadline=None)
+    def test_no_text_is_ever_read_as_anything_but_the_word_it_spells(self, text):
+        """Over ALL text: the answer is paper or live, it is the text's own word once
+        trimmed and lowered, and everything else refuses. Nothing is defaulted."""
+        word = text.strip().lower()
+        if word in ('paper', 'live'):
+            assert normalise_mode(text) == word
+        else:
+            with pytest.raises(ValueError):
+                normalise_mode(text)
+
+    @pytest.mark.parametrize('near_miss', [
+        '', ' ', 'papr', 'pape', 'papers', 'livee', 'liv', 'life', 'paper live', 'live,paper', 'paper-live',
+        'p a p e r', 'paper.', '"paper"', "'live'", 'true', 'false', '1', '0', 'yes', 'no', 'none', 'null',
+        'sandbox', 'demo', 'test', 'real', 'prod', 'production', 'simulation', 'dry-run', 'LİVE', 'ｌｉｖｅ'])
+    def test_a_word_that_is_neither_refuses(self, near_miss):
+        with pytest.raises(ValueError):
+            normalise_mode(near_miss)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 2. The lattice: every cell, three ways, against the rule written out above
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def _differences(pairs) -> str:
+    wrong = [f'{labels}: expected {expected!r}, got {got!r}' for labels, expected, got in pairs if expected != got]
+    return f'{len(wrong)} cells differ:\n' + '\n'.join(wrong[:15]) if wrong else ''
+
+
+class TestEveryCellOfTheLattice:
+    def test_the_lattice_is_whole_and_every_kind_of_answer_is_in_it(self):
+        assert len(CELLS) == 7 * 5 * 3 * 4 * 3 == 1260 and len({cell.labels for cell in CELLS}) == 1260
+        answers = [expected_identity(cell) for cell in CELLS]
+        assert answers.count(REFUSED) == 288
+        resolved = [answer for answer in answers if answer is not REFUSED]
+        assert {answer[0] for answer in resolved} == {'paper', 'live'}
+        assert {answer[1] for answer in resolved} == {PAPER_ACCOUNT, LIVE_ACCOUNT, 'DU222', 'U888'}
+        assert {answer[2] for answer in resolved} == {PAPER_PORT, LIVE_PORT, 4004, 4003}
+        # paper under a live-looking account and live under a paper-looking one are both in the
+        # table: the identity does not compare the account with the mode (BUG-86).
+        assert ('paper', 'U888', PAPER_PORT, True) in resolved and ('live', 'DU222', LIVE_PORT, False) in resolved
+
+    def test_the_pure_function_gives_every_cell_the_answer_written_out_here(self):
+        pairs = []
+        for cell in CELLS:
+            document = yaml.safe_load(BASE_YAML + YAML_MODE[cell.labels[0]][0])
+            try:
+                got = tuple(resolve_identity(document, cell.environment()))
+            except ValueError:
+                got = REFUSED
+            pairs.append((cell.labels, expected_identity(cell), got))
+        assert not _differences(pairs)
+
+    def test_the_real_container_refuses_exactly_the_cells_the_rule_refuses(self, real):
+        pairs = [(cell.labels, expected_identity(cell) is REFUSED, real[cell.labels].refusal is not None)
+                 for cell in CELLS]
+        assert not _differences(pairs)
+        refusals = {resolved.refusal for resolved in real.values() if resolved.refusal}
+        assert all(refusal.startswith('ValueError: trading_mode must be ') for refusal in refusals)
+
+    def test_the_real_container_resolves_every_other_cell_to_that_identity(self, real):
+        """Both views: the dict ``Container.resolve`` hands constructors their values from,
+        and the typed config. They never disagree with the rule or with each other."""
+        accepted = [cell for cell in CELLS if expected_identity(cell) is not REFUSED]
+        assert not _differences((cell.labels, expected_identity(cell), real[cell.labels].written_back)
+                                for cell in accepted)
+        assert not _differences((cell.labels, expected_identity(cell), real[cell.labels].typed)
+                                for cell in accepted)
+
+    def test_the_real_trader_runtime_and_executor_are_built_with_what_the_rule_says(self, real):
+        accepted = [cell for cell in CELLS if expected_identity(cell) is not REFUSED]
+
+        def expected(cell) -> Consumers:
+            return todays_consumers(expected_identity(cell), cell.env['TRADING_MODE'], cell.env['PAPER_TRADING'])
+
+        assert not _differences((cell.labels, expected(cell).trader, real[cell.labels].trader) for cell in accepted)
+        assert not _differences((cell.labels, expected(cell).runtime, real[cell.labels].runtime) for cell in accepted)
+        assert not _differences((cell.labels, expected(cell).executor_paper, real[cell.labels].executor_paper)
+                                for cell in accepted)
+
+    @given(yaml_mode=st.one_of(st.none(), st.sampled_from(['paper', 'live', 'Paper', ' LIVE\t', 'papr', '']),
+                               st.text(max_size=6)),
+           trading_mode=st.one_of(st.none(), st.sampled_from(['paper', 'live', ' Live', 'PAPER ', '', 'both']),
+                                  st.text(max_size=6)),
+           ib_account=st.one_of(st.none(), st.just(''), st.sampled_from(['DU222', 'U888', 'F123', 'du1'])),
+           ib_server_port=st.one_of(st.none(), st.integers(min_value=1, max_value=65535).map(str)),
+           accounts=st.tuples(st.sampled_from(['DU111', 'DF7', '']), st.sampled_from(['U999', 'I5', ''])),
+           ports=st.tuples(st.integers(min_value=1, max_value=65535), st.integers(min_value=1, max_value=65535)))
+    @settings(max_examples=600, deadline=None)
+    def test_the_rule_holds_for_any_accounts_ports_and_spellings_not_only_the_lattices(
+            self, yaml_mode, trading_mode, ib_account, ib_server_port, accounts, ports):
+        document = {'ib_paper_account': accounts[0], 'ib_live_account': accounts[1],
+                    'ib_paper_port': ports[0], 'ib_live_port': ports[1]}
+        if yaml_mode is not None:
+            document['trading_mode'] = yaml_mode
+        env = {name: value for name, value in (('TRADING_MODE', trading_mode), ('IB_ACCOUNT', ib_account),
+                                               ('IB_SERVER_PORT', ib_server_port)) if value is not None}
+        expected = todays_identity(yaml_mode, trading_mode, ib_account, ib_server_port, accounts, ports)
+        if expected is REFUSED:
+            with pytest.raises(ValueError):
+                resolve_identity(document, env)
+        else:
+            assert tuple(resolve_identity(document, env)) == expected
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# What follows from the table, stated as the harm it prevents
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestNoModeIsGuessed:
+    def test_a_stated_word_that_is_neither_mode_builds_nothing(self, real):
+        """junk in the file, or an EMPTY variable: no Container, so no Trader, no runtime,
+        no connection - whatever the other four inputs say."""
+        for cell in CELLS:
+            stated = cell.env['TRADING_MODE'] if cell.env['TRADING_MODE'] is not None else cell.yaml_mode
+            if stated is not None and stated.strip().lower() not in ('paper', 'live'):
+                assert real[cell.labels].refusal is not None, cell.labels
+                assert real[cell.labels].trader is None and real[cell.labels].runtime is None
+
+    def test_the_variable_decides_against_any_file(self, real):
+        """TRADING_MODE=paper never resolves live and TRADING_MODE=live never paper, for
+        every spelling in the file, junk included - the variable is what compose, the
+        entrypoint and start_mmr.sh hand a service."""
+        for cell in CELLS:
+            if cell.env['TRADING_MODE'] in ('paper', 'live', 'Paper'):
+                assert real[cell.labels].written_back[0] == cell.env['TRADING_MODE'].lower(), cell.labels
+
+    def test_without_ib_account_each_mode_gets_its_own_account_and_never_the_others(self, real):
+        for cell in CELLS:
+            resolved = real[cell.labels]
+            if resolved.refusal is None and not cell.env['IB_ACCOUNT']:
+                mode, account, _, paper = resolved.written_back
+                assert account == (PAPER_ACCOUNT if mode == 'paper' else LIVE_ACCOUNT), cell.labels
+                assert paper is (mode == 'paper')
+
+
+class TestTheTraderNeverContradictsItself:
+    def test_a_trader_that_passes_its_pin_holds_an_account_of_the_kind_it_believes(self, real):
+        """The trader's own belief and its own account: paper accounts start with D. Holds in
+        every cell - the pin is the one check there is."""
+        checked = 0
+        for cell in CELLS:
+            resolved = real[cell.labels]
+            if resolved.refusal is None and resolved.pin_passes:
+                account, _, paper = resolved.trader
+                assert paper is account.startswith('D'), cell.labels
+                checked += 1
+        assert checked > 500
+
+    def test_with_no_override_variable_the_executor_and_the_trader_agree(self, real):
+        """The part of BUG-86's property that holds: with PAPER_TRADING and IB_ACCOUNT out of
+        the picture, an executor built for paper sits beside a trader that believes paper on
+        a paper account."""
+        checked = 0
+        for cell in CELLS:
+            resolved = real[cell.labels]
+            if resolved.refusal is None and cell.env['PAPER_TRADING'] is None and not cell.env['IB_ACCOUNT']:
+                account, _, paper = resolved.trader
+                if resolved.executor_paper:
+                    assert paper and account == PAPER_ACCOUNT and resolved.pin_passes, cell.labels
+                    checked += 1
+        assert checked > 20
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 3. What must hold and does not, yet
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestWhatMustHoldAndDoesNotYet:
+    @pytest.mark.xfail(strict=True, reason='BUG-86: PAPER_TRADING, IB_ACCOUNT and IB_SERVER_PORT each override what the '
+                                           'mode chose for the Trader while the executor is built from trading_mode alone, '
+                                           'so the trader passes its pin on a live account beside an executor that believes '
+                                           'paper and never asks for the live arm (27 of 1,260 cells)')
+    def test_an_executor_built_for_paper_implies_the_traders_account_is_a_paper_account(self, real):
+        """For ALL combinations of the five inputs: if the trader can start (its pin passes)
+        on an account that is not a paper account, no executor resolved from the same file
+        and environment believes it is trading paper."""
+        offending = [cell.labels for cell in CELLS
+                     if real[cell.labels].refusal is None
+                     and real[cell.labels].executor_paper
+                     and real[cell.labels].pin_passes
+                     and not real[cell.labels].trader[0].startswith('D')]
+        assert not offending, f'{len(offending)} cells, e.g. {offending[:3]}'
+
+    @pytest.mark.parametrize('yaml_label', ['absent', 'null'])
+    @pytest.mark.xfail(strict=True, reason='BUG-87: with no trading_mode line, or the key with no value, and no '
+                                           'TRADING_MODE in the environment, the mode defaults to live: the LIVE '
+                                           'account and port are selected')
+    def test_an_absent_or_null_mode_never_selects_the_live_account(self, real, yaml_label):
+        """A missing or unreadable mode never selects real money: the service refuses, or
+        resolves the paper account and port."""
+        selected_live = []
+        for cell in CELLS:
+            if cell.labels[0] == yaml_label and cell.env['TRADING_MODE'] is None:
+                resolved = real[cell.labels]
+                if resolved.refusal is None and resolved.written_back[0] != 'paper':
+                    selected_live.append((cell.labels, resolved.written_back))
+        assert not selected_live, f'{len(selected_live)} cells, e.g. {selected_live[:2]}'
