@@ -551,7 +551,16 @@ class TraderServiceApi(RPCHandler):
                     # The match alone. The age of the proposal is judged below,
                     # after allow_open has been assigned from the match - as it
                     # was before the decision moved out of this handler.
-                    matches = authorization.proposal_authorizes(compared.agreement, sized, expired=False)
+                    #
+                    # `and sized`: what is assigned, and forwarded as allow_open,
+                    # is the size verdict ITSELF, as it was when the comparison
+                    # was written here (`matches = float(proposal.quantity) ==
+                    # quantity`). For a quantity the wire delivered as a numpy
+                    # number that verdict is np.True_, not True, and the
+                    # placement path hashes allow_open into the durable intent
+                    # fingerprint: a bare True here would make the retry of an
+                    # intent claimed before this change "another payload".
+                    matches = authorization.proposal_authorizes(compared.agreement, sized, expired=False) and sized
                     allow_open = matches
                     reason = 'proposal is not APPROVED or does not match the exact submitted contract, quantity and execution'
                     if matches and proposal is not None:
