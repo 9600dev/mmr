@@ -50,9 +50,18 @@ CONTRACTS
     ``sys.stderr`` and ``socket.socket`` process-wide for the duration of the
     call, and this runs on the exit path of a multi-threaded service. The
     postconditions on ``reserved_capacity`` are guarded by "every quantity is
-    a finite number >= 0" (which is what ``working_quantity`` returns), so a
-    caller that hands over something else gets the answer it got inline and
-    never a contract error.
+    a float, finite and >= 0" (which is what the chokepoint hands over: the
+    readers turn every broker number into a float before
+    ``working_quantity`` sees it), so a caller that hands over something else
+    gets the answer it got inline and never a contract error. "A float" is
+    part of the guard for a reason: the clauses compare a float result with
+    the quantities themselves, and an exact number a double cannot hold (an
+    int above 2**53, a Fraction) is rounded on its way into the sum. Without
+    it ``reserved_capacity([(2**64 + 1, '', 0)])`` raised a contract error
+    where the inline arithmetic returned 1.8446744073709552e+19. The
+    postconditions read ``orders`` a second time, so it has to be a real
+    sequence, as annotated (the chokepoint passes a list): a one-shot
+    iterable is used up by the body and then fails the contract.
 
     The clauses are true of IEEE doubles, not only of real numbers. That is
     why the two exact ones compare against the same left-to-right running sum
@@ -122,30 +131,31 @@ def working_quantity(total: float, filled: float, remaining: float) -> float:
     return max(0.0, total - filled, remaining)
 
 
-# Every clause below is guarded by "all quantities are finite numbers >= 0".
+# Every clause below is guarded by "all quantities are floats, finite and >= 0"
+# (see CONTRACTS in the module docstring for why "floats").
 #
 # No order's claim is lost: the book reserves at least each single order.
 @deal.ensure(
-    lambda _: (not all(math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
+    lambda _: (not all(isinstance(q, float) and math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
                or all(_.result >= q for q, _g, _t in _.orders)),
     message='a book reserved less than one of its own working orders')
 # Orders that can all execute add up: nothing outside a blocking group is
 # absorbed by another order. (The sum -> max mutant dies here.)
 @deal.ensure(
-    lambda _: (not all(math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
+    lambda _: (not all(isinstance(q, float) and math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
                or _.result >= functools.reduce(
                    operator.add, [q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0)),
     message='independent working orders (ocaType 3 included) must reserve their SUM')
 # With no blocking group the answer is exactly that running sum: nothing is
 # counted twice either.
 @deal.ensure(
-    lambda _: (not all(math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
+    lambda _: (not all(isinstance(q, float) and math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
                or any(g and t in (1, 2) for _q, g, t in _.orders)
                or _.result == functools.reduce(operator.add, [q for q, _g, _t in _.orders], 0.0)),
     message='a book with no blocking OCA group must reserve exactly the sum of its orders')
 # One blocking group holding every order reserves exactly its largest member.
 @deal.ensure(
-    lambda _: (not all(math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
+    lambda _: (not all(isinstance(q, float) and math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
                or len(_.orders) == 0
                or not all(g and t in (1, 2) for _q, g, t in _.orders)
                or len({g for _q, g, _t in _.orders}) != 1
@@ -154,7 +164,7 @@ def working_quantity(total: float, filled: float, remaining: float) -> float:
 # Never more than every order executing in full. The factor allows for float
 # rounding only: a sum of n non-negative doubles is within n ulps of exact.
 @deal.ensure(
-    lambda _: (not all(math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
+    lambda _: (not all(isinstance(q, float) and math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
                or _.result <= sum(q for q, _g, _t in _.orders)
                * (1.0 + 4.0 * len(_.orders) * sys.float_info.epsilon)),
     message='a book reserved more than the sum of all its working orders')
