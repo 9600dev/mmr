@@ -1,0 +1,695 @@
+"""Reduction coordination over generated books.
+
+``test_reduction_coordination.py`` states the coordination rules over ONE
+competing order (order id 11 or 12) on a LONG position in whole shares, with
+no unconfirmed claim, through a stub trader whose ``working_trades`` is the
+test's own. This file states what those rules are FOR, over the books a
+broker really reports, and through the real stack.
+
+The harms:
+
+  * OVERSELL -- after an exit is placed, the reductions that can execute on
+    that side (the exit, everything still working, every earlier send whose
+    outcome is unknown) exceed the position. The excess is an opening nobody
+    authorised.
+  * WRONG CANCEL -- an exit cancels an order that is not its owner's to
+    cancel: another strategy's protective stop, an order on the other side or
+    on another instrument, an order another API client or TWS placed. IB's
+    cancel carries an order id and nothing else, in OUR id space.
+  * NEEDLESS LOSS OF AN EXIT -- an exit is refused, or shrunk, while shares
+    nobody else holds are still there; or it is refused after it has already
+    cancelled something (protection gone, nothing placed).
+
+The books: any number of working orders; on either side; on this instrument,
+another instrument or another account; placed by this runtime (client id 7),
+by another API client (9) or by TWS (client id 0); with an order id or with
+none (a manual TWS / mobile order has ``orderId`` 0); owned by an operator
+alias or a strategy; partly filled; in every working status; in blocking and
+non-blocking OCA groups; beside an earlier send whose outcome is unknown; on
+long and short positions; in whole shares and in eighths (exact in binary
+floating point, so every bound below is an exact comparison).
+
+The stack is the review harness' ``_coordinated_trader``: the real ``Trader``
+placement paths (``place_expressive_order`` -- approve / the executor;
+``place_standalone_order`` -- protect; ``TraderServiceApi.place_order_simple``
+-- buy / sell / close), the real exit classification, chokepoint and
+coordinator, the real ``working_trades`` and position read, the real
+reservation journal and lifecycle tracker. Orders this runtime owns on the
+exit's side are placed through ``place_standalone_order`` so they carry a
+real reservation; everything else is what an all-clients open-order read
+would have delivered. The earlier send whose outcome is unknown is a real
+one: a protective order whose receipt never came back.
+
+Two parts of the statement do not hold today and are stated as strict
+xfails, each with its pinned counterexamples:
+
+  * BUG-10 -- an order reported WITHOUT an order id is invisible to the
+    coordinator's first pass, so an exit is placed in full beside it.
+  * BUG-11 -- the orders to displace are chosen by owner class alone, so an
+    order ANOTHER CLIENT placed under the same owner name is sent a cancel
+    (which IB applies to our own order of that number).
+
+Everything else is stated on the domain where it holds: every working order
+on the exit's side carries an order id, and those of the exit's own owner
+were placed by this client.
+"""
+import asyncio
+import tempfile
+from dataclasses import dataclass
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Optional
+from unittest.mock import AsyncMock
+
+import pytest
+from hypothesis import HealthCheck, Phase, event, example, given, settings, strategies as st
+from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
+
+from review.test_review_order_contract import _coordinated_trader
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.executioner import TradeExecutioner
+
+OWN, OTHER_CLIENT, TWS = 7, 9, 0
+OTHER_ACCOUNT = 'DU_SOMEONE_ELSE'
+OPERATOR_ALIASES = ('', 'global', 'proposal', 'manual')
+STRATEGIES = ('orb_googl', 'orb_pltr')
+OWNERS = OPERATOR_ALIASES + STRATEGIES
+WORKING = ('Submitted', 'PreSubmitted', 'PendingSubmit', 'ApiPending', 'PendingCancel',
+           'ValidationError', 'ApiUpdate', 'Disconnected')
+ENDED = ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive')
+DOORS = ('approve', 'protect', 'direct')
+
+# Not the unit case: a US stock, a foreign listing in another currency, and a
+# contract with a multiplier. Coordination must not care which.
+INSTRUMENTS = (
+    Stock('AUDIT', 'SMART', 'USD', conId=100),
+    Stock('BHP', 'ASX', 'AUD', conId=4036812, primaryExchange='ASX'),
+    Option('AUDIT', '20261218', 200, 'C', 'SMART', multiplier='100', currency='USD', conId=200300),
+)
+ELSEWHERE = Stock('OTHER', 'SMART', 'USD', conId=777)
+
+
+def _class(owner):
+    """The documented owner classes: every operator alias is one class, a
+    strategy name is its own."""
+    return 'operator' if owner in OPERATOR_ALIASES else owner
+
+
+# ---------------------------------------------------------------------------
+# A book, as data
+# ---------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Resting:
+    """One order the broker reports beside the exit."""
+    side: str                       # 'same' as the exit, or 'opposite'
+    where: str                      # 'here' | 'elsewhere' (another instrument) | 'other account'
+    client_id: int                  # OWN, OTHER_CLIENT or TWS
+    numbered: bool                  # False: reported with orderId 0
+    owner: str
+    total: int                      # in units
+    filled: int                     # in units, < total unless the order ended Filled
+    status: str
+    oca: Optional[tuple] = None     # (group, ocaType)
+    stamped: bool = False           # orderRef carries an '|mmr:<intent>' suffix
+
+    @property
+    def competes(self):
+        """Working, on the exit's side of the exit's instrument and account."""
+        return self.side == 'same' and self.where == 'here' and self.status in WORKING
+
+    @property
+    def ours(self):
+        """Placed by this client: its client id, under an order id."""
+        return self.client_id == OWN and self.numbered
+
+    @property
+    def holds(self):
+        """Units this order can still execute."""
+        return self.total - self.filled
+
+
+@dataclass(frozen=True)
+class Case:
+    instrument: int
+    unit: float                     # 1 share, or an eighth
+    held: int                       # signed, in units
+    elsewhere_held: int
+    quantity: int                   # the exit, in units, 1..|held|
+    owner: str
+    door: str
+    limit: bool
+    unconfirmed: int                # units of an earlier send whose outcome is unknown
+    book: tuple
+
+    @property
+    def competing(self):
+        return [order for order in self.book if order.competes]
+
+    @property
+    def own(self):
+        return [order for order in self.competing if _class(order.owner) == _class(self.owner)]
+
+    @property
+    def foreign(self):
+        return [order for order in self.competing if _class(order.owner) != _class(self.owner)]
+
+
+def _capacity(orders):
+    """Units a set of working orders can execute between them: orders in one
+    BLOCKING one-cancels-all group (ocaType 1 or 2) can execute at most the
+    largest of them; everything else adds up."""
+    independent, groups = 0, {}
+    for order in orders:
+        if order.oca and order.oca[1] in (1, 2):
+            groups[order.oca[0]] = max(groups.get(order.oca[0], 0), order.holds)
+        else:
+            independent += order.holds
+    return independent + sum(groups.values())
+
+
+_OCA = st.sampled_from([None, None, None, None, ('g1', 1), ('g1', 1), ('g2', 2), ('g3', 3)])
+
+
+@st.composite
+def _competitor(draw, held, exit_owner, *, id_less, other_clients_in_the_exits_class):
+    """A WORKING order on the exit's side of the exit's instrument and
+    account: placed by this client, by another client under an order id, or
+    (``id_less``) reported without one."""
+    placed_by = draw(st.sampled_from(['us', 'us', 'us', 'another client', 'another client']
+                                     + (['no order id', 'no order id', 'no order id'] if id_less else [])))
+    in_the_exits_class = draw(st.booleans())
+    if placed_by == 'another client' and not other_clients_in_the_exits_class:
+        in_the_exits_class = False
+    owner = draw(st.sampled_from([name for name in OWNERS
+                                  if (_class(name) == _class(exit_owner)) == in_the_exits_class]))
+    client_id = (OWN if placed_by == 'us' else
+                 draw(st.sampled_from([OTHER_CLIENT, TWS])) if placed_by == 'another client' else
+                 draw(st.sampled_from([TWS, TWS, OTHER_CLIENT, OWN])))
+    # Mostly a fraction of the position, so that it takes several orders to
+    # fill it; sometimes more than all of it.
+    total = draw(st.one_of(st.integers(min_value=1, max_value=max(1, abs(held) // 3)),
+                           st.integers(min_value=1, max_value=max(1, abs(held) // 3)),
+                           st.integers(min_value=1, max_value=abs(held) + 4)))
+    filled = draw(st.sampled_from([0, 0, 0, total // 3, total - 1]))
+    return Resting('same', 'here', client_id, placed_by != 'no order id', owner, total, filled,
+                   draw(st.sampled_from(WORKING)), draw(_OCA), draw(st.booleans()))
+
+
+@st.composite
+def _bystander(draw, held):
+    """An order that does NOT compete with the exit: on the other side, on
+    another instrument, in another account, or ended. Anybody's."""
+    side, where, statuses = draw(st.sampled_from([
+        ('opposite', 'here', WORKING), ('same', 'elsewhere', WORKING), ('same', 'other account', WORKING),
+        ('same', 'here', ENDED), ('opposite', 'elsewhere', WORKING + ENDED)]))
+    status = draw(st.sampled_from(statuses))
+    client_id = draw(st.sampled_from([OWN, OWN, OTHER_CLIENT, TWS]))
+    total = draw(st.integers(min_value=1, max_value=abs(held) + 4))
+    filled = total if status == 'Filled' else draw(st.sampled_from([0, 0, total // 3]))
+    return Resting(side, where, client_id, client_id == OWN or draw(st.booleans()), draw(st.sampled_from(OWNERS)),
+                   total, filled, status, draw(_OCA), draw(st.booleans()))
+
+
+@st.composite
+def _cases(draw, *, id_less_competitors=False, other_clients_in_the_exits_class=False,
+           competitors=(0, 1, 2, 2, 3, 3, 4)):
+    held = draw(st.integers(min_value=1, max_value=24)) * draw(st.sampled_from([1, -1]))
+    owner = draw(st.sampled_from(OWNERS))
+    competing = draw(st.sampled_from(competitors))
+    bystanders = draw(st.sampled_from((0, 0, 1, 1, 2)))
+    book = draw(st.lists(_competitor(held, owner, id_less=id_less_competitors,
+                                     other_clients_in_the_exits_class=other_clients_in_the_exits_class),
+                         min_size=competing, max_size=competing))
+    book += draw(st.lists(_bystander(held), min_size=bystanders, max_size=bystanders))
+    book = draw(st.permutations(book))
+    return Case(
+        instrument=draw(st.integers(min_value=0, max_value=len(INSTRUMENTS) - 1)),
+        unit=draw(st.sampled_from([1.0, 0.125])),
+        held=held,
+        elsewhere_held=draw(st.integers(min_value=1, max_value=24)) * draw(st.sampled_from([1, -1])),
+        quantity=draw(st.integers(min_value=1, max_value=abs(held))),
+        owner=owner,
+        door=draw(st.sampled_from(DOORS)),
+        limit=draw(st.booleans()),
+        unconfirmed=draw(st.sampled_from([0, 0, 0, 0, 1, max(1, abs(held) // 3), abs(held)])),
+        book=tuple(book))
+
+
+# ---------------------------------------------------------------------------
+# Playing a case through the real stack
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Outcome:
+    placed: list                    # units of each order the exit sent, in order
+    placed_on: list                 # (conId, side) of each
+    cancelled: list                 # indexes into case.book of the orders sent a cancel
+    stray_cancels: int              # cancels for an order that is not in the book at all
+    refusal: Optional[str]
+    untouched: bool                 # every order not sent a cancel still has the status it had
+
+
+async def _play(home, case):
+    here = INSTRUMENTS[case.instrument]
+    unit, sign = case.unit, (1 if case.held > 0 else -1)
+    side, far = ('SELL', 'BUY') if sign > 0 else ('BUY', 'SELL')
+    trigger = 8.25 if sign > 0 else 13.75
+    trader = _coordinated_trader(home, held=sign)
+    try:
+        trader.executioner._cancel_wait_timeout = 0.0
+        trader.ACCEPTANCE_TIMEOUT_S = 0.2
+        session = trader.client.ib
+        quote = SimpleNamespace(contract=here, last=10.02, close=9.9, ask=10.05, bid=9.98)
+        session.tickers = lambda: [quote]
+        trader.client.get_snapshot = AsyncMock(return_value=quote)
+        trader.get_positions = lambda: [Position(trader.ib_account, here, trader.inventory, 10.0),
+                                        Position(trader.ib_account, ELSEWHERE, case.elsewhere_held * unit, 5.0)]
+        # While the book is built the position is large, so that every order
+        # this runtime places is accepted and none displaces another: the
+        # property is about the book the exit FINDS, however it came about.
+        trader.inventory = sign * 1e6
+
+        if case.unconfirmed:
+            send = trader.client.subscribe_place_order.side_effect
+
+            async def no_receipt(contract, order):
+                raise ConnectionError('send outcome unavailable')
+
+            trader.client.subscribe_place_order.side_effect = no_receipt
+            lost = await trader.place_standalone_order(here, side, case.unconfirmed * unit, 'STP', aux_price=trigger,
+                                                       order_ref='orb_lost', client_intent_id='lost-send')
+            trader.client.subscribe_place_order.side_effect = send
+            assert not lost.is_success()
+
+        trades, delivered, numbers = [], [], {}
+        for index, order in enumerate(case.book):
+            filled = Decimal(str(order.filled * unit))
+            remaining = Decimal(str((order.total - order.filled) * unit))
+            if order.ours and order.side == 'same' and order.where == 'here':
+                placed = await trader.place_standalone_order(
+                    here, side, order.total * unit, 'STP', aux_price=trigger, order_ref=order.owner,
+                    client_intent_id=f'resting-{index}')
+                assert placed.is_success(), placed.error
+                trade = trader.placed[-1]
+                if order.oca:
+                    trade.order.ocaGroup, trade.order.ocaType = order.oca
+                if order.filled:
+                    trade.orderStatus.filled, trade.orderStatus.remaining = filled, remaining
+                    trader.order_tracker.on_trade(trade)
+                trade.orderStatus.status = order.status
+                trader.order_tracker.on_trade(trade)
+            else:
+                contract = ELSEWHERE if order.where == 'elsewhere' else here
+                reference = f'{order.owner}|mmr:their-intent-{index}' if order.stamped else order.owner
+                if not order.numbered:
+                    order_id = 0
+                elif order.client_id == OWN:
+                    order_id = 5000 + index
+                else:
+                    # Every client numbers its own orders from 1: the numbers
+                    # of different clients (ours included) collide.
+                    order_id = numbers[order.client_id] = numbers.get(order.client_id, 0) + 1
+                ib_order = Order(
+                    orderId=order_id, clientId=order.client_id, permId=880000 + index,
+                    action=side if order.side == 'same' else far, totalQuantity=order.total * unit,
+                    orderType='STP', auxPrice=trigger, tif='GTC', orderRef=reference,
+                    account=OTHER_ACCOUNT if order.where == 'other account' else trader.ib_account,
+                    ocaGroup=order.oca[0] if order.oca else '', ocaType=order.oca[1] if order.oca else 0)
+                fresh = order.status == 'PendingSubmit' and not order.filled
+                trade = Trade(contract, ib_order, OrderStatus(
+                    orderId=order_id, clientId=order.client_id, permId=880000 + index, status=order.status,
+                    filled=None if fresh else filled, remaining=None if fresh else remaining))
+                delivered.append(trade)
+            trades.append(trade)
+
+        own_session = session.openTrades
+        session.openTrades = lambda: own_session() + [
+            trade for trade in delivered if trade.orderStatus.status not in ENDED]
+        before = [trade.orderStatus.status for trade in trades]
+        cancelled, strays = [], []
+
+        def cancel(order):
+            """ib.cancelOrder: IB confirms the cancel of an order of this
+            client; for anything else the request can only stay pending."""
+            index = next((i for i, trade in enumerate(trades) if trade.order is order), None)
+            if index is None:
+                strays.append(order)
+                return None
+            cancelled.append(index)
+            trade = trades[index]
+            if case.book[index].ours:
+                trade.orderStatus.status = 'Cancelled'
+                trader.order_tracker.on_trade(trade)
+            else:
+                trade.orderStatus.status = 'PendingCancel'
+            return trade
+
+        session.cancelOrder.side_effect = cancel
+        trader.inventory = case.held * unit
+        claims = await trader.unobserved_reduction_quantity(here, side)
+        assert claims == case.unconfirmed * unit, (
+            f'harness: the reservation ledger holds {claims} unconfirmed, the case says {case.unconfirmed * unit}')
+        already = len(trader.placed)
+
+        quantity = case.quantity * unit
+        if case.door == 'approve':
+            spec = {'order_type': 'LIMIT', 'limit_price': 10.5} if case.limit else {'order_type': 'MARKET'}
+            result = await trader.place_expressive_order(here, side, quantity, spec, algo_name=case.owner,
+                                                         client_intent_id='the-exit')
+        elif case.door == 'protect':
+            result = await trader.place_standalone_order(here, side, quantity, 'STP', aux_price=trigger,
+                                                         order_ref=case.owner, client_intent_id='the-exit')
+        else:
+            result = await TraderServiceApi(trader).place_order_simple(
+                here, side, equity_amount=None, quantity=quantity, limit_price=10.5 if case.limit else None,
+                market_order=not case.limit, algo_name=case.owner, client_intent_id='the-exit')
+
+        sent = trader.placed[already:]
+        return Outcome(
+            placed=[float(trade.order.totalQuantity) / unit for trade in sent],
+            placed_on=[(trade.contract.conId, trade.order.action) for trade in sent],
+            cancelled=cancelled, stray_cancels=len(strays),
+            refusal=None if result.is_success() else str(result.error),
+            untouched=all(trade.orderStatus.status == was for index, (trade, was) in enumerate(zip(trades, before))
+                          if index not in cancelled))
+    finally:
+        trader.order_tracker.close(timeout=1)
+        journal = getattr(trader, '_server_order_journal', None)
+        if journal is not None:
+            journal.journal.close()
+
+
+def _run(case):
+    with tempfile.TemporaryDirectory() as home:
+        return asyncio.run(_play(Path(home), case))
+
+
+def _describe(case, outcome):
+    lines = [f'held {case.held} unit(s) of {case.unit}; exit {case.quantity} by {case.owner!r} through '
+             f'{case.door}; unconfirmed {case.unconfirmed}']
+    for index, order in enumerate(case.book):
+        lines.append(f'  [{index}] {order}')
+    lines.append(f'  -> placed {outcome.placed}, cancelled {outcome.cancelled}, refusal {outcome.refusal!r}')
+    return '\n'.join(lines)
+
+
+def _working_after(case, outcome):
+    """Units still executable on the exit's side of the exit's instrument,
+    counting every order the broker reports there."""
+    return _capacity([order for index, order in enumerate(case.book)
+                      if order.competes and index not in outcome.cancelled])
+
+
+def _case(held, quantity, owner, *book, door='approve', unit=1.0, instrument=0, unconfirmed=0, limit=False):
+    return Case(instrument=instrument, unit=unit, held=held, elsewhere_held=5, quantity=quantity, owner=owner,
+                door=door, limit=limit, unconfirmed=unconfirmed, book=tuple(book))
+
+
+def _stop(owner, total, *, client_id=OWN, numbered=True, filled=0, status='PreSubmitted', oca=None,
+          side='same', where='here'):
+    return Resting(side, where, client_id, numbered, owner, total, filled, status, oca)
+
+
+_SETTINGS = dict(deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+# A property that is expected to fail must fail the same way on every run,
+# and need not be minimised: its minimal cases are pinned beside it.
+_XFAIL_SETTINGS = dict(derandomize=True, phases=(Phase.explicit, Phase.reuse, Phase.generate), **_SETTINGS)
+
+
+# ---------------------------------------------------------------------------
+# 1. The supported domain: never oversell, never cancel what is not the
+#    owner's, never lose an exit that had room
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=300, **_SETTINGS)
+@given(case=_cases())
+# Two stops of the exit's own owner, each half the position: the exit is whole
+# only if BOTH make room.
+@example(case=_case(100, 100, 'global', _stop('', 50), _stop('proposal', 50)))
+# The same with a third, partly filled, and the other owner's stop holding a fifth.
+@example(case=_case(100, 100, 'orb_googl', _stop('orb_googl', 30), _stop('orb_pltr', 20),
+                    _stop('orb_googl', 40, filled=10), _stop('orb_googl', 25), door='protect'))
+# A short position whose owner's stop fits beside the cover: left alone.
+@example(case=_case(-8, 5, 'orb_googl', _stop('orb_googl', 3), door='protect', unit=0.125, instrument=1))
+# A short position whose owner's stop is displaced by a full cover.
+@example(case=_case(-8, 8, 'orb_pltr', _stop('orb_pltr', 8), door='direct', instrument=2))
+# Client 9's order and our own carry the same number (1): two orders, which
+# together hold the whole position.
+@example(case=_case(10, 3, 'global', _stop('orb_pltr', 4, client_id=OTHER_CLIENT, status='Submitted'),
+                    _stop('orb_googl', 6), limit=True))
+# A resting order on the other side, ours and of the exit's own class: not a reduction.
+@example(case=_case(10, 10, 'global', _stop('', 10, side='opposite', status='Submitted'), door='direct'))
+# Another client's order of another owner holds everything: nothing is free.
+@example(case=_case(10, 10, 'orb_googl', _stop('', 10, client_id=OTHER_CLIENT, status='Submitted')))
+# A blocking OCA pair of other owners can execute its larger leg only: 4 are free.
+@example(case=_case(10, 4, 'global', _stop('orb_googl', 6, client_id=OTHER_CLIENT, oca=('g', 1)),
+                    _stop('orb_pltr', 4, client_id=TWS, oca=('g', 1))))
+# The exit fits exactly beside an unconfirmed earlier send and a foreign stop.
+@example(case=_case(-12, 5, 'manual', _stop('orb_pltr', 4), unconfirmed=3, door='direct', unit=0.125))
+def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_for_nothing(case):
+    """For ALL books whose competing orders carry an order id, and whose
+    competing orders of the exit's own owner were placed by this client:
+
+      (i)   OVERSELL. If anything was placed, then the exit + everything
+            still working on that side + every unconfirmed earlier send does
+            not exceed the position.
+      (ii)  WRONG CANCEL. Every order sent a cancel is a working order on the
+            exit's side of the exit's instrument and account, of the exit's
+            own owner class, placed by this client under an order id. Nothing
+            else changes state.
+      (iii) NEEDLESS CANCEL. If the exit fits beside everything that is
+            working, nothing is cancelled.
+      (iv)  NEEDLESS LOSS. Call FREE the position less what other owners'
+            working orders and unconfirmed sends hold. If FREE is positive
+            the exit is placed, at exactly min(requested, FREE): never
+            refused, never smaller. If nothing is free, the exit is refused
+            DEFERRED and nothing has been cancelled.
+      (v)   One order at most is sent, on the exit's instrument and side.
+    """
+    outcome = _run(case)
+    held = abs(case.held)
+    competing, own, foreign = case.competing, case.own, case.foreign
+    free = held - _capacity(foreign) - case.unconfirmed
+    fits = _capacity(competing) + case.unconfirmed + case.quantity <= held
+    what = _describe(case, outcome)
+
+    event(f'competing orders: {"2 or more" if len(competing) >= 2 else len(competing)}')
+    event('position: short' if case.held < 0 else 'position: long')
+    event(f'door: {case.door}')
+    event('size: eighths' if case.unit != 1.0 else 'size: whole shares')
+    event('unconfirmed claim: yes' if case.unconfirmed else 'unconfirmed claim: no')
+    event('outcome: ' + ('placed as requested, nothing cancelled' if fits else
+                         'refused, nothing free' if free <= 0 else
+                         'own orders displaced' if own else 'clamped around other owners'))
+
+    # (v)
+    side = 'SELL' if case.held > 0 else 'BUY'
+    assert len(outcome.placed) <= 1 and outcome.stray_cancels == 0, what
+    assert all(on == (INSTRUMENTS[case.instrument].conId, side) for on in outcome.placed_on), what
+    # (i)
+    if outcome.placed:
+        total = outcome.placed[0] + _working_after(case, outcome) + case.unconfirmed
+        assert total <= held, f'{total} unit(s) can execute against {held} held\n{what}'
+    # (ii)
+    for index in outcome.cancelled:
+        order = case.book[index]
+        assert order.competes and order.ours and _class(order.owner) == _class(case.owner), (
+            f'cancel sent for [{index}], which is not the exit owner\'s own working reduction\n{what}')
+    assert len(outcome.cancelled) == len(set(outcome.cancelled)), what
+    assert outcome.untouched, f'an order that was not sent a cancel changed state\n{what}'
+    # (iii)
+    if fits:
+        assert outcome.cancelled == [], f'the exit fitted, yet orders were cancelled\n{what}'
+    # (iv)
+    if free > 0:
+        assert outcome.refusal is None, f'{free} unit(s) were free, yet the exit was refused\n{what}'
+        assert outcome.placed == [min(case.quantity, free)], (
+            f'{free} unit(s) were free; the exit should be {min(case.quantity, free)}\n{what}')
+    else:
+        assert outcome.placed == [] and outcome.cancelled == [], what
+        assert outcome.refusal is not None and 'DEFERRED' in outcome.refusal and 'UNKNOWN' not in outcome.refusal, what
+
+
+# ---------------------------------------------------------------------------
+# 2. Whoever else is working: what no cancel may ever reach
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=200, **_SETTINGS)
+@given(case=_cases(id_less_competitors=True, other_clients_in_the_exits_class=True))
+# A manual TWS stop (no order id, blank orderRef: the operator's class) under
+# an operator close, through each door.
+@example(case=_case(100, 100, 'global', _stop('', 100, client_id=TWS, numbered=False, status='Submitted')))
+@example(case=_case(-40, 40, '', _stop('manual', 40, client_id=TWS, numbered=False), door='protect'))
+@example(case=_case(100, 60, 'proposal', _stop('', 100, client_id=OTHER_CLIENT, numbered=False), door='direct'))
+# The same beside the operator's own stop, which may be displaced; the manual order may not.
+@example(case=_case(100, 100, 'global', _stop('', 60), _stop('', 60, client_id=TWS, numbered=False)))
+def test_no_cancel_reaches_another_owners_order_or_an_order_that_has_no_order_id(case):
+    """For ALL books -- any client id, any order id including none, several
+    manual orders, other clients' orders under the exit's own owner name:
+
+      * no cancel is sent for an order of another owner class, on the other
+        side, on another instrument or account, or that has ended;
+      * no cancel is sent for an order reported without an order id: there
+        is no number to cancel it by;
+      * if the exit fits beside everything the broker reports, nothing is
+        cancelled;
+      * an exit refused DEFERRED cancelled nothing and placed nothing;
+      * one order at most is sent, on the exit's instrument and side, and
+        never for more than was asked.
+    """
+    outcome = _run(case)
+    what = _describe(case, outcome)
+    event('book has an order without an id' if any(o.competes and not o.numbered for o in case.book)
+          else 'every competing order is numbered')
+    event("another client's order in the exit's class" if any(
+        o.competes and o.numbered and not o.ours and _class(o.owner) == _class(case.owner) for o in case.book)
+        else "no other client in the exit's class")
+
+    for index in outcome.cancelled:
+        order = case.book[index]
+        assert order.competes, f'cancel sent for [{index}], which does not compete with the exit\n{what}'
+        assert _class(order.owner) == _class(case.owner), f'cancel sent for another owner\'s order [{index}]\n{what}'
+        assert order.numbered, f'cancel sent for [{index}], which has no order id\n{what}'
+    assert outcome.stray_cancels == 0, what
+    if _capacity(case.competing) + case.unconfirmed + case.quantity <= abs(case.held):
+        assert outcome.cancelled == [], f'the exit fitted, yet orders were cancelled\n{what}'
+    if outcome.refusal is not None and 'DEFERRED' in outcome.refusal:
+        assert outcome.cancelled == [] and outcome.placed == [], what
+    side = 'SELL' if case.held > 0 else 'BUY'
+    assert len(outcome.placed) <= 1, what
+    assert all(on == (INSTRUMENTS[case.instrument].conId, side) for on in outcome.placed_on), what
+    assert all(0 < size <= case.quantity for size in outcome.placed), what
+
+
+# ---------------------------------------------------------------------------
+# 3. Owner classes partition the owners
+# ---------------------------------------------------------------------------
+
+# 'operator' is the label the implementation gives the operator class. It is
+# not a documented alias, yet a strategy carrying that name would fall into
+# the class. That is reported with this file, not stated here as holding.
+_NOT_A_STRATEGY_NAME = OPERATOR_ALIASES + ('operator',)
+_names = st.text(min_size=1, max_size=24).filter(lambda s: s not in _NOT_A_STRATEGY_NAME and '|mmr:' not in s)
+
+
+@settings(max_examples=60, **_SETTINGS)
+@given(mine=_names, theirs=_names, alias=st.sampled_from(OPERATOR_ALIASES), short=st.booleans(),
+       door=st.sampled_from(('approve', 'protect')))
+@example(mine='orb_googl', theirs='orb_googl ', alias='', short=False, door='approve')
+@example(mine='Global', theirs='GLOBAL', alias='global', short=True, door='protect')
+@example(mine='orb_googl', theirs='orb_googl|x', alias='manual', short=False, door='protect')
+def test_a_strategy_displaces_only_orders_stamped_with_its_own_name(mine, theirs, alias, short, door):
+    """For ALL strategy names: a strategy's exit may displace a working
+    reduction stamped with that very name and no other -- not another
+    strategy's, however similar the name, and not the operator's; and the
+    operator's exit displaces no strategy's. Every stop below covers the
+    whole position, so the exit can only go out by displacing it."""
+    held = -8 if short else 8
+
+    def exit_by(owner, stop_owner):
+        return _run(_case(held, 8, owner, _stop(stop_owner, 8), door=door))
+
+    assert TradeExecutioner._owner_class(mine) != TradeExecutioner._owner_class(alias)
+    own = exit_by(mine, mine)
+    assert own.cancelled == [0] and own.placed == [8.0] and own.refusal is None, (mine, own)
+    operators = exit_by(mine, alias)
+    assert operators.cancelled == [] and operators.placed == [] and 'DEFERRED' in operators.refusal, (mine, alias)
+    strategys = exit_by(alias, mine)
+    assert strategys.cancelled == [] and strategys.placed == [] and 'DEFERRED' in strategys.refusal, (alias, mine)
+    if theirs != mine:
+        other = exit_by(mine, theirs)
+        assert other.cancelled == [] and other.placed == [] and 'DEFERRED' in other.refusal, (mine, theirs)
+
+
+# ---------------------------------------------------------------------------
+# 4. BUG-10: orders reported without an order id
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-10: a working order reported with order id 0 (a manual TWS / mobile order) is dropped from '
+    'the competing set, so an exit is placed in full beside it'))
+@pytest.mark.parametrize('case', [
+    pytest.param(_case(100, 100, 'global', _stop('orb_googl', 100, client_id=TWS, numbered=False, status='Submitted')),
+                 id='C-strategy-order-without-an-id-operator-close'),
+    pytest.param(_case(100, 100, 'global', _stop('', 100, client_id=TWS, numbered=False, status='Submitted')),
+                 id='D-operator-class-order-without-an-id-operator-close'),
+    pytest.param(_case(100, 100, 'orb_googl', _stop('', 100, client_id=TWS, numbered=False, status='Submitted')),
+                 id='E-manual-tws-stop-strategy-exit'),
+    pytest.param(_case(-100, 100, 'orb_googl', _stop('', 100, client_id=TWS, numbered=False), door='protect'),
+                 id='E-short-position-through-protect'),
+    pytest.param(_case(100, 100, 'global', _stop('orb_pltr', 100, client_id=OTHER_CLIENT, numbered=False),
+                       door='direct'),
+                 id='another-api-client-reported-without-an-id-direct-close'),
+    pytest.param(_case(100, 40, 'orb_googl', _stop('', 60, client_id=TWS, numbered=False),
+                       _stop('', 40, client_id=TWS, numbered=False)),
+                 id='two-manual-orders-hold-everything'),
+])
+def test_an_exit_is_not_placed_in_full_beside_an_order_that_has_no_order_id(case):
+    """repro_zero_id_working C / D / E (S01), B3 (S06), probe_extra_manual_order
+    (S12): the whole position is held by working orders without an order id,
+    and an exit is requested on top."""
+    outcome = _run(case)
+    executable = sum(outcome.placed) + _working_after(case, outcome)
+    assert executable <= abs(case.held), (
+        f'{executable:g} can execute against {abs(case.held)} held\n{_describe(case, outcome)}')
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-10: orders reported with order id 0 are invisible to the first pass of reduction '
+    'coordination (and collapse into one row per client), so working reductions can exceed the '
+    'position by the whole size of the exit'))
+@settings(max_examples=200, **_XFAIL_SETTINGS)
+@given(case=_cases(id_less_competitors=True, competitors=(1, 2, 2, 3, 4)))
+def test_working_reductions_never_exceed_the_position_whoever_else_is_working(case):
+    """The oversell clause of property 1, for ALL books the broker reports:
+    any client id, any order id INCLUDING NONE, several manual orders."""
+    outcome = _run(case)
+    if outcome.placed:
+        total = outcome.placed[0] + _working_after(case, outcome) + case.unconfirmed
+        assert total <= abs(case.held), (
+            f'{total} unit(s) can execute against {abs(case.held)} held\n{_describe(case, outcome)}')
+
+
+# ---------------------------------------------------------------------------
+# 5. BUG-11: an order another client placed under the exit's own owner name
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-11: the orders to displace are picked by owner class only, so another client's working "
+    'order under the same owner name is sent a cancel; IB applies the bare order id to OUR order '
+    'of that number, and the exit then fails UNKNOWN'))
+@pytest.mark.parametrize('case', [
+    pytest.param(_case(100, 100, 'global', _stop('', 100, client_id=OTHER_CLIENT, status='Submitted')),
+                 id='operator-close-beside-client-9s-blank-orderref-order'),
+    pytest.param(_case(100, 100, 'proposal', _stop('manual', 100, client_id=TWS, status='Submitted'), door='direct'),
+                 id='operator-close-beside-an-order-of-api-client-0'),
+    pytest.param(_case(-100, 100, 'orb_googl', _stop('orb_googl', 100, client_id=OTHER_CLIENT), door='protect'),
+                 id='strategy-exit-beside-another-clients-order-with-the-strategys-name'),
+    pytest.param(_case(100, 100, 'global', _stop('', 50), _stop('', 50, client_id=OTHER_CLIENT)),
+                 id='own-stop-cancelled-then-the-other-clients-cancel-never-confirms'),
+])
+def test_no_cancel_is_sent_for_an_order_another_client_placed(case):
+    """probe_b1 A / D (S12), demo_cancel_other_client (S01)."""
+    outcome = _run(case)
+    what = _describe(case, outcome)
+    assert all(case.book[index].ours for index in outcome.cancelled), (
+        f'a cancel was sent for an order this client did not place\n{what}')
+    assert outcome.refusal is None or 'UNKNOWN' not in outcome.refusal, what
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-11: reduction coordination cancels by owner class without a client-id test, so an order '
+    'this client did not place can be sent a cancel'))
+@settings(max_examples=200, **_XFAIL_SETTINGS)
+@given(case=_cases(other_clients_in_the_exits_class=True, competitors=(1, 2, 2, 3, 4)))
+def test_every_order_an_exit_cancels_is_one_this_client_placed(case):
+    """The cancel clause of property 1, for ALL books: whoever else works
+    under the exit's owner name, every order sent a cancel was placed by
+    this client -- and an exit never ends UNKNOWN in a book it can read."""
+    outcome = _run(case)
+    what = _describe(case, outcome)
+    assert all(case.book[index].ours for index in outcome.cancelled), (
+        f'cancel sent for an order this client did not place\n{what}')
+    assert outcome.refusal is None or 'UNKNOWN' not in outcome.refusal, what
