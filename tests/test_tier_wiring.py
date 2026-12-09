@@ -779,11 +779,16 @@ def test_a_server_built_with_a_real_threshold_refuses_a_large_open_without_the_k
 def test_a_threshold_that_is_not_a_number_does_not_switch_the_tier_off(tmp_path, monkeypatch, threshold):
     """Either the server refuses to be built with such a threshold (what the
     risk limits do), or the tier fails closed. What must not happen is a
-    10.1-million-dollar open going out with no key because ``x > nan`` is False."""
+    10.1-million-dollar open going out with no key because ``x > nan`` is False.
+
+    "Refuses to be built" is whatever the constructor raises for this
+    threshold - the fix is free to choose the exception - given that the very
+    same constructor builds a server for a real one."""
     monkeypatch.delenv('MMR_APPROVER_KEY', raising=False)
+    _server(tmp_path, 1000.0)                                # the constructor itself is sound ...
     try:
         server = _server(tmp_path, threshold)
-    except ValueError:
-        return                                               # refused at construction
+    except Exception:
+        return                                               # ... and refuses this threshold
     refusal = asyncio.run(_a_ten_million_dollar_open_without_a_key(server))
     assert refusal is not None

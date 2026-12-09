@@ -479,6 +479,24 @@ async def test_an_opening_order_the_broker_has_not_reported_on_yet_counts_toward
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('remaining', [NAN, float('inf'), Decimal('-1')])
+async def test_a_working_order_whose_quantity_cannot_be_read_is_not_counted_as_nothing(desk, remaining):
+    """A resting BUY 100 whose remaining quantity the broker reports as
+    something that is not a quantity. What it still reserves is unknown, and
+    unknown is not zero: the next BUY - one share, 12.60 CAD of a 2,000 CAD
+    cap if the first order did not exist - is not judged as if it did not."""
+    trader = desk(net_liquidation=20_000.0)
+    assert (await direct_order(trader, stock(), 'BUY', 100, 9.00)).is_success()
+    first = trader.placed[0]
+    first.orderStatus = OrderStatus(orderId=first.order.orderId, status='Submitted',
+                                    filled=Decimal(0), remaining=remaining)
+    refused = await direct_order(trader, stock(), 'BUY', 1, 9.00)
+    assert not refused.is_success()
+    assert 'competing reduction quantity is unreadable' in refused.error
+    assert sent(trader) == [('BUY', 100.0)] and len(submissions(trader)) == 1
+
+
+@pytest.mark.asyncio
 async def test_a_working_order_on_the_other_side_does_not_count(desk):
     trader = desk(net_liquidation=20_000.0)
     assert (await direct_order(trader, stock(), 'SELL', 100, 12.00)).is_success()   # a resting short offer
