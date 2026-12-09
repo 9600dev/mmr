@@ -24,6 +24,7 @@ from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.order_structure import rejection_for_order
 from trader.trading.order_reference import split_order_reference
 from trader.trading.order_validator import OrderValidator
+from trader.trading.reduction_capacity import reserved_capacity, working_quantity
 from trader.trading.risk_gate import RiskGate, RiskGateResult
 from typing import cast, List, Optional, TYPE_CHECKING
 
@@ -120,11 +121,10 @@ def _working_reduction_quantity(trade: Trade) -> float:
                                     reported(trade.orderStatus.remaining))
     except (ValueError, TypeError) as ex:
         raise RuntimeError('UNKNOWN: competing reduction quantity is unreadable') from ex
-    if any(not math.isfinite(value) or value < 0 or value >= sys.float_info.max
-           for value in (total, filled, remaining)):
-        raise RuntimeError('UNKNOWN: competing reduction quantity is unreadable')
-    # Native PendingSubmit initially reports remaining=0 despite its send.
-    return max(0.0, total - filled, remaining)
+    # Whether the three numbers can be believed, and how many shares they
+    # still reserve, is reduction_capacity.working_quantity: pure, contracted,
+    # symbolically checked and mutation-tested.
+    return working_quantity(total, filled, remaining)
 
 
 class TradeExecutioner():
@@ -285,16 +285,14 @@ class TradeExecutioner():
         def capacity(trades):
             # Blocking OCA alternatives reserve their maximum, not their sum.
             # Type 3 lacks overfill protection and must remain additive.
-            groups = {}
-            independent = 0.0
-            for trade in trades:
-                qty = _working_reduction_quantity(trade)
-                if trade.order.ocaGroup and trade.order.ocaType in (1, 2):
-                    key = trade.order.ocaGroup
-                    groups[key] = max(groups.get(key, 0.0), qty)
-                else:
-                    independent += qty
-            return independent + sum(groups.values())
+            # That arithmetic is reduction_capacity.reserved_capacity: pure,
+            # contracted, symbolically checked and mutation-tested. This reads
+            # the three fields it needs off each trade, in the same order as
+            # before (ocaType only for an order that names a group).
+            return reserved_capacity([
+                (_working_reduction_quantity(trade), trade.order.ocaGroup,
+                 trade.order.ocaType if trade.order.ocaGroup else 0)
+                for trade in trades])
 
         reserved = capacity(working) + unobserved
         if order.ocaGroup and order.ocaType in (1, 2):
