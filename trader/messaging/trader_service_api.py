@@ -117,6 +117,7 @@ class TraderServiceApi(RPCHandler):
         skip_risk_gate: bool = False,
         approver_key: str = '',
         client_intent_id: str = '',
+        allow_overnight: bool = False,
     ) -> SuccessFail[Trade]:
         # Position records carry exchange=''; IB rejects market-data and order
         # requests on that shape (321). Supply the routing venue at the boundary.
@@ -239,6 +240,7 @@ class TraderServiceApi(RPCHandler):
             approver_key=approver_key,
             allow_open=allow_open,
             client_intent_id=client_intent_id,
+            allow_overnight=bool(allow_overnight),
         )
         disposable = observable.pipe(ops.take(1)).subscribe(observer)
 

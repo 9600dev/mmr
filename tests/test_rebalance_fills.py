@@ -84,10 +84,24 @@ def test_null_price_and_commission_are_stored_as_null_not_zero(tmp_duckdb_path):
     assert row.price is None and row.commission is None and row.quantity == 3.0
 
 
-def test_trade_date_is_the_us_session_date_of_the_execution_time():
-    assert trade_date_of(dt.datetime(2026, 9, 1, 23, 30, tzinfo=UTC)) == dt.date(2026, 9, 1)      # 19:30 ET
-    assert trade_date_of(dt.datetime(2026, 9, 2, 1, 30, tzinfo=UTC)) == dt.date(2026, 9, 1)       # 21:30 ET
-    assert trade_date_of(dt.datetime(2026, 9, 2, 1, 30)) == dt.date(2026, 9, 1)                   # naive = UTC
+def test_trade_date_is_the_us_trade_date_of_the_execution_time():
+    """Until 2026-12-06 nothing traded between 20:00 and 04:00 ET and this
+    test said "21:30 ET is the same calendar day". With 23x5 the trading day
+    ends at 20:00 ET: what fills after it is the next day's."""
+    # inside the trading day: the New York date, whatever the UTC date is
+    assert trade_date_of(dt.datetime(2026, 9, 1, 23, 30, tzinfo=UTC)) == dt.date(2026, 9, 1)       # 19:30 ET
+    assert trade_date_of(dt.datetime(2026, 12, 9, 0, 30, tzinfo=UTC)) == dt.date(2026, 12, 8)      # 19:30 ET, the 9th in UTC
+    assert trade_date_of(dt.datetime(2026, 12, 9, 0, 59, 59, tzinfo=UTC)) == dt.date(2026, 12, 8)  # 19:59:59 ET
+    # from 20:00 ET: the next trading day (the overnight session is tomorrow's)
+    assert trade_date_of(dt.datetime(2026, 12, 9, 1, 0, tzinfo=UTC)) == dt.date(2026, 12, 9)       # 20:00 ET sharp
+    assert trade_date_of(dt.datetime(2026, 9, 2, 1, 30, tzinfo=UTC)) == dt.date(2026, 9, 2)        # 21:30 ET on the 1st
+    assert trade_date_of(dt.datetime(2026, 9, 2, 1, 30)) == dt.date(2026, 9, 2)                    # naive = UTC
+    assert trade_date_of(dt.datetime(2026, 12, 9, 8, 0, tzinfo=UTC)) == dt.date(2026, 12, 9)       # 03:00 ET, still overnight
+    # the week opens Sunday 21:00 ET with Monday's session; nothing is dated on a weekend
+    assert trade_date_of(dt.datetime(2026, 12, 14, 2, 30, tzinfo=UTC)) == dt.date(2026, 12, 14)    # Sun 21:30 ET
+    assert trade_date_of(dt.datetime(2026, 12, 12, 1, 30, tzinfo=UTC)) == dt.date(2026, 12, 14)    # Fri 20:30 ET
+    assert trade_date_of(dt.datetime(2026, 12, 12, 17, 0, tzinfo=UTC)) == dt.date(2026, 12, 14)    # Saturday noon
+    assert trade_date_of(dt.datetime(2026, 12, 13, 17, 0, tzinfo=UTC)) == dt.date(2026, 12, 14)    # Sunday noon
 
 
 # ---------------------------------------------------------------------------

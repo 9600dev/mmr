@@ -242,9 +242,12 @@ def test_sleeve_state_exposes_the_raw_journal_and_ib_book():             # sleev
 
 # ============================================================ fills.py
 
-def test_trade_date_is_the_new_york_session_date_not_local_or_utc():    # trade_date_of_4
-    assert trade_date_of(dt.datetime(2026, 9, 2, 2, 0, tzinfo=dt.timezone.utc)) == dt.date(2026, 9, 1)   # 22:00 ET Sep 1
-    assert trade_date_of(dt.datetime(2026, 9, 2, 6, 0, tzinfo=dt.timezone.utc)) == dt.date(2026, 9, 2)   # 02:00 ET Sep 2
+def test_trade_date_is_the_new_york_trade_date_not_local_or_utc():    # trade_date_of_4
+    # 19:30 ET on the 8th is already the 9th in UTC: the New York date, before the 20:00 roll
+    assert trade_date_of(dt.datetime(2026, 12, 9, 0, 30, tzinfo=dt.timezone.utc)) == dt.date(2026, 12, 8)
+    # 22:00 ET on the 1st is past the roll (23x5): the 2nd, as is 02:00 ET on the 2nd
+    assert trade_date_of(dt.datetime(2026, 9, 2, 2, 0, tzinfo=dt.timezone.utc)) == dt.date(2026, 9, 2)
+    assert trade_date_of(dt.datetime(2026, 9, 2, 6, 0, tzinfo=dt.timezone.utc)) == dt.date(2026, 9, 2)
 
 
 def _fill(exec_id: str, qty: float, price: float | None, commission: float | None, order_id: str = '901') -> Fill:

@@ -15,8 +15,12 @@ import pandas as pd
 import pytest
 
 from trader.data.market_session import (
+    SessionLookup,
+    _in_extended_session,
     calendar_name_for,
     in_session,
+    market_order_hold,
+    overnight_open_refusal,
     session_window,
 )
 
@@ -1150,3 +1154,166 @@ class TestWhatAFailureSays:
             expected = f'({type(ex).__name__}: {ex})'
         reason = bar_open_refusal('not a time', 60, 'NASDAQ')
         assert reason == f'regular session not evaluable for NASDAQ {expected} — refusing to open (fail-closed)'
+
+
+# ---------------------------------------------------------------------------
+# The US overnight session (23x5, since 2026-12-06)
+# ---------------------------------------------------------------------------
+# Measured on paper 2026-12-08 21:15 New York: a limit order with the
+# outside-regular-hours attribute fills at once; a market order is held until
+# 09:30; a stop does not trigger. Tuesday 2026-12-08 / Wednesday 2026-12-09
+# are ordinary sessions (EST, UTC-5).
+
+def _ny(day, hour, minute=0, second=0):
+    """A New York wall-clock instant in December 2026, as UTC."""
+    return pd.Timestamp(year=2026, month=12, day=day, hour=hour, minute=minute, second=second,
+                        tz='America/New_York').tz_convert('UTC')
+
+
+class TestInsideTheExtendedSession:
+    @pytest.mark.parametrize(('instant', 'inside'), [
+        (_ny(8, 21, 15), False),            # overnight
+        (_ny(9, 3, 59, 59), False),         # the last second of it
+        (_ny(9, 4, 0), True),               # pre-market opens: inclusive
+        (_ny(9, 9, 30), True),
+        (_ny(9, 15, 59), True),
+        (_ny(9, 19, 59, 59), True),         # the last second of post-market
+        (_ny(9, 20, 0), False),             # its end: exclusive
+        (_ny(12, 12, 0), False),            # Saturday
+        (_ny(13, 21, 30), False),           # Sunday evening: the overnight session, not the extended one
+    ])
+    def test_the_window_is_pre_market_open_to_post_market_close(self, instant, inside):
+        assert _in_extended_session(instant, 'NYSE') is inside
+
+    def test_a_naive_instant_is_utc(self):
+        assert _in_extended_session(dt.datetime(2026, 12, 9, 2, 15), 'NYSE') is False       # 21:15 New York
+        assert _in_extended_session(dt.datetime(2026, 12, 9, 15, 0), 'NYSE') is True        # 10:00 New York
+
+    @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT, float('nan'), object()])
+    def test_an_unreadable_instant_is_unknown_not_closed(self, bad):
+        assert _in_extended_session(bad, 'NYSE') is None
+
+    def test_a_calendar_that_cannot_answer_is_unknown(self):
+        with mock.patch('trader.data.market_session.session_window',
+                        return_value=SessionLookup(None, False)):
+            assert _in_extended_session(_ny(9, 10, 0), 'NYSE') is None
+
+    def test_one_readable_day_that_contains_the_instant_is_enough(self):
+        real = session_window
+
+        def flaky(name, day):
+            return real(name, day) if day == dt.date(2026, 12, 9) else SessionLookup(None, False)
+        with mock.patch('trader.data.market_session.session_window', side_effect=flaky):
+            assert _in_extended_session(_ny(9, 10, 0), 'NYSE') is True
+            # outside it, with the neighbours unreadable, the answer is not "closed"
+            assert _in_extended_session(_ny(9, 21, 0), 'NYSE') is None
+
+
+class TestOvernightOpenRefusal:
+    OVERNIGHT = _ny(8, 21, 15)
+
+    def _refusal(self, at=None, order_type='LIMIT', outside_rth=True, exchange='SMART', primary='NYSE',
+                 sec_type='STK', allow_overnight=False):
+        return overnight_open_refusal(self.OVERNIGHT if at is None else at, order_type, outside_rth,
+                                      exchange, primary, sec_type, allow_overnight=allow_overnight)
+
+    def test_an_opening_limit_overnight_is_refused_with_both_ways_out(self):
+        said = self._refusal()
+        assert said == (
+            'the NYSE regular and extended sessions are closed: with the outside-regular-hours attribute '
+            'this limit order is live in the overnight session (limit-only, thin books) and fills at once '
+            'if it is marketable. allow_overnight (`--overnight`) sends it as it is; outside_rth=False '
+            '(`--no-outside-rth`) rests it until the regular session opens')
+
+    @pytest.mark.parametrize(('at', 'refused'), [
+        (_ny(9, 3, 59, 59), True), (_ny(9, 4, 0), False), (_ny(9, 12, 0), False),
+        (_ny(9, 19, 59, 59), False), (_ny(9, 20, 0), True), (_ny(12, 12, 0), True), (_ny(13, 22, 0), True),
+    ])
+    def test_the_boundaries_are_the_extended_sessions(self, at, refused):
+        assert (self._refusal(at=at) is not None) is refused
+
+    def test_asking_for_it_or_dropping_the_attribute_is_enough(self):
+        assert self._refusal(allow_overnight=True) is None
+        assert self._refusal(outside_rth=False) is None
+
+    @pytest.mark.parametrize('order_type', ['LIMIT', 'LMT', ' limit ', 'lmt'])
+    def test_a_limit_order_however_it_is_spelt(self, order_type):
+        assert self._refusal(order_type=order_type) is not None
+
+    @pytest.mark.parametrize('order_type', ['MARKET', 'MKT', 'STP', 'TRAIL', '', None])
+    def test_only_limit_orders_trade_overnight(self, order_type):
+        """IB holds market and stop orders for the regular session whatever
+        the attribute says (warning 2109)."""
+        assert self._refusal(order_type=order_type) is None
+
+    @pytest.mark.parametrize('sec_type', ['STK', 'ETF', '', ' stk '])
+    def test_stocks_and_etfs_are_under_the_rule(self, sec_type):
+        assert self._refusal(sec_type=sec_type) is not None
+
+    @pytest.mark.parametrize('sec_type', ['OPT', 'FUT', 'CASH', 'CRYPTO', 'BOND'])
+    def test_other_instruments_are_not(self, sec_type):
+        assert self._refusal(sec_type=sec_type) is None
+
+    @pytest.mark.parametrize(('exchange', 'primary', 'name'), [
+        ('SMART', 'NYSE', 'NYSE'), ('SMART', 'NASDAQ', 'NASDAQ'), ('SMART', 'ARCA', 'NYSE'),
+        ('NYSE', '', 'NYSE'), ('SMART', '', 'NYSE'), ('ISLAND', '', 'NASDAQ'),
+    ])
+    def test_us_listings_are_named_by_their_calendar(self, exchange, primary, name):
+        assert self._refusal(exchange=exchange, primary=primary).startswith(f'the {name} regular and extended')
+
+    @pytest.mark.parametrize(('exchange', 'primary'), [
+        ('SMART', 'ASX'), ('ASX', 'ASX'), ('SEHK', ''), ('SMART', 'TSE'), ('LSE', ''), ('NOWHERE', ''), ('', ''),
+    ])
+    def test_a_venue_with_no_overnight_session_or_no_calendar_is_outside_the_rule(self, exchange, primary):
+        assert self._refusal(exchange=exchange, primary=primary) is None
+
+    @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT])
+    def test_an_unreadable_instant_refuses_and_says_why(self, bad):
+        said = overnight_open_refusal(bad, 'LIMIT', True, 'SMART', 'NYSE', 'STK')
+        assert said.startswith('cannot tell whether the NYSE extended session is open')
+        assert 'refusing the open (fail-closed)' in said and '`--overnight`' in said and '`--no-outside-rth`' in said
+
+    def test_a_calendar_that_cannot_answer_refuses(self):
+        with mock.patch('trader.data.market_session.session_window',
+                        return_value=SessionLookup(None, False)):
+            assert 'cannot tell whether' in overnight_open_refusal(_ny(9, 12, 0), 'LIMIT', True, 'SMART', 'NYSE', 'STK')
+
+    def test_an_unreadable_instant_still_lets_an_opted_in_order_through(self):
+        assert overnight_open_refusal(None, 'LIMIT', True, 'SMART', 'NYSE', 'STK', allow_overnight=True) is None
+        assert overnight_open_refusal(None, 'LIMIT', False, 'SMART', 'NYSE', 'STK') is None
+
+
+class TestMarketOrderHold:
+    def test_overnight_it_says_until_when_and_what_trades_meanwhile(self):
+        said = market_order_hold(_ny(8, 21, 15), 'SMART', 'NYSE', 'STK')
+        assert said.startswith('NYSE regular session closed at 16:00; a market order sent at 21:15 '
+                               'America/New_York is held until the next session')
+        assert said.endswith('A limit order can trade before that (extended hours, and the overnight session '
+                             'for US stocks): `mmr sell SYMBOL --limit PRICE`')
+
+    def test_before_the_open_it_names_the_open(self):
+        assert 'has not opened (09:30)' in market_order_hold(_ny(9, 4, 30), 'SMART', 'NYSE', 'STK')
+
+    def test_on_a_day_with_no_session_it_says_so(self):
+        assert 'no regular session on 2026-12-12' in market_order_hold(_ny(12, 12, 0), 'SMART', 'NYSE', 'STK')
+
+    @pytest.mark.parametrize('at', [_ny(9, 9, 30), _ny(9, 12, 0), _ny(9, 15, 59, 59)])
+    def test_in_the_regular_session_there_is_nothing_to_say(self, at):
+        assert market_order_hold(at, 'SMART', 'NYSE', 'STK') is None
+
+    def test_another_venue_is_judged_on_its_own_session(self):
+        # 21:15 New York on the 8th is 13:15 in Sydney on the 9th: ASX is open
+        assert market_order_hold(_ny(8, 21, 15), 'SMART', 'ASX', 'STK') is None
+        assert 'ASX' in market_order_hold(_ny(9, 9, 0), 'SMART', 'ASX', 'STK')         # 01:00 Sydney
+
+    @pytest.mark.parametrize(('exchange', 'primary', 'sec_type'), [
+        ('SMART', '', 'STK'),            # a router names no listing venue
+        ('NOWHERE', '', 'STK'),
+        ('IDEALPRO', '', 'CASH'),
+    ])
+    def test_with_no_calendar_it_says_nothing(self, exchange, primary, sec_type):
+        assert market_order_hold(_ny(8, 21, 15), exchange, primary, sec_type) is None
+
+    @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT])
+    def test_it_is_information_not_a_gate_so_an_unreadable_instant_says_nothing(self, bad):
+        assert market_order_hold(bad, 'SMART', 'NYSE', 'STK') is None

@@ -33,4 +33,5 @@ def test_stored_rows_from_a_newer_build_still_load(tmp_path, caplog):
     assert 'iceberg_display' in caplog.text and f'#{pid}' in caplog.text
     # What this build can honour is exactly what it compares against the wire.
     assert loaded.execution.to_dict() == {'order_type': 'LIMIT', 'limit_price': 150.0,
-                                          'exit_type': 'NONE', 'tif': 'DAY', 'outside_rth': True}
+                                          'exit_type': 'NONE', 'tif': 'DAY', 'outside_rth': True,
+                                          'allow_overnight': False}

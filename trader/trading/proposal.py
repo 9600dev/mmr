@@ -205,6 +205,11 @@ class ExecutionSpec:
     tif: str = 'DAY'
     outside_rth: bool = True
     good_till_date: Optional[str] = None
+    # An OPENING limit order placed while the US regular and extended sessions
+    # are closed trades in the overnight session at once (23x5, since
+    # 2026-12-06). It is refused unless this says so; see
+    # market_session.overnight_open_refusal.
+    allow_overnight: bool = False
 
     def to_dict(self) -> dict:
         return {k: v for k, v in asdict(self).items() if v is not None}
@@ -243,6 +248,8 @@ class ExecutionSpec:
             errors.append('GTD requires good_till_date')
         if not isinstance(self.outside_rth, bool):
             errors.append('outside_rth must be a boolean')
+        if not isinstance(self.allow_overnight, bool):
+            errors.append('allow_overnight must be a boolean')
         for name in ('limit_price', 'take_profit_price', 'stop_loss_price',
                      'trailing_stop_percent', 'trailing_stop_amount'):
             value = getattr(self, name)

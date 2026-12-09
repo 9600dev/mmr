@@ -62,11 +62,24 @@ class ExecutionsIncomplete(ValueError):
     """The receipts do not account for everything the broker says filled."""
 
 
+# US equities trade 23 hours a day since 2026-12-06 and the trading day ends at
+# 20:00 ET: an execution at or after it belongs to the NEXT trading day (the
+# overnight session that opens Sunday 21:00 is Monday's). Four hours carry
+# 20:00 over midnight; before 23x5 nothing traded between 20:00 and 04:00, so
+# every earlier fill keeps the date it had.
+_TRADE_DAY_ROLL = dt.timedelta(hours=4)
+
+
 def trade_date_of(when: dt.datetime) -> dt.date:
-    """The US session date of an IB execution time (a naive value is UTC)."""
+    """The US TRADE date of an IB execution time (a naive value is UTC): the
+    New York date, rolled to the next day from 20:00 and off a weekend onto
+    Monday. Exchange holidays are not consulted - nothing fills on one."""
     if when.tzinfo is None:
         when = when.replace(tzinfo=dt.timezone.utc)
-    return when.astimezone(_SESSION_TZ).date()
+    day = (when.astimezone(_SESSION_TZ) + _TRADE_DAY_ROLL).date()
+    while day.weekday() >= 5:
+        day += dt.timedelta(days=1)
+    return day
 
 
 class SleeveFillsStore:

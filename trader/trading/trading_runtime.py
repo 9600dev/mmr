@@ -3273,6 +3273,22 @@ class Trader():
                                'account': p.account, 'contract': p.contract} for p in positions],
                 'executions': receipts}
 
+    @staticmethod
+    def _order_instant() -> dt.datetime:
+        """The instant an order is judged against a session, as a seam."""
+        return dt.datetime.now(dt.timezone.utc)
+
+    def _overnight_open_refusal(self, contract: Contract, order_type: str, outside_rth: bool,
+                                allow_overnight: bool) -> Optional[str]:
+        """Why this OPENING order must not trade in the US overnight session
+        as it stands, or None (market_session.overnight_open_refusal). Callers
+        apply it only after the order has been classified as an open."""
+        from trader.data import market_session
+        return market_session.overnight_open_refusal(
+            self._order_instant(), order_type, outside_rth,
+            getattr(contract, 'exchange', '') or '', getattr(contract, 'primaryExchange', '') or '',
+            getattr(contract, 'secType', '') or '', allow_overnight=allow_overnight)
+
     async def _place_expressive_order(
         self,
         contract: Contract,
@@ -3403,6 +3419,13 @@ class Trader():
             if geometry_errors:
                 return SuccessFail.fail(
                     error=f'Invalid execution spec: {"; ".join(geometry_errors)}')
+            # The US overnight session, for OPENING entries only and for the
+            # same reason this sits after classification: an exit is never
+            # refused for the hour it is sent at.
+            overnight = self._overnight_open_refusal(
+                contract, spec.order_type, spec.outside_rth, spec.allow_overnight)
+            if overnight:
+                return SuccessFail.fail(error=f'{contract.symbol}: {overnight}')
 
         # Tri-state gate record carried into the entry leg's minted token
         # (empty for exit-class entries and for protective children).
@@ -4120,19 +4143,19 @@ class Trader():
         quantity: Optional[float], limit_price: Optional[float], market_order: bool,
         stop_loss_percentage: float, algo_name: str = 'global', debug: bool = False,
         skip_risk_gate: bool = False, approver_key: str = '', allow_open: bool = True,
-        client_intent_id: str = '',
+        client_intent_id: str = '', allow_overnight: bool = False,
     ) -> Observable[Trade]:
         args = (contract, action, equity_amount, quantity, limit_price,
                 market_order, stop_loss_percentage)
         kwargs = dict(algo_name=algo_name, debug=debug, skip_risk_gate=skip_risk_gate,
-                      approver_key=approver_key, allow_open=allow_open)
+                      approver_key=approver_key, allow_open=allow_open, allow_overnight=allow_overnight)
         async with self.serialized_orders():
             intent_id = client_intent_id
             if not intent_id and not isinstance(getattr(self, 'duckdb_path', None), str):
                 return await self._place_order_simple(
                     contract, action, equity_amount, quantity, limit_price,
                     market_order, stop_loss_percentage, algo_name, debug,
-                    skip_risk_gate, approver_key, allow_open)
+                    skip_risk_gate, approver_key, allow_open, allow_overnight)
             result = await self._run_order_intent('simple', intent_id,
                                                  self._place_order_simple, args, kwargs)
             if not result.is_success():
@@ -4157,6 +4180,7 @@ class Trader():
         skip_risk_gate: bool = False,
         approver_key: str = '',
         allow_open: bool = True,
+        allow_overnight: bool = False,
     ) -> Observable[Trade]:
         """``allow_open=False`` means this path may reduce a position but may
         not open one. The RPC layer sets it when ``require_proposal_approval``
@@ -4255,7 +4279,12 @@ class Trader():
                 'opening': {'status': 'REJECTED', 'quantity': plan.open_qty,
                             'error': 'opening exposure requires an approved proposal'},
             }
-            if allow_open:
+            overnight = self._overnight_open_refusal(
+                contract, 'MARKET' if market_order else 'LIMIT', True, allow_overnight) if allow_open else None
+            if overnight:
+                # The reduction above stands; only the opening half is refused.
+                outcome['opening'] = {'status': 'REJECTED', 'quantity': plan.open_qty, 'error': overnight}
+            elif allow_open:
                 try:
                     open_order = self.executioner.helper_create_order(
                         contract, action, latest_tick, None, plan.open_qty,
@@ -4288,6 +4317,15 @@ class Trader():
             return rx.throw(ValueError(
                 'Opening exposure requires an approved proposal matching this exact order '
                 '(the position this order was to reduce is no longer held)'))
+
+        if plan.open_qty > 0:
+            # Every order this path builds carries the outside-regular-hours
+            # attribute, so an OPENING limit sent while the US extended session
+            # is closed would trade in the overnight session at once.
+            overnight = self._overnight_open_refusal(
+                contract, 'MARKET' if market_order else 'LIMIT', True, allow_overnight)
+            if overnight:
+                return rx.throw(ValueError(f'{contract.symbol}: {overnight}'))
 
         return await self.executioner.place_order(
             contract_order=contract_order,
