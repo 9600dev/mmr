@@ -15,6 +15,11 @@ from uuid import uuid4
 os.environ.setdefault(
     'MMR_LOG_DIR', os.path.join(tempfile.gettempdir(), 'mmr-pytest-logs'))
 
+# The CLI keeps the vendor ETF list on disk between runs (~/.cache/mmr). A test
+# that reaches that path must neither read the operator's copy nor replace it.
+# One directory per run: a copy left by an earlier run would answer for a fake.
+os.environ['MMR_CACHE_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-cache-')
+
 # Arm the live-port guard (AUDIT_ROADMAP G7): with this set, RPCClient.connect
 # refuses tcp://127.0.0.1:{42001,42003,42005} — so a test that constructs a real
 # client against the default ports fails LOUDLY here instead of landing its

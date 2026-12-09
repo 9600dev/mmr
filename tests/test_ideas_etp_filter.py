@@ -15,6 +15,7 @@ VIX-futures products. Pinned here:
 import argparse
 import io
 import json
+import logging
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -157,10 +158,13 @@ TD_ETFS = [
 
 
 @pytest.fixture(autouse=True)
-def _fresh_td_cache():
+def _fresh_td_cache(tmp_path, monkeypatch):
+    # the CLI path stores the list on disk; every test gets its own directory
+    monkeypatch.setenv('MMR_CACHE_DIR', str(tmp_path / 'cache'))
     ids._td_etp_cache.update({'at': 0.0, 'index': None})
     yield
     ids._td_etp_cache.update({'at': 0.0, 'index': None})
+    assert ids._td_etp_disk_path is None          # never left switched on
 
 
 @pytest.fixture(autouse=True)
@@ -393,3 +397,134 @@ class TestIdeasCli:
         from trader.sdk import MMR
         with pytest.raises(ValueError, match='etp_mode'):
             MMR.__new__(MMR).scan_ideas(etp_mode='bogus')
+
+
+# --------------------------------------------------------------------------
+# The list is kept on disk between CLI runs (2026-12-09: the request took 2 to
+# 25 s and was the whole of a 24 s `ideas` run in a load test).
+# --------------------------------------------------------------------------
+
+class _CountingTD:
+    def __init__(self, rows=TD_ETFS, fail=False):
+        self.rows, self.fail, self.calls = rows, fail, 0
+
+    def get_etf_list(self, country=''):
+        self.calls += 1
+        if self.fail:
+            raise ConnectionError('vendor unreachable')
+        rows = self.rows
+        return SimpleNamespace(as_json=lambda: rows)
+
+
+def _new_process():
+    """What a second `mmr ideas` run starts with: nothing in memory."""
+    ids._td_etp_cache.update({'at': 0.0, 'index': None})
+
+
+class TestTheEtfListIsKeptBetweenRuns:
+    def test_the_second_run_does_not_ask_the_vendor(self, tmp_path):
+        path = str(tmp_path / 'etps.json')
+        first, second = _CountingTD(), _CountingTD()
+        with ids.etp_disk_cache(path):
+            index = ids._td_us_etp_index(first)
+            _new_process()
+            again = ids._td_us_etp_index(second)
+        assert (first.calls, second.calls) == (1, 0)
+        assert again == index and again['UVXY'] == 'ProShares Ultra VIX Short-Term Futures ETF'
+
+    def test_without_the_switch_nothing_is_stored_and_every_process_asks(self, tmp_path):
+        first, second = _CountingTD(), _CountingTD()
+        ids._td_us_etp_index(first)
+        _new_process()
+        ids._td_us_etp_index(second)
+        assert (first.calls, second.calls) == (1, 1)
+        assert not list(tmp_path.iterdir())
+
+    def test_the_switch_is_off_again_after_the_scan(self, tmp_path):
+        with ids.etp_disk_cache(str(tmp_path / 'etps.json')):
+            assert ids._td_etp_disk_path == str(tmp_path / 'etps.json')
+        assert ids._td_etp_disk_path is None
+
+    def test_it_is_off_again_after_a_scan_that_raised(self, tmp_path):
+        with pytest.raises(RuntimeError):
+            with ids.etp_disk_cache(str(tmp_path / 'etps.json')):
+                raise RuntimeError('scan failed')
+        assert ids._td_etp_disk_path is None
+
+    def test_a_copy_older_than_a_day_is_fetched_again(self, tmp_path, monkeypatch):
+        import time as _time
+        path = str(tmp_path / 'etps.json')
+        with ids.etp_disk_cache(path):
+            ids._td_us_etp_index(_CountingTD())
+            _new_process()
+            real = _time.time()
+            monkeypatch.setattr(_time, 'time', lambda: real + ids._TD_ETP_DISK_TTL_S + 60)
+            later = _CountingTD(rows=TD_ETFS + [{'symbol': 'NEW', 'name': 'A New 3x ETF'}])
+            index = ids._td_us_etp_index(later)
+        assert later.calls == 1 and 'NEW' in index
+
+    def test_a_vendor_failure_falls_back_on_an_older_copy_and_says_so(self, tmp_path, monkeypatch, caplog):
+        import time as _time
+        path = str(tmp_path / 'etps.json')
+        with ids.etp_disk_cache(path):
+            stored = ids._td_us_etp_index(_CountingTD())
+            _new_process()
+            real = _time.time()
+            monkeypatch.setattr(_time, 'time', lambda: real + 3 * 86400)
+            with caplog.at_level(logging.WARNING):
+                index = ids._td_us_etp_index(_CountingTD(fail=True))
+        assert index == stored
+        assert 'TwelveData ETF list could not be fetched (ConnectionError: vendor unreachable); ' \
+               'using the stored copy' in caplog.text
+
+    def test_a_copy_older_than_thirty_days_is_not_a_fallback(self, tmp_path, monkeypatch):
+        import time as _time
+        path = str(tmp_path / 'etps.json')
+        with ids.etp_disk_cache(path):
+            ids._td_us_etp_index(_CountingTD())
+            _new_process()
+            real = _time.time()
+            monkeypatch.setattr(_time, 'time', lambda: real + ids._TD_ETP_DISK_STALE_S + 60)
+            with pytest.raises(ConnectionError):
+                ids._td_us_etp_index(_CountingTD(fail=True))
+
+    def test_a_vendor_failure_with_no_copy_is_the_callers_as_before(self, tmp_path):
+        with ids.etp_disk_cache(str(tmp_path / 'etps.json')):
+            with pytest.raises(ConnectionError):
+                ids._td_us_etp_index(_CountingTD(fail=True))
+
+    @pytest.mark.parametrize('content', [
+        'not json', '{}', '{"fetched_at": "x", "index": {"A": "b"}}', '{"fetched_at": 1, "index": {}}',
+        '{"fetched_at": 9e18, "index": {"A": "b"}}',            # from the future
+        '[1, 2]', '{"fetched_at": 1765000000, "index": {"A": 5}}', '{"fetched_at": 1765000000, "index": ["A"]}',
+    ])
+    def test_a_file_that_is_not_a_stored_list_is_ignored_and_replaced(self, tmp_path, content):
+        path = tmp_path / 'etps.json'
+        path.write_text(content)
+        client = _CountingTD()
+        with ids.etp_disk_cache(str(path)):
+            index = ids._td_us_etp_index(client)
+        assert client.calls == 1 and 'UVXY' in index
+        import json
+        assert json.loads(path.read_text())['index'] == index
+
+    def test_a_directory_that_cannot_be_written_does_not_fail_the_scan(self, tmp_path, caplog):
+        blocker = tmp_path / 'file'
+        blocker.write_text('x')
+        client = _CountingTD()
+        with ids.etp_disk_cache(str(blocker / 'sub' / 'etps.json')), caplog.at_level(logging.WARNING):
+            index = ids._td_us_etp_index(client)
+        assert 'UVXY' in index and 'could not store the ETF list' in caplog.text
+
+    def test_the_default_place_follows_the_cache_dir(self, monkeypatch, tmp_path):
+        monkeypatch.setenv('MMR_CACHE_DIR', str(tmp_path))
+        assert ids.default_etp_cache_path() == str(tmp_path / 'twelvedata_us_etps.json')
+        monkeypatch.delenv('MMR_CACHE_DIR')
+        import os
+        assert ids.default_etp_cache_path() == os.path.join(os.path.expanduser('~'), '.cache', 'mmr',
+                                                            'twelvedata_us_etps.json')
+
+    def test_the_cli_switches_it_on_for_its_scan_only(self, tmp_path, monkeypatch):
+        import inspect
+        text = inspect.getsource(cli._handle_ideas)
+        assert 'with _idea_scanner.etp_disk_cache(_idea_scanner.default_etp_cache_path()):' in text

@@ -14196,24 +14196,29 @@ def _handle_ideas(mmr: MMR, args: argparse.Namespace):
     if data_source == 'twelvedata' and use_news and not args.location:
         console.print('[yellow]Note: TwelveData has no news endpoint — news columns will be empty.[/yellow]')
 
-    df = mmr.scan_ideas(
-        preset=args.preset,
-        source=source,
-        tickers=args.tickers,
-        universe=args.universe,
-        top_n=args.num,
-        min_price=args.min_price,
-        max_price=args.max_price,
-        min_volume=args.min_volume,
-        min_change_pct=args.min_change,
-        max_change_pct=args.max_change,
-        fundamentals=use_fundamentals,
-        news=use_news,
-        names=use_names,
-        location=args.location,
-        data_source=data_source,
-        etp_mode=getattr(args, 'etp_mode', 'leveraged'),
-    )
+    # Each `mmr ideas` is a new process, and the TwelveData ETP filter starts
+    # by fetching the vendor's whole US ETF list (2 to 25 s on 2026-12-09). The
+    # CLI keeps it on disk for a day; the SDK by itself does not.
+    from trader.tools import idea_scanner as _idea_scanner
+    with _idea_scanner.etp_disk_cache(_idea_scanner.default_etp_cache_path()):
+        df = mmr.scan_ideas(
+            preset=args.preset,
+            source=source,
+            tickers=args.tickers,
+            universe=args.universe,
+            top_n=args.num,
+            min_price=args.min_price,
+            max_price=args.max_price,
+            min_volume=args.min_volume,
+            min_change_pct=args.min_change,
+            max_change_pct=args.max_change,
+            fundamentals=use_fundamentals,
+            news=use_news,
+            names=use_names,
+            location=args.location,
+            data_source=data_source,
+            etp_mode=getattr(args, 'etp_mode', 'leveraged'),
+        )
     etp_summary = (getattr(df, 'attrs', {}) or {}).get('etp_filter')
 
     location_label = f' [{args.location}]' if args.location else ''
