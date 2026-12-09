@@ -311,6 +311,59 @@ async def test_working_exits_on_the_reducing_side_defer_the_resize_untouched(
     assert [t.orderStatus.status for t in trader.placed] == ['Submitted', 'Submitted']
 
 
+# Which statuses mean "still working". A protective stop RESTS at IB as
+# PreSubmitted, an exit sent a moment ago is PendingSubmit, one being cancelled
+# is PendingCancel until the broker answers, and a dropped socket leaves every
+# live order Disconnected: none of these has ended, and a trim sent beside any
+# of them is sent beside a working exit (the chokepoint's coordinator would
+# then cancel that exit to make room). Written out here, not read from the
+# code under test - and held against the broker library's own lists, so that a
+# status it adds is noticed.
+NOT_ENDED = ['PendingSubmit', 'PreSubmitted', 'Submitted', 'ApiPending', 'ApiUpdate', 'PendingCancel',
+             'ValidationError', 'Disconnected']
+ENDED = ['Cancelled', 'ApiCancelled', 'Filled', 'Inactive']
+
+
+def test_the_statuses_listed_here_are_the_ones_the_broker_library_knows():
+    assert sorted(NOT_ENDED) == sorted(OrderStatus.ActiveStates | OrderStatus.UncertainStates)
+    assert sorted(ENDED) == sorted(OrderStatus.DoneStates)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', [*NOT_ENDED, ''])          # '' = not reported on yet
+@pytest.mark.parametrize(('held', 'side', 'target'), [(100, 'SELL', 60), (-100, 'BUY', -60)])
+async def test_an_exit_of_ours_in_any_status_that_has_not_ended_defers_the_resize(
+        resize_on, held, side, target, status):
+    async def one_exit(trader):
+        _working(trader, stock(), side, 100, status=status, order_id=901)
+
+    result, trader = await resize_on(held, target, prepare=one_exit)
+    assert not result.is_success()
+    assert result.error.startswith(f'DEFERRED: 1 working {side} order(s) protect this position')
+    assert trader.new_orders == [], f'a trim was sent beside an exit that is {status or "unreported"}'
+    trader.client.ib.cancelOrder.assert_not_called()
+    assert [t.orderStatus.status for t in trader.placed] == [status]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('status', ENDED)
+@pytest.mark.parametrize(('held', 'side', 'target', 'order'), [
+    (100, 'SELL', 60, ('SELL', 40.0, 'MKT')), (-100, 'BUY', -60, ('BUY', 40.0, 'MKT'))])
+async def test_an_exit_of_ours_that_has_ended_does_not_defer_the_resize(
+        resize_on, held, side, target, order, status):
+    """The other half: an order that is over is not protection, whichever side
+    the position is on. (Still in the open-orders answer: one that ended a
+    moment ago can be.)"""
+    async def one_ended_exit(trader):
+        _working(trader, stock(), side, 100, status=status, order_id=901)
+        trader.client.ib.reqOpenOrdersAsync = AsyncMock(return_value=list(trader.placed))
+
+    result, trader = await resize_on(held, target, prepare=one_ended_exit)
+    assert result.is_success(), result.error
+    assert _new(trader) == [order]
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('bystander', [
     dict(action='BUY'),                              # the other side: an add, not an exit
