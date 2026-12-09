@@ -50,7 +50,7 @@ import dataclasses
 from unittest.mock import AsyncMock
 
 import pytest
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async import Option
 
 from review.test_review_order_contract import _coordinated_trader, _stock, _trader
@@ -356,21 +356,70 @@ def test_the_sink_decides_exactly_as_the_inline_rule_did(record, which, reason):
         assert type(error) is ValueError and str(error) == expected
 
 
+class _ItemsOnly:
+    """A record-like object that offers truthiness and ``items()`` and nothing
+    else of a mapping: no ``values()``, no ``keys()``, no ``len()``. The inline
+    rule read a record through exactly those two things, so it judged such an
+    object like any other record. No mint site produces one (the record is a
+    dict on both order paths)."""
+    def __init__(self, entries):
+        self._entries = dict(entries)
+
+    def __bool__(self):
+        return bool(self._entries)
+
+    def items(self):
+        return self._entries.items()
+
+    def __repr__(self):
+        return f'_ItemsOnly({self._entries!r})'
+
+
+class _ItemsOnlyAlwaysTrue:
+    """The same without a truth value of its own (no ``__bool__``, no
+    ``__len__``): truthy even when empty, so the inline rule read an EMPTY one
+    as a record in which nothing failed."""
+    def __init__(self, entries):
+        self._entries = dict(entries)
+
+    def items(self):
+        return self._entries.items()
+
+    def __repr__(self):
+        return f'_ItemsOnlyAlwaysTrue({self._entries!r})'
+
+
+_ITEMS_ONLY_ENTRIES = st.dictionaries(
+    st.sampled_from(['leverage', 'daily_loss', 'concentration', 'a', 'b']),
+    st.sampled_from(['pass', 'fail', 'unevaluable:margin-data', 'skipped:forex-cash', 'fail:x', 'FAIL']), max_size=4)
+
 _MALFORMED = st.one_of(
     # names that cannot be sorted against each other (the refusal sorts the failing names)
     st.dictionaries(st.one_of(st.integers(min_value=0, max_value=3), st.none(), st.text(max_size=3)),
                     st.sampled_from(['fail', 'unevaluable:x', 'pass']), min_size=2, max_size=4),
     # records that are not mappings at all: truthy ones have no .items(), falsy ones read as "no record"
     st.sampled_from([['fail'], ('pass',), 'pass', 'fail', 7, 1.5, True, object, [], (), '', 0, False, set()]),
+    # not a mapping, but everything the rule asks of one
+    st.builds(_ItemsOnly, _ITEMS_ONLY_ENTRIES),
+    st.builds(_ItemsOnlyAlwaysTrue, _ITEMS_ONLY_ENTRIES),
 )
 
 
 @settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(record=_MALFORMED, reason=st.sampled_from(_REASONS))
+# Review of WP-01: these two were judged by the inline rule (sent / refused naming 'a') and raised
+# AttributeError out of the extracted one, whose postconditions read the record through .values().
+@example(record=_ItemsOnly({'a': 'pass'}), reason=ExitReason.POSITION_CLASSIFIED)
+@example(record=_ItemsOnly({'a': 'fail'}), reason=ExitReason.POSITION_CLASSIFIED)
+@example(record=_ItemsOnly({'leverage': 'unevaluable:margin-data', 'daily_loss': 'pass'}), reason=None)
+@example(record=_ItemsOnly({}), reason=ExitReason.PROTECTIVE_CHILD)
+@example(record=_ItemsOnlyAlwaysTrue({}), reason=ExitReason.POSITION_CLASSIFIED)
+@example(record=_ItemsOnlyAlwaysTrue({'b': 'fail:x', 'a': 'unevaluable:margin-data'}), reason=None)
 def test_the_sink_treats_a_malformed_record_exactly_as_the_inline_rule_did(record, reason):
     """Differential, for records no mint site produces (unsortable names, not a
-    mapping): the real sink sends, refuses or RAISES exactly as the inline rule
-    did. Nothing reaches the broker unless that rule authorised it."""
+    mapping, or not a mapping but offering the two things the rule reads): the
+    real sink sends, refuses or RAISES exactly as the inline rule did. Nothing
+    reaches the broker unless that rule authorised it."""
     try:
         expected = ('answer', _refusal_as_written_at_a46ee8a(record))
     except Exception as ex:           # noqa: BLE001 - the exception type is what is compared
