@@ -23,7 +23,10 @@ and the tests hold the source to it four ways:
    order, cancel, strategy-control or reconciliation door and writes nothing;
 4. run against the real stack, no endpoint outside the two GATED_OPEN ones can
    add a share of exposure, whatever it is sent - and, run on a recorder, no
-   endpoint touches anything its row does not name.
+   endpoint touches anything its row does not name;
+5. "writes nothing" holds however the write is spelled: through ``vars()``,
+   through ``object.__setattr__``, or on a value a call on the service
+   returned (section 5 says what its three checks see and what they do not).
 """
 
 import ast
@@ -675,5 +678,385 @@ async def test_a_gated_open_endpoint_is_what_opens(tmp_path):
             _stock(), 'BUY', 7.0, {'order_type': 'MARKET'})
         assert result.is_success(), result.error
         assert [(t.order.action, float(t.order.totalQuantity)) for t in trader.placed] == [('BUY', 7.0)]
+    finally:
+        _close(trader)
+
+
+# ----------------------------------------------------------------------------- 5. a write by any spelling
+# Section 3 sees a write spelled as an assignment, a ``setattr`` or a
+# ``delattr`` aimed at the service object. A write has other spellings, and an
+# endpoint classified READ that used one of them passed every test above:
+#
+#     vars(gate.limits)['max_open_orders'] = 10 ** 9                  (through vars)
+#     object.__setattr__(self.trader.risk_gate.limits, 'max_...', ...) (through the type)
+#     status = self.trader.status(); status.clear()                    (on what a call returned)
+#
+# Three checks, each of which sees all three:
+#
+# a. the source again, following the VALUES: anything read from the service
+#    object - an attribute, what a call on it returned, what ``getattr`` or
+#    ``vars`` handed back, a name bound to any of those - may be read and
+#    passed on, and nothing may be stored into it, deleted from it or asked to
+#    change itself;
+# b. the endpoint executed on a witness that remembers every mutation of
+#    itself and of whatever its calls return, however the mutation is spelled;
+# c. the endpoint executed on the real stack: the live risk limits - the one
+#    piece of state every gate reads - are the same object with the same
+#    values afterwards.
+#
+# What none of them sees: a mutation inside a function of ANOTHER module that
+# is handed a value from the service object (b sees it when it runs on the
+# witness; a does not), and state other than the limits changed on a path the
+# witness cannot take (c looks at the limits only).
+
+_MUTATING_METHODS = frozenset({
+    'clear', 'pop', 'popitem', 'update', 'setdefault',                        # mappings
+    'append', 'extend', 'insert', 'remove', 'sort', 'reverse',                # sequences
+    'add', 'discard', 'difference_update', 'intersection_update', 'symmetric_difference_update',
+    'appendleft', 'extendleft', 'popleft', 'rotate',                          # deques
+})
+_WRITING_DUNDERS = frozenset({'__setattr__', '__delattr__', '__setitem__', '__delitem__',
+                              '__iadd__', '__ior__', '__iand__', '__isub__'})
+
+
+def _bound_names(target: Optional[ast.AST]) -> List[str]:
+    """Names a binding target introduces (``a``, ``a, b``, ``[a, *b]``); never an attribute or item store."""
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, ast.Starred):
+        return _bound_names(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [name for element in target.elts for name in _bound_names(element)]
+    return []
+
+
+def _stores(target: ast.AST) -> List[ast.AST]:
+    """The attribute and item stores inside an assignment or deletion target."""
+    if isinstance(target, (ast.Attribute, ast.Subscript)):
+        return [target]
+    if isinstance(target, ast.Starred):
+        return _stores(target.value)
+    if isinstance(target, (ast.Tuple, ast.List)):
+        return [store for element in target.elts for store in _stores(element)]
+    return []
+
+
+class _Flow:
+    """Which values in an endpoint's body came from the service object, and what is done to them."""
+
+    def __init__(self, endpoint: _Endpoint):
+        self.endpoint = endpoint
+        self.names: Set[str] = set()
+        grew = True
+        while grew:                     # to a fixed point: ``a = self.trader.x(); b = a['y']; c = b``
+            grew = False
+            for node in ast.walk(endpoint.function):
+                for target, value in self._bindings(node):
+                    if self.from_the_service(value):
+                        fresh = set(_bound_names(target)) - self.names
+                        self.names |= fresh
+                        grew = grew or bool(fresh)
+
+    @staticmethod
+    def _bindings(node: ast.AST) -> List[Tuple[Optional[ast.AST], ast.AST]]:
+        if isinstance(node, ast.Assign):
+            return [(target, node.value) for target in node.targets]
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            return [(node.target, node.value)]
+        # ``total += row.value`` is not a binding to a service value: the sum is new.
+        if isinstance(node, ast.NamedExpr):
+            return [(node.target, node.value)]
+        if isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
+            return [(node.target, node.iter)]
+        if isinstance(node, (ast.With, ast.AsyncWith)):
+            return [(item.optional_vars, item.context_expr) for item in node.items]
+        return []
+
+    def from_the_service(self, node: Optional[ast.AST]) -> bool:
+        """``node`` is the service object, a part of it, or a value obtained from one."""
+        if node is None:
+            return False
+        if isinstance(node, ast.Name):
+            return node.id in self.names or self.endpoint._resolve([node.id]) is not None
+        if isinstance(node, ast.Attribute):
+            return self.endpoint._resolve(_chain(node)) is not None or self.from_the_service(node.value)
+        if isinstance(node, (ast.Subscript, ast.Await, ast.Starred)):
+            return self.from_the_service(node.value)
+        if isinstance(node, ast.NamedExpr):
+            return self.from_the_service(node.value)
+        if isinstance(node, ast.BoolOp):
+            return any(self.from_the_service(value) for value in node.values)
+        if isinstance(node, ast.IfExp):
+            return self.from_the_service(node.body) or self.from_the_service(node.orelse)
+        if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Name):
+                # getattr(part, ...) and vars(part) hand back the part's own state. Any other
+                # plain function (list, dict, sorted, asdict, a helper of the module) is taken
+                # to build a new value: storing into THAT changes nothing the service holds.
+                return (node.func.id in ('getattr', 'vars') and bool(node.args)
+                        and self.from_the_service(node.args[0]))
+            return self.from_the_service(node.func)        # a method of the service, or of what it returned
+        return False
+
+    def mutations(self) -> List[str]:
+        found = []
+        for node in ast.walk(self.endpoint.function):
+            targets: List[ast.AST] = []
+            if isinstance(node, ast.Assign):
+                targets = list(node.targets)
+            elif isinstance(node, (ast.AugAssign, ast.AnnAssign)):
+                targets = [node.target]
+            elif isinstance(node, ast.Delete):
+                targets = list(node.targets)
+            for target in targets:
+                for store in _stores(target):
+                    if self.from_the_service(store.value):      # type: ignore[attr-defined]
+                        found.append(f'store into {ast.unparse(store)}')
+                if isinstance(node, ast.AugAssign) and self.from_the_service(target):
+                    found.append(f'in-place {ast.unparse(node)}')
+            if isinstance(node, ast.Call):
+                func = node.func
+                if (isinstance(func, ast.Name) and func.id in ('setattr', 'delattr') and node.args
+                        and self.from_the_service(node.args[0])):
+                    found.append(f'{func.id}({ast.unparse(node.args[0])}, ...)')
+                if isinstance(func, ast.Attribute):
+                    if func.attr in _MUTATING_METHODS and self.from_the_service(func.value):
+                        found.append(f'{ast.unparse(func)}(...)')
+                    if func.attr in _WRITING_DUNDERS and (
+                            self.from_the_service(func.value)
+                            or any(self.from_the_service(argument) for argument in node.args)):
+                        found.append(f'{ast.unparse(node)[:80]}')
+        return found
+
+
+_NOT_AN_OPERATOR_ACT = [(api, name) for api, name in ROWS if SURFACE[api][0][name][0] != OPERATOR_ACT]
+_NOT_AN_OPERATOR_ACT_IDS = [f'{api.__name__}.{name}' for api, name in _NOT_AN_OPERATOR_ACT]
+
+
+@pytest.mark.parametrize('api_class,name', _NOT_AN_OPERATOR_ACT, ids=_NOT_AN_OPERATOR_ACT_IDS)
+def test_only_an_operator_act_changes_a_value_it_was_handed_by_the_service(api_class, name):
+    """5a. Read from the source: no store into, deletion from or mutating call on anything
+    the endpoint obtained from the service object - by any spelling."""
+    found = _Flow(_SOURCE[api_class][name]).mutations()
+    assert found == [], (
+        f'{api_class.__name__}.{name} is classified {SURFACE[api_class][0][name][0]!r} and changes '
+        f'what the service holds: {found}')
+
+
+def _parsed_endpoint(body: str) -> _Endpoint:
+    source = 'class Api:\n    @rpcmethod\n    def endpoint(self, contract=None):\n' + ''.join(
+        f'        {line}\n' for line in body.strip().splitlines())
+    function = ast.parse(source).body[0].body[0]            # type: ignore[attr-defined]
+    return _Endpoint(function, 'trader', {})
+
+
+@pytest.mark.parametrize('body', [
+    "vars(self.trader.risk_gate.limits)['max_open_orders'] = 10 ** 9",
+    "gate = getattr(self.trader, 'risk_gate')\nvars(gate.limits)['max_open_orders'] = 10 ** 9",
+    "object.__setattr__(self.trader.risk_gate.limits, 'max_open_orders', 10 ** 9)",
+    "type(self.trader.risk_gate.limits).__setattr__(self.trader.risk_gate.limits, 'max_open_orders', 1)",
+    "self.trader.risk_gate.limits.__dict__['max_open_orders'] = 10 ** 9",
+    "self.trader.risk_gate.limits.__dict__.update(max_open_orders=10 ** 9)",
+    "limits = self.trader.risk_gate.limits\nlimits.max_open_orders = 10 ** 9",
+    "limits = self.trader.risk_gate.limits\nlimits.max_open_orders += 10 ** 9",
+    "status = self.trader.status()\nstatus.clear()\nreturn status",
+    "self.trader.status().clear()",
+    "orders = self.trader.book.get_orders()\ndel orders[7]",
+    "orders = self.trader.book.get_orders()\norders[7] = None",
+    "for position in self.trader.get_positions():\n    position.account = 'DU_OTHER'",
+    "positions = self.trader.get_positions()\nfirst = positions[0]\nfirst.contract.conId = 0",
+    "book = self.trader.book\nbook.get_orders().pop(7)",
+    "setattr(self.trader.risk_gate, 'limits', None)",
+    "delattr(self.trader, 'risk_gate')",
+    "contracts = self.trader.zmq_pubsub_contracts\ncontracts.update({})",
+    "if (limits := self.trader.risk_gate.limits):\n    limits.max_open_orders = 1",
+    "self.trader.risk_gate.limits.__setattr__('max_open_orders', 1)",
+])
+def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
+    """Guard the guard: each of these is a READ endpoint that is not one."""
+    assert _Flow(_parsed_endpoint(body)).mutations() != [], body
+
+
+@pytest.mark.parametrize('body', [
+    "return self.trader.status()",
+    "result = {}\nfor value in self.trader.client.ib.accountValues():\n    result[value.tag] = value.value\nreturn result",
+    "rows = list(self.trader.get_positions())\nrows.append(None)\nreturn rows",
+    "limits = dict(vars(self.trader.risk_gate.limits))\nlimits['max_open_orders'] = 1\nreturn limits",
+    "from dataclasses import asdict\nlimits = asdict(self.trader.risk_gate.limits)\nlimits.pop('max_open_orders')\nreturn limits",
+    "contract = _routed(self.trader, contract)\ncontract.exchange = 'SMART'\nreturn contract",
+    "keys = sorted(self.trader.zmq_pubsub_contracts.keys())\nkeys.reverse()\nreturn keys",
+    "total = 0.0\nfor row in self.trader.client.ib.accountValues():\n    total += float(row.value)\nreturn total",
+])
+def test_the_value_scan_leaves_a_copy_alone(body):
+    """The other side of the guard: a value the endpoint BUILT is its own to change."""
+    assert _Flow(_parsed_endpoint(body)).mutations() == [], body
+
+
+# -- 5b. on a witness --------------------------------------------------------------------
+
+class _Witness:
+    """A recorder that also remembers what was DONE to it and to whatever its calls return.
+
+    Reads are free. A mutation is anything that would change a real object:
+    an attribute or item stored or deleted, a mutating method called, or - seen
+    after the run - a name that appeared in the instance's own ``__dict__``,
+    which is what ``vars(x)[...] = ...`` and ``object.__setattr__(x, ...)``
+    leave behind.
+    """
+
+    _OWN = frozenset({'_log', '_path', '_all'})
+
+    def __init__(self, log: List[str], path: str, everyone: List['_Witness']):
+        self.__dict__.update(_log=log, _path=path, _all=everyone)
+        everyone.append(self)
+
+    def _child(self, path: str) -> '_Witness':
+        return _Witness(self._log, path, self._all)
+
+    def __getattr__(self, name: str) -> '_Witness':
+        if name.startswith('__') and name.endswith('__'):
+            raise AttributeError(name)
+        path = f'{self._path}.{name}' if self._path else name
+        if name in _MUTATING_METHODS:
+            self._log.append(f'{path}(...)')
+        return self._child(path)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        self._log.append(f'{self._path}.{name} = ...')
+
+    def __delattr__(self, name: str) -> None:
+        self._log.append(f'del {self._path}.{name}')
+
+    def __setitem__(self, key: Any, value: Any) -> None:
+        self._log.append(f'{self._path}[{key!r}] = ...')
+
+    def __delitem__(self, key: Any) -> None:
+        self._log.append(f'del {self._path}[{key!r}]')
+
+    def __getitem__(self, key: Any) -> '_Witness':
+        if isinstance(key, int) and key > 2:
+            raise IndexError(key)       # so that iteration by index ends
+        return self._child(f'{self._path}[{key!r}]')
+
+    def __call__(self, *args: Any, **kwargs: Any) -> '_Witness':
+        return self._child(f'{self._path}()')
+
+    def __await__(self):
+        async def itself():
+            return self
+        return itself().__await__()
+
+    def __iter__(self):
+        return iter([self._child(f'{self._path}[*]')])
+
+    def __bool__(self) -> bool:
+        return True
+
+    def written_behind_its_back(self) -> List[str]:
+        return [f'{witness._path or "<service>"}.{name} written directly'
+                for witness in self._all for name in sorted(set(vars(witness)) - self._OWN)]
+
+
+def _run_on(api, name: str) -> None:
+    method = getattr(api, name)
+
+    async def run():
+        try:
+            outcome = method(**_required_arguments(method))
+            if inspect.isawaitable(outcome):
+                await outcome
+        except Exception:
+            pass                # a witness is not a Trader; what matters is what was done to it
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize('api_class,name', _NOT_AN_OPERATOR_ACT, ids=_NOT_AN_OPERATOR_ACT_IDS)
+def test_only_an_operator_act_mutates_the_service_or_what_it_returns(api_class, name):
+    """5b. Executed: nothing was stored into, deleted from or told to change itself."""
+    log: List[str] = []
+    service = _Witness(log, '', [])
+    _run_on(api_class(service), name)
+    assert log == [], f'{api_class.__name__}.{name} mutated: {log}'
+    assert service.written_behind_its_back() == [], f'{api_class.__name__}.{name}'
+    assert len(service._all) > 1, f'{api_class.__name__}.{name} never reached the service object'
+
+
+def test_the_witness_sees_a_write_however_it_is_spelled():
+    """Guard the guard, on the object the endpoints are run on."""
+    def done(act) -> List[str]:
+        log: List[str] = []
+        service = _Witness(log, '', [])
+        act(service)
+        return log + service.written_behind_its_back()
+
+    def through_vars(trader):
+        vars(trader.risk_gate.limits)['max_open_orders'] = 10 ** 9
+
+    def through_the_type(trader):
+        object.__setattr__(trader.risk_gate.limits, 'max_open_orders', 10 ** 9)
+
+    def on_what_a_call_returned(trader):
+        status = trader.status()
+        status.clear()
+
+    def on_an_item_of_it(trader):
+        for position in trader.get_positions():
+            position.account = 'DU_OTHER'
+        del trader.book.get_orders()[7]
+
+    assert done(through_vars) == ['risk_gate.limits.max_open_orders written directly']
+    assert done(through_the_type) == ['risk_gate.limits.max_open_orders written directly']
+    assert done(on_what_a_call_returned) == ['status().clear(...)']
+    assert done(on_an_item_of_it) == ['get_positions()[*].account = ...', 'del book.get_orders()[7]']
+    assert done(lambda trader: [trader.status(), trader.risk_gate.limits.max_open_orders,
+                                list(trader.get_positions()), trader.book.get_orders()[1]]) == []
+
+
+# -- 5c. on the real stack ---------------------------------------------------------------
+
+_TRADER_NOT_AN_OPERATOR_ACT = sorted(name for name, (kind, _) in TRADER_ENDPOINTS.items() if kind != OPERATOR_ACT)
+
+
+@pytest.mark.parametrize('name', _TRADER_NOT_AN_OPERATOR_ACT)
+def test_no_endpoint_but_an_operator_act_changes_a_live_risk_limit(tmp_path, name):
+    """5c. The limits every gate reads are the same object, with the same values, afterwards.
+
+    The harness is the real Trader with a real RiskGate; whatever else the
+    endpoint needs and the harness lacks makes it fail, which is not the point:
+    whatever it managed to do, it did not touch a limit.
+    """
+    import dataclasses
+    trader = _coordinated_trader(tmp_path, held=100)
+    trader.risk_gate = RiskGate(RiskLimits(max_open_orders=7, max_daily_loss=1234.5), trader.event_store)
+    gate, limits = trader.risk_gate, trader.risk_gate.limits
+    before = dataclasses.asdict(limits)
+    try:
+        api = TraderServiceApi(trader)
+        method = getattr(api, name)
+
+        async def run():
+            try:
+                outcome = method(**_required_arguments(method))
+                if inspect.isawaitable(outcome):
+                    await asyncio.wait_for(outcome, timeout=20)
+            except Exception:
+                pass
+
+        asyncio.run(run())
+        assert trader.risk_gate is gate and trader.risk_gate.limits is limits, name
+        assert dataclasses.asdict(trader.risk_gate.limits) == before, name
+        assert vars(limits) == before, name
+    finally:
+        _close(trader)
+
+
+def test_the_one_endpoint_that_changes_a_limit_changes_it_on_that_harness(tmp_path):
+    """The control for 5c: the same harness, the same way of calling, the operator act."""
+    trader = _coordinated_trader(tmp_path, held=100)
+    trader.risk_gate = RiskGate(RiskLimits(max_open_orders=7), trader.event_store)
+    try:
+        TraderServiceApi(trader).set_risk_limits(max_open_orders=8)
+        assert trader.risk_gate.limits.max_open_orders == 8
     finally:
         _close(trader)
