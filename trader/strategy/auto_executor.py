@@ -1224,6 +1224,70 @@ class AutoExecutor:
             lambda: self._adopt_legacy_holding_on_worker(strategy, conid, avg_cost),
             f'legacy adoption of {strategy}/{conid}')
 
+    def operator_close(self, strategy: str, conid: int, reason: str = '') -> dict:
+        """An operator's close of a holding this executor attributes to ``strategy``.
+
+        The operator's own `mmr close` cannot do it (found live 2026-11-16):
+        the strategy's protective stop reserves the shares at the placement
+        chokepoint, so the close is DEFERRED; cancelling the stop by hand
+        loses a race with the executor, which re-places it within a second;
+        and a SELL that does get through is not the strategy's, so the ledger
+        keeps a phantom open lot. Routed here the close IS the strategy's own
+        explicit exit: its stop is cancelled first, the order carries its
+        name, and the holding is retired with it.
+
+        It is an exit: the kill switch, the stale-bar gate, the cooldown and
+        the strategy's state (RUNNING or not) do not apply. Callable from any
+        thread; the work runs on the worker. Returns what happened so far
+        (``status``: SUBMITTED / CLOSED / DEFERRED / PENDING) — a close that
+        could not be sent yet stays a durable request and management retries
+        it, like any other exit.
+        """
+        conid = int(conid)
+        text = str(reason or '').strip()
+        return self._run_on_worker(
+            lambda: self._operator_close_on_worker(strategy, conid, text),
+            f'operator close of {strategy}/{conid}')
+
+    def _operator_close_on_worker(self, strategy: str, conid: int, reason: str) -> dict:
+        self._snapshot_cache = None
+        self._reconcile_intents(strategy, conid)
+        position = self.state.open_position(strategy, conid)
+        pending = self.intents.all(strategy=strategy, conid=conid, kind='OPEN', active=True)
+        if position is None and not pending:
+            raise AutoExecutionError(
+                f'{strategy}/{conid} has no attributed OPEN holding and no pending entry to close')
+        held = float(position['quantity']) if position else 0.0
+        logging.info('auto-executor: operator close requested for %s conId %s (%s attributed)%s',
+                     strategy, conid, f'{held:g}', f' - {reason}' if reason else '')
+        self._execute_close(strategy, conid, self._now_utc(), held,
+                            reason='operator close' + (f': {reason}' if reason else ''))
+        return self._operator_close_report(strategy, conid, held)
+
+    def _operator_close_report(self, strategy: str, conid: int, held: float) -> dict:
+        closes = self.intents.all(strategy=strategy, conid=conid, kind='CLOSE')
+        latest = closes[-1] if closes else None          # ordered by last update
+        payload = latest['payload'] if latest else {}
+        order_ids = [int(oid) for oid in payload.get('order_ids', []) or []]
+        with self._view_lock:
+            emergency = (strategy, conid) in self._emergency_exits
+        still_held = self.state.open_position(strategy, conid) is not None
+        if order_ids:
+            status = 'SUBMITTED'
+        elif not still_held and not emergency:
+            status = 'CLOSED'           # nothing left to sell (already flat at the broker)
+        elif payload.get('deferred_at') is not None:
+            status = 'DEFERRED'
+        else:
+            status = 'PENDING'
+        detail = str(payload.get('deferred_reason') or payload.get('error') or '')
+        if status == 'PENDING' and not detail:
+            detail = ('the close is a durable request and is retried every management pass; '
+                      f'`mmr strategies intents --strategy {strategy}` shows what it waits for')
+        return dict(strategy=strategy, conid=int(conid), quantity=held, status=status,
+                    order_ids=order_ids, intent_id=latest['intent_id'] if latest else None,
+                    emergency_pending=emergency, detail=detail)
+
     def _adopt_legacy_holding_on_worker(self, strategy: str, conid: int, avg_cost: Optional[float]) -> dict:
         position = self.state.open_position(strategy, conid)
         if position is None:
@@ -3806,6 +3870,18 @@ class AutoExecutor:
         return all(row.get('status') in ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive')
                    for row in found)
 
+    # A cancel is a REQUEST: the order is PendingCancel until the broker
+    # confirms, about 0.3 s later on a quiet day. Read once, immediately, the
+    # order was still pending every time, so every exit logged "protective
+    # cancellation remains pending" and closed on the NEXT management pass,
+    # about 2 s after its bar (live, 2026-12-08: six time exits, six
+    # warnings). The confirmation is now awaited here, briefly and by COUNT
+    # (never by a clock a test or a suspended host can stall); still
+    # unconfirmed after that, the caller is told False exactly as before and
+    # the warning means a cancel that really is slow.
+    CANCEL_CONFIRM_POLLS = 10
+    CANCEL_CONFIRM_POLL_S = 0.1
+
     def _cancel_order(self, order_id):
         if self._order_is_terminal(order_id):
             return True
@@ -3813,7 +3889,14 @@ class AutoExecutor:
         self._snapshot_cache = None
         if result is not None and not result.is_success():
             return False
-        return self._order_is_terminal(order_id)
+        polls = max(0, int(self.CANCEL_CONFIRM_POLLS))
+        for attempt in range(polls + 1):
+            if self._order_is_terminal(order_id):
+                self._snapshot_cache = None     # what was read before the confirmation is stale
+                return True
+            if attempt < polls and self.CANCEL_CONFIRM_POLL_S > 0:
+                time.sleep(self.CANCEL_CONFIRM_POLL_S)
+        return False
 
     def _cancel_protective(self, strategy: str, conid: int, order_id, context: str):
         try:

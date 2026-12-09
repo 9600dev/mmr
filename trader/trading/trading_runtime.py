@@ -317,6 +317,9 @@ class Trader():
         self._ib_upstream_error: str = ''
         self._ib_upstream_ib: Any = None
         self._ib_ping_completed: tuple[Any, float] | None = None
+        # Read once, here, so a malformed value refuses to start the service
+        # instead of surfacing in a pulse hours later.
+        self._link_reconnect_after: int = self.link_reconnect_probes()
 
         self.disposables: List[DisposableBase] = []
 
@@ -1041,6 +1044,37 @@ class Trader():
         except Exception as ex:
             logging.error('list_execution_intents: {}'.format(ex))
             raise ConnectionError(f'strategy_service unreachable: {str(ex) or type(ex).__name__}') from ex
+
+    @log_method
+    async def list_strategy_holdings(self, conid: Optional[int] = None) -> list[dict]:
+        """Forward the executor's holdings listing to strategy_service. A list
+        has no failure channel: an unreachable strategy_service raises
+        ``ConnectionError``, which is NOT "no strategy holds it"."""
+        try:
+            rows = await asyncio.to_thread(
+                self.zmq_strategy_client.rpc(timeout=20).list_strategy_holdings,
+                None if conid is None else int(conid))
+            return list(rows or [])
+        except Exception as ex:
+            logging.error('list_strategy_holdings: {}'.format(ex))
+            raise ConnectionError(f'strategy_service unreachable: {str(ex) or type(ex).__name__}') from ex
+
+    @log_method
+    async def close_strategy_holding(self, strategy: str, conid: int, reason: str = '') -> SuccessFail[dict]:
+        """Forward an operator's close of a strategy holding to its executor.
+        The executor calls back into this service (cancel, propose, approve),
+        so this stays off the broker callback thread like adopt."""
+        try:
+            return await asyncio.to_thread(
+                self.zmq_strategy_client.rpc(timeout=60).close_strategy_holding,
+                str(strategy), int(conid), str(reason or ''))
+        except Exception as ex:
+            logging.error('close_strategy_holding: {}'.format(ex))
+            return SuccessFail.fail(
+                error=(f'UNKNOWN: the close of {strategy}/{conid} was handed to strategy_service and its '
+                       f'answer was lost ({str(ex) or type(ex).__name__}); check `mmr strategies intents '
+                       f'--strategy {strategy}` before closing again'),
+                exception=ex)
 
     @log_method
     async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
@@ -3584,6 +3618,10 @@ class Trader():
                     # spec.validate() guarantees take_profit_price is non-None for BRACKET exits; ib_async stub-types lmtPrice as int|float.
                     lmtPrice=spec.take_profit_price,
                     parentId=parent_id,
+                    # The entry's owner name, so a leg's fill lands in the
+                    # ledger beside its entry (a blank name is recorded as
+                    # 'order') and the leg belongs to the same owner class.
+                    orderRef=algo_name,
                     transmit=False,
                     account=self.ib_account,
                     tif=_leg_tif,
@@ -3609,6 +3647,10 @@ class Trader():
                     # spec.validate() guarantees stop_loss_price is non-None for BRACKET exits; ib_async stub-types stopPrice as int|float.
                     stopPrice=spec.stop_loss_price,
                     parentId=parent_id,
+                    # The entry's owner name, so a leg's fill lands in the
+                    # ledger beside its entry (a blank name is recorded as
+                    # 'order') and the leg belongs to the same owner class.
+                    orderRef=algo_name,
                     transmit=True,
                     account=self.ib_account,
                     tif=_leg_tif,
@@ -3645,6 +3687,10 @@ class Trader():
                     action=reverse_action,
                     totalQuantity=quantity,
                     parentId=parent_id,
+                    # The entry's owner name, so a leg's fill lands in the
+                    # ledger beside its entry (a blank name is recorded as
+                    # 'order') and the leg belongs to the same owner class.
+                    orderRef=algo_name,
                     transmit=True,
                     account=self.ib_account,
                     tif=_leg_tif,
@@ -3688,6 +3734,10 @@ class Trader():
                     # spec.validate() guarantees stop_loss_price is non-None for STOP_LOSS exits; ib_async stub-types stopPrice as int|float.
                     stopPrice=spec.stop_loss_price,
                     parentId=parent_id,
+                    # The entry's owner name, so a leg's fill lands in the
+                    # ledger beside its entry (a blank name is recorded as
+                    # 'order') and the leg belongs to the same owner class.
+                    orderRef=algo_name,
                     transmit=True,
                     account=self.ib_account,
                     tif=_leg_tif,
@@ -4337,11 +4387,48 @@ class Trader():
     # arrived - there was nobody to send one - and the pulse and `status` said
     # ib_connected=True ib_upstream=True throughout. Only `mmr verify`'s live
     # round trip knew.) Every pulse starts one such round trip and the next
-    # pulse reports its answer. This makes the state VISIBLE; it does not
-    # reconnect - a half-open socket still needs that, see the audit.
+    # pulse reports its answer.
+    #
+    # Since 2026-12-09 sustained silence also RECONNECTS (audit B1.16). A
+    # black-holed link heals when the network does, and the same socket
+    # resumes; a HALF-OPEN socket never does, and MMR used to wait on it for
+    # ever with strategies blind and broker-side stops the only protection.
+    # After LINK_SILENT_PROBES_BEFORE_RECONNECT unanswered requests in a row
+    # (one per pulse: about two minutes) the socket is closed and the ordinary
+    # disconnect path takes over - the path a dropped socket already takes
+    # (attempts with backoff capped at two minutes, so a link that is really
+    # down costs one attempt per two minutes, not a storm). Two limits:
+    #   * while the gateway itself has reported its IBKR connection lost
+    #     (1100), reconnecting the LOCAL socket cannot bring IBKR back, and the
+    #     "restored" code resumes the existing socket with its data intact. It
+    #     is given LINK_UPSTREAM_LOST_PATIENCE times as long - not for ever,
+    #     because a socket that dies during an outage can never deliver that
+    #     code;
+    #   * MMR_LINK_RECONNECT_PROBES=0 switches the reconnect off (the state is
+    #     still reported).
     # ------------------------------------------------------------------
 
     LINK_SILENT_PROBES_BEFORE_ERROR = 2
+    LINK_SILENT_PROBES_BEFORE_RECONNECT = 4
+    LINK_UPSTREAM_LOST_PATIENCE = 5
+    LINK_RECONNECT_ENV = 'MMR_LINK_RECONNECT_PROBES'
+
+    @classmethod
+    def link_reconnect_probes(cls) -> int:
+        """Unanswered live requests in a row before the socket is torn down
+        and reconnected; 0 = never. From ``MMR_LINK_RECONNECT_PROBES``."""
+        raw = os.environ.get(cls.LINK_RECONNECT_ENV)
+        if raw is None or not raw.strip():
+            return cls.LINK_SILENT_PROBES_BEFORE_RECONNECT
+        try:
+            value = int(raw.strip())
+        except ValueError:
+            value = -1
+        if value < 0:
+            raise ValueError(
+                f'{cls.LINK_RECONNECT_ENV}={raw!r} is not a non-negative integer (unanswered IB '
+                'requests in a row before a forced reconnect; 0 disables the reconnect)')
+        return value
 
     def link_state(self) -> dict:
         """``{'answering': True | False | None, 'silent_s': float, 'error': str}``.
@@ -4380,13 +4467,38 @@ class Trader():
         failures = previous.failures + 1
         since = previous.since if previous.failures else now
         self._link_state = _LinkState(False, since, failures, error)
+        reconnect_after = getattr(self, '_link_reconnect_after', self.LINK_SILENT_PROBES_BEFORE_RECONNECT)
         if failures == self.LINK_SILENT_PROBES_BEFORE_ERROR:
             logging.error(
                 'IB has not answered a live request for %.0fs (%s) while the socket reports connected=%s: '
                 'the link to the gateway may be dead. ib_connected / ib_upstream cannot show this (they follow '
-                'error codes, and none can arrive); `mmr verify` fails its round trip. No reconnect is '
-                'attempted automatically.',
-                now - since, error or 'no reply', self.client.ib.isConnected())
+                'error codes, and none can arrive); `mmr verify` fails its round trip. %s',
+                now - since, error or 'no reply', self.client.ib.isConnected(),
+                (f'A reconnect is forced after {reconnect_after} unanswered requests in a row.'
+                 if reconnect_after > 0 else
+                 f'No reconnect is forced ({self.LINK_RECONNECT_ENV}=0).'))
+        if reconnect_after > 0:
+            self._reconnect_silent_link(failures, reconnect_after, now - since)
+
+    def _reconnect_silent_link(self, failures: int, reconnect_after: int, silent_s: float) -> None:
+        """Close a socket IB has stopped answering on, so the disconnect path
+        reconnects it. Every ``reconnect_after`` unanswered requests, not once:
+        a reconnect that "succeeds" onto a link that still does not answer is
+        tried again rather than trusted."""
+        upstream_ok = bool(getattr(self, '_ib_upstream_connected', True))
+        threshold = reconnect_after if upstream_ok else reconnect_after * self.LINK_UPSTREAM_LOST_PATIENCE
+        if failures % threshold != 0:
+            return
+        if getattr(self, '_reconnecting', False) or not self.client.ib.isConnected():
+            return                      # the disconnect path is already at work
+        logging.error(
+            'IB silent for %.0fs (%d unanswered requests) on a socket that reports connected%s: closing it '
+            'and reconnecting. Orders at the broker are untouched; live orders read Disconnected until the '
+            'new connection reports them.',
+            silent_s, failures,
+            '' if upstream_ok else f', {self.LINK_UPSTREAM_LOST_PATIENCE}x the usual wait because the gateway '
+                                   f'had reported its IBKR connection lost ({self._ib_upstream_error or "1100"})')
+        self._schedule_reconnect()
 
     def sweep_stale_proposals(self) -> dict:
         """Expire stale PENDING proposals; report (never change) stale APPROVED ones."""

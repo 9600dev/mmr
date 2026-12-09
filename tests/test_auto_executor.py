@@ -8,6 +8,7 @@ and close-clamping to the live position.
 """
 import datetime as dt
 import logging
+import threading
 from types import SimpleNamespace
 
 import pandas as pd
@@ -6789,3 +6790,230 @@ class TestVenueCalendar:
             ex._venue_calendar(1111)
         monkeypatch.setattr(sdk, 'resolve', real)
         assert ex._venue_calendar(1111) == 'ASX'
+
+
+# ---------------------------------------------------------------------------
+# A cancel is a request (live, 2026-12-08)
+# ---------------------------------------------------------------------------
+
+def _slow_cancel(sdk, confirmed_after_reads):
+    """Make ``sdk.cancel`` behave like the broker: the order is PendingCancel
+    when the call returns and reads Cancelled only ``confirmed_after_reads``
+    reads of the order book later (never, when that is None)."""
+    state = {'pending': None, 'reads': 0}
+    read_trades = sdk.trades
+
+    def cancel(order_id):
+        sdk.cancel_calls.append(order_id)
+        for row in sdk.open_orders:
+            if row['orderId'] == order_id:
+                row['status'] = 'PendingCancel'
+        state.update(pending=order_id, reads=0)
+        return FakeResult(ok=True)
+
+    def trades():
+        if state['pending'] is not None:
+            state['reads'] += 1
+            if confirmed_after_reads is not None and state['reads'] > confirmed_after_reads:
+                for row in sdk.open_orders:
+                    if row['orderId'] == state['pending']:
+                        row['status'] = 'Cancelled'
+                state['pending'] = None
+        return read_trades()
+
+    sdk.cancel = cancel
+    sdk.trades = trades
+    return state
+
+
+class TestCancelIsConfirmedInTheSamePass:
+    """Six time exits on 2026-12-08 each logged "protective cancellation
+    remains pending" and closed on the NEXT management pass, about 2 s after
+    their bar: the executor read the stop 150 ms after asking for the cancel
+    and the broker confirms at about 270 ms."""
+
+    @pytest.fixture(autouse=True)
+    def _no_real_sleep(self, monkeypatch):
+        self.slept = []
+        monkeypatch.setattr(auto_executor_module.time, 'sleep', self.slept.append)
+
+    def test_the_close_goes_out_in_the_pass_that_cancelled_the_stop(self, executor, caplog):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        _slow_cancel(sdk, confirmed_after_reads=3)
+        with caplog.at_level(logging.WARNING):
+            ex._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+        assert sdk.cancel_calls == [900]
+        assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+        assert ex.state.open_position('orb_test', 1111) is None
+        assert 'remains pending' not in caplog.text
+        assert self.slept and set(self.slept) == {ex.CANCEL_CONFIRM_POLL_S}
+
+    def test_a_cancel_that_is_never_confirmed_sends_no_close(self, executor, caplog):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        _slow_cancel(sdk, confirmed_after_reads=None)
+        with caplog.at_level(logging.WARNING):
+            ex._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+        assert [call['action'] for call in sdk.propose_calls] == ['BUY']      # the stop may still fill
+        assert ex.state.open_position('orb_test', 1111) is not None
+        assert 'protective cancellation remains pending: 900' in caplog.text
+        assert len(self.slept) == ex.CANCEL_CONFIRM_POLLS                     # bounded by count, not a clock
+
+    def test_the_wait_is_bounded_by_its_poll_count_exactly(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        ex.CANCEL_CONFIRM_POLLS = 3
+        state = _slow_cancel(sdk, confirmed_after_reads=None)
+        assert ex._cancel_order(900) is False
+        # one read before the cancel is sent is not counted (nothing pending yet);
+        # after it: the first check plus three polls
+        assert state['reads'] == 4 and len(self.slept) == 3
+
+    def test_confirmation_on_the_last_poll_still_counts(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        ex.CANCEL_CONFIRM_POLLS = 3
+        _slow_cancel(sdk, confirmed_after_reads=3)          # the 4th read after the cancel
+        assert ex._cancel_order(900) is True
+        assert len(self.slept) == 3
+
+    def test_no_polls_is_the_single_read_it_used_to_be(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        ex.CANCEL_CONFIRM_POLLS = 0
+        _slow_cancel(sdk, confirmed_after_reads=1)
+        assert ex._cancel_order(900) is False and self.slept == []
+
+    def test_a_refused_cancel_is_not_waited_on(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.cancel = lambda order_id: FakeResult(ok=False, error='cancel refused')
+        assert ex._cancel_order(900) is False and self.slept == []
+
+    def test_an_order_already_ended_is_not_cancelled_again(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.open_orders[0]['status'] = 'Filled'
+        assert ex._cancel_order(900) is True and sdk.cancel_calls == [] and self.slept == []
+
+
+# ---------------------------------------------------------------------------
+# An operator's close of a strategy's holding (AUDIT 2026-11-14 B5.11 / B5.12)
+# ---------------------------------------------------------------------------
+
+class TestOperatorClose:
+    """`mmr close F` on a strategy-held position was DEFERRED behind the
+    strategy's own stop, a stop cancelled by hand was re-placed within a
+    second, and a SELL that got through left the strategy's ledger with a
+    phantom open lot. The close now runs through the executor."""
+
+    @pytest.fixture(autouse=True)
+    def _the_test_thread_is_the_worker(self, executor):
+        """`operator_close` hands its work to the worker thread and starts one
+        if none runs. A real worker left behind keeps managing the holding
+        once a second for the rest of the session (and logs into other tests'
+        output), so the calling thread stands in for it here; the one test
+        that is about threads starts and stops a real worker itself."""
+        ex, _ = executor
+        self.real_worker = ex._worker
+        ex._worker = threading.current_thread()
+        ex._started = True
+        yield
+
+    def test_it_cancels_the_stop_and_sells_as_the_strategy(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        report = ex.operator_close('orb_test', 1111, 'flatten before the weekend')
+        assert sdk.cancel_calls == [900]                                    # the strategy's stop, first
+        close = sdk.propose_calls[-1]
+        assert close['action'] == 'SELL' and close['quantity'] == 140.0
+        assert close['metadata']['strategy'] == 'orb_test'                  # attributed: no phantom lot
+        assert close['metadata']['close_reason'] == 'operator close: flatten before the weekend'
+        assert ex.state.open_position('orb_test', 1111) is None
+        assert report['status'] == 'SUBMITTED' and report['order_ids']
+        assert report['strategy'] == 'orb_test' and report['conid'] == 1111 and report['quantity'] == 140.0
+
+    def test_no_stop_is_put_back_after_it(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        ex.operator_close('orb_test', 1111)
+        ex.manage_positions()
+        assert len(sdk.protective_calls) == 1                               # only the one placed at the open
+
+    def test_the_kill_switch_does_not_stop_the_operator(self, executor, monkeypatch):
+        """The switch stops what the EXECUTOR decides. With it set the operator
+        is the only one who can close, so it cannot apply to the operator."""
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        monkeypatch.setenv(ex.KILL_SWITCH_ENV, '1')
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'SUBMITTED'
+        assert ex.state.open_position('orb_test', 1111) is None
+
+    def test_a_holding_that_is_not_the_strategys_is_refused(self, executor):
+        ex, sdk = executor
+        with pytest.raises(AutoExecutionError, match='no attributed OPEN holding'):
+            ex.operator_close('orb_test', 1111)
+        assert sdk.propose_calls == [] and sdk.cancel_calls == []
+
+    def test_another_strategys_holding_is_not_touched(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        with pytest.raises(AutoExecutionError, match='no attributed OPEN holding'):
+            ex.operator_close('some_other_strategy', 1111)
+        assert ex.state.open_position('orb_test', 1111) is not None and sdk.cancel_calls == []
+
+    def test_a_holding_already_gone_at_the_broker_is_retired_without_an_order(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.broker[1111] = 0.0                                               # sold in TWS
+        sdk.broker[2222] = 5.0                                               # the account still holds something
+        report = ex.operator_close('orb_test', 1111)
+        assert [call['action'] for call in sdk.propose_calls] == ['BUY']
+        assert report['status'] == 'CLOSED' and report['order_ids'] == []
+        assert ex.state.open_position('orb_test', 1111) is None
+
+    def test_an_entirely_empty_broker_read_does_not_retire_the_holding(self, executor):
+        """The same rule as everywhere else in the executor: an account that
+        reads completely empty is inconclusive (it does so for the first
+        moments after trader_service connects), so the request stays pending
+        rather than stripping attribution from shares that may be there."""
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        sdk.broker[1111] = 0.0
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'PENDING' and report['order_ids'] == []
+        assert ex.state.open_position('orb_test', 1111) is not None
+
+    def test_a_close_that_cannot_be_sent_yet_stays_a_durable_request(self, executor, monkeypatch):
+        monkeypatch.setattr(auto_executor_module.time, 'sleep', lambda _s: None)
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        _slow_cancel(sdk, confirmed_after_reads=None)                        # the stop will not confirm
+        report = ex.operator_close('orb_test', 1111)
+        assert report['status'] == 'PENDING' and report['order_ids'] == []
+        assert 'strategies intents --strategy orb_test' in report['detail']
+        assert ex.state.open_position('orb_test', 1111) is not None
+        pending = [row for row in ex.list_execution_intents('orb_test', 1111) if row['kind'] == 'CLOSE']
+        assert pending and pending[0]['reason'] == 'operator close'
+
+    def test_it_runs_on_the_worker_when_called_from_another_thread(self, executor):
+        ex, sdk = executor
+        ex._process_signal(make_work())
+        seen = {}
+        original = ex._operator_close_on_worker
+
+        def on_worker(*args):
+            seen['thread'] = threading.current_thread()
+            return original(*args)
+        ex._operator_close_on_worker = on_worker
+        ex._worker, ex._started = self.real_worker, False   # the real worker for this one
+        try:
+            report = ex.operator_close('orb_test', 1111)
+            assert seen['thread'] is ex._worker and seen['thread'] is not threading.current_thread()
+            assert report['status'] == 'SUBMITTED'
+        finally:
+            ex.stop()
+            ex._worker.join(timeout=10)
+            assert not ex._worker.is_alive()

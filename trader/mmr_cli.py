@@ -2903,7 +2903,13 @@ def _print_trade_result(result, action: str, symbol: str):
     # Working exits this order CANCELLED to stay within the position: a sell
     # limit placed beside a protective stop replaces the stop. `close` and
     # `protect` always said so; `buy` / `sell` dropped it on the floor.
-    replaced = list(getattr(result, 'warnings', None) or []) if result.is_success() else []
+    # A PARTIAL result (a position-crossing order whose opening half was
+    # refused) is a failure whose reduction half WAS placed: it carries the
+    # exits that reduction displaced and the reduction's own order ids too.
+    replaced = list(getattr(result, 'warnings', None) or [])
+    outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
+                             and 'reduction' in result.obj) else None
+    reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
     if _json_mode:
         if result.is_success():
             data = {
@@ -2922,6 +2928,9 @@ def _print_trade_result(result, action: str, symbol: str):
                 'symbol': symbol,
                 'error': str(result.error) if result.error else '',
             }
+            if outcome is not None:
+                data['reduction_order_ids'] = reduction_ids
+                data['replaced'] = replaced
         print(_json_dumps(data))
         return
 
@@ -2940,6 +2949,10 @@ def _print_trade_result(result, action: str, symbol: str):
             console.print(f'[red]  {result.error}[/red]')
         if result.exception:
             console.print(f'[red]  {result.exception}[/red]')
+        if outcome is not None:
+            console.print(f'[yellow]  reduction order(s) working: {reduction_ids}[/yellow]')
+            for line in replaced:
+                console.print(f'[yellow]  replaced: {line}[/yellow]')
 
 
 def _handle_propose(mmr: MMR, args: argparse.Namespace):
@@ -3740,6 +3753,21 @@ def _trade_summary(result) -> dict:
             'replaced': list(getattr(result, 'warnings', None) or [])}
 
 
+def _strategy_close_line(report: dict) -> str:
+    """One line for a close carried out by a strategy's executor."""
+    name, status = report.get('strategy'), report.get('status')
+    quantity = report.get('quantity')
+    held = f'{float(quantity):g} held by ' if isinstance(quantity, (int, float)) else ''
+    if status == 'SUBMITTED':
+        tail = f'order(s) {report.get("order_ids")}'
+    elif status == 'CLOSED':
+        tail = 'already flat at the broker; the holding is retired'
+    else:
+        tail = (f'NOT sent yet - {report.get("detail") or "waiting"} '
+                f'(`mmr strategies intents --strategy {name}`)')
+    return f'{held}strategy {name}: {status}, {tail}'
+
+
 def _handle_close(mmr: MMR, args: argparse.Namespace):
     target = args.target
     con_id = args.conid
@@ -3813,13 +3841,26 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
 
     result = mmr.close_position(symbol, quantity=close_qty, con_id=con_id, _pos_size=pos_size)
     info = _trade_summary(result)
+    # Holdings a strategy's executor owns are closed BY that executor (its
+    # stop cancelled first, the order attributed to it): one report each.
+    by_strategy = list(getattr(result, 'strategy_closes', None) or [])
+    strategy_lines = [_strategy_close_line(report) for report in by_strategy]
     if result.is_success():
+        only_strategies = bool(by_strategy) and info['order_id'] is None
+        message = (f'close {symbol}: handed to the strategy executor - ' + '; '.join(strategy_lines)
+                   if only_strategies else f'close {symbol} {close_qty:g}: submitted')
         if _json_mode:
-            print(_json_dumps({'success': True, 'symbol': symbol, 'quantity': close_qty, **info,
-                               'message': f'close {symbol} {close_qty:g}: submitted'}))
+            data = {'success': True, 'symbol': symbol, 'quantity': close_qty, **info, 'message': message}
+            if by_strategy:
+                data['strategy_closes'] = by_strategy
+            print(_json_dumps(data))
         else:
-            console.print(f'[green]Close {symbol} {close_qty:g}: submitted — order '
-                          f'{info["order_id"]}, {info["broker_status"]}[/green]')
+            if not only_strategies:
+                console.print(f'[green]Close {symbol} {close_qty:g}: submitted — order '
+                              f'{info["order_id"]}, {info["broker_status"]}[/green]')
+            for report, line in zip(by_strategy, strategy_lines):
+                color = 'green' if report.get('status') in ('SUBMITTED', 'CLOSED') else 'yellow'
+                console.print(f'[{color}]Close {symbol}: {line}[/{color}]')
             for line in info['replaced']:
                 console.print(f'[yellow]  ! {line}[/yellow]')
     else:

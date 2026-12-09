@@ -502,6 +502,118 @@ class TestTrading:
         assert result.is_success()
 
 
+class TestCloseOfAStrategyHolding:
+    """`mmr close F` on a position a strategy holds was DEFERRED behind the
+    strategy's stop, and a SELL that got through left a phantom lot in its
+    ledger (AUDIT B5.11 / B5.12). A full close goes through the executor."""
+
+    def _mmr(self, holders, *, close_reply=None):
+        mock_client = _make_mock_rpc()
+        rpc = mock_client.rpc.return_value
+        if isinstance(holders, Exception):
+            rpc.list_strategy_holdings.side_effect = holders
+        else:
+            rpc.list_strategy_holdings.return_value = holders
+        rpc.close_strategy_holding.return_value = close_reply or SuccessFail.success(obj={
+            'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 11.0, 'status': 'SUBMITTED',
+            'order_ids': [3090], 'intent_id': 'x', 'emergency_pending': False, 'detail': ''})
+        rpc.place_order_simple.return_value = SuccessFail.success(obj=FakeTrade())
+        mmr = _make_mmr_with_mock(mock_client)
+        mmr._contract_by_conid = {4391: FakeContract(conId=4391, symbol='AMD')}
+        return mmr, rpc
+
+    def test_a_full_close_is_handed_to_the_executor_and_nothing_is_sent_directly(self):
+        mmr, rpc = self._mmr([{'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 11.0,
+                               'protective_order_id': 3089}])
+        result = mmr.close_position('AMD', con_id=4391, _pos_size=11.0)
+        assert result.is_success()
+        rpc.close_strategy_holding.assert_called_once_with('g6_smoke', 4391, 'mmr close')
+        rpc.place_order_simple.assert_not_called()
+        assert [r['status'] for r in result.strategy_closes] == ['SUBMITTED']
+
+    def test_shares_no_strategy_owns_are_still_closed_directly(self):
+        mmr, rpc = self._mmr([{'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 11.0,
+                               'protective_order_id': 3089}])
+        result = mmr.close_position('AMD', con_id=4391, _pos_size=16.0)
+        assert result.is_success()
+        rpc.close_strategy_holding.assert_called_once()
+        assert rpc.place_order_simple.call_args[1]['quantity'] == 5.0
+        assert rpc.place_order_simple.call_args[1]['action'] == 'SELL'
+        assert len(result.strategy_closes) == 1
+
+    def test_a_position_no_strategy_holds_is_closed_as_before(self):
+        mmr, rpc = self._mmr([])
+        result = mmr.close_position('AMD', con_id=4391, _pos_size=11.0)
+        assert result.is_success()
+        rpc.close_strategy_holding.assert_not_called()
+        assert rpc.place_order_simple.call_args[1]['quantity'] == 11.0
+        assert not getattr(result, 'strategy_closes', None)
+
+    def test_a_partial_close_is_not_routed(self):
+        """Which lot a partial close means is not the SDK's to guess."""
+        mmr, rpc = self._mmr([{'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 11.0,
+                               'protective_order_id': 3089}])
+        mmr.close_position('AMD', quantity=4, con_id=4391, _pos_size=11.0)
+        rpc.list_strategy_holdings.assert_not_called()
+        rpc.close_strategy_holding.assert_not_called()
+        assert rpc.place_order_simple.call_args[1]['quantity'] == 4
+
+    def test_an_executor_that_refuses_stops_the_close_there(self):
+        mmr, rpc = self._mmr([{'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 11.0,
+                               'protective_order_id': 3089}],
+                             close_reply=SuccessFail.fail(error='UNKNOWN: its answer was lost'))
+        result = mmr.close_position('AMD', con_id=4391, _pos_size=16.0)
+        assert not result.is_success()
+        assert 'g6_smoke' in result.error and 'answer was lost' in result.error
+        rpc.place_order_simple.assert_not_called()
+
+    def test_an_unreachable_strategy_service_does_not_block_a_close(self):
+        """Not knowing who holds it is not a reason to refuse an exit: the
+        direct close goes out and the placement chokepoint still defers it
+        if a strategy's stop reserves the shares."""
+        mmr, rpc = self._mmr(ConnectionError('strategy_service unreachable'))
+        result = mmr.close_position('AMD', con_id=4391, _pos_size=11.0)
+        assert result.is_success()
+        rpc.close_strategy_holding.assert_not_called()
+        assert rpc.place_order_simple.call_args[1]['quantity'] == 11.0
+
+    def test_a_short_holding_is_measured_by_its_size(self):
+        mmr, rpc = self._mmr([{'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 11.0,
+                               'protective_order_id': None}])
+        result = mmr.close_position('AMD', con_id=4391, _pos_size=-11.0)
+        assert result.is_success()
+        rpc.place_order_simple.assert_not_called()
+
+    def test_a_holder_of_nothing_is_ignored(self):
+        mmr, rpc = self._mmr([{'strategy': 'g6_smoke', 'conid': 4391, 'quantity': 0.0,
+                               'protective_order_id': None}])
+        mmr.close_position('AMD', con_id=4391, _pos_size=11.0)
+        rpc.close_strategy_holding.assert_not_called()
+        assert rpc.place_order_simple.call_args[1]['quantity'] == 11.0
+
+
+class TestPartialFlip:
+    def test_a_partial_result_keeps_what_the_reduction_displaced(self):
+        """A position-crossing sell whose opening half is refused comes back as
+        a failure built by the SDK. It used to drop the server's `warnings`:
+        the stop the reduction had cancelled was never mentioned (live,
+        2026-12-08)."""
+        mock_client = _make_mock_rpc()
+        mock_client.rpc.return_value.resolve_symbol.return_value = [FakeSecurityDefinition()]
+        server = SuccessFail.success(obj=FakeTrade())
+        server.error = 'PARTIAL: reduction SUBMITTED; opening REJECTED: opening exposure requires an approved proposal'
+        server.execution_outcome = {'reduction': {'status': 'SUBMITTED', 'quantity': 5.0, 'order_ids': [2944]},
+                                    'opening': {'status': 'REJECTED', 'quantity': 3.0, 'error': 'refused'}}
+        server.warnings = ['cancelled working TRAIL SELL 5 AMD (order 2943)']
+        mock_client.rpc.return_value.place_order_simple.return_value = server
+
+        result = _make_mmr_with_mock(mock_client).sell('AMD', limit_price=40.0, quantity=8)
+
+        assert not result.is_success() and str(result.error).startswith('PARTIAL:')
+        assert result.warnings == ['cancelled working TRAIL SELL 5 AMD (order 2943)']
+        assert result.obj['reduction']['order_ids'] == [2944]
+
+
 class TestCancel:
     def test_cancel_order(self):
         mock_client = _make_mock_rpc()
@@ -706,6 +818,24 @@ class TestToMarket:
 
         assert _make_mmr_with_mock(mock_client).to_market(11).is_success()
         assert rpc.place_expressive_order.call_args[1]['quantity'] == 30.0
+
+    @pytest.mark.parametrize(('order_ref', 'owner'), [
+        ('global|mmr:direct:abc', 'global'),            # `mmr sell`
+        ('proposal|mmr:proposal:204', 'proposal'),      # an approved proposal
+        ('orb_pltr|mmr:auto-1', 'orb_pltr'),            # a strategy's order keeps its strategy
+        ('|mmr:protective:x', 'global'),                # a blank owner is the operator
+        ('', 'global'),
+    ])
+    def test_the_replacement_belongs_to_the_owner_of_the_order_it_replaces(self, order_ref, owner):
+        """It was stamped 'to_market' — its own owner class at the placement
+        chokepoint, so the operator's own stop on the position was "owned
+        elsewhere" and the replacement was deferred behind it."""
+        mock_client = _make_mock_rpc()
+        rpc = self._resting_sell(mock_client, [FakeOrderStatus(status='Cancelled', filled=0, remaining=50)])
+        rpc.get_trades.side_effect()[11][0].order.orderRef = order_ref
+
+        assert _make_mmr_with_mock(mock_client).to_market(11).is_success()
+        assert rpc.place_expressive_order.call_args[1]['algo_name'] == owner
 
     def test_to_market_places_nothing_when_the_outcome_cannot_be_read(self):
         mock_client = _make_mock_rpc()

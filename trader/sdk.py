@@ -1319,6 +1319,12 @@ class MMR:
             partial = SuccessFail.fail(error=result.error)
             partial.obj = outcome
             partial.client_intent_id = intent_id
+            # The reduction half WAS placed, and placing it may have cancelled
+            # working exits (a sell limit beside a trailing stop replaces the
+            # stop). The server says so in `warnings`; a new failure object
+            # used to drop them, so the caller never learned the stop was gone
+            # (found live 2026-12-08).
+            partial.warnings = list(getattr(result, 'warnings', None) or [])
             return partial
         return result
 
@@ -1509,13 +1515,20 @@ class MMR:
         else:
             spec = ExecutionSpec(order_type='MARKET')
 
+        # The replacement belongs to whoever owned the order it replaces. It
+        # used to be stamped 'to_market', which is its own owner class at the
+        # placement chokepoint: the operator's own protective stop on the same
+        # position was then "owned elsewhere" and the replacement was DEFERRED
+        # behind it instead of displacing it as a `sell --market` would.
+        from trader.trading.order_reference import split_order_reference
+        owner = split_order_reference(str(getattr(order, 'orderRef', '') or ''))[0] or 'global'
         return consume(
             self._rpc.rpc(return_type=SuccessFail[list[Trade]]).place_expressive_order(
                 contract=contract,
                 action=action,
                 quantity=remaining,
                 execution_spec=spec.to_dict(),
-                algo_name='to_market',
+                algo_name=owner,
             )
         )
 
@@ -2883,7 +2896,26 @@ class MMR:
                     contract = self._resolve_contract(symbol)
                 except ValueError:
                     return SuccessFail.fail(error=f"Could not resolve symbol: {symbol}")
-        return consume(
+
+        # A holding a strategy's executor attributes to itself is closed
+        # THROUGH that executor. Sent directly, the close is DEFERRED behind
+        # the strategy's protective stop (which reserves the shares), a stop
+        # cancelled by hand is re-placed within a second, and a SELL that did
+        # get through is not the strategy's — its ledger keeps a phantom open
+        # lot (AUDIT B5.11 / B5.12, found live 2026-11-16). Only a FULL close
+        # is routed: which lot a partial close means is not ours to guess.
+        strategy_closes: list = []
+        if close_qty >= abs(pos_size):
+            closed = self._close_strategy_holdings(symbol, int(getattr(contract, 'conId', 0) or 0))
+            if isinstance(closed, SuccessFail):
+                return closed
+            strategy_closes, attributed = closed
+            close_qty = max(0.0, close_qty - attributed)
+            if strategy_closes and close_qty <= 0:
+                handed = SuccessFail.success(obj=None)
+                handed.strategy_closes = strategy_closes
+                return handed
+        result = consume(
             self._rpc.rpc(return_type=SuccessFail[Trade]).place_order_simple(
                 contract=contract,
                 action=action,
@@ -2896,6 +2928,39 @@ class MMR:
                 skip_risk_gate=skip_risk_gate,
             )
         )
+        if strategy_closes:
+            result.strategy_closes = strategy_closes
+        return result
+
+    def _close_strategy_holdings(self, symbol: str, con_id: int):
+        """Hand every strategy holding of ``con_id`` to its executor.
+
+        Returns ``(reports, attributed quantity)``, or a failed ``SuccessFail``
+        when an executor refused or its answer was lost (nothing more is sent:
+        the operator must see that before anything else is tried). When the
+        strategy service cannot be asked the answer is ``([], 0.0)`` and the
+        direct close proceeds as it always did — the placement chokepoint
+        still defers it if a strategy's stop reserves the shares.
+        """
+        if con_id <= 0:
+            return [], 0.0
+        try:
+            holders = [h for h in self.strategy_holdings(con_id) if abs(float(h.get('quantity') or 0.0)) > 0]
+        except Exception as ex:
+            logging.warning('close %s: could not ask strategy_service who holds conId %s (%s); '
+                            'closing directly', symbol, con_id, ex)
+            return [], 0.0
+        reports, attributed = [], 0.0
+        for holder in holders:
+            name = str(holder['strategy'])
+            reply = self.close_strategy_holding(name, con_id, reason='mmr close')
+            if not reply.is_success():
+                return SuccessFail.fail(error=(
+                    f'{symbol}: {float(holder["quantity"]):g} are held by strategy {name} and its executor '
+                    f'did not take the close: {reply.error}'))
+            reports.append(reply.obj)
+            attributed += abs(float(holder['quantity']))
+        return reports, attributed
 
     # ------------------------------------------------------------------
     # Portfolio Resizing
@@ -3409,6 +3474,22 @@ class MMR:
         rows = self._rpc.rpc(return_type=list[dict]).list_execution_intents(
             strategy, None if conid is None else int(conid), bool(active_only))
         return list(rows or [])
+
+    def strategy_holdings(self, conid: Optional[int] = None) -> list[dict]:
+        """Holdings the strategy executor attributes to a strategy:
+        ``[{strategy, conid, quantity, protective_order_id}]``. Raises when
+        strategy_service cannot be asked — that is not "nobody holds it"."""
+        rows = self._rpc.rpc(return_type=list[dict]).list_strategy_holdings(
+            None if conid is None else int(conid))
+        return list(rows or [])
+
+    def close_strategy_holding(self, strategy: str, conid: int, reason: str = '') -> SuccessFail:
+        """Close a strategy's holding THROUGH its executor: the strategy's
+        protective stop is cancelled first, the order is attributed to the
+        strategy and the holding is retired with it. ``obj`` is the executor's
+        report (``status``: SUBMITTED / CLOSED / DEFERRED / PENDING)."""
+        return consume(self._rpc.rpc(return_type=SuccessFail[dict]).close_strategy_holding(
+            str(strategy), int(conid), str(reason or '')))
 
     def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail:
         """Operator resolution of an intent that has NO broker evidence.
