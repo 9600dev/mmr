@@ -212,7 +212,7 @@ class TestTheApprovedOrderItselfIsAuthorised:
 
     def test_pinned_a_manual_quantity_proposal(self):
         """The plainest approval there is: 7 shares, no strategy, no hints, keyed by its id."""
-        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED')
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED', id=17)
         request = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
                                          primaryExchange='NASDAQ', currency='USD'),
                        action='BUY', quantity=7.0, execution_spec=ExecutionSpec().to_dict(),
@@ -321,7 +321,7 @@ class TestOnlyItsOwnOrder:
     def test_pinned_the_owner_and_the_key_in_another_case_and_with_a_space(self):
         """The four wrong comparisons that passed every test: owner or key compared without
         regard to case, or with surrounding white space stripped from both sides."""
-        row = TradeProposal('AMD', 'BUY', quantity=7.0, status='APPROVED',
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, status='APPROVED', id=17,
                             metadata={'con_id': 4391, 'strategy': 'orb_amd'})
         exact = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
                                        primaryExchange='NASDAQ', currency='USD'),
@@ -697,7 +697,7 @@ class TestARequestThatCannotBeReadIsARefusal:
         else:
             raise AssertionError('comparing a number with a signalling NaN no longer raises: '
                                  'this pin has lost its counterexample')
-        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED',
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED', id=17,
                             execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5))
         exact = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
                                        primaryExchange='NASDAQ', currency='USD'),
@@ -714,7 +714,7 @@ class TestARequestThatCannotBeReadIsARefusal:
             # and beside an earlier difference - the other side, a row that is not APPROVED
             assert not _authorised(row, 17, {**request, 'action': 'SELL'})
             pending = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='PENDING',
-                                    execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5))
+                                    id=17, execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5))
             assert not _authorised(pending, 17, request)
         compared = authorization.compare(row, 17, **as_the_conid)
         assert [flag for flag, agrees in compared.agreement._asdict().items() if not agrees] == ['con_id']
@@ -742,7 +742,7 @@ class TestARequestThatCannotBeReadIsARefusal:
         has a symbol, a security type, a conId, a currency and an exchange - and no listing exchange.
         Sent as the contract of a proposal that names its exchange, an earlier form of the match
         authorised it; the placement path then failed and left the approval spent."""
-        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED',
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED', id=17,
                             exchange='NASDAQ', currency='USD')
         fields = dict(conId=4391, secType='STK', symbol='AMD', exchange='NASDAQ', currency='USD')
         sent = TradeLogSimple(time=dt.datetime(2026, 12, 8, 15, 0), **fields)
