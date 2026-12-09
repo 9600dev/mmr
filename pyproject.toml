@@ -301,6 +301,8 @@ pytest_add_cli_args_test_selection = [
     "tests/invariants/test_order_structure.py",
     "tests/invariants/test_protective_stop.py",
     "tests/test_market_session.py",
+    "tests/test_adjustment_seams.py",
+    "tests/test_adjustment_seam_downloads.py",
     "tests/test_order_validator.py",
     "tests/test_order_lifecycle.py",
     "tests/test_order_lifecycle_contract.py",
