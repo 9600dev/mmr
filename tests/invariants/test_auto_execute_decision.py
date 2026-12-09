@@ -321,6 +321,63 @@ class TestEmptyBrokerReadIsNotEvidenceOfAFlatBook:
         assert accept_empty_broker_read(1e9, now=bad, grace_seconds=1.0) is False
 
 
+class TestAFreshFillIsNotEvidenceOfAnExternalClose:
+    """The broker reports an EXECUTION before it reports the POSITION that
+    execution creates. Between the two, a complete and otherwise correct
+    position read does not list the instrument the executor has just bought.
+
+    Found live 2026-12-09 (paper, ASX). The executor bought 3 BHP and applied
+    the fill; 0.38 s later the management pass read the broker's positions -
+    fifteen holdings, none of them BHP - re-read to be sure, and marked its own
+    new holding CLOSED_EXTERNALLY. The shares were at the broker with no stop
+    and no time exit, attribution gone for good, and five minutes later the
+    next signal bought again. An entirely empty read was already distrusted
+    (the class above); a read that is merely EARLY was not.
+
+    So for a holding whose opening fill the executor applied itself, "absent"
+    is believed only once the fill is older than a grace period. The wait is
+    bounded: a stale attribution blocks new opens, so a holding that really was
+    closed elsewhere must still be retired.
+    """
+
+    @staticmethod
+    def _believed(seconds_since_opening_fill, grace_seconds):
+        from trader.strategy import auto_executor
+        return auto_executor.accept_holding_absent(seconds_since_opening_fill, grace_seconds)
+
+    def test_the_field_case(self):
+        assert self._believed(0.38, 60.0) is False
+
+    @_SETTINGS
+    @given(
+        age=st.floats(min_value=-1e6, max_value=1e7, allow_nan=False, allow_infinity=False),
+        grace=st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False),
+    )
+    def test_absence_is_believed_exactly_when_the_fill_is_at_least_the_grace_old(self, age, grace):
+        """Younger than the grace (a clock that went backwards included): not
+        evidence. At or past it: believed, so the wait cannot become
+        permanent."""
+        assert self._believed(age, grace) == (age >= grace)
+
+    def test_a_holding_with_no_recorded_fill_time_is_judged_as_it_always_was(self):
+        """A holding opened before fill times were recorded, or adopted by
+        attestation, has no fill of this executor's to race with."""
+        assert self._believed(None, 60.0) is True
+
+    @_SETTINGS
+    @given(bad=st.sampled_from([float('nan'), float('inf'), float('-inf'), 'soon', object()]),
+           grace=st.floats(min_value=0.0, max_value=1e4, allow_nan=False, allow_infinity=False))
+    def test_an_unreadable_age_does_not_close_anything(self, bad, grace):
+        """Fail toward keeping the holding: a stale attribution is loud and
+        recoverable, a holding stripped of its stop is silent and is not."""
+        assert self._believed(bad, grace) is False
+
+    @_SETTINGS
+    @given(bad=st.sampled_from([float('nan'), 'a minute', None, object()]))
+    def test_an_unreadable_grace_does_not_close_anything(self, bad):
+        assert self._believed(1e9, bad) is False
+
+
 class TestTheStaleBarGateRefusesWhatItCannotEvaluate:
     """An open is refused when the gate cannot establish the bar's freshness.
 
