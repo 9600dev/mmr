@@ -31,9 +31,120 @@ arithmetic raised, rather than a contract error.
 
 import math
 
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 import deal
+
+from trader.trading.order_math import order_notional
+
+
+def _usable_price(value: Any) -> Optional[float]:
+    """``value`` as a price - a finite number strictly above zero - or None.
+
+    Everything that is not one is "no price": ``None`` (ib_async 3's unset),
+    NaN (MMR's unset ticker field), IB's ``-1`` / ``0`` for "no quote",
+    infinity, text.
+    """
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
+
+
+# ---------------------------------------------------------------------------
+# The approver tier's notional
+# ---------------------------------------------------------------------------
+
+def _marketable_side(bid: Any, ask: Any, action: str) -> Any:
+    """What the order trades against: a BUY pays the ask, anything else
+    receives the bid."""
+    return ask if str(action).strip().upper() == 'BUY' else bid
+
+
+def _tier_used_a_live_price(
+    bid: Any, ask: Any, last: Any, close: Any, action: str, result: Tuple[float, bool],
+) -> bool:
+    """Contract clause: an evaluable tier notional rests on a live price."""
+    if not result[1]:
+        return True
+    return any(_usable_price(candidate) is not None
+               for candidate in (_marketable_side(bid, ask, action), last, close))
+
+
+def _tier_not_below_the_market(
+    bid: Any, ask: Any, action: str, quantity: float, multiplier: float, anchor: str,
+    result: Tuple[float, bool],
+) -> bool:
+    """Contract clause: at the default anchor, an evaluable notional is never
+    below quantity x the live marketable price x the multiplier - a client
+    limit can push it up and never down. Silent when that side has no price
+    (the last trade or the close stands in) and for the ``last`` anchor."""
+    try:
+        if not result[1] or anchor == 'last':
+            return True
+        side = _usable_price(_marketable_side(bid, ask, action))
+        if side is None:
+            return True
+        return result[0] >= abs(float(quantity)) * side * float(multiplier)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+@deal.ensure(
+    lambda _: _.result[0] >= 0.0 and (_.result[1] or _.result[0] == 0.0),
+    message='a tier notional is never negative, and a non-evaluable one is 0.0, never a guess')
+@deal.ensure(
+    lambda _: _tier_used_a_live_price(_.bid, _.ask, _.last, _.close, _.action, _.result),
+    message='the tier valued an order with no live price: a bare client limit was trusted')
+@deal.ensure(
+    lambda _: _tier_not_below_the_market(
+        _.bid, _.ask, _.action, _.quantity, _.multiplier, _.anchor, _.result),
+    message='the tier valued an order below the live marketable price')
+def tier_valuation(
+    bid: Optional[float], ask: Optional[float], last: Optional[float], close: Optional[float],
+    action: str, order_type: str, limit_price: Optional[float],
+    quantity: float, multiplier: float,
+    anchor: str = 'marketable', limit_pushes_up: bool = True,
+) -> Tuple[float, bool]:
+    """The NON-FORGEABLE notional of an order, in the instrument's currency,
+    as ``(notional, evaluable)``.
+
+    The price is anchored on the LIVE quote: the marketable side (ask for a
+    BUY, bid for a SELL), then the last trade, then the close - the first that
+    is a price. A client limit is considered only for a non-MARKET order and
+    only when it is a price; the valuation is ``max(live, limit)``, so a
+    proposer can push it UP and never DOWN. With no live price the notional is
+    NOT evaluable (``(0.0, False)``) whatever limit came with the order: a
+    bare client limit is never trusted.
+
+    ``anchor='last'`` tries the last trade before the marketable side, and
+    ``limit_pushes_up=False`` ignores the client limit. That is how
+    ``sdk.approve`` sizes an amount-budgeted proposal, so the budget match
+    re-derives the same figure instead of a systematically higher one.
+
+    The arithmetic is ``order_notional``: a quantity that is not a positive
+    number, or a multiplier that is not one (a derivative whose multiplier is
+    unknown arrives as NaN), is not evaluable either.
+    """
+    marketable = _marketable_side(bid, ask, action)
+    candidates = (last, marketable) if anchor == 'last' else (marketable, last)
+    snapshot_price: Optional[float] = None
+    for candidate in (*candidates, close):
+        snapshot_price = _usable_price(candidate)
+        if snapshot_price is not None:
+            break
+
+    limit_val: Optional[float] = None
+    if limit_pushes_up and str(order_type).strip().upper() != 'MARKET':
+        limit_val = _usable_price(limit_price)
+
+    if snapshot_price is None:
+        # NOT evaluable - never trust a bare client limit downward.
+        return (0.0, False)
+    price = max(snapshot_price, limit_val) if limit_val is not None else snapshot_price
+    notional, evaluable = order_notional((price,), quantity, multiplier)
+    return (notional, evaluable)
 
 
 # ---------------------------------------------------------------------------

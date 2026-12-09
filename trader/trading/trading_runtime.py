@@ -26,10 +26,9 @@ from trader.data.market_data import SecurityDataStream
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.exit_class import reduces_exposure
-from trader.trading.gate_valuation import aggregate_exposure, exposure_readable
+from trader.trading.gate_valuation import aggregate_exposure, exposure_readable, tier_valuation
 from trader.trading import ib_farms
 from trader.trading.ib_farms import FarmStatus
-from trader.trading.order_math import order_notional
 from trader.trading.order_reference import split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
@@ -1932,49 +1931,27 @@ class Trader():
         """
         multiplier = TradeExecutioner._multiplier(contract)
 
-        act = str(action).strip().upper()
-        snapshot_price: Optional[float] = None
+        # The quote, or nothing: a failed snapshot and a snapshot without the
+        # fields are both "no live price".
+        bid = ask = last = close = None
         try:
             tick = await self.client.get_snapshot(contract)
-            marketable = tick.ask if act == 'BUY' else tick.bid
-            last = getattr(tick, 'last', None)
-            candidates = ((last, marketable) if anchor == 'last' else (marketable, last))
-            for candidate in (*candidates, getattr(tick, 'close', None)):
-                try:
-                    # candidate may be None (ask/bid/last/close unset); the
-                    # TypeError from float(None) is caught below — ty can't see
-                    # the guard (same pattern as the concentration snapshot loop).
-                    price = float(candidate)  # ty: ignore[invalid-argument-type]
-                except (TypeError, ValueError):
-                    continue
-                if math.isfinite(price) and price > 0:
-                    snapshot_price = price
-                    break
+            bid, ask, last, close = (
+                tick.bid, tick.ask, getattr(tick, 'last', None), getattr(tick, 'close', None))
         except Exception as ex:
             logging.warning(
                 'approver tier: no snapshot price to value order: %s', ex)
 
-        limit_val: Optional[float] = None
-        if limit_pushes_up and str(order_type).strip().upper() != 'MARKET':
-            try:
-                # limit_price is Optional; float(None) → TypeError, caught below.
-                lp = float(limit_price)  # ty: ignore[invalid-argument-type]
-                if math.isfinite(lp) and lp > 0:
-                    limit_val = lp
-            except (TypeError, ValueError):
-                pass
-
-        if snapshot_price is None:
-            # NOT evaluable — never trust a bare client limit downward.
-            return (0.0, False)
         # The POLICY (anchor on the live snapshot, allow a client limit to push
-        # the valuation up but never down, refuse without a snapshot) stays
-        # here, because it is specific to defending against a forged-low
-        # notional. Only the ARITHMETIC is shared with the audit trail, which
-        # has the opposite failure preference: best-effort valuation, and record
-        # that it could not value rather than refuse to place.
-        price = max(snapshot_price, limit_val) if limit_val is not None else snapshot_price
-        notional, evaluable = order_notional((price,), quantity, multiplier)
+        # the valuation up but never down, refuse without a snapshot) is the
+        # pure, contracted gate_valuation.tier_valuation: it is specific to
+        # defending against a forged-low notional. Only the ARITHMETIC
+        # (order_notional) is shared with the audit trail, which has the
+        # opposite failure preference: best-effort valuation, and record that
+        # it could not value rather than refuse to place.
+        notional, evaluable = tier_valuation(
+            bid, ask, last, close, action, order_type, limit_price, quantity, multiplier,
+            anchor=anchor, limit_pushes_up=limit_pushes_up)
         converted = self.convert_notional(notional, contract.currency, target_currency) if evaluable else None
         return (converted, True) if converted is not None else (0.0, False)
 
