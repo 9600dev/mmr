@@ -25,6 +25,7 @@ minutes takes milliseconds and its instants are exact.
 """
 import asyncio
 import logging
+from types import SimpleNamespace
 
 import pytest
 
@@ -324,6 +325,54 @@ def test_a_forced_reconnect_asked_for_from_another_thread_is_run_on_the_loop(wor
     world.run(asyncio.to_thread(world.trader._schedule_reconnect))
     world.reconnected()
     assert first.closed_by == 'client' and len(world.gateway.sessions) == 2 and world.set_up()
+
+
+# ------------------------------------------------------------------------------------------ shutdown
+
+def _shut_down(world) -> None:
+    world.trader.zmq_rpc_server = SimpleNamespace(close=lambda: None)       # shutdown closes it; not under test
+    world.run(world.trader.shutdown())
+    world.settle()
+
+
+def test_a_shutdown_on_a_live_connection_leaves_nothing_that_connects_again(world):
+    world.start()
+    world.advance(31)
+    session = world.gateway.session
+    _shut_down(world)
+    assert session.closed_by == 'client' and world.reconnect_loops() == 0
+    world.advance(600)
+    assert world.gateway.attempt_outcomes == ['ok'] and world.gateway.live == []
+    assert world.reconnect_loops() == 0 and not world.reconnecting()
+
+
+def test_today_a_shutdown_during_an_outage_does_not_end_the_reconnect_loop(world):
+    """Pinned by name, not endorsed. shutdown() takes the trader's two
+    handlers off the IB object and closes the socket; a loop that is already
+    running is not told and reads no flag. It goes on trying, and when the
+    gateway is back it connects - which un-shuts the wrapper - and then fails
+    connected_event on what shutdown disposed, again every two minutes, with
+    the socket open and the client id held. trader_service cancels every task
+    five seconds after shutdown() and exits, so there it lasts five seconds;
+    any other caller of shutdown() gets all of it."""
+    world.start()
+    world.gateway.down = True
+    _drop(world)
+    world.advance(3)                                        # the first attempt, refused, has been made
+    assert world.gateway.attempt_outcomes == ['ok', 'refuse'] and world.reconnect_loops() == 1
+
+    _shut_down(world)
+    assert world.reconnect_loops() == 1 and world.reconnecting(), 'today the loop outlives the shutdown'
+    world.advance(200)
+    assert world.gateway.attempt_outcomes == ['ok'] + ['refuse'] * 6    # five more: +6, +14, +30, +62, +126 s
+
+    world.gateway.down = False
+    world.advance(300)                                      # the +246 s attempt is accepted
+    assert world.gateway.attempt_outcomes == ['ok'] + ['refuse'] * 6 + ['ok']
+    assert world.ib.isConnected() and len(world.gateway.live) == 1, 'today it connects after the shutdown'
+    assert world.client._shutdown is False, 'today that connect un-shuts the wrapper'
+    assert not world.set_up() and world.reconnect_loops() == 1, 'and the loop goes on failing setup'
+    assert world.errors == []
 
 
 # ------------------------------------------------ the forced reconnects, end to end on the real stack
