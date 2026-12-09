@@ -1,0 +1,438 @@
+"""The reconnect loop: ``Trader.disconnected_event`` from the drop to "connected
+and subscribed again".
+
+The loop's promise is the one the whole service leans on after a drop: it does
+not return until the trader is connected AND subscribed, and while it has not
+returned it is still trying. Before this file the promise was pinned for one
+shape only - a CONNECT that fails with one of two exception types, twice. A
+setup that fails after a successful connect, any other failure, the waits
+after the second, the in-progress marker and the sleep detection were executed
+by no test, and wrong implementations of each passed the suite:
+
+* the marker never set (a second loop starts; a 1101 closes the socket the
+  first loop has just opened);
+* a failed setup swallowed and the loop ended (connected, deaf, nothing
+  retrying - with every status flag green);
+* only two exception types retried (the loop dies on any other failure);
+* a linear backoff, an uncapped one, one capped at ten minutes;
+* the sleep detection switched off.
+
+Everything here runs the real loop, the real ``connected_event`` and
+``setup_subscriptions``, and the real ``IBAIORx.connect_async`` over real
+ib_async (``tests/reconnect_harness.py``). The production waits keep their
+production values; the clock is virtual, so a twelve-attempt outage of twenty
+minutes takes milliseconds and its instants are exact.
+"""
+import asyncio
+import logging
+
+import pytest
+
+from reconnect_harness import LinkWorld, stock
+
+AAPL = stock(265598, 'AAPL')
+BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
+NVDA = stock(4815747, 'NVDA')
+
+DATA_LOST = 'Connectivity between IB and TWS has been restored - data lost.'
+DATA_KEPT = 'Connectivity between IB and TWS has been restored - data maintained.'
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    world = LinkWorld(tmp_path, monkeypatch)
+    world.hold(AAPL, 100.0, 150.25)
+    world.hold(BHP, -40.0, 45.5)
+    yield world
+    world.close()
+
+
+def _gaps(world, dropped_at: float):
+    """Seconds between the drop and the first attempt, then between attempts."""
+    attempts = world.gateway.attempts[1:]                   # [0] is the first connect
+    return [later - earlier for earlier, later in zip([dropped_at] + attempts, attempts)]
+
+
+def _drop(world) -> float:
+    world.settle()
+    world.drop()
+    return world.loop.time()
+
+
+# ------------------------------------------------------------------------------------ the backoff
+
+def test_the_wait_doubles_from_two_seconds_and_stops_at_two_minutes(world):
+    """2, 4, 8, 16, 32, 64, then 120 s for as long as the gateway is down: a
+    link that is really down costs one attempt per two minutes, not a storm,
+    and never fewer than that."""
+    world.start()
+    world.gateway.connects.extend(['refuse'] * 12)
+    dropped = _drop(world)
+    world.reconnected()
+    assert _gaps(world, dropped) == [2, 4, 8, 16, 32, 64, 120, 120, 120, 120, 120, 120, 120]
+    assert world.gateway.attempt_outcomes[1:] == ['refuse'] * 12 + ['ok']
+    assert world.set_up() and not world.reconnecting()
+
+
+def test_the_backoff_starts_again_from_two_seconds_for_the_next_outage(world):
+    world.start()
+    world.gateway.connects.extend(['refuse'] * 8)
+    dropped = _drop(world)
+    world.reconnected()
+    assert _gaps(world, dropped)[-1] == 120
+    world.advance(300)
+    world.gateway.connects.extend(['refuse'] * 2)
+    del world.gateway.attempts[:]
+    world.gateway.attempts.append(world.loop.time())        # stands for "the connect before this outage"
+    dropped = _drop(world)
+    world.reconnected()
+    assert _gaps(world, dropped) == [2, 4, 8]
+
+
+# ---------------------------------------------------------------------- a clock that ran on
+
+@pytest.mark.parametrize('frozen_during_wait_of, frozen_for, expected', [
+    # During the 16 s wait the process does not run for ten minutes: when it wakes,
+    # that attempt is made at once and the backoff starts again (4, 8, 16 ...).
+    pytest.param(16, 600.0, [2, 4, 8, 600, 4, 8, 16, 32], id='ten minutes inside the 16 s wait'),
+    # Just over three times the wait is enough ...
+    pytest.param(8, 24.5, [2, 4, 24.5, 4, 8, 16, 32, 64], id='24.5 s inside the 8 s wait'),
+    # ... exactly three times is not (today's rule is "more than three times") ...
+    pytest.param(8, 24.0, [2, 4, 24, 16, 32, 64, 120, 120], id='24 s inside the 8 s wait'),
+    # ... and the 2 s and 4 s waits never restart anything, however long they took.
+    pytest.param(4, 600.0, [2, 600, 8, 16, 32, 64, 120, 120], id='ten minutes inside the 4 s wait'),
+])
+def test_a_clock_that_ran_on_during_a_wait_restarts_the_backoff(world, frozen_during_wait_of, frozen_for, expected):
+    """After a laptop sleep (or a frozen process) the gateway has usually been
+    back for a while; waiting out the rest of a two-minute backoff then is
+    pointless, so a wait that took more than three times its length restarts
+    the sequence."""
+    world.start()
+    world.gateway.connects.extend(['refuse'] * 7)
+    dropped = _drop(world)
+    refused_before = {2: 0, 4: 1, 8: 2, 16: 3}[frozen_during_wait_of]
+    world.until(lambda: len(world.gateway.attempts) == 1 + refused_before)
+    world.settle()                                          # the loop is now inside that wait
+    world.loop.suspend(frozen_for)
+    world.reconnected()
+    assert _gaps(world, dropped) == expected
+    assert world.set_up()
+
+
+# --------------------------------------------------------------- the loop's promise, case by case
+
+FAILED_CONNECTS = [
+    pytest.param(['refuse'], id='port closed'),
+    pytest.param(['timeout'], id='nothing answers the connect'),
+    pytest.param(['hangup'], id='accepted, then closed during the handshake'),
+    pytest.param(['oserror'], id='network unreachable'),
+    pytest.param(['hangup', 'oserror', 'timeout', 'refuse', 'hangup'], id='one after another'),
+]
+
+
+@pytest.mark.parametrize('outcomes', FAILED_CONNECTS)
+def test_a_connect_that_fails_in_any_way_is_tried_again_until_one_succeeds(world, outcomes):
+    world.start()
+    world.publish(NVDA)
+    world.gateway.connects.extend(outcomes)
+    _drop(world)
+    world.reconnected()
+    assert world.gateway.attempt_outcomes[1:] == outcomes + ['ok']
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == [], 'the loop itself died'
+
+
+# What can go wrong AFTER the socket is up, by where setup_subscriptions is waiting
+# when it does. 'again on' says whether the retry needed a new connection.
+FAILED_SETUPS = [
+    pytest.param(('allOpenOrders', 'silent', 1), 'the same connection', id='open orders: no answer in 30 s'),
+    pytest.param(('positions', 'silent', 2), 'the same connection', id='positions: no answer in 30 s'),
+    pytest.param(('allOpenOrders', 'hangup', 1), 'a new connection', id='socket drops while waiting for open orders'),
+    pytest.param(('positions', 'hangup', 2), 'a new connection', id='socket drops while waiting for positions'),
+    pytest.param(('executions', 'hangup', 2), 'a new connection', id='socket drops during the execution replay'),
+    pytest.param(('completedOrders', 'hangup', 2), 'a new connection', id='socket drops as the replay starts'),
+]
+
+
+@pytest.mark.parametrize('failure, again_on', FAILED_SETUPS)
+def test_a_setup_that_fails_after_a_successful_connect_is_run_again(world, failure, again_on):
+    """The one statement that keeps "connected but deaf" from being a resting
+    state. A drop during setup is noticed because the request setup is waiting
+    on fails (ib_async's doing); its own notice is ignored - a reconnect is
+    already in progress - so only the loop's retry stands between it and a
+    dead socket with nothing reconnecting."""
+    name, how, nth = failure
+    world.start()
+    world.publish(NVDA)
+    world.gateway.fail(name, how, nth)
+    _drop(world)
+    world.reconnected()
+
+    sessions = world.gateway.sessions
+    assert len(sessions) == (3 if again_on == 'a new connection' else 2)
+    failed_on = sessions[1]
+    assert len(failed_on.asked(name)) >= nth, 'the scripted failure never happened'
+    if again_on == 'the same connection':
+        assert failed_on.open and len(failed_on.asked(name)) == nth + 1, 'it was not asked again'
+    else:
+        assert not failed_on.open and failed_on.closed_by == 'gateway'
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == []
+
+
+def test_setup_is_retried_for_as_long_as_it_keeps_failing(world):
+    world.start()
+    world.gateway.unanswered['allOpenOrders'] = 4
+    dropped = _drop(world)
+    world.reconnected()
+    session = world.gateway.session
+    assert len(world.gateway.sessions) == 2 and len(session.asked('allOpenOrders')) == 5
+    # each try waits out its 30 s; the backoff runs on between them: 2, then 4, 8, 16, 32
+    assert [at - dropped for at in session.times('allOpenOrders')] == [2, 36, 74, 120, 182]
+    assert world.set_up()
+
+
+def test_today_a_start_up_request_the_gateway_never_answers_costs_the_first_setup_as_well(world):
+    """Pinned by name, not endorsed. ib_async's own connect asks for positions
+    and gives up after ten seconds; it then expects that answer for another
+    minute and takes the NEXT positions answer for it. Nothing withdraws the
+    request ib_async abandoned (MMR withdraws only its own), so the positions
+    request setup_subscriptions makes straight after the connect loses its
+    reply, times out after 30 s, and only the loop's retry gets through. On a
+    reconnect that is 40 s of delay; at the FIRST connect, where a failed
+    setup is not retried (BUG-69), it is the whole setup."""
+    world.start()
+    world.gateway.unanswered['positions'] = 1               # the reconnect's start-up request: never answered
+    dropped = _drop(world)
+    world.reconnected()
+    session = world.gateway.session
+    assert len(world.gateway.sessions) == 2 and world.set_up()
+    assert session.outcomes_of('positions') == ['silent', 'answered', 'answered']
+    # connect at +2 (10 s for the start-up request), setup's own request at +12 is
+    # answered and discarded (30 s), the backoff's next wait (4 s), then it works
+    assert [at - dropped for at in session.times('positions')] == [2, 12, 46]
+
+
+def test_a_replay_that_times_out_during_setup_does_not_fail_it_and_is_retried_until_it_completes(world):
+    """The execution replay inside setup swallows its own failure (opens stay
+    refused until it completes) and setup goes on; the 30 s retry then
+    finishes the job on the same connection."""
+    world.start()
+    world.gateway.fail('completedOrders', 'silent', 2)
+    _drop(world)
+    world.reconnected()
+    trader, session = world.trader, world.gateway.session
+    assert world.set_up() and len(world.gateway.sessions) == 2
+    assert trader.order_tracker.health['replay_required'] is True
+    world.advance(31)
+    assert len(session.asked('completedOrders')) == 3
+    assert trader.order_tracker.health['replay_required'] is False and trader._execution_history_ready is True
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'decision needed: 21 (the reconnect contract) - the loop has no post-condition: it returns when '
+    'connected_event returns and does not look at the socket again. It holds today only because the LAST '
+    'thing setup_subscriptions waits on is an IB request, which ib_async fails on a drop. One wait that is '
+    'not an IB request after it (a journal write, a sleep) and a drop in that window ends the loop '
+    'disconnected with nothing reconnecting.'))
+def test_the_loop_notices_a_drop_whatever_setup_was_waiting_on(world):
+    world.start()
+    real_setup = world.trader.setup_subscriptions
+
+    async def setup_then_one_more_step():
+        await real_setup()
+        await asyncio.sleep(0.05)               # any wait that is not an IB request
+
+    world.trader.setup_subscriptions = setup_then_one_more_step
+    _drop(world)
+    world.until(lambda: len(world.gateway.sessions) == 2 and 'allOpenOrders' in world.gateway.session.names())
+    world.settle()                              # open orders answered; setup is inside its last wait
+    assert world.reconnecting()
+    world.drop()                                # ... and the new socket drops there
+    world.reconnected()
+    world.advance(600)                          # ten minutes of pulses later
+    assert world.reconnecting() or world.set_up()
+
+
+# --------------------------------------------------------------------------- the in-progress marker
+
+def test_the_marker_is_set_from_the_drop_until_the_new_connection_is_subscribed(world):
+    world.start()
+    world.advance(31)                                       # one pulse on the first connection
+    gateway = world.gateway
+    seen = []
+    gateway.observers.append(lambda: seen.append(
+        (len(gateway.attempts), len(gateway.sessions), gateway.session.names()[-1:], world.reconnecting())))
+    world.gateway.connects.extend(['refuse', 'timeout'])
+    gateway.unanswered['allOpenOrders'] = 1
+    assert world.reconnecting() is False
+    _drop(world)
+    world.settle()
+    assert world.reconnecting() is True
+    del seen[:]
+    world.reconnected()
+    assert world.reconnecting() is False
+    during = [marker for attempts, sessions, last, marker in seen]
+    assert len(during) >= 20 and all(during), 'the marker was not set at every step of the reconnect'
+    del seen[:]
+    world.advance(61)                                       # two pulses on the new connection
+    assert [last for _, _, last, _ in seen] == [['currentTime'], ['currentTime']]
+    assert not any(marker for *_, marker in seen)
+
+
+def test_while_the_loop_is_at_work_nothing_starts_a_second_one_or_closes_its_socket(world):
+    """Two things ask for a reconnect while one is in progress: another notice
+    of a drop, and a forced reconnect (IB's 1101, a silent link). Both must be
+    dropped - a second loop doubles every attempt, and a forced reconnect
+    would close the socket the first loop has just opened."""
+    world.start()
+    gateway, trader = world.gateway, world.trader
+    gateway.connects.extend(['refuse', 'refuse'])
+    gateway.unanswered['allOpenOrders'] = 1                 # the new connection's first setup waits 30 s
+    dead = world.ib
+    dropped = _drop(world)
+    world.settle()
+
+    # during the backoff
+    dead.disconnectedEvent.emit()                           # a second notice of the same drop
+    trader._schedule_reconnect()                            # what a 1101 or a silent link asks for
+    world.settle()
+
+    # during the setup on the new connection
+    world.until(lambda: len(gateway.sessions) == 2 and 'allOpenOrders' in gateway.session.names())
+    world.settle()
+    fresh = gateway.session
+    assert world.reconnecting() and fresh.open
+    gateway.error(1101, DATA_LOST)
+    dead.disconnectedEvent.emit()                           # a late notice from the replaced IB object
+    world.advance(1)
+    assert fresh.open, 'a forced reconnect closed the socket of the reconnect in progress'
+
+    world.reconnected()
+    assert _gaps(world, dropped) == [2, 4, 8], 'more than one loop was making attempts'
+    assert gateway.sessions[-1] is fresh and fresh.open and world.set_up()
+    assert world.reconnecting() is False
+
+
+def test_a_forced_reconnect_asked_for_from_another_thread_is_run_on_the_loop(world):
+    """An IB callback that fires off the loop's thread hands the request over
+    instead of closing the socket from the wrong thread."""
+    world.start()
+    first = world.gateway.session
+    world.run(asyncio.to_thread(world.trader._schedule_reconnect))
+    world.reconnected()
+    assert first.closed_by == 'client' and len(world.gateway.sessions) == 2 and world.set_up()
+
+
+# ------------------------------------------------ the forced reconnects, end to end on the real stack
+
+def test_1101_data_lost_ends_on_a_new_connection_with_everything_subscribed_again(world):
+    world.start()
+    world.publish(NVDA)
+    world.publish(BHP, delayed=True)
+    first = world.gateway.session
+    world.gateway.error(1101, DATA_LOST)
+    world.reconnected()
+    assert first.closed_by == 'client', '1101 must bounce the socket: IB dropped every subscription'
+    assert len(world.gateway.sessions) == 2 and world.set_up()
+    assert world.gateway.session.streams() == {NVDA.conId: 1, BHP.conId: 1}
+    assert world.trader.status()['ib_upstream_connected'] is True
+
+
+def test_1102_data_maintained_keeps_the_connection(world):
+    world.start()
+    first = world.gateway.session
+    world.gateway.error(1100, 'Connectivity between IB and TWS has been lost.')
+    world.advance(5)
+    assert world.trader.status()['ib_upstream_connected'] is False
+    world.gateway.error(1102, DATA_KEPT)
+    world.advance(5)
+    assert first.open and len(world.gateway.sessions) == 1
+    assert world.trader.status()['ib_upstream_connected'] is True
+
+
+def test_four_unanswered_live_requests_in_a_row_end_on_a_new_connection_subscribed_again(world, caplog):
+    """A half-open socket never recovers by itself. Three unanswered requests
+    leave it alone; the fourth closes it, and the ordinary reconnect path does
+    the rest."""
+    world.start()
+    world.publish(NVDA)
+    first = world.gateway.session
+    world.advance(31)                                       # one answered request
+    assert world.trader.link_state()['answering'] is True
+    world.gateway.unanswered['currentTime'] = 4
+    world.advance(95)                                       # three more pulses, each silent for 5 s
+    assert world.probes(first) == 4 and first.open
+    assert world.trader.link_state()['answering'] is False
+    with caplog.at_level(logging.ERROR):
+        world.advance(30)                                   # the fourth
+        world.reconnected()
+    assert first.closed_by == 'client' and world.probes(first) == 5
+    assert any('closing it and reconnecting' in r.getMessage() for r in caplog.records)
+    assert len(world.gateway.sessions) == 2 and world.set_up()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+
+
+def test_a_connection_that_answers_is_never_closed_for_silence(world):
+    world.start()
+    world.advance(30 * 20 + 1)
+    assert world.probes() == 20 and world.gateway.session.open and len(world.gateway.sessions) == 1
+
+
+def test_three_unanswered_requests_then_an_answer_start_the_count_again(world):
+    world.start()
+    session = world.gateway.session
+    world.gateway.unanswered['currentTime'] = 3
+    world.advance(30 * 4 + 1)                               # three silent, the fourth answered
+    assert world.trader.link_state()['answering'] is True
+    world.gateway.unanswered['currentTime'] = 3
+    world.advance(30 * 3 + 6)                               # three more silent ones
+    assert session.open and len(world.gateway.sessions) == 1
+
+
+def _outage_with_two_pulses(world) -> None:
+    """A 62 s outage (four refused attempts) during which the old
+    connection's pulse fires twice."""
+    world.advance(61)                                       # two answered requests; the next pulse is 29 s away
+    world.gateway.connects.extend(['refuse'] * 4)
+    _drop(world)
+    world.reconnected()
+    assert len(world.gateway.sessions) == 2 and world.set_up()
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-104: the unanswered-probe count survives a reconnect. The pulse keeps probing while the socket is '
+    'down (each probe fails at once with "Not connected" and is counted), nothing resets the count when '
+    'the new connection is made, so a fresh connection is closed again after fewer than four unanswered '
+    'requests of its own.'))
+def test_a_fresh_connection_is_closed_for_silence_only_after_four_unanswered_requests_of_its_own(world):
+    world.start()
+    _outage_with_two_pulses(world)
+    fresh = world.gateway.session
+    world.gateway.unanswered['currentTime'] = 3
+    world.advance(30 * 3 + 6)                               # three pulses on the fresh connection, all silent
+    assert world.probes(fresh) == 3
+    assert fresh.open, f'closed by the {fresh.closed_by} after {world.probes(fresh)} unanswered requests'
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-104: the pulse probes a socket it knows is down, so the second pulse of every ordinary outage '
+    'logs the dead-link ERROR ("IB has not answered a live request ... the link to the gateway may be '
+    'dead") - a false alarm in errors.log, from the same count.'))
+def test_an_ordinary_outage_does_not_raise_the_dead_link_alarm(world, caplog):
+    world.start()
+    with caplog.at_level(logging.ERROR):
+        _outage_with_two_pulses(world)
+    assert not [r.getMessage() for r in caplog.records if 'has not answered a live request' in r.getMessage()]
+
+
+def test_without_an_outage_three_unanswered_requests_leave_a_connection_open(world):
+    """The control for the two above: the same three silent pulses on a
+    connection that carries no count from before."""
+    world.start()
+    session = world.gateway.session
+    world.gateway.unanswered['currentTime'] = 3
+    world.advance(30 * 3 + 6)
+    assert world.probes(session) == 3 and session.open

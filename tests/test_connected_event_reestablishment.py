@@ -1,0 +1,433 @@
+"""What a reconnect re-establishes: ``Trader.connected_event`` past its guard.
+
+A reconnect that leaves the socket up and nothing subscribed looks healthy
+from every status flag. ``connected_event`` is what prevents that - it ends
+the previous connection's subscriptions, runs ``setup_subscriptions`` on the
+new one, asks IB again for every ticker a client had asked for, and clears
+its in-progress marker - and until this file no test ran any of those lines:
+every fixture preset the marker, so the three tests that entered the function
+left at its coalescing check (trading_runtime.py:863-865).
+
+Here the real function runs on the real stack (``tests/reconnect_harness.py``):
+a real ``Trader`` and ``IBAIORx`` over real ib_async, a gateway that exists
+only in memory, and a clock that jumps from timer to timer. What is asserted
+is read where an outsider could read it: the requests each connection
+received, in order; the handlers on the live IB object; what was put on the
+publisher. The account is not a unit fixture: a long position in USD and a
+short one in AUD on another exchange, one ticker published live and one
+delayed.
+"""
+import logging
+
+import pytest
+from ib_async import Order
+from reactivex.disposable import Disposable
+
+from reconnect_harness import SETUP_REQUESTS, LinkWorld, stock
+from trader.common.dataclass_cache import UpdateEvent
+from trader.trading.trading_runtime import Trader
+
+AAPL = stock(265598, 'AAPL')                                    # held long, USD
+BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')     # held short, AUD
+NVDA = stock(4815747, 'NVDA')                                   # not held; published live
+
+BROKEN = [(2105, 'HMDS data farm connection is broken:ushmds'),
+          (2103, 'Market data farm connection is broken:usfarm'),
+          (2157, 'Sec-def data farm connection is broken:secdefil')]
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    world = LinkWorld(tmp_path, monkeypatch)
+    world.hold(AAPL, 100.0, 150.25)
+    world.hold(BHP, -40.0, 45.5)
+    yield world
+    world.close()
+
+
+def _reconnect(world) -> None:
+    world.drop()
+    world.reconnected()
+
+
+def _publications(session):
+    """(conId, 'live' | 'delayed') for each ticker stream asked for on a
+    connection, in order. A delayed request is the one the client brackets
+    with 'delayed data allowed' (type 3) and 'live again' (type 1)."""
+    out, requests = [], session.requests
+    for index, (name, detail) in enumerate(requests):
+        if name != 'mktData' or detail['snapshot']:
+            continue
+        before = requests[index - 1] if index else (None, None)
+        after = requests[index + 1] if index + 1 < len(requests) else (None, None)
+        delayed = before == ('marketDataType', 3) and after == ('marketDataType', 1)
+        out.append((detail['conId'], 'delayed' if delayed else 'live'))
+    return out
+
+
+# ------------------------------------------------------------------------------- the order of it
+
+def test_the_previous_subscriptions_end_before_the_new_ones_are_made_and_tickers_come_last(world):
+    world.start()
+    world.publish(NVDA, delayed=False)
+    world.publish(BHP, delayed=True)
+    trader, gateway = world.trader, world.gateway
+    ended = []
+    # One more subscription of the connection that is about to die. When it is
+    # ended, note what the NEW connection has been asked for so far.
+    trader.disposables.append(Disposable(lambda: ended.append(gateway.session.names())))
+    old = gateway.session
+
+    _reconnect(world)
+
+    new = gateway.session
+    assert new is not old and new.open and not old.open
+    assert len(ended) == 1, 'the old connection\'s subscriptions must be ended exactly once'
+    # ... before setup_subscriptions asked the new connection for anything. (The
+    # account PnL request is made first, on purpose: connected_event binds it
+    # before it does anything else. ib_async's own connect asked for positions
+    # and completed orders once each.)
+    so_far = ended[0]
+    assert [so_far.count(name) for name in ('positions', 'completedOrders', 'executions')] == [1, 1, 1], so_far
+    assert not {'marketDataType', 'allOpenOrders', 'mktData', 'pnlSingle'} & set(so_far), so_far
+    names = new.names()
+    setup = [names.index(name, names.index('pnl')) for name in SETUP_REQUESTS]
+    assert setup == sorted(setup), f'setup ran out of order on the new connection: {names}'
+    assert names.index('mktData') > max(setup), 'tickers were asked for before the setup had finished'
+    assert _publications(new) == [(NVDA.conId, 'live'), (BHP.conId, 'delayed')]
+    assert trader._in_connected_event is False
+
+
+def test_setup_runs_once_for_a_connection_that_asks_for_it_twice(tmp_path, monkeypatch):
+    """A reconnect asks twice: ib_async emits connectedEvent when its connect
+    completes, and the reconnect loop then calls connected_event itself. The
+    first invocation does the work and the second leaves at once - which is
+    only safe because the first clears its marker when it ends."""
+    invocations = []
+    original = Trader.connected_event
+
+    def counted(self):
+        invocations.append(self.client.ib)
+        return original(self)
+
+    monkeypatch.setattr(Trader, 'connected_event', counted)       # a tap: it alters nothing
+    world = LinkWorld(tmp_path, monkeypatch)
+    try:
+        world.start()
+        assert invocations == [world.ib]                           # the first connect: the event alone
+        for _ in range(2):
+            del invocations[:]
+            _reconnect(world)
+            assert invocations == [world.ib, world.ib], 'both the event and the loop must have asked'
+            session = world.gateway.session
+            for name in ('pnl', 'allOpenOrders'):
+                assert len(session.asked(name)) == 1, f'{name} was requested {len(session.asked(name))} times'
+            assert world.set_up()
+    finally:
+        world.close()
+
+
+# ----------------------------------------------------------- everything, on every new connection
+
+@pytest.mark.parametrize('reconnects', [1, 2, 3])
+def test_every_reconnect_subscribes_the_new_connection_completely(world, reconnects):
+    """Not only the first: an in-progress marker left set after one reconnect
+    makes every later one skip the whole re-subscription."""
+    world.start()
+    world.publish(NVDA, delayed=False)
+    world.publish(BHP, delayed=True)
+    trader, gateway = world.trader, world.gateway
+    for _ in range(reconnects):
+        dead = world.ib
+        _reconnect(world)
+        session, ib = gateway.session, world.ib
+        assert ib is not dead and ib.isConnected() and not dead.isConnected()
+        # what setup asks IB for, each exactly once on this connection
+        names = session.names()
+        assert [names.count(name) for name in ('pnl', 'marketDataType', 'allOpenOrders')] == [1, 3, 1], names
+        assert names.count('positions') == 2 and names.count('completedOrders') == 2      # ib_async's connect + ours
+        # the per-position PnL feeds: both holdings, once each
+        assert sorted(session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
+        # the tickers clients had asked for, once each, as they were asked for
+        assert session.streams() == {NVDA.conId: 1, BHP.conId: 1}
+        assert _publications(session) == [(NVDA.conId, 'live'), (BHP.conId, 'delayed')]
+        # and what setup leaves behind in the process
+        assert world.set_up()
+        assert trader._positions_synced_ib is ib
+        assert sorted((p.contract.conId, float(p.position)) for p in trader.get_positions()) == [
+            (AAPL.conId, 100.0), (BHP.conId, -40.0)]
+        assert trader._execution_history_ready is True
+        assert trader.order_tracker.health['replay_required'] is False
+        assert trader._in_connected_event is False and world.reconnecting() is False
+        assert session.unhandled == [] and world.errors == []
+
+
+def test_a_tick_on_the_new_connection_is_published_once(world):
+    world.start()
+    world.publish(NVDA, delayed=False)
+    world.publish(BHP, delayed=True)
+    for round_ in range(3):
+        _reconnect(world)
+        world.publisher.clear()
+        assert world.gateway.tick(NVDA.conId, bid=131.10, ask=131.14, last=131.12) == 1
+        assert world.gateway.tick(BHP.conId, bid=45.10, ask=45.30, last=45.20) == 1
+        world.settle()
+        nvda, bhp = world.publisher.tickers(NVDA.conId), world.publisher.tickers(BHP.conId)
+        assert len(nvda) == 1 and len(bhp) == 1, f'after reconnect {round_ + 1}: {len(nvda)} and {len(bhp)} copies'
+        assert (nvda[0].bid, nvda[0].ask, nvda[0].last) == (131.10, 131.14, 131.12)
+        assert (bhp[0].bid, bhp[0].ask, bhp[0].last) == (45.10, 45.30, 45.20)
+
+
+# -------------------------------------------------------------------------------- one heartbeat
+
+def test_there_is_one_heartbeat_however_often_the_trader_reconnects(world):
+    """The pulse, the PnL pump and the replay retry are timers of the
+    connection that made them. If a reconnect does not end them, each one
+    stacks another set; the pulse is the one an outsider can count, by the
+    live request it sends every 30 s."""
+    world.start()
+    world.advance(61)
+    assert world.probes() == 2
+    for _ in range(3):
+        _reconnect(world)
+    since = world.loop.time()
+    world.advance(91)
+    assert world.probes(since=since) == 3
+
+
+def test_the_heartbeat_names_the_broken_farms_and_raises_the_one_alert_there_is(world, caplog):
+    """While the gateway itself cannot reach IBKR every status flag stays
+    green; the farm messages are the only signal, and the pulse is what says
+    them (2026-12-09)."""
+    world.start()
+    for code, message in BROKEN:
+        world.gateway.error(code, message)
+    world.settle()
+    with caplog.at_level(logging.INFO):
+        world.advance(121)                                  # four pulses; every class down for two minutes
+    pulses = [r.getMessage() for r in caplog.records if r.getMessage().startswith('pulse ')]
+    assert len(pulses) == 4
+    assert all(line.endswith(' farms_down=[secdefil,usfarm,ushmds]') for line in pulses), pulses
+    alerts = [r for r in caplog.records
+              if r.levelno == logging.ERROR and r.getMessage().startswith('every class of IB data farm')]
+    assert len(alerts) == 1, 'every class broken for a minute is ONE error, said by the pulse'
+    assert 'secdefil, usfarm, ushmds' in alerts[0].getMessage()
+    assert world.trader.status()['ib_farms_down'] == ['secdefil', 'usfarm', 'ushmds']
+    assert world.trader.status()['ib_upstream_connected'] is True       # still not a disconnect
+
+
+def test_a_healthy_heartbeat_says_nothing_about_farms(world, caplog):
+    world.start()
+    with caplog.at_level(logging.INFO):
+        world.advance(31)
+    pulse, = [r.getMessage() for r in caplog.records if r.getMessage().startswith('pulse ')]
+    assert 'farms_down' not in pulse and pulse.endswith('ib_answering=None')
+
+
+# ------------------------------------------------- nothing believed from the previous connection
+
+def test_a_new_connection_does_not_inherit_the_farms_the_old_one_reported_broken(world, caplog):
+    world.start()
+    for code, message in BROKEN:
+        world.gateway.error(code, message)
+    world.advance(61)                                       # ... long enough for the alert to have been said
+    assert world.trader.status()['ib_farms_down'] == ['secdefil', 'usfarm', 'ushmds']
+
+    _reconnect(world)
+
+    world.advance(2)                                        # past status()'s one-second cache
+    assert world.trader.status()['ib_farms_down'] == []
+    caplog.clear()
+    with caplog.at_level(logging.INFO):
+        world.advance(61)
+    assert not [r for r in caplog.records if 'data farm' in r.getMessage()], (
+        'neither the alert nor its "no longer" belongs to a connection that reported nothing')
+    assert all('farms_down' not in r.getMessage() for r in caplog.records if r.getMessage().startswith('pulse '))
+    # ... and the new connection's own outage is said in full, from its own first report
+    for code, message in BROKEN:
+        world.gateway.error(code, message)
+    world.settle()
+    caplog.clear()
+    with caplog.at_level(logging.ERROR):
+        world.advance(91)
+    assert len([r for r in caplog.records if r.getMessage().startswith('every class of IB data farm')]) == 1
+
+
+def test_positions_are_read_from_the_new_connection_not_remembered(world):
+    """The position list is the new connection's own answer: what the account
+    holds can have changed while the link was down."""
+    world.start()
+    world.gateway.positions[:] = [(AAPL, 60.0, 150.25)]                 # 40 sold and the short covered meanwhile
+    _reconnect(world)
+    assert [(p.contract.conId, float(p.position)) for p in world.trader.get_positions()] == [(AAPL.conId, 60.0)]
+    assert sorted(world.gateway.session.asked('pnlSingle')) == [AAPL.conId]
+
+
+# ------------------------------------------------------------------ the handlers on the new IB
+
+def _connection_handlers(world):
+    """(event, handler) for everything that must be on the live IB object
+    exactly once: the driver's two, the order tracker's two, the book on the
+    status stream, and the wrapper's own."""
+    trader, client, ib = world.trader, world.client, world.ib
+    return {
+        'connected_event': (ib.connectedEvent, trader.connected_event),
+        'disconnected_event': (ib.disconnectedEvent, trader.disconnected_event),
+        'tracker.on_trade': (ib.orderStatusEvent, trader.order_tracker.on_trade),
+        'tracker.on_execution': (ib.execDetailsEvent, trader.order_tracker.on_execution),
+        'book on order status': (ib.orderStatusEvent, trader.book.on_eventkit_update),
+        'error handler': (ib.errorEvent, client._IBAIORx__handle_error),
+        'market-data liveness note': (ib.pendingTickersEvent, client._note_market_data),
+        'ticker stream': (ib.pendingTickersEvent, client._contracts_source.on_eventkit_update),
+        'positions stream': (ib.positionEvent, client.positions_subject.on_eventkit_update),
+        'portfolio stream': (ib.updatePortfolioEvent, client.portfolio_subject.on_eventkit_update),
+        'pnl stream': (ib.pnlSingleEvent, client.pnl_subject.on_eventkit_update),
+        'trade receipts': (ib.orderStatusEvent, client.trades_subject.on_eventkit_update),
+    }
+
+
+@pytest.mark.parametrize('reconnects', [0, 1, 2, 3])
+def test_each_handler_is_on_the_live_connection_exactly_once(world, reconnects):
+    world.start()
+    for _ in range(reconnects):
+        _reconnect(world)
+    counts = {name: world.handlers(event, handler) for name, (event, handler) in _connection_handlers(world).items()}
+    assert counts == {name: 1 for name in counts}
+    # the account PnL callback: one, and it is this connection's
+    assert len(world.ib.pnlEvent) == 1
+
+
+ORDER_EVENTS = ['orderStatusEvent', 'newOrderEvent', 'openOrderEvent', 'orderModifyEvent', 'cancelOrderEvent']
+
+
+def _book_handlers(world) -> dict:
+    return {name: world.handlers(getattr(world.ib, name), world.trader.book.on_eventkit_update)
+            for name in ORDER_EVENTS}
+
+
+def _publications_of_one_new_order(world) -> int:
+    """Place one order through ib_async on the live connection (the gateway
+    accepts it) and count how often the book's observers put it on the
+    publisher: once for the new order, once for its 'Submitted' status."""
+    world.gateway.acknowledge_orders = True
+    world.publisher.clear()
+    order = Order(action='BUY', totalQuantity=40, orderType='MKT', tif='DAY', account='DU_FAKE')
+    trade = world.ib.placeOrder(BHP, order)                 # ib_async emits newOrderEvent ...
+    world.settle()                                          # ... and orderStatusEvent when the gateway answers
+    assert trade.orderStatus.status == 'Submitted'
+    return len([value for topic, value in world.publisher.published
+                if topic == 'dataclass' and isinstance(value, UpdateEvent) and value.item is trade])
+
+
+def test_before_any_reconnect_the_book_hears_each_order_event_once(world):
+    world.start()
+    assert _book_handlers(world) == {name: 1 for name in ORDER_EVENTS}
+    assert _publications_of_one_new_order(world) == 2
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-105: setup_subscriptions is not idempotent - after ANY reconnect the book is attached twice to '
+    'newOrderEvent, openOrderEvent, orderModifyEvent and cancelOrderEvent (connect_async carries its handler '
+    'to the new IB object and setup then adds it again), so a new order reaches the book\'s observers twice.'))
+@pytest.mark.parametrize('reconnects', [1, 2])
+def test_after_a_reconnect_the_book_hears_each_order_event_once(world, reconnects):
+    world.start()
+    for _ in range(reconnects):
+        _reconnect(world)
+    assert _book_handlers(world) == {name: 1 for name in ORDER_EVENTS}
+    assert _publications_of_one_new_order(world) == 2
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-105: a setup the reconnect loop runs a second time on the SAME connection (the first try timed out) '
+    'adds the book\'s handler to all five order events again; one orderStatusEvent then reaches the book\'s '
+    'observers twice.'))
+def test_a_setup_retried_on_one_connection_leaves_the_book_attached_once(world):
+    world.start()
+    world.gateway.unanswered['allOpenOrders'] = 1           # the reconnect's first setup times out (30 s) ...
+    _reconnect(world)                                       # ... and is run again on the same IB object
+    assert len(world.gateway.sessions) == 2 and len(world.gateway.session.asked('allOpenOrders')) == 2
+    assert _book_handlers(world)['orderStatusEvent'] == 1
+    assert _publications_of_one_new_order(world) == 2
+
+
+def test_today_the_book_is_on_the_order_status_event_once_after_a_reconnect_by_way_of_two_wrongs(world):
+    """Pinned by name, not endorsed: why the status stream is the one order
+    event the book is NOT doubled on after a reconnect. The carry-over drops
+    the book's listener there (it de-duplicates by function, and the wrapper's
+    own trade stream shares the method - see test_connect_async_replacement),
+    and setup_subscriptions then attaches it again. Fix either half alone and
+    the book is attached twice, or not at all."""
+    world.start()
+    _reconnect(world)
+    assert _book_handlers(world) == {'orderStatusEvent': 1, 'newOrderEvent': 2, 'openOrderEvent': 2,
+                                     'orderModifyEvent': 2, 'cancelOrderEvent': 2}
+
+
+def test_a_setup_retried_on_one_connection_keeps_one_order_tracker_and_one_heartbeat(world):
+    """What IS idempotent in a retried setup (the tracker detaches before it
+    attaches; the timers of the failed try are ended by the next try)."""
+    world.start()
+    world.gateway.unanswered['allOpenOrders'] = 1
+    _reconnect(world)
+    ib, trader = world.ib, world.trader
+    assert world.handlers(ib.orderStatusEvent, trader.order_tracker.on_trade) == 1
+    assert world.handlers(ib.execDetailsEvent, trader.order_tracker.on_execution) == 1
+    since = world.loop.time()
+    world.advance(61)
+    assert world.probes(since=since) == 2
+
+
+def test_a_subscription_that_cannot_be_ended_does_not_stop_the_resubscription(world):
+    """One disposable that raises must not leave the new connection deaf."""
+    world.start()
+
+    def broken():
+        raise RuntimeError('already gone')
+
+    world.trader.disposables.insert(0, Disposable(broken))
+    _reconnect(world)
+    assert world.set_up() and world.errors == []
+    since = world.loop.time()
+    world.advance(61)
+    assert world.probes(since=since) == 2
+
+
+# ------------------------------------------------- the report-only reconciliation (pinned by name)
+
+def test_the_startup_reconciliation_runs_once_eight_seconds_after_the_first_connect_and_never_again(world):
+    """Today's behaviour, by name: it is a one-shot of the PROCESS. A
+    reconnect - however long the outage - does not run it again."""
+    trader = world.trader
+    trader._startup_reconciled = False
+    ran = []
+
+    async def report():
+        ran.append(world.loop.time())
+
+    trader.reconcile_with_broker = report                   # the report itself is not under test
+    world.start()
+    started = world.loop.time()
+    world.advance(7.5)
+    assert ran == []
+    world.advance(1)
+    assert ran == [started + 8]
+    for _ in range(2):
+        _reconnect(world)
+        world.advance(30)
+    assert ran == [started + 8]
+
+
+def test_a_startup_reconciliation_that_fails_is_a_warning_and_nothing_more(world, caplog):
+    trader = world.trader
+    trader._startup_reconciled = False
+
+    async def report():
+        raise RuntimeError('proposal store unreadable')
+
+    trader.reconcile_with_broker = report
+    world.start()
+    with caplog.at_level(logging.WARNING):
+        world.advance(9)
+    assert 'startup reconciliation failed: proposal store unreadable' in caplog.text
+    assert world.set_up() and world.errors == []
