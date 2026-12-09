@@ -28,7 +28,10 @@ The file has five parts:
 3. a differential check of the handler against a transcription of the
    authorization block as it stood at a46ee8a - the evidence that moving the
    decision into ``trader.trading.proposal_authorization`` changed no verdict;
-4. the defects of this block, pinned as strict xfails (BUG-56, BUG-59);
+4. the defects of this block, pinned as strict xfails: BUG-56, BUG-59, and
+   two the gap register does not hold ('WP-04 finding 1': one approval is
+   spent once per spelling of its id; 'WP-04 finding 3': a request that
+   matches and cannot be placed spends the approval);
 5. the pure module itself: which flag each difference turns off.
 
 No outcome here depends on the wall clock: every stored row is dated from
@@ -974,7 +977,9 @@ def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_or
     The broker is sent the approved order if and only if some submission is
     exactly it - and then once, however often it is repeated and whatever is
     tried around it. (One thing is NOT in these sequences and breaks the
-    claim: the proposal id spelled another way. See the last test of the file.)
+    claim: the proposal id spelled another way. See
+    ``test_an_approval_is_spent_once_however_its_id_is_spelled``, a strict
+    xfail.)
     """
     with tempfile.TemporaryDirectory(prefix='wp04-sequence-') as directory:
         trader = _approval_trader(directory, rates={'AUD': 0.65})
@@ -1547,6 +1552,38 @@ async def test_an_approval_is_spent_once_however_its_id_is_spelled(trader):
     assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')], _sent(trader)
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    'WP-04 finding 3 (not in the gap register): a request that passes the match and then cannot '
+    'be placed - a trade-log row sent as the contract of a proposal that names no venue, the '
+    'approved quantity sent as a Decimal - fails inside the placement path, which files the '
+    'approval\'s intent REJECTED; the approved order itself is then refused under that key'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('proposal_over,first', [
+    (dict(exchange=''), lambda: dict(contract=_trade_log_row())),
+    ({}, lambda: dict(quantity=Decimal('7'))),
+], ids=['a trade-log row as the contract, no venue named', 'the approved quantity as a Decimal'])
+async def test_a_request_that_cannot_be_placed_does_not_spend_the_approval(trader, proposal_over, first):
+    """One approval, one order - and a request that produced none has not used it up.
+
+    Both requests agree with the approved proposal in every condition of the
+    match (a trade-log row has a symbol, a security type, a conId and a
+    currency; ``Decimal('7') == 7.0``), so the handler forwards them with
+    opening allowed. Neither can be placed. Whichever way it is fixed - the
+    match asks for a contract and a float, or a failure before any broker
+    interaction leaves the key usable - the approved order must still go out,
+    once.
+    """
+    proposal = _proposal(metadata={'con_id': 100}, **proposal_over)
+    pid = _store(trader, proposal)
+    api = TraderServiceApi(trader)
+    try:
+        await api.place_expressive_order(**_wire(pid, proposal, **first()))
+    except Exception:
+        pass                    # a request that died on the way has placed nothing either
+    await api.place_expressive_order(**_wire(pid, proposal))
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')], _sent(trader)
+
+
 # --------------------------------------------------------------------------- 5. the pure module
 # What the handler asks of trader.trading.proposal_authorization, checked where
 # the wire cannot reach: which flag each difference turns off, and that a
@@ -1741,6 +1778,27 @@ def test_a_comparison_that_cannot_be_made_is_not_an_agreement(request_fields, fl
     assert not authorization.proposal_authorizes(compared.agreement, False, False)
 
 
+def test_a_signalling_nan_turns_off_its_own_flag_with_or_without_an_earlier_difference():
+    """The conId, and a NUMERIC entry of the spec (a limit price): compared with a number, each
+    raises an ArithmeticError. Its flag is off, no other flag moves, and nothing raises - whether
+    or not something before it already disagreed (the inline chain reached it only when nothing did)."""
+    snan = Decimal('sNaN')
+    row = _exact_case(execution=_LIMIT)[0]
+    pending = _exact_case(execution=_LIMIT, status='PENDING')[0]
+    spec = {**row.execution.to_dict(), 'limit_price': snan}
+    assert row.execution.to_dict()['limit_price'] == 10.5
+
+    assert _off(_compared(row, execution_spec=row.execution.to_dict()).agreement) == []
+    assert _off(_compared(row, execution_spec=spec).agreement) == ['execution']
+    assert _off(_compared(row, execution_spec=spec, action='SELL').agreement) == ['side', 'execution']
+    assert _off(_compared(pending, execution_spec=spec).agreement) == ['approved', 'execution']
+
+    with_the_conid = dict(contract=_contract(conId=snan), execution_spec=row.execution.to_dict())
+    assert _off(_compared(row, **with_the_conid).agreement) == ['con_id']
+    assert _off(_compared(row, action='SELL', **with_the_conid).agreement) == ['side', 'con_id']
+    assert _off(_compared(pending, **with_the_conid).agreement) == ['approved', 'con_id']
+
+
 @pytest.mark.parametrize('field,row_fields', [
     ('currency', dict(currency='USD')),
     ('exchange', dict(exchange='NASDAQ')),          # the route, beside a listing exchange that IS the venue
@@ -1780,7 +1838,17 @@ def test_an_object_that_lacks_a_venue_field_is_not_at_the_venue_the_row_names(ve
 
 
 def test_with_no_venue_named_a_venue_field_may_be_missing():
-    """The condition is not evaluated: the row asks for no venue (as inline)."""
+    """The condition is not evaluated: the row asks for no venue (as inline).
+
+    That is the rule TODAY, and it is how something that is not a contract can
+    pass the match: a trade-log row has every field a proposal without hints
+    asks for. The placement path then fails on it and the approval's intent is
+    filed REJECTED, so the approved order can no longer be placed ('WP-04
+    finding 3', a strict xfail:
+    ``test_a_request_that_cannot_be_placed_does_not_spend_the_approval``).
+    A fix that makes the match ask for an ``ib_async`` contract changes the
+    three lines below with it.
+    """
     assert _off(_compared(contract=_lacking('exchange', 'primaryExchange')).agreement) == []
     assert _off(_compared(contract=_trade_log_row()).agreement) == []
     assert _off(_compared(contract=_UnreadableListing()).agreement) == []
