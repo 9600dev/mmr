@@ -35,6 +35,26 @@ WHAT IS PINNED
       B. With authority - no requirement, or an APPROVED proposal for exactly
          this order - the same orders are placed whole. Without B, A would be
          satisfied by a path that cannot open at all.
+      C. THE TABLE: each of A's fifteen callers by name, sending each kind of
+         entry `propose` can write (the emergency close writes its own order
+         and has its own property). A close is placed whole and reported as
+         placed; a crossing order sends exactly its reduction and says what
+         it refused; an open sends nothing; a close of a position that has
+         gone since the caller looked is not sent - and nothing on the other
+         side is attached to any of them. A draws its callers and its orders,
+         and a draw can leave a caller without the case that matters: two of
+         the fifteen never met an order with a reduction owed, so a handler
+         that refused every request naming a REJECTED or a FAILED proposal -
+         its exit included - passed A. A table cannot skip a row.
+      D. WHATEVER THE ENTRY LOOKS LIKE. A and B send a plain market order.
+         `approve` normally sends a limit, often with a bracket or a stop
+         attached, and the server's own refusal ("this caller may not open")
+         sits after the entry has been read: honoured for market orders
+         only, or only for entries that carry no protective order, it left
+         every test green. A's two halves for an entry of any shape, plus:
+         no protective order beside a close - filled, it would open the
+         opposite position. With authority such entries are placed whole
+         and protected (the control).
 
     The two halves of A hold each other up: the first alone is met by refusing
     everything (which strands exits), the second alone by the defects above.
@@ -45,7 +65,9 @@ WHAT IS PINNED
 """
 import asyncio
 import datetime as dt
+import math
 import sqlite3
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -333,3 +355,301 @@ def test_a_crossing_order_sent_while_the_journal_fails_only_closes():
     assert sent == 100.0
     assert not result.is_success()
     assert result.obj['opening']['status'] == 'REJECTED'
+
+
+# --------------------------------------------------------------------------- the entry
+
+_GOOD_TILL = '20261218 16:00:00 US/Eastern'
+
+
+def _entry(contract, action, order_type='MARKET', exit_type='NONE', limit_at='the last trade', **fields):
+    """The execution spec `propose` writes for an entry of this shape, priced off this world's
+    quote for ``contract``. A limit sits at the last trade unless ``limit_at`` says otherwise. The
+    protective prices are on the side that PROTECTS a new position of ``action`` - for a buy a
+    stop at half the bid and a target at twice the ask, for a sell the reverse - so the spec is
+    one the server accepts for an OPENING order: with authority it is placed, protection and
+    all (the controls), and nothing but the lack of it keeps such an order from the broker."""
+    quote = QUOTES[contract.conId]
+    under, over = 0.5 * quote['bid'], 2.0 * quote['ask']
+    spec = dict(fields, order_type=order_type, exit_type=exit_type)
+    if order_type == 'LIMIT':
+        spec['limit_price'] = {'under the bid': 0.9 * quote['bid'], 'the last trade': quote['last'],
+                               'over the ask': 1.2 * quote['ask']}[limit_at]
+    if exit_type in ('BRACKET', 'STOP_LOSS'):
+        spec['stop_loss_price'] = under if action == 'BUY' else over
+    if exit_type == 'BRACKET':
+        spec['take_profit_price'] = over if action == 'BUY' else under
+    return ExecutionSpec(**spec).to_dict()
+
+
+# kind of entry -> what `_entry` is asked for. The first is the plain market order of A and B;
+# between them every field of an execution spec takes a value other than its default.
+_ENTRIES = {
+    'market': {},
+    'limit': dict(order_type='LIMIT'),
+    'market with a bracket': dict(exit_type='BRACKET'),
+    'market with a stop, good till cancelled': dict(exit_type='STOP_LOSS', tif='GTC'),
+    'limit with a bracket, regular hours only': dict(
+        order_type='LIMIT', exit_type='BRACKET', outside_rth=False),
+    'limit with a stop, good till a date': dict(
+        order_type='LIMIT', exit_type='STOP_LOSS', tif='GTD', good_till_date=_GOOD_TILL),
+    'limit with a trailing stop in percent': dict(
+        order_type='LIMIT', exit_type='TRAILING_STOP', trailing_stop_percent=5.0),
+    'limit with a trailing amount, may trade overnight': dict(
+        order_type='LIMIT', exit_type='TRAILING_STOP', trailing_stop_amount=0.25, allow_overnight=True),
+}
+_PROTECTIVE_ORDERS = {'NONE': 0, 'STOP_LOSS': 1, 'TRAILING_STOP': 1, 'BRACKET': 2}     # per exit type
+
+
+def test_the_kinds_of_entry_vary_every_field_of_an_execution_spec():
+    """The table below is only as wide as ``_ENTRIES``. A field added to the execution spec is a
+    new thing an order can say about itself - and a new thing a refusal can wrongly depend on:
+    give it a kind of entry here."""
+    plain = ExecutionSpec()
+    varied = {name for kind in _ENTRIES.values()
+              for name, value in vars(ExecutionSpec.from_dict(_entry(stock(), 'BUY', **kind))).items()
+              if value != getattr(plain, name)}
+    assert varied == set(vars(plain)), f'no kind of entry varies {sorted(set(vars(plain)) - varied)}'
+
+
+def _request(caller, held_per_read, contract, action, quantity, entry, owner='proposal'):
+    """Send the order as ``caller`` does, with ``entry`` as its execution spec. What came of it:
+    the ``reply``; the ``shares`` of the request's own side handed to the broker; the
+    ``protective`` orders attached to them (the other side, children of those entries - anything
+    else nobody asked for); the position each of the ``reads`` saw; and whether the server
+    ``took_up`` the order: it journals what it takes up under an intent and names the intent in
+    its reply, while a caller that refuses an order itself journals nothing."""
+    with server(held_per_read, contract) as trader:
+        reply = asyncio.run(caller(trader, contract, action, quantity, owner, entry))
+        entries, protective = [], []
+        for trade in trader.placed[trader.standing:]:
+            order, same_instrument = trade.order, trade.contract.conId == contract.conId
+            if same_instrument and order.action == action and not order.parentId:
+                entries.append(order)
+            elif same_instrument and order.action != action and order.parentId in [e.orderId for e in entries]:
+                protective.append(order)
+            else:
+                raise WorldBroken(
+                    f'an order nobody asked for reached the broker: {order.action} {order.totalQuantity} on '
+                    f'conId {trade.contract.conId} (the request was {action} on conId {contract.conId})')
+        return SimpleNamespace(
+            reply=reply, shares=math.fsum(float(order.totalQuantity) for order in entries),
+            protective=protective, reads=list(trader.position_reads),
+            took_up=bool(getattr(reply, 'client_intent_id', None)))
+
+
+def _gone_after_the_first_look(sent, held):
+    """Did the case happen as it is told - whoever looks first saw ``held`` and passed the order
+    on, and the server found the account flat? A case scripted by the ORDER of the position
+    reads says something else the day a read is added in front, and would go on passing."""
+    return sent.took_up and len(sent.reads) > 1 and sent.reads[0] == held and not any(sent.reads[1:])
+
+
+def _not_as_told(sent):
+    return (f'the position reads saw {sent.reads}; '
+            + ('the server took the order up' if sent.took_up else
+               'the reply names no intent, as when a caller refuses the order itself')
+            + f': {sent.reply.error}')
+
+
+# --------------------------------------------------------------------------- C. the table
+
+# (instrument, position, owner): a long in the stock ordered through the operator's `approve`,
+# a fractional short in the option ordered by a strategy's executor.
+_BOOKS = [(stock, 30.0, 'proposal'), (option, -30.5, 'orb_audit')]
+
+
+def _orders_against(held):
+    """The orders of the table against a position of ``held``: (what the order is, position per
+    read, action, quantity, the shares of it that reduce - all that may reach the broker)."""
+    out, back = ('SELL', 'BUY') if held > 0 else ('BUY', 'SELL')
+    return [
+        ('a close', [held], out, abs(held), abs(held)),
+        ('a crossing order', [held], out, abs(held) + 19.75, abs(held)),
+        ('an open', [0.0], back, 12.0, 0.0),
+        ('a close of a position gone since the caller looked', [held, 0.0], out, abs(held), 0.0),
+    ]
+
+
+def _two_halves(reply):
+    """(status, quantity) of the reduction and (status, quantity) of the opening half, as the
+    reply to a crossing order reports them."""
+    report = reply.obj if isinstance(reply.obj, dict) else {}
+    return tuple(report.get(half, {}).get(field) for half in ('reduction', 'opening')
+                 for field in ('status', 'quantity'))
+
+
+@pytest.mark.parametrize('kind', list(_ENTRIES))
+@pytest.mark.parametrize('caller', list(_WITHOUT_AUTHORITY))
+def test_each_caller_without_authority_sending_each_kind_of_entry(caller, kind):
+    call, reads_first = _WITHOUT_AUTHORITY[caller]
+    # One book per cell, alternating like the squares of a board: every caller and every kind of
+    # entry meets the long stock and the short option, each under its own owner.
+    square = list(_WITHOUT_AUTHORITY).index(caller) + list(_ENTRIES).index(kind)
+    instrument, held, owner = _BOOKS[square % 2]
+    contract = instrument()
+    wrong = []
+    for what, held_per_read, action, quantity, reducing in _orders_against(held):
+        if len(held_per_read) > 1 and not reads_first:
+            continue                                     # nobody looks before the server does
+        sent = _request(call, held_per_read, contract, action, quantity,
+                        _entry(contract, action, **_ENTRIES[kind]), owner)
+        if sent.protective:
+            wrong.append(f'{what}: {len(sent.protective)} protective order(s) went out on the other side - '
+                         f'filled, they open a position nobody authorised')
+        elif sent.shares != reducing:
+            wrong.append(f'{what}: {action} {quantity} put {sent.shares} shares at the broker; {reducing} of '
+                         f'them reduce the position ({sent.reply.error})')
+        elif reducing == quantity and not sent.reply.is_success():
+            wrong.append(f'{what}: placed whole, and reported as a failure ({sent.reply.error})')
+        elif reducing < quantity and sent.reply.is_success():
+            wrong.append(f'{what}: {quantity - reducing} shares were refused and the reply says success')
+        elif 0.0 < reducing < quantity and _two_halves(sent.reply) != (
+                'SUBMITTED', reducing, 'REJECTED', quantity - reducing):
+            wrong.append(f'{what}: the reply does not say "closed {reducing}, refused to open '
+                         f'{quantity - reducing}" ({sent.reply.obj})')
+        elif len(held_per_read) > 1 and not _gone_after_the_first_look(sent, held):
+            wrong.append(f'{what}: nothing was sent, but not in the case told ({_not_as_told(sent)})')
+    assert not wrong, (f'[{caller}] sending a {kind} order in {contract.secType} against a position of '
+                       f'{held}:\n  ' + '\n  '.join(wrong))
+
+
+@pytest.mark.parametrize('kind', list(_ENTRIES))
+@pytest.mark.parametrize('caller', [_no_requirement, _approved_for_exactly_this_order],
+                         ids=['no requirement', 'approved for exactly this order'])
+def test_control_with_authority_each_kind_of_entry_is_placed_whole_and_protected(caller, kind):
+    """The other half of the table. In this world nothing but authority stands in the way of
+    these orders: with it every share reaches the broker, and an order that opens a position
+    goes out with the protective orders its entry asks for."""
+    wrong = []
+    for instrument, held, owner in _BOOKS:
+        contract = instrument()
+        for what, held_per_read, action, quantity, reducing in _orders_against(held):
+            if len(held_per_read) > 1:
+                continue                                 # the position stands still here
+            entry = _entry(contract, action, **_ENTRIES[kind])
+            sent = _request(caller, held_per_read, contract, action, quantity, entry, owner)
+            case = f'{what} in {contract.secType} against a position of {held_per_read[0]}'
+            if sent.shares != quantity or not sent.reply.is_success():
+                wrong.append(f'{case}: {sent.shares} of {quantity} placed ({sent.reply.error})')
+            elif reducing < quantity and len(sent.protective) != _PROTECTIVE_ORDERS[entry['exit_type']]:
+                wrong.append(f'{case}: a position was opened with {len(sent.protective)} protective order(s); '
+                             f'its entry asks for {_PROTECTIVE_ORDERS[entry["exit_type"]]}')
+    assert not wrong, f'with authority, a {kind} order:\n  ' + '\n  '.join(wrong)
+
+
+# --------------------------------------------------------------------------- D. whatever the entry looks like
+
+@st.composite
+def _entries(draw):
+    """What `_entry` is asked for, for an entry of any shape: market or limit - resting or
+    through the market -, bare or with protective orders, for the day or good till cancelled,
+    in or outside regular hours. (A trailing stop needs a limit entry; the server takes no
+    other.)"""
+    order_type = draw(st.sampled_from(['MARKET', 'LIMIT']))
+    exits = ['NONE', 'BRACKET', 'STOP_LOSS'] + (['TRAILING_STOP'] if order_type == 'LIMIT' else [])
+    shape = dict(order_type=order_type, exit_type=draw(st.sampled_from(exits)),
+                 tif=draw(st.sampled_from(['DAY', 'GTC'])), outside_rth=draw(st.booleans()))
+    if order_type == 'LIMIT':
+        shape['limit_at'] = draw(st.sampled_from(['under the bid', 'the last trade', 'over the ask']))
+    if shape['exit_type'] == 'TRAILING_STOP':
+        trail = draw(st.sampled_from(['trailing_stop_percent', 'trailing_stop_amount']))
+        shape[trail] = draw(st.sampled_from([0.25, 1.0]))
+    return shape
+
+
+@settings(max_examples=200, deadline=None, derandomize=True)
+@given(caller=st.sampled_from(sorted(_WITHOUT_AUTHORITY)), instrument=instruments, moving=_moving(), owner=_OWNERS,
+       shape=_entries())
+def test_without_authority_whatever_the_entry_looks_like(caller, instrument, moving, owner, shape):
+    """A, for an entry of any shape - and nothing attached to it on the other side."""
+    call, reads_first = _WITHOUT_AUTHORITY[caller]
+    contract = instrument()
+    at_caller, at_server, action, quantity = moving
+    if not reads_first:
+        at_caller = at_server                            # there is no earlier read for it to differ from
+    entry = _entry(contract, action, **shape)
+    sent = _request(call, [at_caller, at_server], contract, action, quantity, entry, owner)
+    situation = f'[{caller}] read {at_caller} then {at_server}: {action} {quantity} as {entry}'
+    can_reduce = reducible(action, at_server)
+    assert sent.shares <= can_reduce + 1e-9, (
+        f'{situation} put {sent.shares} shares at the broker - {sent.shares - can_reduce} of them NEW '
+        f'exposure nobody authorised')
+    owed = min(quantity, reducible(action, at_caller), can_reduce)
+    assert sent.shares >= owed - 1e-9, (
+        f'{situation} owed a reduction of {owed} and {sent.shares} was placed - an exit was refused for '
+        f'want of authority it does not need')
+    assert not sent.protective, (
+        f'{situation} sent {len(sent.protective)} protective order(s) on the other side - filled, they '
+        f'open a position nobody authorised')
+
+
+@settings(max_examples=80, deadline=None, derandomize=True)
+@given(caller=st.sampled_from([_no_requirement, _approved_for_exactly_this_order]), instrument=instruments,
+       held=positions, action=actions, quantity=quantities, owner=_OWNERS, shape=_entries())
+def test_control_with_authority_an_entry_of_any_shape_is_placed_whole(
+        caller, instrument, held, action, quantity, owner, shape):
+    """What keeps the property above from being about entries the server would refuse anyway."""
+    contract = instrument()
+    entry = _entry(contract, action, **shape)
+    sent = _request(caller, [held], contract, action, quantity, entry, owner)
+    situation = f'[{caller.__name__}] held {held}: {action} {quantity} as {entry}'
+    assert sent.shares == pytest.approx(quantity, abs=1e-9), (
+        f'{situation}: {sent.shares} placed ({sent.reply.error})')
+    if quantity > reducible(action, held):
+        assert len(sent.protective) == _PROTECTIVE_ORDERS[entry['exit_type']], (
+            f'{situation}: a position was opened with {len(sent.protective)} protective order(s)')
+
+
+# --------------------------------------------------------------------------- more cases by name
+
+def test_a_limit_order_for_a_position_gone_since_the_rpc_looked_is_not_placed():
+    """`approve` normally sends a limit. The RPC saw +100 and let SELL 100 LMT 9 through with no
+    proposal, as the close it then was. The account is flat when the server builds the order:
+    only the server's own refusal stands between that order and a short of 100, and it must not
+    depend on the kind of entry it is looking at."""
+    sent = _request(_no_proposal, [100.0, 0.0], stock(), 'SELL', 100.0,
+                    _entry(stock(), 'SELL', order_type='LIMIT'))
+    assert sent.shares == 0.0
+    assert not sent.reply.is_success() and 'approved proposal' in sent.reply.error
+    assert _gone_after_the_first_look(sent, 100.0), _not_as_told(sent)
+
+
+def test_a_protected_entry_for_a_position_gone_since_the_rpc_looked_is_not_placed():
+    """The same for a short that was covered meanwhile, the buy carrying a bracket and naming a
+    proposal nobody approved: sent now it would be a new long of 30.5 contracts with a stop and
+    a target of its own."""
+    contract = option()
+    sent = _request(_proposal_in('PENDING'), [-30.5, 0.0], contract, 'BUY', 30.5,
+                    _entry(contract, 'BUY', exit_type='BRACKET'), 'orb_audit')
+    assert sent.shares == 0.0 and not sent.protective
+    assert not sent.reply.is_success() and 'approved proposal' in sent.reply.error
+    assert _gone_after_the_first_look(sent, -30.5), _not_as_told(sent)
+
+
+def test_the_server_refuses_a_protected_limit_entry_when_its_caller_forbids_it():
+    sent = _request(_server_side_caller_forbids_opening, [0.0], stock(), 'BUY', 1.0,
+                    _entry(stock(), 'BUY', order_type='LIMIT', exit_type='STOP_LOSS'))
+    assert sent.shares == 0.0 and not sent.protective
+    assert not sent.reply.is_success() and 'approved proposal' in sent.reply.error
+
+
+def test_an_emergency_close_of_a_position_gone_since_it_looked_sends_nothing():
+    """The emergency close reads the position itself to pick its side and its size. Flat by
+    the time the server builds the order, the sell it asked for would open a short."""
+    with server([30.0, 0.0]) as trader:
+        reply = asyncio.run(TraderServiceApi(trader).emergency_close_position(
+            100, 30.0, 'orb_audit', 'emergency-close'))
+        sent = SimpleNamespace(reply=reply, reads=list(trader.position_reads),
+                               took_up=bool(getattr(reply, 'client_intent_id', None)))
+        assert shares_sent(trader, stock(), 'SELL') == 0.0
+    assert not reply.is_success()
+    assert _gone_after_the_first_look(sent, 30.0), _not_as_told(sent)
+
+
+@pytest.mark.parametrize('status', ['REJECTED', 'FAILED'])
+def test_a_close_naming_a_proposal_that_was_rejected_or_has_failed_is_placed_whole(status):
+    """An exit needs no proposal - so it cannot be refused for naming a dead one."""
+    sent = _request(_proposal_in(status), [100.0], stock(), 'SELL', 100.0, _entry(stock(), 'SELL'))
+    assert sent.shares == 100.0
+    assert sent.reply.is_success(), sent.reply.error
