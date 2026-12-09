@@ -126,6 +126,41 @@ def test_a_failed_order_has_no_status_or_replaced_keys(monkeypatch, capsys):
     assert out['success'] is False and 'status' not in out and 'replaced' not in out
 
 
+def _partial_flip():
+    """`sell PFE --limit 40 --quantity 8` against 5 held with a trailing stop
+    working (live, 2026-12-08): the reduction of 5 was placed and displaced the
+    stop, the opening 3 were refused."""
+    result = SuccessFail.fail(error='PARTIAL: reduction SUBMITTED; opening REJECTED: opening exposure '
+                                    'requires an approved proposal')
+    result.obj = {'reduction': {'status': 'SUBMITTED', 'quantity': 5.0, 'order_ids': [2944]},
+                  'opening': {'status': 'REJECTED', 'quantity': 3.0,
+                              'error': 'opening exposure requires an approved proposal'}}
+    result.warnings = ['cancelled working TRAIL SELL 5 PFE (order 2943) — reducing orders may not exceed the position']
+    return result
+
+
+def test_a_partial_flip_says_which_exits_its_reduction_replaced(monkeypatch, capsys):
+    """The position's trailing stop was cancelled and the answer was only
+    "PARTIAL: reduction SUBMITTED; opening REJECTED"."""
+    monkeypatch.setattr(cli, '_json_mode', True)
+    result = _partial_flip()
+    cli._print_trade_result(result, 'SELL', 'PFE')
+    out = json.loads(capsys.readouterr().out)
+    assert out['success'] is False and out['error'].startswith('PARTIAL:')
+    assert out['replaced'] == result.warnings
+    assert out['reduction_order_ids'] == [2944]
+
+
+def test_a_partial_flip_in_the_text_view(monkeypatch):
+    printed = []
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli.console, 'print', lambda *args, **kwargs: printed.append(' '.join(str(a) for a in args)))
+    cli._print_trade_result(_partial_flip(), 'SELL', 'PFE')
+    text = '\n'.join(printed)
+    assert 'replaced: cancelled working TRAIL SELL 5 PFE (order 2943)' in text
+    assert '[2944]' in text
+
+
 def test_the_text_view_lists_what_was_replaced(monkeypatch):
     printed = []
     monkeypatch.setattr(cli, '_json_mode', False)

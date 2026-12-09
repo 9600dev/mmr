@@ -1371,6 +1371,14 @@ class TestProtectiveChildIsActuallyAChild:
                 'a protective leg must be PARENTED to the staged entry; that '
                 'parenting is the entire reason it is exempt without a position '
                 'to classify against')
+            from trader.trading.order_reference import split_order_reference
+            entry_owner = split_order_reference(str(entries[0].order.orderRef or ''))[0]
+            assert entry_owner, 'the entry names its owner'
+            assert split_order_reference(str(o.orderRef or ''))[0] == entry_owner, (
+                'a protective leg must carry the ENTRY\'s owner name: with a blank one its '
+                'fill is recorded as "order" (found live 2026-12-08: a bracket stop leg '
+                'filled under a different name than its entry) and it sits in the '
+                'operator\'s owner class whoever placed the entry')
 
     @pytest.mark.asyncio
     async def test_bracket_legs_are_reversed_matched_and_parented(self):

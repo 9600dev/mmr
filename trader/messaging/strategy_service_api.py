@@ -78,6 +78,33 @@ class StrategyServiceApi(RPCHandler):
             return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
 
     @rpcmethod
+    async def list_strategy_holdings(self, conid: Optional[int] = None) -> List[dict]:
+        """Holdings the executor attributes to a strategy: ``[{strategy, conid,
+        quantity, protective_order_id}]``, optionally for one instrument.
+        Read-only (the loop-safe view). An executor-less service holds nothing."""
+        executor = getattr(self.strategy, 'auto_executor', None)
+        if executor is None:
+            return []
+        rows = await asyncio.to_thread(executor.managed_positions)
+        return [dict(strategy=str(row['strategy_name']), conid=int(row['conid']),
+                     quantity=float(row['quantity']), protective_order_id=row.get('protective_order_id'))
+                for row in rows if conid is None or int(row['conid']) == int(conid)]
+
+    @rpcmethod
+    async def close_strategy_holding(self, strategy: str, conid: int, reason: str = '') -> SuccessFail[dict]:
+        """An operator's close of a strategy's holding, carried out BY its
+        executor (stop cancelled first, order attributed to the strategy,
+        holding retired). An explicit human act; see AutoExecutor.operator_close."""
+        executor = getattr(self.strategy, 'auto_executor', None)
+        if executor is None:
+            return SuccessFail.fail(error='auto-executor is not running in this strategy service')
+        try:
+            report = await asyncio.to_thread(executor.operator_close, str(strategy), int(conid), str(reason or ''))
+            return SuccessFail.success(obj=report)
+        except Exception as ex:
+            return SuccessFail.fail(error=str(ex) or type(ex).__name__, exception=ex)
+
+    @rpcmethod
     async def list_execution_intents(self, strategy: Optional[str] = None, conid: Optional[int] = None,
                                      active_only: bool = True) -> List[dict]:
         """Executor intents (the SQLite intent journal) as JSON-safe rows.

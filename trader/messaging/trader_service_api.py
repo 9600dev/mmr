@@ -397,6 +397,18 @@ class TraderServiceApi(RPCHandler):
             strategy, None if conid is None else int(conid), bool(active_only))
 
     @rpcmethod
+    async def list_strategy_holdings(self, conid: Optional[int] = None) -> list[dict]:
+        """Holdings the strategy executor attributes to a strategy; forwarded to
+        strategy_service. Raises ConnectionError when it is unreachable."""
+        return await self.trader.list_strategy_holdings(None if conid is None else int(conid))
+
+    @rpcmethod
+    async def close_strategy_holding(self, strategy: str, conid: int, reason: str = '') -> SuccessFail[dict]:
+        """An operator's close of a strategy holding, carried out by the
+        strategy's executor; forwarded to strategy_service like adopt."""
+        return await self.trader.close_strategy_holding(str(strategy), int(conid), str(reason or ''))
+
+    @rpcmethod
     async def resolve_execution_intent(self, intent_id: str, reason: str) -> SuccessFail[dict]:
         """Operator resolution of an executor intent with no broker evidence;
         forwarded to strategy_service like adopt_legacy_holding."""

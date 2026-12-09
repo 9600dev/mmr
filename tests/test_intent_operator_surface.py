@@ -207,3 +207,39 @@ def test_operator_work_propagates_the_workers_exception():
     act.run()
     with pytest.raises(ValueError, match='boom'):
         act.wait(0)
+
+
+# --- an operator's close of a strategy holding, over RPC (AUDIT B5.11) --------
+
+def test_holdings_and_operator_close_are_served_over_rpc(tmp_path, monkeypatch):
+    sdk = SnapshotSDK()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    open_owned(executor)
+    api = StrategyServiceApi(SimpleNamespace(auto_executor=executor))
+    try:
+        holdings = asyncio.run(api.list_strategy_holdings())
+        json.dumps(holdings)
+        assert [(row['strategy'], row['conid'], row['quantity']) for row in holdings] == [(OWNER, CONID, 140.0)]
+        assert 'protective_order_id' in holdings[0]
+        assert asyncio.run(api.list_strategy_holdings(CONID)) == holdings
+        assert asyncio.run(api.list_strategy_holdings(CONID + 1)) == []
+
+        # the RPC runs off the event loop and the act itself on the real worker
+        closed = asyncio.run(api.close_strategy_holding(OWNER, CONID, 'operator said so'))
+        assert closed.is_success(), closed.error
+        json.dumps(closed.obj)
+        assert closed.obj['status'] == 'SUBMITTED' and closed.obj['strategy'] == OWNER
+        assert executor.state.open_position(OWNER, CONID) is None
+
+        again = asyncio.run(api.close_strategy_holding(OWNER, CONID, ''))
+        assert not again.is_success() and 'no attributed OPEN holding' in again.error
+    finally:
+        executor.stop()
+        executor._worker.join(timeout=10)
+
+
+def test_a_service_without_an_executor_holds_nothing_and_closes_nothing():
+    absent = StrategyServiceApi(SimpleNamespace(auto_executor=None))
+    assert asyncio.run(absent.list_strategy_holdings()) == []
+    refused = asyncio.run(absent.close_strategy_holding('x', 1))
+    assert not refused.is_success() and 'auto-executor is not running' in refused.error
