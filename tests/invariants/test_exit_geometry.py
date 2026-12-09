@@ -397,6 +397,37 @@ def test_every_price_field_must_be_a_finite_positive_number_when_given(field, va
     assert ExecutionSpec(**{**base, field: value}).validate(action='BUY') == errors
 
 
+WHOLE_NUMBERS = {
+    'a limit order': dict(order_type='LIMIT', limit_price=10),
+    'a bracket': dict(order_type='LIMIT', limit_price=10, exit_type='BRACKET', take_profit_price=13,
+                      stop_loss_price=8),
+    'a market stop-loss': dict(exit_type='STOP_LOSS', stop_loss_price=8),
+    'a trailing percent': dict(order_type='LIMIT', limit_price=10, exit_type='TRAILING_STOP',
+                               trailing_stop_percent=5),
+    'a trailing amount': dict(order_type='LIMIT', limit_price=10, exit_type='TRAILING_STOP',
+                              trailing_stop_amount=1),
+}
+
+
+@pytest.mark.parametrize('label', list(WHOLE_NUMBERS))
+def test_a_whole_number_is_a_price(label):
+    """A price written without a decimal point reaches the spec as an int (JSON, msgpack, a
+    manifest). It is as much a price as 10.0: the spec is valid, and its legs are judged
+    exactly as the same spec in floats is - refusing it would refuse a correct order, and
+    not judging it would let a stop through on the wrong side."""
+    fields = WHOLE_NUMBERS[label]
+    in_floats = {name: float(value) if isinstance(value, int) else value for name, value in fields.items()}
+    assert ExecutionSpec(**fields).validate() == []
+    for side in ('BUY', 'SELL'):
+        assert ExecutionSpec(**fields).validate(action=side, reference_price=10) == \
+            ExecutionSpec(**in_floats).validate(action=side, reference_price=10.0)
+    # every one of these is on the right side for a BUY at 10 and on the wrong side for a SELL
+    # (the trailing distances excepted: they are fine either way)
+    assert ExecutionSpec(**fields).validate(action='BUY', reference_price=10) == []
+    refused_for_a_sell = bool(ExecutionSpec(**fields).validate(action='SELL', reference_price=10))
+    assert refused_for_a_sell == ('stop_loss_price' in fields)
+
+
 def _structural_faults(order_type, exit_type, tif, date, outside_rth, allow_overnight, prices):
     """The spec's own count of the rules a combination breaks (one reason per broken rule)."""
     limit, target, stop, percent, amount = prices
@@ -593,6 +624,83 @@ async def test_the_refusal_names_the_leg_and_a_corrected_spec_is_placed(tmp_path
         stack.close()
 
 
+# ---- the structural rules, at the server ---------------------------------------------
+
+_LIMIT_AT_10 = {'order_type': 'LIMIT', 'limit_price': 10.0}
+
+# One thing wrong with the ENTRY itself: as wrong on an order that closes a position as on
+# one that opens it.
+ENTRY_NOT_WELL_FORMED = [
+    ('an unknown time in force', {**_LIMIT_AT_10, 'tif': 'WHENEVER'}),
+    ('a lowercase time in force', {**_LIMIT_AT_10, 'tif': 'gtc'}),
+    ('GTD without a date', {**_LIMIT_AT_10, 'tif': 'GTD'}),
+    ('an unknown order type', {**_LIMIT_AT_10, 'order_type': 'STOP'}),
+    ('LIMIT without a price', {'order_type': 'LIMIT'}),
+    ('a limit price that is True', {**_LIMIT_AT_10, 'limit_price': True}),
+    ('a limit price that is a string', {**_LIMIT_AT_10, 'limit_price': '10'}),
+    ('a NaN limit price', {**_LIMIT_AT_10, 'limit_price': float('nan')}),
+    ('outside_rth that is not a boolean', {**_LIMIT_AT_10, 'outside_rth': 'yes'}),
+    ('a field the spec does not have', {'order_type': 'MARKET', 'stop_loss': 8.25}),
+    ('a spec that is not a mapping', 'MARKET'),
+    ('no spec at all', None),
+]
+# One thing wrong with the LEGS, on an entry that opens. (A closing entry has its legs
+# dropped; whether it may be refused over what they say is finding A F5 in appendix G of the
+# register and is not stated here either way.)
+LEGS_NOT_WELL_FORMED = [
+    ('an unknown exit type', {**_LIMIT_AT_10, 'exit_type': 'OCO'}),
+    ('BRACKET without a stop', {**_LIMIT_AT_10, 'exit_type': 'BRACKET', 'take_profit_price': 12.5}),
+    ('BRACKET without a target', {**_LIMIT_AT_10, 'exit_type': 'BRACKET', 'stop_loss_price': 8.25}),
+    ('STOP_LOSS without a stop', {**_LIMIT_AT_10, 'exit_type': 'STOP_LOSS'}),
+    ('a NaN stop', {**_LIMIT_AT_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': float('nan')}),
+    ('TRAILING_STOP without a distance', {**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP'}),
+    ('both trailing distances', {**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5,
+                                 'trailing_stop_amount': 0.75}),
+    ('a trailing stop on a MARKET parent',
+     {'order_type': 'MARKET', 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5}),
+]
+
+
+def _not_well_formed_at_the_server():
+    for label, spec in ENTRY_NOT_WELL_FORMED:
+        for held, side, what in ((0, 'BUY', 'an open'), (100, 'SELL', 'a close'), (-100, 'BUY', 'a cover')):
+            yield pytest.param(held, side, spec, id=f'{what} with {label}')
+    for label, spec in LEGS_NOT_WELL_FORMED:
+        for side, what in (('BUY', 'an open'), ('SELL', 'a short')):
+            yield pytest.param(0, side, spec, id=f'{what} with {label}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held, side, spec', list(_not_well_formed_at_the_server()))
+async def test_the_server_sends_nothing_and_cancels_nothing_for_a_spec_that_is_not_well_formed(
+        tmp_path, held, side, spec):
+    """Nothing that is not a well-formed order reaches the broker, and nothing is cancelled to
+    make room for it. A time in force the broker does not know, a price that is not a number,
+    a field nobody defined (`stop_loss` for `stop_loss_price`: the entry would go out with no
+    stop at all, its caller believing it has one) - the request is refused whole, when it
+    closes a position as when it opens one. A position that is held keeps the stop it has."""
+    stack = staged_stack(tmp_path, held=held, gate=True)
+    broker = stack.broker
+    try:
+        if held:
+            stop = await stack.api.place_standalone_order(
+                audit(), 'SELL' if held > 0 else 'BUY', abs(held), 'STP',
+                aux_price=8.25 if held > 0 else 11.75, order_ref=OWNER)
+            assert stop.is_success(), stop.error
+        before = [s.order_id for s in broker.working()]
+
+        result = await stack.api.place_expressive_order(
+            audit(), side, 37, spec, algo_name=OWNER, client_intent_id='malformed')
+
+        assert not result.is_success()
+        assert [s.order_id for s in broker.sent] == before and broker.cancels == []
+        assert [s.order_id for s in broker.working()] == before
+        row = stack.journal('malformed')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+    finally:
+        stack.close()
+
+
 # ---- propose ---------------------------------------------------------------------
 
 WRONG_SIDE_LIMIT = {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 50.0}
@@ -647,6 +755,59 @@ def test_propose_cannot_judge_a_market_entry_without_a_quote_and_does_not_guess(
         with pytest.raises(ValueError, match='inverted'):               # but an inverted bracket still is
             sdk.propose('BUY', {'order_type': 'MARKET', 'exit_type': 'BRACKET',
                                 'take_profit_price': 8.0, 'stop_loss_price': 12.0})
+    finally:
+        stack.close()
+
+
+SKEWED = {'last': 10.0, 'bid': 9.96, 'ask': 10.02}        # midpoint 9.99: no two of the four prices coincide
+NO_LAST = {'bid': 9.96, 'ask': 10.02}
+
+_WHICH_QUOTE = [
+    # (id, quote, side, stop, is it stored?, why)
+    ('buy-stop-between-midpoint-and-last', SKEWED, 'BUY', 9.995, True,
+     'below the last trade: not reached, although it is above the bid and above the midpoint'),
+    ('buy-stop-at-the-last', SKEWED, 'BUY', 10.0, False, 'AT the last trade'),
+    ('buy-stop-between-last-and-ask', SKEWED, 'BUY', 10.01, False,
+     'the last trade is through it, although it is below the ask'),
+    ('sell-stop-between-last-and-ask', SKEWED, 'SELL', 10.01, True,
+     'above the last trade: not reached, although it is below the ask'),
+    ('sell-stop-between-midpoint-and-last', SKEWED, 'SELL', 9.995, False,
+     'the last trade is through it, although it is above the bid and above the midpoint'),
+    ('no-last-below-the-midpoint', NO_LAST, 'BUY', 9.98, True, 'below the midpoint, although it is above the bid'),
+    ('no-last-through-the-midpoint', NO_LAST, 'BUY', 10.0, False,
+     'the midpoint is through it, although it is below the ask'),
+    ('nan-last', {**NO_LAST, 'last': float('nan')}, 'SELL', 10.0, True,
+     'a NaN last is no last trade: above the midpoint'),
+    ('zero-last', {**NO_LAST, 'last': 0}, 'SELL', 9.98, False,
+     'a zero last is no last trade: the midpoint is through it'),
+    ('bid-only', {'bid': 9.96}, 'BUY', 50.0, True, 'one side of the book is not a price: nothing to judge against'),
+    ('ask-only', {'ask': 10.02}, 'SELL', 5.0, True, 'one side of the book is not a price: nothing to judge against'),
+    ('minus-one-is-none', {'last': -1, 'bid': -1, 'ask': 10.02}, 'BUY', 50.0, True,
+     "the broker's -1 is 'none', not a price"),
+]
+
+
+@pytest.mark.parametrize('quote, side, stop, stored, why', [case[1:] for case in _WHICH_QUOTE],
+                         ids=[case[0] for case in _WHICH_QUOTE])
+def test_propose_judges_a_market_entry_against_the_last_trade_else_the_midpoint(
+        tmp_path, quote, side, stop, stored, why):
+    """Which price "the quote" is. A stop the last trade has already reached fires the moment
+    the entry fills, whatever the bid and the ask say - and one the last trade has not
+    reached is not refused over the spread. With no last trade the midpoint of a two-sided
+    quote stands in; one side alone, or the broker's "none", is not a price and nothing is
+    judged. (The existing MARKET case has its stop at 50 against 9.98 / 10.00 / 10.02: any
+    of the three fields would have refused it.)"""
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, quote)
+        spec = {'order_type': 'MARKET', 'exit_type': 'STOP_LOSS', 'stop_loss_price': stop}
+        if stored:
+            sdk.propose(side, spec)
+            assert [(p.action, p.execution.stop_loss_price) for p in sdk.stored()] == [(side, stop)], why
+        else:
+            with pytest.raises(ValueError):
+                sdk.propose(side, spec)
+            assert sdk.stored() == [], why
     finally:
         stack.close()
 
