@@ -488,6 +488,24 @@ these replace what the list below used to assume from reading the code:
   something to do on the operator's behalf.
 - **M2. Fill trade date.** `rebalance.fills.trade_date_of` rolls at 20:00 ET
   (weekends to Monday).
+- **M3 / M4. Overnight bars: backtests vs live.** IB's 1-minute history
+  returns overnight bars since 23x5 and the store has them for the series
+  primed from IB (December: PLTR 605 of 5,311 bars, GOOGL 235 of 5,284; none
+  before December, none in the TwelveData-refreshed series). The live runtime
+  never shows them to a strategy: `StrategyRuntime._filter_session_frame`
+  filters every frame, HISTORY half included (this entry used to say the
+  history half carried them - it does not). The backtester replayed whatever
+  was stored. Both now use one function, `market_session.session_bar_mask`
+  (`in_session` for a whole frame, pinned equal to it minute by minute for a
+  week on four venues), and a run with session calendars (`--live-semantics`
+  via the CLI) replays only those bars: no overnight session, and no ASX
+  09:59 opening-auction minute (about 22 a month per ASX series, with real
+  volume, which the live gate also leaves out). The run reports
+  `session_bars_not_replayed` and is stamped `_session_bars: gated`; a run
+  with `_session_calendars` and without that stamp replayed every stored bar.
+  A run without calendars (legacy `accumulate`) is unchanged. The store keeps
+  the overnight bars; `missing()` / `_incomplete_sessions` judge a session by
+  the extended close, which is the session strategies read.
 
 **Decided against**
 
@@ -501,17 +519,8 @@ these replace what the list below used to assume from reading the code:
 
 **Open**
 
-- **M3. Data gaps / M4. Backtests vs live.** IB's 1-minute history now returns
-  overnight bars and the store has them for the series primed from IB since
-  2026-12-07 (PLTR 370 of 1,330 bars on 2026-12-07; GOOGL and F 235–240 on
-  2026-12-08); the TwelveData-refreshed series had none on the days checked. The
-  live gate (`market_session.in_session`) dispatches only 04:00–20:00, so a
-  strategy's frame has overnight bars in its HISTORY half and none in its live
-  half, and a backtest over December sees bars the live path never will. VWAP
-  anchored at "the day's first bar" and rolling windows are the affected
-  shapes. `data_access.missing()` and `_incomplete_sessions` still think the
-  day ends at the extended close. Either strip non-04:00–20:00 bars where
-  strategies and backtests READ, or widen the live gate; not both by accident.
+- **M3 / M4 were closed 2026-12-09** (see "Done" above): the mismatch was in
+  the backtester only.
 - **M5. Vendor daily bars.** Whether TwelveData / Massive daily bars now
   include overnight trades, and change after storage, has not been checked.
 - **L1.** `market-hours`, `mmr orders` quote skipping and the preflight
@@ -530,6 +539,41 @@ these replace what the list below used to assume from reading the code:
 **Fine as is:** no `OVERNIGHT` routing anywhere; auto-executor opens are refused
 outside the regular session; strategy entries are RTH-gated; IB daily history
 uses `useRTH=True`; rebalance orders are RTH-only.
+
+## Cluster I — Adjustment seams in the bar store (2026-12-09)
+
+A source split-adjusts its whole history on the day it is asked; the store is
+filled incrementally; a split between two runs left a split-sized jump where
+the fetches met (SNDK, APH, MNST, CRWD, CTVA, ZIP on 2026-12-09, each repaired
+by hand).
+
+**Done.** Both download paths (`data refresh` / `data download`, `mmr history`)
+fetch through `trader/data/adjustment_seams.py`: the stored bars beside the
+window are compared with the source's, a constant ratio means the stored
+history is on another basis, and then nothing from that fetch is written -
+daily bars are re-downloaded whole (verified: no stored bar left behind on the
+old basis), intraday bars fail the symbol with the repair command.
+
+**Open.**
+
+- **I1. The strategy runtime's priming writes are not checked** (IB, intraday,
+  the strategy's look-back window, `StrategyRuntime` history priming). After a
+  split in a roster instrument the live frame's history half is on the old
+  basis for up to `historical_days_prior` days, and the stored series keeps a
+  seam the refresh path will not see (its own overlap is then on the new
+  basis). The nightly audit's `large_jump` reports it when the ratio is over
+  25%. The fix has the same shape - an overlap fetch and a rebuild of the
+  look-back window - at the cost of one more IB history request per
+  instrument per priming.
+- **I2. A stored bar the source no longer returns, inside a forced window.**
+  A forced download replaces the keys the source returns; a stored bar it does
+  not return keeps its old value (MNST 2026-08-10 is such a day, on the
+  current basis as it happens). The incremental path refuses a rebuild that
+  would leave one on the old basis; the forced path does not look.
+- **I3. Sources that adjust for dividends.** None here does (measured on
+  TwelveData; IB `TRADES` is split-adjusted only). One that did would read as
+  rebased at every ex-date and be re-downloaded whole each time - correct, and
+  expensive.
 
 ## Recommended sequence
 
