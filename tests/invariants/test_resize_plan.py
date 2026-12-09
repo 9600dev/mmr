@@ -373,7 +373,7 @@ def test_an_unprotected_position_is_trimmed_to_a_target_inside_it(held, keep, th
 # The known defect
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'WP03-F1 (not in the defect register; found by CrossHair while contracting resize_plan): '
     '"other side of zero" is the sign of held * target, which underflows to zero for two '
     'magnitudes below ~1.5e-162, so a target through zero is planned as a trim of more than '
