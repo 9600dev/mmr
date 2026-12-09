@@ -55,13 +55,36 @@ WHAT IS COMPARED
     an amount - a value at the server's own price within the budget; a
     proposal with neither authorises nothing.
 
-    The inline code evaluated these lazily, so a malformed request raised only
-    if every earlier conjunct held, and was otherwise simply refused.
-    ``compare`` evaluates all of them, so each one answers "no" where the
-    inline code would have raised: a comparison that cannot be made is not an
-    agreement. The verdict is the same for every request; the refusal TEXT of
-    a malformed one that also matched everything before the malformed field
-    changes from "could not be verified" to "does not match".
+EACH FLAG IS ONE CONDITION OF THE INLINE MATCH, EVALUATED ON ITS OWN
+    The inline code was one ``and`` chain: a condition was evaluated only if
+    every earlier one held, and one that could not be evaluated - a contract
+    that is not one, a quantity that is not a number, a value whose
+    comparison raises - raised out of the chain and was answered "could not
+    be verified". ``compare`` evaluates every condition, each inside
+    ``_holds``: True where the inline condition was true, False where it was
+    false OR could not be evaluated, whatever it raised. The eleven flags are
+    all True exactly when the inline chain was, so the VERDICT is the same
+    for every row and every request, readable or not.
+
+    The refusal TEXT differs in one direction only. A request on which the
+    inline chain RAISED - it agreed in everything before the condition that
+    cannot be evaluated - is answered "does not match" instead of "could not
+    be verified: <the exception>". A request the chain refused without
+    raising is answered exactly as before.
+
+    Two values to remember, because each made an earlier form of this module
+    wrong. ``Decimal('sNaN')`` crosses the RPC wire, and comparing it with a
+    number raises ``decimal.InvalidOperation`` - an ArithmeticError, neither
+    a TypeError nor a ValueError - so "cannot be evaluated" means ANY
+    exception. And a contract that LACKS one of its two venue fields does not
+    name the venue with the other: the inline chain read both and refused.
+
+    What still raises, as it did inline and at the same point: reading the
+    row's metadata before any condition is evaluated, and ``size_approved``
+    on a row whose own quantity or amount is not a number. The handler
+    answers both "could not be verified". (The row is a ``TradeProposal`` as
+    the store returns one; its ``quantity`` and ``amount`` are read
+    unconditionally, which the dataclass always has.)
 
 NO ``deal.has`` / ``deal.pure`` HERE, ON PURPOSE
     ``deal.has()`` swaps ``sys.stdout``, ``sys.stderr`` and ``socket.socket``
@@ -74,7 +97,7 @@ NO ``deal.has`` / ``deal.pure`` HERE, ON PURPOSE
 
 import math
 
-from typing import Any, NamedTuple, Optional
+from typing import Any, Callable, NamedTuple, Optional
 
 import deal
 
@@ -122,64 +145,48 @@ class BaseValue(NamedTuple):
     evaluable: bool
 
 
-class _Absent:
-    """Value of an attribute the request's contract does not have: equal to nothing."""
-
-    __slots__ = ()
-
-
-_ABSENT: Any = _Absent()
-
 _NOTHING_AGREES = Agreement(False, False, False, False, False, False, False, False, False,
                             False, False)
 
 
-def _same(left: Any, right: Any) -> bool:
-    """``left == right``; a comparison that cannot be made is not an agreement."""
+def _holds(condition: Callable[[], Any]) -> bool:
+    """``condition()`` as a yes or a no; one that cannot be evaluated is a no.
+
+    Whatever it raises: a contract that is not one has no ``conId``
+    (AttributeError), a quantity that is not a number has no sign (TypeError),
+    and ``Decimal('sNaN')`` compared with a number raises
+    ``decimal.InvalidOperation`` (an ArithmeticError).
+    """
     try:
-        return bool(left == right)
-    except (TypeError, ValueError):
-        return False
-
-
-def _names(venue: Any, route: Any, listing: Any) -> bool:
-    """``venue`` is the contract's route or its listing exchange."""
-    try:
-        return venue in {route, listing}
-    except TypeError:       # an unhashable route names no venue
-        return False
-
-
-def _finite_positive(quantity: Any) -> bool:
-    try:
-        return bool(math.isfinite(quantity) and quantity > 0)
-    except (TypeError, ValueError, OverflowError):
+        return bool(condition())
+    except Exception:
         return False
 
 
 def compare(proposal: Any, proposal_id: Any, contract: Any, action: Any, quantity: Any,
             execution_spec: Any, algo_name: Any, client_intent_id: Any) -> Comparison:
-    """Hold the request against the stored proposal row (``None`` = no row)."""
+    """Hold the request against the stored proposal row (``None`` = no row).
+
+    Each flag is one condition of the match as it stood inline in the RPC
+    handler, in the handler's own words, evaluated on its own.
+    """
     if not proposal:
         return Comparison(_NOTHING_AGREES, None, None, quantity)
     metadata = proposal.metadata
     expected_intent = str(metadata.get('client_intent_id') or f'proposal:{proposal_id}')
     agreement = Agreement(
-        approved=_same(proposal.status, 'APPROVED'),
-        side=_same(proposal.action, action),
-        symbol=_same(proposal.symbol, getattr(contract, 'symbol', _ABSENT)),
-        sec_type=_same(proposal.sec_type, getattr(contract, 'secType', _ABSENT)),
-        con_id=_same(metadata.get('con_id', metadata.get('conId')),
-                     getattr(contract, 'conId', _ABSENT)),
-        execution=_same(proposal.execution.to_dict(), execution_spec),
-        currency=(not proposal.currency
-                  or _same(proposal.currency, getattr(contract, 'currency', _ABSENT))),
-        exchange=(not proposal.exchange
-                  or _names(proposal.exchange, getattr(contract, 'exchange', _ABSENT),
-                            getattr(contract, 'primaryExchange', _ABSENT))),
-        owner=_same(str(metadata.get('strategy') or 'proposal'), algo_name),
-        intent=_same(client_intent_id, expected_intent),
-        quantity_valid=_finite_positive(quantity),
+        approved=_holds(lambda: proposal.status == 'APPROVED'),
+        side=_holds(lambda: proposal.action == action),
+        symbol=_holds(lambda: proposal.symbol == contract.symbol),
+        sec_type=_holds(lambda: proposal.sec_type == contract.secType),
+        con_id=_holds(lambda: metadata.get('con_id', metadata.get('conId')) == contract.conId),
+        execution=_holds(lambda: proposal.execution.to_dict() == execution_spec),
+        currency=_holds(lambda: not proposal.currency or proposal.currency == contract.currency),
+        exchange=_holds(lambda: not proposal.exchange
+                        or proposal.exchange in {contract.exchange, contract.primaryExchange}),
+        owner=_holds(lambda: str(metadata.get('strategy') or 'proposal') == algo_name),
+        intent=_holds(lambda: client_intent_id == expected_intent),
+        quantity_valid=_holds(lambda: math.isfinite(quantity) and quantity > 0),
     )
     return Comparison(agreement, proposal.quantity, proposal.amount, quantity)
 
