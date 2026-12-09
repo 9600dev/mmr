@@ -241,6 +241,18 @@ only_mutate = [
     "trader/rebalance/propose.py",
     "trader/rebalance/fills.py",
     "trader/lowfreq_live/targets.py",
+    # WP-01 (2026-12-10), the placement chokepoint's two pure decisions,
+    # extracted from executioner.py so that they land here. gate_evidence: does
+    # this gate record authorise an OPENING order — dropping 'unevaluable' from
+    # the rule passed 1,205 tests while it was inline. reduction_capacity: how
+    # many shares the working reductions reserve — sum replaced by max passed
+    # 717 tests (130 working against 100 held), and the OCA branch was executed
+    # by none. approved_order: the capability token the sink accepts; its
+    # invariant of record is outside the oracle (it shells out to ty), so the
+    # token could be unfrozen without a failing mutant run.
+    "trader/trading/gate_evidence.py",
+    "trader/trading/reduction_capacity.py",
+    "trader/trading/approved_order.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -436,4 +448,14 @@ pytest_add_cli_args_test_selection = [
     # `Disconnected` status, fed real ib_async 3 objects. Without this file in
     # the oracle those lines in order_lifecycle.py are mutated and unobserved.
     "tests/test_ib_async3_port.py",
+    # WP-01 (2026-12-10): the oracle for gate_evidence.py, reduction_capacity.py
+    # and approved_order.py. The two spec files, the characterization of both
+    # rules at the real sink (which is what kills the refusal-text mutants),
+    # the contract tests, and the token's freeze / mint-only tests.
+    "tests/invariants/test_gate_evidence.py",
+    "tests/invariants/test_reduction_capacity.py",
+    "tests/test_chokepoint_sink_evidence.py",
+    "tests/test_chokepoint_reduction_capacity.py",
+    "tests/test_chokepoint_kernel_contracts.py",
+    "tests/test_approved_order_frozen.py",
 ]

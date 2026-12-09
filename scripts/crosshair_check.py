@@ -92,6 +92,22 @@ TARGETS = [
     ("trader.data.adjustment_seams.basis_verdict", 10),
     "trader.data.proposal_transitions.is_known_status",
     "trader.data.proposal_transitions.is_valid_transition",
+    # WP-01: the placement chokepoint's two pure decisions. The scalar targets
+    # (disqualifies, is_blocking, working_quantity) are where the symbolic
+    # search is strongest: is_blocking and working_quantity are confirmed over
+    # all paths, and each wrong implementation of the three from the
+    # assessment's catalogues is found within the default budget (0-40 s).
+    # Through a Mapping, CrossHair realizes the element strings at .split()
+    # and no longer sees a vocabulary bug in record_refusal (it still finds
+    # an empty record being authorised); the vocabulary is checked on
+    # disqualifies instead. On reserved_capacity it finds sum-for-max, the
+    # last order only and a group summed (41-91 s); a type-3 group treated as
+    # blocking it finds on is_blocking.
+    "trader.trading.gate_evidence.disqualifies",
+    "trader.trading.gate_evidence.record_refusal",
+    "trader.trading.reduction_capacity.is_blocking",
+    "trader.trading.reduction_capacity.working_quantity",
+    "trader.trading.reduction_capacity.reserved_capacity",
 ]
 
 
