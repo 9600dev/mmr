@@ -96,21 +96,28 @@ def _opening_not_below_what_it_can_fill_at(
         size, scale = abs(float(quantity)), float(multiplier)
         if not (math.isfinite(size) and math.isfinite(scale) and scale >= 0):
             return True
-        limit = _limit_bound(order_type, limit_price)
-        if limit is not None and action == 'BUY':
-            return not (math.isfinite(limit) and limit > 0) or value >= size * limit * scale
+        if _is_a_buy_limit(action, order_type, limit_price):
+            limit = _usable_price(limit_price)
+            return limit is None or value >= size * limit * scale
         live = _usable_price(live_price)
         return live is None or value >= size * live * scale
     except (TypeError, ValueError, OverflowError):
         return True
 
 
+def _is_a_buy_limit(action: str, order_type: str, limit_price: Any) -> bool:
+    """The contracts' own statement of "a BUY whose limit bounds its cost",
+    written out here rather than taken from the helpers the function uses, so
+    that a change to those cannot move the contract with it."""
+    return action == 'BUY' and order_type != 'MARKET' and bool(limit_price)
+
+
 @deal.ensure(
     lambda _: _.result[1] or _.result[0] == 0.0,
     message='a non-evaluable opening value must be reported as 0.0, never guessed')
 @deal.ensure(
-    lambda _: (not opening_needs_live_price(_.action, _.order_type, _.limit_price)
-               or _.live_price is not None or _.result == (0.0, False)),
+    lambda _: (_.live_price is not None or not _.result[1]
+               or _is_a_buy_limit(_.action, _.order_type, _.limit_price)),
     message='an order that can fill above its limit was valued without a live price')
 @deal.ensure(
     lambda _: _opening_not_below_what_it_can_fill_at(
@@ -157,7 +164,8 @@ def opening_valuation(
 
 def _marketable_side(bid: Any, ask: Any, action: str) -> Any:
     """What the order trades against: a BUY pays the ask, anything else
-    receives the bid."""
+    receives the bid. Used by the contract clauses only - the function selects
+    the side itself, so the two are independent statements of one rule."""
     return ask if str(action).strip().upper() == 'BUY' else bid
 
 
@@ -226,7 +234,8 @@ def tier_valuation(
     number, or a multiplier that is not one (a derivative whose multiplier is
     unknown arrives as NaN), is not evaluable either.
     """
-    marketable = _marketable_side(bid, ask, action)
+    act = str(action).strip().upper()
+    marketable = ask if act == 'BUY' else bid
     candidates = (last, marketable) if anchor == 'last' else (marketable, last)
     snapshot_price: Optional[float] = None
     for candidate in (*candidates, close):
@@ -268,11 +277,9 @@ def _never_below_the_order_itself(
     """Contract clause: an order that ADDS to the position is never judged on
     fewer shares than its own. Silent about inputs it cannot express."""
     try:
-        if held is None or not exposure_readable(held, quantity):
+        if held is None or not all(math.isfinite(x) for x in (held, quantity, pending, order_value)):
             return True
-        if not all(math.isfinite(x) for x in (quantity, pending, order_value)):
-            return True
-        if pending < 0 or order_value < 0:
+        if quantity <= 0 or pending < 0 or order_value < 0:
             return True
         buying = str(action).upper() == 'BUY'
         if not ((buying and held >= 0) or (not buying and held <= 0)):
@@ -285,7 +292,8 @@ def _never_below_the_order_itself(
 
 
 @deal.ensure(
-    lambda _: exposure_readable(_.held, _.quantity) or math.isnan(_.result),
+    lambda _: ((_.held is not None and math.isfinite(_.held) and _.quantity > 0)
+               or math.isnan(_.result)),
     message='an unreadable position or a non-positive order size must give NaN, '
             'never a number the gate could pass')
 @deal.ensure(
