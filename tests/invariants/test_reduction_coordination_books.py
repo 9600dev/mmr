@@ -50,6 +50,22 @@ one: a protective order whose receipt never came back.
 ``place_expressive_order``, the path a close takes; the fake broker fills
 nothing, so it stays working.)
 
+The exit is not always a market order either. Through approve and the direct
+door it is a market or a limit order; through ``protect`` it is a stop, a
+trailing stop or a take-profit limit, and each of those is a second
+executable reduction of the same shares until what it replaces is gone.
+
+Whether an exit goes out whole, is cut, makes its owner's orders give way or
+waits is decided by SUMS: what the working orders hold, what the other
+owners' orders hold and what an unconfirmed send holds, against the
+position. A coordinator that adds up wrongly -- the larger of two holdings
+where it should take their sum -- gives itself away only where the sums
+decide: at the one size that separates "fits beside everything" from "does
+not", at one more than is free, and where a claim and the working orders
+hold the position exactly between them. Half the generated books therefore
+size the exit (and half of those the claim) at those edges, and the pinned
+examples include each of them.
+
 Two parts of the statement do not hold today and are stated as strict
 xfails, each with its pinned counterexamples:
 
@@ -92,6 +108,9 @@ DOORS = ('approve', 'protect', 'direct')
 # What a resting order is: a stop, a trailing stop, a limit, or a market order
 # that has not filled. Coordination must not care which.
 KINDS = ('STP', 'TRAIL', 'LMT', 'MKT')
+# What `protect` places: a stop, a trailing stop or a take-profit limit.
+# Coordination must not care which of those the EXIT is, either.
+PROTECTIVE = ('STP', 'TRAIL', 'LMT')
 
 # Not the unit case: a US stock, a foreign listing in another currency, and a
 # contract with a multiplier. Coordination must not care which.
@@ -165,6 +184,7 @@ class Case:
     limit: bool
     unconfirmed: int                # units of an earlier send whose outcome is unknown
     book: tuple
+    protect_as: str = 'STP'         # the kind of order the exit is when it comes in through `protect`
 
     @property
     def competing(self):
@@ -251,7 +271,7 @@ def _cases(draw, *, id_less_competitors=False, other_clients_in_the_exits_class=
     book = draw(st.permutations(book))
     # What kind of order each of them is, competitor or bystander, ours or not.
     book = [replace(order, kind=draw(_KIND)) for order in book]
-    return Case(
+    case = Case(
         instrument=draw(st.integers(min_value=0, max_value=len(INSTRUMENTS) - 1)),
         unit=draw(st.sampled_from([1.0, 0.125])),
         held=held,
@@ -262,6 +282,37 @@ def _cases(draw, *, id_less_competitors=False, other_clients_in_the_exits_class=
         limit=draw(st.booleans()),
         unconfirmed=draw(st.sampled_from([0, 0, 0, 0, 1, max(1, abs(held) // 3), abs(held)])),
         book=tuple(book))
+    # Through `protect` the exit is a stop, a trailing stop or a take-profit.
+    case = replace(case, protect_as=draw(st.sampled_from(PROTECTIVE)))
+    # Half the books keep the exit and the claim wherever they were drawn; in
+    # the other half they are put where the outcome is decided.
+    return draw(_sized_where_it_is_decided(case)) if draw(st.booleans()) else case
+
+
+@st.composite
+def _sized_where_it_is_decided(draw, case):
+    """The same book, with the exit -- and half the time the unconfirmed
+    claim -- at a size where the sums decide the outcome.
+
+    An exit drawn anywhere in 1..|held| seldom lands on the one size that
+    separates "fits beside everything" from "does not", or on one more than
+    is free; and a claim of 0, 1, a third or everything seldom makes the
+    claim and the other owners' orders hold the position exactly between
+    them. Those are the books in which the larger of two holdings and their
+    sum give different answers."""
+    held = abs(case.held)
+    claim = case.unconfirmed
+    if draw(st.booleans()):
+        # Between them the claim and the other owners' orders hold everything,
+        # or all but one unit.
+        others = _capacity(case.foreign)
+        claims = sorted({size for size in (held - others, held - others - 1) if 1 <= size <= held})
+        if claims:
+            claim = draw(st.sampled_from(claims))
+    fits = held - _capacity(case.competing) - claim     # the largest exit that goes out beside everything
+    free = held - _capacity(case.foreign) - claim       # the largest exit that can go out at all
+    sizes = sorted({size for size in (fits, fits + 1, free, free + 1) if 1 <= size <= held})
+    return replace(case, unconfirmed=claim, quantity=draw(st.sampled_from(sizes)) if sizes else case.quantity)
 
 
 # ---------------------------------------------------------------------------
@@ -403,8 +454,9 @@ async def _play(home, case):
             result = await trader.place_expressive_order(here, side, quantity, spec, algo_name=case.owner,
                                                          client_intent_id='the-exit')
         elif case.door == 'protect':
-            result = await trader.place_standalone_order(here, side, quantity, 'STP', aux_price=trigger,
-                                                         order_ref=case.owner, client_intent_id='the-exit')
+            price = {'STP': {'aux_price': trigger}, 'TRAIL': {'trailing_percent': 5.0}, 'LMT': {'limit_price': target}}
+            result = await trader.place_standalone_order(here, side, quantity, case.protect_as, order_ref=case.owner,
+                                                         client_intent_id='the-exit', **price[case.protect_as])
         else:
             result = await TraderServiceApi(trader).place_order_simple(
                 here, side, equity_amount=None, quantity=quantity, limit_price=10.5 if case.limit else None,
@@ -431,8 +483,9 @@ def _run(case):
 
 
 def _describe(case, outcome):
+    door = f'protect (a {case.protect_as} order)' if case.door == 'protect' else case.door
     lines = [f'held {case.held} unit(s) of {case.unit}; exit {case.quantity} by {case.owner!r} through '
-             f'{case.door}; unconfirmed {case.unconfirmed}']
+             f'{door}; unconfirmed {case.unconfirmed}']
     for index, order in enumerate(case.book):
         lines.append(f'  [{index}] {order}')
     lines.append(f'  -> placed {outcome.placed}, cancelled {outcome.cancelled}, refusal {outcome.refusal!r}')
@@ -460,6 +513,12 @@ def _resting(kind, owner, total, **how):
     """The same, as another kind of order: 'LMT', 'TRAIL' or 'MKT'."""
     return replace(_stop(owner, total, **{'status': 'Submitted' if kind in ('LMT', 'MKT') else 'PreSubmitted', **how}),
                    kind=kind)
+
+
+def _protecting(kind, held, quantity, owner, *book, **how):
+    """A case whose exit comes in through `protect` as an order of this kind:
+    a stop, a trailing stop ('TRAIL') or a take-profit limit ('LMT')."""
+    return replace(_case(held, quantity, owner, *book, door='protect', **how), protect_as=kind)
 
 
 _SETTINGS = dict(deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
@@ -577,6 +636,90 @@ _XFAIL_SETTINGS = dict(derandomize=True, phases=(Phase.explicit, Phase.reuse, Ph
                     door='direct'))
 # ... and the one there under the exit's own owner name is not this exit's to cancel.
 @example(case=_case(10, 10, 'global', _stop('', 10, where='other account', status='Submitted')))
+#
+# -- What the working orders hold and what an unconfirmed send holds ADD UP --
+# Each of these is decided by a sum; the larger of the two holdings gives the
+# other answer.
+# Another owner's stop holds 4 and an unconfirmed send 3. Neither alone stops
+# an exit of 5; together they leave 3, and 3 is what goes out.
+@example(case=_case(10, 5, 'global', _stop('orb_pltr', 4), unconfirmed=3))
+@example(case=_case(-10, 5, 'orb_googl', _stop('', 4, client_id=OTHER_CLIENT), unconfirmed=3, door='direct',
+                    unit=0.125, instrument=1))
+# The same beside the owner's OWN stop: 4 + 3 + 5 exceed the 10 held, so the
+# stop makes room for the exit. It is not left working beside it.
+@example(case=_case(10, 5, 'global', _stop('', 4), unconfirmed=3))
+# Another client's order (6) and the claim (4) hold everything between them
+# and neither does alone: nothing is free, the exit waits, and the owner's
+# stop is not cancelled for an exit that cannot go out.
+@example(case=_case(10, 5, 'global', _stop('', 5),
+                    _stop('orb_pltr', 6, client_id=OTHER_CLIENT, status='Submitted'), unconfirmed=4))
+# Once the owner's stop has made room, the other owner's stop (3) AND the
+# claim (2) still hold their shares: the exit is the 5 that are left.
+@example(case=_case(10, 10, 'global', _stop('', 5), _stop('orb_pltr', 3), unconfirmed=2))
+# The owner's stop (4) and another owner's (4) add up as well: an exit of 5
+# fits beside either of them, not beside both.
+@example(case=_case(10, 5, 'global', _stop('', 4), _stop('orb_pltr', 4)))
+@example(case=_case(-10, 5, 'orb_googl', _stop('orb_googl', 4),
+                    _stop('', 4, client_id=OTHER_CLIENT, status='Submitted'), door='direct', unit=0.125))
+#
+# -- A partly filled order holds what is left of it --
+# Another owner's stop for 8 has filled 4 and holds the other 4: an exit of 6
+# fits beside it exactly and goes out whole ...
+@example(case=_case(10, 6, 'global', _stop('orb_pltr', 8, filled=4, status='Submitted')))
+# ... and an exit of 8 is cut to the 6 it leaves free (another client's
+# order, on a short, in eighths).
+@example(case=_case(-10, 8, 'orb_googl', _stop('', 8, client_id=OTHER_CLIENT, filled=4, status='Submitted'),
+                    door='direct', unit=0.125))
+#
+# -- After the owner's orders have made room --
+# Only the exit's own side is counted again: a resting order on the OTHER
+# side holds nothing, and the exit goes out whole.
+@example(case=_case(10, 10, 'global', _stop('', 10), _stop('', 8, side='opposite', status='Submitted')))
+@example(case=_protecting('STP', -10, 10, 'orb_googl', _stop('orb_googl', 10),
+                          _stop('orb_pltr', 30, client_id=TWS, side='opposite')))
+# The exit is what was ASKED, not everything the cancelled stop has freed.
+@example(case=_case(100, 40, 'global', _stop('', 100)))
+# A LIMIT exit is cut to what is free exactly as a market exit is.
+@example(case=_case(10, 10, 'global', _stop('', 5), _stop('orb_pltr', 3), limit=True))
+@example(case=_case(-10, 10, 'orb_googl', _stop('orb_googl', 5), _stop('', 3, client_id=OTHER_CLIENT), limit=True,
+                    door='direct'))
+#
+# -- One-cancels-all groups across owners --
+# The owner's stop and another owner's are legs of ONE blocking group. Only
+# the owner's leg is cancelled: the other leg is not the exit's to touch,
+# group or no group, and goes on holding its 4.
+@example(case=_case(10, 10, 'global', _stop('', 6, oca=('g', 1)),
+                    _stop('orb_pltr', 4, client_id=OTHER_CLIENT, oca=('g', 1), status='Submitted')))
+# A blocking pair of other owners holds its LARGER leg (6), not the smaller
+# (2): 4 are free, and an exit of 5 is cut to them.
+@example(case=_case(10, 5, 'global', _stop('orb_googl', 6, oca=('g', 1)),
+                    _stop('orb_pltr', 2, client_id=OTHER_CLIENT, oca=('g', 1), status='Submitted')))
+#
+# -- A large position --
+# 10,000 shares held, all of them under another owner's stop: an eighth of a
+# share on top is too many. No tolerance grows with the position.
+@example(case=_case(80000, 1, 'global', _stop('orb_pltr', 80000), unit=0.125))
+# Under the owner's own stop, that stop gives way for the eighth -- and for
+# one share of 25,000.
+@example(case=_case(-80000, 1, 'orb_googl', _stop('orb_googl', 80000), unit=0.125, door='direct'))
+@example(case=_case(25000, 1, 'global', _stop('', 25000)))
+#
+# -- The exit comes in through `protect` as a take-profit or a trailing stop --
+# A take-profit limit for shares the operator's stop already holds replaces
+# the stop. It does not go out beside it.
+@example(case=_protecting('LMT', 100, 100, 'global', _stop('', 100)))
+# A trailing stop replaces the strategy's take-profit (a short, in eighths).
+@example(case=_protecting('TRAIL', -8, 8, 'orb_pltr', _resting('LMT', 'orb_pltr', 8), unit=0.125, instrument=1))
+# Behind another owner's stop a take-profit waits, like any other exit ...
+@example(case=_protecting('LMT', -60, 60, 'orb_googl', _stop('orb_pltr', 60)))
+# ... it is cut to what that owner leaves free once its own stop has made room ...
+@example(case=_protecting('LMT', 10, 10, '', _stop('manual', 6),
+                          _resting('LMT', 'orb_pltr', 4, client_id=OTHER_CLIENT)))
+# ... and it goes out whole, with nothing cancelled, when it fits beside both.
+@example(case=_protecting('TRAIL', 10, 4, 'orb_googl', _stop('orb_googl', 3), _stop('', 3)))
+# A take-profit beside the owner's stop and an unconfirmed earlier send: the
+# stop makes room, the claim does not (an option, multiplier 100).
+@example(case=_protecting('LMT', 10, 10, 'global', _stop('proposal', 4), unconfirmed=3, instrument=2))
 def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_for_nothing(case):
     """For ALL books whose competing orders carry an order id, and whose
     competing orders of the exit's own owner were placed by this client:
@@ -617,6 +760,15 @@ def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_
         'a limit, trailing stop or market order among them'))
     if case.unconfirmed and not competing:
         event('an unconfirmed claim stands alone (nothing is working)')
+    room = held - _capacity(competing) - case.unconfirmed
+    event('the exit is: ' + ('the largest that fits beside everything' if case.quantity == room else
+                             'one more than fits' if case.quantity == room + 1 else
+                             'exactly what is free' if case.quantity == free else
+                             'one more than is free' if case.quantity == free + 1 else 'none of those'))
+    if case.unconfirmed and foreign and _capacity(foreign) + case.unconfirmed == held:
+        event('a claim and other owners\' orders hold everything between them')
+    if case.door == 'protect':
+        event(f'through protect the exit is: {case.protect_as}')
 
     # (v)
     side = 'SELL' if case.held > 0 else 'BUY'
@@ -663,6 +815,11 @@ def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_
 @example(case=_case(100, 100, 'global', _resting('LMT', '', 100, client_id=TWS, numbered=False)))
 @example(case=_case(-40, 40, 'manual', _resting('MKT', 'proposal', 40, client_id=OTHER_CLIENT, numbered=False),
                     door='direct'))
+# A take-profit placed through `protect` beside a manual stop, and a trailing
+# stop beside the operator's own stop and a manual one.
+@example(case=_protecting('LMT', 100, 100, 'global', _stop('', 100, client_id=TWS, numbered=False, status='Submitted')))
+@example(case=_protecting('TRAIL', -40, 40, 'manual', _stop('', 40),
+                          _stop('proposal', 40, client_id=TWS, numbered=False)))
 def test_no_cancel_reaches_another_owners_order_or_an_order_that_has_no_order_id(case):
     """For ALL books -- any client id, any order id including none, several
     manual orders, other clients' orders under the exit's own owner name:
