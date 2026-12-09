@@ -89,6 +89,7 @@ TARGETS = [
     ("trader.data.bar_quality.check_series", 10),
     ("trader.data.bar_quality.spacing_findings", 10),
     ("trader.data.bar_quality.unexplained_jumps", 10),
+    ("trader.data.adjustment_seams.basis_verdict", 10),
     "trader.data.proposal_transitions.is_known_status",
     "trader.data.proposal_transitions.is_valid_transition",
 ]

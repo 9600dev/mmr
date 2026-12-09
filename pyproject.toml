@@ -218,6 +218,11 @@ only_mutate = [
     # order path, but a wrong answer either starves a strategy of real bars
     # or feeds it bars that never traded.
     "trader/data/market_session.py",
+    # Decides whether a download may be written beside what is stored. A
+    # verdict of "same" for a history on another split basis writes a
+    # split-sized jump into the store; "rebased" for one that is not replaces
+    # a whole series for nothing.
+    "trader/data/adjustment_seams.py",
     "trader/strategy/auto_executor.py",
     "trader/trading/position_sizing.py",
     "trader/trading/risk_gate.py",
