@@ -258,6 +258,17 @@ only_mutate = [
     # eleven conjuncts inline in the RPC handler, where each one - and the whole
     # match, as bool(proposal) - could be replaced by True with the suite green.
     "trader/trading/proposal_authorization.py",
+    # The trader's money kernel (WP-03, 2026-12-10), extracted unchanged from
+    # trading_runtime.py. resize_plan: the only bound on a server resize, whose
+    # order is minted exit-class (without it resize(+100 -> -50) is an ungated
+    # SELL 150). gate_valuation: what the concentration check and the approver
+    # tier value an opening order at, and the exposure it leaves - a gate handed
+    # a hundredth of the truth is a gate that is off. base_amount: the base-
+    # currency -> instrument-currency step of `--amount` (multiplied instead of
+    # divided it buys twice the shares on a CAD account).
+    "trader/trading/resize_plan.py",
+    "trader/trading/gate_valuation.py",
+    "trader/trading/base_amount.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -473,4 +484,17 @@ pytest_add_cli_args_test_selection = [
     # against the block as it stood inline, and the kernel-level tables).
     "tests/invariants/test_proposal_authorization.py",
     "tests/test_proposal_match_wiring.py",
+    # The trader's money kernel (WP-03): the spec for resize_plan /
+    # gate_valuation and the two-path parity statement, and the examples +
+    # equivalence-with-the-inline-code tests for all three modules. NOT the
+    # five through-the-stack characterization files (test_resize_server,
+    # test_direct_path_valuation, test_expressive_path_valuation,
+    # test_tier_wiring, test_direct_amount_fx): their subject is the call
+    # sites in trading_runtime.py / executioner.py / trader_service_api.py,
+    # which are outside only_mutate, and each of their ~250 placements would be
+    # re-run for every mutant of every kernel function an order touches.
+    "tests/invariants/test_resize_plan.py",
+    "tests/invariants/test_gate_valuation.py",
+    "tests/invariants/test_valuation_path_parity.py",
+    "tests/test_money_kernel.py",
 ]

@@ -114,6 +114,12 @@ TARGETS = [
     # cannot explore string equality and reported a deleted condition clean.
     "trader.trading.proposal_authorization.size_approved",
     "trader.trading.proposal_authorization.proposal_authorizes",
+    "trader.trading.resize_plan.resize_plan",
+    "trader.trading.gate_valuation.opening_valuation",
+    "trader.trading.gate_valuation.tier_valuation",
+    "trader.trading.gate_valuation.aggregate_exposure",
+    "trader.trading.base_amount.local_amount",
+    "trader.trading.base_amount.shares_for_base_amount",
 ]
 
 
