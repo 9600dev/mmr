@@ -32,6 +32,7 @@ from trader.trading.order_math import order_notional
 from trader.trading.order_reference import split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
 from trader.trading.order_structure import rejection_for_order
+from trader.trading import resize_plan as resize_rule
 from trader.trading.risk_gate import RiskGate, RiskGateResult, RiskInputs, RiskLimits
 from trader.listeners.ibreactive import IBAIORx, IBAIORxError, single_flight
 from trader.messaging.clientserver import MessageBusServer, MultithreadedTopicPubSub, RPCClient, RPCServer
@@ -3872,14 +3873,16 @@ class Trader():
             return SuccessFail.fail(error=f'DEFERRED: complete broker state unavailable: {ex}')
         held = sum(float(p.position) for p in positions
                    if p.account == self.ib_account and p.contract.conId == contract.conId)
-        if not math.isfinite(held):
-            return SuccessFail.fail(error='DEFERRED: broker position is not finite')
-        if target_quantity == held:
+        # What a resize may send is decided by the pure, contracted
+        # trader.trading.resize_plan: only a target strictly inside the
+        # position, on its own side of zero, is a trim. This order is minted
+        # exit-class below, so that decision is its only bound.
+        plan = resize_rule.resize_plan(held, target_quantity)
+        if plan.verdict == resize_rule.UNCHANGED:
             return SuccessFail.success(obj={'status': 'UNCHANGED', 'order_ids': []})
-        if held * target_quantity < 0 or abs(target_quantity) > abs(held):
-            return SuccessFail.fail(error='DEFERRED: coordinated resize supports reductions; use a reviewed proposal to grow')
-        action = 'SELL' if held > 0 else 'BUY'
-        trim_qty = abs(held - target_quantity)
+        if plan.verdict != resize_rule.TRIM:
+            return SuccessFail.fail(error=plan.reason)
+        action, trim_qty = plan.action, plan.quantity
         working = [t for t in snapshot
                    if t.contract.conId == contract.conId and t.order.account == self.ib_account
                    and t.order.action == action
