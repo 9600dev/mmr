@@ -52,11 +52,12 @@ import pytest
 from hypothesis import given, settings, strategies as st
 
 from order_paths_world import (
-    actions, execution, instruments, positions, quantities, reducible, server, shares_sent, stock)
+    QUOTES, WorldBroken, actions, execution, instruments, option, positions, quantities, reducible, server,
+    shares_sent, stock)
 from trader.data.proposal_expiry import proposal_ttl
 from trader.data.proposal_store import ProposalStore
 from trader.messaging.trader_service_api import TraderServiceApi
-from trader.trading.proposal import TradeProposal
+from trader.trading.proposal import ExecutionSpec, TradeProposal
 
 _SETTINGS = settings(max_examples=300, deadline=None, derandomize=True)
 _OWNERS = st.sampled_from(['proposal', 'orb_audit'])     # the operator's approve; a strategy's executor
@@ -68,7 +69,7 @@ _STATUS_PATHS = {'PENDING': [], 'APPROVED': ['APPROVED'], 'REJECTED': ['REJECTED
                  'FAILED': ['APPROVED', 'FAILED'], 'EXECUTED': ['APPROVED', 'EXECUTED']}
 
 
-def _store_proposal(trader, contract, action, quantity, owner, *, status='APPROVED', differing=None):
+def _store_proposal(trader, contract, action, quantity, owner, *, status='APPROVED', differing=None, entry=None):
     """Store a proposal for exactly this order - except in the fields ``differing`` gives - and
     walk it to ``status``."""
     metadata = {'con_id': contract.conId}
@@ -76,6 +77,8 @@ def _store_proposal(trader, contract, action, quantity, owner, *, status='APPROV
         metadata['strategy'] = owner
     fields = dict(symbol=contract.symbol, action=action, quantity=quantity, sec_type=contract.secType,
                   metadata=metadata)
+    if entry is not None:
+        fields['execution'] = ExecutionSpec.from_dict(entry)
     fields.update(differing or {})
     store = ProposalStore(trader.duckdb_path)
     proposal_id = store.add(TradeProposal(**fields))
@@ -86,59 +89,61 @@ def _store_proposal(trader, contract, action, quantity, owner, *, status='APPROV
     return proposal_id
 
 
-async def _rpc(trader, contract, action, quantity, owner, proposal_id=None):
+async def _rpc(trader, contract, action, quantity, owner, proposal_id=None, entry=None):
     arguments = {} if proposal_id is None else dict(proposal_id=proposal_id,
                                                     client_intent_id=f'proposal:{proposal_id}')
     return await TraderServiceApi(trader).place_expressive_order(
-        contract, action, quantity, execution(), algo_name=owner, **arguments)
+        contract, action, quantity, entry or execution(), algo_name=owner, **arguments)
 
 
 # --------------------------------------------------------------------------- callers WITHOUT authority to open
+#
+# ``entry`` is the execution spec on the wire; None is a plain market order (sections A and B).
 
-async def _no_proposal(trader, contract, action, quantity, owner):
+async def _no_proposal(trader, contract, action, quantity, owner, entry=None):
     trader.require_proposal_approval = True
-    return await _rpc(trader, contract, action, quantity, owner)
+    return await _rpc(trader, contract, action, quantity, owner, entry=entry)
 
 
 def _proposal_in(status):
-    async def call(trader, contract, action, quantity, owner):
+    async def call(trader, contract, action, quantity, owner, entry=None):
         trader.require_proposal_approval = True
-        proposal_id = _store_proposal(trader, contract, action, quantity, owner, status=status)
-        return await _rpc(trader, contract, action, quantity, owner, proposal_id)
+        proposal_id = _store_proposal(trader, contract, action, quantity, owner, status=status, entry=entry)
+        return await _rpc(trader, contract, action, quantity, owner, proposal_id, entry)
     return call
 
 
 def _approved_for(**what_differs):
-    async def call(trader, contract, action, quantity, owner):
+    async def call(trader, contract, action, quantity, owner, entry=None):
         trader.require_proposal_approval = True
         differing = {name: value(contract, action, quantity) for name, value in what_differs.items()}
-        proposal_id = _store_proposal(trader, contract, action, quantity, owner, differing=differing)
-        return await _rpc(trader, contract, action, quantity, owner, proposal_id)
+        proposal_id = _store_proposal(trader, contract, action, quantity, owner, differing=differing, entry=entry)
+        return await _rpc(trader, contract, action, quantity, owner, proposal_id, entry)
     return call
 
 
-async def _proposal_that_does_not_exist(trader, contract, action, quantity, owner):
+async def _proposal_that_does_not_exist(trader, contract, action, quantity, owner, entry=None):
     trader.require_proposal_approval = True
-    return await _rpc(trader, contract, action, quantity, owner, proposal_id=424242)
+    return await _rpc(trader, contract, action, quantity, owner, proposal_id=424242, entry=entry)
 
 
-async def _proposal_past_its_time_to_live(trader, contract, action, quantity, owner):
+async def _proposal_past_its_time_to_live(trader, contract, action, quantity, owner, entry=None):
     trader.require_proposal_approval = True
     trader.proposal_ttl = proposal_ttl(24.0)             # the production default
-    proposal_id = _store_proposal(trader, contract, action, quantity, owner)
+    proposal_id = _store_proposal(trader, contract, action, quantity, owner, entry=entry)
     ProposalStore(trader.duckdb_path).db.execute(        # written, and approved, years ago
         'UPDATE trade_proposals SET created_at = ? WHERE id = ?', [dt.datetime(2020, 1, 1), proposal_id])
-    return await _rpc(trader, contract, action, quantity, owner, proposal_id)
+    return await _rpc(trader, contract, action, quantity, owner, proposal_id, entry)
 
 
-async def _proposal_store_unreadable(trader, contract, action, quantity, owner):
+async def _proposal_store_unreadable(trader, contract, action, quantity, owner, entry=None):
     trader.require_proposal_approval = True
-    proposal_id = _store_proposal(trader, contract, action, quantity, owner)
+    proposal_id = _store_proposal(trader, contract, action, quantity, owner, entry=entry)
     with patch.object(ProposalStore, 'get', side_effect=OSError('proposal store unreadable')):
-        return await _rpc(trader, contract, action, quantity, owner, proposal_id)
+        return await _rpc(trader, contract, action, quantity, owner, proposal_id, entry)
 
 
-async def _journal_fails_at_the_claim(trader, contract, action, quantity, owner):
+async def _journal_fails_at_the_claim(trader, contract, action, quantity, owner, entry=None):
     """The durable intent journal fails once, when this order claims its intent: the order
     is carried by the in-memory emergency journal, which may hold exits and nothing else."""
     journal = trader.server_order_journal()
@@ -151,19 +156,19 @@ async def _journal_fails_at_the_claim(trader, contract, action, quantity, owner)
         return claim(*arguments)
 
     journal.claim = fails_once
-    return await _rpc(trader, contract, action, quantity, owner)
+    return await _rpc(trader, contract, action, quantity, owner, entry=entry)
 
 
-async def _journal_unavailable(trader, contract, action, quantity, owner):
+async def _journal_unavailable(trader, contract, action, quantity, owner, entry=None):
     """The same, for good: a service that had read its reservations loses its storage."""
     await trader.unobserved_reduction_quantity(contract, action)
     trader.server_order_journal = MagicMock(side_effect=OSError('disk unavailable'))
-    return await _rpc(trader, contract, action, quantity, owner)
+    return await _rpc(trader, contract, action, quantity, owner, entry=entry)
 
 
-async def _server_side_caller_forbids_opening(trader, contract, action, quantity, owner):
+async def _server_side_caller_forbids_opening(trader, contract, action, quantity, owner, entry=None):
     return await trader.place_expressive_order(
-        contract, action, quantity, execution(), algo_name=owner, allow_open=False)
+        contract, action, quantity, entry or execution(), algo_name=owner, allow_open=False)
 
 
 # name -> (caller, whether it reads the position itself before the server does)
@@ -255,14 +260,14 @@ def test_an_emergency_close_only_ever_reduces(instrument, at_caller, at_server, 
 
 # --------------------------------------------------------------------------- B. with authority
 
-async def _no_requirement(trader, contract, action, quantity, owner):
-    return await _rpc(trader, contract, action, quantity, owner)
+async def _no_requirement(trader, contract, action, quantity, owner, entry=None):
+    return await _rpc(trader, contract, action, quantity, owner, entry=entry)
 
 
-async def _approved_for_exactly_this_order(trader, contract, action, quantity, owner):
+async def _approved_for_exactly_this_order(trader, contract, action, quantity, owner, entry=None):
     trader.require_proposal_approval = True
-    proposal_id = _store_proposal(trader, contract, action, quantity, owner)
-    return await _rpc(trader, contract, action, quantity, owner, proposal_id)
+    proposal_id = _store_proposal(trader, contract, action, quantity, owner, entry=entry)
+    return await _rpc(trader, contract, action, quantity, owner, proposal_id, entry)
 
 
 @settings(max_examples=120, deadline=None, derandomize=True)
