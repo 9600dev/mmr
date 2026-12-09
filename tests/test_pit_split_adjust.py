@@ -352,6 +352,55 @@ class TestNoReference:
         assert plan.verdict == pa.REFUSED and plan.reason == 'reference_gap'
         assert '1 of 80 stored days' in plan.detail and '2026-06-10' in plan.detail
 
+    # --- the newest day, before the vendor has published its adjusted bar ------
+    # 2026-12-07 the nightly job refused ten tickers (SOXX, MTUM, QUAL among
+    # them) and 2026-12-08 one more: the stored series ended a day after the
+    # vendor's adjusted series did. Nothing was wrong with them.
+
+    def test_a_newest_day_the_vendor_has_not_published_yet_is_not_a_refusal(self):
+        series = Series([FORWARD])
+        stored = closes(series, lambda d: LATER)               # every day fetched after the split
+        plan = pa.plan_ticker('LATE', stored, [FORWARD], reference(series, days=DAYS[:-1]))
+        assert plan.verdict == pa.CLEAN and plan.reason == '' and plan.unverified_splits == ()
+        assert plan.unpublished_days == 1 and plan.stored_days == len(DAYS)
+        assert pa.plan_ticker('LATE', stored, [FORWARD], reference(series)).unpublished_days == 0
+
+    def test_the_days_the_vendor_does_cover_are_still_repaired_and_the_late_one_is_left_alone(self):
+        series = Series([FORWARD])
+        stored = closes(series)                                # the days fetched before the split lack it
+        whole = pa.plan_ticker('LATE', stored, [FORWARD], reference(series))
+        late = pa.plan_ticker('LATE', stored, [FORWARD], reference(series, days=DAYS[:-1]))
+        assert whole.verdict == late.verdict == pa.ADJUST
+        assert late.segments == whole.segments          # the same days, the same factor
+        assert all(segment.last_day < DAYS[-1] for segment in late.segments)
+        assert late.unpublished_days == 1 and whole.unpublished_days == 0
+
+    def test_two_late_days_are_tolerated_and_three_are_a_series_that_stopped(self):
+        series = Series([FORWARD])
+        assert pa.MAX_UNPUBLISHED_DAYS == 2
+        stored = closes(series, lambda d: LATER)
+        two = pa.plan_ticker('LATE', stored, [FORWARD], reference(series, days=DAYS[:-2]))
+        assert two.verdict == pa.CLEAN and two.unpublished_days == 2
+        three = pa.plan_ticker('STOP', stored, [FORWARD], reference(series, days=DAYS[:-3]))
+        assert three.verdict == pa.REFUSED and three.reason == 'reference_gap'
+        assert '3 of 80 stored days' in three.detail and three.unpublished_days == 0
+
+    def test_a_split_executed_on_the_unpublished_day_keeps_the_cautious_path(self):
+        """Then the late day is exactly the one that cannot be assumed: whether
+        yesterday's bars carry today's split is what is unknown."""
+        today_split = (DAYS[-1], 2.0)
+        series = Series([FORWARD])
+        stored = closes(series, lambda d: LATER)
+        plan = pa.plan_ticker('SPLIT', stored, [FORWARD, today_split], reference(series, days=DAYS[:-1]))
+        assert plan.verdict == pa.REFUSED and plan.unpublished_days == 0
+
+    def test_a_hole_inside_the_series_is_still_a_refusal_when_the_last_day_is_late_too(self):
+        series = Series([FORWARD])
+        ref = reference(series, days=[d for d in DAYS[:-1] if d != D(2026, 6, 10)])
+        plan = pa.plan_ticker('GAP', closes(series, lambda d: LATER), [FORWARD], ref)
+        assert plan.verdict == pa.REFUSED and plan.reason == 'reference_gap'
+        assert '1 of 80 stored days' in plan.detail and '2026-06-10' in plan.detail
+
     def test_a_stored_close_that_is_not_a_price_is_refused(self):
         series = Series([FORWARD])
         stored = [(d, float('nan') if d == DAYS[3] else c) for d, c in closes(series)]

@@ -467,6 +467,10 @@ def run(db, split_rows: Iterable[Mapping[str, Any]], client, *, run_date: dt.dat
     log(f'{len(names)} tickers checked ({result.api_calls} vendor requests): {clean} already uniform, '
         f'{len(result.adjusted)} {"rescaled" if apply else "to rescale"} ({rows} rows), '
         f'{len(result.refused)} refused, {sum(len(p.price_notes) for p in result.plans)} price notes')
+    waiting = sorted(p.ticker for p in result.plans if getattr(p, 'unpublished_days', 0))
+    if waiting:
+        log(f'{len(waiting)} ticker(s) have a newest day the vendor\'s adjusted series has not reached yet; '
+            f'that day was not judged and is checked on the next run: {", ".join(waiting)}')
     if refused_now:
         log(f'{len(refused_now)} refused ticker(s) are left exactly as they were'
             + (f'; NOT already on record (this is why the exit status is 1): {", ".join(sorted(result.unreported))}'
