@@ -407,6 +407,45 @@ def market_order_hold(order_at, exchange: str, primary_exchange: str = '', sec_t
             f'stocks): `mmr sell SYMBOL --limit PRICE`')
 
 
+def session_bar_mask(index: pd.DatetimeIndex, calendar_name: str):
+    """Which bars of an INTRADAY series a strategy is shown: a boolean array,
+    True where the bar is stamped inside the venue's session (extended hours
+    included, lunch breaks excluded, the final close inclusive).
+
+    This is ``in_session`` for a whole frame, and it is the ONE rule: the live
+    runtime applies it to every frame it hands a strategy (history half
+    included) and, since 2026-12-09, the backtester applies it to the bars it
+    replays under live semantics. Before that the backtester replayed whatever
+    was stored - and the store holds bars the live path never shows a
+    strategy: the US overnight session (IB's 1-minute history includes it
+    since 23x5; 605 of PLTR's 5,311 December bars) and, on the ASX, the 09:59
+    opening-auction bar every day.
+
+    A day whose calendar cannot be read keeps its bars (fail open, as for live
+    dispatch). ``index`` must be timezone-aware; daily bars carry session
+    labels, not instants, and are not for this function.
+    """
+    if index.tz is None:
+        raise ValueError('session_bar_mask needs a timezone-aware index')
+    keep = pd.Series(False, index=index)
+    days = set(index.date)
+    # A session can start on the previous UTC day (ASX) or end on the next one
+    # (New York's post-market), so the neighbours are consulted too.
+    days |= {day + dt.timedelta(days=offset) for day in list(days) for offset in (-1, 1)}
+    for day in sorted(days):
+        lookup = session_intervals(calendar_name, day)
+        if not lookup.evaluable:
+            keep |= index.date == day
+        elif lookup.window:
+            intervals = lookup.intervals or (lookup.window,)
+            for start, end in intervals:
+                mask = (index >= start) & (index <= end)
+                if end != lookup.window[1]:
+                    mask &= index < end
+                keep |= mask
+    return keep.to_numpy()
+
+
 def early_close(calendar_name: str, day: dt.date) -> Optional[pd.Timestamp]:
     """The regular-session close (UTC) on *day* IF the venue closes early then.
 

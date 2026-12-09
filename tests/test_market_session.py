@@ -21,6 +21,7 @@ from trader.data.market_session import (
     in_session,
     market_order_hold,
     overnight_open_refusal,
+    session_bar_mask,
     session_window,
 )
 
@@ -1344,3 +1345,94 @@ class TestMarketOrderHold:
     @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT])
     def test_it_is_information_not_a_gate_so_an_unreadable_instant_says_nothing(self, bad):
         assert market_order_hold(bad, 'SMART', 'NYSE', 'STK') is None
+
+
+class TestSessionBarMask:
+    """``session_bar_mask`` is ``in_session`` for a whole frame. The live
+    runtime filters every frame it hands a strategy with it and the backtester
+    filters the bars it replays under live semantics with it, so the two
+    answers must be the same answer."""
+
+    # Wednesday, Thanksgiving, the 13:00 half day, a weekend and a Monday.
+    WEEK = pd.date_range('2026-11-25 00:00', '2026-11-30 23:59', freq='1min', tz='UTC')
+
+    @pytest.mark.parametrize(('calendar', 'exchange'), [
+        ('NYSE', 'NYSE'), ('NASDAQ', 'NASDAQ'), ('ASX', 'ASX'), ('HKEX', 'SEHK'),
+    ])
+    def test_it_is_in_session_for_every_minute_of_a_week(self, calendar, exchange):
+        mask = session_bar_mask(self.WEEK, calendar)
+        expected = [in_session(stamp, exchange, exchange) for stamp in self.WEEK]
+        assert mask.tolist() == expected
+        assert 0 < mask.sum() < len(mask)          # the week has both kinds
+
+    @pytest.mark.parametrize('zone', ['America/New_York', 'Australia/Sydney', 'Asia/Hong_Kong'])
+    @pytest.mark.parametrize('calendar', ['NYSE', 'ASX', 'HKEX'])
+    def test_the_zone_the_bars_are_stamped_in_does_not_change_the_answer(self, calendar, zone):
+        in_utc = session_bar_mask(self.WEEK, calendar)
+        assert session_bar_mask(self.WEEK.tz_convert(zone), calendar).tolist() == in_utc.tolist()
+
+    @pytest.mark.parametrize(('wall', 'kept'), [
+        ('2026-12-08 21:00', False),      # the overnight session opens
+        ('2026-12-09 02:30', False),      # the middle of it
+        ('2026-12-09 03:59', False),
+        ('2026-12-09 04:00', True),       # pre-market
+        ('2026-12-09 09:30', True),
+        ('2026-12-09 19:59', True),
+        ('2026-12-09 20:00', True),       # the final close is inclusive
+        ('2026-12-09 20:01', False),
+    ])
+    def test_the_us_overnight_session_is_not_shown(self, wall, kept):
+        index = pd.DatetimeIndex([pd.Timestamp(wall, tz='America/New_York')])
+        assert session_bar_mask(index, 'NASDAQ').tolist() == [kept]
+
+    @pytest.mark.parametrize(('wall', 'kept'), [
+        ('2026-12-09 09:59', False),      # the opening-auction bar IB's history carries
+        ('2026-12-09 10:00', True),
+        ('2026-12-09 16:10', True),       # the closing auction
+        ('2026-12-09 16:11', False),
+    ])
+    def test_the_asx_opening_auction_minute_is_not_shown(self, wall, kept):
+        index = pd.DatetimeIndex([pd.Timestamp(wall, tz='Australia/Sydney')])
+        assert session_bar_mask(index, 'ASX').tolist() == [kept]
+
+    @pytest.mark.parametrize(('wall', 'kept'), [
+        ('2026-12-09 11:59', True),
+        ('2026-12-09 12:00', False),      # an internal interval ends exclusive
+        ('2026-12-09 12:30', False),
+        ('2026-12-09 13:00', True),
+    ])
+    def test_a_lunch_break_is_not_shown(self, wall, kept):
+        index = pd.DatetimeIndex([pd.Timestamp(wall, tz='Asia/Hong_Kong')])
+        assert session_bar_mask(index, 'HKEX').tolist() == [kept]
+
+    def test_a_calendar_that_cannot_be_read_keeps_the_bars(self):
+        import trader.data.market_session as ms
+        index = pd.date_range('2026-12-09 00:00', '2026-12-09 23:59', freq='1min', tz='UTC')
+        with mock.patch.object(ms, '_calendar', side_effect=RuntimeError('boom')):
+            assert session_bar_mask(index, 'NYSE').all()
+
+    def test_one_unreadable_day_keeps_that_day_and_judges_the_others(self):
+        import trader.data.market_session as ms
+        index = pd.date_range('2026-12-08 00:00', '2026-12-09 23:59', freq='1min', tz='UTC')
+        real = ms.session_window
+
+        def unreadable_on_the_9th(name, day):
+            if day == dt.date(2026, 12, 9):
+                return SessionLookup(None, False)
+            return real(name, day)
+
+        with mock.patch.object(ms, 'session_intervals', side_effect=unreadable_on_the_9th):
+            mask = pd.Series(session_bar_mask(index, 'NYSE'), index=index)
+        assert mask[index.date == dt.date(2026, 12, 9)].all()
+        the_8th = mask[index.date == dt.date(2026, 12, 8)]
+        assert not the_8th.all() and the_8th.any()
+        assert not mask[_utc('2026-12-08 03:00:00')]          # 22:00 New York on the 7th
+
+    def test_bars_with_no_timezone_are_refused(self):
+        naive = pd.date_range('2026-12-09 00:00', periods=5, freq='1min')
+        with pytest.raises(ValueError, match='timezone-aware'):
+            session_bar_mask(naive, 'NYSE')
+
+    def test_an_empty_frame_has_an_empty_answer(self):
+        empty = pd.DatetimeIndex([], tz='UTC')
+        assert session_bar_mask(empty, 'NYSE').tolist() == []

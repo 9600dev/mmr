@@ -27,7 +27,10 @@ import trader.mmr_cli as cli
 from trader.data import market_session
 from trader.data.universe import UniverseAccessor
 from trader.objects import Action, BarSize
-from trader.simulation.backtester import BacktestConfig, Backtester, _bar_interval_seconds
+from trader.simulation import backtester as backtester_module
+from trader.simulation.backtester import (
+    BacktestConfig, Backtester, _bar_interval_seconds, _session_bars_only, session_rules_apply,
+)
 from trader.strategy.parameters import apply_param_overrides
 from trader.trading.strategy import Signal, Strategy, StrategyContext, StrategyState
 
@@ -70,12 +73,15 @@ class _At(Strategy):
     close_by = None
     max_hold = None
     clock = NY
+    seen = None          # a list: every bar the strategy was shown, in order
 
     def on_bar(self, prices, state, index):
         stamp = prices.index[index]
         if stamp.tz is not None:
             stamp = stamp.tz_convert(self.clock)
         key = stamp.strftime('%Y-%m-%d %H:%M')
+        if self.seen is not None:
+            self.seen.append(key)
         if key in self.buys:
             return Signal(source_name='at', action=Action.BUY, probability=0.9, risk=0.1,
                           close_by_time=self.close_by, max_hold_bars=self.max_hold)
@@ -85,8 +91,9 @@ class _At(Strategy):
 
 
 def _run(frame, *, buys=(), sells=(), calendars=None, close_by=None, max_hold=None, clock=NY,
-         params=None, bar_size=BarSize.Mins1, **config):
+         params=None, bar_size=BarSize.Mins1, seen=None, **config):
     strategy = _At()
+    strategy.seen = seen
     strategy.buys, strategy.sells = tuple(buys), tuple(sells)
     strategy.close_by, strategy.max_hold, strategy.clock = close_by, max_hold, clock
     strategy.install(StrategyContext(
@@ -423,6 +430,155 @@ class TestSessionCalendarsFor:
                    for record in caplog.records)
 
 
+class TestOnlyTheBarsAStrategySeesLiveAreReplayed:
+    """The store holds bars the live runtime never shows a strategy: the US
+    overnight session (IB's 1-minute history includes it since 23x5) and the
+    ASX opening-auction minute. Replayed, they move every indicator a strategy
+    computes - a VWAP, a rolling range, an EMA - away from the one it would
+    have computed live. With calendars a replay shows the strategy the live
+    frame; without them nothing changes."""
+
+    def test_the_overnight_session_is_not_replayed(self):
+        frame = _minutes([WED], start='00:00', end='23:59')        # 1,439 bars, 00:00..23:58
+        seen = []
+        _, result = _run(frame, calendars=NYSE, seen=seen)
+        # 04:00 .. 20:00 inclusive (the final close is in the session)
+        assert seen[0] == f'{WED} 04:00' and seen[-1] == f'{WED} 20:00'
+        assert len(seen) == 16 * 60 + 1
+        assert result.diagnostics['session_bars_dropped'] == {1: len(frame) - len(seen)}
+
+    def test_it_is_the_frame_the_live_runtime_would_have_shown(self):
+        frame = _minutes([WED, THANKSGIVING, HALF], start='00:00', end='23:59', out_tz='UTC')
+        seen = []
+        _run(frame, calendars=NYSE, seen=seen, clock='UTC')
+        live = frame.index[market_session.session_bar_mask(frame.index, 'NYSE')]
+        assert seen == [stamp.strftime('%Y-%m-%d %H:%M') for stamp in live]
+        # Wednesday's post-market ends 01:00 UTC on the holiday; the next bar
+        # shown is Friday's pre-market, 09:00 UTC.
+        assert not any(f'{THANKSGIVING} 01:00' < key < f'{HALF} 09:00' for key in seen)
+        assert f'{THANKSGIVING} 01:00' in seen and f'{HALF} 09:00' in seen
+
+    def test_the_asx_opening_auction_minute_is_not_replayed(self):
+        frame = _minutes(['2026-12-09'], start='09:55', end='16:15', tz=SYDNEY, out_tz='UTC')
+        seen = []
+        _, result = _run(frame, calendars={1: 'ASX'}, seen=seen, clock=SYDNEY)
+        assert seen[0] == '2026-12-09 10:00' and seen[-1] == '2026-12-09 16:10'
+        assert result.diagnostics['session_bars_dropped'] == {1: 5 + 4}       # 09:55-09:59, 16:11-16:14
+
+    def test_a_signal_on_a_bar_that_is_not_replayed_is_never_made(self):
+        # A strategy told to sell on an overnight bar is never shown that bar,
+        # so the position is still open at the end of the run.
+        # (Replayed, that sell would wait for Friday's open and fill there.)
+        frame = _minutes([WED, HALF], start='00:00', end='23:59')
+        fills = _fills(frame, calendars=NYSE, buys=[f'{WED} 10:00'], sells=[f'{WED} 21:30'])
+        assert fills == [('BUY', f'{WED} 10:01')]
+
+    def test_without_calendars_every_stored_bar_is_replayed(self):
+        frame = _minutes([WED], start='00:00', end='23:59')
+        seen = []
+        _, result = _run(frame, calendars=None, seen=seen)
+        assert len(seen) == len(frame)
+        assert 'session_bars_dropped' not in result.diagnostics
+
+    def test_an_instrument_with_no_calendar_is_replayed_whole(self):
+        frame = _minutes([WED], start='00:00', end='23:59')
+        seen = []
+        _, result = _run(frame, calendars={1: None, 2: 'NYSE'}, seen=seen)
+        assert len(seen) == len(frame)
+        assert 'session_bars_dropped' not in result.diagnostics
+
+    def test_a_frame_with_nothing_outside_the_session_says_nothing(self):
+        frame = _minutes([WED])                                    # 04:00 .. 19:59
+        seen = []
+        _, result = _run(frame, calendars=NYSE, seen=seen)
+        assert len(seen) == len(frame)
+        assert 'session_bars_dropped' not in result.diagnostics
+
+    def test_daily_bars_are_session_labels_and_are_not_judged(self):
+        index = pd.DatetimeIndex([pd.Timestamp(day, tz=NY) for day in (WED, THANKSGIVING, HALF)], name='date')
+        frame = pd.DataFrame({'open': 100.0, 'high': 101.0, 'low': 99.0, 'close': 100.0, 'volume': 1e6},
+                             index=index)
+        seen = []
+        _, result = _run(frame, calendars=NYSE, seen=seen, bar_size=BarSize.Days1)
+        assert len(seen) == 3                 # midnight is outside every session and is kept
+        assert 'session_bars_dropped' not in result.diagnostics
+
+
+class TestTheBarGateItself:
+    def _frame(self, tz='UTC'):
+        return _minutes([WED], start='00:00', end='23:59', out_tz=tz)
+
+    def test_it_returns_the_kept_bars_and_the_count_dropped(self):
+        frame = self._frame()
+        kept, dropped = _session_bars_only(frame, 'NYSE')
+        assert len(kept) == 16 * 60 + 1 and dropped == len(frame) - len(kept)
+        assert kept.equals(frame.loc[market_session.session_bar_mask(frame.index, 'NYSE')])
+
+    def test_a_frame_with_no_timezone_is_left_alone(self):
+        # The replay reads a naive frame as session wall time; which instants
+        # its rows are cannot be known here.
+        frame = self._frame()
+        naive = frame.set_axis(frame.index.tz_localize(None))
+        kept, dropped = _session_bars_only(naive, 'NYSE')
+        assert kept is naive and dropped == 0
+
+    def test_a_frame_that_is_not_indexed_by_time_is_left_alone(self):
+        frame = self._frame().reset_index(drop=True)
+        kept, dropped = _session_bars_only(frame, 'NYSE')
+        assert kept is frame and dropped == 0
+
+    def test_an_empty_frame_is_left_alone(self):
+        empty = self._frame().iloc[0:0]
+        kept, dropped = _session_bars_only(empty, 'NYSE')
+        assert kept is empty and dropped == 0
+
+    def test_a_gate_that_cannot_be_computed_keeps_every_bar_and_says_so(self, caplog):
+        # Losing every bar would turn a calendar-library fault into "no
+        # trades", which reads as a result.
+        frame = self._frame()
+        with mock.patch.object(backtester_module, 'session_bar_mask', side_effect=RuntimeError('boom')), \
+                caplog.at_level(logging.WARNING):
+            kept, dropped = _session_bars_only(frame, 'NYSE')
+        assert kept is frame and dropped == 0
+        assert 'session bar gate could not be applied (NYSE): boom' in caplog.text
+
+    def test_an_unreadable_calendar_keeps_every_bar(self):
+        frame = self._frame()
+        with mock.patch.object(market_session, '_calendar', side_effect=RuntimeError('boom')):
+            with market_session._lock:
+                market_session._schedule_cache.clear()
+            kept, dropped = _session_bars_only(frame, 'NYSE')
+        assert kept is frame and dropped == 0
+
+    @pytest.mark.parametrize(('bar_size', 'calendars', 'applies'), [
+        (BarSize.Mins1, {1: 'NYSE'}, True),
+        (BarSize.Hours1, {1: 'NYSE'}, True),
+        (BarSize.Days1, {1: 'NYSE'}, False),
+        (BarSize.Weeks1, {1: 'NYSE'}, False),
+        (BarSize.Months1, {1: 'NYSE'}, False),
+        (BarSize.Mins1, None, False),
+        (BarSize.Mins1, {}, False),
+    ])
+    def test_the_rules_apply_to_intraday_bars_with_a_calendar(self, bar_size, calendars, applies):
+        config = BacktestConfig(bar_size=bar_size, session_calendars=calendars)
+        assert session_rules_apply(config) is applies
+
+
+class TestARunSaysHowManyBarsItLeftOut:
+    def test_the_count_is_summed_over_instruments(self):
+        result = SimpleNamespace(diagnostics={'session_bars_dropped': {1: 605, 2: 235}})
+        assert cli._bt_session_bar_fields(result) == {'session_bars_not_replayed': 840}
+
+    @pytest.mark.parametrize('diagnostics', [None, {}, {'session_bars_dropped': {}}, {'warmup_fills': 3}])
+    def test_a_run_that_left_nothing_out_reads_as_before(self, diagnostics):
+        assert cli._bt_session_bar_fields(SimpleNamespace(diagnostics=diagnostics)) == {}
+
+    def test_it_reads_a_real_result(self):
+        frame = _minutes([WED], start='00:00', end='23:59')
+        _, result = _run(frame, calendars=NYSE)
+        assert cli._bt_session_bar_fields(result) == {'session_bars_not_replayed': len(frame) - 961}
+
+
 class TestTheStampSaysWhichRulesApplied:
     def _config(self, **kw):
         base = dict(execution_mode='live', initial_capital=100_000.0)
@@ -432,6 +588,16 @@ class TestTheStampSaysWhichRulesApplied:
     def test_a_run_with_calendars_names_them(self):
         stamped = cli._stamp_execution_params({}, self._config(session_calendars={1: 'NASDAQ', 2: 'ASX', 3: 'NASDAQ'}))
         assert stamped['_session_calendars'] == 'ASX,NASDAQ'
+
+    def test_an_intraday_run_with_calendars_says_its_bars_were_gated(self):
+        stamped = cli._stamp_execution_params({}, self._config(session_calendars={1: 'NYSE'}))
+        assert stamped['_session_bars'] == 'gated'
+
+    def test_a_daily_run_is_not_gated_and_does_not_say_it_was(self):
+        stamped = cli._stamp_execution_params(
+            {}, self._config(session_calendars={1: 'NYSE'}, bar_size=BarSize.Days1))
+        assert stamped['_session_calendars'] == 'NYSE'
+        assert '_session_bars' not in stamped
 
     def test_an_instrument_without_one_is_named_too(self):
         stamped = cli._stamp_execution_params({}, self._config(session_calendars={1: 'NYSE', 2: None}))

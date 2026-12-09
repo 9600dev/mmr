@@ -8127,6 +8127,16 @@ def _bt_result_count_fields(result) -> Dict[str, int]:
     return {'n_fills': counts.n_fills, 'n_exits': counts.n_exits, 'n_lots': counts.n_lots}
 
 
+def _bt_session_bar_fields(result) -> Dict[str, int]:
+    """``session_bars_not_replayed``: stored bars a run left out because the
+    live runtime never shows them to a strategy (the US overnight session, the
+    ASX opening-auction minute). Absent when there were none, so a run on a
+    store without such bars reads exactly as before."""
+    dropped = (getattr(result, 'diagnostics', None) or {}).get('session_bars_dropped') or {}
+    total = sum(int(count) for count in dropped.values())
+    return {'session_bars_not_replayed': total} if total else {}
+
+
 def _compute_bt_stats(record):
     """Compute the statistical-confidence bundle for a stored backtest
     run. Returns ``(stats, reason)`` where ``stats`` is the
@@ -9963,6 +9973,14 @@ def _stamp_execution_params(params: Dict[str, Any], config) -> Dict[str, Any]:
     calendars = getattr(config, 'session_calendars', None)
     if calendars:
         params['_session_calendars'] = ','.join(sorted({name or 'none' for name in calendars.values()}))
+        # Since 2026-12-09 an INTRADAY run with calendars also replays only the
+        # bars the live runtime would show the strategy (no US overnight
+        # session, no ASX opening-auction minute). An intraday run that has
+        # `_session_calendars` and not this stamp replayed every stored bar
+        # and is not comparable with one that has both.
+        from trader.simulation.backtester import session_rules_apply
+        if session_rules_apply(config):
+            params['_session_bars'] = 'gated'
     return params
 
 
@@ -10579,6 +10597,7 @@ def _handle_backtest(args: argparse.Namespace):
         'time_in_market':     f'{result.time_in_market_pct:.1%}',
         'total_trades':       result.total_trades,
         **_bt_result_count_fields(result),
+        **_bt_session_bar_fields(result),
         'start_date':         str(result.start_date)[:10],
         'end_date':           str(result.end_date)[:10],
         'final_equity':       f'{result.equity_curve.iloc[-1]:,.2f}' if len(result.equity_curve) > 0 else str(config.initial_capital),
@@ -10726,6 +10745,7 @@ def _handle_backtest(args: argparse.Namespace):
                 # total_trades is FILLS. Exits are what win_rate /
                 # profit_factor / expectancy_bps are counted over.
                 **_bt_result_count_fields(result),
+                **_bt_session_bar_fields(result),
                 'start_date':         str(result.start_date)[:10],
                 'end_date':           str(result.end_date)[:10],
                 'final_equity':       float(result.equity_curve.iloc[-1]) if len(result.equity_curve) > 0 else config.initial_capital,
