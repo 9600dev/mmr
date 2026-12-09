@@ -20,8 +20,11 @@ from trader.data.market_session import (
     calendar_name_for,
     in_session,
     market_order_hold,
+    in_overnight_session,
     overnight_open_refusal,
+    overnight_window,
     session_bar_mask,
+    session_phase,
     session_window,
 )
 
@@ -45,6 +48,7 @@ def _cold_caches():
     import trader.data.market_session as ms
     with ms._lock:
         ms._schedule_cache.clear()
+        ms._overnight_cache.clear()
         ms._regular_cache.clear()
         ms._early_shift_cache.clear()
         ms._calendar_cache.clear()
@@ -1436,3 +1440,150 @@ class TestSessionBarMask:
     def test_an_empty_frame_has_an_empty_answer(self):
         empty = pd.DatetimeIndex([], tz='UTC')
         assert session_bar_mask(empty, 'NYSE').tolist() == []
+
+
+def _new_york(wall):
+    return pd.Timestamp(wall, tz='America/New_York')
+
+
+class TestTheOvernightSession:
+    """US stocks trade 21:00-03:55 New York before each trading day since
+    Sunday 2026-12-06. The bar gate does not use this (bars are dispatched in
+    the extended session only); `orders` and `market-hours` do."""
+
+    def test_the_window_belongs_to_the_trading_day_it_precedes(self):
+        lookup = overnight_window(dt.date(2026, 12, 9))
+        assert lookup.evaluable
+        assert lookup.window == (_new_york('2026-12-08 21:00').tz_convert('UTC'),
+                                 _new_york('2026-12-09 03:55').tz_convert('UTC'))
+
+    def test_mondays_starts_on_sunday_evening(self):
+        assert overnight_window(dt.date(2026, 12, 14)).window[0] == _new_york('2026-12-13 21:00').tz_convert('UTC')
+
+    @pytest.mark.parametrize('day', [
+        dt.date(2026, 12, 4),        # the last trading day before 23x5 began
+        dt.date(2026, 11, 17),
+        dt.date(2026, 12, 12),       # a Saturday
+        dt.date(2026, 12, 25),       # Christmas Day
+    ])
+    def test_a_day_with_no_overnight_session_says_so(self, day):
+        assert overnight_window(day) == SessionLookup(None, True, ())
+
+    def test_the_first_one_was_sunday_the_sixth_of_december(self):
+        assert overnight_window(dt.date(2026, 12, 7)).window[0] == _new_york('2026-12-06 21:00').tz_convert('UTC')
+
+    @pytest.mark.parametrize(('wall', 'inside'), [
+        ('2026-12-08 20:59', False),
+        ('2026-12-08 21:00', True),
+        ('2026-12-08 23:59', True),
+        ('2026-12-09 00:00', True),
+        ('2026-12-09 03:54', True),
+        ('2026-12-09 03:55', False),       # the pause before the pre-market
+        ('2026-12-09 04:00', False),
+        ('2026-12-09 12:00', False),
+        ('2026-12-11 21:30', False),       # Friday night
+        ('2026-12-12 12:00', False),       # Saturday
+        ('2026-12-13 20:59', False),
+        ('2026-12-13 21:00', True),        # the week opens
+        ('2026-12-24 21:30', False),       # before Christmas Day
+        ('2026-11-16 21:30', False),       # before 23x5
+    ])
+    def test_inside_the_overnight_session(self, wall, inside):
+        assert in_overnight_session(_new_york(wall), 'NASDAQ') is inside
+        assert in_overnight_session(_new_york(wall), 'NYSE') is inside
+
+    def test_the_answer_does_not_depend_on_the_zone_it_is_asked_in(self):
+        instant = _new_york('2026-12-08 21:15')
+        assert in_overnight_session(instant.tz_convert('UTC'), 'NASDAQ') is True
+        assert in_overnight_session(instant.tz_convert('Australia/Sydney'), 'NASDAQ') is True
+        assert in_overnight_session(instant.tz_convert('UTC').tz_localize(None), 'NASDAQ') is True   # naive = UTC
+
+    @pytest.mark.parametrize('calendar', ['ASX', 'HKEX', None, ''])
+    def test_other_venues_have_none(self, calendar):
+        assert in_overnight_session(_new_york('2026-12-08 21:15'), calendar) is False
+
+    @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT])
+    def test_an_unreadable_instant_is_unknown(self, bad):
+        assert in_overnight_session(bad, 'NASDAQ') is None
+
+    def test_an_unreadable_schedule_is_unknown_and_is_not_cached(self):
+        import trader.data.market_session as ms
+        with mock.patch.object(ms, '_calendar', side_effect=RuntimeError('boom')):
+            assert overnight_window(dt.date(2026, 12, 9)) == SessionLookup(None, False)
+            assert in_overnight_session(_new_york('2026-12-08 21:15'), 'NASDAQ') is None
+        assert in_overnight_session(_new_york('2026-12-08 21:15'), 'NASDAQ') is True
+
+    def test_a_schedule_without_the_overnight_columns_is_unknown(self):
+        import trader.data.market_session as ms
+        with mock.patch.object(ms, '_utc_stamps', return_value=[]):
+            assert overnight_window(dt.date(2026, 12, 9)) == SessionLookup(None, False)
+
+    def test_a_known_answer_is_cached(self):
+        import trader.data.market_session as ms
+        first = overnight_window(dt.date(2026, 12, 9))
+        with mock.patch.object(ms, '_calendar', side_effect=RuntimeError('boom')):
+            assert overnight_window(dt.date(2026, 12, 9)) == first
+
+    def test_one_unreadable_day_does_not_hide_a_session_that_is_found(self):
+        import trader.data.market_session as ms
+        real = ms.overnight_window
+
+        def unreadable_tomorrow(day):
+            return SessionLookup(None, False) if day == dt.date(2026, 12, 10) else real(day)
+
+        with mock.patch.object(ms, 'overnight_window', side_effect=unreadable_tomorrow):
+            assert in_overnight_session(_new_york('2026-12-08 21:15'), 'NASDAQ') is True
+            assert in_overnight_session(_new_york('2026-12-09 12:00'), 'NASDAQ') is None
+
+
+class TestSessionPhase:
+    @pytest.mark.parametrize(('wall', 'phase'), [
+        ('2026-12-08 21:15', 'overnight'),
+        ('2026-12-09 03:57', 'closed'),
+        ('2026-12-09 04:00', 'extended'),
+        ('2026-12-09 09:29', 'extended'),
+        ('2026-12-09 09:30', 'regular'),
+        ('2026-12-09 15:59', 'regular'),
+        ('2026-12-09 16:00', 'extended'),
+        ('2026-12-09 19:59', 'extended'),
+        ('2026-12-09 20:30', 'closed'),        # the evening pause
+        ('2026-12-11 21:30', 'closed'),
+        ('2026-12-13 21:30', 'overnight'),
+        ('2026-11-16 21:30', 'closed'),        # before 23x5
+    ])
+    def test_a_us_stocks_day(self, wall, phase):
+        assert session_phase(_new_york(wall), 'NASDAQ') == phase
+
+    @pytest.mark.parametrize(('wall', 'phase'), [
+        ('2026-12-09 09:59', 'closed'),
+        ('2026-12-09 10:00', 'regular'),
+        ('2026-12-09 16:11', 'closed'),
+        ('2026-12-09 23:00', 'closed'),
+    ])
+    def test_a_venue_with_one_session(self, wall, phase):
+        assert session_phase(pd.Timestamp(wall, tz='Australia/Sydney'), 'ASX') == phase
+
+    @pytest.mark.parametrize('calendar', [None, ''])
+    def test_no_calendar_no_answer(self, calendar):
+        assert session_phase(_new_york('2026-12-09 10:00'), calendar) is None
+
+    @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT])
+    def test_an_unreadable_instant_has_no_answer(self, bad):
+        assert session_phase(bad, 'NASDAQ') is None
+
+    def test_an_unreadable_calendar_has_no_answer(self):
+        import trader.data.market_session as ms
+        with mock.patch.object(ms, '_calendar', side_effect=RuntimeError('boom')):
+            assert session_phase(_new_york('2026-12-09 10:00'), 'NASDAQ') is None
+            assert session_phase(_new_york('2026-12-08 21:15'), 'NASDAQ') is None
+
+    def test_an_unreadable_overnight_schedule_does_not_call_the_night_closed(self):
+        import trader.data.market_session as ms
+        with mock.patch.object(ms, 'in_overnight_session', return_value=None):
+            assert session_phase(_new_york('2026-12-08 21:15'), 'NASDAQ') is None
+            assert session_phase(_new_york('2026-12-09 10:00'), 'NASDAQ') == 'regular'
+
+    def test_an_unreadable_regular_session_does_not_guess(self):
+        import trader.data.market_session as ms
+        with mock.patch.object(ms, 'in_regular_session', return_value=None):
+            assert session_phase(_new_york('2026-12-09 10:00'), 'NASDAQ') is None

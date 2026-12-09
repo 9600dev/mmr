@@ -1333,7 +1333,7 @@ class TestMarketHours:
         assert isinstance(rows, list)
         assert len(rows) == len(MMR._MARKET_CALENDARS)
 
-        required_keys = {'exchange', 'region', 'status', 'next_event', 'next_event_time', 'relative'}
+        required_keys = {'exchange', 'region', 'status', 'session', 'next_event', 'next_event_time', 'relative'}
         for row in rows:
             assert isinstance(row, dict)
             assert required_keys.issubset(row.keys()), f"Missing keys: {required_keys - row.keys()}"
@@ -1346,6 +1346,50 @@ class TestMarketHours:
             assert row['status'] in ('OPEN', 'CLOSED')
             assert row['next_event'] in ('opens', 'closes')
 
+    def _rows(self, wall):
+        mmr = _make_mmr_with_mock(_make_mock_rpc())
+        return {row['exchange']: row for row in mmr.market_hours(now=pd.Timestamp(wall, tz='America/New_York'))}
+
+    def test_the_us_overnight_session_is_not_just_closed(self):
+        # Tuesday 21:15 New York, 2026-12-08: the regular session is shut and stocks are trading
+        rows = self._rows('2026-12-08 21:15')
+        for venue in ('NYSE', 'NASDAQ'):
+            assert rows[venue]['status'] == 'CLOSED' and rows[venue]['session'] == 'overnight'
+            assert rows[venue]['next_event'] == 'opens'
+        assert rows['ASX']['status'] == 'OPEN' and rows['ASX']['session'] == 'regular'     # 13:15 Sydney
+
+    @pytest.mark.parametrize(('wall', 'status', 'session'), [
+        ('2026-12-09 05:00', 'CLOSED', 'extended'),
+        ('2026-12-09 10:00', 'OPEN', 'regular'),
+        ('2026-12-09 17:00', 'CLOSED', 'extended'),
+        ('2026-12-09 20:30', 'CLOSED', 'closed'),
+        ('2026-12-12 12:00', 'CLOSED', 'closed'),
+    ])
+    def test_status_is_the_regular_session_and_session_is_the_part_of_the_day(self, wall, status, session):
+        row = self._rows(wall)['NASDAQ']
+        assert (row['status'], row['session']) == (status, session)
+
+    def test_a_venue_whose_extended_hours_are_not_modelled_has_no_session(self):
+        rows = self._rows('2026-12-09 10:00')
+        # 'TSE' in this table is Tokyo; IB's TSE is Toronto, so it is never looked up by name
+        for venue in ('TSE', 'TSX', 'LSE', 'Frankfurt', 'Euronext'):
+            assert rows[venue]['session'] == ''
+
+    def test_a_session_that_cannot_be_read_is_blank_not_an_error(self, monkeypatch):
+        from trader.data import market_session
+
+        def broken(instant, calendar):
+            raise RuntimeError('calendar library fault')
+
+        monkeypatch.setattr(market_session, 'session_phase', broken)
+        assert self._rows('2026-12-09 10:00')['NASDAQ']['session'] == ''
+
+    @pytest.mark.parametrize('bad', [pd.NaT, pd.Timestamp('2026-12-09 10:00')])
+    def test_an_instant_that_is_not_one_is_refused(self, bad):
+        mmr = _make_mmr_with_mock(_make_mock_rpc())
+        with pytest.raises(ValueError, match='timezone-aware'):
+            mmr.market_hours(now=bad)
+
     def test_market_hours_exchanges_present(self):
         mmr = _make_mmr_with_mock(_make_mock_rpc())
         rows = mmr.market_hours()
@@ -1355,6 +1399,86 @@ class TestMarketHours:
         assert 'NASDAQ' in exchange_names
         assert 'ASX' in exchange_names
         assert 'TSE' in exchange_names
+
+
+class TestSnapshotsBySymbol:
+    """One batch for a list of symbols, keyed by the symbol as asked; one bad
+    name never costs the others their quote."""
+
+    def _mmr(self, rows, unresolvable=()):
+        mock_client = _make_mock_rpc()
+        mock_client.rpc.return_value.get_trades.return_value = {}
+        mock_client.rpc.return_value.get_snapshots_batch.return_value = rows
+        mmr = _make_mmr_with_mock(mock_client)
+        ids = {'AAA': 1, 'BBB': 2, 'BRK.B': 3, 'CCC': 4}
+        asked = []
+
+        def resolve(symbol, exchange='', currency=''):
+            asked.append((symbol, exchange, currency))
+            if symbol in unresolvable:
+                raise ValueError(f'{symbol} resolves to several listings')
+            # IB spells a class share its own way: the row comes back as 'BRK B'
+            return FakeContract(conId=ids[symbol], symbol=symbol.replace('.', ' '))
+
+        mmr._resolve_contract = resolve
+        return mmr, mock_client.rpc.return_value, asked
+
+    def test_every_symbol_is_answered_from_one_request(self):
+        mmr, rpc, asked = self._mmr([
+            {'symbol': 'AAA', 'conId': 1, 'bid': 10.0, 'ask': 10.2, 'last': 10.1},
+            {'symbol': 'BBB', 'conId': 2, 'bid': 50.0, 'ask': 50.2, 'last': 50.1},
+        ])
+        got = mmr.snapshots_by_symbol(['AAA', 'BBB'], exchange='SMART', currency='USD')
+        assert got['AAA']['last'] == 10.1 and got['BBB']['bid'] == 50.0
+        assert asked == [('AAA', 'SMART', 'USD'), ('BBB', 'SMART', 'USD')]
+        assert rpc.get_snapshots_batch.call_count == 1
+        contracts, delayed = rpc.get_snapshots_batch.call_args.args
+        assert [c.conId for c in contracts] == [1, 2] and delayed is False
+
+    def test_a_symbol_ib_did_not_answer_for_is_none(self):
+        # the trader service leaves a failed snapshot out of its rows
+        mmr, _, _ = self._mmr([{'symbol': 'BBB', 'conId': 2, 'last': 50.1}])
+        got = mmr.snapshots_by_symbol(['AAA', 'BBB'])
+        assert got['AAA'] is None and got['BBB']['last'] == 50.1
+
+    def test_a_symbol_that_cannot_be_resolved_is_none_and_the_rest_are_still_asked(self):
+        mmr, rpc, _ = self._mmr([{'symbol': 'BBB', 'conId': 2, 'last': 50.1}], unresolvable={'AAA'})
+        got = mmr.snapshots_by_symbol(['AAA', 'BBB'])
+        assert got == {'AAA': None, 'BBB': got['BBB']} and got['BBB']['last'] == 50.1
+        assert [c.conId for c in rpc.get_snapshots_batch.call_args.args[0]] == [2]
+
+    def test_rows_are_matched_by_contract_not_by_spelling(self):
+        mmr, _, _ = self._mmr([{'symbol': 'BRK B', 'conId': 3, 'last': 480.0}])
+        assert mmr.snapshots_by_symbol(['BRK.B'])['BRK.B']['last'] == 480.0
+
+    def test_a_row_for_another_contract_answers_nobody(self):
+        mmr, _, _ = self._mmr([{'symbol': 'AAA', 'conId': 99, 'last': 1.0}, {'symbol': 'AAA', 'last': 2.0},
+                               {'symbol': 'AAA', 'conId': 'n/a', 'last': 3.0}])
+        assert mmr.snapshots_by_symbol(['AAA']) == {'AAA': None}
+
+    def test_nothing_resolvable_asks_ib_nothing(self):
+        mmr, rpc, _ = self._mmr([], unresolvable={'AAA', 'BBB'})
+        assert mmr.snapshots_by_symbol(['AAA', 'BBB']) == {'AAA': None, 'BBB': None}
+        assert rpc.get_snapshots_batch.call_count == 0
+
+    def test_no_symbols_no_request(self):
+        mmr, rpc, _ = self._mmr([])
+        assert mmr.snapshots_by_symbol([]) == {} and rpc.get_snapshots_batch.call_count == 0
+
+    def test_delayed_quotes_are_asked_for_when_wanted(self):
+        mmr, rpc, _ = self._mmr([])
+        mmr.snapshots_by_symbol(['AAA'], delayed=True)
+        assert rpc.get_snapshots_batch.call_args.args[1] is True
+
+    def test_an_empty_reply_prices_nobody(self):
+        mmr, _, _ = self._mmr(None)
+        assert mmr.snapshots_by_symbol(['AAA']) == {'AAA': None}
+
+    def test_a_failed_request_is_the_callers(self):
+        mmr, rpc, _ = self._mmr([])
+        rpc.get_snapshots_batch.side_effect = TimeoutError('get_snapshots_batch timed out')
+        with pytest.raises(TimeoutError):
+            mmr.snapshots_by_symbol(['AAA'])
 
 
 def _stub_proposal_store(mmr, pending=None):

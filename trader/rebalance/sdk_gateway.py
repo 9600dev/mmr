@@ -2,7 +2,7 @@
 
 This is the ONLY module in the package that touches the SDK, and it uses just
 these members: ``connect``/``close``, ``positions`` (IB book, read-only),
-``snapshot`` (prices, read-only), ``_get_portfolio_state`` (NetLiquidation,
+``snapshot`` / ``snapshots_by_symbol`` (prices, read-only), ``_get_portfolio_state`` (NetLiquidation,
 read-only), ``execution_snapshot`` (IB execution receipts + order observations,
 read-only), ``propose`` (creates a PENDING proposal) and the proposal/group
 stores for reads plus group creation. Sleeve fills live in the D13
@@ -112,6 +112,28 @@ class SdkGateway:
         snap = self._mmr.snapshot(ticker, exchange=US_EXCHANGE, currency=US_CURRENCY)
         return price_from_snapshot(snap)
 
+    def price_many(self, tickers: Sequence[str]) -> dict[str, Optional[float]]:
+        """Every ticker's price from batched snapshots (``PRICE_BATCH`` names a
+        request). Asked one at a time, a name with no bid/ask waits out the
+        snapshot path by itself: `status` took twelve minutes on a 60-name
+        sleeve with the venue closed. A batch that fails prices none of its
+        names (None, with the reason logged) and the next batch is still asked.
+        """
+        names = list(tickers)
+        out: dict[str, Optional[float]] = {name: None for name in names}
+        for start in range(0, len(names), PRICE_BATCH):
+            batch = names[start:start + PRICE_BATCH]
+            try:
+                snaps = self._mmr.snapshots_by_symbol(batch, exchange=US_EXCHANGE, currency=US_CURRENCY)
+            except Exception as exc:  # noqa: BLE001 - "cannot price", reported per batch
+                from trader.common.logging_helper import setup_logging
+                setup_logging(module_name='rebalance').warning(
+                    'rebalance: pricing %d names (%s..%s) failed: %s', len(batch), batch[0], batch[-1], exc)
+                continue
+            for name in batch:
+                out[name] = price_from_snapshot(snaps.get(name))
+        return out
+
     # -- Proposer ----------------------------------------------------------
     def ensure_group(self, group: str, description: str) -> None:
         gs = self._mmr._group_store()
@@ -134,6 +156,10 @@ class SdkGateway:
 # proposal would have failed at resolution. Pin every price and proposal to the US listing.
 US_EXCHANGE = 'SMART'
 US_CURRENCY = 'USD'
+# Names per batched snapshot request. Each is a market-data line at IB for a
+# few seconds (the account's limit is about a hundred, and the strategies hold
+# some), and the whole batch has to answer inside one RPC timeout.
+PRICE_BATCH = 30
 
 
 def _num(value: Any) -> float:

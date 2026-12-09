@@ -326,9 +326,16 @@ def _stock_venue_closed(contract: Any, now: dt.datetime) -> bool:
             venue = route
         else:
             venue = route
-        if market_session.calendar_name_for(venue) is None:
+        calendar = market_session.calendar_name_for(venue)
+        if calendar is None:
             return False
-        return not market_session.in_session(now, venue, '', 'STK')
+        if market_session.in_session(now, venue, '', 'STK'):
+            return False
+        # US stocks also trade 21:00-03:55 New York since 23x5, and quote then
+        # (`orders` showed no quote for a working order at 21:16 while
+        # `snapshot` had one). Closed only when that session is known to be
+        # shut too.
+        return market_session.in_overnight_session(now, calendar) is False
     except Exception as ex:
         logger.debug('venue session unknown for %s: %s', getattr(contract, 'symbol', '?'), ex)
         return False
@@ -2390,6 +2397,9 @@ class MMR:
             'action': p.action,
             'quantity': p.quantity,
             'amount': p.amount,
+            # `currency` is the instrument's. An amount is a notional in the
+            # ACCOUNT's base currency, sized through its FX rate (audit B5.13).
+            'amount_currency': 'account base currency',
             'currency': getattr(p, 'currency', None),
             'sec_type': p.sec_type,
             'order_type': p.execution.order_type,
@@ -2453,6 +2463,7 @@ class MMR:
             'action': p.action,
             'quantity': p.quantity,
             'amount': p.amount,
+            'amount_currency': 'account base currency',
             'sec_type': p.sec_type,
             'exchange': getattr(p, 'exchange', None),
             'currency': getattr(p, 'currency', None),
@@ -3365,6 +3376,41 @@ class MMR:
             self._rpc.rpc(return_type=list[dict]).get_snapshots_batch(contracts, delayed)
         ) or []
         return self._strip_own_quotes([normalize_ib_quote(dict(r)) for r in rows])
+
+    def snapshots_by_symbol(self, symbols: list[str], exchange: str = '',
+                            currency: str = '', delayed: bool = False) -> Dict[str, Optional[dict]]:
+        """IB snapshots for many symbols in ONE batch, keyed by the symbol as
+        asked. A symbol that cannot be resolved, or that IB does not answer
+        for, maps to None - one bad name never costs the others their quote
+        (``snapshot_batch`` raises for the whole list, and leaves a failed
+        symbol out of rows that carry IB's spelling, not the caller's).
+
+        This is what a caller pricing a list wants: asked one at a time, each
+        symbol with no bid/ask (a closed venue) waits out the snapshot path's
+        partial wait by itself - twelve minutes for a 60-name sleeve.
+        """
+        resolved: list = []
+        out: Dict[str, Optional[dict]] = {}
+        for sym in symbols:
+            out[sym] = None
+            try:
+                resolved.append((sym, self._resolve_contract(sym, exchange=exchange, currency=currency)))
+            except Exception as ex:
+                logger.warning('snapshot: %s could not be resolved: %s', sym, ex)
+        if not resolved:
+            return out
+        rows = consume(
+            self._rpc.rpc(return_type=list[dict]).get_snapshots_batch([c for _, c in resolved], delayed)
+        ) or []
+        by_conid: Dict[int, dict] = {}
+        for row in self._strip_own_quotes([normalize_ib_quote(dict(r)) for r in rows]):
+            try:
+                by_conid[int(row.get('conId') or 0)] = row
+            except (TypeError, ValueError):
+                continue
+        for sym, contract in resolved:
+            out[sym] = by_conid.get(int(getattr(contract, 'conId', 0) or 0)) if getattr(contract, 'conId', 0) else None
+        return out
 
     def depth(self, symbol: Union[str, int], num_rows: int = 5,
               exchange: str = '', currency: str = '',
@@ -5614,11 +5660,28 @@ class MMR:
         ('XPAR',  'Euronext',   'France'),
     ]
 
-    def market_hours(self) -> List[Dict]:
-        """Return open/close status for major exchanges. No RPC needed."""
-        import exchange_calendars as xcals
+    # Display name -> the calendar `market_session` knows it by. Only venues
+    # whose extended hours it models: the display names are not IB codes
+    # ('TSE' here is Tokyo; IB's TSE is Toronto), so nothing is looked up by
+    # name.
+    _MARKET_SESSION_CALENDARS = {'NYSE': 'NYSE', 'NASDAQ': 'NASDAQ', 'ASX': 'ASX', 'HKEX': 'HKEX'}
 
-        now = pd.Timestamp.now(tz='UTC')
+    def market_hours(self, now: Optional[Any] = None) -> List[Dict]:
+        """Return open/close status for major exchanges. No RPC needed.
+
+        ``status`` is the REGULAR session (what `verify`'s tick-flow check
+        keys on). ``session`` says which part of the day it is where that is
+        modelled - ``regular``, ``extended`` (pre/post-market), ``overnight``
+        (US stocks trade 21:00-03:55 New York since 2026-12-06, limit orders
+        only) or ``closed`` - and is '' where it is not.
+        """
+        import exchange_calendars as xcals
+        from trader.data import market_session
+
+        asked = pd.Timestamp.now(tz='UTC') if now is None else pd.Timestamp(now)
+        if not isinstance(asked, pd.Timestamp) or asked.tz is None:     # NaT, or an instant with no zone
+            raise ValueError('market_hours needs a timezone-aware instant')
+        now = asked.tz_convert('UTC')
         today = pd.Timestamp(now.date())  # tz-naive date for session lookups
         results = []
 
@@ -5658,10 +5721,16 @@ class MMR:
             else:
                 relative = ''
 
+            try:
+                phase = market_session.session_phase(now, self._MARKET_SESSION_CALENDARS.get(name)) or ''
+            except Exception:
+                phase = ''
+
             results.append({
                 'exchange': name,
                 'region': region,
                 'status': status,
+                'session': phase,
                 'next_event': next_event,
                 'next_event_time': str(next_event_time)[:19] if next_event_time else '',
                 'relative': relative,

@@ -153,6 +153,12 @@ class Pricer(Protocol):
         """A finite positive price for ``ticker`` or None when it cannot be priced."""
         ...
 
+    def price_many(self, tickers: Sequence[str]) -> Mapping[str, Optional[float]]:
+        """The same answer for a list, in as few requests as the source
+        allows. A name that cannot be priced maps to None or is left out;
+        raising means none of the list could be priced."""
+        ...
+
 
 class FillsJournal(Protocol):
     def sleeve_holdings(self, sleeve: str) -> Mapping[str, float]:

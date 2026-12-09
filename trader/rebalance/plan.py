@@ -330,8 +330,26 @@ def _priced(value: Optional[float]) -> bool:
 # ---------------------------------------------------------------------------
 
 def fetch_prices(pricer: Pricer, tickers: Iterable[str]) -> dict[str, Optional[float]]:
+    """A price or None for every ticker, asked for as ONE list
+    (``Pricer.price_many``). One at a time, a 60-name sleeve took twelve
+    minutes when the venue was closed and no quote was coming. A list answer
+    that fails prices nothing: it is not retried name by name, which is the
+    slow path it replaces."""
+    names = sorted(set(tickers))
+    try:
+        answered = pricer.price_many(names)
+    except Exception as exc:  # noqa: BLE001 - an exception is "cannot price", for every name asked
+        _log().warning('rebalance: pricing %d names failed: %s', len(names), exc)
+        return {name: None for name in names}
+    return {name: answered.get(name) for name in names}
+
+
+def price_each(pricer: Pricer, tickers: Iterable[str]) -> dict[str, Optional[float]]:
+    """``price_many`` for a pricer whose source answers one name at a time
+    (a local table of closes): each name asked once, a failure is that name's
+    alone."""
     out: dict[str, Optional[float]] = {}
-    for t in sorted(set(tickers)):
+    for t in tickers:
         try:
             out[t] = pricer.price(t)
         except Exception as exc:  # noqa: BLE001 - an exception is "cannot price", reported per ticker

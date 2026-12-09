@@ -485,6 +485,21 @@ def _decimate_equity_curve_json(ec) -> str:
     ])
 
 
+# What an amount is denominated in, said wherever one is asked for or shown
+# (audit B5.13): a 5,000 "dollar" amount for an ASX name on a CAD account is
+# 5,000 CAD of it, sized through the account's FX rate - not A$5,000 and not
+# US$5,000.
+AMOUNT_CURRENCY = 'account base currency'
+_AMOUNT_HELP = ("Amount in the ACCOUNT's base currency (the one `mmr session` reports as base_currency), "
+                "not the instrument's; converted at the account's FX rate. Auto-calculates quantity")
+
+
+def _amount_text(amount) -> str:
+    """An amount as shown to a person: never a bare '$', which reads as US dollars or as the
+    instrument's currency and is neither."""
+    return f'{amount:,.0f} (base ccy)'
+
+
 def build_parser() -> argparse.ArgumentParser:
     fmt = argparse.RawDescriptionHelpFormatter
     parser = argparse.ArgumentParser(prog='mmr', description='MMR Trading CLI')
@@ -592,7 +607,7 @@ def build_parser() -> argparse.ArgumentParser:
     buy_p.add_argument('--market', action='store_true', default=False, help='Market order')
     buy_p.add_argument('--limit', type=float, default=None, help='Limit price')
     buy_p.add_argument('--quantity', type=float, default=None, help='Number of shares')
-    buy_p.add_argument('--amount', type=float, default=None, help='Dollar amount (auto-calculates quantity)')
+    buy_p.add_argument('--amount', type=float, default=None, help=_AMOUNT_HELP)
     buy_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
     buy_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     buy_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
@@ -611,7 +626,7 @@ def build_parser() -> argparse.ArgumentParser:
     sell_p.add_argument('--market', action='store_true', default=False, help='Market order')
     sell_p.add_argument('--limit', type=float, default=None, help='Limit price')
     sell_p.add_argument('--quantity', type=float, default=None, help='Number of shares')
-    sell_p.add_argument('--amount', type=float, default=None, help='Dollar amount (auto-calculates quantity)')
+    sell_p.add_argument('--amount', type=float, default=None, help=_AMOUNT_HELP)
     sell_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
     sell_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     sell_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
@@ -1492,7 +1507,7 @@ def build_parser() -> argparse.ArgumentParser:
     propose_p.add_argument('symbol', help='Symbol to trade')
     propose_p.add_argument('action', choices=['BUY', 'SELL'], help='BUY or SELL')
     propose_p.add_argument('--quantity', '-q', type=float, default=None, help='Number of shares')
-    propose_p.add_argument('--amount', '-a', type=float, default=None, help='Dollar amount (auto-calculates quantity)')
+    propose_p.add_argument('--amount', '-a', type=float, default=None, help=_AMOUNT_HELP)
     propose_p.add_argument('--market', action='store_true', default=False, help='Market order (default)')
     propose_p.add_argument('--limit', type=float, default=None, help='Limit price')
     propose_p.add_argument('--bracket', nargs=2, type=float, metavar=('TP', 'SL'),
@@ -2759,6 +2774,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 table.add_column('Exchange', no_wrap=True)
                 table.add_column('Region', no_wrap=True)
                 table.add_column('Status', no_wrap=True)
+                table.add_column('Session', no_wrap=True)
                 table.add_column('Next Event', no_wrap=True)
                 table.add_column('Time (UTC)', no_wrap=True)
                 table.add_column('Relative', no_wrap=True)
@@ -2767,10 +2783,13 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                                   if r['status'] == 'OPEN'
                                   else f'[red]{r["status"]}[/red]')
                     table.add_row(
-                        r['exchange'], r['region'], status_str,
+                        r['exchange'], r['region'], status_str, _market_session_label(r.get('session', '')),
                         r['next_event'], r['next_event_time'], r['relative'],
                     )
                 console.print(table)
+                if any(r.get('session') == 'overnight' for r in rows):
+                    console.print('[dim]Status is the regular session. Overnight (21:00-03:55 New York): '
+                                  'limit orders only; market orders and stops wait for 09:30.[/dim]')
 
         elif cmd == 'logs':
             _handle_logs(args)
@@ -3102,6 +3121,8 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
             'symbol': args.symbol,
             'action': args.action,
             'amount': detail.get('amount') if detail else args.amount,
+            # `currency` is the INSTRUMENT's; an amount is in the account's.
+            'amount_currency': AMOUNT_CURRENCY,
             'quantity': detail.get('quantity') if detail else args.quantity,
             'currency': (detail.get('currency') if detail else None) or getattr(args, 'currency', None),
             'confidence': args.confidence,
@@ -3120,7 +3141,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
     if args.quantity:
         summary += f' x{args.quantity}'
     elif args.amount:
-        summary += f' ${args.amount}'
+        summary += f' {_amount_text(args.amount)}'
     summary += f' ({order_type}'
     if args.limit:
         summary += f' @{args.limit}'
@@ -3298,7 +3319,7 @@ def _handle_proposals(mmr: MMR, args: argparse.Namespace):
         if p.quantity is not None and p.quantity == p.quantity:
             size = f'{p.quantity:g} shares'
         elif p.amount is not None and p.amount == p.amount:
-            size = f'${p.amount:,.0f}'
+            size = _amount_text(p.amount)
         else:
             size = '?'
 
@@ -8125,6 +8146,13 @@ def _bt_result_count_fields(result) -> Dict[str, int]:
         'quantity': t.quantity, 'price': t.price, 'commission': t.commission,
     } for t in (result.trades or [])])
     return {'n_fills': counts.n_fills, 'n_exits': counts.n_exits, 'n_lots': counts.n_lots}
+
+
+def _market_session_label(phase: str) -> str:
+    """The `market-hours` Session column: what is trading besides the regular
+    session, which the Status column already states."""
+    return {'regular': 'regular', 'extended': '[yellow]pre/post-market[/yellow]',
+            'overnight': '[yellow]overnight[/yellow]', 'closed': 'closed'}.get(phase, '')
 
 
 def _bt_session_bar_fields(result) -> Dict[str, int]:

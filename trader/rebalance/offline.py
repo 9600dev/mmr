@@ -74,6 +74,10 @@ class OfflineEmptySleeve:
     def price(self, ticker: str) -> Optional[float]:
         return self._load_closes().get(str(ticker).upper())
 
+    def price_many(self, tickers: Sequence[str]) -> dict[str, Optional[float]]:
+        closes = self._load_closes()
+        return {ticker: closes.get(str(ticker).upper()) for ticker in tickers}
+
     def n_priced(self) -> int:
         return len(self._load_closes())
 

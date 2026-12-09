@@ -154,6 +154,10 @@ class FakeGateway:
         self.calls.append(('price', {'ticker': ticker}))
         return self.prices.get(ticker)
 
+    def price_many(self, tickers: Sequence[str]) -> Mapping[str, Optional[float]]:
+        from trader.rebalance.plan import price_each
+        return price_each(self, tickers)
+
     def sleeve_holdings(self, sleeve: str) -> Mapping[str, float]:
         self.calls.append(('sleeve_holdings', {'sleeve': sleeve}))
         return {t: q for t, q in self.journal.get(sleeve, {}).items() if q != 0}

@@ -87,5 +87,7 @@ def test_ports_cannot_express_a_trading_action():
     for proto in (ports.FillsJournal,):
         methods |= {m for m in vars(proto) if not m.startswith('_')}
     # Reads, one PENDING-proposal write, one write to the journal the package owns (D13). No trade.
+    # (`price_many`, 2026-12-09: `price` for a list in one request - a read. One at a time, `status`
+    # took twelve minutes on a 60-name sleeve with the venue closed.)
     assert methods == {'proposals_in_group', 'stock_positions', 'account_net_liquidation', 'execution_evidence',
-                       'price', 'sleeve_holdings', 'record_fills', 'ensure_group', 'propose'}
+                       'price', 'price_many', 'sleeve_holdings', 'record_fills', 'ensure_group', 'propose'}
