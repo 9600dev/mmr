@@ -436,7 +436,7 @@ e2b2fd1 (VwapReclaim on_prices). These are the residual robustness items.
   - `bar_age_s` is deliberately NOT updated for a suppressed bar, so it keeps
     reporting the true last dispatched bar.
 
-## Cluster H — US 23x5 trading (overnight session), open since 2026-12-06
+## Cluster H — US 23x5 trading (overnight session), since 2026-12-06
 
 US equities trade 23 hours a day, 5 days a week since Sunday 2026-12-06 21:00 ET
 (Nasdaq, NYSE Arca, Cboe EDGX, MEMX, 24X; NYSE itself did not extend — NYSE-listed
@@ -449,83 +449,87 @@ means 21:00–20:00 (T+1), the dedicated `OVERNIGHT` venue is retired (SMART
 provides overnight liquidity), and a new EARLY session (20:00–21:00) has its own
 time in force and `Order.includeEarly`.
 
-MMR runs ib_async 3.1 on Gateway 10.53.1b since 2026-12-08 (CLAUDE.md, "ib_async
-3 port"), which is what 23x5 needs from the libraries. **Nothing below is done:**
-these are behaviours of MMR's own order and data paths that changed meaning when
-the overnight session opened, whatever library version is used. The two HIGH
-items need a policy decision, not just code.
+**Measured on the paper gateway (10.53.1b, ib_async 3.1), 2026-12-08 21:15 ET** —
+these replace what the list below used to assume from reading the code:
 
-**HIGH: need a policy decision**
+| Order, with the outside-RTH attribute | What IB did |
+|---|---|
+| LIMIT, marketable | **filled at once** (before 23x5 it rested until 04:00) |
+| MARKET | **held**: "will not be placed at the exchange until 2026-12-09 09:30:00 US/Eastern" (399); the attribute is ignored (2109) |
+| STOP, placed THROUGH the market | **did not trigger**; the attribute is ignored (2109). A stop is regular-session only |
+| quotes | present, thin and jumpy: F 11.77 / 11.80, a minute later 11.68 / 12.55; PFE 28.58 / 29.30 |
+| cumulative volume | restarts with the new trading day (PFE 4,360 at 21:14) |
+| IB 1-minute history (`useRTH=False`) | now includes the overnight bars |
 
-- **H1. Protective stops are live overnight.**
-  - GTC `STP` legs and protective stops are sent with `outsideRth=True`
-    (`auto_executor.py:3670`, `trading_runtime.py:3582-3672, 3872-3905`).
-  - The ORB roster holds positions overnight (`EOD_FLATTEN=False`).
-  - A triggered stop is a market order in a limit-only session, against a thin
-    book with restricted erroneous-trade relief.
-  - Options: `STP LMT` with a collar inside the ±20% band, or no
-    auto-protection outside RTH plus a 04:00 monitor-and-exit. Test IB's actual
-    STP behaviour on paper first.
-- **H2. Limit orders now fill overnight.**
-  - `outsideRth=True` LIMIT orders (`executioner.py:910-917`,
-    `trading_runtime.py:3276-3281, 3557-3568, 3896-3905`) that used to wait
-    for 04:00 now execute immediately against overnight spreads.
-  - There is no ±20% band or fat-finger check.
-  - Options: make overnight an explicit opt-in, and add a band check.
+**Done (2026-12-09, commit `0b50f49`)**
 
-**MED**
+- **H1. "Protective stops are live overnight" — they are not, and never were.**
+  IB ignores the outside-RTH attribute for STP and TRAIL orders, so a
+  protective stop sleeps from 16:00 to 09:30 exactly as it did before 23x5.
+  Nothing to change in the order path. What it means is unchanged too: a
+  position held overnight has no broker-side protection until the open, and
+  the stop then triggers into the open like any gap. An STP LMT with a collar
+  WOULD be live overnight; whether a thin, jumpy overnight book is a better
+  place for a disaster stop to trigger than the next open is a strategy
+  decision nobody has asked for, and nothing is armed.
+- **H2. Limit orders fill overnight — an OPENING one now has to ask.**
+  `market_session.overnight_open_refusal`: an opening LIMIT with the attribute,
+  placed while the US regular and extended sessions are closed, is refused
+  unless it opts in (`ExecutionSpec.allow_overnight`, `--overnight`) or drops
+  the attribute (`--no-outside-rth`). Exits are never refused. A resting GTC
+  limit placed in the day still trades at its own price overnight: the hazard
+  was a marketable limit priced off an overnight quote, and that is at
+  placement. No price band was added.
+- **M1. Market orders.** The comment that said the attribute makes `mmr close`
+  immediate out of hours was wrong and is corrected; `close` and `buy` / `sell
+  --market` sent outside the regular session answer with a note saying IB holds
+  the order until the open and that a limit order can trade before it. Nothing
+  is converted automatically: a marketable limit into a 7%-wide book is not
+  something to do on the operator's behalf.
+- **M2. Fill trade date.** `rebalance.fills.trade_date_of` rolls at 20:00 ET
+  (weekends to Monday).
 
-- **M1. Market orders.** `outsideRth=True` MARKET orders do not execute
-  overnight (limit-only), but `executioner.py:889-908` comments otherwise.
-  Convert out-of-RTH emergency exits to marketable limits.
-- **M2. Fill trade date.** `rebalance/fills.py:65-69` derives a fill's trade
-  date from the ET calendar date. Fills at 21:00–24:00 belong to the next day.
-- **M3. Data gaps.** Overnight 1-min bars can leave permanent holes:
-  `data_access.missing()` groups by calendar date, the 23:00 ET refresh runs
-  mid-session, and Sunday evening is never fetched. Either strip non-04:00–20:00
-  bars at write, or key by trade date with `NASDAQ_23_5`.
-- **M4. Backtests vs live.** VWAP and rolling indicators in backtests see
-  overnight bars that live filters out (`vwap_reversion.py`,
-  `vwap_reclaim.py`, ORB `rolling(20)`). Apply the same session filter in the
-  backtester.
-- **M5. Massive daily bars.** These may include overnight trades and change
-  after storage. Verify the vendor's definition.
-- **M6. Risk-gate day boundary.** The daily budget resets at `date.today()` in
-  the container, which is **America/Vancouver** midnight = 03:00 ET, in the
-  middle of the overnight session (`risk_gate.py:445`,
-  `event_store.py:278`). It should reset at the 20:00 ET trade-date boundary.
+**Decided against**
 
-**LOW**
+- **M6. Risk-gate day boundary.** The daily budgets reset at the container's
+  local midnight (America/Vancouver = 03:00 ET). The proposal was 20:00 ET, the
+  US trade-date roll — which is 12:00 in Sydney, the middle of the ASX session
+  this account also trades. 03:00 ET is after the ASX close and before the US
+  pre-market, in a US session opens now have to ask for. Left where it is; the
+  caps it governs are off by default. If the container's zone ever changes, so
+  does this boundary: it is an accident that happens to be right.
 
+**Open**
+
+- **M3. Data gaps / M4. Backtests vs live.** IB's 1-minute history now returns
+  overnight bars and the store has them for the series primed from IB since
+  2026-12-07 (PLTR 370 of 1,330 bars on 2026-12-07; GOOGL and F 235–240 on
+  2026-12-08); the TwelveData-refreshed series had none on the days checked. The
+  live gate (`market_session.in_session`) dispatches only 04:00–20:00, so a
+  strategy's frame has overnight bars in its HISTORY half and none in its live
+  half, and a backtest over December sees bars the live path never will. VWAP
+  anchored at "the day's first bar" and rolling windows are the affected
+  shapes. `data_access.missing()` and `_incomplete_sessions` still think the
+  day ends at the extended close. Either strip non-04:00–20:00 bars where
+  strategies and backtests READ, or widen the live gate; not both by accident.
+- **M5. Vendor daily bars.** Whether TwelveData / Massive daily bars now
+  include overnight trades, and change after storage, has not been checked.
 - **L1.** `market-hours`, `mmr orders` quote skipping and the preflight
-  `tick_flow` all treat US stocks as closed 20:00–04:00.
+  `tick_flow` treat US stocks as closed 20:00–04:00 (`orders` showed no quote
+  for a working order at 21:16 while `snapshot` had one).
   `tests/test_orders_closed_venue.py` asserts Monday 21:00 ET is closed;
   change that expectation deliberately.
 - **L2.** Pulse metrics (`oos_bars`, `bar_age_s`) are noisy overnight.
 - **L3.** `db_backup` (22:17 Vancouver), `data_refresh_us` (23:00 ET) and
-  `sleeve_upkeep` (23:30 ET) now run during live trading. Consider the
-  20:05–20:55 ET pause.
+  `sleeve_upkeep` (23:30 ET) run during the overnight session.
 - **L4–L6.** Calendar-date "venue day" logic, bars-per-year counting Sunday
   evenings, and a migration trap if `market_session` switches to
   `NASDAQ_23_5` (its `overnight` column and 03:55 close).
+- The EARLY session (20:00–21:00, `Order.includeEarly`) is not used.
 
-**Fine as is:**
-
-- no `OVERNIGHT` routing anywhere;
-- auto-executor opens are refused outside RTH;
-- strategy entries are RTH-gated;
-- `market_session` still dispatches only 04:00–20:00 bars, so strategies see
-  no overnight bars live;
-- IB daily history uses `useRTH=True`;
-- rebalance orders are RTH-only.
-
-**Still to confirm with IBKR or on paper:**
-
-- STP / TRAIL behaviour overnight on SMART;
-- whether MKT orders are rejected or held overnight;
-- the trade date on IB executions;
-- when IB resets cumulative volume;
-- whether TwelveData / Massive now include overnight bars.
+**Fine as is:** no `OVERNIGHT` routing anywhere; auto-executor opens are refused
+outside the regular session; strategy entries are RTH-gated; IB daily history
+uses `useRTH=True`; rebalance orders are RTH-only.
 
 ## Recommended sequence
 
