@@ -1,0 +1,413 @@
+"""What the server-coordinated resize sends, through the real RPC handler.
+
+``Trader.resize_position`` is an RPC. It mints its order EXIT-CLASS from its
+own arithmetic - no risk gate, no trading filter, no approval, no approver
+tier - so the few lines that decide what it may send are the only thing
+between a caller's ``target_quantity`` and an ungated order:
+
+    resize(held +100, target -50)   without them:  SELL 150   (a short, ungated)
+    resize(held +100, target 150)   without them:  SELL  50   (a "grow" that sells)
+    resize(held +100, target  60)   reading another account's 1,000 shares
+                                    as its own:    SELL 1,040
+
+Before this file the suite called ``resize_position`` four times: three
+positions with a protective stop (deferred) and one long trimmed from 100 to
+60. The refusals, a short, a target equal to the position and a row of another
+account were executed by no test.
+
+Everything here runs the real ``TraderServiceApi`` -> ``Trader`` (durable
+intent journal) -> chokepoint -> fake broker. The fake's position records
+always include a large position of ANOTHER account in the same instrument,
+and the account is CAD-based with a four-price quote, so nothing here is a
+unit fixture. The expected answers are written out in the tests, never
+computed by the code under test.
+"""
+
+import asyncio
+import math
+import tempfile
+from decimal import Decimal
+from unittest.mock import AsyncMock
+
+import pytest
+from hypothesis import HealthCheck, event, example, given, settings, strategies as st
+from ib_async import Order, OrderStatus, Position, Stock, Trade
+
+from gate_money_fixtures import (
+    OTHER_ACCOUNT, close_trader, money_trader, second_stock, sent, stock, submissions,
+)
+from trader.data.event_store import EventType
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.risk_gate import RiskLimits
+
+NAN = float('nan')
+INF = float('inf')
+
+
+@pytest.fixture
+def resize_on(tmp_path):
+    """``resize(held, target)`` on a fresh server; returns (result, trader)."""
+    made = []
+
+    async def run(held, target, *, contract=None, prepare=None, intent='resize-under-test'):
+        trader = money_trader(tmp_path / f'case{len(made)}', positions=[(stock(), held)])
+        made.append(trader)
+        if prepare is not None:
+            await prepare(trader)
+        before = len(trader.placed)
+        result = await TraderServiceApi(trader).resize_position(
+            stock() if contract is None else contract, target, client_intent_id=intent)
+        trader.new_orders = trader.placed[before:]
+        return result, trader
+
+    yield run
+    for trader in made:
+        close_trader(trader)
+
+
+def _new(trader):
+    return [(t.order.action, float(t.order.totalQuantity), t.order.orderType)
+            for t in trader.new_orders]
+
+
+# ---------------------------------------------------------------------------
+# What a resize sends
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target', 'order'), [
+    (100, 60, ('SELL', 40.0, 'MKT')),          # the one case the suite had
+    (100, 1, ('SELL', 99.0, 'MKT')),
+    (100, 0, ('SELL', 100.0, 'MKT')),          # down to flat is a reduction
+    (-100, -60, ('BUY', 40.0, 'MKT')),         # a short is trimmed by BUYING
+    (-100, -1, ('BUY', 99.0, 'MKT')),
+    (-100, 0, ('BUY', 100.0, 'MKT')),
+    (7, 2.5, ('SELL', 4.5, 'MKT')),
+    (-7, -2.5, ('BUY', 4.5, 'MKT')),
+])
+async def test_a_smaller_target_on_the_same_side_is_trimmed_with_one_market_order(
+        resize_on, held, target, order):
+    result, trader = await resize_on(held, target)
+    assert result.is_success(), result.error
+    assert _new(trader) == [order]
+    trim, = trader.new_orders
+    assert result.obj == {'status': 'SUBMITTED', 'order_ids': [trim.order.orderId],
+                          'target_quantity': target, 'protection': 'NO_EXISTING_PROTECTION'}
+    # the pinned account, a plain order, and the position after it is the target
+    assert trim.order.account == trader.ib_account
+    assert not trim.order.ocaGroup and not trim.order.parentId
+    signed = -order[1] if order[0] == 'SELL' else order[1]
+    assert held + signed == target
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'target'), [
+    (100, 150),        # grow a long
+    (100, 100.5),      # grow it by half a share
+    (100, -50),        # through zero
+    (100, -100),       # to the mirror position
+    (100, -0.5),
+    (-100, -150),      # grow a short
+    (-100, 50),        # through zero from the short side
+    (-100, 100),
+    (0, 5),            # open from flat
+    (0, -5),
+    (100, 1e12),
+    (100, -1e12),      # the skeptics' SELL 1,000,000,000,100
+])
+async def test_a_target_that_grows_or_crosses_zero_is_deferred_and_sends_nothing(
+        resize_on, held, target):
+    result, trader = await resize_on(held, target)
+    assert not result.is_success()
+    assert result.error == ('DEFERRED: coordinated resize supports reductions; '
+                            'use a reviewed proposal to grow')
+    assert trader.placed == []
+    assert submissions(trader) == []
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, -100, 0, 2.5])
+async def test_a_target_equal_to_the_position_is_unchanged_and_sends_nothing(resize_on, held):
+    result, trader = await resize_on(held, held)
+    assert result.is_success(), result.error
+    assert result.obj == {'status': 'UNCHANGED', 'order_ids': []}
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', [NAN, INF, -INF])
+async def test_a_target_that_is_not_a_number_is_refused_before_the_broker_is_asked(
+        resize_on, target):
+    result, trader = await resize_on(100, target)
+    assert not result.is_success()
+    assert result.error == 'resize requires finite target and exact conId'
+    assert trader.placed == []
+    # Refused on its own terms: the open-orders and positions requests (which
+    # run under the account-wide order lock) were never made.
+    assert trader.client.ib.reqOpenOrdersAsync.await_count == 0
+    assert trader.client.ib.reqPositionsAsync.await_count == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('target', [50, 0, 100])
+async def test_a_contract_without_an_exact_conid_is_refused_before_the_broker_is_asked(
+        resize_on, target):
+    nameless = Stock('AUDIT', 'SMART', 'USD')          # conId 0: "whatever AUDIT is"
+    result, trader = await resize_on(100, target, contract=nameless)
+    assert not result.is_success()
+    assert result.error == 'resize requires finite target and exact conId'
+    assert trader.placed == []
+    assert trader.client.ib.reqPositionsAsync.await_count == 0
+
+
+# ---------------------------------------------------------------------------
+# Which position is being resized
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_only_the_pinned_accounts_shares_are_resized(resize_on):
+    """The broker read behind a resize returns every account's rows. The other
+    account holds 5,000,000 of the same instrument: counted in, the trim to 60
+    would be SELL 5,000,040 against a 100-share holding."""
+    result, trader = await resize_on(100, 60)
+    assert [(p.account, float(p.position)) for p in trader.rows
+            if p.contract.conId == 100] == [(trader.ib_account, 100.0), (OTHER_ACCOUNT, 5_000_000.0)]
+    assert result.is_success(), result.error
+    assert _new(trader) == [('SELL', 40.0, 'MKT')]
+
+
+@pytest.mark.asyncio
+async def test_a_position_only_another_account_holds_is_not_ours_to_resize(resize_on):
+    """Flat in the pinned account, 5,000,000 in another: a target of 60 is a
+    grow from zero, not a trim of someone else's shares."""
+    result, trader = await resize_on(0, 60)
+    assert not result.is_success() and result.error.startswith('DEFERRED')
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+async def test_rows_of_one_instrument_are_summed_and_other_instruments_ignored(resize_on):
+    async def two_lots_and_a_bystander(trader):
+        trader.rows.append(Position(trader.ib_account, stock(), 20.0, 11.0))         # second lot
+        trader.rows.append(Position(trader.ib_account, second_stock(), 900.0, 3.0))  # another name
+
+    result, trader = await resize_on(100, 90, prepare=two_lots_and_a_bystander)
+    assert result.is_success(), result.error
+    assert _new(trader) == [('SELL', 30.0, 'MKT')]                # 100 + 20 held, down to 90
+    assert trader.new_orders[0].contract.conId == 100
+
+
+@pytest.mark.asyncio
+async def test_a_broker_position_delivered_as_a_decimal_is_read_as_a_number(resize_on):
+    """ib_async 3 delivers ``Position.position`` as a Decimal."""
+    async def as_delivered(trader):
+        trader.rows[0] = Position(trader.ib_account, stock(), Decimal('100'), Decimal('10'))
+
+    result, trader = await resize_on(100, 60, prepare=as_delivered)
+    assert result.is_success(), result.error
+    assert _new(trader) == [('SELL', 40.0, 'MKT')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reported', [NAN, INF, -INF])
+async def test_a_position_the_broker_reports_as_not_a_number_is_deferred(resize_on, reported):
+    async def unbelievable(trader):
+        trader.rows[0] = Position(trader.ib_account, stock(), reported, 10.0)
+
+    result, trader = await resize_on(100, 60, prepare=unbelievable)
+    assert not result.is_success()
+    assert result.error == 'DEFERRED: broker position is not finite'
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('request_name', ['reqOpenOrdersAsync', 'reqPositionsAsync'])
+async def test_broker_state_that_cannot_be_read_defers_the_resize(resize_on, request_name):
+    async def unreadable(trader):
+        setattr(trader.client.ib, request_name,
+                AsyncMock(side_effect=ConnectionError('socket closed')))
+
+    result, trader = await resize_on(100, 60, prepare=unreadable)
+    assert not result.is_success()
+    assert result.error == 'DEFERRED: complete broker state unavailable: socket closed'
+    assert trader.placed == []
+
+
+# ---------------------------------------------------------------------------
+# Working orders beside the position
+# ---------------------------------------------------------------------------
+
+def _working(trader, contract, action, quantity, account=None, status='Submitted', order_id=900):
+    order = Order(orderId=order_id, clientId=7, action=action, totalQuantity=quantity,
+                  orderType='STP', auxPrice=8.0, account=account or trader.ib_account, tif='GTC')
+    trade = Trade(contract, order, OrderStatus(orderId=order_id, status=status,
+                                               filled=Decimal(0), remaining=Decimal(quantity)))
+    trader.placed.append(trade)
+    return trade
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'side', 'target'), [(100, 'SELL', 60), (-100, 'BUY', -60)])
+async def test_working_exits_on_the_reducing_side_defer_the_resize_untouched(
+        resize_on, held, side, target):
+    async def two_stops(trader):
+        _working(trader, stock(), side, 50, order_id=901)
+        _working(trader, stock(), side, 50, order_id=902)
+
+    result, trader = await resize_on(held, target, prepare=two_stops)
+    assert not result.is_success()
+    assert result.error.startswith(f'DEFERRED: 2 working {side} order(s) protect this position')
+    assert trader.new_orders == []
+    trader.client.ib.cancelOrder.assert_not_called()
+    assert [t.orderStatus.status for t in trader.placed] == ['Submitted', 'Submitted']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('bystander', [
+    dict(action='BUY'),                              # the other side: an add, not an exit
+    dict(action='SELL', account=OTHER_ACCOUNT),      # another account's stop
+    dict(action='SELL', contract='other'),           # a stop on another instrument
+    dict(action='SELL', status='Cancelled'),         # no longer working
+    dict(action='SELL', status='Filled'),
+])
+async def test_orders_that_do_not_protect_this_position_do_not_defer_its_trim(resize_on, bystander):
+    async def one_bystander(trader):
+        contract = second_stock() if bystander.get('contract') == 'other' else stock()
+        _working(trader, contract, bystander['action'], 100,
+                 account=bystander.get('account'), status=bystander.get('status', 'Submitted'))
+        # The answer to the open-orders request, whatever its status: an order
+        # that ended a moment ago can still be in it.
+        trader.client.ib.reqOpenOrdersAsync = AsyncMock(return_value=list(trader.placed))
+
+    result, trader = await resize_on(100, 60, prepare=one_bystander)
+    assert result.is_success(), result.error
+    assert _new(trader) == [('SELL', 40.0, 'MKT')]
+    trader.client.ib.cancelOrder.assert_not_called()
+
+
+# ---------------------------------------------------------------------------
+# The trim is an exit: nothing that gates an opening may refuse it
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_a_trim_is_recorded_as_an_exit_and_is_not_subject_to_the_gates(tmp_path):
+    """NetLiquidation 1 and an unreachable risk gate: every opening order is
+    refused on this server. The trim still goes out, stamped exit-class."""
+    trader = money_trader(tmp_path, positions=[(stock(), 100)], net_liquidation=1.0,
+                          limits=RiskLimits(max_open_orders=0, max_signals_per_hour=0))
+    try:
+        opening = await TraderServiceApi(trader).place_order_simple(
+            second_stock(), 'BUY', None, 1, None, market_order=True)
+        assert not opening.is_success() and trader.placed == []       # the gates are closed
+
+        result = await TraderServiceApi(trader).resize_position(stock(), 60, client_intent_id='trim')
+        assert result.is_success(), result.error
+        assert sent(trader) == [('SELL', 40.0)]
+        record, = submissions(trader)
+        assert record.metadata['exit_class'] is True
+        assert record.event_type == EventType.ORDER_SUBMITTED
+
+        trader.risk_gate = None                                        # no gate at all
+        again = await TraderServiceApi(trader).resize_position(stock(), 50, client_intent_id='trim-2')
+        assert not again.is_success() and again.error.startswith('DEFERRED: 1 working SELL')
+    finally:
+        close_trader(trader)
+
+
+@pytest.mark.asyncio
+async def test_the_same_resize_intent_never_sends_twice(resize_on):
+    result, trader = await resize_on(100, 60, intent='one-trim')
+    assert result.is_success()
+    repeat = await TraderServiceApi(trader).resize_position(stock(), 60, client_intent_id='one-trim')
+    assert not repeat.is_success() and 'UNKNOWN' in repeat.error
+    assert sent(trader) == [('SELL', 40.0)]
+
+
+# ---------------------------------------------------------------------------
+# For all (held, target): the rule, against an oracle written here
+# ---------------------------------------------------------------------------
+
+def _expected(held, target):
+    """The documented rule, restated without the production arithmetic: a
+    resize is a TRIM only for a target strictly inside the position, on its own
+    side of zero (zero included); equal is UNCHANGED; anything else sends
+    nothing."""
+    if not math.isfinite(target):
+        return 'REFUSED'
+    if target == held:
+        return 'UNCHANGED'
+    if held > 0 and 0 <= target < held:
+        return ('SELL', held - target)
+    if held < 0 and held < target <= 0:
+        return ('BUY', target - held)
+    return 'DEFERRED'
+
+
+_quantity = st.one_of(
+    st.integers(min_value=-500, max_value=500).map(float),
+    st.floats(min_value=-500, max_value=500, allow_nan=False).map(lambda x: round(x, 4)),
+)
+
+
+@st.composite
+def _position_and_target(draw):
+    """A position and a target drawn so that every verdict is common: inside
+    the position, beyond it, through zero, and anything a caller can type."""
+    held = draw(_quantity)
+    target = draw(st.one_of(
+        st.floats(min_value=0.0, max_value=1.0).map(lambda f: round(held * f, 4)),     # inside
+        st.floats(min_value=1.0, max_value=3.0).map(lambda f: round(held * f, 4)),     # beyond
+        st.floats(min_value=-3.0, max_value=0.0).map(lambda f: round(held * f, 4)),    # through zero
+        _quantity,
+        st.sampled_from([NAN, INF, -INF, 0.0, -0.0, 1e9, -1e9]),
+        st.floats(allow_nan=True, allow_infinity=True, width=32),
+    ))
+    return held, target
+
+
+def _resize_once(held, target):
+    with tempfile.TemporaryDirectory(prefix='mmr-resize-') as directory:
+        import pathlib
+        trader = money_trader(pathlib.Path(directory), positions=[(stock(), held)])
+        try:
+            result = asyncio.run(TraderServiceApi(trader).resize_position(
+                stock(), target, client_intent_id='property'))
+            return result, [(t.order.action, float(t.order.totalQuantity), t.order.orderType,
+                             t.order.account) for t in trader.placed], trader.ib_account
+        finally:
+            close_trader(trader)
+
+
+@settings(max_examples=250, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(case=_position_and_target())
+@example(case=(100.0, -50.0))
+@example(case=(100.0, 150.0))
+@example(case=(-100.0, 50.0))
+@example(case=(-100.0, -150.0))
+@example(case=(100.0, -1e9))
+@example(case=(0.0, 5.0))
+@example(case=(100.0, NAN))
+@example(case=(100.0, -0.0))
+@example(case=(-100.0, 0.0))
+@example(case=(0.0, -0.0))
+def test_for_any_position_and_target_the_server_sends_exactly_what_the_rule_allows(case):
+    held, target = case
+    expected = _expected(held, target)
+    event(expected if isinstance(expected, str) else f'TRIM {expected[0]}')
+    result, orders, account = _resize_once(held, target)
+    if expected == 'UNCHANGED':
+        assert result.is_success() and result.obj == {'status': 'UNCHANGED', 'order_ids': []}
+        assert orders == []
+    elif expected in ('REFUSED', 'DEFERRED'):
+        assert not result.is_success()
+        assert orders == []
+        assert result.error.startswith('DEFERRED') == (expected == 'DEFERRED')
+    else:
+        side, quantity = expected
+        assert result.is_success(), result.error
+        assert orders == [(side, quantity, 'MKT', account)]
+        # the harm, independently of the oracle: never more than is held,
+        # never on the side that adds
+        assert 0 < quantity <= abs(held)
+        assert side == ('SELL' if held > 0 else 'BUY')

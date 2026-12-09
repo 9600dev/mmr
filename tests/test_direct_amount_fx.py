@@ -1,0 +1,252 @@
+"""`mmr buy X --amount N`: an amount is in the ACCOUNT's currency.
+
+The live account is CAD-based and trades USD and AUD names, so a direct
+``--amount`` order always crosses a currency: the amount is divided by the
+base-per-instrument FX rate, then by the price (and the multiplier), and
+floored to whole shares. Two implementations of that first division exist -
+``Trader._place_order_simple`` and, when ``require_proposal_approval`` is on,
+``TraderServiceApi.place_order_simple`` - and before this file neither was
+executed at a rate other than 1.0: the trading-runtime lines by no test at
+all, the RPC twin only in a USD account. Multiplying instead of dividing,
+skipping the conversion and reading a missing rate as 1 all passed.
+
+At 1 USD = 1.40 CAD the three differ by a wide margin:
+
+    1,420 CAD on a USD stock offered at 10.10
+        divided by the rate:   1,014.29 USD  ->  100 shares      (right)
+        multiplied:            1,988.00 USD  ->  196 shares
+        not converted:         1,420.00 USD  ->  140 shares
+
+Everything runs through the real RPC handler, intent journal, executioner
+sizing (``whole_shares_for_notional``), gates and chokepoint.
+"""
+
+import asyncio
+import pathlib
+import tempfile
+from fractions import Fraction
+from unittest.mock import AsyncMock
+
+import pytest
+from hypothesis import HealthCheck, event, example, given, settings, strategies as st
+from ib_async import Stock
+
+from gate_money_fixtures import (
+    base_stock, close_trader, dark, direct_order, money_trader, option, orphan_stock, placed,
+    quote, second_stock, sent, stock,
+)
+
+NO_RATE = 'Cannot size base-currency amount: FX rate unavailable'
+
+
+def euro_stock():
+    return Stock('EURO', 'SMART', 'EUR', conId=500)
+
+
+@pytest.fixture
+def desk(tmp_path):
+    made = []
+
+    def make(approval=False, **kwargs):
+        kwargs.setdefault('net_liquidation', 10_000_000.0)       # the cap is not the subject here
+        kwargs.setdefault('rates', {'USD': 1.40, 'EUR': 1.50})
+        kwargs.setdefault('quotes', {})
+        kwargs['quotes'].setdefault(500, quote(euro_stock()))
+        trader = money_trader(tmp_path / f'desk{len(made)}', **kwargs)
+        trader.require_proposal_approval = approval
+        made.append(trader)
+        return trader
+
+    yield make
+    for trader in made:
+        close_trader(trader)
+
+
+# ---------------------------------------------------------------------------
+# An amount buys what it buys at the account's rate
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'action', 'amount', 'shares'), [
+    pytest.param(stock, 'BUY', 1420.0, 100, id='usd-stock-buy-at-the-ask'),       # 1,014.29 USD / 10.10
+    pytest.param(stock, 'SELL', 1420.0, 102, id='usd-stock-short-at-the-bid'),    # 1,014.29 USD /  9.90
+    pytest.param(option, 'BUY', 2900.0, 4, id='usd-option-x100'),                 # 2,071.43 USD / 510
+    pytest.param(euro_stock, 'BUY', 1530.0, 100, id='eur-stock'),                 # 1,020.00 EUR / 10.10
+    pytest.param(base_stock, 'BUY', 1420.0, 100, id='base-currency-stock'),       # 1,420.00 CAD / 14.10
+    pytest.param(stock, 'BUY', 14.14, 1, id='exactly-one-share'),                 # 10.10 USD
+])
+async def test_an_amount_is_converted_from_the_base_currency_and_floored(
+        desk, instrument, action, amount, shares):
+    trader = desk()
+    result = await direct_order(trader, instrument(), action, None, amount=amount)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, float(shares), 'MKT', None)]
+
+
+@pytest.mark.asyncio
+async def test_an_amount_with_a_limit_price_is_still_sized_at_the_quote(desk):
+    trader = desk()
+    result = await direct_order(trader, stock(), 'BUY', None, 9.00, amount=1420.0)
+    assert result.is_success(), result.error
+    assert placed(trader) == [('BUY', 100.0, 'LMT', 9.00)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True])
+async def test_a_reduction_sized_by_amount_is_converted_the_same_way_under_either_policy(desk, approval):
+    """With ``require_proposal_approval`` on, the RPC layer sizes the amount
+    itself (it has to know the quantity to tell a close from an open) - the
+    second implementation of the conversion. 1,420 CAD of a 500-share long at
+    a 9.90 bid is 102 shares either way."""
+    trader = desk(approval=approval, positions=[(stock(), 500)])
+    result = await direct_order(trader, stock(), 'SELL', None, amount=1420.0)
+    assert result.is_success(), result.error
+    assert sent(trader) == [('SELL', 102.0)]
+
+
+@pytest.mark.asyncio
+async def test_under_approval_an_opening_amount_is_sized_before_it_is_refused(desk):
+    """The quantity the proposal gate judges is the converted one (100), not
+    196 or 140 - then the open is refused, as every direct open is."""
+    trader = desk(approval=True)
+    judged = []
+    real = trader.split_for_order
+    trader.split_for_order = lambda contract, action, quantity: (
+        judged.append((action, quantity)), real(contract, action, quantity))[1]
+    result = await direct_order(trader, stock(), 'BUY', None, amount=1420.0)
+    assert judged == [('BUY', 100.0)]
+    assert not result.is_success() and 'require_proposal_approval' in result.error
+    assert trader.placed == []
+
+
+# ---------------------------------------------------------------------------
+# What cannot be sized sizes nothing
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True])
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_an_amount_in_a_currency_with_no_rate_sizes_nothing(desk, approval, action):
+    """No SEK rate. A missing rate is not a rate of one."""
+    trader = desk(approval=approval, positions=[(orphan_stock(), 500)])
+    result = await direct_order(trader, orphan_stock(), action, None, amount=1420.0)
+    assert not result.is_success()
+    assert NO_RATE in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('rate', ['0', '-1.4', 'nan', 'inf', 'n/a'])
+async def test_a_rate_that_is_not_a_positive_number_is_no_rate(desk, rate):
+    trader = desk(rates={'USD': rate})
+    result = await direct_order(trader, stock(), 'BUY', None, amount=1420.0)
+    assert not result.is_success() and NO_RATE in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True])
+async def test_an_amount_cannot_be_sized_without_market_data(desk, approval):
+    trader = desk(approval=approval, positions=[(stock(), 500)])
+    trader.client.get_snapshot = AsyncMock(side_effect=RuntimeError('10197: no market data'))
+    result = await direct_order(trader, stock(), 'SELL', None, amount=1420.0)
+    assert not result.is_success()
+    assert trader.placed == []
+    dark_book = desk(approval=approval, positions=[(stock(), 500)], quotes={100: dark(stock())})
+    result = await direct_order(dark_book, stock(), 'SELL', None, amount=1420.0)
+    assert not result.is_success() and 'price' in result.error
+    assert dark_book.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'amount'), [
+    (stock, 14.13),          # 10.09 USD: a cent short of one share at 10.10
+    (stock, 1.0),
+    (option, 700.0),         # 500 USD: less than one contract (510)
+])
+async def test_an_amount_that_does_not_cover_one_share_buys_nothing(desk, instrument, amount):
+    """Never rounded up to one: a 700 CAD budget is not a 714 CAD option."""
+    trader = desk()
+    result = await direct_order(trader, instrument(), 'BUY', None, amount=amount)
+    assert not result.is_success()
+    assert 'does not cover one whole share' in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+async def test_a_quantity_is_not_an_amount_and_is_not_converted(desk):
+    trader = desk()
+    assert (await direct_order(trader, stock(), 'BUY', 100)).is_success()
+    assert (await direct_order(trader, second_stock(), 'BUY', 100, 9.00)).is_success()
+    assert placed(trader) == [('BUY', 100.0, 'MKT', None), ('BUY', 100.0, 'LMT', 9.00)]
+
+
+@pytest.mark.asyncio
+async def test_an_order_with_a_quantity_does_not_need_a_rate_for_an_amount_it_ignores(desk):
+    """A quantity wins over an amount sent with it, so the amount is never
+    converted - and an exit in a currency with no rate is not held up by it."""
+    trader = desk(positions=[(orphan_stock(), 500)])
+    result = await direct_order(trader, orphan_stock(), 'SELL', 40, amount=1000.0)
+    assert result.is_success(), result.error
+    assert sent(trader) == [('SELL', 40.0)]
+
+
+# ---------------------------------------------------------------------------
+# For all amounts, prices, multipliers and rates
+# ---------------------------------------------------------------------------
+
+def _size_once(instrument, action, amount, rate, bid, ask):
+    with tempfile.TemporaryDirectory(prefix='mmr-amount-') as directory:
+        contract = instrument()
+        book = {contract.conId: quote(contract, bid=bid, ask=ask, last=(bid + ask) / 2, close=bid)}
+        trader = money_trader(pathlib.Path(directory), net_liquidation=1e15, quotes=book,
+                              rates={} if rate is None else {'USD': rate})
+        try:
+            result = asyncio.run(direct_order(trader, contract, action, None, amount=amount))
+            return result, [(t.order.action, float(t.order.totalQuantity)) for t in trader.placed]
+        finally:
+            close_trader(trader)
+
+
+_cents = st.integers(min_value=5, max_value=500_000).map(lambda cents: cents / 100)
+
+
+@settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    instrument=st.sampled_from([stock, option]),
+    action=st.sampled_from(['BUY', 'SELL']),
+    rate=st.integers(min_value=200, max_value=500_000).map(lambda n: n / 10_000),   # 0.02 .. 50
+    bid=_cents,
+    spread=st.integers(min_value=1, max_value=200).map(lambda cents: cents / 100),
+    whole=st.one_of(st.integers(min_value=0, max_value=3), st.integers(min_value=0, max_value=20_000)),
+    part=st.integers(min_value=5, max_value=95).map(lambda hundredths: hundredths / 100),
+)
+@example(instrument=stock, action='BUY', rate=1.4, bid=9.9, spread=0.2, whole=100, part=0.42)
+@example(instrument=stock, action='BUY', rate=0.5, bid=9.9, spread=0.2, whole=100, part=0.5)
+@example(instrument=option, action='SELL', rate=1.4, bid=4.9, spread=0.2, whole=4, part=0.06)
+@example(instrument=option, action='BUY', rate=3.0, bid=4.9, spread=0.2, whole=0, part=0.95)
+def test_an_amount_worth_n_and_a_bit_shares_buys_exactly_n(
+        instrument, action, rate, bid, spread, whole, part):
+    """The amount is built to be worth ``whole + part`` shares at the price
+    the order is sized at (the ask for a BUY, the bid for a SELL), times the
+    multiplier, times the FX rate - so the answer is known without repeating
+    the production arithmetic: exactly ``whole`` shares, or nothing when that
+    is zero. And the harm, stated on its own with exact fractions:
+
+        quantity x price x multiplier x rate  <=  amount       (never over)
+    """
+    ask = round(bid + spread, 2)
+    multiplier = 100 if instrument is option else 1
+    per_share = (ask if action == 'BUY' else bid) * multiplier * rate
+    amount = (whole + part) * per_share
+    result, orders = _size_once(instrument, action, amount, rate, bid, ask)
+    if whole == 0:
+        event('does not cover one share')
+        assert not result.is_success() and 'does not cover one whole share' in result.error
+        assert orders == []
+        return
+    event('sized')
+    assert result.is_success(), result.error
+    assert orders == [(action, float(whole))]
+    exact_cost = whole * Fraction(ask if action == 'BUY' else bid) * multiplier * Fraction(rate)
+    assert exact_cost <= Fraction(amount)

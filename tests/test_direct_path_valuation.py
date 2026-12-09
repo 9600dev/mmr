@@ -1,0 +1,368 @@
+"""What an opening order is valued at on the DIRECT path (`mmr buy` / `mmr sell`).
+
+The concentration check compares ``value / NetLiquidation`` with a cap, so the
+whole of its protection is the value it is handed. On the direct path that
+value is assembled inline in three places - ``Trader._place_order_simple``
+(the price), ``TradeExecutioner.place_order`` (the base-currency conversion
+and a fallback from the order's own limit) and ``Trader.
+aggregate_position_value`` (what is already held or working) - and no test
+before this file could tell a right value from a wrong one, because every
+fixture was a unit: FX rate 1.0, multiplier 1, bid = ask = last. Valuing every
+order a hundred times too low, dropping the multiplier, swapping bid and ask,
+and treating a missing FX rate as 1 each passed the suite.
+
+So every test here sits ON the cap, in an account where the numbers differ:
+
+    NetLiquidation 100,000 CAD, cap 10% = 10,000 CAD, 1 USD = 1.40 CAD
+    stock   bid 9.90   ask 10.10   last 10.00   close 9.50    (USD)
+    option  bid 4.90   ask  5.10   last  5.00                 (USD, x100)
+
+    BUY  n at market: n x 10.10 x 1.40 <= 10,000   ->  707 placed, 708 refused
+    SELL n at market: n x  9.90 x 1.40 <= 10,000   ->  721 placed, 722 refused
+
+One share either side of the boundary is the assertion; a value that is off by
+the spread, the FX rate or the multiplier moves the boundary.
+
+These pin what the direct path gets RIGHT today. What it gets wrong - an order
+valued at the client's own limit when that limit says nothing about what the
+position will be worth - is BUG-01; its harmful direction is pinned in
+tests/invariants/test_valuation_path_parity.py and its harmless direction at
+the end of this file.
+"""
+
+import pytest
+import reactivex.operators as ops
+from unittest.mock import AsyncMock
+
+from gate_money_fixtures import (
+    base_stock, close_trader, dark, direct_order, money_trader, option, orphan_stock, placed,
+    quote, second_stock, sent, stock, submissions,
+)
+from trader.objects import Action, ContractOrderPair, ExecutorCondition
+
+TOO_CONCENTRATED = 'position concentration too high'
+NO_PRICE = 'no price available to value the position'
+
+
+@pytest.fixture
+def desk(tmp_path):
+    made = []
+
+    def make(**kwargs):
+        trader = money_trader(tmp_path / f'desk{len(made)}', **kwargs)
+        made.append(trader)
+        return trader
+
+    yield make
+    for trader in made:
+        close_trader(trader)
+
+
+# ---------------------------------------------------------------------------
+# The cap boundary: one share either side
+# ---------------------------------------------------------------------------
+
+# (instrument, action, limit, last quantity that fits the 10,000 CAD cap)
+BOUNDARIES = [
+    pytest.param(stock, 'BUY', None, 707, id='stock-buy-market-at-the-ask'),          # 707 x 10.10 x 1.4 = 9,996.98
+    pytest.param(stock, 'SELL', None, 721, id='stock-short-market-at-the-bid'),       # 721 x  9.90 x 1.4 = 9,993.06
+    pytest.param(stock, 'BUY', 9.00, 793, id='stock-buy-limit-below-the-market'),     # 793 x  9.00 x 1.4 = 9,991.80
+    pytest.param(stock, 'BUY', 12.00, 595, id='stock-buy-limit-above-the-market'),    # 595 x 12.00 x 1.4 = 9,996.00
+    pytest.param(stock, 'SELL', 12.00, 595, id='stock-short-limit-above-the-market'),
+    pytest.param(option, 'BUY', None, 14, id='option-buy-market-x100'),               # 14 x 5.10 x 100 x 1.4 = 9,996
+    pytest.param(option, 'SELL', None, 14, id='option-short-market-x100'),            # 14 x 4.90 x 100 x 1.4 = 9,604
+    pytest.param(option, 'BUY', 5.00, 14, id='option-buy-limit-x100'),                # 14 x 5.00 x 100 x 1.4 = 9,800
+    pytest.param(base_stock, 'BUY', None, 709, id='base-currency-stock-no-fx'),       # 709 x 14.10 = 9,996.90
+    pytest.param(base_stock, 'SELL', None, 719, id='base-currency-short-no-fx'),      # 719 x 13.90 = 9,994.10
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'action', 'limit', 'fits'), BOUNDARIES)
+async def test_the_largest_order_inside_the_cap_is_placed(desk, instrument, action, limit, fits):
+    trader = desk()
+    result = await direct_order(trader, instrument(), action, fits, limit)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, float(fits), 'MKT' if limit is None else 'LMT', limit)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'action', 'limit', 'fits'), BOUNDARIES)
+async def test_one_more_share_than_the_cap_allows_is_refused(desk, instrument, action, limit, fits):
+    trader = desk()
+    result = await direct_order(trader, instrument(), action, fits + 1, limit)
+    assert not result.is_success()
+    assert TOO_CONCENTRATED in result.error
+    assert trader.placed == [] and submissions(trader) == []
+
+
+@pytest.mark.asyncio
+async def test_an_order_is_valued_against_this_accounts_net_liquidation(desk):
+    """Twice the account, twice the room: the cap is a fraction of THIS
+    account's NetLiquidation row (another account's row says 987,654,321)."""
+    trader = desk(net_liquidation=200_000.0)
+    assert (await direct_order(trader, stock(), 'BUY', 1414)).is_success()        # 19,993.96 CAD
+    refused = await direct_order(trader, second_stock(), 'BUY', 1415)             # 20,008.10 CAD
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+
+
+# ---------------------------------------------------------------------------
+# An open that cannot be valued is refused
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_a_market_open_with_no_quote_is_refused(desk, action):
+    trader = desk(quotes={100: dark(stock())})
+    result = await direct_order(trader, stock(), action, 5)
+    assert not result.is_success()
+    assert NO_PRICE in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_a_market_open_whose_snapshot_request_fails_is_refused(desk, action):
+    trader = desk()
+    trader.client.get_snapshot = AsyncMock(side_effect=RuntimeError('10197: no market data'))
+    result = await direct_order(trader, stock(), action, 5)
+    assert not result.is_success()
+    assert NO_PRICE in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit', [None, 9.00])
+async def test_an_open_in_a_currency_with_no_exchange_rate_is_refused(desk, limit):
+    """SEK, and the account reports no SEK rate. A missing rate is not a rate
+    of one: 5 x 10.10 SEK would be 50.50 "CAD" and pass."""
+    trader = desk()
+    result = await direct_order(trader, orphan_stock(), 'BUY', 5, limit)
+    assert not result.is_success()
+    assert NO_PRICE in result.error
+    assert trader.placed == []
+
+
+@pytest.mark.asyncio
+async def test_an_exit_needs_neither_a_quote_nor_a_rate_nor_room_under_the_cap(desk):
+    """Reducing a position is never valued, so nothing above can refuse it:
+    no market data, an account worth 1 CAD, the whole holding at once."""
+    trader = desk(positions=[(stock(), 100)], net_liquidation=1.0)
+    trader.client.get_snapshot = AsyncMock(side_effect=RuntimeError('10197: no market data'))
+    result = await direct_order(trader, stock(), 'SELL', 100)
+    assert result.is_success(), result.error
+    assert sent(trader) == [('SELL', 100.0)]
+    record, = submissions(trader)
+    assert record.metadata['exit_class'] is True
+
+
+# ---------------------------------------------------------------------------
+# The opening half of a position-crossing order
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_opening_half_of_a_flip_is_valued_at_its_own_size(desk):
+    """Long 10, SELL 731: 10 close, 721 open a short worth 9,993.06 CAD - the
+    largest short that fits. Valued at the whole order (731) it would not fit."""
+    trader = desk(positions=[(stock(), 10)])
+    result = await direct_order(trader, stock(), 'SELL', 731)
+    assert result.is_success(), result.error
+    assert sent(trader) == [('SELL', 10.0), ('SELL', 721.0)]
+    outcome = result.execution_outcome
+    assert outcome['reduction'] == {'status': 'SUBMITTED', 'quantity': 10.0, 'order_ids': [1]}
+    assert outcome['opening'] == {'status': 'SUBMITTED', 'quantity': 721.0, 'order_ids': [2]}
+    assert [r.metadata.get('exit_class') for r in submissions(trader)] == [True, None]
+
+
+@pytest.mark.asyncio
+async def test_an_opening_half_one_share_over_the_cap_is_refused_and_the_close_stands(desk):
+    """Long 10, SELL 732: the 722-share short is 10,006.92 CAD. Valued at the
+    10 shares of the reduction, or at nothing, it would have gone out."""
+    trader = desk(positions=[(stock(), 10)])
+    result = await direct_order(trader, stock(), 'SELL', 732)
+    assert sent(trader) == [('SELL', 10.0)]                      # only the close reached the broker
+    opening = result.execution_outcome['opening']
+    assert opening['status'] == 'REJECTED' and opening['quantity'] == 722.0
+    assert TOO_CONCENTRATED in opening['error']
+    assert result.error.startswith('PARTIAL: reduction SUBMITTED; opening REJECTED')
+
+
+@pytest.mark.asyncio
+async def test_the_opening_half_of_a_buy_through_a_short_is_valued_at_the_ask(desk):
+    """Short 10, BUY 717: 10 cover, 707 open a long at the ask (9,996.98 CAD)."""
+    trader = desk(positions=[(stock(), -10)])
+    result = await direct_order(trader, stock(), 'BUY', 717)
+    assert sent(trader) == [('BUY', 10.0), ('BUY', 707.0)]
+    over = desk(positions=[(stock(), -10)])
+    refused = await direct_order(over, stock(), 'BUY', 718)
+    assert sent(over) == [('BUY', 10.0)]
+    assert TOO_CONCENTRATED in refused.execution_outcome['opening']['error']
+    assert result.is_success()
+
+
+# ---------------------------------------------------------------------------
+# The executioner's own fallback and its base-currency conversion
+# (trader/trading/executioner.py - another package's file, covered from here)
+# ---------------------------------------------------------------------------
+
+async def _through_the_executioner(trader, contract, action, quantity, limit, **kwargs):
+    """``TradeExecutioner.place_order`` with NO value from its caller: it falls
+    back to the order's own limit price."""
+    pair = trader.executioner.helper_create_order(
+        contract, action, quote(contract), None, quantity, limit, False, 0.0, 'global')
+    assert isinstance(pair, ContractOrderPair)
+    observable = await trader.executioner.place_order(pair, ExecutorCondition.SANITY_CHECK, **kwargs)
+    try:
+        return await observable.pipe(ops.take(1)), ''
+    except Exception as ex:
+        return None, str(ex)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'limit', 'fits'), [
+    pytest.param(option, 5.00, 14, id='option-x100'),          # 14 x 5.00 x 100 x 1.4 = 9,800
+    pytest.param(stock, 9.00, 793, id='stock'),                # 793 x 9.00 x 1.4 = 9,991.80
+    pytest.param(base_stock, 14.00, 714, id='base-currency'),  # 714 x 14.00 = 9,996
+])
+async def test_an_order_handed_over_without_a_value_is_valued_at_its_limit(desk, instrument, limit, fits):
+    trader = desk()
+    trade, error = await _through_the_executioner(trader, instrument(), Action.BUY, fits, limit)
+    assert error == '' and trade is not None
+    assert placed(trader) == [('BUY', float(fits), 'LMT', limit)]
+
+    over = desk()
+    trade, error = await _through_the_executioner(over, instrument(), Action.BUY, fits + 1, limit)
+    assert trade is None and TOO_CONCENTRATED in error
+    assert over.placed == []
+
+
+@pytest.mark.asyncio
+async def test_a_value_handed_to_the_executioner_is_in_the_instruments_currency(desk):
+    """The caller's hint is in the instrument's currency; the executioner
+    converts it. 7,142 USD is 9,998.80 CAD and fits; 7,143 USD does not."""
+    trader = desk()
+    trade, error = await _through_the_executioner(
+        trader, stock(), Action.BUY, 700, 9.00, position_value_hint=7142.0)
+    assert error == '' and sent(trader) == [('BUY', 700.0)]
+    over = desk()
+    trade, error = await _through_the_executioner(
+        over, stock(), Action.BUY, 700, 9.00, position_value_hint=7143.0)
+    assert trade is None and TOO_CONCENTRATED in error
+
+
+# ---------------------------------------------------------------------------
+# The submission record (the daily turnover caps sum it)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+async def test_the_recorded_notional_carries_the_multiplier_and_the_base_currency(desk):
+    trader = desk()
+    assert (await direct_order(trader, option(), 'BUY', 14)).is_success()
+    assert (await direct_order(trader, second_stock(), 'BUY', 100, 9.00)).is_success()
+    first, second = submissions(trader)
+    # market order: the cached last trade, 14 x 5.00 x 100 x 1.40
+    assert first.metadata['notional'] == pytest.approx(9800.0, rel=1e-12)
+    # limit order: its own limit, 100 x 9.00 x 1.40
+    assert second.metadata['notional'] == pytest.approx(1260.0, rel=1e-12)
+    for record in (first, second):
+        assert record.metadata['notional_evaluable'] is True
+        assert record.metadata['notional_currency'] == 'BASE'
+        assert record.metadata['account'] == trader.ib_account
+        assert 'exit_class' not in record.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_submission_that_cannot_be_valued_says_so_rather_than_recording_zero(desk):
+    trader = desk(positions=[(stock(), 100)])
+    trader.client.ib.tickers = lambda: []                    # nothing in the ticker cache
+    assert (await direct_order(trader, stock(), 'SELL', 40)).is_success()
+    record, = submissions(trader)
+    assert record.metadata['notional_evaluable'] is False
+    assert record.metadata['notional'] == 0.0
+
+
+# ---------------------------------------------------------------------------
+# What is already held or working counts toward the cap
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('held', 'action', 'fits'), [
+    pytest.param(100, 'BUY', 41, id='adding-to-a-long'),      # (100 + 41) x 10.10 x 1.4 = 1,993.74 of 2,000
+    pytest.param(-100, 'SELL', 44, id='adding-to-a-short'),   # (100 + 44) x  9.90 x 1.4 = 1,995.84 of 2,000
+])
+async def test_an_add_is_judged_on_the_position_it_leaves(desk, held, action, fits):
+    """NetLiquidation 20,000 CAD, cap 2,000. The order alone is a third of the
+    cap; with the 100 already held it is the whole of it."""
+    trader = desk(positions=[(stock(), held)], net_liquidation=20_000.0)
+    assert (await direct_order(trader, stock(), action, fits)).is_success()
+    assert sent(trader) == [(action, float(fits))]
+
+    over = desk(positions=[(stock(), held)], net_liquidation=20_000.0)
+    refused = await direct_order(over, stock(), action, fits + 1)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert over.placed == []
+
+
+@pytest.mark.asyncio
+async def test_a_position_in_another_instrument_or_another_account_does_not_count(desk):
+    """The other account's 5,000,000 shares of this stock and our own 1,000 of
+    another one leave the full cap for this order."""
+    trader = desk(positions=[(second_stock(), 1000)], net_liquidation=20_000.0)
+    assert (await direct_order(trader, stock(), 'BUY', 141)).is_success()       # 1,993.74 of 2,000
+    refused = await direct_order(desk(positions=[(second_stock(), 1000)], net_liquidation=20_000.0),
+                                 stock(), 'BUY', 142)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+
+
+@pytest.mark.asyncio
+async def test_a_working_opening_order_on_the_same_side_counts_toward_the_cap(desk):
+    """A resting BUY 100 at 9.00 is 1,260 CAD of the 2,000 cap. A second BUY
+    at 9.00 has room for 58 more shares (158 x 12.60 = 1,990.80), not 59."""
+    trader = desk(net_liquidation=20_000.0)
+    assert (await direct_order(trader, stock(), 'BUY', 100, 9.00)).is_success()
+    refused = await direct_order(trader, stock(), 'BUY', 59, 9.00)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert (await direct_order(trader, stock(), 'BUY', 58, 9.00)).is_success()
+    assert sent(trader) == [('BUY', 100.0), ('BUY', 58.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_working_order_on_the_other_side_does_not_count(desk):
+    trader = desk(net_liquidation=20_000.0)
+    assert (await direct_order(trader, stock(), 'SELL', 100, 12.00)).is_success()   # a resting short offer
+    assert (await direct_order(trader, stock(), 'BUY', 141)).is_success()           # the full cap is free
+    assert sent(trader) == [('SELL', 100.0), ('BUY', 141.0)]
+
+
+@pytest.mark.asyncio
+async def test_an_open_is_refused_when_the_position_cannot_be_read(desk):
+    """Unreadable is not flat: the value of what is already held is unknown,
+    so the concentration of what the order leaves is too."""
+    trader = desk()
+
+    def unreadable(account=''):
+        raise ConnectionError('positions feed down')
+
+    trader.client.ib.positions = unreadable
+    trader.portfolio = None                                   # and no cache to fall back to
+    result = await direct_order(trader, stock(), 'BUY', 5)
+    assert not result.is_success()
+    assert 'aggregate position could not be valued' in result.error
+    assert trader.placed == []
+
+
+# ---------------------------------------------------------------------------
+# BUG-01, the harmless direction
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-01: the direct path values an opening order at the client\'s limit price first, so a '
+    'MARKET order carrying a stray limit ABOVE the market is refused for a value it will never have'))
+async def test_a_market_order_is_valued_at_the_market_whatever_limit_rides_along(desk):
+    """`mmr buy X --market --limit 100 --quantity 700`: a market order (the
+    limit is not on it). At the ask it is 9,898.00 CAD - inside the cap."""
+    trader = desk()
+    result = await direct_order(trader, stock(), 'BUY', 700, 100.00, market=True)
+    assert placed(trader) == [('BUY', 700.0, 'MKT', None)]
+    assert result.is_success()
