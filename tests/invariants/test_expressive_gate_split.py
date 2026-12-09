@@ -653,3 +653,18 @@ def test_a_close_naming_a_proposal_that_was_rejected_or_has_failed_is_placed_who
     sent = _request(_proposal_in(status), [100.0], stock(), 'SELL', 100.0, _entry(stock(), 'SELL'))
     assert sent.shares == 100.0
     assert sent.reply.is_success(), sent.reply.error
+
+
+@pytest.mark.parametrize('instrument, held, action, quantity', [
+    pytest.param(stock, 30.5, 'SELL', 31.0, id='long-in-the-stock'),
+    pytest.param(option, -0.5, 'BUY', 1.0, id='short-in-the-option')])
+def test_an_order_that_overshoots_the_position_by_half_a_share_still_only_closes(
+        instrument, held, action, quantity):
+    """The edge of the split, by name. What is left of the order once the position is closed is
+    half a share - new exposure all the same, and "under one share" is exactly where a
+    tolerance would be written. (A reaches this edge only where a draw happens to land on it,
+    the tables never: their crossing orders overshoot by 19.75.)"""
+    result, sent = _send(_no_proposal, [held], instrument(), action, quantity)
+    assert sent == abs(held)
+    assert not result.is_success()
+    assert _two_halves(result) == ('SUBMITTED', abs(held), 'REJECTED', 0.5)

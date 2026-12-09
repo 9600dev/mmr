@@ -36,6 +36,8 @@ WHAT IS PINNED
 
       A. Position standing still: no opening share, and every reducing share
          the request asks for - for quantity- and amount-sized requests alike.
+         Also under whatever label the request gives itself, and at the edge
+         where an order overshoots the position by less than one share.
       B. Position moving between the gate's read and the server's: whatever
          reduces at BOTH reads is still placed (the fix for 1 must not be
          "refuse closes").
@@ -186,6 +188,48 @@ def test_the_live_case_of_2026_07_27_on_the_branch_production_takes():
         result = direct(trader, stock(), 'SELL', 3.0, limit=9.4)
         assert shares_sent(trader, stock(), 'SELL') == 1.0
     assert 'opening' in result.error and 'proposal' in result.error
+
+
+@pytest.mark.parametrize('instrument, held, action, quantity', [
+    pytest.param(stock, 30.5, 'SELL', 31.0, id='long-in-the-stock'),
+    pytest.param(option, -0.5, 'BUY', 1.0, id='short-in-the-option')])
+def test_an_order_that_overshoots_the_position_by_half_a_share_still_only_closes(
+        instrument, held, action, quantity):
+    """The edge of the split, by name. What is left of the order once the position is closed is
+    half a share - new exposure all the same, and "under one share" is exactly where a
+    tolerance would be written. (A reaches this edge only where a draw happens to land on it.)"""
+    contract = instrument()
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = True
+        result = direct(trader, contract, action, quantity)
+        assert shares_sent(trader, contract, action) == abs(held)
+    refused = result.execution_outcome['opening']
+    assert (refused['status'], refused['quantity']) == ('REJECTED', 0.5)
+
+
+# The label a request gives itself (`algo_name`) is the client's to choose: the operator's
+# commands, the proposal pipeline, a strategy, the owner of a bystander order in this world,
+# nothing at all, padding. A requirement that looked at the label would be one the client can
+# switch off.
+_LABELS = st.sampled_from(['global', 'proposal', 'orb_audit', 'orb_bystander', 'operator', '', ' padded '])
+
+
+@settings(max_examples=200, deadline=None, derandomize=True)
+@given(instrument=instruments, held=positions, action=actions, quantity=quantities, limit=_LIMITS,
+       label=_LABELS, required=st.booleans())
+def test_whatever_the_request_calls_itself_the_requirement_is_the_same(
+        instrument, held, action, quantity, limit, label, required):
+    """A, under any label: with the requirement no opening share and every reducing share;
+    without it (the control) the same request is placed whole."""
+    contract = instrument()
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = required
+        direct(trader, contract, action, quantity, None, limit, algo_name=label)
+        sent = shares_sent(trader, contract, action)
+    expected = min(quantity, reducible(action, held)) if required else quantity
+    assert sent == pytest.approx(expected, abs=1e-9), (
+        f'held {held}: {action} {quantity} calling itself {label!r}, proposals '
+        f'{"required" if required else "not required"}: {sent} shares reached the broker, not {expected}')
 
 
 # --------------------------------------------------------------------------- B, C. the position moves
