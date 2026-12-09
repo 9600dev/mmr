@@ -99,6 +99,14 @@ _WELL_FORMED = st.one_of(
 _ZERO_WITH_AMOUNT = st.tuples(st.sampled_from(_ZEROS), _AMOUNTS)
 
 
+# What an AMOUNT buys is written down below as the direct path sizes it today: whole shares at
+# the side of the quote the order pays, whatever limit the order carries. That rule is an open
+# question for the owner (an amount as a ceiling at the order's own limit - decision 7 of the
+# register of 2026-12-10): if it changes, `_wanted` changes with it, through the revision
+# protocol, because three statements here are made in its terms - "a close is not blocked"
+# (the lower bound in A and B), "no larger than requested" (A, and the unconverted half of
+# BUG-02) and the control's equality. The statements this file exists for do not depend on
+# it: no share opens exposure against the position the server acts on (A, C, D).
 def _wanted(contract, action, quantity, amount):
     """Shares the request asks for, worked out by hand: the quantity when that is all there is;
     else the whole shares its base-currency amount buys at the side of the quote this order pays
