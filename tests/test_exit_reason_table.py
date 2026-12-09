@@ -1,0 +1,192 @@
+"""Which rule each mint site claims, and who reads what the chokepoint cancelled.
+
+Two tables read off the source (AST, not grep), so that a change to either is
+a visible edit of this file and not a line in a larger diff.
+
+1. EXIT REASONS. ``tests/test_exit_reason_wiring.py`` checks that every mint
+   site STATES an ``ExitReason``. It does not check which one, and the value
+   is what decides whether reduction coordination runs: the chokepoint skips
+   it for ``PROTECTIVE_CHILD`` (a bracket leg has no position to coordinate
+   against yet). The resize trim and the restore of a displaced stop minted as
+   ``PROTECTIVE_CHILD`` passed the whole suite (register gap G08, S01 mutants
+   M19 / M20): a trim would go out beside an unconfirmed close, a restored
+   stop beside another owner's stop. The behaviour is pinned in
+   ``test_displaced_record_lifetime.py``; this is the table.
+
+2. THE DISPLACED RECORD. Reduction coordination cancels the caller's own
+   working exits and leaves a record on the executioner. Only a caller that
+   reads it can report or restore what was cancelled. The table lists every
+   function that hands the chokepoint an order and says whether that path
+   reads the record. The paths that do not are BUG-05 (expressive: approve,
+   the executor, the emergency close) or cannot cancel anything (resize, which
+   defers when anything is working); they are listed as such rather than
+   hidden, and the day one of them starts reading the record this table has
+   to be edited.
+"""
+from __future__ import annotations
+
+import ast
+import pathlib
+
+from trader.trading.approved_order import ExitReason
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+
+def _calls(name: str):
+    """(relative path, enclosing function path, call node) for every call of ``name`` in trader/."""
+    found = []
+    for path in sorted((REPO / 'trader').rglob('*.py')):
+        tree = ast.parse(path.read_text())
+        rel = str(path.relative_to(REPO))
+
+        def walk(node, scope):
+            for child in ast.iter_child_nodes(node):
+                inner = scope
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    inner = scope + (child.name,)
+                if isinstance(child, ast.Call):
+                    function = child.func
+                    called = function.attr if isinstance(function, ast.Attribute) else getattr(function, 'id', None)
+                    if called == name:
+                        found.append((rel, '.'.join(scope), child))
+                walk(child, inner)
+
+        walk(tree, ())
+    return found
+
+
+def _keyword(call: ast.Call, name: str) -> str | None:
+    for keyword in call.keywords:
+        if keyword.arg == name:
+            return ast.unparse(keyword.value)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 1. Exit reasons
+# ---------------------------------------------------------------------------
+
+# mint site -> (is_exit, exit_reason), as written in the source
+MINT_SITES = {
+    # The direct path (`mmr buy` / `sell` / `close`): the classifier's verdict against the live position.
+    ('trader/trading/executioner.py', 'TradeExecutioner.place_order'):
+        ('is_exit', 'ExitReason.POSITION_CLASSIFIED'),
+    # Every leg of an expressive order goes through one helper; its callers say which leg (below).
+    ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order._place_and_wait'):
+        ('leg_is_exit', 'leg_reason'),
+    # The resize trim reduces a position it has just read.
+    ('trader/trading/trading_runtime.py', 'Trader._resize_position'):
+        ('True', 'ExitReason.POSITION_CLASSIFIED'),
+    # A standalone protective order, validated exit-class and no larger than the position just above.
+    ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'):
+        ('True', 'ExitReason.VALIDATED_STANDALONE'),
+    # Putting back a displaced protective order.
+    ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'):
+        ('True', 'ExitReason.VALIDATED_STANDALONE'),
+}
+
+# How the expressive path calls its helper: (is the leg an exit?, gate record, reason), per kind of leg.
+ENTRY_LEG = ('is_exit', 'entry_checks', 'ExitReason.POSITION_CLASSIFIED')
+PROTECTIVE_LEG = ('True', None, None)        # no gate record; the helper's default reason applies
+# entries: bracket, trailing, stop-loss, plain | protective legs: take-profit, bracket stop, trail, stop
+EXPRESSIVE_LEGS = {'entry': 4, 'protective': 4}
+
+
+def test_the_reasons_are_these_three():
+    assert {reason.name for reason in ExitReason} == {
+        'POSITION_CLASSIFIED', 'PROTECTIVE_CHILD', 'VALIDATED_STANDALONE'}
+
+
+def test_every_mint_site_claims_the_reason_in_the_table():
+    sites = {(rel, scope): (_keyword(call, 'is_exit'), _keyword(call, 'exit_reason'))
+             for rel, scope, call in _calls('mint_approved_order')}
+    assert len(sites) == len(_calls('mint_approved_order')), 'two mint sites in one function: tell them apart here'
+    assert sites == MINT_SITES, (
+        'a mint site was added, removed, or claims another rule. PROTECTIVE_CHILD skips reduction '
+        'coordination at the chokepoint; any other change decides which orders are gated. '
+        f'New or changed: { {k: v for k, v in sites.items() if MINT_SITES.get(k) != v} }; '
+        f'gone: {sorted(set(MINT_SITES) - set(sites))}')
+
+
+def test_the_expressive_helper_defaults_to_protective_child_and_no_other_default():
+    (helper,) = [node for node in ast.walk(ast.parse((REPO / 'trader/trading/trading_runtime.py').read_text()))
+                 if isinstance(node, ast.AsyncFunctionDef) and node.name == '_place_and_wait']
+    names = [argument.arg for argument in helper.args.args]
+    defaults = dict(zip(names[len(names) - len(helper.args.defaults):],
+                        (ast.unparse(default) for default in helper.args.defaults)))
+    assert defaults == {'leg_is_exit': 'False', 'leg_checks': 'None',
+                        'leg_reason': 'ExitReason.PROTECTIVE_CHILD'}
+
+
+def test_only_entries_are_position_classified_and_only_legs_are_protective_children():
+    legs = [(_keyword(call, 'leg_is_exit'), _keyword(call, 'leg_checks'), _keyword(call, 'leg_reason'))
+            for rel, scope, call in _calls('_place_and_wait')
+            if (rel, scope) == ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order')]
+    assert legs.count(ENTRY_LEG) == EXPRESSIVE_LEGS['entry']
+    assert legs.count(PROTECTIVE_LEG) == EXPRESSIVE_LEGS['protective']
+    assert len(legs) == sum(EXPRESSIVE_LEGS.values()), (
+        f'a leg of the expressive path is minted some other way: '
+        f'{[leg for leg in legs if leg not in (ENTRY_LEG, PROTECTIVE_LEG)]}')
+
+
+# ---------------------------------------------------------------------------
+# 2. Who reads the record of what coordination cancelled
+# ---------------------------------------------------------------------------
+
+READS = 'reads the record'
+# function that hands the chokepoint an order -> does this path read the displaced record, and where / why not
+CHOKEPOINT_CALLERS = {
+    ('trader/trading/executioner.py', 'TradeExecutioner.place_order'):
+        (READS, 'in TraderServiceApi.place_order_simple, after the placement returns'),
+    ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'):
+        (READS, 'in the same function, on every outcome'),
+    ('trader/trading/trading_runtime.py', 'Trader._place_expressive_order._place_and_wait'):
+        ('never', 'BUG-05: approve, the executor and the emergency close neither report nor restore'),
+    ('trader/trading/trading_runtime.py', 'Trader._resize_position'):
+        ('never', 'cannot displace: it defers, with nothing changed, when any working exit exists'),
+    ('trader/trading/trading_runtime.py', 'Trader._restore_displaced'):
+        ('never', 'it is the restore; an exit a restore itself cancels is left on record (BUG-05 family)'),
+}
+RECORD_READERS = {
+    ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order'): 2,     # normal path and except branch
+    ('trader/messaging/trader_service_api.py', 'TraderServiceApi.place_order_simple'): 1,
+}
+
+
+def test_every_path_to_the_chokepoint_is_in_the_table():
+    callers = {(rel, scope) for rel, scope, _call in _calls('subscribe_place_order_direct')}
+    assert callers == set(CHOKEPOINT_CALLERS), (
+        'a function started (or stopped) handing orders to the placement chokepoint. If it can '
+        'send a reduction that is not a bracket leg, coordination can cancel working exits for '
+        'it: say here whether it reads the record. '
+        f'New: {sorted(callers - set(CHOKEPOINT_CALLERS))}; gone: {sorted(set(CHOKEPOINT_CALLERS) - callers)}')
+
+
+def test_the_record_is_read_exactly_where_the_table_says():
+    readers: dict = {}
+    for rel, scope, _call in _calls('pop_displaced'):
+        readers[(rel, scope)] = readers.get((rel, scope), 0) + 1
+    assert readers == RECORD_READERS, (
+        'the set of places that read what reduction coordination cancelled has changed; update '
+        f'CHOKEPOINT_CALLERS with it. Found {readers}')
+    reading = {caller for caller, (verdict, _where) in CHOKEPOINT_CALLERS.items() if verdict == READS}
+    assert reading == {
+        ('trader/trading/executioner.py', 'TradeExecutioner.place_order'),
+        ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order')}
+
+
+def test_the_record_itself_is_touched_only_in_the_executioner():
+    """Coordination appends, the chokepoint resets, ``pop_displaced`` reads and clears - all in
+    one file. Another module reaching for the attribute would give the record a second
+    lifetime nobody has reasoned about."""
+    touching = set()
+    for path in sorted((REPO / 'trader').rglob('*.py')):
+        text = path.read_text()
+        if '_displaced' not in text:
+            continue
+        for node in ast.walk(ast.parse(text)):
+            if ((isinstance(node, ast.Attribute) and node.attr == '_displaced')
+                    or (isinstance(node, ast.Constant) and node.value == '_displaced')):
+                touching.add(str(path.relative_to(REPO)))
+    assert touching == {'trader/trading/executioner.py'}, touching
