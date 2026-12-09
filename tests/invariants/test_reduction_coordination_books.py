@@ -29,6 +29,12 @@ non-blocking OCA groups; beside an earlier send whose outcome is unknown; on
 long and short positions; in whole shares and in eighths (exact in binary
 floating point, so every bound below is an exact comparison).
 
+A working order is not always a stop. It is a stop, a trailing stop, a limit
+(a take-profit) or a market order that has not filled yet, whoever placed
+it; and "another instrument" is the hard one to tell apart: another conId
+under the SAME ticker (the option on the stock, the stock under the option,
+the same company's listing in another country).
+
 The stack is the review harness' ``_coordinated_trader``: the real ``Trader``
 placement paths (``place_expressive_order`` -- approve / the executor;
 ``place_standalone_order`` -- protect; ``TraderServiceApi.place_order_simple``
@@ -39,6 +45,10 @@ exit's side are placed through ``place_standalone_order`` so they carry a
 real reservation; everything else is what an all-clients open-order read
 would have delivered. The earlier send whose outcome is unknown is a real
 one: a protective order whose receipt never came back.
+
+(An order of this runtime that is a market order is placed through
+``place_expressive_order``, the path a close takes; the fake broker fills
+nothing, so it stays working.)
 
 Two parts of the statement do not hold today and are stated as strict
 xfails, each with its pinned counterexamples:
@@ -55,7 +65,7 @@ were placed by this client.
 """
 import asyncio
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -79,6 +89,9 @@ WORKING = ('Submitted', 'PreSubmitted', 'PendingSubmit', 'ApiPending', 'PendingC
            'ValidationError', 'ApiUpdate', 'Disconnected')
 ENDED = ('Filled', 'Cancelled', 'ApiCancelled', 'Inactive')
 DOORS = ('approve', 'protect', 'direct')
+# What a resting order is: a stop, a trailing stop, a limit, or a market order
+# that has not filled. Coordination must not care which.
+KINDS = ('STP', 'TRAIL', 'LMT', 'MKT')
 
 # Not the unit case: a US stock, a foreign listing in another currency, and a
 # contract with a multiplier. Coordination must not care which.
@@ -87,7 +100,16 @@ INSTRUMENTS = (
     Stock('BHP', 'ASX', 'AUD', conId=4036812, primaryExchange='ASX'),
     Option('AUDIT', '20261218', 200, 'C', 'SMART', multiplier='100', currency='USD', conId=200300),
 )
-ELSEWHERE = Stock('OTHER', 'SMART', 'USD', conId=777)
+# "Another instrument", for each of the three: another conId under the SAME
+# ticker. The option on the stock; the same company's New York listing (same
+# ticker, same security type, another conId, exchange and currency); the
+# stock under the option. An order or a position there is not this
+# instrument's, whatever its symbol says.
+ELSEWHERE = (
+    INSTRUMENTS[2],
+    Stock('BHP', 'SMART', 'USD', conId=28709174, primaryExchange='NYSE'),
+    INSTRUMENTS[0],
+)
 
 
 def _class(owner):
@@ -113,6 +135,7 @@ class Resting:
     status: str
     oca: Optional[tuple] = None     # (group, ocaType)
     stamped: bool = False           # orderRef carries an '|mmr:<intent>' suffix
+    kind: str = 'STP'               # one of KINDS
 
     @property
     def competes(self):
@@ -170,6 +193,8 @@ def _capacity(orders):
 
 
 _OCA = st.sampled_from([None, None, None, None, ('g1', 1), ('g1', 1), ('g2', 2), ('g3', 3)])
+# Half the resting orders are stops, the rest are spread over the other kinds.
+_KIND = st.sampled_from(('STP', 'STP') + KINDS)
 
 
 @st.composite
@@ -224,6 +249,8 @@ def _cases(draw, *, id_less_competitors=False, other_clients_in_the_exits_class=
                          min_size=competing, max_size=competing))
     book += draw(st.lists(_bystander(held), min_size=bystanders, max_size=bystanders))
     book = draw(st.permutations(book))
+    # What kind of order each of them is, competitor or bystander, ours or not.
+    book = [replace(order, kind=draw(_KIND)) for order in book]
     return Case(
         instrument=draw(st.integers(min_value=0, max_value=len(INSTRUMENTS) - 1)),
         unit=draw(st.sampled_from([1.0, 0.125])),
@@ -251,11 +278,25 @@ class Outcome:
     untouched: bool                 # every order not sent a cancel still has the status it had
 
 
+async def _rest(trader, here, side, order, quantity, intent, trigger, target):
+    """One working order of this runtime, through the real path for its kind:
+    ``protect`` for a stop, a trailing stop or a limit; the path a close takes
+    for a market order."""
+    if order.kind == 'MKT':
+        return await trader.place_expressive_order(here, side, quantity, {'order_type': 'MARKET'},
+                                                   algo_name=order.owner, client_intent_id=intent)
+    price = {'STP': {'aux_price': trigger}, 'TRAIL': {'trailing_percent': 5.0}, 'LMT': {'limit_price': target}}
+    return await trader.place_standalone_order(here, side, quantity, order.kind, order_ref=order.owner,
+                                               client_intent_id=intent, **price[order.kind])
+
+
 async def _play(home, case):
-    here = INSTRUMENTS[case.instrument]
+    here, elsewhere = INSTRUMENTS[case.instrument], ELSEWHERE[case.instrument]
     unit, sign = case.unit, (1 if case.held > 0 else -1)
     side, far = ('SELL', 'BUY') if sign > 0 else ('BUY', 'SELL')
-    trigger = 8.25 if sign > 0 else 13.75
+    # A stop triggers on the losing side of the market (10), a limit takes
+    # profit on the other.
+    trigger, target = (8.25, 12.5) if sign > 0 else (13.75, 7.5)
     trader = _coordinated_trader(home, held=sign)
     try:
         trader.executioner._cancel_wait_timeout = 0.0
@@ -265,7 +306,7 @@ async def _play(home, case):
         session.tickers = lambda: [quote]
         trader.client.get_snapshot = AsyncMock(return_value=quote)
         trader.get_positions = lambda: [Position(trader.ib_account, here, trader.inventory, 10.0),
-                                        Position(trader.ib_account, ELSEWHERE, case.elsewhere_held * unit, 5.0)]
+                                        Position(trader.ib_account, elsewhere, case.elsewhere_held * unit, 5.0)]
         # While the book is built the position is large, so that every order
         # this runtime places is accepted and none displaces another: the
         # property is about the book the exit FINDS, however it came about.
@@ -288,11 +329,12 @@ async def _play(home, case):
             filled = Decimal(str(order.filled * unit))
             remaining = Decimal(str((order.total - order.filled) * unit))
             if order.ours and order.side == 'same' and order.where == 'here':
-                placed = await trader.place_standalone_order(
-                    here, side, order.total * unit, 'STP', aux_price=trigger, order_ref=order.owner,
-                    client_intent_id=f'resting-{index}')
+                placed = await _rest(trader, here, side, order, order.total * unit, f'resting-{index}',
+                                     trigger, target)
                 assert placed.is_success(), placed.error
                 trade = trader.placed[-1]
+                assert trade.order.orderType == order.kind and float(trade.order.totalQuantity) == order.total * unit, (
+                    f'harness: [{index}] was placed as {trade.order.orderType} {trade.order.totalQuantity}')
                 if order.oca:
                     trade.order.ocaGroup, trade.order.ocaType = order.oca
                 if order.filled:
@@ -301,8 +343,10 @@ async def _play(home, case):
                 trade.orderStatus.status = order.status
                 trader.order_tracker.on_trade(trade)
             else:
-                contract = ELSEWHERE if order.where == 'elsewhere' else here
+                contract = elsewhere if order.where == 'elsewhere' else here
                 reference = f'{order.owner}|mmr:their-intent-{index}' if order.stamped else order.owner
+                price = {'STP': {'auxPrice': trigger}, 'TRAIL': {'trailingPercent': 5.0},
+                         'LMT': {'lmtPrice': target}, 'MKT': {}}[order.kind]
                 if not order.numbered:
                     order_id = 0
                 elif order.client_id == OWN:
@@ -314,9 +358,9 @@ async def _play(home, case):
                 ib_order = Order(
                     orderId=order_id, clientId=order.client_id, permId=880000 + index,
                     action=side if order.side == 'same' else far, totalQuantity=order.total * unit,
-                    orderType='STP', auxPrice=trigger, tif='GTC', orderRef=reference,
+                    orderType=order.kind, tif='GTC', orderRef=reference,
                     account=OTHER_ACCOUNT if order.where == 'other account' else trader.ib_account,
-                    ocaGroup=order.oca[0] if order.oca else '', ocaType=order.oca[1] if order.oca else 0)
+                    ocaGroup=order.oca[0] if order.oca else '', ocaType=order.oca[1] if order.oca else 0, **price)
                 fresh = order.status == 'PendingSubmit' and not order.filled
                 trade = Trade(contract, ib_order, OrderStatus(
                     orderId=order_id, clientId=order.client_id, permId=880000 + index, status=order.status,
@@ -412,6 +456,12 @@ def _stop(owner, total, *, client_id=OWN, numbered=True, filled=0, status='PreSu
     return Resting(side, where, client_id, numbered, owner, total, filled, status, oca)
 
 
+def _resting(kind, owner, total, **how):
+    """The same, as another kind of order: 'LMT', 'TRAIL' or 'MKT'."""
+    return replace(_stop(owner, total, **{'status': 'Submitted' if kind in ('LMT', 'MKT') else 'PreSubmitted', **how}),
+                   kind=kind)
+
+
 _SETTINGS = dict(deadline=None, suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 # A property that is expected to fail must fail the same way on every run,
 # and need not be minimised: its minimal cases are pinned beside it.
@@ -448,6 +498,85 @@ _XFAIL_SETTINGS = dict(derandomize=True, phases=(Phase.explicit, Phase.reuse, Ph
                     _stop('orb_pltr', 4, client_id=TWS, oca=('g', 1))))
 # The exit fits exactly beside an unconfirmed earlier send and a foreign stop.
 @example(case=_case(-12, 5, 'manual', _stop('orb_pltr', 4), unconfirmed=3, door='direct', unit=0.125))
+#
+# -- An earlier send whose outcome is unknown holds its shares --
+# Standing alone, with no order working at all: it holds 5 of the 10, and the
+# exit is the other 5.
+@example(case=_case(10, 6, 'global', unconfirmed=5))
+# It holds all 12 of a short position: a cover has nothing to take, and waits.
+@example(case=_case(-12, 12, 'orb_googl', unconfirmed=12, door='protect'))
+# Beside the owner's own stop: the stop (4) makes room, the claim (3) does
+# not, and the exit is the 7 that are left.
+@example(case=_case(-10, 10, 'orb_pltr', _stop('orb_pltr', 4), unconfirmed=3, door='direct', unit=0.125,
+                    instrument=1))
+# The claim holds everything while the owner's stop is working: the stop is
+# not cancelled for an exit that cannot go out.
+@example(case=_case(10, 5, 'global', _stop('', 4), unconfirmed=10, instrument=2))
+#
+# -- The owner's working exit is not always a stop --
+# A take-profit limit, a trailing stop, a close at market that has not filled:
+# each holds the whole position, and each makes room as a stop would.
+@example(case=_case(100, 100, 'global', _resting('LMT', 'proposal', 100)))
+@example(case=_case(-8, 8, 'orb_pltr', _resting('TRAIL', 'orb_pltr', 8), door='protect', unit=0.125, instrument=1))
+@example(case=_case(10, 10, 'orb_googl', _resting('MKT', 'orb_googl', 10), door='direct', instrument=2))
+# One of each kind, a quarter of the position each: all four make room.
+@example(case=_case(100, 100, '', _stop('manual', 25), _resting('LMT', 'global', 25), _resting('TRAIL', '', 25),
+                    _resting('MKT', 'proposal', 25), limit=True))
+# Other owners' limit, trailing stop and market order hold their shares as
+# their stops do: 60 of 100 between them (and all three are numbered 1).
+@example(case=_case(100, 100, 'orb_googl', _resting('LMT', 'orb_pltr', 20, client_id=OTHER_CLIENT),
+                    _resting('TRAIL', '', 30), _resting('MKT', 'global', 10, client_id=TWS)))
+#
+# -- Several orders at once --
+# Two other owners' stops add up: 2 of 10 are free.
+@example(case=_case(10, 4, 'global', _stop('orb_googl', 4), _stop('orb_pltr', 4, client_id=OTHER_CLIENT)))
+# Client 9's order and TWS's own both carry the number 1 and hold half the
+# position each: two orders, and nothing is free.
+@example(case=_case(10, 10, 'orb_googl', _stop('orb_pltr', 5, client_id=OTHER_CLIENT),
+                    _stop('', 5, client_id=TWS, status='Submitted')))
+# A blocking OCA pair of two other owners can execute its larger leg, not the
+# sum: 4 of 10 are free, and the exit is cut to them.
+@example(case=_case(10, 10, 'global', _stop('orb_googl', 6, oca=('g', 2)),
+                    _stop('orb_pltr', 6, client_id=OTHER_CLIENT, oca=('g', 2), status='Submitted')))
+# A group that does not block (type 3) gives no such protection: its legs add
+# up and hold everything.
+@example(case=_case(10, 4, 'orb_googl', _stop('orb_pltr', 6, oca=('g', 3)), _stop('', 4, oca=('g', 3))))
+# Another owner holds everything: the exit's own owner's stop stays working.
+@example(case=_case(10, 10, 'orb_googl', _stop('orb_googl', 5),
+                    _stop('orb_pltr', 10, client_id=OTHER_CLIENT, status='Submitted')))
+# The owner's stop is already being cancelled: until that is confirmed it
+# holds its shares, and the exit waits for it like for any other.
+@example(case=_case(10, 10, 'global', _stop('', 10, status='PendingCancel')))
+#
+# -- Fractions of a share --
+# 3 shares held, 1.25 held by another owner, 2.25 to sell: a quarter share too
+# many. The exit is the 1.75 that are free -- not 2.25, and not 1.
+@example(case=_case(24, 18, 'global', _stop('orb_pltr', 10), unit=0.125))
+#
+# -- Every working status holds its shares, and no ended one does --
+# Five other owners' orders of 2, one in each of the less usual working
+# states (another client's is fresh: no fill and no remainder reported yet):
+# between them they hold all 10.
+@example(case=_case(10, 2, 'global', _stop('orb_googl', 2, status='ApiPending'),
+                    _stop('orb_pltr', 2, client_id=OTHER_CLIENT, status='PendingSubmit'),
+                    _stop('orb_pltr', 2, status='ValidationError'), _stop('orb_googl', 2, status='ApiUpdate'),
+                    _stop('orb_pltr', 2, status='Disconnected')))
+# Four orders that have ended, one in each way: nothing holds anything, and
+# the exit's own owner's (Inactive) is not sent a cancel.
+@example(case=_case(10, 10, 'orb_googl', _stop('orb_pltr', 10, status='Filled', filled=10),
+                    _stop('orb_pltr', 10, client_id=OTHER_CLIENT, status='Cancelled'),
+                    _stop('', 10, status='ApiCancelled'), _stop('orb_googl', 10, status='Inactive')))
+#
+# -- Another instrument under the same ticker, another account --
+# BHP in New York is not BHP in Sydney: a stop there holds no shares here.
+@example(case=_case(10, 10, 'orb_googl', _stop('orb_pltr', 10, where='elsewhere', status='Submitted'), instrument=1))
+# The owner's stop on the option is not cancelled to close the stock.
+@example(case=_case(10, 10, 'global', _stop('', 10, where='elsewhere')))
+# An order in another account of the same login holds nothing in this one ...
+@example(case=_case(-10, 10, 'orb_googl', _stop('orb_pltr', 10, client_id=OTHER_CLIENT, where='other account'),
+                    door='direct'))
+# ... and the one there under the exit's own owner name is not this exit's to cancel.
+@example(case=_case(10, 10, 'global', _stop('', 10, where='other account', status='Submitted')))
 def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_for_nothing(case):
     """For ALL books whose competing orders carry an order id, and whose
     competing orders of the exit's own owner were placed by this client:
@@ -483,6 +612,11 @@ def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_
     event('outcome: ' + ('placed as requested, nothing cancelled' if fits else
                          'refused, nothing free' if free <= 0 else
                          'own orders displaced' if own else 'clamped around other owners'))
+    event("the owner's own working orders: " + (
+        'none' if not own else 'stops only' if all(order.kind == 'STP' for order in own) else
+        'a limit, trailing stop or market order among them'))
+    if case.unconfirmed and not competing:
+        event('an unconfirmed claim stands alone (nothing is working)')
 
     # (v)
     side = 'SELL' if case.held > 0 else 'BUY'
@@ -525,6 +659,10 @@ def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_
 @example(case=_case(100, 60, 'proposal', _stop('', 100, client_id=OTHER_CLIENT, numbered=False), door='direct'))
 # The same beside the operator's own stop, which may be displaced; the manual order may not.
 @example(case=_case(100, 100, 'global', _stop('', 60), _stop('', 60, client_id=TWS, numbered=False)))
+# A manual take-profit limit, and a market order, likewise without a number.
+@example(case=_case(100, 100, 'global', _resting('LMT', '', 100, client_id=TWS, numbered=False)))
+@example(case=_case(-40, 40, 'manual', _resting('MKT', 'proposal', 40, client_id=OTHER_CLIENT, numbered=False),
+                    door='direct'))
 def test_no_cancel_reaches_another_owners_order_or_an_order_that_has_no_order_id(case):
     """For ALL books -- any client id, any order id including none, several
     manual orders, other clients' orders under the exit's own owner name:
