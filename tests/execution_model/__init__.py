@@ -1,0 +1,29 @@
+"""The harness of the execution model: a sequence-level check of the order-placement path.
+
+The shape of the whole thing: the real order path, unmodified, runs above an
+in-memory socket; on the far side a simulated IB gateway speaks ib_async's own
+protobuf frames and holds the broker's truth; one virtual clock per world makes
+every wait cost nothing and every race a matter of values; and a pure
+specification, which imports nothing from the code it judges, says what the
+broker may be sent and what a caller must never be denied.
+
+This package is the HARNESS half and may change as often as the code under
+test does. What is here so far is the layer BELOW the socket:
+
+    vloop.py       the virtual-time event loop (deadline order, ties in scheduling
+                   order, threads never lose to virtual time, every way of being
+                   stuck has a name) and the two clocks that stand in for ``time``
+    wire.py        framing, message ids, the in-memory transport, and ONE order
+                   frame exactly as the socket carried it
+    gateway.py     SimGateway: orders, executions, positions and what has been
+                   delivered of them; TWS's side of the protocol; latencies that
+                   are enumerated, never drawn
+    UNVERIFIED.md  every broker behaviour modelled without a measurement
+
+None of these imports ``trader``. Their own tests are
+``tests/test_execution_model_loop.py`` and ``tests/test_execution_model_gateway.py``
+(a bare, real ``ib_async.IB`` against the gateway).
+
+Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
+``sys.path`` under pytest, as it is for ``ib3_harness``.
+"""
