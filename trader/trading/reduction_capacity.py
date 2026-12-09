@@ -69,6 +69,25 @@ CONTRACTS
     differ in the last place: ``sum([0.1, 0.2, 0.3]) == 0.6`` while the
     running sum is ``0.6000000000000001``), and why the upper bound carries an
     explicit rounding allowance.
+
+    The lower bounds are the ones that matter (an under-count is the
+    oversell). They pin: every single order; the sum of the independent
+    orders; and the independent orders plus each blocking member — so a group
+    is never read as an alternative to an order outside it. Each rests on
+    monotonic rounding and on one fact about the compensated sum of the
+    groups: it is never below any one of its non-negative terms. NOT pinned by
+    a contract, on purpose: the sum over SEVERAL blocking groups (a book with
+    two groups that reserves only the larger one satisfies every clause). The
+    only clause for it that is exact in doubles restates the body — the same
+    compensated sum over the same terms in the same order; any independent
+    formulation can differ from it in the last place, and a clause with a
+    tolerance would be one more thing that could refuse an exit. That
+    direction is held by the tests (the exact-arithmetic oracle over generated
+    books and the two-group examples), not by CrossHair.
+
+    ``working_quantity`` states both halves of "UNKNOWN iff the report cannot
+    be believed": a postcondition for the answers and ``deal.reason`` for the
+    refusal. CrossHair reads the first and not the second.
 """
 
 import functools
@@ -101,6 +120,18 @@ def is_blocking(oca_group: str, oca_type: int) -> bool:
 
 
 @deal.raises(RuntimeError)
+# UNKNOWN is for a report that cannot be believed and for nothing else. The
+# clause below and this one are the two halves of "UNKNOWN iff unbelievable":
+# without this half, a guard that also refuses a believable zero (every fresh
+# order reports filled 0) satisfies every postcondition, and every exit beside
+# a working order answers UNKNOWN. deal.reason is checked when the function
+# raises; it is enforced at runtime and by the tests. CrossHair does not read
+# this kind of contract, so it does not see an over-refusal.
+@deal.reason(
+    RuntimeError,
+    lambda _: any(not (math.isfinite(number) and 0 <= number < sys.float_info.max)
+                  for number in (_.total, _.filled, _.remaining)),
+    message='answered UNKNOWN for a report in which every number can be believed')
 @deal.ensure(
     lambda _: all(math.isfinite(number) and 0 <= number < sys.float_info.max
                   for number in (_.total, _.filled, _.remaining)),
@@ -146,6 +177,23 @@ def working_quantity(total: float, filled: float, remaining: float) -> float:
                or _.result >= functools.reduce(
                    operator.add, [q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0)),
     message='independent working orders (ocaType 3 included) must reserve their SUM')
+# A blocking group is an alternative among its OWN members, never to the orders
+# outside it: the book reserves the independent orders AND each blocking
+# member. Without this clause `max(independent, groups)` satisfied every other
+# one (20 alone beside a blocking 50 | 30 reserving 50, not 70) — an
+# under-count on a mixed book, which is the harmful direction. Stated per
+# member, so it needs no per-group maximum, and against the same running sum
+# as above, so it is exact in doubles: the body adds the groups' compensated
+# sum, which is never below any one of its non-negative terms, and float
+# addition is monotonic.
+@deal.ensure(
+    lambda _: (not all(isinstance(q, float) and math.isfinite(q) and q >= 0 for q, _g, _t in _.orders)
+               or (lambda independent: all(
+                   _.result >= independent + q for q, g, t in _.orders if g and t in (1, 2)))(
+                       functools.reduce(
+                           operator.add, [q for q, g, t in _.orders if not (g and t in (1, 2))], 0.0))),
+    message='a blocking OCA group is no alternative to the orders outside it: '
+            'the book must reserve the independent orders plus each blocking member')
 # With no blocking group the answer is exactly that running sum: nothing is
 # counted twice either.
 @deal.ensure(
