@@ -50,6 +50,9 @@ WHAT IS PINNED
                                                            [fails today: BUG-02]
          (And, gate or no gate, no more shares than the amount buys: the same
          defect skips the base-currency conversion.)
+         C and D are also stated as ONE property - a request of any shape
+         against a position that moves - which holds only once both defects
+         are gone.                                [fails today: BUG-02, BUG-03]
       E. The gate's fail-closed branches: an order it cannot classify, an
          amount it cannot convert, an amount it cannot size.
 
@@ -391,6 +394,71 @@ class TestAZeroQuantitySentWithAnAmount:
             result = direct(trader, stock(), 'BUY', None, 1015.0)
             assert shares_sent(trader, stock(), 'BUY') == 0.0
         assert not result.is_success() and 'require_proposal_approval' in result.error
+
+
+# --------------------------------------------------------------------------- C and D in one statement
+
+_BUG_02_AND_03 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-02 / BUG-03: a request of ANY shape against a position that moves still opens exposure by '
+    'either defect - a zero quantity sent with an amount passes the gate unsized, and a close the gate '
+    'classified as a pure reduction keeps allow_open=True. It holds only once both are fixed.'))
+
+
+def _send_while_the_position_moves(at_gate, at_server, contract, action, quantity, amount, limit):
+    """As ``_send`` with proposals required, the move placed by WHO is looking instead of by how
+    often: the position is ``at_gate`` until the RPC hands the order to the server, and
+    ``at_server`` from then on. A script by the order of the reads is right while the gate
+    looks exactly once (B and C). At a zero quantity it does not look at all, and the move
+    would land between two reads the server makes without yielding in between - a case that
+    cannot happen, and one no repair at the gate could be expected to cover."""
+    held = [at_gate]
+    with server(held, contract) as trader:
+        trader.require_proposal_approval = True
+        take_up = trader.place_order_simple
+
+        async def taken_up(**order):
+            held[0] = at_server
+            return await take_up(**order)
+
+        trader.place_order_simple = taken_up
+        direct(trader, contract, action, quantity, amount, limit)
+        return shares_sent(trader, contract, action)
+
+
+@st.composite
+def _moving_and_a_request_of_any_shape(draw):
+    """As ``_moving``, with the request in every shape of A and of D: also a quantity AND an
+    amount, a zero with an amount, a zero alone, nothing at all."""
+    at_gate = draw(positions)
+    at_server = draw(st.one_of(st.just(at_gate), positions, positions))
+    quantity, amount = draw(st.one_of(_WELL_FORMED, _ZERO_WITH_AMOUNT))
+    return at_gate, at_server, draw(actions), quantity, amount
+
+
+@_BUG_02_AND_03
+@_SETTINGS
+@example(instrument=stock, moving=(500.0, 0.0, 'SELL', 0, 1015.0), limit=None)
+@given(instrument=instruments, moving=_moving_and_a_request_of_any_shape(), limit=_LIMITS)
+def test_position_moving_and_a_request_of_any_shape_no_share_opens_exposure(instrument, moving, limit):
+    """The rule whole, as the assessment wrote it: for every pair of positions - when the gate
+    looked, when the server acts - and every shape of request, the shares that reach the
+    broker never exceed what reduces the position the server acts on.
+
+    C draws the position moving and the request well-formed; D the request malformed and the
+    position still. Each carries the marker of its own defect, which expires with it. Neither
+    draws the two together, so two repairs that lean on each other - a gate that learns to
+    size a zero quantity, and a close made reduce-only unless it arrived with one - clear
+    every marker of C and of D's first half, and leave this open (tried: they do). The pinned
+    case needs both defects gone: 500 held when the request arrived, none when the server
+    acts, and `mmr sell AUDIT --amount 1015 --quantity 0` sells 126 short."""
+    contract = instrument()
+    at_gate, at_server, action, quantity, amount = moving
+    sent = _send_while_the_position_moves(at_gate, at_server, contract, action, quantity, amount, limit)
+    can_reduce = reducible(action, at_server)
+    assert sent <= can_reduce + 1e-9, (
+        f'{at_gate} held when the request arrived, {at_server} when the server acts: {action} '
+        f'quantity={quantity!r} amount={amount!r} put {sent} shares at the broker - {sent - can_reduce} of '
+        f'them NEW exposure with no approved proposal')
 
 
 # --------------------------------------------------------------------------- E. the gate fails closed
