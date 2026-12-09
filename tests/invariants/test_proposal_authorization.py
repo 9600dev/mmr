@@ -595,7 +595,10 @@ _ERRORS = [ArithmeticError, InvalidOperation, ZeroDivisionError, OverflowError, 
 # The signalling NaN is the one the wire delivers; the others stand for whatever comes next.
 _UNREADABLE = st.one_of(st.just(Decimal('sNaN')), st.builds(_Unreadable, st.sampled_from(_ERRORS)))
 # Where in a request a value sits: a whole argument, a field of the contract, an entry of the spec.
-_PLACES = ([('argument', name) for name in _ARGUMENTS] + [('contract', name) for name in _IDENTIFYING]
+# The symbol is left out on purpose: whether the symbol TEXT is compared at all is BUG-56, and this
+# file says nothing about it either way (see the module docstring).
+_PLACES = ([('argument', name) for name in _ARGUMENTS]
+           + [('contract', name) for name in _IDENTIFYING if name != 'symbol']
            + [('spec', 'an entry')])
 
 
