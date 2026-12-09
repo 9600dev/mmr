@@ -269,6 +269,16 @@ only_mutate = [
     "trader/trading/resize_plan.py",
     "trader/trading/gate_valuation.py",
     "trader/trading/base_amount.py",
+    # WP-06 (2026-12-10). Exit-leg geometry and the protective-trigger rule: the
+    # two pure decisions that keep a stop from firing on arrival. mutmut reaches
+    # _price, exit_geometry_errors and protective_trigger_error here (156
+    # mutants). It does NOT reach ExecutionSpec.validate: it skips every
+    # decorated class and the spec is a dataclass, so the score of this file
+    # says nothing about the structural rules. Those are held by
+    # tests/invariants/test_exit_geometry.py and tests/test_proposal_contracts.py;
+    # with the body of validate moved into a function in a scratch copy, the
+    # two files killed 139 of mutmut's 140 mutants of it (2026-12-10).
+    "trader/trading/proposal.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -497,4 +507,15 @@ pytest_add_cli_args_test_selection = [
     "tests/invariants/test_gate_valuation.py",
     "tests/invariants/test_valuation_path_parity.py",
     "tests/test_money_kernel.py",
+    # WP-06 (2026-12-10), order construction. The two spec files and the
+    # contract table constrain proposal.py; the protect handler reaches the
+    # trigger rule the way the operator does; the standalone boundaries reach
+    # the structural and exit-class kernels through the real stack; the verdict
+    # table feeds order_lifecycle every status word ib_async defines.
+    "tests/invariants/test_exit_geometry.py",
+    "tests/invariants/test_protective_trigger.py",
+    "tests/test_proposal_contracts.py",
+    "tests/test_protect_handler.py",
+    "tests/test_standalone_boundaries.py",
+    "tests/test_multileg_verdict.py",
 ]

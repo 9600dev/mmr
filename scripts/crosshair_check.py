@@ -120,6 +120,14 @@ TARGETS = [
     "trader.trading.gate_valuation.aggregate_exposure",
     "trader.trading.base_amount.local_amount",
     "trader.trading.base_amount.shares_for_base_amount",
+    # WP-06 (2026-12-10). Listed because every contracted function must be, and capped
+    # because the budget is spent in full: a clean result on these two is WEAK evidence.
+    # Both normalise the side with .upper() before any float work, and CrossHair does not
+    # get past that within this budget - it reported no counterexample for nine of ten
+    # seeded mutants of them. Their contracts are enforced at runtime and each is shown
+    # to refuse a wrong answer in tests/test_proposal_contracts.py.
+    ("trader.trading.proposal.exit_geometry_errors", 10),
+    ("trader.trading.proposal.protective_trigger_error", 10),
 ]
 
 
