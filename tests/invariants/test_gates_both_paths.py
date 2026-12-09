@@ -58,6 +58,16 @@ WHAT IS PINNED
          on both paths; and for a position that may have moved since the
          journal failed, under any set of the other states - nothing beyond
          the reducing shares, and every share that reduces by both readings.
+      E. WHAT THE REQUEST SAYS OF ITSELF. The direct RPC still carries
+         ``skip_risk_gate``: once the way an order got past the gates, kept
+         on the wire for old clients, and still sent by
+         `mmr close-all-positions` with every close. What gets past is
+         decided by the position, never by the request. Under each state,
+         under any set of them, and wherever the position goes: the same
+         shares reach the broker with the flag as without it, and the reply
+         succeeds or fails alike. (What those shares must be is A's and B's
+         business; E says that asking changes nothing - in either direction:
+         the flag is no reason to refuse a close.)
 
     The empty set is part of A and B: in this world an order that nothing
     forbids is placed whole, which is what makes "nothing was sent" mean a
@@ -90,6 +100,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from hypothesis import example
 from hypothesis import given, settings, strategies as st
 
 from order_paths_world import (
@@ -603,3 +614,75 @@ def test_a_direct_order_that_closes_as_the_journal_fails_is_placed_whole():
     assert len(failed) == 1, 'not the case told: the journal did not fail this order\'s claim'
     assert sent == 100.0
     assert result.is_success(), result.error
+
+
+# --------------------------------------------------------------------------- E. what the request says of itself
+
+def _place_direct(gates, contract, held_per_read, action, quantity, limit, *, asking):
+    """The order through the direct RPC with ``gates`` in force; ``asking``: the request carries
+    ``skip_risk_gate=True``. Returns (whether the reply says it was placed, total shares the
+    broker was handed for it - and nothing else may have been)."""
+    async def go(trader):
+        arguments = {'skip_risk_gate': True} if asking else {}
+        for name, (arrange, _, _) in _GATES.items():
+            if name in gates:
+                arguments.update(await arrange(trader, contract) or {})
+        return await TraderServiceApi(trader).place_order_simple(
+            contract, action, equity_amount=None, quantity=quantity, limit_price=limit,
+            market_order=limit is None, **arguments)
+
+    with server(held_per_read, contract) as trader:
+        result = asyncio.run(go(trader))
+        return result.is_success(), shares_sent(trader, contract, action)
+
+
+@pytest.mark.parametrize('gate', sorted(_GATES))
+def test_a_request_that_asks_to_skip_the_gates_is_treated_like_any_other(gate):
+    """Under each state the same shares reach the broker with the flag as without it, and the
+    reply succeeds or fails alike - for the close the flag still arrives on, too. The stock at
+    market and the option at a limit, where the state governs them."""
+    _, _, governs = _GATES[gate]
+    wrong, checked = [], 0
+    for instrument, preferred in ((stock, (None, 9.0)), (option, (9.0, None))):
+        governed = [limit for limit in preferred if governs(instrument(), limit)]
+        for what, held, action, quantity, _ in _ORDERS if governed else ():
+            checked += 1
+            plain, asking = (_place_direct({gate}, instrument(), [held], action, quantity, governed[0], asking=flag)
+                             for flag in (False, True))
+            if asking != plain:
+                wrong.append(f'{instrument.__name__} {"MKT" if governed[0] is None else f"LMT {governed[0]}"}, '
+                             f'{what}: (placed, shares) is {plain}, and {asking} for the request that asks')
+    assert checked, f'[{gate}] governs no order in the table'
+    assert not wrong, f'[{gate}] a request changed what became of it by asking:\n  ' + '\n  '.join(wrong)
+
+
+@settings(max_examples=150, deadline=None, derandomize=True)
+@example(instrument=stock, moving=(30.5, 0.0, 'SELL', 50.25), limit=None,
+         gates=frozenset(['proposal approval required']))
+@given(instrument=instruments, moving=_moved_since_the_first_read(), limit=st.sampled_from(_LIMITS),
+       gates=_GATE_SETS)
+def test_asking_to_skip_the_gates_changes_nothing_wherever_the_position_goes(instrument, moving, limit, gates):
+    """The same for any set of states, any order, and a position that moves after the first
+    read of it. Pinned: a crossing order that needs a proposal for its opening half, the
+    position gone by the time the server builds it - what is left is a pure open, refused by
+    the server itself, flag or no flag."""
+    contract = instrument()
+    at_first, later, action, quantity = moving
+    in_force = {gate for gate in gates if _GATES[gate][2](contract, limit)}
+    plain, asking = (_place_direct(in_force, contract, [at_first, later], action, quantity, limit, asking=flag)
+                     for flag in (False, True))
+    assert asking == plain, (
+        f'read {at_first} then {later}: {action} {quantity} {contract.secType} '
+        f'{"MKT" if limit is None else f"LMT {limit}"} under {sorted(in_force) or "no gate state"}: '
+        f'(placed, shares) is {plain}, and {asking} for the request that asks to skip the gates')
+
+
+def test_control_with_every_gate_open_a_request_that_asks_to_skip_them_is_placed_whole():
+    """The flag is no reason to refuse, either: `mmr close-all-positions` sends it with every close."""
+    wrong = []
+    for instrument, limit in ((stock, None), (option, 9.0)):
+        for what, held, action, quantity, _ in _ORDERS:
+            outcome = _place_direct(set(), instrument(), [held], action, quantity, limit, asking=True)
+            if outcome != (True, quantity):
+                wrong.append(f'{instrument.__name__}, {what}: (placed, shares) is {outcome}, not {(True, quantity)}')
+    assert not wrong, 'with every gate open, a request that asks to skip them:\n  ' + '\n  '.join(wrong)
