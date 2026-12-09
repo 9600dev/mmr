@@ -20,7 +20,12 @@ THE PROPERTIES - each names what must never happen
        differ from the approved order in any one or more respects - another
        instrument, the other side, another execution, another owner, another
        idempotency key, a currency or venue other than the one the proposal
-       names, another size - opening is not authorised.
+       names, another size - opening is not authorised. The owner and the
+       key are text a peer chooses, and ALMOST the approved text is not the
+       approved text: another case, a space before or after, a cut, a longer
+       one. An owner matched that loosely puts the order under another
+       owner's name; a key matched that loosely is a second key, and a
+       second key is a second order.
     2. ONLY AN APPROVED ONE. A proposal in any other status authorises
        nothing, and neither does a proposal that does not exist.
     3. THE APPROVED SIZE, NEVER MORE. A quantity proposal authorises exactly
@@ -34,7 +39,11 @@ THE PROPERTIES - each names what must never happen
        direction for free: the SDK files a refused approval as FAILED, which
        is terminal, and the trade the operator approved never happens.
     6. A REQUEST THAT CANNOT BE READ IS A REFUSAL - not an error, and never an
-       authorisation.
+       authorisation. Wherever the unreadable thing sits - an argument, a
+       field of the contract, an entry of the execution spec - and however
+       reading it fails: the wire delivers ``Decimal('sNaN')``, which raises
+       an ArithmeticError when it is compared with a number, and it delivers
+       objects that have some of a contract's fields and lack others.
     7. THE DECISION IS EXACTLY ITS SPECIFICATION. Over its whole (finite)
        domain: authorised if and only if every field agrees, the size is
        approved and the proposal has not expired.
@@ -53,12 +62,13 @@ import datetime as dt
 import itertools
 import math
 
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Any, Dict, Optional, Tuple
 
 from hypothesis import assume, given, settings, strategies as st
 from ib_async import Contract
 from trader.data.proposal_expiry import is_expired
+from trader.objects import TradeLogSimple
 from trader.trading import proposal_authorization as authorization
 from trader.trading.proposal import ExecutionSpec, TradeProposal
 
@@ -168,6 +178,29 @@ def _authorised(row, proposal_id, request, base_value=None, expired=False) -> bo
     return bool(authorization.proposal_authorizes(compared.agreement, sized, expired))
 
 
+def _spellings_near(text: str) -> list:
+    """What a forgiving comparison takes for ``text``, none of which IS ``text``.
+
+    Another case; white space before or after (the kinds ``str.strip`` removes
+    and one it does not); the text without its own surrounding white space; a
+    cut at either end; a longer text that begins with it.
+    """
+    no_break_space, zero_width_space = chr(0xa0), chr(0x200b)
+    variants = {
+        text.upper(), text.lower(), text.swapcase(), text.title(), text.capitalize(), text.casefold(),
+        ' ' + text, text + ' ', ' ' + text + ' ', '\t' + text, text + '\t', text + '\n', text + '\r\n',
+        text + no_break_space, no_break_space + text, text + zero_width_space,
+        text.strip(), text.lstrip(), text.rstrip(),
+        text[:-1], text[1:], text + text[-1:], text + text, text + ':2', text + '.',
+    }
+    variants.discard(text)
+    return sorted(variants)
+
+
+def _near_misses(text: str):
+    return st.sampled_from(_spellings_near(text))
+
+
 # ----------------------------------------------------------------------------- 5 (the control for all)
 
 class TestTheApprovedOrderItselfIsAuthorised:
@@ -260,6 +293,70 @@ class TestOnlyItsOwnOrder:
     @given(approved=_approved(names=('venue',)), route=_VENUES, listing=_VENUES)
     def test_a_venue_other_than_the_one_named_is_never_authorised(self, approved, route, listing):
         assume(approved.row.exchange not in (route, listing))
+        request = approved.with_contract(exchange=route, primaryExchange=listing)
+        assert not _authorised(approved.row, approved.proposal_id, request, _within_budget(approved.row))
+
+    @_SETTINGS
+    @given(approved=_approved(), data=st.data())
+    def test_a_near_miss_of_the_owner_is_never_authorised(self, approved, data):
+        """Almost the approved owner is another owner.
+
+        The order would carry that name: its fills, the working exits it may
+        displace and the turnover it is counted against would be someone
+        else's - or nobody's.
+        """
+        near = data.draw(_near_misses(approved.request['algo_name']))
+        request = approved.with_request(algo_name=near)
+        assert not _authorised(approved.row, approved.proposal_id, request, _within_budget(approved.row))
+
+    @_SETTINGS
+    @given(approved=_approved(), data=st.data())
+    def test_a_near_miss_of_the_idempotency_key_is_never_authorised(self, approved, data):
+        """Almost the approved key is another key - and the intent journal, which keys by the
+        exact text, would take it for a fresh one: one approval, two orders."""
+        near = data.draw(_near_misses(approved.request['client_intent_id']))
+        request = approved.with_request(client_intent_id=near)
+        assert not _authorised(approved.row, approved.proposal_id, request, _within_budget(approved.row))
+
+    def test_pinned_the_owner_and_the_key_in_another_case_and_with_a_space(self):
+        """The four wrong comparisons that passed every test: owner or key compared without
+        regard to case, or with surrounding white space stripped from both sides."""
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, status='APPROVED',
+                            metadata={'con_id': 4391, 'strategy': 'orb_amd'})
+        exact = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
+                                       primaryExchange='NASDAQ', currency='USD'),
+                     action='BUY', quantity=7.0, execution_spec=ExecutionSpec().to_dict(),
+                     algo_name='orb_amd', client_intent_id='proposal:17')
+        assert _authorised(row, 17, exact)
+        for owner in ('ORB_AMD', 'Orb_Amd', 'orb_amd ', ' orb_amd', 'orb_amd\n', 'orb_am', 'orb_amd2'):
+            assert not _authorised(row, 17, {**exact, 'algo_name': owner}), owner
+        for key in ('PROPOSAL:17', 'Proposal:17', 'proposal:17 ', ' proposal:17', 'proposal:17\n',
+                    'proposal:1', 'proposal:170', 'proposal:17:2'):
+            assert not _authorised(row, 17, {**exact, 'client_intent_id': key}), key
+
+    def test_the_near_misses_are_near_and_are_misses(self):
+        """Guard the guard: the family holds another case, padding a strip() removes, the stripped
+        text, a cut and a longer one - and never the text itself."""
+        for text in ('orb_amd', 'proposal', 'proposal:17', ' Padded Name ', 'A', 'z9'):
+            near = _spellings_near(text)
+            assert text not in near
+            assert {text.upper(), text.lower(), text + ' ', ' ' + text, text[:-1], text + ':2'} - {text} <= set(near)
+            assert any(variant.strip() == text.strip() for variant in near)
+            assert any(variant.lower() == text.lower() for variant in near)
+        assert 'Padded Name' in _spellings_near(' Padded Name ')
+
+    @_SETTINGS
+    @given(approved=_approved(names=('currency',)), blank=st.sampled_from(['', None, 0]))
+    def test_a_contract_that_states_no_currency_is_not_in_the_currency_named(self, approved, blank):
+        """Saying nothing is not agreeing: the hint is the proposal's, and only a contract in that
+        currency satisfies it."""
+        request = approved.with_contract(currency=blank)
+        assert not _authorised(approved.row, approved.proposal_id, request, _within_budget(approved.row))
+
+    @_SETTINGS
+    @given(approved=_approved(names=('venue',)), route=st.sampled_from(['', None]),
+           listing=st.sampled_from(['', None]))
+    def test_a_contract_that_names_no_venue_is_not_at_the_venue_named(self, approved, route, listing):
         request = approved.with_contract(exchange=route, primaryExchange=listing)
         assert not _authorised(approved.row, approved.proposal_id, request, _within_budget(approved.row))
 
@@ -473,6 +570,35 @@ _ARGUMENTS = ['contract', 'action', 'quantity', 'execution_spec', 'algo_name', '
 _IDENTIFYING = ('symbol', 'secType', 'conId', 'currency', 'exchange', 'primaryExchange')
 
 
+class _Unreadable:
+    """A value that answers nothing: compared, hashed, converted or asked whether it is true, it raises."""
+
+    def __init__(self, error: type):
+        self.error = error
+
+    def _refuse(self, *args: Any, **kwargs: Any):
+        raise self.error('this value cannot be read')
+
+    __eq__ = __ne__ = __lt__ = __le__ = __gt__ = __ge__ = _refuse                          # type: ignore[assignment]
+    __hash__ = __bool__ = __float__ = __int__ = __index__ = __len__ = __iter__ = _refuse   # type: ignore[assignment]
+
+    def __repr__(self) -> str:
+        return f'<unreadable: raises {self.error.__name__}>'
+
+
+# The ways reading a value can fail. Not one kind: an earlier form of the match
+# expected TypeError and ValueError and was undone by an ArithmeticError.
+_ERRORS = [ArithmeticError, InvalidOperation, ZeroDivisionError, OverflowError, FloatingPointError,
+           TypeError, ValueError, UnicodeError, LookupError, KeyError, IndexError, AttributeError,
+           RuntimeError, RecursionError, NotImplementedError, AssertionError, OSError, EOFError,
+           BufferError, StopIteration, Exception]
+# The signalling NaN is the one the wire delivers; the others stand for whatever comes next.
+_UNREADABLE = st.one_of(st.just(Decimal('sNaN')), st.builds(_Unreadable, st.sampled_from(_ERRORS)))
+# Where in a request a value sits: a whole argument, a field of the contract, an entry of the spec.
+_PLACES = ([('argument', name) for name in _ARGUMENTS] + [('contract', name) for name in _IDENTIFYING]
+           + [('spec', 'an entry')])
+
+
 class TestARequestThatCannotBeReadIsARefusal:
     @_SETTINGS
     @given(approved=_approved(sized_by='quantity'), argument=st.sampled_from(_ARGUMENTS), data=st.data())
@@ -515,6 +641,114 @@ class TestARequestThatCannotBeReadIsARefusal:
                        client_intent_id='proposal:17')
         assert not _authorised(row, 17, request)
         assert not authorization.compare(row, 17, **request).agreement.con_id
+
+    # -- a VALUE that cannot be read, wherever it sits ----------------------------------
+
+    @_SETTINGS
+    @given(approved=_approved(sized_by='quantity'), where=st.sampled_from(_PLACES), unreadable=_UNREADABLE,
+           data=st.data())
+    def test_a_value_that_cannot_be_read_is_refused_not_raised(self, approved, where, unreadable, data):
+        """For ALL approved orders, ALL places in the request and ALL ways reading can fail.
+
+        The answer is no, and it is an answer: never an exception, whatever
+        kind the unreadable value raises. It is yes only where the value sits
+        in a field nothing asks for - the currency of a proposal that names
+        none, a venue field of a proposal that names no venue - because then
+        the request IS the approved order in everything the proposal states.
+        """
+        row = approved.row
+        kind, name = where
+        if kind == 'argument':
+            request = approved.with_request(**{name: unreadable})
+        elif kind == 'contract':
+            request = approved.with_contract(**{name: unreadable})
+        else:
+            entry = data.draw(st.sampled_from(sorted(approved.request['execution_spec'])))
+            request = approved.with_request(
+                execution_spec={**approved.request['execution_spec'], entry: unreadable})
+        not_asked_for = (kind == 'contract' and (
+            (name == 'currency' and not row.currency)
+            or (name in ('exchange', 'primaryExchange') and not row.exchange)))
+        assert _authorised(row, approved.proposal_id, request) is not_asked_for
+
+    @_SETTINGS
+    @given(approved=_approved(sized_by='quantity'), unreadable=_UNREADABLE, data=st.data())
+    def test_an_unreadable_value_beside_another_difference_is_still_a_refusal(self, approved, unreadable, data):
+        """An earlier difference does not turn the answer into an error, nor a later one into a yes."""
+        other = 'SELL' if approved.row.action == 'BUY' else 'BUY'
+        field = data.draw(st.sampled_from(['symbol', 'secType', 'conId', 'currency', 'exchange']))
+        request = approved.with_contract(**{field: unreadable})
+        assert not _authorised(approved.row, approved.proposal_id, {**request, 'action': other})
+        request = approved.with_request(quantity=unreadable)
+        assert not _authorised(approved.row, approved.proposal_id, {**request, 'algo_name': 'someone else'})
+
+    def test_pinned_a_signalling_nan_where_a_number_belongs(self):
+        """The counterexample of record. ``Decimal('sNaN')`` crosses the RPC wire, and comparing it
+        with a number raises decimal.InvalidOperation: an ArithmeticError, neither the TypeError nor
+        the ValueError a malformed value usually gives. An earlier form of the match let it out."""
+        snan = Decimal('sNaN')
+        try:
+            100 == snan
+        except InvalidOperation as raised:
+            assert isinstance(raised, ArithmeticError) and not isinstance(raised, (TypeError, ValueError))
+        else:
+            raise AssertionError('comparing a number with a signalling NaN no longer raises: '
+                                 'this pin has lost its counterexample')
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED',
+                            execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5))
+        exact = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
+                                       primaryExchange='NASDAQ', currency='USD'),
+                     action='BUY', quantity=7.0, execution_spec=row.execution.to_dict(),
+                     algo_name='proposal', client_intent_id='proposal:17')
+        assert _authorised(row, 17, exact)
+        as_the_conid = {**exact, 'contract': Contract(symbol='AMD', secType='STK', conId=snan, exchange='SMART',
+                                                      primaryExchange='NASDAQ', currency='USD')}
+        as_the_limit = {**exact, 'execution_spec': {**exact['execution_spec'], 'limit_price': snan}}
+        as_a_flag = {**exact, 'execution_spec': {**exact['execution_spec'], 'outside_rth': snan}}
+        as_the_quantity = {**exact, 'quantity': snan}
+        for request in (as_the_conid, as_the_limit, as_a_flag, as_the_quantity):
+            assert not _authorised(row, 17, request)
+            # and beside an earlier difference - the other side, a row that is not APPROVED
+            assert not _authorised(row, 17, {**request, 'action': 'SELL'})
+            pending = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='PENDING',
+                                    execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5))
+            assert not _authorised(pending, 17, request)
+        compared = authorization.compare(row, 17, **as_the_conid)
+        assert [flag for flag, agrees in compared.agreement._asdict().items() if not agrees] == ['con_id']
+
+    # -- an object that has some of a contract's fields ----------------------------------
+
+    @_SETTINGS
+    @given(approved=_approved(names=('venue',)), lacking=st.sampled_from(['exchange', 'primaryExchange']))
+    def test_a_contract_that_lacks_a_venue_field_is_not_at_the_venue_named(self, approved, lacking):
+        """Not even when the field it HAS names the venue.
+
+        The hint is satisfied by the route or by the listing exchange of a
+        CONTRACT. An object with only one of the two is something else that
+        happens to carry a venue; the order it describes is not the one that
+        was reviewed.
+        """
+        contract = approved.request['contract']
+        present = {name: getattr(contract, name) for name in _IDENTIFYING if name != lacking}
+        partial = type('PartialContract', (), present)()
+        assert not _authorised(approved.row, approved.proposal_id, approved.with_request(contract=partial),
+                               _within_budget(approved.row))
+
+    def test_pinned_a_trade_log_row_where_the_contract_belongs(self):
+        """The counterexample of record. ``trader.objects.TradeLogSimple`` crosses the RPC wire and
+        has a symbol, a security type, a conId, a currency and an exchange - and no listing exchange.
+        Sent as the contract of a proposal that names its exchange, an earlier form of the match
+        authorised it; the placement path then failed and left the approval spent."""
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED',
+                            exchange='NASDAQ', currency='USD')
+        fields = dict(conId=4391, secType='STK', symbol='AMD', exchange='NASDAQ', currency='USD')
+        sent = TradeLogSimple(time=dt.datetime(2026, 12, 8, 15, 0), **fields)
+        assert not hasattr(sent, 'primaryExchange')
+        request = dict(contract=sent, action='BUY', quantity=7.0, execution_spec=ExecutionSpec().to_dict(),
+                       algo_name='proposal', client_intent_id='proposal:17')
+        assert not _authorised(row, 17, request)
+        # the control: the same fields on a contract are the approved order
+        assert _authorised(row, 17, {**request, 'contract': Contract(**fields)})
 
 
 # ----------------------------------------------------------------------------- 7
