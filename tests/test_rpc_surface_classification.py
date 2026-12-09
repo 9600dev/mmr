@@ -717,6 +717,9 @@ _MUTATING_METHODS = frozenset({
 })
 _WRITING_DUNDERS = frozenset({'__setattr__', '__delattr__', '__setitem__', '__delitem__',
                               '__iadd__', '__ior__', '__iand__', '__isub__'})
+# Plain functions whose result IS (part of) what they were given, not a new value.
+_HANDS_BACK_ITS_ARGUMENT = frozenset({'getattr', 'vars', 'type', 'next', 'iter', 'reversed', 'enumerate',
+                                      'zip', 'filter', 'max', 'min'})
 
 
 def _bound_names(target: Optional[ast.AST]) -> List[str]:
@@ -790,11 +793,11 @@ class _Flow:
             return self.from_the_service(node.body) or self.from_the_service(node.orelse)
         if isinstance(node, ast.Call):
             if isinstance(node.func, ast.Name):
-                # getattr(part, ...) and vars(part) hand back the part's own state. Any other
-                # plain function (list, dict, sorted, asdict, a helper of the module) is taken
-                # to build a new value: storing into THAT changes nothing the service holds.
-                return (node.func.id in ('getattr', 'vars') and bool(node.args)
-                        and self.from_the_service(node.args[0]))
+                # These hand back the thing itself, its state, its type or one of its elements.
+                # Any other plain function (list, dict, sorted, asdict, a helper of the module)
+                # is taken to build a new value: storing into THAT changes nothing the service holds.
+                return (node.func.id in _HANDS_BACK_ITS_ARGUMENT
+                        and any(self.from_the_service(argument) for argument in node.args))
             return self.from_the_service(node.func)        # a method of the service, or of what it returned
         return False
 
@@ -871,6 +874,11 @@ def _parsed_endpoint(body: str) -> _Endpoint:
     "contracts = self.trader.zmq_pubsub_contracts\ncontracts.update({})",
     "if (limits := self.trader.risk_gate.limits):\n    limits.max_open_orders = 1",
     "self.trader.risk_gate.limits.__setattr__('max_open_orders', 1)",
+    "type(self.trader.risk_gate.limits).max_open_orders = 10 ** 9",
+    "next(iter(self.trader.get_positions())).account = 'DU_OTHER'",
+    "for index, position in enumerate(self.trader.get_positions()):\n    position.account = 'DU_OTHER'",
+    "[setattr(position, 'account', 'DU_OTHER') for position in self.trader.get_positions()]",
+    "largest = max(self.trader.get_positions(), key=abs)\nlargest.position = 0",
 ])
 def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     """Guard the guard: each of these is a READ endpoint that is not one."""
@@ -911,7 +919,7 @@ class _Witness:
         everyone.append(self)
 
     def _child(self, path: str) -> '_Witness':
-        return _Witness(self._log, path, self._all)
+        return type(self)(self._log, path, self._all)
 
     def __getattr__(self, name: str) -> '_Witness':
         if name.startswith('__') and name.endswith('__'):
@@ -953,8 +961,17 @@ class _Witness:
         return True
 
     def written_behind_its_back(self) -> List[str]:
-        return [f'{witness._path or "<service>"}.{name} written directly'
-                for witness in self._all for name in sorted(set(vars(witness)) - self._OWN)]
+        """Names written into an instance directly, or onto the class of this run's witnesses."""
+        found = [f'{witness._path or "<service>"}.{name} written directly'
+                 for witness in self._all for name in sorted(set(vars(witness)) - self._OWN)]
+        return found + [f'type(...).{name} written' for name in sorted(vars(type(self)))
+                        if name not in ('__module__', '__doc__', '__firstlineno__', '__static_attributes__')]
+
+
+def _witness() -> Tuple['_Witness', List[str]]:
+    """A service object for one run, of a class of its own: ``type(x).name = ...`` shows, and stays here."""
+    log: List[str] = []
+    return type('_WitnessOfOneRun', (_Witness,), {})(log, '', []), log
 
 
 def _run_on(api, name: str) -> None:
@@ -974,8 +991,7 @@ def _run_on(api, name: str) -> None:
 @pytest.mark.parametrize('api_class,name', _NOT_AN_OPERATOR_ACT, ids=_NOT_AN_OPERATOR_ACT_IDS)
 def test_only_an_operator_act_mutates_the_service_or_what_it_returns(api_class, name):
     """5b. Executed: nothing was stored into, deleted from or told to change itself."""
-    log: List[str] = []
-    service = _Witness(log, '', [])
+    service, log = _witness()
     _run_on(api_class(service), name)
     assert log == [], f'{api_class.__name__}.{name} mutated: {log}'
     assert service.written_behind_its_back() == [], f'{api_class.__name__}.{name}'
@@ -985,8 +1001,7 @@ def test_only_an_operator_act_mutates_the_service_or_what_it_returns(api_class, 
 def test_the_witness_sees_a_write_however_it_is_spelled():
     """Guard the guard, on the object the endpoints are run on."""
     def done(act) -> List[str]:
-        log: List[str] = []
-        service = _Witness(log, '', [])
+        service, log = _witness()
         act(service)
         return log + service.written_behind_its_back()
 
@@ -1005,8 +1020,13 @@ def test_the_witness_sees_a_write_however_it_is_spelled():
             position.account = 'DU_OTHER'
         del trader.book.get_orders()[7]
 
+    def on_its_class(trader):
+        type(trader.risk_gate.limits).max_open_orders = 10 ** 9
+
     assert done(through_vars) == ['risk_gate.limits.max_open_orders written directly']
     assert done(through_the_type) == ['risk_gate.limits.max_open_orders written directly']
+    assert done(on_its_class) == ['type(...).max_open_orders written']
+    assert 'max_open_orders' not in vars(_Witness)
     assert done(on_what_a_call_returned) == ['status().clear(...)']
     assert done(on_an_item_of_it) == ['get_positions()[*].account = ...', 'del book.get_orders()[7]']
     assert done(lambda trader: [trader.status(), trader.risk_gate.limits.max_open_orders,
