@@ -209,22 +209,26 @@ def budget_valuation_needed(compared: Comparison) -> bool:
             and compared.approved_amount is not None)
 
 
+# Every postcondition below is wrapped in bool(): deal reads a validator that
+# returns a str as a FAILURE carrying that text, and an unwrapped ``a or b``
+# returns its operand. A valuation whose ``evaluable`` is the text 'yes' is a
+# yes to the code (as it was inline), and must be one to its contract.
 @deal.ensure(
-    lambda _: not _.result or _.approved_quantity is not None or _.approved_amount is not None,
+    lambda _: bool(not _.result or _.approved_quantity is not None or _.approved_amount is not None),
     message='a proposal with neither a quantity nor an amount approved a size')
 @deal.ensure(
-    lambda _: not _.result or _.approved_quantity is None
-    or float(_.approved_quantity) == _.quantity,
+    lambda _: bool(not _.result or _.approved_quantity is None
+                   or float(_.approved_quantity) == _.quantity),
     message='a quantity other than the approved one was accepted')
 @deal.ensure(
-    lambda _: not _.result or _.approved_quantity is not None
-    or (_.base_value is not None and _.base_value.evaluable),
+    lambda _: bool(not _.result or _.approved_quantity is not None
+                   or (_.base_value is not None and _.base_value.evaluable)),
     message='an amount-sized proposal approved a quantity the server could not value')
 @deal.ensure(
-    lambda _: not _.result or _.approved_quantity is not None
-    or (_.approved_amount is not None and _.base_value is not None
-        and math.isfinite(_.approved_amount)
-        and _.base_value.base <= _.approved_amount * (1.0 + BUDGET_MATCH_TOLERANCE)),
+    lambda _: bool(not _.result or _.approved_quantity is not None
+                   or (_.approved_amount is not None and _.base_value is not None
+                       and math.isfinite(_.approved_amount)
+                       and _.base_value.base <= _.approved_amount * (1.0 + BUDGET_MATCH_TOLERANCE))),
     message='a quantity worth more than the approved amount (plus tolerance) was accepted')
 @deal.ensure(
     lambda _: bool(_.result) or not (
@@ -269,35 +273,35 @@ def sized_as_approved(compared: Comparison, base_value: Optional[BaseValue]) -> 
 
 
 @deal.ensure(
-    lambda _: not _.result or not _.expired,
+    lambda _: bool(not _.result or not _.expired),
     message='an opening was authorised by a proposal older than its time to live')
 @deal.ensure(
-    lambda _: not _.result or _.agreement.approved,
+    lambda _: bool(not _.result or _.agreement.approved),
     message='an opening was authorised by a proposal that is missing or not APPROVED')
 @deal.ensure(
-    lambda _: not _.result or _.agreement.side,
+    lambda _: bool(not _.result or _.agreement.side),
     message='an opening was authorised by a proposal for the other side')
 @deal.ensure(
-    lambda _: not _.result or (_.agreement.symbol and _.agreement.sec_type
-                               and _.agreement.con_id),
+    lambda _: bool(not _.result or (_.agreement.symbol and _.agreement.sec_type
+                                    and _.agreement.con_id)),
     message='an opening was authorised by a proposal for another instrument')
 @deal.ensure(
-    lambda _: not _.result or (_.agreement.currency and _.agreement.exchange),
+    lambda _: bool(not _.result or (_.agreement.currency and _.agreement.exchange)),
     message='an opening was authorised by a proposal that names another currency or venue')
 @deal.ensure(
-    lambda _: not _.result or _.agreement.execution,
+    lambda _: bool(not _.result or _.agreement.execution),
     message='an opening was authorised by a proposal with another execution spec')
 @deal.ensure(
-    lambda _: not _.result or (_.agreement.owner and _.agreement.intent),
+    lambda _: bool(not _.result or (_.agreement.owner and _.agreement.intent)),
     message='an opening was authorised by a proposal of another owner, or under another idempotency key')
 @deal.ensure(
-    lambda _: not _.result or _.agreement.quantity_valid,
+    lambda _: bool(not _.result or _.agreement.quantity_valid),
     message='an opening was authorised for a quantity that is not a finite positive number')
 @deal.ensure(
-    lambda _: not _.result or _.sized,
+    lambda _: bool(not _.result or _.sized),
     message='an opening was authorised for a size the proposal does not approve')
 @deal.ensure(
-    lambda _: bool(_.result) or _.expired or not all(_.agreement) or not _.sized,
+    lambda _: bool(_.result or _.expired or not all(_.agreement) or not _.sized),
     message='the exact order of an APPROVED, unexpired proposal was refused')
 def proposal_authorizes(agreement: Agreement, sized: bool, expired: bool) -> bool:
     """The stored proposal authorises this request to OPEN exposure.
