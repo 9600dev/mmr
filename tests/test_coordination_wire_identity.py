@@ -36,7 +36,9 @@ connect-time read asks for every client's orders.
 
 A working order here is a stop, a trailing stop, a limit or a market order
 that has not filled: the cancel an exit writes for its owner's order does
-not depend on which.
+not depend on which. Nor does it depend on what the exit is: a close at
+market, or a stop, a trailing stop or a take-profit limit placed through
+``protect``.
 
 A strict xfail expects an ``AssertionError`` about the harm. What a test
 needs to be true BEFORE it can show the harm (the other client's order is
@@ -283,10 +285,19 @@ class _Desk:
                  f'expected a working {kind} order: {trade.order.orderType} {trade.orderStatus.status}')
         return trade
 
-    async def exit(self, contract, quantity, owner, intent='the-exit'):
-        action = 'SELL' if self.positions[contract.conId] > 0 else 'BUY'
-        result = await self.trader.place_expressive_order(
-            contract, action, quantity, {'order_type': 'MARKET'}, algo_name=owner, client_intent_id=intent)
+    async def exit(self, contract, quantity, owner, intent='the-exit', kind='MKT'):
+        """The exit under test: a close at market through ``approve``, or --
+        through ``protect`` -- a stop, a trailing stop or a take-profit limit."""
+        held = self.positions[contract.conId]
+        action = 'SELL' if held > 0 else 'BUY'
+        if kind == 'MKT':
+            result = await self.trader.place_expressive_order(
+                contract, action, quantity, {'order_type': 'MARKET'}, algo_name=owner, client_intent_id=intent)
+        else:
+            price = {'STP': {'aux_price': 8.25 if held > 0 else 13.75}, 'TRAIL': {'trailing_percent': 5.0},
+                     'LMT': {'limit_price': 12.5 if held > 0 else 7.5}}[kind]
+            result = await self.trader.place_standalone_order(contract, action, quantity, kind, order_ref=owner,
+                                                              client_intent_id=intent, **price)
         await asyncio.sleep(0)              # let the gateway's answers land
         return result
 
@@ -357,6 +368,57 @@ async def test_an_exit_cancels_its_owners_working_order_of_any_kind_by_its_own_n
     side = 'SELL' if aaa > 0 else 'BUY'
     assert d.gateway.placed_quantities(before) == [(AAA.conId, side, abs(aaa))]
     assert d.gateway.working_at_the_broker(AAA, side) == abs(aaa)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('aaa,bbb', [(100, 50), (-80, -30)])
+@pytest.mark.parametrize('resting', ['STP', 'LMT'])
+@pytest.mark.parametrize('kind', ['STP', 'TRAIL', 'LMT'])
+async def test_a_protective_order_of_any_kind_writes_one_cancel_for_the_order_it_replaces_and_then_itself(
+        desk, aaa, bbb, resting, kind):
+    """The exit is not always a market order. `protect` for shares the
+    strategy's working exit (a stop, or a take-profit) already holds, with a
+    stop, a trailing stop or a take-profit limit: ONE cancel is written,
+    carrying that order's number, and then ONE order of the kind asked for.
+    The two are never on the book together, and the other strategy's order
+    on the other instrument is not named."""
+    d = desk(aaa, bbb)
+    untouched = await d.protect(BBB, abs(bbb), owner='orb_bbb', kind=resting)
+    old = await d.protect(AAA, abs(aaa), owner='orb_aaa', kind=resting)
+    before = len(d.gateway.placed)
+
+    result = await d.exit(AAA, abs(aaa), 'orb_aaa', kind=kind)
+
+    assert result.is_success(), result.error
+    assert d.gateway.cancels == [old.order.orderId], (
+        f'the working {resting} order {old.order.orderId} was not displaced: cancels {d.gateway.cancels}')
+    side = 'SELL' if aaa > 0 else 'BUY'
+    assert [(request.contract.conId, request.order.action, request.order.orderType,
+             Decimal(request.order.totalQuantity)) for request in d.gateway.placed[before:]] == [
+        (AAA.conId, side, kind, abs(aaa))]
+    assert d.gateway.working_at_the_broker(AAA, side) == abs(aaa)
+    assert old.orderStatus.status == 'Cancelled'
+    assert untouched.orderStatus.status in ('Submitted', 'PreSubmitted')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('kind', ['STP', 'TRAIL', 'LMT'])
+async def test_a_protective_order_of_any_kind_waits_behind_another_clients_order_and_writes_nothing(desk, kind):
+    """Client 9's order (another owner's) holds the whole position. A stop, a
+    trailing stop or a take-profit placed through `protect` is refused
+    DEFERRED like any other exit: no cancel and no order is written."""
+    d = desk()
+    await d.protect(BBB, 50, owner='orb_bbb')                      # our order 100, on another instrument
+    d.gateway.other_order(AAA, 'SELL', 100, order_id=100, owner='orb_theirs')
+    await d.connect_time_read()
+    before = len(d.gateway.placed)
+
+    result = await d.exit(AAA, 100, 'orb_aaa', kind=kind)
+
+    assert not result.is_success() and 'DEFERRED' in result.error, result.error
+    assert d.gateway.cancels == [], 'a cancel was written for an order another client owns'
+    assert d.gateway.placed_orders(before) == []
+    assert d.gateway.working_at_the_broker(AAA, 'SELL') == 100
 
 
 @pytest.mark.asyncio
@@ -590,6 +652,42 @@ async def test_two_manual_orders_on_one_instrument_are_two_working_orders(desk):
         f'{[float(trade.order.totalQuantity) for trade in seen]}')
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-10: two manual orders (order id 0) are invisible to the first pass of coordination AND collapse '
+    'into one row of the working set, so an exit is placed in full beside orders that already hold nine '
+    'tenths of the position'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('exit_owner', ['orb_aaa', 'global'])
+@pytest.mark.parametrize('aaa', [100, -100])
+async def test_what_is_working_beside_two_manual_orders_never_exceeds_the_position(desk, aaa, exit_owner):
+    """The harm behind the test above, and nothing about how the working set
+    is read: 100 held, a manual stop for 60 and a manual take-profit for 30
+    are working, and an exit of everything is requested. Ten shares are
+    free. Whatever the exit does about that -- goes out for the ten, or waits
+    -- what can then execute at the broker is at most the position, and no
+    cancel is written for an order that has no number.
+
+    It takes BOTH halves of BUG-10 to get there, and the client-id test of
+    BUG-11 with them. Seen by the first pass but still collapsed into one row
+    (the 30), a strategy's exit is cut to 70: 160 working against 100. And an
+    operator's exit, whose class a blank-orderRef manual order falls in,
+    writes a cancel for order id 0."""
+    d = desk(aaa, 50)
+    side = 'SELL' if aaa > 0 else 'BUY'
+    stop = d.gateway.other_order(AAA, side, 60, client_id=TWS, order_id=0, perm_id=9001, order_type='STP')
+    target = d.gateway.other_order(AAA, side, 30, client_id=TWS, order_id=0, perm_id=9002, order_type='LMT')
+    await d.connect_time_read()
+    _require(sorted(trade.order.permId for trade in d.ib.openTrades()) == [stop.permId, target.permId]
+             and d.gateway.working_at_the_broker(AAA, side) == 90,
+             'premise: the broker reports the two manual orders, 90 between them')
+
+    await d.exit(AAA, 100, exit_owner)
+
+    working = d.gateway.working_at_the_broker(AAA, side)
+    assert working <= 100, f'{side} {working:g} is working against 100 held'
+    assert d.gateway.cancels == [], f'CancelOrderRequest written for order ids {d.gateway.cancels}'
+
+
 # ---------------------------------------------------------------------------
 # BUG-34: other clients' orders are only as fresh as the last all-clients read
 # ---------------------------------------------------------------------------
@@ -774,7 +872,8 @@ def _wire_books(draw):
     session placed on either, on either side; working orders of client 9 and
     of TWS on AAA (either side, with a number that may collide with ours, or
     with none); every one of them a stop, a trailing stop, a limit or a
-    market order; and an exit of AAA.
+    market order; and an exit of AAA -- a close at market, or a stop, a
+    trailing stop or a take-profit limit placed through `protect`.
 
     Supported domain: another client's order on the exit's side that carries
     a number belongs to another owner class than the exit. The complement is
@@ -802,10 +901,13 @@ def _wire_books(draw):
                   if not (side == 'same' and order_id > 0 and _class(owner) == _class(exit_owner))]
         theirs.append((side, client_id, order_id, draw(st.integers(min_value=1, max_value=40)),
                        draw(st.sampled_from(owners)), draw(st.sampled_from(KINDS))))
-    return held, bbb, exit_owner, quantity, ours, theirs
+    # Half the exits are a close at market; the others come in through
+    # `protect` as a stop, a trailing stop or a take-profit limit.
+    exit_kind = draw(st.sampled_from(('MKT', 'MKT', 'MKT', 'STP', 'TRAIL', 'LMT')))
+    return held, bbb, exit_owner, quantity, ours, theirs, exit_kind
 
 
-async def _play(home, held, bbb, exit_owner, quantity, ours, theirs):
+async def _play(home, held, bbb, exit_owner, quantity, ours, theirs, exit_kind='MKT'):
     d = _Desk(home, {AAA.conId: held, BBB.conId: bbb})
     try:
         reducing = {AAA.conId: 'SELL' if held > 0 else 'BUY', BBB.conId: 'SELL' if bbb > 0 else 'BUY'}
@@ -826,7 +928,7 @@ async def _play(home, held, bbb, exit_owner, quantity, ours, theirs):
         statuses = {id(trade): trade.orderStatus.status for trade, *_rest in mine}
         cancels, placed = len(d.gateway.cancels), len(d.gateway.placed)
 
-        result = await d.exit(AAA, quantity, exit_owner)
+        result = await d.exit(AAA, quantity, exit_owner, kind=exit_kind)
         await asyncio.sleep(0)
 
         return SimpleNamespace(
@@ -851,14 +953,15 @@ def test_every_cancel_an_exit_writes_names_an_order_this_session_placed_for_thos
     never larger than asked; and -- when every competing order carries a
     number -- what is then working at the broker does not exceed the
     position."""
-    held, bbb, exit_owner, quantity, ours, theirs = book
+    held, bbb, exit_owner, quantity, ours, theirs, exit_kind = book
     with tempfile.TemporaryDirectory() as home:
-        seen = asyncio.run(_play(Path(home), held, bbb, exit_owner, quantity, ours, theirs))
+        seen = asyncio.run(_play(Path(home), held, bbb, exit_owner, quantity, ours, theirs, exit_kind))
 
     displaceable = {trade.order.orderId for trade, contract, action, owner in seen.mine
                     if contract is AAA and action == seen.side and _class(owner) == _class(exit_owner)}
     event(f'cancels written: {min(len(seen.cancels), 2)}{"+" if len(seen.cancels) > 2 else ""}')
     event('exit placed' if seen.placed else 'exit refused')
+    event(f'the exit is a {exit_kind} order')
     if any(trade.order.orderType != 'STP' for trade, _c, _a, _o in seen.mine if trade.order.orderId in seen.cancels):
         event('an order that is not a stop was displaced')
     assert set(seen.cancels) <= displaceable, (
