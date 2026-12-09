@@ -1209,6 +1209,22 @@ class TestInsideTheExtendedSession:
             assert _in_extended_session(_ny(9, 21, 0), 'NYSE') is None
 
 
+class TestInsideAnySession:
+    """The helper is not about New York; the venues below are the ones that
+    separate its three day offsets and its use of the session's intervals."""
+
+    def test_a_session_that_starts_on_the_previous_utc_day_is_found(self):
+        # ASX opens 10:00 Sydney = 23:00 UTC the day BEFORE the session date
+        assert _in_extended_session(pd.Timestamp('2026-12-09 23:30', tz='UTC'), 'ASX') is True
+        assert _in_extended_session(pd.Timestamp('2026-12-09 22:30', tz='UTC'), 'ASX') is False
+
+    def test_a_lunch_break_is_outside_the_session(self):
+        # Hong Kong trades 01:30-04:00 and 05:00-08:00 UTC
+        assert _in_extended_session(pd.Timestamp('2026-12-09 03:00', tz='UTC'), 'HKEX') is True
+        assert _in_extended_session(pd.Timestamp('2026-12-09 04:30', tz='UTC'), 'HKEX') is False
+        assert _in_extended_session(pd.Timestamp('2026-12-09 05:30', tz='UTC'), 'HKEX') is True
+
+
 class TestOvernightOpenRefusal:
     OVERNIGHT = _ny(8, 21, 15)
 
@@ -1278,6 +1294,10 @@ class TestOvernightOpenRefusal:
                         return_value=SessionLookup(None, False)):
             assert 'cannot tell whether' in overnight_open_refusal(_ny(9, 12, 0), 'LIMIT', True, 'SMART', 'NYSE', 'STK')
 
+    def test_the_instrument_type_defaults_to_a_stock(self):
+        assert overnight_open_refusal(self.OVERNIGHT, 'LIMIT', True, 'NYSE') is not None
+        assert overnight_open_refusal(self.OVERNIGHT, 'LIMIT', True, 'SMART', 'NASDAQ').startswith('the NASDAQ')
+
     def test_an_unreadable_instant_still_lets_an_opted_in_order_through(self):
         assert overnight_open_refusal(None, 'LIMIT', True, 'SMART', 'NYSE', 'STK', allow_overnight=True) is None
         assert overnight_open_refusal(None, 'LIMIT', False, 'SMART', 'NYSE', 'STK') is None
@@ -1313,6 +1333,13 @@ class TestMarketOrderHold:
     ])
     def test_with_no_calendar_it_says_nothing(self, exchange, primary, sec_type):
         assert market_order_hold(_ny(8, 21, 15), exchange, primary, sec_type) is None
+
+    def test_a_listing_exchange_given_as_the_route_is_the_venue(self):
+        assert 'NYSE regular session closed' in market_order_hold(_ny(8, 21, 15), 'NYSE', '', 'STK')
+        assert 'NYSE regular session closed' in market_order_hold(_ny(8, 21, 15), 'NYSE')
+
+    def test_an_instrument_that_trades_round_the_clock_is_never_held(self):
+        assert market_order_hold(_ny(8, 21, 15), 'SMART', 'NYSE', 'CASH') is None
 
     @pytest.mark.parametrize('bad', [None, 'not a time', pd.NaT])
     def test_it_is_information_not_a_gate_so_an_unreadable_instant_says_nothing(self, bad):

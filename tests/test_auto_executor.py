@@ -6306,6 +6306,14 @@ class TestConfirmedAbsent:
         assert len(said) == 1, 'said once per instrument, not every pass'
         assert 'conId 1111' in said[0] and '0.4s after its opening fill' in said[0] and 'after 60s' in said[0]
 
+    def test_each_instrument_is_told_once_not_the_first_one_only(self, monkeypatch, caplog):
+        ex, _ = self._just_filled(0.38, monkeypatch)
+        with caplog.at_level(logging.INFO):
+            for conid in (1111, 3333, 1111, 3333):
+                assert ex._confirmed_absent(conid) is False
+        said = [r.getMessage() for r in caplog.records if 'position report trails' in r.getMessage()]
+        assert len(said) == 2 and 'conId 1111' in said[0] and 'conId 3333' in said[1]
+
     @pytest.mark.parametrize(('age', 'absent'), [(59.9, False), (60.0, True), (3600.0, True)])
     def test_absence_is_believed_once_the_fill_is_a_minute_old(self, monkeypatch, age, absent):
         ex, _ = self._just_filled(age, monkeypatch)
@@ -6400,6 +6408,16 @@ class TestAHoldingSurvivesAPositionReportThatTrailsItsFill:
                                   dict(bar_ts='2026-07-06T10:39:00+00:00', last_fill_at=_time.time() - 2.0))
         assert other['strategy'] == 'another_strategy'
         assert 1.5 <= ex._seconds_since_opening_fill(1111) < 10
+
+    def test_only_an_opening_counts(self, executor):
+        """A close or a stop that filled a moment ago is why the instrument is
+        absent, not a reason to doubt that it is."""
+        import time as _time
+        ex, sdk = executor
+        for kind in ('CLOSE', 'PROTECTIVE'):
+            ex.intents.create('orb_test', 1111, kind,
+                              dict(bar_ts='2026-07-06T10:39:00+00:00', last_fill_at=_time.time() - 1.0))
+        assert ex._seconds_since_opening_fill(1111) is None
 
     @pytest.mark.parametrize('bad', [None, 'yesterday', True, float('nan'), float('inf')])
     def test_an_unreadable_fill_time_is_no_fill_time(self, executor, bad):
