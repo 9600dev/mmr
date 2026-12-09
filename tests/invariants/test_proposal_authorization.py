@@ -26,6 +26,11 @@ THE PROPERTIES - each names what must never happen
        one. An owner matched that loosely puts the order under another
        owner's name; a key matched that loosely is a second key, and a
        second key is a second order.
+       The prices of the order and its size are numbers a peer chooses, and
+       ALMOST the approved number is not the approved number either: a limit
+       one cent above it is paid, a stop one percent below it is a larger
+       loss, one ulp is the nearest other number there is - and nobody
+       reviewed any of them.
     2. ONLY AN APPROVED ONE. A proposal in any other status authorises
        nothing, and neither does a proposal that does not exist.
     3. THE APPROVED SIZE, NEVER MORE. A quantity proposal authorises exactly
@@ -400,6 +405,145 @@ class TestOnlyItsOwnOrder:
                        execution_spec=ExecutionSpec(order_type='LIMIT', limit_price=0.01).to_dict(),
                        algo_name='orb_nvda', client_intent_id='anything')
         assert not _authorised(row, 17, request)
+
+
+# ----------------------------------------------------------------------------- 1, for its numbers
+
+# The numbers an execution spec carries, written out: ExecutionSpec's Optional[float] fields.
+_NUMERIC_ENTRIES = ('limit_price', 'take_profit_price', 'stop_loss_price', 'trailing_stop_percent',
+                    'trailing_stop_amount')
+
+
+@st.composite
+def _priced_specs(draw) -> ExecutionSpec:
+    """A limit order with any kind of exit: every number a spec can carry turns up."""
+    exit_type = draw(st.sampled_from(['NONE', 'STOP_LOSS', 'BRACKET', 'TRAILING_STOP', 'TRAILING_STOP']))
+    by_percent = draw(st.booleans())
+    return ExecutionSpec(
+        order_type='LIMIT', limit_price=draw(_PRICES), exit_type=exit_type,
+        take_profit_price=draw(_PRICES) if exit_type == 'BRACKET' else None,
+        stop_loss_price=draw(_PRICES) if exit_type in ('STOP_LOSS', 'BRACKET') else None,
+        trailing_stop_percent=(draw(st.floats(min_value=0.01, max_value=50.0))
+                               if exit_type == 'TRAILING_STOP' and by_percent else None),
+        trailing_stop_amount=draw(_PRICES) if exit_type == 'TRAILING_STOP' and not by_percent else None,
+        tif=draw(st.sampled_from(['DAY', 'GTC'])),
+        outside_rth=draw(st.booleans()),
+        allow_overnight=draw(st.booleans()))
+
+
+@st.composite
+def _approved_at_prices(draw) -> Approved:
+    """An APPROVED proposal whose order carries prices, and exactly that order."""
+    approved = draw(_approved())
+    spec = draw(_priced_specs())
+    approved.row.execution = spec
+    approved.request = {**approved.request, 'execution_spec': spec.to_dict()}
+    return approved
+
+
+def _moved(number: float) -> Dict[str, float]:
+    """``number`` moved a little and moved a lot, each way. None of the results IS ``number``.
+
+    One ulp is the nearest other number; one cent the nearest other price a
+    venue quotes; one percent is "the same" to a tolerance; half and half as
+    much again are another order by any reading.
+    """
+    return {
+        'one ulp up': math.nextafter(number, math.inf),
+        'one ulp down': math.nextafter(number, -math.inf),
+        'one cent up': number + 0.01,
+        'one cent down': number - 0.01,
+        'one percent up': number * 1.01,
+        'one percent down': number * 0.99,
+        'half as much again': number * 1.5,
+        'half': number * 0.5,
+    }
+
+
+class TestAlmostTheApprovedNumberIsAnotherOrder:
+    """Property 1 for the numbers of an order: every price of its execution spec, and its size."""
+
+    @_SETTINGS
+    @given(approved=_approved_at_prices())
+    def test_the_approved_order_at_its_own_prices_is_authorised(self, approved):
+        """The control for the refusals below: these proposals do authorise their own order."""
+        assert _authorised(approved.row, approved.proposal_id, approved.request, _within_budget(approved.row))
+
+    @_SETTINGS
+    @given(approved=_approved_at_prices())
+    def test_a_price_moved_a_little_or_a_lot_is_never_authorised(self, approved):
+        """For ALL approved orders, EVERY number of their execution spec and every move of it.
+
+        A limit a cent higher is paid; a stop a percent lower is a larger
+        loss; a target, or the distance a stop trails at, moved by one ulp is
+        still not what was reviewed. A comparison of prices that forgives
+        "about the same" places an order at a price nobody approved.
+        """
+        spec = approved.request['execution_spec']
+        numbers = [entry for entry in _NUMERIC_ENTRIES if entry in spec]
+        assert numbers, 'an order without a price: this property would say nothing'
+        for entry in numbers:
+            for how, moved in _moved(spec[entry]).items():
+                assert moved != spec[entry], (entry, how)
+                request = approved.with_request(execution_spec={**spec, entry: moved})
+                assert not _authorised(approved.row, approved.proposal_id, request,
+                                       _within_budget(approved.row)), (entry, how, spec[entry], moved)
+
+    @_SETTINGS
+    @given(approved=_approved(sized_by='quantity'))
+    def test_a_quantity_moved_a_little_or_a_lot_is_never_authorised(self, approved):
+        """One share more is more than was approved - and so is one ulp more."""
+        quantity = approved.row.quantity
+        for how, moved in {**_moved(quantity), 'one share up': quantity + 1.0,
+                           'one share down': quantity - 1.0}.items():
+            assert moved != quantity, how
+            request = approved.with_request(quantity=moved)
+            assert not _authorised(approved.row, approved.proposal_id, request), (how, quantity, moved)
+
+    def test_pinned_a_limit_near_the_approved_one(self):
+        """The counterexample of record: an approved LIMIT 10.50, and prices compared within five
+        percent. Every test passed, and through the real stack the order was placed at 11.00, at
+        10.51 and at 10.499999."""
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED', id=17,
+                            execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5, tif='GTC'))
+        exact = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
+                                       primaryExchange='NASDAQ', currency='USD'),
+                     action='BUY', quantity=7.0, execution_spec=row.execution.to_dict(),
+                     algo_name='proposal', client_intent_id='proposal:17')
+        assert _authorised(row, 17, exact)
+        for limit in (11.0, 10.51, 10.499999, 10.500001, 10.49, math.nextafter(10.5, math.inf),
+                      math.nextafter(10.5, 0.0), 10.0, 5.25, 15.75):
+            near = {**exact, 'execution_spec': {**exact['execution_spec'], 'limit_price': limit}}
+            assert not _authorised(row, 17, near), limit
+
+    def test_pinned_the_stop_and_the_target_of_a_bracket_near_the_approved_ones(self):
+        row = TradeProposal('AMD', 'BUY', quantity=7.0, metadata={'con_id': 4391}, status='APPROVED', id=17,
+                            execution=ExecutionSpec(order_type='LIMIT', limit_price=10.5, exit_type='BRACKET',
+                                                    take_profit_price=12.0, stop_loss_price=9.0))
+        exact = dict(contract=Contract(symbol='AMD', secType='STK', conId=4391, exchange='SMART',
+                                       primaryExchange='NASDAQ', currency='USD'),
+                     action='BUY', quantity=7.0, execution_spec=row.execution.to_dict(),
+                     algo_name='proposal', client_intent_id='proposal:17')
+        assert _authorised(row, 17, exact)
+        for entry, value in (('stop_loss_price', 8.99), ('stop_loss_price', 8.91), ('stop_loss_price', 4.5),
+                             ('take_profit_price', 12.01), ('take_profit_price', 11.88),
+                             ('take_profit_price', math.nextafter(12.0, math.inf))):
+            near = {**exact, 'execution_spec': {**exact['execution_spec'], entry: value}}
+            assert not _authorised(row, 17, near), (entry, value)
+
+    def test_the_numbers_are_every_number_an_execution_spec_holds(self):
+        """Walked: a price added to ExecutionSpec must be moved here like the others."""
+        import dataclasses
+        numbers = {field.name for field in dataclasses.fields(ExecutionSpec) if field.type == Optional[float]}
+        assert numbers == set(_NUMERIC_ENTRIES)
+
+    def test_a_moved_number_is_another_number(self):
+        """Guard the guard: eight moves, four each way, none of them the number itself."""
+        for number in (0.01, 0.75, 2.0, 9.0, 10.5, 12.0, 1e6):
+            moved = _moved(number)
+            assert len(set(moved.values())) == 8 and number not in moved.values()
+            assert sum(value > number for value in moved.values()) == 4
+            assert math.nextafter(number, math.inf) == moved['one ulp up'] > number > moved['one ulp down']
 
 
 # ----------------------------------------------------------------------------- 2
