@@ -922,16 +922,23 @@ class TradeExecutioner():
 
         # outsideRth=True, matching every OTHER order path in the system
         # (ExecutionSpec.outside_rth and place_standalone_order both default
-        # True). Without it IB applies the account's RTH-only preset and
-        # answers warning 399: "Your order will not be placed at the exchange
-        # until <next session open>". Found live 2026-07-27 in extended hours:
-        # a direct `mmr sell` reported PendingSubmit and sat there, which is
-        # exactly the wrong behaviour for THIS path — `mmr sell` / `mmr close`
-        # is the manual emergency close a human reaches for out of hours, and
-        # it silently became a resting order for the next session instead.
-        # (The auto-executor is unaffected: its closes go through
-        # place_expressive_order, and protective stops through
-        # place_standalone_order, both of which already set it.)
+        # True). What it does depends on the order type - measured on the
+        # paper gateway (10.53.1b), 2026-12-08 21:15 New York:
+        #   * LIMIT: trades in pre-market, post-market AND the overnight
+        #     session; a marketable limit filled at once. Without the attribute
+        #     a limit sent out of hours waits for the regular session (found
+        #     live 2026-07-27: a direct `mmr sell --limit` sat PendingSubmit).
+        #   * MARKET: IB IGNORES the attribute (warning 2109) and holds the
+        #     order - "will not be placed at the exchange until 2026-12-09
+        #     09:30:00 US/Eastern" (399). So `mmr close` / `sell --market` out
+        #     of hours is NOT an immediate exit, whatever this comment used to
+        #     say; the SDK tells the operator (MMR._market_order_notes) and the
+        #     way out now is a limit order.
+        #   * STOP / TRAIL: ignored likewise; a stop does not trigger outside
+        #     the regular session.
+        # An OPENING limit sent while the US extended session is closed is
+        # refused upstream unless it asks for the overnight session
+        # (market_session.overnight_open_refusal).
         if market_order:
             order = new_market_order(
                 action=str(action),

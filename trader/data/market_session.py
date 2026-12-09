@@ -291,6 +291,122 @@ def in_session(
     return False
 
 
+# ---------------------------------------------------------------------------
+# The US overnight session (23x5, since 2026-12-06)
+# ---------------------------------------------------------------------------
+#
+# US equities trade 23 hours a day, five days a week: the overnight session
+# runs 21:00-04:00 ET (the week opens Sunday 21:00), then pre-market, the
+# regular session and post-market to 20:00. The calendars here know pre- and
+# post-market and nothing of the overnight session, which is exactly what the
+# rule below needs: "outside the extended session" IS "the overnight session,
+# or nothing at all until it opens".
+#
+# Measured on the paper gateway (10.53.1b), 2026-12-08 21:15 ET:
+#   * a LIMIT order with the outside-regular-hours attribute placed then
+#     FILLED AT ONCE (marketable buy of F). Before 23x5 it rested until the
+#     04:00 pre-market;
+#   * the book is thin and jumps: F was quoted 11.77 / 11.80 and, a minute
+#     later, 11.68 / 12.55. A marketable limit priced off such a quote pays it;
+#   * a MARKET order was HELD ("will not be placed at the exchange until
+#     2026-12-09 09:30:00 US/Eastern") and a STOP did not trigger, even placed
+#     through the market: IB ignores the attribute for both (warning 2109).
+# So the only order MMR sends that trades overnight is a limit order with the
+# attribute set, and the only one of those that needs asking for is an OPEN.
+
+_OVERNIGHT_CALENDARS = frozenset({'NYSE', 'NASDAQ'})
+
+
+def _in_extended_session(instant, calendar_name: str) -> Optional[bool]:
+    """Is ``instant`` inside the venue's session, extended hours included?
+    None when the instant or the calendar cannot be read (``in_session`` gives
+    that case as True, which is right for bars and wrong for an order)."""
+    try:
+        stamp = pd.Timestamp(instant)
+        if stamp is pd.NaT or pd.isna(stamp):
+            return None
+        stamp = stamp.tz_localize('UTC') if stamp.tz is None else stamp.tz_convert('UTC')
+    except Exception:
+        return None
+    day = stamp.date()
+    if not isinstance(day, dt.date):        # NaT.date() is NaT, not a date
+        return None
+    unknown = False
+    for offset in (-1, 0, 1):
+        lookup = session_window(calendar_name, day + dt.timedelta(days=offset))
+        if not lookup.evaluable:
+            unknown = True
+            continue
+        intervals = lookup.intervals or ((lookup.window,) if lookup.window else ())
+        for start, end in intervals:
+            if start <= stamp < end:
+                return True
+    return None if unknown else False
+
+
+def overnight_open_refusal(order_at, order_type: str, outside_rth: bool, exchange: str,
+                           primary_exchange: str = '', sec_type: str = '',
+                           allow_overnight: bool = False) -> Optional[str]:
+    """Why an OPENING limit order must not go out at ``order_at`` as it
+    stands - or None.
+
+    An order with the outside-regular-hours attribute placed while the venue's
+    regular and extended sessions are closed is live at once in the overnight
+    session (or, at a weekend, from the moment that session opens): limit-only,
+    thin, and a marketable limit fills immediately at whatever is offered. That
+    is an opening the caller has to ask for (``allow_overnight``; the CLI's
+    ``--overnight``), or avoid (``outside_rth=False``; ``--no-outside-rth``,
+    which rests the order until the regular session).
+
+    The caller applies this to OPENS only, after exit classification: an exit
+    is never refused, and an exit limit filling overnight at its price is what
+    it was placed for. Because it guards opens it fails CLOSED - an instant or
+    a calendar that cannot be read refuses, with the same two ways out. Not
+    under the rule: a venue with no overnight session or no calendar here, an
+    instrument that is not a stock, and every order type but LIMIT (IB holds
+    market and stop orders for the regular session whatever the attribute).
+    """
+    if allow_overnight or not outside_rth:
+        return None
+    if str(order_type or '').strip().upper() not in ('LIMIT', 'LMT'):
+        return None
+    if str(sec_type or '').strip().upper() not in ('STK', 'ETF', ''):
+        return None
+    name = calendar_name_for(exchange, primary_exchange)
+    if name not in _OVERNIGHT_CALENDARS:
+        return None
+    inside = _in_extended_session(order_at, name)
+    if inside is True:
+        return None
+    ways_out = ('allow_overnight (`--overnight`) sends it as it is; outside_rth=False '
+                '(`--no-outside-rth`) rests it until the regular session opens')
+    if inside is None:
+        return (f'cannot tell whether the {name} extended session is open (the instant or the calendar is '
+                f'unreadable), and outside it this limit order trades in the overnight session - refusing '
+                f'the open (fail-closed). {ways_out}')
+    return (f'the {name} regular and extended sessions are closed: with the outside-regular-hours attribute '
+            f'this limit order is live in the overnight session (limit-only, thin books) and fills at once '
+            f'if it is marketable. {ways_out}')
+
+
+def market_order_hold(order_at, exchange: str, primary_exchange: str = '', sec_type: str = '') -> Optional[str]:
+    """What happens to a MARKET order sent at ``order_at``, when that is not
+    "it trades now": the venue's regular session is closed and IB holds the
+    order for its next open (measured 2026-12-08: sent 21:15 ET, "will not be
+    placed at the exchange until 09:30"). None when the session is open, when
+    the venue has no calendar here, or when the answer cannot be read - this
+    is information for an operator, not a gate, so it says nothing it does not
+    know."""
+    name = order_calendar(exchange, primary_exchange, sec_type)
+    if not name:
+        return None
+    inside, why = _judge_regular(order_at, name)
+    if inside is None or inside:
+        return None
+    return (f'{why}. A limit order can trade before that (extended hours, and the overnight session for US '
+            f'stocks): `mmr sell SYMBOL --limit PRICE`')
+
+
 def early_close(calendar_name: str, day: dt.date) -> Optional[pd.Timestamp]:
     """The regular-session close (UTC) on *day* IF the venue closes early then.
 

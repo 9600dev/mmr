@@ -596,6 +596,9 @@ def build_parser() -> argparse.ArgumentParser:
     buy_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
     buy_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     buy_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
+    buy_p.add_argument('--overnight', action='store_true', default=False,
+                       help='Let an OPENING limit order trade in the US overnight session (20:00-04:00 ET). '
+                            'Refused there otherwise: it is live at once against a thin book')
 
     # sell
     sell_p = sub.add_parser('sell', help='Place a sell order',
@@ -612,6 +615,9 @@ def build_parser() -> argparse.ArgumentParser:
     sell_p.add_argument('--sectype', default='STK', help='Security type (STK, CASH, OPT, FUT, etc.)')
     sell_p.add_argument('--exchange', default='', help='Exchange hint (e.g. ASX, TSE, SEHK)')
     sell_p.add_argument('--currency', default='', help='Currency hint (e.g. AUD, JPY, HKD)')
+    sell_p.add_argument('--overnight', action='store_true', default=False,
+                       help='Let an OPENING limit order trade in the US overnight session (20:00-04:00 ET). '
+                            'Refused there otherwise: it is live at once against a thin book')
 
     # cancel
     cancel_p = sub.add_parser('cancel', help='Cancel an order',
@@ -1500,6 +1506,10 @@ def build_parser() -> argparse.ArgumentParser:
                             help='Time in force (default: DAY)')
     propose_p.add_argument('--no-outside-rth', action='store_true', default=False,
                             help='Disable extended hours (default: outside RTH enabled)')
+    propose_p.add_argument('--overnight', action='store_true', default=False,
+                            help='Let an OPENING limit order trade in the US overnight session (20:00-04:00 ET). '
+                                 'Approved there without this it is refused: it would be live at once against '
+                                 'a thin book. --no-outside-rth rests it until the regular session instead')
     propose_p.add_argument('--reasoning', default='', help='Why this trade')
     propose_p.add_argument('--confidence', type=float, default=0.0, help='Confidence 0-1')
     propose_p.add_argument('--thesis', default='', help='Short thesis label')
@@ -2571,6 +2581,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 sec_type=args.sectype,
                 exchange=args.exchange,
                 currency=args.currency,
+                allow_overnight=bool(getattr(args, 'overnight', False)),
             )
             _print_trade_result(result, 'BUY', args.symbol)
 
@@ -2584,6 +2595,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                 sec_type=args.sectype,
                 exchange=args.exchange,
                 currency=args.currency,
+                allow_overnight=bool(getattr(args, 'overnight', False)),
             )
             _print_trade_result(result, 'SELL', args.symbol)
 
@@ -2907,6 +2919,8 @@ def _print_trade_result(result, action: str, symbol: str):
     # refused) is a failure whose reduction half WAS placed: it carries the
     # exits that reduction displaced and the reduction's own order ids too.
     replaced = list(getattr(result, 'warnings', None) or [])
+    # e.g. a market order sent outside the regular session: IB holds it.
+    notes = list(getattr(result, 'notes', None) or [])
     outcome = result.obj if (not result.is_success() and isinstance(result.obj, dict)
                              and 'reduction' in result.obj) else None
     reduction_ids = list((outcome or {}).get('reduction', {}).get('order_ids', []) or [])
@@ -2921,6 +2935,8 @@ def _print_trade_result(result, action: str, symbol: str):
                 'replaced': replaced,
                 'ib_messages': ib_messages,
             }
+            if notes:
+                data['notes'] = notes
         else:
             data = {
                 'success': False,
@@ -2943,6 +2959,8 @@ def _print_trade_result(result, action: str, symbol: str):
             })
         for line in replaced:
             console.print(f'[yellow]  replaced: {line}[/yellow]')
+        for line in notes:
+            console.print(f'[yellow]  note: {line}[/yellow]')
     else:
         console.print(f'[red]{action} {symbol}: failed[/red]')
         if result.error:
@@ -2992,6 +3010,7 @@ def _handle_propose(mmr: MMR, args: argparse.Namespace):
         trailing_stop_amount=trailing_stop_amount,
         tif=args.tif,
         outside_rth=not args.no_outside_rth,
+        allow_overnight=bool(getattr(args, 'overnight', False)),
     )
 
     errors = spec.validate()
@@ -3845,6 +3864,9 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
     # stop cancelled first, the order attributed to it): one report each.
     by_strategy = list(getattr(result, 'strategy_closes', None) or [])
     strategy_lines = [_strategy_close_line(report) for report in by_strategy]
+    # A market close sent outside the regular session is HELD by IB until the
+    # next open; the operator who typed `close` should not have to find out.
+    close_notes = list(getattr(result, 'notes', None) or [])
     if result.is_success():
         only_strategies = bool(by_strategy) and info['order_id'] is None
         message = (f'close {symbol}: handed to the strategy executor - ' + '; '.join(strategy_lines)
@@ -3853,6 +3875,8 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
             data = {'success': True, 'symbol': symbol, 'quantity': close_qty, **info, 'message': message}
             if by_strategy:
                 data['strategy_closes'] = by_strategy
+            if close_notes:
+                data['notes'] = close_notes
             print(_json_dumps(data))
         else:
             if not only_strategies:
@@ -3863,6 +3887,8 @@ def _handle_close(mmr: MMR, args: argparse.Namespace):
                 console.print(f'[{color}]Close {symbol}: {line}[/{color}]')
             for line in info['replaced']:
                 console.print(f'[yellow]  ! {line}[/yellow]')
+            for line in close_notes:
+                console.print(f'[yellow]  note: {line}[/yellow]')
     else:
         print_status(f'Close {symbol}: failed — {result.error}', success=False)
 

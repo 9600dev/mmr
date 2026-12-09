@@ -1273,6 +1273,7 @@ class MMR:
         currency: str = '',
         approver_key: Optional[str] = None,
         client_intent_id: str = '',
+        allow_overnight: bool = False,
     ) -> SuccessFail:
         if not market and limit_price is None:
             raise ValueError("Specify market=True or provide a limit_price")
@@ -1307,6 +1308,7 @@ class MMR:
                     debug=debug,
                     approver_key=resolved_approver_key,
                     client_intent_id=intent_id,
+                    allow_overnight=bool(allow_overnight),
                 )
             )
         except Exception as ex:
@@ -1314,6 +1316,8 @@ class MMR:
                 error=f'UNKNOWN: direct order intent {intent_id}: {ex}; reconcile before retrying',
                 exception=ex)
         result.client_intent_id = intent_id
+        if market and result.is_success():
+            result.notes = self._market_order_notes(contract)
         outcome = getattr(result, 'execution_outcome', None)
         if isinstance(outcome, dict) and outcome['opening']['status'] != 'SUBMITTED':
             partial = SuccessFail.fail(error=result.error)
@@ -1327,6 +1331,26 @@ class MMR:
             partial.warnings = list(getattr(result, 'warnings', None) or [])
             return partial
         return result
+
+    @staticmethod
+    def _order_instant() -> dt.datetime:
+        """The instant an order is judged against a session, as a seam."""
+        return dt.datetime.now(dt.timezone.utc)
+
+    @classmethod
+    def _market_order_notes(cls, contract) -> list:
+        """What an operator should know about a MARKET order just sent: outside
+        the venue's regular session IB holds it for the next open (measured
+        2026-12-08: sent 21:15 ET, held until 09:30), which is not what
+        "close it" usually means. Information only; never raises."""
+        try:
+            from trader.data import market_session
+            note = market_session.market_order_hold(
+                cls._order_instant(), getattr(contract, 'exchange', '') or '',
+                getattr(contract, 'primaryExchange', '') or '', getattr(contract, 'secType', '') or '')
+        except Exception:
+            return []
+        return [note] if note else []
 
     def buy(
         self,
@@ -1342,13 +1366,15 @@ class MMR:
         currency: str = '',
         approver_key: Optional[str] = None,
         client_intent_id: str = '',
+        allow_overnight: bool = False,
     ) -> SuccessFail:
-        """Place a buy order."""
+        """Place a buy order. ``allow_overnight`` lets an OPENING limit order
+        trade in the US overnight session (refused there otherwise)."""
         return self._place_order(
             symbol, 'BUY', amount, quantity, limit_price, market,
             stop_loss_percentage, debug, sec_type=sec_type,
             exchange=exchange, currency=currency, approver_key=approver_key,
-            client_intent_id=client_intent_id,
+            client_intent_id=client_intent_id, allow_overnight=allow_overnight,
         )
 
     def sell(
@@ -1365,13 +1391,15 @@ class MMR:
         currency: str = '',
         approver_key: Optional[str] = None,
         client_intent_id: str = '',
+        allow_overnight: bool = False,
     ) -> SuccessFail:
-        """Place a sell order."""
+        """Place a sell order. ``allow_overnight`` lets an OPENING limit order
+        trade in the US overnight session (refused there otherwise)."""
         return self._place_order(
             symbol, 'SELL', amount, quantity, limit_price, market,
             stop_loss_percentage, debug, sec_type=sec_type,
             exchange=exchange, currency=currency, approver_key=approver_key,
-            client_intent_id=client_intent_id,
+            client_intent_id=client_intent_id, allow_overnight=allow_overnight,
         )
 
     def cancel(self, order_id: int) -> SuccessFail:
@@ -2930,6 +2958,8 @@ class MMR:
         )
         if strategy_closes:
             result.strategy_closes = strategy_closes
+        if result.is_success():
+            result.notes = self._market_order_notes(contract)
         return result
 
     def _close_strategy_holdings(self, symbol: str, con_id: int):

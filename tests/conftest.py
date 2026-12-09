@@ -111,6 +111,27 @@ def _clear_duckdb_instances():
 
 
 # ---------------------------------------------------------------------------
+# Autouse: orders are judged at a fixed instant inside a regular session
+# ---------------------------------------------------------------------------
+# An OPENING limit order placed while the US extended session is closed is
+# refused unless it asks for the overnight session, and a market order sent
+# outside the regular session carries a note. Both read the clock. Without
+# this, fourteen tests that place such orders passed by day and failed at
+# night (found the evening the rule was written: Tuesday 22:12 New York).
+# Tests about the rule set the instant themselves.
+
+ORDER_INSTANT = dt.datetime(2026, 12, 8, 20, 0, tzinfo=dt.timezone.utc)      # Tuesday 15:00 New York
+
+
+@pytest.fixture(autouse=True)
+def _orders_are_judged_in_a_regular_session(monkeypatch):
+    from trader import sdk
+    from trader.trading import trading_runtime
+    monkeypatch.setattr(trading_runtime.Trader, '_order_instant', staticmethod(lambda: ORDER_INSTANT))
+    monkeypatch.setattr(sdk.MMR, '_order_instant', staticmethod(lambda: ORDER_INSTANT))
+
+
+# ---------------------------------------------------------------------------
 # DuckDB temp path
 # ---------------------------------------------------------------------------
 
