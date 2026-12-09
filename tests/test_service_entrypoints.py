@@ -501,3 +501,89 @@ class TestTheStopBudgets:
                   + sum(budgets['trader_service: pending tasks, then cancelled tasks (after trader.shutdown returned)']))
         strategy = sum(budgets['strategy_service: cancelled tasks'])
         assert launcher >= trader and launcher >= strategy, (launcher, trader, strategy)
+
+
+# --------------------------------------------------------------------------------------------
+# The restart decision is the pure policy's (added with trader/trading/supervision_policy.py)
+# --------------------------------------------------------------------------------------------
+
+class TestTheServiceAsksThePolicyAndDoesWhatItSays:
+    """``strategy_service.main`` no longer decides: it tells
+    ``supervision_policy.restart_decision`` how the runtime task ended and acts on the answer.
+    The policy itself is specified in tests/invariants/test_supervision_policy.py; these tests
+    are about the delegation - what the service tells it, and that the answer is obeyed."""
+
+    def _recorded(self, stage):
+        from trader.trading import supervision_policy
+        asked = []
+
+        def decide(**facts):
+            answer = supervision_policy.restart_decision(**facts)
+            asked.append((facts, answer))
+            return answer
+
+        stage.monkeypatch.setattr(strategy_service, 'restart_decision', decide)
+        return asked
+
+    def test_every_ending_is_put_to_the_policy_with_the_services_own_figures(self, stage):
+        asked = self._recorded(stage)
+        generations = Generations(stage, 'crash', 'crash', 'park')
+
+        async def until_the_third_runs():
+            await stage.wait_until(lambda: '3: run' in generations.events)
+
+        assert _strategy_service(stage, until_the_third_runs).code == 0
+        facts = [question for question, _answer in asked]
+        assert [(f['stopping'], f['cancelled'], f['crashed'], f['restart_count']) for f in facts] == [
+            (False, False, True, 0),         # generation 1 crashed
+            (False, False, True, 1),         # generation 2 crashed
+            (True, True, False, 2),          # generation 3 was cancelled by the stop
+        ]
+        assert {(f['max_restarts'], f['delay_base'], f['delay_cap']) for f in facts} == {
+            (strategy_service.MAX_RUNTIME_RESTARTS, strategy_service.RESTART_DELAY_BASE,
+             strategy_service.RESTART_DELAY_CAP)} == {(5, 5, 60)}
+        assert generations.delays == [answer.delay for _question, answer in asked[:2]] == [5, 10]
+
+    @pytest.mark.parametrize('ending, stopping, cancelled, crashed', [
+        ('return', False, False, False),
+        ('cancelled', False, True, False),
+        ('crash', False, False, True),
+    ])
+    def test_how_the_task_ended_is_what_the_policy_is_told(self, stage, ending, stopping, cancelled, crashed):
+        asked = self._recorded(stage)
+        generations = Generations(stage, ending, 'park')
+
+        async def a_while_later():
+            await stage.wait_until(lambda: len(asked) >= 1)
+
+        assert _strategy_service(stage, a_while_later).code == 0
+        first = asked[0][0]
+        assert (first['stopping'], first['cancelled'], first['crashed']) == (stopping, cancelled, crashed)
+        assert len(generations.built) == (2 if crashed else 1)
+
+    def test_the_service_obeys_an_answer_it_would_not_have_given_itself(self, stage):
+        """A scripted policy: restart the first crash after 42 s, restart the second after 7 s
+        although the count says nine, give up on the third. The service does exactly that."""
+        from trader.trading.supervision_policy import EXIT, RESTART, Supervision
+        answers = [Supervision(RESTART, 1, 42), Supervision(RESTART, 9, 7), Supervision(EXIT, 10, 0)]
+        asked = []
+
+        def scripted(**facts):
+            asked.append(facts['restart_count'])
+            return answers[len(asked) - 1]
+
+        stage.monkeypatch.setattr(strategy_service, 'restart_decision', scripted)
+        generations = Generations(stage, 'crash')
+        seen = {}
+
+        async def until_it_gives_up():
+            try:
+                await stage.wait_until(lambda: len(generations.built) > 6)
+            except asyncio.CancelledError:
+                seen['stopped by itself'] = True
+                raise
+
+        ended = _strategy_service(stage, until_it_gives_up)
+        assert ended.code == 0 and seen == {'stopped by itself': True}
+        assert generations.delays == [42, 7] and len(generations.built) == 3
+        assert asked == [0, 1, 9]                     # the count it is given back is the one it carries
