@@ -72,8 +72,7 @@ def _finite(x: Any) -> bool:
         return False
 
 
-@deal.has()
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: all(f.severity in ('error', 'warn') for f in _.result),
     message='every finding must carry a known severity')
@@ -140,8 +139,7 @@ def check_bar(bar: Bar, index: int) -> List[Finding]:
     return out
 
 
-@deal.has()
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: all(f.severity in ('error', 'warn') for f in _.result),
     message='every finding must carry a known severity')
@@ -175,8 +173,7 @@ def check_series(bars: Sequence[Bar]) -> List[Finding]:
     return out
 
 
-@deal.has()
-@deal.pure
+@deal.safe
 def spacing_findings(bars: Sequence[Bar], expected_seconds: float) -> List[Finding]:
     """Gaps that are not a multiple of the bar interval.
 
@@ -208,8 +205,7 @@ def spacing_findings(bars: Sequence[Bar], expected_seconds: float) -> List[Findi
     return out
 
 
-@deal.has()
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: all(f.severity == 'warn' for f in _.result),
     message='a jump is suspicious, never impossible — it must not be an error')
@@ -237,7 +233,7 @@ def unexplained_jumps(bars: Sequence[Bar], threshold: float = 0.25) -> List[Find
     return out
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda move, split_to, split_from, tolerance=0.15:
           split_to > 0 and split_from > 0 and tolerance > 0)
 def explained_by_split(move: float, split_to: float, split_from: float,
@@ -271,8 +267,7 @@ def explained_by_split(move: float, split_to: float, split_from: float,
     return abs(move - expected) <= tolerance * abs(expected)
 
 
-@deal.has()
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: all(f.severity == 'error' for f in _.result),
     message='a round-tripping spike cannot be a real price move')
@@ -347,8 +342,7 @@ EXCHANGE_TEST_TICKERS = frozenset({
 })
 
 
-@deal.has()
-@deal.pure
+@deal.safe
 def is_test_ticker(symbol: str) -> bool:
     """True for an exchange test security, which is not a tradeable instrument.
 

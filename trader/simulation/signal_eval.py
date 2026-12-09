@@ -61,7 +61,7 @@ class ICSummary(NamedTuple):
     ir: Optional[float]            # mean / std — the "information ratio" of the signal
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda values, lags: lags >= 0)
 def newey_west_variance(values: tuple[float, ...], lags: int) -> Optional[float]:
     """Variance of the mean, corrected for serial correlation (Newey-West).
@@ -105,7 +105,7 @@ def newey_west_variance(values: tuple[float, ...], lags: int) -> Optional[float]
     return total / n
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda mean, std, n: n >= 0)
 def ic_t_statistic(mean: float, std: float, n: int) -> Optional[float]:
     """t-statistic of the mean IC against zero.
@@ -127,7 +127,7 @@ def ic_t_statistic(mean: float, std: float, n: int) -> Optional[float]:
     return mean / se
 
 
-@deal.pure
+@deal.safe
 @deal.post(lambda r: r is None or r >= 0.0)
 def periods_needed_for_significance(mean_ic: float, std_ic: float,
                                     target_t: float = 2.0) -> Optional[float]:

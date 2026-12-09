@@ -103,7 +103,7 @@ class FoldResult(NamedTuple):
     test_metrics: Dict[str, Any]       # how it actually did out-of-sample
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda total_days, train_days, test_days, anchored=False:
           total_days >= 0 and train_days > 0 and test_days > 0)
 @deal.ensure(
@@ -190,7 +190,7 @@ def resolve_folds(start: dt.date, offsets: Sequence[FoldOffsets],
             for f in offsets]
 
 
-@deal.pure
+@deal.safe
 def selection_stability(results: Sequence[FoldResult]) -> Optional[float]:
     """Fraction of consecutive folds that kept the same parameter cell.
 
@@ -277,7 +277,7 @@ def run_walk_forward(
     return out
 
 
-@deal.pure
+@deal.safe
 def pick_best(
     scored: Sequence[tuple],
     higher_is_better: bool = True,

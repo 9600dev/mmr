@@ -64,8 +64,7 @@ def _normalize(text) -> str:
     return str(text or '').strip().upper()
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
-@deal.pure
+@deal.safe
 # A reason must be non-empty. Call sites branch on `if reason is not None`, but a
 # falsy reason would still print as nothing and read as "no problem" in a log.
 @deal.ensure(

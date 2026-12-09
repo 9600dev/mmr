@@ -30,7 +30,7 @@ RISK_MULTIPLIERS = {
 }
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda min_confidence_scale, confidence: 0.0 <= min_confidence_scale <= 1.0)
 @deal.ensure(lambda _: _.min_confidence_scale - 1e-9 <= _.result <= 1.0 + 1e-9)
 def _confidence_scale(min_confidence_scale: float, confidence: float) -> float:
@@ -45,7 +45,7 @@ def _confidence_scale(min_confidence_scale: float, confidence: float) -> float:
     return min_confidence_scale + (1.0 - min_confidence_scale) * confidence
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda reference_atr_pct, atr_pct, vol_scale_min, vol_scale_max: reference_atr_pct > 0 and atr_pct > 0 and 0 < vol_scale_min <= vol_scale_max)  # noqa: E501
 @deal.ensure(lambda _: _.vol_scale_min - 1e-9 <= _.result <= _.vol_scale_max + 1e-9)
 def _volatility_multiplier(reference_atr_pct: float, atr_pct: float,
@@ -73,7 +73,6 @@ class VolatilityInfo:
         return self.atr / self.price if self.price > 0 and self.atr > 0 else 0.0
 
 
-@deal.has()  # side-effect free (reads only its list arguments)
 @deal.pre(lambda highs, lows, closes, period=14: period >= 1)
 @deal.ensure(lambda _: _.result is None or _.result >= 0.0)
 def compute_atr(highs: List[float], lows: List[float], closes: List[float],

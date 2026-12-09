@@ -40,8 +40,7 @@ import math
 import deal
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
-@deal.pure
+@deal.safe
 def reduces_exposure(action: str, held: float, quantity: float) -> bool:
     """True iff ``action quantity`` reduces a live signed position of ``held``.
 

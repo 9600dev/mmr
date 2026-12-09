@@ -574,7 +574,7 @@ function**, instead of prose in a docstring that drifts.
 ```python
 import deal
 
-@deal.pure                                              # no I/O, no mutation, no raises
+@deal.safe                                              # raises nothing
 @deal.pre(lambda price, qty: price > 0 and qty > 0)     # caller's obligation
 @deal.ensure(lambda _: _.result <= _.qty)               # function's promise
 def affordable_shares(price: float, qty: int) -> int:
@@ -613,7 +613,6 @@ A contract is three things at once:
 
 ```python
 # trader/trading/order_math.py
-@deal.has()                                   # side-effect free
 @deal.raises(ValueError)                      # the ONLY exception it may raise
 @deal.pre(lambda amount, price, multiplier=1.0:
           _all_finite_positive(amount, price, multiplier))
@@ -633,7 +632,6 @@ overspend".
 The public wrapper deliberately has **no** `@deal.pre`:
 
 ```python
-@deal.has()
 @deal.raises(ValueError)
 @deal.ensure(lambda _: _.result >= 1 and _.result * _.price * _.multiplier <= _.amount)
 def whole_shares_for_notional(amount, price, multiplier=1.0) -> int:
@@ -650,6 +648,43 @@ pure core carries the precondition (and is what CrossHair verifies), while the
 public function is defensively total: it validates its own inputs and fails
 loudly with the offending parameter named.
 
+### What MMR does not use: `@deal.has()` and `@deal.pure`
+
+deal can also enforce purity at runtime: `@deal.has()` ("has no side
+effects") and `@deal.pure` (`has()` plus `safe`). Until 2026-12-10 every
+kernel function here carried them. They are gone, for a reason worth knowing
+before reaching for them again: **deal enforces "no I/O" by replacing
+`socket.socket`, `sys.stdout` and `sys.stderr` for the duration of the call,
+for the whole process.** In a single-threaded test that is invisible. In a
+multi-threaded service it means that while one thread is inside
+`structural_rejection`, every other thread lives in a process where opening a
+socket raises `OfflineContractError`, and a log line written through Rich's
+console handler (which looks `sys.stdout` up when it writes) raises
+`SilentContractError` into the code that logged. Measured on the production
+functions: a second thread's `socket.socket()` failed 191,162 times in three
+seconds, and 419 of its 718 `logger.info` calls raised. In production the
+window is microseconds wide and needs a thread switch inside it, so it is
+rare, and it falls exactly at the moments orders are being decided. The
+verification layer was injecting faults into the thing it verifies.
+
+What remains: `@deal.safe` (the function raises nothing; it patches nothing),
+`pre` / `post` / `ensure` / `raises`, and purity checked where it can be
+checked without touching the process, in the source.
+`tests/test_kernel_purity.py` reads every function declared side-effect free
+(`@deal.safe`, plus a short list of functions that raise to refuse): it may
+refer only to its arguments and locals, pure builtins, `math` and
+module-level constants and classes, and every helper it calls must pass the
+same check, across modules. That is stronger than the runtime patch was,
+which only noticed a print on a path some test happened to execute.
+`tests/invariants/test_contracts_leave_the_process_alone.py` pins that no
+contract patches the process again.
+
+> **In the LLM loop.** A check that runs in production is part of the
+> production system, and can be the bug. This one sat in the kernel for five
+> months and passed every review. It was found by an agent asked to extract a
+> function *without changing behaviour*, who measured what the house-style
+> decorator did before copying it.
+
 > **In the LLM loop.** A contract is intent written once, by the human, that
 > then checks every future call, including calls in code generated months
 > later by a model that never saw the discussion where the rule was agreed. A
@@ -665,7 +700,7 @@ through many branches, which makes it a bad contract target. So its genuinely
 pure sub-steps were extracted and contracted instead:
 
 ```python
-@deal.pure
+@deal.safe
 @deal.pre(lambda min_confidence_scale, confidence: 0.0 <= min_confidence_scale <= 1.0)
 @deal.ensure(lambda _: _.min_confidence_scale - 1e-9 <= _.result <= 1.0 + 1e-9)
 def _confidence_scale(min_confidence_scale: float, confidence: float) -> float:
@@ -1284,8 +1319,7 @@ quantity-independence. A backdoor needs a threshold to hide behind.
 
 ```python
 # trader/trading/exit_class.py
-@deal.has()
-@deal.pure
+@deal.safe
 def reduces_exposure(action: str, held: float, quantity: float) -> bool:
     try:
         qty = float(quantity)
@@ -1309,7 +1343,7 @@ Every layer touches it:
 | Layer | What it contributes |
 |---|---|
 | **Extraction** | The decision is pure (no `self`, no I/O), so tools can reach it. The position lookup stays in the runtime. |
-| **`deal`** | `@deal.pure`: side-effect free, total. |
+| **`deal`** | `@deal.safe`: total (raises nothing). That it is side-effect free is checked in its source by `tests/test_kernel_purity.py`. |
 | **CrossHair** | In `TARGETS`; symbolically checked, clean. |
 | **Hypothesis** | Quantity-independence + the direction rule + fail-closed on every degenerate input. |
 | **mutmut** | Injects bugs to check that the tests notice. It first scored 61.3%: nearly 4 in 10 injected bugs went undetected, including three that flipped a fail-safe `return False` into `return True`, which is a fail-open version of the guards. After the property above joined the mutation oracle: 93.5%. The 2 remaining survivors are proven equivalent. They differ only at `position == 0.0`, which the guard above already excludes, so no input can tell them apart. |

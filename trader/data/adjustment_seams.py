@@ -92,7 +92,7 @@ def _is_a_verdict(result: BasisVerdict) -> bool:
             and abs(math.log(result.ratio)) >= REBASE_MINIMUM * (1 - 1e-9))
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda stored, source: len(stored) == len(source), message='one stored close per source close')
 @deal.post(_is_a_verdict)
 def basis_verdict(stored: Sequence[float], source: Sequence[float]) -> BasisVerdict:

@@ -51,7 +51,7 @@ class Filing(NamedTuple):
     is_amendment: bool
 
 
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: _.result is None or _.result >= 0,
     message='a reporting lag cannot be negative')
@@ -74,7 +74,7 @@ def reporting_lag_days(period_end: Optional[dt.date],
     return days if days >= 0 else None
 
 
-@deal.pure
+@deal.safe
 def is_knowable_at(accepted_at: Optional[dt.datetime],
                    as_of: dt.datetime) -> bool:
     """Was this filing public at ``as_of``?
@@ -99,7 +99,7 @@ def is_knowable_at(accepted_at: Optional[dt.datetime],
     return accepted_at < as_of
 
 
-@deal.pure
+@deal.safe
 def latest_known(
     filings: Sequence[Filing],
     as_of: dt.datetime,
@@ -121,7 +121,7 @@ def latest_known(
     return best
 
 
-@deal.pure
+@deal.safe
 def safe_ratio(numerator: Optional[float],
                denominator: Optional[float]) -> Optional[float]:
     """Fundamental ratios, with the divide-by-zero cases that actually occur.

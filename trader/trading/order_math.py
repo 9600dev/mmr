@@ -47,8 +47,7 @@ def _all_finite_positive(*values: float) -> bool:
     return True
 
 
-@deal.has()  # side-effect free (no I/O, no global mutation)
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: _.result >= 0.0,
     message='a reducible quantity is never negative')
@@ -81,7 +80,6 @@ def reducible_quantity(attributed_qty: float, broker_qty: float) -> float:
     return min(float(attributed_qty), float(broker_qty))
 
 
-@deal.has()  # side-effect free (no I/O, no global mutation)
 @deal.raises(ValueError)
 @deal.pre(lambda amount, price, multiplier=1.0: _all_finite_positive(amount, price, multiplier))
 @deal.ensure(lambda _: _.result >= 1 and _.result * _.price * _.multiplier <= _.amount)
@@ -137,7 +135,6 @@ def _floor_shares_for_notional(amount: float, price: float, multiplier: float = 
     return shares
 
 
-@deal.has()  # side-effect free (no I/O, no global mutation)
 @deal.raises(ValueError)
 @deal.ensure(lambda _: _.result >= 1 and _.result * _.price * _.multiplier <= _.amount)
 def whole_shares_for_notional(amount: float, price: float, multiplier: float = 1.0) -> int:
@@ -160,8 +157,7 @@ def whole_shares_for_notional(amount: float, price: float, multiplier: float = 1
     return _floor_shares_for_notional(amount, price, multiplier)
 
 
-@deal.has()  # side-effect free (no I/O, no global mutation)
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: _.result[0] >= 0.0,
     message='a notional cannot be negative')

@@ -89,8 +89,7 @@ def _conserves(plan: 'SplitPlan', qty: float) -> bool:
     return total <= qty and (qty - total) <= math.ulp(qty)
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: _.result.reduce_qty >= 0.0 and _.result.open_qty >= 0.0,
     message='a split half cannot be negative')

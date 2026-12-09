@@ -55,7 +55,7 @@ _ALLOWED_TRANSITIONS = {
 }
 
 
-@deal.pure
+@deal.safe
 @deal.ensure(lambda _: _.result == (_.status in _ALLOWED_TRANSITIONS or _.status in _TERMINAL))
 def is_known_status(status: str) -> bool:
     """Pure predicate: is ``status`` one the state machine recognizes?
@@ -67,7 +67,7 @@ def is_known_status(status: str) -> bool:
     return status in _ALLOWED_TRANSITIONS or status in _TERMINAL
 
 
-@deal.pure
+@deal.safe
 @deal.ensure(lambda _: not _.result or _.from_status not in _TERMINAL)
 @deal.ensure(lambda _: not _.result or _.to_status in _ALLOWED_TRANSITIONS)
 def is_valid_transition(from_status: str, to_status: str) -> bool:

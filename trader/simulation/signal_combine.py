@@ -43,7 +43,7 @@ from typing import Any, Dict, Mapping, Optional
 import deal
 
 
-@deal.pure
+@deal.safe
 @deal.post(lambda r: r is None or r >= 0.0)
 def combined_ic_estimate(mean_ic: float, n_signals: int,
                          mean_correlation: float) -> Optional[float]:

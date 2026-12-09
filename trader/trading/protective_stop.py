@@ -57,8 +57,7 @@ def _as_float(x) -> Optional[float]:
     return v if math.isfinite(v) else None
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: _.result is None or _.result.quantity > 0,
     message='planned a protective stop for a non-positive quantity')

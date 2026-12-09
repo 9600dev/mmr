@@ -37,7 +37,7 @@ from typing import Dict, Mapping, Optional
 import deal
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda weights, equity, prices, allow_fractional=False:
           equity >= 0.0)
 @deal.ensure(
@@ -78,7 +78,7 @@ def target_positions(
     return out
 
 
-@deal.pure
+@deal.safe
 def rebalance_orders(
     current: Mapping[int, float],
     target: Mapping[int, float],
@@ -108,7 +108,7 @@ def rebalance_orders(
     return out
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda ranks, held, enter_pct, exit_pct:
           0.0 < enter_pct <= 1.0 and enter_pct <= exit_pct <= 1.0)
 def buffered_membership(
@@ -149,7 +149,7 @@ def buffered_membership(
     return frozenset(keep)
 
 
-@deal.pure
+@deal.safe
 @deal.pre(lambda current, target, band, prices=None: band >= 0.0)
 def apply_no_trade_band(
     current: Mapping[int, float],
@@ -200,7 +200,7 @@ def apply_no_trade_band(
     return out
 
 
-@deal.pure
+@deal.safe
 @deal.ensure(
     lambda _: _.result is None or _.result >= 0.0,
     message='gross exposure is a magnitude')
@@ -219,7 +219,7 @@ def gross_exposure(weights: Mapping[int, float]) -> Optional[float]:
     return total
 
 
-@deal.pure
+@deal.safe
 def normalise_weights(
     weights: Mapping[int, float],
     max_gross: float = 1.0,

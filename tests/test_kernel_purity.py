@@ -1,0 +1,321 @@
+"""The functions the kernel declares side-effect free are - checked in their source.
+
+Until 2026-12-10 purity was enforced at RUNTIME by deal's ``@deal.has()`` /
+``@deal.pure``, which do it by replacing ``socket.socket``, ``sys.stdout`` and
+``sys.stderr`` for the whole process while the function runs. In a
+multi-threaded service that injects exceptions into other threads (see
+``tests/invariants/test_contracts_leave_the_process_alone.py``), so those
+decorators are gone and nothing at runtime checks purity any more.
+
+This is what replaced it, and it is the stronger check of the two: the runtime
+patch only noticed a print or a socket on the paths a test happened to
+execute; this reads every statement. A function is side-effect free here when
+its body
+
+  * refers only to its own parameters and locals, a short list of pure
+    builtins, ``math``, names from ``typing``, exceptions, and module-level
+    constants, classes and functions of ``trader`` - and every function it
+    refers to passes the same check, transitively, across modules;
+  * has no ``global`` / ``nonlocal``;
+  * never stores into, or calls a mutating method on, a parameter or a
+    module-level object.
+
+WHAT IS CHECKED: every module-level function under ``trader/`` decorated
+``@deal.safe`` (the half of ``@deal.pure`` that remains: "raises nothing"),
+plus the three that carried ``@deal.has()`` alone. **To declare a new kernel
+function side-effect free, decorate it ``@deal.safe``; if it may raise, add
+it to ``ALSO_SIDE_EFFECT_FREE`` below.** Purity is the premise of every
+CrossHair result and of mutation testing's determinism, so it is worth a line.
+
+It is a static approximation and says so: it cannot see through a call on an
+object it was handed (``bar.something()``), and it trusts a module-level
+UPPER_CASE name to be a constant.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import pathlib
+from typing import Dict, List, Optional, Set, Tuple
+
+import pytest
+
+REPO = pathlib.Path(__file__).resolve().parent.parent
+
+# Carried ``@deal.has()`` without ``@deal.pure`` (they raise to refuse, so they
+# cannot be ``@deal.safe``).
+ALSO_SIDE_EFFECT_FREE = {
+    ('trader.trading.order_math', '_floor_shares_for_notional'),
+    ('trader.trading.order_math', 'whole_shares_for_notional'),
+    ('trader.trading.position_sizing', 'compute_atr'),
+}
+
+PURE_BUILTINS = {
+    'abs', 'all', 'any', 'bool', 'dict', 'divmod', 'enumerate', 'filter', 'float', 'frozenset', 'int',
+    'isinstance', 'issubclass', 'len', 'list', 'map', 'max', 'min', 'pow', 'range', 'repr', 'reversed',
+    'round', 'set', 'slice', 'sorted', 'str', 'sum', 'tuple', 'type', 'zip',
+    'None', 'True', 'False', 'NotImplemented', 'Ellipsis',
+}
+PURE_BUILTINS |= {name for name in dir(builtins)
+                  if isinstance(getattr(builtins, name), type) and issubclass(getattr(builtins, name), BaseException)}
+
+PURE_MODULES = {'math', 'typing'}
+
+MUTATING_METHODS = {
+    'add', 'append', 'clear', 'discard', 'extend', 'insert', 'pop', 'popitem', 'remove', 'reverse',
+    'setdefault', 'sort', 'update', 'write', 'writelines',
+}
+
+
+class Module:
+    """What a module binds at its top level, as far as this check needs to know."""
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        path = REPO / (name.replace('.', '/') + '.py')
+        self.tree = ast.parse(path.read_text())
+        self.functions: Dict[str, ast.AST] = {}
+        self.classes: Set[str] = set()
+        self.constants: Set[str] = set()
+        self.modules: Dict[str, str] = {}                 # local name -> imported module
+        self.imported: Dict[str, Tuple[str, str]] = {}    # local name -> (module, name)
+        for node in self.tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                self.functions[node.name] = node
+            elif isinstance(node, ast.ClassDef):
+                self.classes.add(node.name)
+            elif isinstance(node, (ast.Assign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                for target in targets:
+                    for leaf in ast.walk(target):
+                        if isinstance(leaf, ast.Name):
+                            self.constants.add(leaf.id)
+            elif isinstance(node, ast.Import):
+                for alias in node.names:
+                    self.modules[alias.asname or alias.name.split('.')[0]] = alias.name
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                for alias in node.names:
+                    self.imported[alias.asname or alias.name] = (node.module, alias.name)
+
+
+_MODULES: Dict[str, Module] = {}
+
+
+def _module(name: str) -> Module:
+    if name not in _MODULES:
+        _MODULES[name] = Module(name)
+    return _MODULES[name]
+
+
+def _bound_names(function: ast.AST) -> Tuple[Set[str], Set[str]]:
+    """(parameters, every name the body binds: locals, loop targets, comprehension variables, nested defs)."""
+    parameters: Set[str] = set()
+    bound: Set[str] = set()
+    for node in ast.walk(function):
+        if isinstance(node, ast.arg):
+            bound.add(node.arg)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bound.add(node.id)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and node is not function:
+            bound.add(node.name)
+        elif isinstance(node, ast.ExceptHandler) and node.name:
+            bound.add(node.name)
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            bound.update((alias.asname or alias.name).split('.')[0] for alias in node.names)
+    arguments = function.args  # type: ignore[attr-defined]
+    for arg in arguments.posonlyargs + arguments.args + arguments.kwonlyargs:
+        parameters.add(arg.arg)
+    for arg in (arguments.vararg, arguments.kwarg):
+        if arg is not None:
+            parameters.add(arg.arg)
+    return parameters, bound
+
+
+def _root(node: ast.AST) -> Optional[str]:
+    while isinstance(node, (ast.Attribute, ast.Subscript)):
+        node = node.value
+    return node.id if isinstance(node, ast.Name) else None
+
+
+def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[str, str]]] = None) -> List[str]:
+    """Every reason this function is not side-effect free by the rules above ([] when it is)."""
+    seen = _seen if _seen is not None else set()
+    key = (module_name, function_name)
+    if key in seen:
+        return []
+    seen.add(key)
+    module = _module(module_name)
+    function = module.functions.get(function_name)
+    where = f'{module_name}.{function_name}'
+    if function is None:
+        return [f'{where}: no such module-level function']
+    parameters, bound = _bound_names(function)
+    problems: List[str] = []
+    body = [node for statement in function.body for node in ast.walk(statement)]  # type: ignore[attr-defined]
+    for node in body:
+        line = getattr(node, 'lineno', 0)
+        if isinstance(node, (ast.Global, ast.Nonlocal)):
+            problems.append(f'{where}:{line} declares {"global" if isinstance(node, ast.Global) else "nonlocal"} '
+                            f'{", ".join(node.names)}')
+        elif isinstance(node, (ast.Import, ast.ImportFrom)):
+            problems.append(f'{where}:{line} imports inside the function')
+        elif isinstance(node, (ast.Attribute, ast.Subscript)) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            root = _root(node)
+            if root is not None and (root in parameters or root not in bound):
+                problems.append(f'{where}:{line} stores into {root!r}, which it did not create')
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in MUTATING_METHODS:
+            root = _root(node.func)
+            if root is not None and (root in parameters or root not in bound):
+                problems.append(f'{where}:{line} calls .{node.func.attr}() on {root!r}, which it did not create')
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            name = node.id
+            if name in bound or name in PURE_BUILTINS:
+                continue
+            if name in module.modules:
+                if module.modules[name] not in PURE_MODULES:
+                    problems.append(f'{where}:{line} uses module {module.modules[name]!r}')
+            elif name in module.functions:
+                problems.extend(impurities(module_name, name, seen))
+            elif name in module.classes:
+                continue
+            elif name in module.imported:
+                source, original = module.imported[name]
+                if source in PURE_MODULES:
+                    continue
+                if not source.startswith('trader.'):
+                    problems.append(f'{where}:{line} uses {name!r} from {source!r}')
+                elif original in _module(source).functions:
+                    problems.extend(impurities(source, original, seen))
+                # a class or a constant of another trader module: fine
+            elif name in module.constants:
+                if name != name.upper():
+                    problems.append(f'{where}:{line} reads module-level {name!r}, which is not named as a constant')
+            else:
+                problems.append(f'{where}:{line} refers to {name!r}, which is not a parameter, a local, a pure '
+                                f'builtin or a module-level name')
+    return problems
+
+
+def _declared_side_effect_free() -> List[Tuple[str, str]]:
+    found = set(ALSO_SIDE_EFFECT_FREE)
+    for path in sorted((REPO / 'trader').rglob('*.py')):
+        name = str(path.relative_to(REPO)).removesuffix('.py').replace('/', '.')
+        for node in ast.parse(path.read_text()).body:
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for decorator in node.decorator_list:
+                if (isinstance(decorator, ast.Attribute) and decorator.attr == 'safe'
+                        and isinstance(decorator.value, ast.Name) and decorator.value.id == 'deal'):
+                    found.add((name, node.name))
+    return sorted(found)
+
+
+DECLARED = _declared_side_effect_free()
+
+
+def test_the_scan_finds_the_kernel():
+    """An empty or tiny list would make every test below pass by saying nothing."""
+    names = {f'{module}.{function}' for module, function in DECLARED}
+    assert len(DECLARED) >= 38
+    for expected in ('trader.trading.order_structure.structural_rejection',
+                     'trader.trading.order_math.reducible_quantity',
+                     'trader.trading.order_math.order_notional',
+                     'trader.trading.order_math.whole_shares_for_notional',
+                     'trader.trading.order_split.split_order',
+                     'trader.trading.exit_class.reduces_exposure',
+                     'trader.trading.protective_stop.protective_stop_plan',
+                     'trader.data.proposal_transitions.is_valid_transition',
+                     'trader.data.bar_quality.check_bar',
+                     'trader.data.adjustment_seams.basis_verdict'):
+        assert expected in names
+
+
+@pytest.mark.parametrize('module, function', DECLARED, ids=[f'{m.split(".", 1)[1]}.{f}' for m, f in DECLARED])
+def test_a_function_declared_side_effect_free_is(module, function):
+    assert impurities(module, function) == []
+
+
+class TestTheCheckItself:
+    """Each rule, on a function that breaks it - a checker that accepts everything proves nothing."""
+
+    def _check(self, tmp_path, monkeypatch, source: str, function: str = 'f') -> List[str]:
+        package = tmp_path / 'trader' / 'probe'
+        package.mkdir(parents=True, exist_ok=True)
+        (package / 'case.py').write_text(source)
+        monkeypatch.setitem(globals(), 'REPO', tmp_path)
+        monkeypatch.setitem(globals(), '_MODULES', {})
+        return impurities('trader.probe.case', function)
+
+    def test_a_clean_function(self, tmp_path, monkeypatch):
+        source = (
+            'import math\n'
+            'from typing import List, NamedTuple\n'
+            'LIMIT = 3.0\n'
+            'class Plan(NamedTuple):\n'
+            '    quantity: float\n'
+            'def _finite(x) -> bool:\n'
+            '    return math.isfinite(x)\n'
+            'def f(values: List[float], scale: float = 1.0) -> Plan:\n'
+            '    out = []\n'
+            '    for v in values:\n'
+            '        if _finite(v) and v < LIMIT:\n'
+            '            out.append(v * scale)\n'
+            '    try:\n'
+            '        total = sum(x for x in out)\n'
+            '    except (TypeError, ValueError) as exc:\n'
+            '        raise ValueError(str(exc))\n'
+            '    return Plan(quantity=total)\n')
+        assert self._check(tmp_path, monkeypatch, source) == []
+
+    @pytest.mark.parametrize('body, said', [
+        ('    print(x)\n    return x\n', "refers to 'print'"),
+        ('    open("/tmp/x", "w")\n    return x\n', "refers to 'open'"),
+        ('    logger.info("x")\n    return x\n', "reads module-level 'logger'"),
+        ('    return time.time() + x\n', "uses module 'time'"),
+        ('    return os.getpid() + x\n', "uses module 'os'"),
+        ('    socket.socket()\n    return x\n', "uses module 'socket'"),
+        ('    return random() + x\n', "uses 'random' from 'random'"),
+        ('    global COUNT\n    COUNT = x\n    return x\n', 'declares global COUNT'),
+        ('    x.append(1)\n    return x\n', "calls .append() on 'x'"),
+        ('    x[0] = 1\n    return x\n', "stores into 'x'"),
+        ('    x.field = 1\n    return x\n', "stores into 'x'"),
+        ('    CACHE[x] = 1\n    return x\n', "stores into 'CACHE'"),
+        ('    CACHE.update({x: 1})\n    return x\n', "calls .update() on 'CACHE'"),
+        ('    import json\n    return x\n', 'imports inside the function'),
+        ('    return state + x\n', "reads module-level 'state'"),
+        ('    return undefined_name + x\n', "refers to 'undefined_name'"),
+        ('    return _helper(x)\n', "refers to 'print'"),
+        ('    return [print(v) for v in x]\n', "refers to 'print'"),
+        ('    def inner():\n        return sys.stdout\n    return inner\n', "uses module 'sys'"),
+    ])
+    def test_each_kind_of_side_effect_is_reported(self, tmp_path, monkeypatch, body, said):
+        source = (
+            'import logging, os, socket, sys, time\n'
+            'from random import random\n'
+            'logger = logging.getLogger(__name__)\n'
+            'CACHE = {}\n'
+            'COUNT = 0\n'
+            'state = 0\n'
+            'def _helper(x):\n'
+            '    print(x)\n'
+            '    return x\n'
+            'def f(x):\n' + body)
+        problems = self._check(tmp_path, monkeypatch, source)
+        assert problems, 'accepted a function with a side effect'
+        assert any(said in problem for problem in problems), problems
+
+    def test_a_helper_in_another_module_is_followed(self, tmp_path, monkeypatch):
+        package = tmp_path / 'trader' / 'probe'
+        package.mkdir(parents=True)
+        (package / 'other.py').write_text('def noisy(x):\n    print(x)\n    return x\n')
+        source = 'from trader.probe.other import noisy\ndef f(x):\n    return noisy(x)\n'
+        problems = self._check(tmp_path, monkeypatch, source)
+        assert any("trader.probe.other.noisy" in problem and "'print'" in problem for problem in problems), problems
+
+    def test_recursion_terminates(self, tmp_path, monkeypatch):
+        source = 'def f(x):\n    return g(x)\ndef g(x):\n    return f(x) if x else 0\n'
+        assert self._check(tmp_path, monkeypatch, source) == []
+
+    def test_a_missing_function_is_a_problem_not_a_pass(self, tmp_path, monkeypatch):
+        assert self._check(tmp_path, monkeypatch, 'X = 1\n', 'gone') == ['trader.probe.case.gone: no such module-level function']
