@@ -19,6 +19,20 @@ BUG-49. They are stated here as what they should be and marked
 ``xfail(strict)``, so the day the gate learns one of them the marker expires
 loudly. Which of them the owner wants denied is the owner's decision; the
 rows that are allowed today and stay allowed are pinned as they are.
+
+WHERE THE TABLE IS THE ROLE TEXT, AND WHERE IT IS ONLY TODAY'S BEHAVIOUR
+    ``mmr_cli._ROLE_CAPABILITIES`` describes the proposer as "reads/scans,
+    propose, reject, and risk-REDUCERS (cancel/close) only" and the approver
+    as "approve, reject, reads". The DENY entries of ``VERDICT`` are that
+    text. Three of its ALLOW entries are not: the text grants neither role
+    LOCAL (research and upkeep of the local store - which includes
+    ``data migrate-*`` / ``compact``, ``universe delete``, ``backtests
+    delete``, ``strategies create`` / ``gauntlet``), grants the approver no
+    REDUCE (``cancel``, ``close``, ``protect``, ``close-all-positions``) and
+    neither role ``proposals expire`` (RETIRE beyond ``reject``). The gate
+    allows all of them, and those rows are pinned here AS WHAT THE GATE DOES
+    TODAY, not as what the role text says. Whether each should stay allowed
+    belongs to the same owner decision as BUG-49 (gap register, decision 11).
 """
 
 import argparse
@@ -49,7 +63,10 @@ RESIZE = 'resize'                # rescales the whole book
 STRATEGY_CONTROL = 'strategy-control'   # changes which strategies run, or what the executor believes
 OPERATOR_ACT = 'operator-act'    # changes a limit, a filter, sizing, the ledger, or releases a fail-closed block
 
-# What each role gets for each capability (mmr_cli._ROLE_CAPABILITIES, as text there).
+# What each role gets for each capability. The DENY entries are the role text
+# (mmr_cli._ROLE_CAPABILITIES); the ALLOW entries for LOCAL, for the approver's
+# REDUCE and for RETIRE beyond `reject` are what the gate does today (see the
+# module docstring).
 VERDICT: Dict[str, Tuple[str, str]] = {
     #                   proposer  approver
     READ:              (ALLOW,    ALLOW),
