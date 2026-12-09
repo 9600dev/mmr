@@ -41,6 +41,16 @@ def _task_label(security: SecurityDefinition, date_range: DateRange) -> dict:
             'start': _iso(date_range.start), 'end': _iso(date_range.end)}
 
 
+def _seam_fields(checked) -> dict:
+    """What a task says when its stored history was found on another basis."""
+    fields: dict = {}
+    if checked.rebuilt:
+        fields['rebuilt'] = True
+    if checked.note:
+        fields['note'] = checked.note
+    return fields
+
+
 class DataService:
     def __init__(
         self,
@@ -102,6 +112,31 @@ class DataService:
         else:
             return []
 
+    @staticmethod
+    def _fetch_checked(source: str, security: SecurityDefinition, date_range: DateRange,
+                       bar_size: BarSize, tick_data: TickData, fetch):
+        """Fetch one planned range, checked against the stored bars beside it
+        (``trader/data/adjustment_seams.py``): a source adjusts its whole
+        history for a split on the day it is asked, and bars fetched before
+        that must not end up next to bars fetched after it. Raises
+        ``AdjustmentSeam`` (nothing to write) when the stored history is on
+        another basis and could not be re-downloaded whole."""
+        from trader.data import adjustment_seams
+        zone = security.timeZoneId or 'US/Eastern'
+        read_stored, first_stored = adjustment_seams.store_readers(tick_data, security)
+        checked = adjustment_seams.fetch_consistent(
+            fetch=fetch, read_stored=read_stored, first_stored=first_stored,
+            start=dateify(date_range.start, timezone=zone, make_sod=True),
+            end=dateify(date_range.end, timezone=zone, make_eod=True),
+            now=dt.datetime.now(dt.timezone.utc),
+            intraday=adjustment_seams.is_intraday(bar_size),
+            label='{} ({})'.format(security.symbol, bar_size),
+            repair_command='mmr history {} --symbol {} --bar_size "{}" --prev_days {{days}} --force'.format(
+                source, security.symbol, bar_size))
+        if checked.note:
+            logging.warning('%s download: %s', source, checked.note)
+        return checked
+
     async def _download_massive_one(
         self,
         sem: asyncio.Semaphore,
@@ -125,21 +160,22 @@ class DataService:
                     raise ValueError(mismatch)
 
                 worker = MassiveHistoryWorker(self.massive_api_key)
-                df = await asyncio.to_thread(
-                    worker.get_history,
-                    ticker=security.symbol,
-                    bar_size=bar_size,
-                    start_date=dateify(date_range.start, timezone=security.timeZoneId, make_sod=True),
-                    end_date=dateify(date_range.end, timezone=security.timeZoneId, make_eod=True),
-                    timezone=security.timeZoneId if security.timeZoneId else 'US/Eastern',
-                )
+
+                def fetch(start, end):
+                    return worker.get_history(
+                        ticker=security.symbol, bar_size=bar_size, start_date=start, end_date=end,
+                        timezone=security.timeZoneId if security.timeZoneId else 'US/Eastern')
+
+                checked = await asyncio.to_thread(
+                    self._fetch_checked, 'massive', security, date_range, bar_size, tick_data, fetch)
+                df = checked.frame
 
                 written = tick_data.write(security, df) if len(df) > 0 else 0
                 logging.debug('wrote {} of {} rows for {}'.format(written, len(df), security.symbol))
 
                 self._completed_count += 1
                 return {**_task_label(security, date_range), 'fetched': len(df),
-                        'rows': written, 'ok': True}
+                        'rows': written, 'ok': True, **_seam_fields(checked)}
             except Exception as ex:
                 self._failed_count += 1
                 logging.error('massive download failed for {}: {}'.format(security.symbol, ex))
@@ -170,21 +206,22 @@ class DataService:
                     raise ValueError(mismatch)
 
                 worker = TwelveDataHistoryWorker(self.twelvedata_api_key)
-                df = await asyncio.to_thread(
-                    worker.get_history,
-                    ticker=security.symbol,
-                    bar_size=bar_size,
-                    start_date=dateify(date_range.start, timezone=security.timeZoneId, make_sod=True),
-                    end_date=dateify(date_range.end, timezone=security.timeZoneId, make_eod=True),
-                    timezone=security.timeZoneId if security.timeZoneId else 'US/Eastern',
-                )
+
+                def fetch(start, end):
+                    return worker.get_history(
+                        ticker=security.symbol, bar_size=bar_size, start_date=start, end_date=end,
+                        timezone=security.timeZoneId if security.timeZoneId else 'US/Eastern')
+
+                checked = await asyncio.to_thread(
+                    self._fetch_checked, 'twelvedata', security, date_range, bar_size, tick_data, fetch)
+                df = checked.frame
 
                 written = tick_data.write(security, df) if len(df) > 0 else 0
                 logging.debug('wrote {} of {} rows for {}'.format(written, len(df), security.symbol))
 
                 self._completed_count += 1
                 return {**_task_label(security, date_range), 'fetched': len(df),
-                        'rows': written, 'ok': True}
+                        'rows': written, 'ok': True, **_seam_fields(checked)}
             except Exception as ex:
                 self._failed_count += 1
                 logging.error('twelvedata download failed for {}: {}'.format(security.symbol, ex))
@@ -208,7 +245,7 @@ class DataService:
                     security.symbol, pdt(date_range.start), pdt(date_range.end)
                 ))
 
-                def _ib_work():
+                def _ib_work(start, end):
                     # Connect AND fetch on the SAME event loop. The previous
                     # code sync-connected via `with IBHistoryWorker(...)`
                     # (__enter__ → sync connect, binding the IB socket to
@@ -232,8 +269,8 @@ class DataService:
                                 # ASX session then existed under two keys.
                                 tz_info=security.timeZoneId or 'US/Eastern',
                                 what_to_show=WhatToShow.TRADES,
-                                start_date=dateify(date_range.start, timezone=security.timeZoneId, make_sod=True),
-                                end_date=dateify(date_range.end, timezone=security.timeZoneId, make_eod=True),
+                                start_date=start,
+                                end_date=end,
                                 bar_size=bar_size,
                                 filter_between_dates=True,
                             )
@@ -242,14 +279,16 @@ class DataService:
 
                     return asyncio.run(_run())
 
-                df = await asyncio.to_thread(_ib_work)
+                checked = await asyncio.to_thread(
+                    self._fetch_checked, 'ib', security, date_range, bar_size, tick_data, _ib_work)
+                df = checked.frame
 
                 written = tick_data.write(security, df) if len(df) > 0 else 0
                 logging.debug('wrote {} of {} rows for {}'.format(written, len(df), security.symbol))
 
                 self._completed_count += 1
                 return {**_task_label(security, date_range), 'fetched': len(df),
-                        'rows': written, 'ok': True}
+                        'rows': written, 'ok': True, **_seam_fields(checked)}
             except Exception as ex:
                 self._failed_count += 1
                 logging.error('ib download failed for {}: {}'.format(security.symbol, ex))

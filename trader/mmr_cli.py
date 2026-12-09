@@ -11158,6 +11158,7 @@ def _handle_data_download(args: argparse.Namespace):
     """
     import datetime as dt
     from trader.container import Container
+    from trader.data import adjustment_seams
     from trader.data.data_access import session_fetch_window, TickStorage
     from trader.data.store import DateRange
     from trader.data.universe import UniverseAccessor
@@ -11284,6 +11285,10 @@ def _handle_data_download(args: argparse.Namespace):
     failed = 0
     skipped_up_to_date = 0
     total_rows_written = 0
+    # Stored histories found on another split basis than the source's
+    # (trader/data/adjustment_seams.py): re-downloaded whole, or refused.
+    rebuilt: List[str] = []
+    seams: List[str] = []
     tickdata = storage.get_tickdata(bar_size)
 
     # Refresh jobs hand over the universe's exact instruments; an ad-hoc
@@ -11402,33 +11407,54 @@ def _handle_data_download(args: argparse.Namespace):
                         f'[dim]Downloading {symbol} ({bar_size}) '
                         f'{dr.start.strftime("%Y-%m-%d")} → {dr.end.strftime("%Y-%m-%d")}...[/dim]'
                     )
-                if source == 'ib':
+                if source == 'ib' and sec_def is None:
                     # IBHistoryWorker takes a contract, not a ticker string —
                     # ticker-based lookup would resolve via Polygon and return
                     # the wrong exchange's instrument (e.g. asking for "BHP"
                     # got NYSE ADR @ ~$80 instead of ASX @ ~$59).
-                    if sec_def is None:
-                        raise ValueError(
-                            f'cannot fetch {symbol} via IB — no SecurityDefinition '
-                            f'resolved (check that the symbol is in your local '
-                            f'universe or trader_service is reachable for resolution)'
-                        )
-                    from trader.objects import WhatToShow
-                    df = _ib_loop.run_until_complete(worker.get_contract_history(
-                        security=sec_def,
-                        what_to_show=WhatToShow.TRADES,
-                        bar_size=bar_size,
-                        start_date=fetch_start,
-                        end_date=fetch_end,
-                    ))
-                else:
-                    df = worker.get_history(
+                    raise ValueError(
+                        f'cannot fetch {symbol} via IB — no SecurityDefinition '
+                        f'resolved (check that the symbol is in your local '
+                        f'universe or trader_service is reachable for resolution)'
+                    )
+
+                def _fetch(window_start, window_end, symbol=symbol, sec_def=sec_def, venue_tz=venue_tz):
+                    if source == 'ib':
+                        from trader.objects import WhatToShow
+                        return _ib_loop.run_until_complete(worker.get_contract_history(
+                            security=sec_def,
+                            what_to_show=WhatToShow.TRADES,
+                            bar_size=bar_size,
+                            start_date=window_start,
+                            end_date=window_end,
+                        ))
+                    return worker.get_history(
                         ticker=symbol,
                         bar_size=bar_size,
-                        start_date=fetch_start,
-                        end_date=fetch_end,
+                        start_date=window_start,
+                        end_date=window_end,
                         timezone=venue_tz,
                     )
+
+                # The source adjusts its whole history for a split on the day
+                # it is asked; bars stored before that are on the old basis.
+                # Checked against the stored bars beside this window, so the
+                # two are never written next to each other.
+                read_stored, first_stored = adjustment_seams.store_readers(tickdata, conid)
+                checked = adjustment_seams.fetch_consistent(
+                    fetch=_fetch, read_stored=read_stored, first_stored=first_stored,
+                    start=fetch_start, end=fetch_end, now=now_utc,
+                    intraday=adjustment_seams.is_intraday(bar_size),
+                    label=f'{symbol} ({bar_size})',
+                    repair_command=(f'mmr history {source} --symbol {symbol} '
+                                    f'--bar_size "{bar_size}" --prev_days {{days}} --force'))
+                df = checked.frame
+                if checked.note:
+                    logging.warning('data download: %s', checked.note)
+                    if not _json_mode:
+                        console.print(f'[yellow]  {checked.note}[/yellow]')
+                if checked.rebuilt:
+                    rebuilt.append(symbol)
                 if not df.empty:
                     storage_key = conid if conid else symbol
                     # The calendar lets the write chokepoint prove a session
@@ -11438,6 +11464,17 @@ def _handle_data_download(args: argparse.Namespace):
                                       if sec_def is not None else None)
                     symbol_rows += tickdata.write_resolve_overlap(
                         storage_key, df, exchange_calendar=write_calendar)
+            except adjustment_seams.AdjustmentSeam as seam:
+                # The stored history is on another basis and could not be put
+                # right. Nothing was written, so the same sessions are still
+                # missing and the next run meets the same refusal until the
+                # series is repaired.
+                symbol_failed = True
+                seams.append(str(seam))
+                logging.error('data download: %s', seam)
+                if not _json_mode:
+                    console.print(f'[red]  {seam}[/red]')
+                break
             except Exception as e:
                 # "No data for this window" is an EMPTY RESULT, not a failure,
                 # even when the vendor delivers it as an HTTP 400. The
@@ -11504,12 +11541,17 @@ def _handle_data_download(args: argparse.Namespace):
             'failed': failed,
             'no_data': no_data,
             'rows_written': total_rows_written,
+            'rebuilt': rebuilt,
+            'seams': seams,
         }))
     else:
         print_status(
             f'Download complete: {completed} downloaded, '
             f'{skipped_up_to_date} already current, {failed} failed, '
             f'{total_rows_written:,} rows written'
+            + (f'; {len(rebuilt)} re-downloaded whole on a new split basis ({", ".join(rebuilt)})'
+               if rebuilt else '')
+            + (f'; {len(seams)} left unwritten on another basis' if seams else '')
         )
 
     # Return a summary so batch callers (data refresh) can tell whether the job
@@ -11520,6 +11562,8 @@ def _handle_data_download(args: argparse.Namespace):
         'failed': failed,
         'no_data': no_data,
         'rows_written': total_rows_written,
+        'rebuilt': rebuilt,
+        'seams': seams,
     }
 
 
@@ -12222,6 +12266,8 @@ def _handle_data_refresh(args: argparse.Namespace):
                                 'symbols': len(symbols), 'bar_size': bar_size,
                                 'days': days, 'downloaded': summary.get('completed', 0),
                                 'failed_symbols': dl_failed,
+                                **({'rebuilt': summary['rebuilt']} if summary.get('rebuilt') else {}),
+                                **({'seams': summary['seams']} if summary.get('seams') else {}),
                                 **({} if job_ok else {'error': (
                                     f'{dl_failed} symbol(s) failed to download'
                                     if dl_failed else
