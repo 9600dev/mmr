@@ -26,17 +26,6 @@ import trader.trading.trading_runtime as runtime
 
 logging = setup_logging(module_name='trader_service_api')
 
-# Slack for the amount-budget match on an approved proposal. sdk.approve sizes
-# whole shares of ``amount`` at its own last-trade snapshot; the server values
-# the same quantity at ITS snapshot seconds later. The two differ by intra-
-# spread movement, never by a whole share for any budget worth approving, so
-# one percent admits that drift while a quantity inflated past what the budget
-# buys still fails the match. The approver notional tier is unaffected: it
-# keeps its marketable, zero-tolerance valuation.
-_BUDGET_MATCH_TOLERANCE = 0.01
-
-
-
 def _routed(trader, contract):
     """Routable copy of a contract that is not one; any other value is returned AS IS.
 
@@ -532,40 +521,37 @@ class TraderServiceApi(RPCHandler):
             if proposal_id is not None:
                 try:
                     from trader.data.proposal_store import ProposalStore
+                    from trader.trading import proposal_authorization as authorization
                     store = ProposalStore(self.trader.duckdb_path)
                     proposal = await asyncio.to_thread(store.get, proposal_id)
-                    expected_intent = str(proposal.metadata.get('client_intent_id') or f'proposal:{proposal_id}') if proposal else ''
-                    matches = bool(proposal and proposal.status == 'APPROVED'
-                                   and proposal.action == action
-                                   and proposal.symbol == contract.symbol
-                                   and proposal.sec_type == contract.secType
-                                   and proposal.metadata.get('con_id', proposal.metadata.get('conId')) == contract.conId
-                                   and proposal.execution.to_dict() == execution_spec
-                                   and (not proposal.currency or proposal.currency == contract.currency)
-                                   and (not proposal.exchange or proposal.exchange in {contract.exchange, contract.primaryExchange})
-                                   and str(proposal.metadata.get('strategy') or 'proposal') == algo_name
-                                   and client_intent_id == expected_intent
-                                   and math.isfinite(quantity) and quantity > 0)
-                    if matches and proposal is not None:
-                        if proposal.quantity is not None:
-                            matches = float(proposal.quantity) == quantity
-                        elif proposal.amount is not None:
-                            # Amount is an account-base budget. sdk.approve sized
-                            # the quantity as whole shares of amount at ITS last-
-                            # trade snapshot; re-derive that figure at the same
-                            # anchor (last first, no client limit pushing it up)
-                            # and allow for the price moving between the two
-                            # independent snapshots. Valuing at the marketable
-                            # side with zero tolerance refused every amount-sized
-                            # open on any positive spread and failed the proposal.
-                            base, evaluable = await self.trader._tier_notional(
-                                contract, action, quantity, proposal.execution.order_type,
-                                proposal.execution.limit_price, target_currency='BASE',
-                                anchor='last', limit_pushes_up=False)
-                            matches = (evaluable and math.isfinite(proposal.amount)
-                                       and base <= proposal.amount * (1.0 + _BUDGET_MATCH_TOLERANCE))
-                        else:
-                            matches = False
+                    # The decision itself is pure and lives in
+                    # trader.trading.proposal_authorization: where the request
+                    # and the row agree, whether the size is the approved one,
+                    # and whether that authorises an opening. This handler
+                    # reads the row, asks the broker for a price when the size
+                    # depends on one, and judges the age.
+                    compared = authorization.compare(
+                        proposal, proposal_id, contract, action, quantity, execution_spec,
+                        algo_name, client_intent_id)
+                    base_value = None
+                    if proposal is not None and authorization.budget_valuation_needed(compared):
+                        # Amount is an account-base budget. sdk.approve sized
+                        # the quantity as whole shares of amount at ITS last-
+                        # trade snapshot; re-derive that figure at the same
+                        # anchor (last first, no client limit pushing it up)
+                        # and allow for the price moving between the two
+                        # independent snapshots. Valuing at the marketable
+                        # side with zero tolerance refused every amount-sized
+                        # open on any positive spread and failed the proposal.
+                        base_value = authorization.BaseValue(*await self.trader._tier_notional(
+                            contract, action, quantity, proposal.execution.order_type,
+                            proposal.execution.limit_price, target_currency='BASE',
+                            anchor='last', limit_pushes_up=False))
+                    sized = authorization.sized_as_approved(compared, base_value)
+                    # The match alone. The age of the proposal is judged below,
+                    # after allow_open has been assigned from the match - as it
+                    # was before the decision moved out of this handler.
+                    matches = authorization.proposal_authorizes(compared.agreement, sized, expired=False)
                     allow_open = matches
                     reason = 'proposal is not APPROVED or does not match the exact submitted contract, quantity and execution'
                     if matches and proposal is not None:
@@ -573,7 +559,9 @@ class TraderServiceApi(RPCHandler):
                         # was written; past proposal_ttl_hours it may not OPEN.
                         from trader.data.proposal_expiry import describe_ttl, is_expired
                         ttl = getattr(self.trader, 'proposal_ttl', None)
-                        if is_expired(proposal.created_at, dt.datetime.now(), ttl):
+                        if not authorization.proposal_authorizes(
+                                compared.agreement, sized,
+                                expired=is_expired(proposal.created_at, dt.datetime.now(), ttl)):
                             allow_open = False
                             reason = (f'proposal #{proposal_id} is older than proposal_ttl_hours '
                                       f'({describe_ttl(ttl)}; created {proposal.created_at}) — '
