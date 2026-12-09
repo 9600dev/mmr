@@ -284,7 +284,12 @@ class OrderFrame:
     wire reads None (``quantity_text``, ``tif``, the prices) or its protobuf
     default, and ``present`` names every ``Order`` field that WAS on the wire.
     ``kind`` and ``outcome`` are the gateway's: what the frame was to the broker
-    and what the broker did with it.
+    and what the broker did with it ON ARRIVAL. For an order that was staged
+    (``transmit`` off) that is decided when the frame that transmits its family
+    arrives: an entry the broker rejects there reads ``rejected:<code>``, and
+    what was attached to it ``cancelled:202``. Whatever happens to the order
+    later (a fill, a cancel, a rejection that comes after) is in the broker's
+    book, not here.
     """
     seq: int
     at: float                           # virtual seconds since the loop was built
@@ -315,7 +320,9 @@ class OrderFrame:
     outside_rth: bool
     present: frozenset
     kind: str = 'new'                   # new | child | what-if | modify | duplicate
-    outcome: str = ''                   # accepted | rejected:<code> | answered | refused:<code> | unanswered
+    # an order: accepted | rejected:<code> | cancelled:202; a modification: modified | rejected:<code>;
+    # a preview: answered | refused:<code> | unanswered
+    outcome: str = ''
     tag: Any = None                     # whatever the harness had set as ``gateway.tag`` when it arrived
 
     @classmethod

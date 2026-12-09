@@ -10,12 +10,18 @@ ends an order, the ``Disconnected`` status) is the library's own.
 What it holds, and what the specification reads from it:
 
     truth         the position really held, and every value it has had
-    orders        every order as the BROKER holds it (``SimOrder``)
+    booked        the position the broker SHOWS (its position service): it
+                  trails the truth by the position latency, and it is what a
+                  position report carries and what a positions request is
+                  answered with
+    book          every order the broker has ever held (``SimOrder``), in the
+                  order they arrived; ``orders`` is the order each API order id
+                  names NOW
     executions    every fill, and whether its report has reached the client
     delivered     what each session has been told: ``told`` (the position the
                   executions delivered so far imply), ``reported`` (the position
                   last delivered AS a position), ``acknowledged`` / ``end_told``
-                  per order
+                  / ``told_filled`` per order
     frames        every ``PlaceOrderRequest`` exactly as the socket carried it
     cancels       every cancel request
     transcript    every message in both directions, in order
@@ -25,22 +31,32 @@ acknowledgement, the cancel confirmation, the execution report and the
 position report arrives at once, late, or is HELD until the test delivers it.
 Frames to one session arrive in the order (time, sequence).
 
+THE BROKER DOES NOT WAIT FOR THE SOCKET. What happens at the broker happens
+when it is due, whoever is listening: a fill, a cancellation the broker had
+been asked for, the position service catching up with what has traded. Only
+the NEWS of it is for a session, and only news can be lost. The first version
+of this gateway applied a cancellation inside the function that built its
+confirmation frames, so a cancel whose client dropped during the 0.3 s it
+takes was never applied at all, and the order worked on for ever.
+
 Two rules about what a frame says, both learned from the spikes' faults:
 
 * A frame that reports STATE (a position, an order status) is built when it is
-  DELIVERED, from the truth at that moment, never when the event happened. A
-  position frame built at the fill and delivered later let the client end up
-  holding an older position than one it already had.
+  DELIVERED, from the broker's records at that moment, never when the event
+  happened. A position frame built at the fill and delivered later let the
+  client end up holding an older position than one it already had.
 * A frame that reports an EVENT (an execution, an error) is fixed when the
   event happens, and execution reports never overtake each other.
 
-And two about sessions. News about an order belongs to the session that was
-connected when it was sent: if that session is gone when the news is due, the
-news is lost with it, and the next session learns the same facts once, from
-its own start-up answers. And a new session's positions answer lists the
-positions that are NOT zero: a position closed while nobody was connected is
-simply absent. Re-sending it as zero made the 2026-11-14 positions-cache
-incident harmless.
+And three about sessions. News about an order belongs to the session its
+client had when the news was sent: if that session is gone when the news is
+due, the news is lost with it, and the next session learns the same facts
+once, from its own start-up answers. A new session's positions answer lists
+the positions that are NOT zero: a position closed while nobody was connected
+is simply absent (re-sending it as zero made the 2026-11-14 positions-cache
+incident harmless). And whatever a session is sent as a position, by a report
+or in an answer, is recorded as ``reported`` for it, row for row: while a
+session is up, its client's own cache and ``reported`` are the same thing.
 
 Fidelity. Every modelled behaviour has an entry in ``BEHAVIOURS``: either the
 measurement behind it (a file in this repository and the words in it), or no
@@ -124,6 +140,7 @@ _AUDIT = 'docs/AUDIT_2026-11-14.md'
 _SEVERITY = 'trader/listeners/ib_informational.py'
 _COMPAT = 'trader/common/ib_compat.py'
 _RUNTIME = 'trader/trading/trading_runtime.py'
+_EXECUTOR = 'trader/strategy/auto_executor.py'
 _MONITORING = 'docs/MONITORING.md'
 
 BEHAVIOURS = _behaviours(
@@ -170,6 +187,11 @@ BEHAVIOURS = _behaviours(
      (_AUDIT, 'The stop stays WORKING at the broker while ib_async marks the session\'s Trade `Cancelled`')),
     ('fill.execution-before-position', 'An execution is reported before the position it creates.',
      (_CLAUDE, 'IB reports an execution before the position it creates.')),
+    ('positions.trail-executions', 'What the broker SHOWS as a position trails the execution that creates it, for '
+     'a positions request as for a position report: asked in between, the broker answers with the position as '
+     'it was.',
+     (_CLAUDE, '0.38 s later a complete position read did not list BHP'),
+     (_EXECUTOR, 'even a fresh, complete read does not list the instrument yet')),
     ('drop.orders-survive', 'A dropped socket changes nothing at the broker: orders keep working and can fill '
      'while nobody is connected. (What the client then shows, the `Disconnected` status, is ib_async\'s own.)',
      (_RUNTIME, 'closed while MMR was disconnected (its stop filled across a gateway restart)'),
@@ -181,8 +203,10 @@ BEHAVIOURS = _behaviours(
      'names the listing, the SMART definition when it gives the conId alone.',
      (_COMPAT, 'IB returns the DIRECT listing'),
      (_COMPAT, 'The conId alone names the instrument exactly and gets the SMART definition')),
-    ('ids.restart-reissues', 'After a gateway restart order ids start again from 1: ids used before are issued again.',
-     (_CLAUDE, 'a recreated gateway re-issued 1946 and 1950-1952 the same day')),
+    ('ids.restart-reissues', 'After a gateway restart order ids that were issued before are issued again, and an '
+     'order placed under one of them is a NEW order: the id then names two broker orders.',
+     (_CLAUDE, 'a recreated gateway re-issued 1946 and 1950-1952 the same day'),
+     (_AUDIT, 'A proposal\'s stored `order_ids` now also name a different broker order')),
     ('quote.minus-one', 'A quote the venue does not have is sent as the price -1.',
      (_CLAUDE, 'IB writes "none" as -1')),
     ('link.silent', 'A connected socket on which the gateway answers nothing looks, to the client, like a '
@@ -202,10 +226,12 @@ BEHAVIOURS = _behaviours(
     ('sync.executions', 'An executions request is answered with every execution and its commission report, and an '
      'end marker.'),
     ('sync.account', 'An account-updates request is answered with account values and an end marker.'),
-    ('positions.answer', 'A positions request is answered with one row per position and an end marker, and '
-     'subscribes the session to later changes.'),
+    ('positions.answer', 'A positions request is answered with one row per position the broker shows and an end '
+     'marker, and subscribes the session to later changes.'),
     ('positions.nonzero-on-sync', 'A positions answer lists only positions that are not zero.'),
-    ('positions.zero-on-close', 'Inside a session, a position that closes is reported as zero.'),
+    ('positions.zero-on-close', 'Inside a session, a position that closes is reported as zero: as a report when '
+     'the broker shows it closed, or in the answer to a positions request for a session that was last told '
+     'otherwise.'),
     ('order.ack', 'An accepted order is acknowledged with OpenOrder and OrderStatus: Submitted, or PreSubmitted '
      'for a stop, a leg whose entry has not filled and an order held for the open.'),
     ('order.warning-2109-timing', 'Warning 2109 is sent on receipt: before the acknowledgement, and for a staged '
@@ -217,11 +243,14 @@ BEHAVIOURS = _behaviours(
     ('order.validation-codes', 'Which code refuses a malformed order (side, size, type, price, account).'),
     ('order.unknown-contract-200', 'An order or a request for an instrument the broker does not know is refused: 200.'),
     ('order.unknown-parent-135', 'An attached order whose parent the broker does not hold is refused: 135.'),
-    ('order.duplicate-id-103', 'An order under the id of one that has already ended is refused: 103.'),
+    ('order.duplicate-id-103', 'A new order under the id of one that has ended, with no gateway restart in '
+     'between, is refused: 103.'),
     ('order.rejected-on-arrival', 'A rejection of a new order names it with an error; orders attached to it are '
      'cancelled (202) with it.'),
     ('order.rejected-later', 'An order the broker has not acknowledged can still be rejected.'),
     ('modify.applied', 'Any other modification of a working order is applied and echoed.'),
+    ('modify.another-order-105', 'A PlaceOrder under the id of a working order that names another side or another '
+     'instrument is refused: 105. The order keeps working on its old terms.'),
     ('bracket.child-waits-for-parent', 'An attached order can trade only what its entry has filled, less what the '
      'other legs have already traded.'),
     ('bracket.parent-cancel-takes-children', 'Cancelling an entry cancels the orders attached to it.'),
@@ -230,16 +259,19 @@ BEHAVIOURS = _behaviours(
     ('cancel.staged-is-silent', 'A cancel for an order that was never transmitted removes it and reports nothing.'),
     ('cancel.refused-while-working', 'The broker can refuse a cancel of a working order (10148); the order keeps '
      'working.'),
-    ('cancel.global', 'A global cancel is a cancel request for every working order of the account.'),
+    ('cancel.global', 'A global cancel is a cancel request for every working order of the account, whichever '
+     'client placed it and whether or not that client is connected.'),
     ('status.pending-cancel', 'While a cancel is outstanding the broker reports the order as PendingCancel.'),
     ('status.blank', 'An order status can arrive with no quantities in it.'),
     ('fill.report', 'A fill is reported as ExecutionDetails, a commission report and the order\'s status; orders it '
-     'woke or ended are reported with it.'),
+     'woke or ended are reported with it. The status is owed even to a client that learned of the fill from an '
+     'executions answer.'),
     ('fill.price', 'A fill is priced at the instrument\'s price, or at the order\'s own limit or trigger where '
      'that is worse for the market.'),
     ('fill.during-cancel', 'An order can fill while its cancel is outstanding; the cancel is then refused.'),
-    ('events.while-disconnected', 'What happens at the broker with no session connected is learned by the next '
-     'session from its start-up answers, not replayed as events.'),
+    ('events.while-disconnected', 'What happens at the broker with no session connected (a fill, a cancellation '
+     'the broker had already been asked for) happens all the same, and is learned by the next session from its '
+     'start-up answers, not replayed as events.'),
     ('whatif.reply', 'A what-if order is answered with an OpenOrder carrying margins (a quarter of the notional); '
      'it can also be refused with 201, or not answered at all.'),
     ('quote.snapshot', 'A market-data request is answered with bid, ask, last, close and volume in one burst (and '
@@ -277,7 +309,12 @@ HELD = None                         # until the test delivers it; production wai
 class Disposition:
     """How promptly the broker tells the client things. Seconds, or ``HELD``.
 
-    ``position`` counts from the delivery of the execution report it follows
+    ``cancel`` is how long the broker takes over a cancel request: the order
+    leaves the book then, whether or not the client is still there to be told.
+
+    ``position`` is how far what the broker SHOWS as a position trails a fill:
+    the position report, and equally the answer to a positions request made
+    in between. It counts from the delivery of the execution report it follows
     (from the fill itself while execution reports are held)."""
     name: str
     ack: Optional[float] = AT_ONCE
@@ -330,9 +367,11 @@ X = Instrument(900_001, 'SIMX', 'NYSE', 10.0)
 Y = Instrument(900_002, 'SIMY', 'NASDAQ', 20.0)
 
 
-@dataclass
+@dataclass(eq=False)
 class SimOrder:
-    """One order as the broker holds it."""
+    """One order as the broker holds it. Two of them are the same order only if they are
+    the same object: ``perm_id`` is the broker's identity for it, and an API order id can
+    come to name a second order after a gateway restart."""
     seq: int
     client_id: int
     order_id: int
@@ -353,16 +392,21 @@ class SimOrder:
     outside_rth: bool
     arrived_at: float
     tag: Any = None                     # ``gateway.tag`` when it arrived
+    frame: Optional[OrderFrame] = None  # the frame that created it
+    parent: Optional['SimOrder'] = None     # the entry it is attached to: the ORDER, not an id
     state: str = 'STAGED'               # STAGED -> WORKING -> FILLED | CANCELLED | REJECTED
     transmitted: bool = False
     acknowledged: bool = False          # the client has been sent a status for it
-    cancel_requested: bool = False
+    cancel_requested: bool = False      # a cancel request is outstanding
+    cancel_epoch: int = 0               # raised when the broker refuses the outstanding request
     end_told: bool = False              # the client has been told how it ended
+    told_filled: Decimal = Decimal(0)   # the filled quantity in the last status its client was sent
     filled: Decimal = Decimal(0)
     cost: float = 0.0
 
     @property
     def key(self) -> tuple:
+        """(client id, order id): what the API calls it. Not an identity across a gateway restart."""
         return (self.client_id, self.order_id)
 
     @property
@@ -382,9 +426,10 @@ class SimOrder:
         return not self.live
 
 
-@dataclass
+@dataclass(eq=False)
 class Execution:
-    """One fill. ``delivered`` is whether its report has reached the client that owns the order."""
+    """One fill. ``delivered`` is whether the client that owns the order has been told of it:
+    by its report, or by the answer to an executions request."""
     order: SimOrder
     exec_id: str
     shares: Decimal
@@ -396,19 +441,22 @@ class Execution:
     position_after: Decimal
     delivered: bool = False
     scheduled: bool = False             # its report is on its way
+    ended: list = field(default_factory=list)      # the orders of the same client that this fill ended
 
 
-@dataclass
+@dataclass(eq=False)
 class Session:
-    """One connection from a client."""
+    """One connection from a client. The instants are virtual seconds since the loop was built."""
     number: int
     transport: MemoryTransport
+    connected_at: float = 0.0
     reader: FrameReader = field(default_factory=FrameReader)
     client_id: int = -1                 # until the API starts
     started: bool = False               # the API has started: this session can be sent things
+    started_at: Optional[float] = None
     closed: bool = False
+    closed_at: Optional[float] = None
     positions_subscribed: bool = False
-    positions_synced: bool = False      # a complete positions answer has been delivered
     reported: dict = field(default_factory=dict)       # conid -> the position last delivered as one
     pnl_requests: dict = field(default_factory=dict)   # request id -> account
 
@@ -440,7 +488,9 @@ class SimGateway:
     What a test makes the broker do: ``fill``, ``acknowledge``, ``confirm_cancel``,
     ``refuse_cancel``, ``reject``, ``reject_next``, ``blank_status``,
     ``report_positions``, ``report_executions``, ``fill_on_cancel``, ``drop``,
-    ``stop`` / ``start`` / ``restart``. Each returns whether it applied.
+    ``stop`` / ``start`` / ``restart``. Each returns whether it applied, and
+    whatever it changes at the broker has changed when it returns: only the
+    news of it waits for the loop to run.
     """
 
     def __init__(self, loop, account: str = 'DU_SIM01', instruments: Iterable[Instrument] = (X, Y), *,
@@ -459,14 +509,16 @@ class SimGateway:
         self.on_frame: Optional[Callable[[OrderFrame, Optional[SimOrder]], None]] = None
         self.listening = True
         # --- the broker's truth ---------------------------------------------------------
-        self.orders: dict = {}                              # (client id, order id) -> SimOrder
+        self.book: list = []                                # every SimOrder ever held, in arrival order
+        self.orders: dict = {}                              # (client id, order id) -> the SimOrder it names NOW
         self.executions: list = []
         self.history: dict = {conid: [Decimal(0)] for conid in self.instruments}
+        self._booked: dict = {conid: Decimal(0) for conid in self.instruments}     # what the broker shows
         # --- everything the socket carried ----------------------------------------------
         self.frames: list = []                              # OrderFrame, previews included
         self.cancels: list = []                             # CancelFrame
         self.transcript: list = []                          # (at, '>' | '<', session, name, message)
-        self.sessions: list = []
+        self.sessions: list = []                            # every connection, refused ones included
         # --- self-checks, and what was exercised ----------------------------------------
         self.unhandled: list = []                           # client message ids nobody handles
         self.faults: list = []
@@ -474,22 +526,31 @@ class SimGateway:
         # --- internals ---------------------------------------------------------------------
         self.next_valid_id = 1
         self._perm, self._exec, self._seq = 5000, 0, 0
-        self._lanes: dict = {}                              # reports of one kind never overtake each other
+        self._lanes: dict = {}                              # execution reports never overtake each other
         self._reject_next: Optional[tuple] = None
         self._fill_on_cancel: Optional[tuple] = None        # (order or None, seconds)
-        self._positions_owed: set = set()                   # conids whose position report is held
+        self._positions_owed: set = set()                   # conids the broker is holding back from showing
 
     # ------------------------------------------------------------------ truth
 
     def seed_position(self, conid: int, quantity) -> None:
-        """The position the account starts with. Only before anything has traded."""
-        if len(self.history[conid]) != 1 or self.executions:
-            raise ValueError('a position can only be seeded before anything has happened')
+        """The position the account starts with. Only before any client has connected: after
+        that somebody has been told the positions (and may have traded), and a position that
+        changed behind their back would never be reported to them."""
+        if any(session.started for session in self.sessions):
+            raise ValueError('a position can only be seeded before any client has connected')
         self.history[conid] = [Decimal(str(quantity))]
+        self._booked[conid] = self.history[conid][-1]
 
     def truth(self, conid: int) -> Decimal:
         """The position the broker really holds."""
         return self.history[conid][-1]
+
+    def booked(self, conid: int) -> Decimal:
+        """The position the broker SHOWS: what a position report carries and what a positions
+        request is answered with. It is the truth as of the last time the broker's position
+        service caught up, so it trails a fill by the position latency."""
+        return self._booked[conid]
 
     def told(self, conid: int) -> Decimal:
         """The position implied by every execution report DELIVERED so far: the truth,
@@ -498,10 +559,19 @@ class SimGateway:
                        if execution.order.conid == conid and not execution.delivered), Decimal(0))
         return self.truth(conid) - pending
 
-    def reported(self, conid: int, session: Optional[Session] = None) -> Decimal:
-        """The position last delivered AS a position to the newest session (or ``session``).
-        A session that has been told nothing has been told zero."""
-        session = session or self.session
+    def reported(self, conid: int, who: Any = None) -> Decimal:
+        """The position last delivered AS a position to a client: by a position report, or
+        in the answer to a positions request.
+
+        ``who`` is the client id (or one ``Session``). It may be left out while only one
+        client has ever started a session; with several, the caller has to say whose view
+        it wants. The client's NEWEST session that started is read. While that session is
+        up, this is exactly what the client's own cache holds. Once it is over, it is what
+        that session had been told when it ended (ib_async empties its cache at a
+        disconnect; what production keeps is production's own). A connection that was
+        refused never started and was told nothing; a client that has been told nothing
+        has been told zero, whatever the broker holds."""
+        session = who if isinstance(who, Session) else self.session_of(who)
         if session is None:
             return Decimal(0)
         return session.reported.get(conid, Decimal(0))
@@ -512,14 +582,13 @@ class SimGateway:
                 if not execution.delivered and (conid is None or execution.order.conid == conid)]
 
     def live_orders(self, conid: Optional[int] = None) -> list:
-        return [order for order in self.orders.values() if order.live and (conid is None or order.conid == conid)]
+        return [order for order in self.book if order.live and (conid is None or order.conid == conid)]
 
     def children(self, parent: SimOrder) -> list:
-        return [order for order in self.orders.values()
-                if order.client_id == parent.client_id and order.parent_id == parent.order_id]
+        return [order for order in self.book if order.parent is parent]
 
     def parent(self, order: SimOrder) -> Optional[SimOrder]:
-        return self.orders.get((order.client_id, order.parent_id)) if order.parent_id else None
+        return order.parent
 
     def waits_for_the_open(self, order: SimOrder) -> bool:
         """Is the order one the venue will not act on until its regular session opens?"""
@@ -545,12 +614,33 @@ class SimGateway:
 
     @property
     def session(self) -> Optional[Session]:
-        """The newest session, connected or not."""
-        return self.sessions[-1] if self.sessions else None
+        """The newest session whose API STARTED, connected or not. A connection that was
+        refused (326: the client id is in use) never became a session of anybody's."""
+        return next((session for session in reversed(self.sessions) if session.started), None)
+
+    def session_of(self, client_id: Optional[int] = None) -> Optional[Session]:
+        """The newest session of ``client_id`` that started, connected or not; None if it never
+        had one. The client may be left unnamed only while a single client has ever started a
+        session: with several, "the session" would be a guess."""
+        started = [session for session in self.sessions if session.started]
+        if client_id is None:
+            clients = {session.client_id for session in started}
+            if len(clients) > 1:
+                raise ValueError(f'clients {sorted(clients)} have each had a session: say which one is meant')
+            return started[-1] if started else None
+        return next((session for session in reversed(started) if session.client_id == client_id), None)
 
     @property
     def session_up(self) -> bool:
         return any(session.up for session in self.sessions)
+
+    def up_throughout(self, since: float, client_id: Optional[int] = None) -> bool:
+        """Has ``client_id`` had ONE session up at every instant from ``since`` (virtual seconds
+        since the loop was built) until now? False as soon as the link was down at any instant
+        of that span, however briefly, and for a client that has no session."""
+        session = self.session_of(client_id)
+        return (session is not None and session.up and session.started_at is not None
+                and session.started_at <= since)
 
     def connect(self, loop, protocol) -> MemoryTransport:
         """A client dials in (``VirtualLoop.create_connection``)."""
@@ -558,7 +648,7 @@ class SimGateway:
             self._note('gateway.down')
             raise ConnectionRefusedError('[simulated gateway] not accepting connections')
         transport = MemoryTransport(loop, protocol, self)
-        self.sessions.append(Session(len(self.sessions) + 1, transport))
+        self.sessions.append(Session(len(self.sessions) + 1, transport, connected_at=self._at()))
         return transport
 
     def received(self, transport: MemoryTransport, data: bytes) -> None:
@@ -580,10 +670,18 @@ class SimGateway:
             self.faults.append(f'session {session.number}: {type(error).__name__}: {error}')
 
     def hung_up(self, transport: MemoryTransport) -> None:
-        """The client closed its end."""
+        """The client closed its end. Its client id is free again."""
         session = self._session_for(transport)
         if session is not None:
-            session.closed = True
+            self._close(session)
+
+    def _close(self, session: Session) -> bool:
+        """The session is over, whoever ended it. Nothing at the broker changes."""
+        if session.closed:
+            return False
+        session.closed = True
+        session.closed_at = self._at()
+        return True
 
     def _session_for(self, transport: MemoryTransport) -> Optional[Session]:
         for session in reversed(self.sessions):
@@ -601,7 +699,7 @@ class SimGateway:
 
     def _post(self, target, build, *, after: float = 0.0, lane: Any = None,
               lost: Optional[Callable[[], None]] = None) -> float:
-        """Queue frames for a client and return the virtual instant they are due.
+        """Queue NEWS for a client and return the virtual instant it is due.
 
         ``target`` is a ``Session`` (the answer to its request) or a client id (news about
         an order: for the session that client has NOW). Either way the frames are for one
@@ -610,7 +708,10 @@ class SimGateway:
         ``(IN id, message)`` or a function of the receiving session returning one, called
         at DELIVERY. Like a socket, nothing arrives inside the call that caused it; unlike
         one, arrival order is exactly (time, sequence). ``lost`` is called if the frames
-        never reach anybody."""
+        never reach anybody.
+
+        News only. ``build`` may record what the session has now been told; it must never
+        change what the broker holds, because it does not run when nobody is there."""
         due = self.loop.time() + max(0.0, after)
         if lane is not None:
             due = max(due, self._lanes.get(lane, 0.0))
@@ -622,6 +723,14 @@ class SimGateway:
             return due
         self.loop.call_at(due, self._deliver, session, build, lost)
         return due
+
+    def _hand(self, client_id: int, build) -> None:
+        """News about something that has just happened at the broker in the loop callback that
+        is running (a cancellation that fell due): it leaves at that very moment, for the
+        session the client has now, and is lost if it has none."""
+        session = self._session_of_client(client_id)
+        if session is not None:
+            self._deliver(session, build)
 
     def _deliver(self, session: Session, build, lost: Optional[Callable[[], None]] = None) -> None:
         if not session.up:
@@ -639,14 +748,6 @@ class SimGateway:
         for message_id, message in messages:
             self.transcript.append((at, '<', session.number, IN_NAMES[message_id], message))
         session.transport.deliver(b''.join(proto(message_id, message) for message_id, message in messages))
-
-    def _broadcast(self, wanted: Callable[[Session], bool], build, *, after: float = 0.0) -> None:
-        """Queue frames for every session that, when they are due, is up and ``wanted``."""
-        def deliver() -> None:
-            for session in list(self.sessions):
-                if session.up and wanted(session):
-                    self._deliver(session, build)
-        self.loop.call_at(self.loop.time() + max(0.0, after), deliver)
 
     def _at(self) -> float:
         return round(self.loop.time() - self.loop.start, 9)
@@ -742,12 +843,13 @@ class SimGateway:
                 if not session.closed:
                     self.transcript.append((self._at(), '<', session.number, 'ERROR', None))
                     session.transport.deliver(refusal)
-                    session.closed = True
+                    self._close(session)
                     session.transport.peer_closed()
             self.loop.call_at(self.loop.time(), refuse)
             return
         session.client_id = client_id
         session.started = True
+        session.started_at = self._at()
         self._note('session.start')
         self._post(session, [
             (IN.NEXT_VALID_ID, NextValidId_pb2.NextValidId(orderId=self.next_valid_id)),
@@ -899,18 +1001,27 @@ class SimGateway:
             return
 
         def answer(session: Session) -> list:
-            # Built now, at delivery: the positions as they ARE, and only those that are not zero.
+            # Built now, at delivery, from what the broker SHOWS (``booked``). That trails a
+            # fill exactly as a position report does: the measured read that did not list a
+            # position 0.38 s after its execution was a fresh request like this one.
             self._note('positions.answer')
             self._note('positions.nonzero-on-sync')
             frames = []
             for conid in self.instruments:
-                quantity = self.truth(conid)
-                session.reported[conid] = quantity
+                quantity = self._booked[conid]
+                if quantity != self.truth(conid):
+                    self._note('positions.trail-executions')
                 if quantity:
                     frames.append(self._position_frame(conid, quantity))
+                elif session.reported.get(conid, Decimal(0)):
+                    # This session was last told it holds the position and has not heard that
+                    # it closed (it had stopped listening). Left out, the row it was sent
+                    # before would stand in its cache for ever.
+                    self._note('positions.zero-on-close')
+                    frames.append(self._position_frame(conid, quantity))
+                session.reported[conid] = quantity          # exactly what this answer told it
             frames.append((IN.POSITION_END, PositionEnd_pb2.PositionEnd()))
             session.positions_subscribed = True
-            session.positions_synced = True
             return frames
         self._post(session, answer)
 
@@ -919,7 +1030,7 @@ class SimGateway:
 
     def _position_update(self, conid: int) -> Callable[[Session], list]:
         def update(session: Session) -> list:
-            quantity = self.truth(conid)                    # the position as it is NOW, at delivery
+            quantity = self._booked[conid]                  # what the broker shows NOW, at delivery
             if session.reported.get(conid, Decimal(0)) == quantity:
                 return []                                   # nothing has changed for this session
             session.reported[conid] = quantity
@@ -928,16 +1039,29 @@ class SimGateway:
             return [self._position_frame(conid, quantity)]
         return update
 
+    def _book(self, conid: int) -> None:
+        """The broker's position service catches up with what has traded: what it shows becomes
+        what is held. A fact at the broker, due when it is due, whoever is connected."""
+        self._booked[conid] = self.truth(conid)
+        self._publish_position(conid)
+
+    def _publish_position(self, conid: int) -> None:
+        """Tell every session that follows positions what the broker now shows, if that is news to it."""
+        for session in list(self.sessions):
+            if session.up and session.positions_subscribed:
+                self._deliver(session, self._position_update(conid))
+
     def report_positions(self, conid: Optional[int] = None) -> bool:
-        """Deliver position reports now: the ones held back, or the one named."""
+        """The broker's position service catches up NOW: for the instruments it was holding back,
+        or for the one named. What it shows has changed when this returns; the reports to the
+        sessions that follow positions leave when the loop next runs."""
         conids = sorted(self._positions_owed) if conid is None else [conid]
         self._positions_owed.difference_update(conids)
-        sessions = [session for session in self.sessions if session.up and session.positions_subscribed]
-        stale = [each for each in conids if any(session.reported.get(each, Decimal(0)) != self.truth(each)
-                                                for session in sessions)]
-        for each in stale:
-            self._broadcast(lambda session: session.positions_subscribed, self._position_update(each))
-        return bool(stale)
+        behind = [each for each in conids if self._booked[each] != self.truth(each)]
+        for each in behind:
+            self._booked[each] = self.truth(each)
+            self.loop.call_at(self.loop.time(), self._publish_position, each)
+        return bool(behind)
 
     # ------------------------------------------------------------------ open and completed orders, executions
 
@@ -977,6 +1101,8 @@ class SimGateway:
             status.lastFillPrice = status.avgFillPrice
         if session.client_id == order.client_id:
             order.acknowledged = True
+            if quantities:
+                order.told_filled = order.filled
             if order.done:
                 order.end_told = True
         return (IN.ORDER_STATUS, status)
@@ -994,7 +1120,7 @@ class SimGateway:
         def answer(session: Session) -> list:
             self._note('sync.open-orders')
             frames = []
-            for order in self.orders.values():
+            for order in self.book:
                 if order.live and order.transmitted and only_client in (None, order.client_id):
                     frames += [self._open_order_frame(order), self._status_frame(order, session)]
             return frames + [(IN.OPEN_ORDERS_END, OpenOrdersEnd_pb2.OpenOrdersEnd())]
@@ -1007,7 +1133,7 @@ class SimGateway:
         def answer(session: Session) -> list:
             self._note('sync.completed-orders')
             frames = []
-            for order in self.orders.values():
+            for order in self.book:
                 if order.state not in ('FILLED', 'CANCELLED'):
                     continue
                 echoed = self._echo(order)
@@ -1019,6 +1145,7 @@ class SimGateway:
                                                          completedTime=self._stamp()))))
                 if session.client_id == order.client_id:
                     order.end_told = True
+                    order.told_filled = order.filled
             return frames + [(IN.COMPLETED_END, CompletedOrdersEnd_pb2.CompletedOrdersEnd())]
         self._post(session, answer)
 
@@ -1065,29 +1192,34 @@ class SimGateway:
                                   client_id=session.client_id, tag=self.tag)
         self.frames.append(frame)
         self.next_valid_id = max(self.next_valid_id, request.orderId + 1)
+        order = self._take_order(session, request, frame)
+        # Told once, when the frame's kind and outcome say what the broker did with it.
+        if self.on_frame is not None:
+            self.on_frame(frame, order)
+
+    def _take_order(self, session: Session, request, frame: OrderFrame) -> Optional[SimOrder]:
+        """What the broker does with one PlaceOrderRequest; returns the order it concerns, if any."""
         refusal = self._tws_validation(frame)
 
         if frame.what_if:
             frame.kind = 'what-if'
             self._what_if(session, request, frame, refusal)
-            self._seen(frame, None)
-            return
+            return None
 
         key = (session.client_id, request.orderId)
         existing = self.orders.get(key)
         if existing is not None:
             self._modify(session, request, frame, existing, refusal)
-            self._seen(frame, existing)
-            return
+            return existing
 
-        if refusal is None and frame.parent_id and (session.client_id, frame.parent_id) not in self.orders:
+        parent = self.orders.get((session.client_id, frame.parent_id)) if frame.parent_id else None
+        if refusal is None and frame.parent_id and parent is None:
             self._note('order.unknown-parent-135')
             refusal = (135, f"Can't find order with id ={frame.parent_id}")
         if refusal is not None:
             frame.outcome = f'rejected:{refusal[0]}'
             self._post(session.client_id, [self._error(request.orderId, *refusal)])
-            self._seen(frame, None)
-            return
+            return None
 
         self._perm += 1
         order = SimOrder(
@@ -1095,11 +1227,12 @@ class SimGateway:
             contract=request.contract, order=request.order, conid=frame.conid, action=frame.action,
             quantity=self._size(frame), order_type=frame.order_type, parent_id=frame.parent_id,
             transmit=frame.transmit, oca_group=frame.oca_group, oca_type=frame.oca_type, ref=frame.order_ref,
-            limit=frame.limit, aux=frame.aux, outside_rth=frame.outside_rth, arrived_at=frame.at, tag=self.tag)
-        frame.kind = 'child' if order.parent_id else 'new'
+            limit=frame.limit, aux=frame.aux, outside_rth=frame.outside_rth, arrived_at=frame.at, tag=self.tag,
+            frame=frame, parent=parent)
+        frame.kind = 'child' if parent is not None else 'new'
         frame.outcome = 'accepted'
+        self.book.append(order)
         self.orders[key] = order
-        self._seen(frame, order)
 
         if order.outside_rth and order.order_type in ('MKT', 'STP', 'TRAIL'):
             self._note('order.warning-2109')
@@ -1109,12 +1242,9 @@ class SimGateway:
                                       'based on the order type and destination. PlaceOrder is now being processed.')])
         if not order.transmit:
             self._note('order.staged-until-transmit')
-            return                                          # staged: held until a transmitting order of its family
+            return order                                    # staged: held until a transmitting order of its family
         self._transmit(order)
-
-    def _seen(self, frame: OrderFrame, order: Optional[SimOrder]) -> None:
-        if self.on_frame is not None:
-            self.on_frame(frame, order)
+        return order
 
     @staticmethod
     def _size(frame: OrderFrame) -> Decimal:
@@ -1166,6 +1296,10 @@ class SimGateway:
         if rejection is not None:
             self._note('order.rejected-on-arrival')
             self._reject_family(family, rejection)          # at once: inside the call that placed it
+            # What the broker did with these frames is now known, and it was not to accept them.
+            family[0].frame.outcome = f'rejected:{rejection[0]}'
+            for member in family[1:]:
+                member.frame.outcome = 'cancelled:202'
             return
         for member in family:
             member.state = 'WORKING'
@@ -1212,6 +1346,13 @@ class SimGateway:
             self._post(session.client_id, [self._error(request.orderId, 103, 'Duplicate order id')])
             return
         frame.kind = 'modify'
+        if (frame.action, frame.conid) != (existing.action, existing.conid):
+            # Not a change to this order at all: another side, or another instrument, under its id.
+            frame.outcome = 'rejected:105'
+            self._note('modify.another-order-105')
+            self._post(session.client_id,
+                       [self._error(request.orderId, 105, 'Order being modified does not match original order')])
+            return
         if (frame.oca_group, frame.oca_type) != (existing.oca_group, existing.oca_type):
             frame.outcome = 'rejected:10327'
             self._note('modify.oca-group-10327')
@@ -1304,9 +1445,22 @@ class SimGateway:
             self.loop.call_later(seconds, self._fill_under_cancel, order)
         if self.disposition.cancel is not None:
             self._late('latency.late', self.disposition.cancel)
-            self._post(order.client_id, self._cancellation(order, requested=True), after=self.disposition.cancel,
-                       lane=('cancel', order.key))
+            # The broker has the request. What it does with it, it does when this falls due,
+            # whether or not the client that asked is still connected by then.
+            self.loop.call_at(self.loop.time() + self.disposition.cancel, self._cancel_falls_due, order,
+                              order.cancel_epoch)
         return 'requested'
+
+    def _cancel_falls_due(self, order: SimOrder, epoch: int) -> None:
+        """The broker gets to a cancel request it was sent."""
+        if order.cancel_epoch != epoch:
+            return                                          # answered meanwhile: refused, or confirmed early
+        if order.done:
+            # It filled, or was ended, before the broker got to the request.
+            self._note('cancel.already-done-10148')
+            self._hand(order.client_id, lambda _session: [self._refused_cancel(order)])
+            return
+        self._cancel(order, self._hand)
 
     def _fill_under_cancel(self, order: SimOrder) -> None:
         if order.live and self.fill(order):
@@ -1354,42 +1508,57 @@ class SimGateway:
             return members
         return []
 
-    def _cancellation(self, order: SimOrder, requested: bool = False) -> Callable[[Session], list]:
+    def _cancel(self, order: SimOrder, tell: Callable) -> None:
+        """The broker cancels ``order``: it leaves the book NOW, with whatever its end ends.
+
+        That is the fact, and it does not depend on anybody hearing of it. The news follows
+        by ``tell`` (``_hand``: in this loop callback; ``_post``: when the loop next runs), to
+        the client each cancelled order belongs to, and is lost for a client that is not
+        connected: its next session finds the orders among the completed ones."""
+        if self._session_of_client(order.client_id) is None:
+            self._note('events.while-disconnected')
+        owners: dict = {}
+        for member in self._retire(order):
+            owners.setdefault(member.client_id, []).append(member)
+        for client_id, members in owners.items():
+            tell(client_id, self._cancelled(members))
+
+    def _cancelled(self, members: list) -> Callable[[Session], list]:
+        """The news that ``members`` were cancelled, for the session of the client that owns them."""
         def frames(session: Session) -> list:
-            if requested and order.live and not order.cancel_requested:
-                return []                                   # the broker refused that request meanwhile
-            if order.done:
-                self._note('cancel.already-done-10148')
-                return [self._refused_cancel(order)]        # it filled, or was ended, first
-            self._note('cancel.confirmed-202')
             out = []
-            for member in self._retire(order):
+            for member in members:
                 if member.transmitted:
                     out += [self._status_frame(member, session),
                             self._error(member.order_id, 202, 'Order Canceled - reason:')]
                 member.end_told = True
+            if out:
+                self._note('cancel.confirmed-202')
             return out
         return frames
 
     # ------------------------------------------------------------------ what the broker does
 
     def acknowledge(self, order: SimOrder) -> bool:
-        """Deliver an acknowledgement the gateway was holding back."""
+        """Deliver an acknowledgement the gateway was holding back. It is news and nothing else:
+        with the order's client not connected there is nobody to deliver it to, and it does
+        not apply (the client's next session hears of the order from its own open-orders answer)."""
         if not order.live or not order.transmitted or order.acknowledged:
+            return False
+        if self._session_of_client(order.client_id) is None:
             return False
         self._post(order.client_id, self._acknowledgement(order))
         return True
 
     def confirm_cancel(self, order: SimOrder) -> bool:
-        """Deliver a cancel confirmation the gateway was holding back; or, for an order nobody
-        asked to cancel, the broker cancels it of its own accord."""
+        """The broker cancels ``order`` NOW: the confirmation of a cancel request it was holding
+        back, or, for an order nobody asked to cancel, of its own accord. The order has left
+        the book when this returns, like the position after ``fill``; the news of it goes to
+        the order's client when the loop next runs, if that client is connected."""
         if not order.live:
             return False
-        if self._session_of_client(order.client_id) is None:
-            self._retire(order)                             # nobody to tell: the next session will find it gone
-            self._note('events.while-disconnected')
-            return True
-        self._post(order.client_id, self._cancellation(order), lane=('cancel', order.key))
+        order.cancel_epoch += 1                             # this IS the answer to whatever request was outstanding
+        self._cancel(order, self._post)
         return True
 
     def refuse_cancel(self, order: SimOrder) -> bool:
@@ -1398,7 +1567,8 @@ class SimGateway:
             return False
         self._note('cancel.refused-while-working')
         order.cancel_requested = False
-        self._post(order.client_id, lambda _session: [self._refused_cancel(order)], lane=('cancel', order.key))
+        order.cancel_epoch += 1                             # the request that was on its way to being confirmed is over
+        self._post(order.client_id, lambda _session: [self._refused_cancel(order)])
         return True
 
     def reject(self, order: SimOrder, code: int = 201, text: Optional[str] = None) -> bool:
@@ -1438,8 +1608,9 @@ class SimGateway:
         """The market trades ``quantity`` of ``order`` (everything it can, by default).
 
         The truth changes at once. The execution reaches the client after the
-        disposition's ``execution`` latency and the position report its ``position``
-        latency after that; either may be held (``report_executions``, ``report_positions``)."""
+        disposition's ``execution`` latency; the broker SHOWS the new position (reports it,
+        and answers a positions request with it) its ``position`` latency after that. Either
+        may be held (``report_executions``, ``report_positions``)."""
         available = self.fillable(order)
         shares = available if quantity is None else min(Decimal(str(quantity)), available)
         if shares <= 0:
@@ -1484,52 +1655,80 @@ class SimGateway:
     def _report_fill(self, execution: Execution, ended: list) -> None:
         order, disposition = execution.order, self.disposition
         conid = order.conid
-
-        def frames(session: Session) -> list:
-            self._note('fill.report')
-            execution.delivered = True
-            out = self._execution_frames(execution) + [self._status_frame(order, session)]
-            for other in ended:
-                out.append(self._status_frame(other, session))
-            for child in self.children(order):
-                if child.live and child.transmitted:
-                    out.append(self._status_frame(child, session))     # an attached order wakes as its entry fills
-            return out
+        # What the fill ended (one cancels all) is reported with it to the client that owns the
+        # filled order, as far as those orders are its own. Another client's order is that
+        # client's news: it is told, at once, that its order was cancelled.
+        execution.ended = [other for other in ended if other.client_id == order.client_id]
+        others: dict = {}
+        for other in ended:
+            if other.client_id != order.client_id:
+                others.setdefault(other.client_id, []).append(other)
+        for client_id, members in others.items():
+            self._post(client_id, self._cancelled(members))
 
         due = None
         if disposition.execution is not None:
             self._late('latency.ack-and-execution', disposition.execution)
             execution.scheduled = True
-            due = self._post(order.client_id, frames, after=disposition.execution,
+            due = self._post(order.client_id, self._fill_report(execution), after=disposition.execution,
                              lane=('executions', order.client_id), lost=lambda: self._report_lost(execution))
         if self._session_of_client(order.client_id) is None:
             self._note('drop.orders-survive')
         if disposition.position is None:
-            self._positions_owed.add(conid)
+            self._positions_owed.add(conid)                 # the broker goes on showing the old position
             return
         self._note('fill.execution-before-position')
         self._late('latency.late', disposition.position)
         after = disposition.position + (due - self.loop.time() if due is not None else 0.0)
-        self._broadcast(lambda session: session.positions_subscribed, self._position_update(conid), after=after)
+        # The broker's position service catches up then, whoever is connected: every session
+        # that follows positions is told, and a positions request made before that is
+        # answered with the position as it was.
+        self.loop.call_at(self.loop.time() + max(0.0, after), self._book, conid)
+
+    def _fill_report(self, execution: Execution) -> Callable[[Session], list]:
+        """The report of one fill, built when it is delivered: the execution (unless its client
+        has learned of it meanwhile from an executions answer), the order's status as it then
+        is, and the status of every order of the same client that the fill ended or woke.
+        The same report whether it is prompt, late, or was held back."""
+        order = execution.order
+
+        def frames(session: Session) -> list:
+            self._note('fill.report')
+            out = [] if execution.delivered else self._execution_frames(execution)
+            execution.delivered = True
+            out.append(self._status_frame(order, session))
+            for other in execution.ended:
+                out.append(self._status_frame(other, session))
+            for child in self.children(order):
+                if child.live and child.transmitted:
+                    out.append(self._status_frame(child, session))     # an attached order wakes as its entry fills
+            return out
+        return frames
 
     def report_executions(self) -> bool:
-        """Deliver the execution reports that were held back, oldest first."""
-        held = [execution for execution in self.executions
-                if not execution.delivered and not execution.scheduled
-                and self._session_of_client(execution.order.client_id) is not None]
-        for execution in held:
+        """Deliver what the gateway was holding back about fills, oldest first: the reports that
+        were held (or lost on their way), and the report of a fill its client learned of another
+        way (the answer to an executions request) without being sent the statuses that go with it."""
+        applied = False
+        for execution in self.executions:
             order = execution.order
+            if execution.scheduled or self._session_of_client(order.client_id) is None:
+                continue
+            if execution.delivered and not self._status_owed(execution):
+                continue
             execution.scheduled = True
-
-            def frames(session: Session, execution=execution, order=order) -> list:
-                if execution.delivered:
-                    return []
-                self._note('fill.report')
-                execution.delivered = True
-                return self._execution_frames(execution) + [self._status_frame(order, session)]
-            self._post(order.client_id, frames, lane=('executions', order.client_id),
+            self._post(order.client_id, self._fill_report(execution), lane=('executions', order.client_id),
                        lost=lambda execution=execution: self._report_lost(execution))
-        return bool(held)
+            applied = True
+        return applied
+
+    def _status_owed(self, execution: Execution) -> bool:
+        """Is this the newest fill of its order, and has the order's client never been sent a
+        status that shows what has filled? (Asked of a fill the client already knows of. An
+        earlier fill's report would say nothing the newest one's does not.)"""
+        order = execution.order
+        newest = [each for each in self.executions if each.order is order][-1]
+        return newest is execution and order.told_filled != order.filled
 
     @staticmethod
     def _report_lost(execution: Execution) -> None:
@@ -1538,12 +1737,12 @@ class SimGateway:
     # ------------------------------------------------------------------ the link, and the gateway itself
 
     def drop(self, session: Optional[Session] = None) -> bool:
-        """The socket dies. Nothing changes at the broker."""
-        sessions = [session] if session is not None else [each for each in self.sessions if not each.closed]
+        """The socket dies. Nothing changes at the broker: orders keep working, and what the
+        broker had been asked to do (a cancel) is still done when it is due."""
+        sessions = [session] if session is not None else list(self.sessions)
         dropped = False
         for each in sessions:
-            if not each.closed:
-                each.closed = True
+            if self._close(each):
                 each.transport.drop()
                 dropped = True
         return dropped
@@ -1557,15 +1756,22 @@ class SimGateway:
         self.listening = True
 
     def restart(self, down_for: float = 0.0) -> None:
-        """The gateway is restarted. The broker keeps every position and every order it was
-        ever sent; an order still staged lived only in the gateway and is gone. Order ids
-        start again from 1; connections are accepted again after ``down_for`` seconds."""
+        """The gateway is restarted. The BROKER keeps every position and every order it was ever
+        sent; an order still staged lived only in the gateway and is gone.
+
+        The new gateway hands out order ids from 1 again. It still knows the ids of the orders
+        that are working (it lists them to their client, which keeps clear of them), and it has
+        forgotten the ids of everything that ended: a PlaceOrder under one of those is a NEW
+        order, and from then on the id names two broker orders (2026-11-14: 1946 and 1950-1952
+        were issued twice in one day). Connections are accepted again after ``down_for`` seconds."""
         self._note('ids.restart-reissues')
         self.stop()
         self.next_valid_id = 1
         for order in self.live_orders():
             if not order.transmitted:
                 order.state = 'CANCELLED'
+        for key in [key for key, order in self.orders.items() if order.done]:
+            del self.orders[key]
         if down_for > 0:
             self.loop.call_later(down_for, self.start)
         else:

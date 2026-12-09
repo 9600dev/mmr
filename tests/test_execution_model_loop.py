@@ -12,9 +12,11 @@ import ast
 import asyncio
 import contextvars
 import io
+import re
 import threading
 import time
 import tokenize
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -69,6 +71,25 @@ def test_the_interpreter_check_has_teeth():
             check_interpreter(lambda: stand_in(_checked=True))
 
 
+def test_the_interpreter_is_checked_before_the_first_loop_of_a_process(monkeypatch):
+    """The guard does not depend on this file being run, or run first: building the first
+    ``VirtualLoop`` of a process runs the check, and the second does not run it again."""
+    calls = []
+    monkeypatch.setattr(vloop, '_interpreter_checked', False)
+    monkeypatch.setattr(vloop, 'check_interpreter', lambda: calls.append('checked'))
+    VirtualLoop().close()
+    VirtualLoop().close()
+    assert calls == ['checked']
+    monkeypatch.setattr(vloop, '_interpreter_checked', False)
+
+    def mismatch():
+        raise InterpreterMismatch('this interpreter behaves otherwise')
+    monkeypatch.setattr(vloop, 'check_interpreter', mismatch)
+    for _attempt in range(2):                                    # a failed check is not remembered as passed
+        with pytest.raises(InterpreterMismatch):
+            VirtualLoop()
+
+
 def test_the_selector_is_asked_exactly_what_the_design_says(loop):
     loop.waits = []
     loop.call_soon(lambda: None)
@@ -78,31 +99,68 @@ def test_the_selector_is_asked_exactly_what_the_design_says(loop):
     assert [wait for wait in loop.waits if wait] == [7.5, 2.5]   # then exactly the distance to each timer
 
 
+def _private_names_touched(source: str) -> tuple:
+    """(attribute accesses, names spelt as strings): every name with one leading underscore that
+    the module reaches on an object, with the class it does so in ('' outside any class)."""
+    tree = ast.parse(source)
+    touched, spelt = set(), set()
+
+    def walk(node, owner: str, parent=None) -> None:
+        if isinstance(node, ast.ClassDef):
+            owner = node.name
+        if isinstance(node, ast.Attribute) and node.attr.startswith('_') and not node.attr.startswith('__'):
+            touched.add((owner, node.attr))
+        if (isinstance(node, ast.Constant) and isinstance(node.value, str)
+                and not isinstance(parent, ast.Expr)             # a docstring may say what it likes
+                and re.fullmatch(r'_[A-Za-z0-9]\w*', node.value)):
+            spelt.add((owner, node.value))                       # getattr(self, '_ready') is the same access
+        for child in ast.iter_child_nodes(node):
+            walk(child, owner, node)
+    walk(tree, '')
+    return touched, spelt
+
+
+# The only private attributes that are not named ``_v...``, and the classes they live on. None
+# of the three classes is asyncio's or inherits from one, so these cannot be asyncio's own.
+OWN_PRIVATE = {('_JumpingSelector', '_real'), ('_JumpingSelector', '_map'),
+               ('VirtualClock', '_loop'), ('CallerClock', '_loop'), ('CallerClock', '_real'),
+               ('CallerClock', '_dispatcher')}
+
+
+def _foreign_private_names(source: str) -> list:
+    touched, spelt = _private_names_touched(source)
+    return sorted(f'{owner or "<module>"}.{name}' for owner, name in touched | spelt
+                  if not name.startswith('_v') and (owner, name) not in OWN_PRIVATE)
+
+
 def test_no_private_asyncio_attribute_is_used():
-    """Public asyncio API only. In particular not ``_ready``, ``_scheduled`` or ``_run_once``."""
+    """Public asyncio API only. In particular not ``_ready``, ``_scheduled`` or ``_run_once``.
+
+    The loop and its timers INHERIT from asyncio's classes, so the promise has to be checked
+    as: every private attribute this module reaches is one of its own, and its own are named
+    so that they cannot be asyncio's (``_v...``), apart from six on classes asyncio knows
+    nothing about. ASSIGNING an attribute does not make it the module's, and neither does
+    reaching one by its name in a string."""
     source = SOURCE.read_text()
     names = {token.string for token in tokenize.generate_tokens(io.StringIO(source).readline)
              if token.type == tokenize.NAME}
     assert not names & {'_ready', '_scheduled', '_run_once'}
+    assert _foreign_private_names(source) == []
 
-    tree = ast.parse(source)
-    defined = {'_real_time'}
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            defined.add(node.name)
-        elif isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-            for target in targets:
-                for inner in ast.walk(target):
-                    if isinstance(inner, ast.Attribute):
-                        defined.add(inner.attr)
-                    elif isinstance(inner, ast.Name):
-                        defined.add(inner.id)
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value.startswith('_v'):
-            defined.add(node.value)                              # __slots__
-    private = {node.attr for node in ast.walk(tree) if isinstance(node, ast.Attribute)
-               and node.attr.startswith('_') and not node.attr.startswith('__')}
-    assert private <= defined, f'reads private attributes it does not own: {sorted(private - defined)}'
+
+def test_the_check_for_private_attributes_has_teeth():
+    """Each of these was once a way past the check above."""
+    clean = SOURCE.read_text()
+    assert _foreign_private_names(clean) == []
+    anchor = '        return threading.get_ident() == self._vdriver\n'
+    assert clean.count(anchor) == 1
+    for sneaked, found in (
+            # by its name in a string; read; assigned first; a name that is ours on another class and asyncio's here
+            ("        return len(getattr(self, '_ready')) >= 0\n", 'VirtualLoop._ready'),
+            ('        return self._clock_resolution > 0\n', 'VirtualLoop._clock_resolution'),
+            ('        self._clock_resolution = 0\n' + anchor, 'VirtualLoop._clock_resolution'),
+            ('        return self._loop is not None\n', 'VirtualLoop._loop')):
+        assert _foreign_private_names(clean.replace(anchor, sneaked)) == [found]
 
 
 def test_the_loops_own_attributes_cannot_collide_with_asyncios():
@@ -211,6 +269,28 @@ def test_an_interrupt_inside_one_timer_does_not_lose_the_rest_of_its_instant(loo
     assert fired == ['before', 'after', 'armed later for the same instant']
 
 
+def test_what_an_interrupt_left_of_an_instant_runs_before_what_was_armed_for_it_meanwhile(loop):
+    """Ties run in scheduling order, across an interrupt too: the timers that had not run yet
+    were scheduled BEFORE the one a timer of that instant armed while the instant was firing."""
+    fired = []
+    when = loop.time() + 1.0
+
+    def arms_another():
+        fired.append('first')
+        loop.call_at(when, fired.append, 'armed during the firing')
+
+    def interrupted():
+        raise KeyboardInterrupt
+    loop.call_at(when, arms_another)
+    loop.call_at(when, interrupted)
+    loop.call_at(when, fired.append, 'scheduled before the interrupt')
+    with pytest.raises(KeyboardInterrupt):
+        loop.advance(2.0)
+    assert fired == ['first']
+    loop.settle()
+    assert fired == ['first', 'scheduled before the interrupt', 'armed during the firing']
+
+
 def test_a_timer_runs_in_the_context_it_was_scheduled_in(loop):
     variable = contextvars.ContextVar('variable', default='unset')
     seen = []
@@ -312,17 +392,170 @@ def test_what_a_thread_posts_is_run_and_the_wake_up_pipe_does_not_fill(loop):
     assert loop.elapsed() == 0.0
 
 
+def test_what_a_thread_posts_while_no_work_is_offloaded_is_run_and_its_wake_up_is_read(loop):
+    """A thread the loop knows nothing about posts while the loop is not even running. What it
+    posted runs, and the wake-up bytes it wrote are READ: left in the pipe they would make
+    every later wait for a thread return at once, for nothing."""
+    received = []
+    thread = threading.Thread(target=lambda: [loop.call_soon_threadsafe(received.append, index)
+                                              for index in range(3)])
+    thread.start()
+    thread.join()
+    loop.settle()
+    assert received == [0, 1, 2]
+    assert loop._vselector._real.select(0) == []                # nothing left unread in the pipe
+    assert loop.elapsed() == 0.0
+
+
+def test_work_whose_await_was_cancelled_still_holds_the_clock(loop):
+    """What is counted is the WORK, not the await. Cancelling the await (a timeout, a hung call
+    being cancelled, a kill point) ends asyncio's future at once; the thread goes on writing
+    its journal. Counted by asyncio's future, ten virtual seconds passed in no real time under
+    a thread that was still working, and which of the two finished first was the machine's
+    business again."""
+    started, cancelled = threading.Event(), threading.Event()
+    order = []
+
+    def work():
+        started.set()
+        cancelled.wait(30.0)                                     # still at it when the await is cancelled ...
+        time.sleep(0.05)                                         # ... and for fifty REAL milliseconds after
+        order.append(('the work ended', loop.elapsed()))
+
+    future = loop.run_in_executor(None, work)
+    assert started.wait(30.0)                                    # a thread HAS it: it cannot be cancelled unstarted
+    future.add_done_callback(lambda _future: cancelled.set())
+    loop.call_soon(future.cancel)
+    loop.call_later(5.0, lambda: order.append(('a timer five virtual seconds away', loop.elapsed())))
+    try:
+        loop.advance(10.0)
+    finally:
+        cancelled.set()
+    assert future.cancelled()                                    # nobody is waiting for it any more ...
+    assert order == [('the work ended', 0.0), ('a timer five virtual seconds away', 5.0)]    # ... and time waited
+
+
+def test_a_task_that_is_cancelled_while_its_thread_works_does_not_free_the_clock(loop):
+    """The shape of every journal call on the placement path: ``await asyncio.to_thread(...)``
+    in a task that something else cancels. The task is over at once; its write is not."""
+    cancelled = threading.Event()
+    order = []
+
+    def journal_write():
+        loop.call_soon_threadsafe(task.cancel)                   # the write is under way: NOW the task is cancelled
+        cancelled.wait(30.0)
+        time.sleep(0.05)
+        order.append(('the write finished', loop.elapsed()))
+
+    async def placing():
+        try:
+            await asyncio.to_thread(journal_write)
+        except asyncio.CancelledError:
+            order.append(('the task was cancelled', loop.elapsed()))
+            cancelled.set()
+            raise
+
+    task = loop.create_task(placing())
+    loop.call_later(5.0, lambda: order.append(('five virtual seconds later', loop.elapsed())))
+    try:
+        loop.advance(10.0)
+    finally:
+        cancelled.set()
+    assert task.cancelled()
+    assert order == [('the task was cancelled', 0.0), ('the write finished', 0.0), ('five virtual seconds later', 5.0)]
+
+
+def test_work_that_was_cancelled_before_a_thread_took_it_stops_counting_at_once(loop):
+    """The other way an await and its work come apart: the executor never starts work whose
+    future was cancelled while it queued. Nothing is working, so nothing may hold the clock;
+    counted until "the work ended", this would wait for ever for work that never begins."""
+    loop.THREAD_PATIENCE = 5.0                                   # a count that is never released fails here, by name
+    executor = ThreadPoolExecutor(max_workers=1)
+    release = threading.Event()
+    ran = []
+    try:
+        busy = loop.run_in_executor(executor, release.wait, 30.0)        # takes the only thread
+        queued = loop.run_in_executor(executor, ran.append, 'the queued work')
+        # The thread is freed only once the queued work HAS been cancelled at the executor
+        # (asyncio does that in a callback registered before this one), so it cannot start.
+        queued.add_done_callback(lambda _future: release.set())
+        loop.call_soon(queued.cancel)
+        loop.advance(1.0)
+        assert busy.result() is True and queued.cancelled() and ran == []
+        assert loop.elapsed() == 1.0
+        loop.advance(1.0)                                        # and nothing is counted any more
+    finally:
+        release.set()
+        executor.shutdown(wait=True)
+
+
+def test_the_count_of_offloaded_work_is_released_on_the_loops_own_thread(loop):
+    """The executor says "the work has ended" on ITS thread. The count is the loop's: a worker
+    that lowered it directly would race the loop raising it, and would not wake a loop that
+    is waiting, in real time, for exactly that. So the release is posted to the loop, and it
+    is the loop that lowers the count."""
+    released = []
+    stock = loop._voffload_done
+    loop._voffload_done = lambda: (released.append(threading.get_ident()), stock())[1]
+    driver = threading.get_ident()
+    assert loop.run(asyncio.to_thread(threading.get_ident)) != driver        # the work ran elsewhere ...
+    loop.settle()
+    assert released == [driver]                                  # ... and its count was released here, once
+    loop.advance(1.0)                                            # nothing holds the clock any more
+
+
+def test_work_that_raises_is_delivered_and_stops_counting(loop):
+    def fails():
+        raise KeyError('the journal is gone')
+
+    async def call():
+        with pytest.raises(KeyError):
+            await asyncio.to_thread(fails)
+        await asyncio.sleep(2.0)                                 # the clock is free again
+        return loop.elapsed()
+    assert loop.run(call()) == 2.0
+
+
+def test_the_default_executor_shuts_down_without_a_deadlock():
+    """asyncio joins the default executor on a helper thread and waits for it to post back.
+    The join takes real time when somebody handed work straight to the executor (work the
+    loop cannot count). Unless that wait is declared, "nothing runnable, no timer, no thread"
+    is a Deadlock."""
+    with virtual_loop() as loop:
+        executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='chosen')
+        loop.set_default_executor(executor)
+        # The executor the code under test chose IS the default: its work runs there.
+        assert loop.run(asyncio.to_thread(lambda: threading.current_thread().name)).startswith('chosen')
+        executor.submit(time.sleep, 0.05)                        # the join takes fifty real milliseconds
+        loop.run_until_complete(loop.shutdown_default_executor())
+        assert loop.elapsed() == 0.0
+        with pytest.raises(RuntimeError, match='Executor shutdown has been called'):
+            loop.run_in_executor(None, lambda: None)             # as on a stock loop
+        own = ThreadPoolExecutor(max_workers=1)                  # an executor of the caller's own is not the default
+        try:
+            assert loop.run(loop.run_in_executor(own, lambda: 'ran')) == 'ran'
+        finally:
+            own.shutdown(wait=True)
+
+
 def test_work_that_never_comes_back_is_named_thread_stalled(loop):
     release = threading.Event()
     loop.THREAD_PATIENCE = 0.2
     future = loop.run_in_executor(None, release.wait)
+    # If the loop no longer gave up, nothing would end this wait: the work is let go from
+    # outside after ten real seconds, so that the test then FAILS instead of hanging.
+    rescue = threading.Timer(10.0, release.set)
+    rescue.start()
     try:
         started = time.perf_counter()
         with pytest.raises(ThreadStalled, match='0.2s of real time'):
             loop.run_until_complete(future)
         assert 0.15 < time.perf_counter() - started < 5.0
         assert loop.elapsed() == 0.0                             # the clock did not move meanwhile
+        assert [type(error) for error in loop.raised] == [ThreadStalled]
     finally:
+        rescue.cancel()
+        rescue.join()
         release.set()
     loop.THREAD_PATIENCE = 60.0
     assert loop.run(future) is True
@@ -353,6 +586,20 @@ def test_settle_runs_everything_runnable_and_moves_no_time(loop):
     assert len(order) == 52                                      # idle: settling again changes nothing
     loop.advance(1.0)
     assert order[-1] == 'a timer due in a tenth of a nanosecond'
+
+
+def test_advance_leaves_the_instant_it_ends_at_settled(loop):
+    """A timer due exactly at the end of the advance starts a chain of callbacks. All of it
+    belongs to that instant, and all of it has run when ``advance`` returns."""
+    order = []
+
+    def chain(depth):
+        order.append(depth)
+        if depth < 6:
+            loop.call_soon(chain, depth + 1)
+    loop.call_later(1.0, chain, 0)
+    loop.advance(1.0)
+    assert order == list(range(7)) and loop.elapsed() == 1.0
 
 
 def test_settle_waits_for_a_thread_without_moving_the_clock(loop):
@@ -450,10 +697,13 @@ def test_a_callback_that_re_arms_itself_for_the_instant_it_runs_at_is_named_live
     loop.SPIN_LIMIT = 500
     for arm in (lambda again: loop.call_at(loop.time(), again),     # a timer for "now", as a request throttle does
                 lambda again: loop.call_soon(again)):
-        running = [True]
+        running, runs = [True], [0]
 
         def again():
-            if running[0]:
+            runs[0] += 1
+            # The bound is this test's own: with the guard gone it would otherwise never end,
+            # and no pytest timeout ends a loop that spins (see the module's docstring).
+            if running[0] and runs[0] < 20 * loop.SPIN_LIMIT:
                 arm(again)
         loop.call_soon(again)
         with pytest.raises(Livelock, match='without the clock moving'):
@@ -461,6 +711,54 @@ def test_a_callback_that_re_arms_itself_for_the_instant_it_runs_at_is_named_live
         assert loop.elapsed() == 0.0
         running[0] = False
         loop.settle()
+
+
+def test_the_spin_count_starts_again_whenever_the_clock_moves(loop):
+    """Livelock is passes WITHOUT the clock moving. A pulse that runs for a long time makes a
+    few passes at every instant it wakes at, and far more than the limit in total."""
+    loop.SPIN_LIMIT = 50
+    fired = [0]
+
+    async def pulse():
+        while True:
+            await asyncio.sleep(1.0)
+            fired[0] += 1
+    loop.create_task(pulse())
+    loop.advance(500.0)
+    assert fired[0] == 500 and loop.raised == ()
+
+
+def test_a_loop_error_the_code_under_test_swallows_is_still_on_record(loop):
+    """They are ordinary exceptions, and ``except Exception`` around a loop the code under test
+    runs by itself is ordinary code. A harness reads ``raised`` at its step boundaries."""
+    assert loop.raised == ()
+
+    def production_like():
+        try:
+            loop.run_until_complete(loop.create_future())        # waits for something that never comes
+        except Exception as error:      # noqa: BLE001
+            return f'swallowed {type(error).__name__}'
+        return 'returned'
+    assert production_like() == 'swallowed Deadlock'
+    assert [type(error) for error in loop.raised] == [Deadlock]
+
+    periodic(loop, 30.0)
+    with pytest.raises(CallHung) as hung:
+        loop.run(loop.create_future(), limit=60.0)
+    assert [type(error) for error in loop.raised] == [Deadlock, CallHung] and loop.raised[1] is hung.value
+    loop.SPIN_LIMIT = 100
+    runs = [0]
+
+    def again():                                                 # a callback that re-arms itself for this instant
+        runs[0] += 1
+        if runs[0] < 20 * loop.SPIN_LIMIT:                       # the test's own bound: it ends without the guard too
+            loop.call_soon(again)
+    loop.call_soon(again)
+    with pytest.raises(Livelock):
+        loop.advance(1.0)
+    runs[0] = 20 * loop.SPIN_LIMIT
+    loop.settle()
+    assert [type(error) for error in loop.raised] == [Deadlock, CallHung, Livelock]
 
 
 def test_a_loop_the_code_under_test_runs_by_itself_cannot_spin_through_time_for_ever(loop):
@@ -484,40 +782,40 @@ def test_stopping_the_loop_under_a_call_is_an_error_not_an_answer(loop):
 
 
 def test_ten_thousand_virtual_seconds_of_a_periodic_timer_cost_under_fifty_real_milliseconds(loop):
-    def cost(arm):
-        best_wall = best_cpu = float('inf')
-        for _ in range(7):                                       # the least-disturbed of seven
-            stop = arm()
-            wall, cpu = time.perf_counter(), time.thread_time()
-            loop.advance(10_000.0)
-            best_wall = min(best_wall, time.perf_counter() - wall)
-            best_cpu = min(best_cpu, time.thread_time() - cpu)
-            stop()
-        return best_wall, best_cpu
-
     # A 30 s pulse, the shape of the service's own periodic work: 333 wake-ups.
-    def pulse():
+    best = float('inf')
+    for _ in range(7):                                           # the least-disturbed of seven
         task = periodic(loop, 30.0)
-        return lambda: (task.cancel(), loop.settle())
-    wall, _cpu = cost(pulse)
-    assert wall < 0.050, f'{wall * 1e3:.1f} ms'
+        started = time.perf_counter()
+        loop.advance(10_000.0)
+        best = min(best, time.perf_counter() - started)
+        task.cancel()
+        loop.settle()
+    assert best < 0.050, f'{best * 1e3:.1f} ms'
 
-    # A 1 s timer: 10,000 firings. Judged on this thread's CPU time, which a busy
-    # machine does not inflate; it is what keeps a system call out of every pass.
+
+def test_a_pass_of_the_loop_makes_no_system_call_unless_something_outside_it_may_have_happened(loop):
+    """What keeps a long run cheap is that the real selector is not polled on every pass. That
+    is counted here, not timed: ten thousand firings of a one-second timer, and not one real
+    poll, whatever the machine is doing meanwhile."""
+    real = loop._vselector._real
+    polls = []
+    stock = real.select
+    real.select = lambda timeout=None: (polls.append(timeout), stock(timeout))[1]
     fired = [0]
 
-    def every_second():
-        running = [True]
-
-        def tick():
-            if running[0]:
-                fired[0] += 1
-                loop.call_later(1.0, tick)
+    def tick():
+        fired[0] += 1
         loop.call_later(1.0, tick)
-        return lambda: running.__setitem__(0, False)
-    _wall, cpu = cost(every_second)
-    assert fired[0] >= 7 * 10_000 - 7
-    assert cpu < 0.050, f'{cpu * 1e3:.1f} ms'
+    loop.call_later(1.0, tick)
+    loop.advance(10_000.0)
+    assert fired[0] == 10_000 and polls == []
+    # ... and it IS polled when a thread may have posted, or work is offloaded.
+    loop.call_soon_threadsafe(lambda: None)
+    loop.settle()
+    assert polls == [0]
+    loop.run(asyncio.to_thread(lambda: None))
+    assert len(polls) > 1
 
 
 # ---------------------------------------------------------------------------
@@ -554,13 +852,32 @@ def test_create_connection_reaches_a_registered_listener_and_nothing_else(loop):
         return protocol.received
     assert loop.run(dial()) == b'HELLO'
 
-    for host, port in (('127.0.0.1', 7497), ('simulated-gateway', 4001), ('example.com', 80)):
+    # Addresses that can never be a service of this machine or of the stack: TEST-NET-1 (RFC 5737)
+    # and a reserved top-level domain. If this loop ever did dial out, these go nowhere.
+    for host, port in (('192.0.2.1', 9), ('simulated-gateway', 4001), ('gateway.invalid', 80)):
         with pytest.raises(ConnectionRefusedError, match='nothing is listening'):
             loop.run(loop.create_connection(Client, host, port))
     loop.unlisten('simulated-gateway', 4002)
     with pytest.raises(ConnectionRefusedError):
         loop.run(loop.create_connection(Client, 'simulated-gateway', 4002))
     assert loop.elapsed() == 0.0
+
+
+def test_a_connection_is_never_made_inside_the_call_that_asked_for_it(loop):
+    """As with a socket: whoever asked gets its answer on a later pass of the loop, after what
+    was already scheduled."""
+    order = []
+
+    class Listener:
+        def connect(self, loop, protocol):
+            order.append('connected')
+            return asyncio.Transport()
+
+    loop.listen('simulated-gateway', 4002, Listener())
+    dialling = loop.create_task(loop.create_connection(asyncio.Protocol, 'simulated-gateway', 4002))
+    loop.call_soon(order.append, 'scheduled after the dial began')
+    loop.settle()
+    assert dialling.done() and order == ['scheduled after the dial began', 'connected']
 
 
 # ---------------------------------------------------------------------------
@@ -708,6 +1025,29 @@ def test_a_blocking_sleep_inside_the_loop_passes_time_while_nothing_else_runs(lo
 # ---------------------------------------------------------------------------
 # The end of a loop
 # ---------------------------------------------------------------------------
+
+def test_what_is_left_over_is_cancelled_in_the_order_it_was_created(loop):
+    """``asyncio.all_tasks`` is a set: its order is the order of addresses in memory, which is
+    not the same in two runs. What each task does when it is cancelled must not depend on it."""
+    cancelled = []
+
+    async def waits(name):
+        try:
+            await loop.create_future()
+        except asyncio.CancelledError:
+            cancelled.append(name)
+            raise
+    tasks = [loop.create_task(waits(index)) for index in range(40)]
+    named = loop.create_task(waits('named'), name='the-one-with-a-name')
+    loop.settle()
+    everything = tasks + [named]
+    assert vloop._in_creation_order(reversed(everything)) == everything
+    assert vloop._in_creation_order(set(everything)) == everything
+    loop.finish()
+    assert cancelled == list(range(40)) + ['named']
+    with pytest.raises(RuntimeError, match='Event loop is closed'):
+        loop.run_in_executor(None, lambda: None)
+
 
 def test_a_finished_loop_leaves_no_loop_no_task_and_no_executor_thread_behind():
     before = {thread.ident for thread in threading.enumerate()}

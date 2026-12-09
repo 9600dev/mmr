@@ -1,7 +1,7 @@
 """Virtual time for the execution model: one clock per world, and it only jumps.
 
 ``VirtualLoop`` is a stock ``asyncio.SelectorEventLoop`` in every respect but
-three, each done through public asyncio API:
+four, each done through public asyncio API:
 
 * ``time()`` returns a number this module owns.
 * The SELECTOR it is constructed with decides what "waiting" means. asyncio
@@ -16,10 +16,16 @@ three, each done through public asyncio API:
   deadlines ("it is undefined which will be called first") and its heap runs
   three of them as 0, 2, 1. Under a real clock two deadlines are never equal;
   under this one they are equal all the time.
+* ``run_in_executor`` (so ``to_thread``) hands the work to the executor itself
+  and keeps the executor's own future, because that is the only thing that
+  says when the WORK has ended.
 
-Threads cannot lose to virtual time: ``run_in_executor`` (so ``to_thread``) is
-counted, and while offloaded work is in flight the selector REALLY waits for
-it and the clock does not move.
+Threads cannot lose to virtual time: offloaded work is counted from the moment
+it is handed over until the work itself has ended, and while any is in flight
+the selector REALLY waits for it and the clock does not move. Cancelling the
+await does not end the count: a thread that is still working is still working,
+whoever stopped waiting for it. (Work that is cancelled before a thread took it
+never runs, and stops counting at once.)
 
 A loop like this never hangs silently. What a real loop would do by blocking
 for ever, this one names:
@@ -35,6 +41,18 @@ for ever, this one names:
                    A loop the code under test runs by itself
                    (``run_until_complete``) has the same protection at
                    ``HORIZON`` virtual seconds.
+
+Each of them is an ordinary ``Exception``, and the code under test may well
+catch ``Exception`` around a loop it runs itself. So every one the loop raises
+is also kept (``VirtualLoop.raised``): a harness compares that record at its
+step boundaries, and an error that was swallowed is still an error.
+
+These names are the ONLY protection against a loop that spins. A pytest
+timeout is not one: it raises inside whatever callback is running, and asyncio
+hands an exception raised by a callback to the loop's exception handler and
+carries on (so does this loop, which runs its timers the same way). With
+``Livelock`` taken out, a spinning run was still spinning ten minutes after
+its 25 s pytest timeout.
 
 The two clocks at the bottom of the file are what production modules and the
 caller's own code are given in place of the ``time`` module. (The ib_async
@@ -53,6 +71,7 @@ Nothing in this module imports ``trader``.
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import contextvars
 import math
@@ -219,17 +238,19 @@ class _JumpingSelector(selectors.BaseSelector):
         if loop._voffloaded:
             events = self._real.select(loop.THREAD_PATIENCE)       # a thread will post back
             if not events and loop._voffloaded:
-                raise ThreadStalled(
-                    f'work handed to a thread did not come back within {loop.THREAD_PATIENCE:g}s of real time')
+                raise loop._vfail(ThreadStalled(
+                    f'work handed to a thread did not come back within {loop.THREAD_PATIENCE:g}s of real time'))
             return events
         if loop._vhold:
             raise _Idle                 # settle(): everything runnable at this instant has run
         if timeout is None:
-            raise Deadlock('nothing is runnable, no timer is pending and no thread is working: the code under '
-                           'test is waiting, without a bound, for something that will never arrive')
+            raise loop._vfail(Deadlock(
+                'nothing is runnable, no timer is pending and no thread is working: the code under '
+                'test is waiting, without a bound, for something that will never arrive'))
         horizon = loop._vhorizon
         if horizon is not None and loop._vnow + timeout > horizon:
-            raise CallHung(loop.HORIZON, what='a loop the code under test ran by itself (run_until_complete)')
+            raise loop._vfail(CallHung(
+                loop.HORIZON, what='a loop the code under test ran by itself (run_until_complete)'))
         loop._vnow += timeout                                      # jump to the next timer
         loop._vspins = 0
         return events
@@ -258,15 +279,22 @@ class VirtualLoop(asyncio.SelectorEventLoop):
     THREAD_PATIENCE = 120.0     # REAL seconds before ThreadStalled
     HORIZON = 86_400.0          # VIRTUAL seconds one run_until_complete of the code's own may span
 
-    def __init__(self, start: float = START, *, epoch: Optional[float] = None, _checked: bool = False):
+    def __new__(cls, *_args, _checked: bool = False, **_options):
+        # Before there is a loop at all: an interpreter that fails the check leaves no
+        # half-built loop behind for the garbage collector to complain about.
         if not _checked:
             _ensure_interpreter()
+        return super().__new__(cls)
+
+    def __init__(self, start: float = START, *, epoch: Optional[float] = None, _checked: bool = False):
         # Named so that nothing collides with an attribute of asyncio's own loop.
         self._vnow = float(start)
         self._vstart = float(start)
         self._vepoch = _real_time.time() if epoch is None else float(epoch)
         self._vdriver = threading.get_ident()
-        self._voffloaded = 0            # run_in_executor calls not yet back
+        self._voffloaded = 0            # work handed to a thread that has not itself ended yet
+        self._vexecutor: Optional[concurrent.futures.Executor] = None     # the default executor, once there is one
+        self._vexecutor_closed = False  # shutdown_default_executor() has been called
         self._vhold = False             # settle(): do not move the clock
         self._vhorizon: Optional[float] = None    # how far the run in progress may move the clock
         self._vspins = 0                # passes since the clock last moved
@@ -274,6 +302,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         self._vpolling = False          # poll the real selector on every pass (signal handlers)
         self._vbuckets: dict = {}
         self._vlisteners: dict = {}
+        self._vraised: list = []        # every LoopError this loop has raised, caught or not
         self.waits: Optional[list] = None   # set to a list to record every timeout asyncio asks for
         selector = _JumpingSelector()
         super().__init__(selector)
@@ -310,11 +339,25 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         """Is the caller the thread that built (and drives) this loop?"""
         return threading.get_ident() == self._vdriver
 
+    @property
+    def raised(self) -> tuple:
+        """Every ``LoopError`` this loop has raised, oldest first, whether or not anything
+        caught it. They are ordinary exceptions: ``except Exception`` around a loop the code
+        under test runs by itself swallows a ``Deadlock`` like any other. A harness reads
+        this at its step boundaries so that a swallowed one is still seen."""
+        return tuple(self._vraised)
+
+    def _vfail(self, error: LoopError) -> LoopError:
+        """Put ``error`` on record and hand it back to be raised."""
+        self._vraised.append(error)
+        return error
+
     def _vspin(self) -> None:
         self._vspins += 1
         if self._vspins > self.SPIN_LIMIT:
-            raise Livelock(f'the loop ran {self._vspins} passes without the clock moving: a callback keeps '
-                           f're-arming itself for the instant it runs at')
+            raise self._vfail(Livelock(
+                f'the loop ran {self._vspins} passes without the clock moving: a callback keeps '
+                f're-arming itself for the instant it runs at'))
 
     # -- timers: deadline order, ties in scheduling order ----------------------------
 
@@ -383,13 +426,55 @@ class VirtualLoop(asyncio.SelectorEventLoop):
 
     # -- threads cannot lose to virtual time ------------------------------------------
 
+    def set_default_executor(self, executor) -> None:
+        super().set_default_executor(executor)
+        self._vexecutor = executor
+
     def run_in_executor(self, executor, func, *args):
-        future = super().run_in_executor(executor, func, *args)
+        """As ``loop.run_in_executor``, with the work COUNTED until the work itself has ended.
+
+        What the caller awaits is asyncio's future; what is counted is the
+        executor's. They end apart when the await is cancelled (a timeout, a
+        hung call being cancelled, a kill point): asyncio's future is done at
+        once, and the thread goes on working. Counted by asyncio's future, the
+        clock would run on under a thread that is still writing a journal, and
+        which of the two finished first would again depend on the machine.
+
+        The executor's future ends when the function returns or raises, or
+        when it is cancelled before any thread took it (it then never runs).
+
+        This is asyncio's own ``run_in_executor`` written out with public API
+        (``executor.submit`` and ``asyncio.wrap_future``), because asyncio keeps
+        the executor's future to itself. Its debug-mode check that ``func`` is
+        not a coroutine function is the one thing not repeated.
+        """
+        if self.is_closed():
+            raise RuntimeError('Event loop is closed')
+        if executor is None:
+            if self._vexecutor_closed:
+                raise RuntimeError('Executor shutdown has been called')
+            executor = self._vexecutor
+            if executor is None:        # what asyncio builds by default, set through its public setter
+                executor = concurrent.futures.ThreadPoolExecutor(thread_name_prefix='asyncio')
+                self.set_default_executor(executor)
+        work = executor.submit(func, *args)
+        future = asyncio.wrap_future(work, loop=self)
         self._voffloaded += 1
-        future.add_done_callback(self._voffload_done)
+        # Registered AFTER asyncio's own callback on ``work``: the result is posted to the loop
+        # first and the count is released second, so the loop cannot see "no thread working"
+        # while the answer of the last one is still on its way.
+        work.add_done_callback(self._vwork_ended)
         return future
 
-    def _voffload_done(self, _future) -> None:
+    def _vwork_ended(self, _work) -> None:
+        """Called by the executor: in its thread when the work has ended, in the cancelling
+        thread when the work was cancelled before it began."""
+        try:
+            self.call_soon_threadsafe(self._voffload_done)
+        except RuntimeError:            # the loop was closed under work that was still running
+            pass
+
+    def _voffload_done(self) -> None:
         self._voffloaded -= 1
 
     @contextlib.contextmanager
@@ -416,7 +501,10 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         return super().add_signal_handler(sig, callback, *args)
 
     async def shutdown_default_executor(self, timeout=None):
-        # asyncio joins the executor on a helper thread that posts back when done.
+        self._vexecutor_closed = True
+        # asyncio joins the executor on a helper thread that posts back when done. That
+        # thread is not offloaded work the loop could count by itself, and the join can
+        # take real time (work somebody handed straight to the executor).
         with self.offloading():
             await super().shutdown_default_executor(timeout)
 
@@ -484,7 +572,7 @@ class VirtualLoop(asyncio.SelectorEventLoop):
                         self.run_forever()      # returns only if something stopped the loop
                     except _Idle:
                         return
-                raise Livelock('something stops the loop every time it is run; it never goes idle')
+                raise self._vfail(Livelock('something stops the loop every time it is run; it never goes idle'))
         finally:
             self._vhold = False
 
@@ -526,14 +614,14 @@ class VirtualLoop(asyncio.SelectorEventLoop):
         if task.done():
             return task.result()
         if not expired:
-            raise LoopError('the loop was stopped before the call answered, and not by its bound')
+            raise self._vfail(LoopError('the loop was stopped before the call answered, and not by its bound'))
         waiting_at = _suspended_at(task)
         task.cancel()
         with contextlib.suppress(LoopError):
             self.settle()               # let the cancellation unwind; the verdict is already decided
         if task.done() and not task.cancelled():
             task.exception()            # retrieved: a late failure is not also an "unretrieved exception"
-        raise CallHung(limit, waiting_at)
+        raise self._vfail(CallHung(limit, waiting_at))
 
     # -- the end ------------------------------------------------------------------------------
 
