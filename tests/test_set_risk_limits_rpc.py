@@ -192,6 +192,10 @@ _NONSENSE = {
     'a cushion above 1': {'min_margin_cushion': 1.5},
     'an unknown limit': {'no_such_limit': 1},
     'a limit that is almost a name': {'max_daily_losses': 100},
+    # a limit is named exactly: no other case, no padding - nothing that is not a limit is taken for one
+    'a limit name in upper case': {'MAX_OPEN_ORDERS': 7},
+    'a limit name after a space': {' max_open_orders': 7},
+    'a limit name followed by a space': {'max_open_orders ': 7},
     'a fractional count': {'max_open_orders': 2.5},
     'a boolean': {'max_daily_loss': True},
     'a boolean count': {'max_open_orders': False},

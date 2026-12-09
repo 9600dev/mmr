@@ -14,15 +14,18 @@ S01-D28). These tests walk the AST of every production source file, so a new
 call site - a new door - fails the suite until someone looks at it and writes
 it into the table below.
 
-What a pin like this can and cannot do: it sees every attribute reference,
-definition and string constant spelled with a door's name, in any file. It
-does not see a name assembled at run time. It is a guard against a door added
-by accident or in passing, which is how doors get added.
+What a pin like this can and cannot do: it sees every attribute reference
+and definition spelled with a door's name, and every string constant that
+names one - alone (``getattr(ib, 'placeOrder')``) or inside a dotted path
+(``operator.attrgetter('ib.placeOrder')``) - in any file. It does not see a
+name assembled at run time. It is a guard against a door added by accident
+or in passing, which is how doors get added.
 """
 
 import ast
 import collections
 import pathlib
+import re
 import subprocess
 
 from typing import Dict, Iterator, List, Tuple
@@ -86,6 +89,22 @@ DEFINITIONS: Dict[str, List[Tuple[str, str]]] = {
 
 DOORS = sorted(REFERENCES)
 
+# door -> {(file, enclosing scope): number of string constants that name it}. These are log and
+# error messages - prose for a person. They are listed because a string is also how a door is
+# reached without an attribute: a new one must be looked at before it joins them.
+MENTIONS: Dict[str, Dict[Tuple[str, str], int]] = {
+    'placeOrder': {
+        (RUNTIME, 'Trader.settle_order_reservation'): 1,              # why a settlement is refused
+    },
+    'subscribe_place_order': {
+        (IBRX, 'IBAIORx.subscribe_place_order'): 2,                   # its own error and log line
+    },
+    'whatIfOrder': {
+        (RUNTIME, 'Trader._margin_impact_or_refusal'): 2,             # "whatIfOrder failed": the leverage refusal
+        (RUNTIME, 'Trader.check_order_margin'): 3,                    # the margin preview's own errors
+    },
+}
+
 
 def _sources() -> List[pathlib.Path]:
     files = sorted(REPO.glob('*.py'))
@@ -107,13 +126,29 @@ def _scoped(tree: ast.AST) -> Iterator[Tuple[str, ast.AST]]:
     yield from walk(tree, ())
 
 
+def _named_in(text: str) -> List[str]:
+    """The doors a string names as a whole word: 'placeOrder', 'ib.placeOrder', 'placeOrder failed'."""
+    return [door for door in DOORS
+            if re.search(rf'(?<![A-Za-z0-9_]){re.escape(door)}(?![A-Za-z0-9_])', text)]
+
+
+def _docstrings(tree: ast.AST) -> set:
+    """The string that opens a module, a class or a function: prose about the code, never a value in it."""
+    return {id(node.body[0].value) for node in ast.walk(tree)
+            if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef))
+            and node.body and isinstance(node.body[0], ast.Expr)
+            and isinstance(node.body[0].value, ast.Constant) and isinstance(node.body[0].value.value, str)}
+
+
 def _scan():
     references: Dict[str, collections.Counter] = {door: collections.Counter() for door in DOORS}
     definitions: Dict[str, List[Tuple[str, str]]] = {door: [] for door in DOORS}
-    strings: Dict[str, List[Tuple[str, str]]] = {door: [] for door in DOORS}
+    strings: Dict[str, collections.Counter] = {door: collections.Counter() for door in DOORS}
     for path in _sources():
         relative = str(path.relative_to(REPO))
-        for scope, node in _scoped(ast.parse(path.read_text(), filename=relative)):
+        tree = ast.parse(path.read_text(), filename=relative)
+        docstrings = _docstrings(tree)
+        for scope, node in _scoped(tree):
             if isinstance(node, ast.Attribute) and node.attr in references:
                 references[node.attr][(relative, scope)] += 1
             elif isinstance(node, ast.Name) and node.id in references:
@@ -122,8 +157,9 @@ def _scan():
                 references[(node.asname or node.name).split('.')[-1]][(relative, scope)] += 1
             elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name in definitions:
                 definitions[node.name].append((relative, f'{scope}.{node.name}'.removeprefix('<module>.')))
-            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in strings:
-                strings[node.value].append((relative, scope))
+            elif isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in docstrings:
+                for door in _named_in(node.value):
+                    strings[door][(relative, scope)] += 1
     return references, definitions, strings
 
 
@@ -155,10 +191,36 @@ def test_a_door_is_defined_only_where_it_is_known_to_be(door):
 
 @pytest.mark.parametrize('door', DOORS)
 def test_no_door_is_named_by_a_string(door):
-    """``getattr(ib, 'placeOrder')`` is a call site the attribute scan would not see."""
-    assert _STRINGS[door] == [], (
-        f'the string {door!r} appears in {_STRINGS[door]}: a door reached by name instead of by '
-        f'attribute escapes the pin above')
+    """``getattr(ib, 'placeOrder')`` and ``operator.attrgetter('ib.placeOrder')`` are call
+    sites the attribute scan would not see: a door's name in a string, alone or inside a
+    dotted path, is a reference too. The messages that mention one in prose are listed."""
+    found = dict(_STRINGS[door])
+    expected = MENTIONS.get(door, {})
+    unknown = {site: count for site, count in found.items() if count > expected.get(site, 0)}
+    gone = {site: count for site, count in expected.items() if found.get(site, 0) < count}
+    assert not unknown, (
+        f'{door!r} is named by a string in {unknown}: a door reached by name instead of by attribute '
+        f'escapes the pin above. If it is a message for a person, add it to MENTIONS in '
+        f'{pathlib.Path(__file__).name}.')
+    assert not gone, f'{door!r} is no longer mentioned at {gone}: update MENTIONS'
+
+
+@pytest.mark.parametrize('text,doors', [
+    ('placeOrder', ['placeOrder']),
+    ('ib.placeOrder', ['placeOrder']),
+    ('client.ib.cancelOrder', ['cancelOrder']),
+    ('refused: placeOrder was never called', ['placeOrder']),
+    ('whatIfOrder failed', ['whatIfOrder']),
+    ('whatIfOrderAsync', ['whatIfOrderAsync']),                     # not whatIfOrder: a whole word
+    ('subscribe_place_order_direct', ['subscribe_place_order_direct']),
+    ('subscribe_place_order, trade_result was None', ['subscribe_place_order']),
+    ('place an order', []),
+    ('replaceOrder', []),
+    ('placeOrders', []),
+    ('', []),
+])
+def test_a_door_is_named_by_a_string_when_it_stands_in_it_as_a_whole_word(text, doors):
+    assert _named_in(text) == doors
 
 
 def test_the_global_cancel_is_unreachable():
