@@ -50,35 +50,129 @@ def _filter_etps(candidates: List[Dict[str, Any]], etp_mode: str,
     return apply_etp_filter(candidates, meta, etp_mode, source=source, metadata_error=err)
 
 
-# TwelveData US ETF list: one ~1.4s call returning ~11.5k rows, so it is
-# cached per process (long-lived SDK users, repeated scans in one session).
+# TwelveData US ETF list: one call returning ~11.5k rows. It is cached per
+# process (long-lived SDK users, repeated scans in one session) and, when a
+# caller asks for it (the CLI does), on disk: every `mmr ideas` run is a new
+# process, the request took 2 to 25 s on 2026-12-09 (it WAS the whole of a
+# 24 s `ideas` run seen in a load test), and the list changes about weekly.
 _TD_ETP_TTL_S = 6 * 3600.0
+_TD_ETP_DISK_TTL_S = 24 * 3600.0
+# A copy older than this is not used even when the vendor cannot be asked: the
+# filter then reports the list unavailable, as before.
+_TD_ETP_DISK_STALE_S = 30 * 86400.0
 _td_etp_cache: Dict[str, Any] = {'at': 0.0, 'index': None}
+_td_etp_disk_path: Optional[str] = None
+
+
+def use_etp_disk_cache(path: Optional[str]) -> None:
+    """Keep the TwelveData ETF list in ``path`` between processes (None
+    switches it off, which is the default: a library user or a test gets the
+    list its own client returns)."""
+    global _td_etp_disk_path
+    _td_etp_disk_path = str(path) if path else None
+
+
+class etp_disk_cache:
+    """``with etp_disk_cache(path): scan()`` - the stored list is used for the
+    scans inside and nowhere else in the process."""
+
+    def __init__(self, path: Optional[str]):
+        self._path = path
+        self._before: Optional[str] = None
+
+    def __enter__(self) -> 'etp_disk_cache':
+        self._before = _td_etp_disk_path
+        use_etp_disk_cache(self._path)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        use_etp_disk_cache(self._before)
+
+
+def default_etp_cache_path() -> str:
+    import os
+    root = os.environ.get('MMR_CACHE_DIR') or os.path.join(os.path.expanduser('~'), '.cache', 'mmr')
+    return os.path.join(root, 'twelvedata_us_etps.json')
+
+
+def _read_etp_disk_cache(max_age_s: float) -> Optional[Dict[str, str]]:
+    """The list stored on disk, if there is one no older than ``max_age_s``
+    and it reads as ``{symbol: name}``. Anything else is no cache."""
+    import json
+    import time as _time
+    if not _td_etp_disk_path:
+        return None
+    try:
+        with open(_td_etp_disk_path, 'r', encoding='utf-8') as handle:
+            stored = json.load(handle)
+        fetched_at = float(stored['fetched_at'])
+        index = stored['index']
+    except Exception:
+        return None
+    age = _time.time() - fetched_at
+    if not (0 <= age <= max_age_s) or not isinstance(index, dict) or not index:
+        return None
+    if not all(isinstance(key, str) and isinstance(value, str) for key, value in index.items()):
+        return None
+    return index
+
+
+def _write_etp_disk_cache(index: Dict[str, str]) -> None:
+    import json
+    import os
+    import time as _time
+    if not _td_etp_disk_path:
+        return
+    try:
+        os.makedirs(os.path.dirname(_td_etp_disk_path), exist_ok=True)
+        partial = f'{_td_etp_disk_path}.{os.getpid()}.tmp'
+        with open(partial, 'w', encoding='utf-8') as handle:
+            json.dump({'fetched_at': _time.time(), 'index': index}, handle)
+        os.replace(partial, _td_etp_disk_path)
+    except Exception as ex:
+        # The scan has its answer; only the next process pays for this.
+        logger.warning('could not store the ETF list in %s: %s', _td_etp_disk_path, ex)
 
 
 def _td_us_etp_index(td_client) -> Dict[str, str]:
     """``{symbol: name}`` of every US-listed ETP TwelveData knows
     (GET /etfs?country=United States — includes ETNs and ETVs). Raises on
-    API failure; the caller reports it."""
+    API failure when there is no stored copy to fall back on; the caller
+    reports it."""
     import time as _time
     now = _time.monotonic()
     cached = _td_etp_cache.get('index')
     if cached is not None and now - float(_td_etp_cache.get('at') or 0.0) < _TD_ETP_TTL_S:
         return cached
-    payload = td_client.get_etf_list(country='United States').as_json()
-    rows = payload if isinstance(payload, (list, tuple)) else (payload or {}).get('data', [])
-    index: Dict[str, str] = {}
-    for row in rows or []:
-        sym = (row or {}).get('symbol')
-        if sym:
-            # Several venue rows per symbol (CBOE, IEX); keep every distinct
-            # name so a mislabelled duplicate cannot hide a leveraged one.
-            name = str(row.get('name') or '')
-            prev = index.get(sym)
-            index[sym] = name if not prev or name in prev else f'{prev} | {name}'
-    if not index:
-        raise IdeaScannerError('TwelveData /etfs returned no US ETPs')
+    stored = _read_etp_disk_cache(_TD_ETP_DISK_TTL_S)
+    if stored is not None:
+        _td_etp_cache.update({'at': now, 'index': stored})
+        return stored
+    try:
+        payload = td_client.get_etf_list(country='United States').as_json()
+        rows = payload if isinstance(payload, (list, tuple)) else (payload or {}).get('data', [])
+        index: Dict[str, str] = {}
+        for row in rows or []:
+            sym = (row or {}).get('symbol')
+            if sym:
+                # Several venue rows per symbol (CBOE, IEX); keep every distinct
+                # name so a mislabelled duplicate cannot hide a leveraged one.
+                name = str(row.get('name') or '')
+                prev = index.get(sym)
+                index[sym] = name if not prev or name in prev else f'{prev} | {name}'
+        if not index:
+            raise IdeaScannerError('TwelveData /etfs returned no US ETPs')
+    except Exception as ex:
+        # An older stored list is better than none: without it only the
+        # curated tickers are recognised as leveraged or inverse.
+        older = _read_etp_disk_cache(_TD_ETP_DISK_STALE_S)
+        if older is None:
+            raise
+        logger.warning('TwelveData ETF list could not be fetched (%s: %s); using the stored copy',
+                       type(ex).__name__, ex)
+        return older
     _td_etp_cache.update({'at': now, 'index': index})
+    _write_etp_disk_cache(index)
     return index
 
 
