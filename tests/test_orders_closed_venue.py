@@ -32,7 +32,7 @@ SUNDAY = dt.datetime(2026, 11, 15, 18, 0, tzinfo=UTC)             # Sunday 13:00
 REGULAR = dt.datetime(2026, 11, 16, 15, 0, tzinfo=UTC)            # Monday 10:00 ET
 PRE_MARKET = dt.datetime(2026, 11, 16, 9, 30, tzinfo=UTC)         # Monday 04:30 ET
 POST_MARKET = dt.datetime(2026, 11, 17, 0, 30, tzinfo=UTC)        # Monday 19:30 ET
-OVERNIGHT = dt.datetime(2026, 11, 17, 2, 0, tzinfo=UTC)           # Monday 21:00 ET
+OVERNIGHT = dt.datetime(2026, 11, 17, 2, 0, tzinfo=UTC)           # Monday 21:00 ET, before 23x5 began
 THANKSGIVING = dt.datetime(2026, 11, 26, 15, 0, tzinfo=UTC)       # Thursday 10:00 ET, holiday
 ASX_OPEN_US_CLOSED = dt.datetime(2026, 11, 16, 1, 0, tzinfo=UTC)  # Monday 12:00 Sydney, Sunday 20:00 ET
 
@@ -134,6 +134,58 @@ def test_no_quote_is_requested_while_the_venue_is_closed(clock, now):
     df = m.orders()
     assert _requested(rpc) == []
     assert df.iloc[0]['quote_notes'] == ['venue session closed: quote not requested']
+
+
+# ---------------------------------------------------------------------------
+# 23x5: since Sunday 2026-12-06 21:00 New York, US stocks trade - and quote -
+# through the night. Found live 2026-12-08 21:16: `orders` showed no quote for
+# a working order while `snapshot` had one.
+# ---------------------------------------------------------------------------
+
+US_OVERNIGHT = dt.datetime(2026, 12, 9, 2, 15, tzinfo=UTC)        # Tuesday 21:15 ET
+US_OVERNIGHT_LATE = dt.datetime(2026, 12, 9, 8, 30, tzinfo=UTC)   # Wednesday 03:30 ET
+US_SUNDAY_EVENING = dt.datetime(2026, 12, 14, 2, 30, tzinfo=UTC)  # Sunday 21:30 ET: the week has opened
+US_EVENING_PAUSE = dt.datetime(2026, 12, 10, 1, 30, tzinfo=UTC)   # Wednesday 20:30 ET
+US_FRIDAY_NIGHT = dt.datetime(2026, 12, 12, 2, 30, tzinfo=UTC)    # Friday 21:30 ET: nothing until Sunday
+US_SATURDAY = dt.datetime(2026, 12, 12, 17, 0, tzinfo=UTC)
+US_HOLIDAY_EVE = dt.datetime(2026, 12, 25, 2, 30, tzinfo=UTC)     # Thursday 21:30 ET before Christmas Day
+
+
+@pytest.mark.parametrize('now', [US_OVERNIGHT, US_OVERNIGHT_LATE, US_SUNDAY_EVENING])
+def test_a_us_stock_is_quoted_in_the_overnight_session(clock, now):
+    clock(now)
+    m, rpc = _mmr({1: _trade(1, AAPL)}, quotes={'AAPL': dict(bid=10.0, ask=10.1, last=10.05)})
+    df = m.orders()
+    assert _requested(rpc) == ['AAPL']
+    assert df.iloc[0]['bid'] == 10.0 and df.iloc[0]['quote_notes'] is None
+
+
+@pytest.mark.parametrize('now', [US_EVENING_PAUSE, US_FRIDAY_NIGHT, US_SATURDAY, US_HOLIDAY_EVE])
+def test_outside_every_us_session_no_quote_is_requested(clock, now):
+    clock(now)
+    m, rpc = _mmr({1: _trade(1, AAPL)})
+    df = m.orders()
+    assert _requested(rpc) == []
+    assert df.iloc[0]['quote_notes'] == ['venue session closed: quote not requested']
+
+
+def test_the_overnight_session_is_a_us_one(clock):
+    # 03:30 New York is 19:30 in Sydney: the ASX is shut and has no overnight session
+    clock(US_OVERNIGHT_LATE)
+    m, rpc = _mmr({1: _trade(1, AAPL), 2: _trade(2, BHP, limit=40.0)},
+                  quotes={'AAPL': dict(bid=10.0, ask=10.1, last=10.05)})
+    df = m.orders().set_index('symbol')
+    assert _requested(rpc) == ['AAPL']
+    assert df.loc['BHP', 'quote_notes'] == ['venue session closed: quote not requested']
+
+
+def test_an_overnight_schedule_that_cannot_be_read_fetches_the_quote(clock, monkeypatch):
+    from trader.data import market_session
+    clock(US_FRIDAY_NIGHT)
+    monkeypatch.setattr(market_session, 'in_overnight_session', lambda instant, name: None)
+    m, rpc = _mmr({1: _trade(1, AAPL)}, quotes={'AAPL': dict(bid=10.0, ask=10.1, last=10.05)})
+    m.orders()
+    assert _requested(rpc) == ['AAPL']
 
 
 # ---------------------------------------------------------------------------

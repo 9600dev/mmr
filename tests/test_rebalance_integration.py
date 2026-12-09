@@ -71,6 +71,9 @@ class GatewayWithFakedIB(SdkGateway):
     def price(self, ticker: str) -> Optional[float]:
         return self._prices.get(ticker)
 
+    def price_many(self, tickers):
+        return {ticker: self._prices.get(ticker) for ticker in tickers}
+
     def account_net_liquidation(self) -> Optional[float]:
         return 100_000.0
 

@@ -344,6 +344,100 @@ def _in_extended_session(instant, calendar_name: str) -> Optional[bool]:
     return None if unknown else False
 
 
+# pandas_market_calendars' own model of the 23x5 week: per trading day an
+# `overnight` start (21:00 ET the evening before, Sunday for Monday) and an
+# `overnight_close` (03:55 ET), from the session of Monday 2026-12-07. Before
+# that date - and on no trading day - there is no overnight session.
+_OVERNIGHT_SCHEDULE = 'NASDAQ_23_5'
+_overnight_cache: Dict[dt.date, SessionLookup] = {}
+
+
+def overnight_window(day: dt.date) -> SessionLookup:
+    """The US overnight session that belongs to trading day *day* (UTC), with
+    ``session_window``'s three answers: a window, no such session
+    (``window=None, evaluable=True``), or could not find out. A failure is not
+    cached."""
+    with _lock:
+        if day in _overnight_cache:
+            return _overnight_cache[day]
+    window: Optional[Window] = None
+    try:
+        stamp = day.isoformat()
+        sched = _calendar(_OVERNIGHT_SCHEDULE).schedule(start_date=stamp, end_date=stamp, market_times='all')
+        if len(sched):
+            row = sched.iloc[0]
+            starts = _utc_stamps(row, sched.columns, ('overnight',))
+            ends = _utc_stamps(row, sched.columns, ('overnight_close',))
+            if not starts or not ends:
+                return SessionLookup(None, False)
+            if starts[0] < ends[0]:
+                window = (starts[0], ends[0])
+    except Exception as ex:
+        logging.warning('market_session: could not read the overnight schedule for %s (%s)', day, ex)
+        return SessionLookup(None, False)
+    lookup = SessionLookup(window, True, (window,) if window else ())
+    with _lock:
+        _overnight_cache[day] = lookup
+    return lookup
+
+
+def in_overnight_session(instant, calendar_name: Optional[str]) -> Optional[bool]:
+    """Is *instant* inside the US overnight session (21:00-03:55 ET before a
+    trading day)? False for a venue that has none; None when the instant or
+    the schedule cannot be read.
+
+    Not a bar gate and not an order rule: bars are still dispatched only in
+    the extended session, and what an order may do overnight is
+    ``overnight_open_refusal`` / ``market_order_hold``. This answers "is this
+    instrument trading right now", for the commands that say so.
+    """
+    if calendar_name not in _OVERNIGHT_CALENDARS:
+        return False
+    try:
+        stamp = pd.Timestamp(instant)
+        if stamp is pd.NaT or pd.isna(stamp):
+            return None
+        stamp = stamp.tz_localize('UTC') if stamp.tz is None else stamp.tz_convert('UTC')
+    except Exception:
+        return None
+    day = stamp.date()
+    if not isinstance(day, dt.date):        # NaT.date() is NaT, not a date
+        return None
+    unknown = False
+    # 21:00 New York is 01:00 or 02:00 UTC on the trading day itself; the
+    # neighbours are read too so the answer does not rest on that arithmetic.
+    for offset in (-1, 0, 1):
+        lookup = overnight_window(day + dt.timedelta(days=offset))
+        if not lookup.evaluable:
+            unknown = True
+        elif lookup.window and lookup.window[0] <= stamp < lookup.window[1]:
+            return True
+    return None if unknown else False
+
+
+REGULAR, EXTENDED, OVERNIGHT, CLOSED = 'regular', 'extended', 'overnight', 'closed'
+
+
+def session_phase(instant, calendar_name: Optional[str]) -> Optional[str]:
+    """Which part of the venue's day *instant* falls in: ``regular``,
+    ``extended`` (pre- or post-market), ``overnight`` (US, since 23x5) or
+    ``closed``. None when it cannot be said."""
+    if not calendar_name:
+        return None
+    extended = _in_extended_session(instant, calendar_name)
+    if extended is None:
+        return None
+    if extended:
+        regular = in_regular_session(instant, calendar_name)
+        if regular is None:
+            return None
+        return REGULAR if regular else EXTENDED
+    overnight = in_overnight_session(instant, calendar_name)
+    if overnight is None:
+        return None
+    return OVERNIGHT if overnight else CLOSED
+
+
 def overnight_open_refusal(order_at, order_type: str, outside_rth: bool, exchange: str,
                            primary_exchange: str = '', sec_type: str = '',
                            allow_overnight: bool = False) -> Optional[str]:

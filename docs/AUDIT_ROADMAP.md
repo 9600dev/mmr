@@ -507,6 +507,27 @@ these replace what the list below used to assume from reading the code:
   the overnight bars; `missing()` / `_incomplete_sessions` judge a session by
   the extended close, which is the session strategies read.
 
+- **M5. Vendor daily bars - measured 2026-12-09, nothing to change.**
+  TwelveData's daily bar is the REGULAR session: open = the opening auction,
+  high / low = the regular-session extremes, close = the official close.
+  Checked on PLTR, GOOGL and F for 2026-12-04, -07 and -08 against the stored
+  1-minute bars split into overnight / pre / regular / post: GOOGL 12-08 traded
+  291.33 pre-market and the daily high is 290.39 (the regular high); PLTR
+  12-08 traded 172.70 pre-market and the daily low is 178.80; F 12-08 traded
+  12.10 overnight and the daily high is 12.08. Prices did not change after
+  storage on any day checked; volume was revised up by 0.3-0.8% on three of
+  nine (late prints). IB's daily bars are requested regular-session too
+  (`use_rth_for`).
+- **L1. `orders` and `market-hours` know the overnight session.**
+  `market_session.overnight_window` / `in_overnight_session` /
+  `session_phase` read pandas_market_calendars' `NASDAQ_23_5` schedule (21:00
+  to 03:55 New York before each trading day, from Sunday 2026-12-06; none
+  before a holiday or at a weekend). `mmr orders` asks for a quote in that
+  session (it showed none for a working order at 21:16 while `snapshot` had
+  one); `market-hours` keeps `status` as the regular session and adds
+  `session`: regular / extended / overnight / closed. The 20:00-21:00 pause
+  reads closed (IBKR's EARLY session is not modelled).
+
 **Decided against**
 
 - **M6. Risk-gate day boundary.** The daily budgets reset at the container's
@@ -519,15 +540,10 @@ these replace what the list below used to assume from reading the code:
 
 **Open**
 
-- **M3 / M4 were closed 2026-12-09** (see "Done" above): the mismatch was in
-  the backtester only.
-- **M5. Vendor daily bars.** Whether TwelveData / Massive daily bars now
-  include overnight trades, and change after storage, has not been checked.
-- **L1.** `market-hours`, `mmr orders` quote skipping and the preflight
-  `tick_flow` treat US stocks as closed 20:00–04:00 (`orders` showed no quote
-  for a working order at 21:16 while `snapshot` had one).
-  `tests/test_orders_closed_venue.py` asserts Monday 21:00 ET is closed;
-  change that expectation deliberately.
+- **L1 (the rest).** The preflight `tick_flow` check still keys on the
+  regular session: ticks are mandatory only while a watched market's regular
+  session is open. Left alone on purpose - overnight ticks are sparse and a
+  mandatory check there would fail on quiet names.
 - **L2.** Pulse metrics (`oos_bars`, `bar_age_s`) are noisy overnight.
 - **L3.** `db_backup` (22:17 Vancouver), `data_refresh_us` (23:00 ET) and
   `sleeve_upkeep` (23:30 ET) run during the overnight session.
@@ -570,6 +586,30 @@ old basis), intraday bars fail the symbol with the repair command.
   not return keeps its old value (MNST 2026-08-10 is such a day, on the
   current basis as it happens). The incremental path refuses a rebuild that
   would leave one on the old basis; the forced path does not look.
+- **I4. Vendor 1-minute bars that carry a cumulative day volume** (found
+  2026-12-09 while measuring M5; NOT fixed). TwelveData's 1-minute series
+  (`prepost=true`) contains isolated bars whose volume is the day's running
+  total up to that minute, not the minute's: GOOGL 2026-12-04 has eight
+  (10:02 5.2M, 10:28 6.9M, 11:06 8.5M, 11:12 8.8M, 11:14 8.9M, 11:20 9.3M,
+  13:52 15.3M, 15:30 20.6M - rising through the day, on a 28.7M day), F
+  2026-12-04 has one at 16:03 of 75.0M (the day's total was 76.5M), PLTR
+  2026-12-01 two (11:38, 11:43, about 11M each). A fresh fetch returns the
+  same values: it is the vendor's data, not a write-path fault. The sum of
+  the regular session's 1-minute volume is then 0.8 to 3.7 times the daily
+  bar's. Rough prevalence, last 60 days, US vendor series, opening and closing
+  minutes left out: 9,708 of 20,498 symbol-days have a bar holding more than
+  15% of that day's 1-minute volume (an upper bound - thin names do that
+  honestly). IB-sourced 1-minute bars (they carry a trade count) do not show
+  the pattern but report about a tenth of the consolidated volume on this
+  account's feed, so one stored series mixes two volume scales day by day.
+  **Who reads it:** anything that uses 1-minute volume - a VWAP, ORB's
+  relative-volume filter - in a backtest over these series, and a live
+  frame's history half on the days the nightly refresh filled before the
+  runtime primed them. Prices are unaffected. A rule would be: a 1-minute
+  bar's volume above the day's daily volume is impossible, and one above a
+  large share of it outside the auctions is a warning; what to DO with such
+  a bar (drop the volume, re-derive it from neighbours, quarantine) is a
+  decision, not a patch.
 - **I3. Sources that adjust for dividends.** None here does (measured on
   TwelveData; IB `TRADES` is split-adjusted only). One that did would read as
   rebased at every ex-date and be re-downloaded whole each time - correct, and

@@ -138,7 +138,7 @@ class SignalWork:
     probability: float = 0.0
     risk: float = 0.0
     quantity: float = 0.0             # >0 = strategy-specified size (BUY only)
-    trade_amount: float = 0.0         # >0 = fixed per-open $ notional (0 = auto-size)
+    trade_amount: float = 0.0         # >0 = fixed per-open notional in the ACCOUNT's base currency (0 = auto-size)
     auto_execute: bool = False
     paper_only: bool = False
     state_running: bool = True

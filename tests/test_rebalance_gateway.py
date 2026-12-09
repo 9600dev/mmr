@@ -72,6 +72,14 @@ class FakeMMR:
     def snapshot(self, symbol, **kw):
         self.calls.append('snapshot'); self.last_snapshot_kw = kw; return self._snapshots[symbol]
 
+    def snapshots_by_symbol(self, symbols, **kw):
+        self.calls.append(('snapshots_by_symbol', list(symbols))); self.last_snapshot_kw = kw
+        if self.batch_failure is not None and self.batch_failure(symbols):
+            raise TimeoutError('get_snapshots_batch timed out')
+        return {symbol: self._snapshots.get(symbol) for symbol in symbols}
+
+    batch_failure = None
+
     def execution_snapshot(self, intent_id='', order_ids=None, client_intent_id=''):
         self.calls.append(('execution_snapshot', intent_id, list(order_ids or [])))
         return self._exec_snapshot
@@ -183,6 +191,40 @@ def test_price_prefers_last_then_mid_then_close_and_refuses_otherwise():
     assert price_from_snapshot(None) is None
     assert price_from_snapshot({'last': 'n/a', 'bid': -1, 'ask': 3}) is None
     assert price_from_snapshot({'bid': 10.0, 'ask': 9.0}) is None      # crossed quote is not a price
+
+
+def test_price_many_asks_for_the_whole_list_at_once():
+    # B5.10: one at a time, a name with no bid/ask waits out the snapshot path by itself -
+    # `status` took twelve minutes on a 60-name sleeve with the venue closed.
+    m = _mmr(); gw = SdkGateway(m)
+    assert gw.price_many(['AAPL', 'MSFT', 'NVDA', 'DEAD', 'NOPE']) == {
+        'AAPL': 200.0, 'MSFT': 400.0, 'NVDA': 120.0, 'DEAD': None, 'NOPE': None}
+    assert m.calls == [('snapshots_by_symbol', ['AAPL', 'MSFT', 'NVDA', 'DEAD', 'NOPE'])]
+    assert m.last_snapshot_kw == {'exchange': 'SMART', 'currency': 'USD'}      # the US listing, as for price()
+
+
+def test_price_many_is_batched_and_a_failed_batch_costs_only_its_own_names(monkeypatch):
+    import trader.rebalance.sdk_gateway as gateway_module
+    monkeypatch.setattr(gateway_module, 'PRICE_BATCH', 2)
+    m = _mmr(); gw = SdkGateway(m)
+    m.batch_failure = lambda symbols: 'NVDA' in symbols
+    assert gw.price_many(['AAPL', 'MSFT', 'NVDA', 'DEAD', 'AAPL']) == {
+        'AAPL': 200.0, 'MSFT': 400.0, 'NVDA': None, 'DEAD': None}
+    assert m.calls == [('snapshots_by_symbol', ['AAPL', 'MSFT']), ('snapshots_by_symbol', ['NVDA', 'DEAD']),
+                       ('snapshots_by_symbol', ['AAPL'])]
+
+
+def test_pricing_nothing_asks_nothing():
+    m = _mmr()
+    assert SdkGateway(m).price_many([]) == {} and m.calls == []
+
+
+def test_a_batch_is_thirty_names():
+    import trader.rebalance.sdk_gateway as gateway_module
+    assert gateway_module.PRICE_BATCH == 30
+    m = _mmr(); gw = SdkGateway(m)
+    gw.price_many([f'T{n}' for n in range(61)])
+    assert [len(call[1]) for call in m.calls] == [30, 30, 1]
 
 
 def test_execution_evidence_is_the_read_only_snapshot_scoped_to_the_sleeve_orders():

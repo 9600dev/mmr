@@ -12,6 +12,7 @@ from trader.rebalance.plan import (
     MAX_TARGET_AGE_SESSIONS, PositionLimits, Refusal, check_freshness, make_plan,
     reconcile_holdings, sessions_after, size_orders, target_shares,
 )
+from trader.rebalance import plan as plan_module
 from trader.rebalance.targets import validate_targets
 from trader.trading.order_math import whole_shares_for_notional
 
@@ -173,6 +174,58 @@ def test_absolute_usd_cap_is_available_for_operators():
 
 
 # ---------------------------------------------------------------- refusals
+
+# The package's logger configures logging the first time it is asked for, which would replace the
+# handler a test is capturing with. Ask for it before any test does.
+plan_module._log()
+
+
+class _Table:
+    def __init__(self, known, broken=()):
+        self.known, self.broken, self.asked, self.fail = known, set(broken), [], False
+
+    def price(self, ticker):
+        self.asked.append(ticker)
+        if ticker in self.broken:
+            raise TimeoutError('snapshot timed out')
+        return self.known.get(ticker)
+
+    def price_many(self, tickers):
+        self.asked.append(list(tickers))
+        if self.fail:
+            raise TimeoutError('get_snapshots_batch timed out')
+        return {ticker: self.known[ticker] for ticker in tickers if ticker in self.known}
+
+
+def test_prices_are_asked_for_as_one_list():
+    # B5.10: one at a time, `status` took twelve minutes on a 60-name sleeve with the venue closed
+    pricer = _Table({'AAPL': 200.0, 'MSFT': 400.0})
+    assert plan_module.fetch_prices(pricer, ['MSFT', 'AAPL', 'DEAD', 'AAPL']) == {
+        'AAPL': 200.0, 'DEAD': None, 'MSFT': 400.0}
+    assert pricer.asked == [['AAPL', 'DEAD', 'MSFT']]            # each name once, sorted, and no price() call
+
+
+def test_a_list_answer_that_fails_prices_nothing_and_is_not_retried_name_by_name(caplog):
+    pricer = _Table({'AAPL': 200.0})
+    pricer.fail = True
+    assert plan_module.fetch_prices(pricer, ['AAPL', 'MSFT']) == {'AAPL': None, 'MSFT': None}
+    assert pricer.asked == [['AAPL', 'MSFT']]
+    assert 'rebalance: pricing 2 names failed: get_snapshots_batch timed out' in caplog.text
+
+
+def test_no_names_is_still_one_question_with_an_empty_answer():
+    pricer = _Table({})
+    assert plan_module.fetch_prices(pricer, []) == {}
+    assert pricer.asked == [[]]
+
+
+def test_a_one_at_a_time_source_asks_each_name_once_and_a_failure_is_that_names_alone(caplog):
+    pricer = _Table({'AAPL': 200.0, 'MSFT': 400.0}, broken={'NVDA'})
+    assert plan_module.price_each(pricer, ['MSFT', 'NVDA', 'DEAD', 'AAPL']) == {
+        'MSFT': 400.0, 'NVDA': None, 'DEAD': None, 'AAPL': 200.0}
+    assert pricer.asked == ['MSFT', 'NVDA', 'DEAD', 'AAPL']
+    assert 'rebalance: pricing NVDA failed: snapshot timed out' in caplog.text
+
 
 def test_unpriceable_ticker_refuses_the_whole_plan():
     for prices in ({'AAPL': 200.0}, {'AAPL': 200.0, 'MSFT': None}, {'AAPL': 200.0, 'MSFT': float('nan')},
