@@ -23,11 +23,15 @@ HOW
     Two statements fail today and are stated as xfail(strict): an invocation that starts no
     service must not edit the configuration file (BUG-88: ``--cli`` rewrites a live stack's
     trader.yaml to paper) and the file named with ``--config`` must be the file the services
-    read (BUG-89: they are launched without it).
+    read (BUG-89: they are launched without it). The setup wizard, the other way a mode gets
+    into the file, is at the end, with the route by which it writes a mode that resolves live
+    (BUG-87).
 """
 import pytest
+import yaml
 
 from launch_mode_sandbox import AVAILABLE, LONG_LIVED, SERVICES, Sandbox, container_services_are_up, services_are_up
+from trader.trading.service_identity import resolve_identity
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
@@ -46,11 +50,11 @@ def start(box, *args, env=None):
     return run
 
 
-def ended(box, *args, env=None):
+def ended(box, *args, env=None, stdin=''):
     """An invocation that is expected to end by itself. Were it to start the services
     instead, the sandbox is torn down as soon as they are up - the test then fails on what
     was launched, at once, rather than on a wait."""
-    return box.run(box.launcher, *args, env=env, until=services_are_up)
+    return box.run(box.launcher, *args, env=env, stdin=stdin, until=services_are_up)
 
 
 @pytest.fixture
@@ -298,3 +302,55 @@ class TestInsideTheContainer:
         arguments = run.launches()['pycron.pycron']['arguments']
         assert arguments[:2] == ['--config', str(box.config_dir / 'pycron.yaml')]
         assert '--no-health-check' in arguments and arguments.count('-s') == 7
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The setup wizard: the other way a mode gets into the file
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+def wizard(box, typed_mode, current='trading_mode: paper') -> str:
+    """`./start_mmr.sh --setup` with the operator typing ``typed_mode`` at the first prompt
+    and Enter at every other one. Returns the file's trading_mode line afterwards."""
+    box.write_yaml(current)
+    run = ended(box, '--setup', stdin=typed_mode + '\n' + '\n' * 12)
+    assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+    assert run.launches() == {} and run.probes() == []          # the wizard starts nothing
+    return first_line(box.trader_yaml)
+
+
+def resolved_without_a_variable(box) -> str:
+    """The mode a service started by hand, with no TRADING_MODE, resolves from the file."""
+    return resolve_identity(yaml.safe_load(box.trader_yaml.read_text()), {}).mode
+
+
+class TestTheSetupWizard:
+    @pytest.mark.parametrize('typed, current, written', [
+        ('live', 'trading_mode: paper', 'trading_mode: live'),
+        ('paper', 'trading_mode: live', 'trading_mode: paper'),
+        ('', 'trading_mode: live', 'trading_mode: live'),            # Enter keeps the current mode
+        (' ', 'trading_mode: live', 'trading_mode: live'),           # so does a space: `read` strips it
+    ])
+    def test_it_writes_the_mode_typed_and_keeps_the_current_one_for_an_empty_answer(self, box, typed, current, written):
+        assert wizard(box, typed, current) == written
+
+    def test_a_capitalised_mode_is_written_as_typed_and_read_as_that_mode(self, box):
+        assert wizard(box, 'Live') == 'trading_mode: Live'
+        assert resolved_without_a_variable(box) == 'live'
+
+    @pytest.mark.parametrize('typed', ['papr', 'both', 'sandbox'])
+    def test_a_word_that_is_no_mode_is_written_too_and_refused_when_a_service_reads_it(self, box, typed):
+        """The wizard validates nothing; the configuration does (it refuses to guess)."""
+        assert wizard(box, typed) == f'trading_mode: {typed}'
+        with pytest.raises(ValueError, match="trading_mode must be 'paper' or 'live'"):
+            resolved_without_a_variable(box)
+
+    @pytest.mark.parametrize('typed', ['~', 'null'])
+    @pytest.mark.xfail(strict=True, reason='BUG-87: the wizard writes `~` or `null` as typed - a YAML null - into a file '
+                                           'that said paper, and a null trading_mode resolves LIVE')
+    def test_no_answer_to_the_mode_prompt_turns_a_paper_file_into_one_that_resolves_live(self, box, typed):
+        wizard(box, typed, current='trading_mode: paper')
+        try:
+            mode = resolved_without_a_variable(box)
+        except ValueError:
+            return                      # refusing to start on it is fine
+        assert mode == 'paper'

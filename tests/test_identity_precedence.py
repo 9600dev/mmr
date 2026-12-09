@@ -26,8 +26,10 @@ WHAT IS HERE
     * Edge inputs the lattice does not have (a junk port, a mode that is not text, an account
       that is a number), with the answers of the same commit written out.
 
-    Everything in this file passes on the unmodified code and is unchanged by the extraction.
-    The properties (and the two that fail today, BUG-86 and BUG-87) are in
+    Sections 1-8 pass on the unmodified code and are unchanged by the extraction. Section 9
+    was added with the extracted module: the pure function against the same recorded table,
+    cell by cell, and a property that it and from_yaml can never disagree. The properties
+    (and the two that fail today, BUG-86 and BUG-87) are in
     ``tests/invariants/test_service_identity.py``.
 
 THE RECORDED TABLE IS NOT A SPEC. It pins what the code DID, hazards included (an absent or null
@@ -42,12 +44,18 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
+import yaml
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import trader.strategy.strategy_runtime as runtime_module
-from trader.config import MMRConfig
+from trader.config import IB_LIVE_PORT, IB_PAPER_PORT, IBConfig, MMRConfig
 from trader.container import Container, ContainerResolutionError
 from trader.strategy.auto_executor import AutoExecutor
 from trader.strategy.strategy_runtime import StrategyRuntime
+from trader.trading.service_identity import (
+    DEFAULT_LIVE_PORT, DEFAULT_MODE, DEFAULT_PAPER_PORT, ServiceIdentity, normalise_mode, resolve_identity,
+)
 from trader.trading.trading_runtime import AccountNotPinnedError, Trader
 
 RECORDED = Path(__file__).with_name('identity_lattice_a46ee8a.tsv')
@@ -604,6 +612,9 @@ EDGES = [
     ('trading_mode: paper live\n', {}, ValueError),
     # a junk port is reported before a junk mode (the order the keys are read in)
     ('trading_mode: papr\n', {'IB_SERVER_PORT': 'abc'}, ValueError),
+    # an EMPTY IB_SERVER_PORT is not "no port": it refuses, in from_yaml and in the function alike
+    ('trading_mode: paper\n', {'IB_SERVER_PORT': ''}, ValueError),
+    ('trading_mode: paper\nib_server_port: 5555\n', {'IB_SERVER_PORT': ''}, ValueError),
 ]
 EDGE_MESSAGES = {
     8: "invalid literal for int() with base 10: 'abc'",
@@ -621,6 +632,8 @@ EDGE_MESSAGES = {
     25: "trading_mode must be 'paper' or 'live', got ' ' — refusing to guess which account to trade",
     26: "trading_mode must be 'paper' or 'live', got 'paper live' — refusing to guess which account to trade",
     27: "invalid literal for int() with base 10: 'abc'",
+    28: "invalid literal for int() with base 10: ''",
+    29: "invalid literal for int() with base 10: ''",
 }
 
 
@@ -659,3 +672,143 @@ class TestEdgeInputs:
         """config.py's own defaults: no account at all (the pin refuses it) and TWS's ports."""
         path = stack.write('trader.yaml', tail, base=_without_the_accounts_and_ports())
         assert written_back(Container(path)) == expected
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 9. The extracted function against the same evidence
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Added with trader/trading/service_identity.py. Sections 1-8 are as they were before the
+# extraction and still go through the real from_yaml / Container; this section asks the pure
+# function the same questions directly, and asks whether it and from_yaml can ever disagree.
+
+def function_answer(document: dict, env: dict) -> str:
+    """resolve_identity's answer in the form the recorded table's first column has."""
+    try:
+        mode, account, port, paper = resolve_identity(document, env)
+    except ValueError as refusal:
+        return f'REFUSED {type(refusal).__name__}: {refusal}'
+    return f'identity mode={mode} account={account} port={port} paper={paper}'
+
+
+class TestTheExtractedFunctionAgainstTheRecordedAnswers:
+    def test_every_cell_is_resolved_as_the_inline_code_resolved_it_at_a46ee8a(self):
+        """THE comparison of the extraction: the table of the pure function, generated here
+        for all 1,260 cells, against what MMRConfig.from_yaml answered before the function
+        existed - cell by cell."""
+        recorded = read_recorded()
+        documents = {label: yaml.safe_load(BASE_YAML + tail) for label, tail in YAML_MODE.items()}
+        moved = []
+        for labels, yaml_label, env in lattice_cells():
+            environment = {name: value for name, value in env.items() if value is not None}
+            today = function_answer(documents[yaml_label], environment)
+            before = recorded[labels].split(' | ')[0]
+            if today != before:
+                moved.append(f'{labels}: recorded {before!r}, the function {today!r}')
+        assert not moved, f'{len(moved)} of 1260 cells differ:\n' + '\n'.join(moved[:12])
+
+    def test_paper_trading_in_the_environment_never_changes_the_identity(self):
+        """A third of the lattice differs only in PAPER_TRADING: the function does not read
+        it (what it changes is past the write-back - section 6)."""
+        document = yaml.safe_load(BASE_YAML + 'trading_mode: paper\n')
+        for value in ('true', 'false', '', 'flase'):
+            assert resolve_identity(document, {'PAPER_TRADING': value}) == resolve_identity(document, {})
+
+    @pytest.mark.parametrize('index', range(len(EDGES)))
+    def test_every_edge_input_gets_the_same_answer_or_the_same_refusal(self, index):
+        tail, env, expected = EDGES[index]
+        document = yaml.safe_load(BASE_YAML + tail)
+        if isinstance(expected, tuple):
+            identity = resolve_identity(document, env)
+            assert isinstance(identity, ServiceIdentity) and tuple(identity) == expected
+            assert type(identity.port) is int and type(identity.account) is str
+        else:
+            with pytest.raises(expected) as refusal:
+                resolve_identity(document, env)
+            assert type(refusal.value) is expected and str(refusal.value) == EDGE_MESSAGES[index]
+
+    def test_normalise_mode_refuses_with_the_message_from_yaml_always_had(self):
+        with pytest.raises(ValueError) as refusal:
+            normalise_mode(' Papr ')
+        assert str(refusal.value) == ("trading_mode must be 'paper' or 'live', got ' Papr ' — "
+                                      "refusing to guess which account to trade")
+
+    def test_the_functions_defaults_are_config_pys(self):
+        """The function is handed the dataclass defaults no other way than by repeating
+        them; this holds the two to each other."""
+        assert DEFAULT_MODE == MMRConfig().trading_mode
+        assert DEFAULT_PAPER_PORT == IBConfig().paper_port == IB_PAPER_PORT
+        assert DEFAULT_LIVE_PORT == IBConfig().live_port == IB_LIVE_PORT
+        assert IBConfig().paper_account == IBConfig().live_account == ''
+        assert tuple(resolve_identity({}, {})) == (DEFAULT_MODE, '', DEFAULT_LIVE_PORT, False)
+        assert tuple(resolve_identity({'trading_mode': 'paper'}, {})) == ('paper', '', DEFAULT_PAPER_PORT, True)
+
+
+# Values a trader.yaml or an environment can actually hold for the keys the rule reads -
+# usable ones and every kind of unusable one.
+_TEXT = st.text(alphabet=st.sampled_from('paperlivPL 0123456789.-,\tDU '), max_size=7)
+_MODE_VALUES = st.one_of(st.none(), st.sampled_from(['paper', 'live', 'Paper', ' LIVE ', 'papr', '', ' ']),
+                         _TEXT, st.booleans(), st.integers(min_value=-2, max_value=5))
+_ACCOUNT_VALUES = st.one_of(st.none(), st.sampled_from(['DU111', 'U999', 'DF7', '']), _TEXT,
+                            st.integers(min_value=0, max_value=99999), st.booleans())
+_PORT_VALUES = st.one_of(st.none(), st.integers(min_value=-5, max_value=70000), st.sampled_from(['4004', ' 4003 ', 'abc', '', '40.5']),
+                         _TEXT, st.floats(allow_nan=True, allow_infinity=True), st.booleans(),
+                         st.lists(st.integers(min_value=0, max_value=9), max_size=2))
+_VARIABLE = st.one_of(st.none(), st.sampled_from(['', 'paper', 'live', 'Paper', ' live', '4004', '4003', 'abc', 'DU222', 'U888']), _TEXT)
+_DOCUMENTS = st.fixed_dictionaries({}, optional={
+    'trading_mode': _MODE_VALUES, 'ib_account': _ACCOUNT_VALUES,
+    'ib_paper_account': _ACCOUNT_VALUES, 'ib_live_account': _ACCOUNT_VALUES,
+    'ib_paper_port': _PORT_VALUES, 'ib_live_port': _PORT_VALUES, 'ib_server_port': _PORT_VALUES,
+    'paper_trading': st.booleans()})
+_ENVIRONMENTS = st.fixed_dictionaries({}, optional={
+    name: _VARIABLE for name in ('TRADING_MODE', 'IB_ACCOUNT', 'IB_SERVER_PORT', 'IB_PAPER_ACCOUNT',
+                                 'IB_LIVE_ACCOUNT', 'IB_PAPER_PORT', 'IB_LIVE_PORT', 'PAPER_TRADING')}
+).map(lambda env: {name: value for name, value in env.items() if value is not None})
+
+
+def _outcome(build):
+    try:
+        return build()
+    except Exception as refusal:            # noqa: BLE001 - whatever either side raises is the answer
+        return (type(refusal).__name__, str(refusal))
+
+
+@pytest.fixture(scope='module')
+def scratch_yaml(tmp_path_factory):
+    return tmp_path_factory.mktemp('differential') / 'trader.yaml'
+
+
+class TestTheFunctionAndFromYamlNeverDisagree:
+    @given(document=_DOCUMENTS, env=_ENVIRONMENTS)
+    @settings(max_examples=400, deadline=None)
+    def test_for_any_file_and_environment(self, scratch_yaml, document, env):
+        """For ALL documents and environments over the keys the rule reads: from_yaml on the
+        file and resolve_identity on its parsed mapping give the same four values or raise
+        the same exception with the same message - and so does the Container's write-back.
+
+        Also what the moved lines used to say in so many words: with no IB_ACCOUNT /
+        IB_SERVER_PORT, the active account and port are the typed config's OWN per-mode
+        fields (so the loop that fills those and the function cannot read a key differently).
+        """
+        scratch_yaml.write_text(yaml.safe_dump(document))
+        parsed = yaml.safe_load(scratch_yaml.read_text()) or {}
+        with pytest.MonkeyPatch.context() as patch:
+            for name in CONFIGURATION_ENVIRONMENT:
+                patch.delenv(name, raising=False)
+            for name, value in env.items():
+                patch.setenv(name, value)
+
+            expected = _outcome(lambda: tuple(resolve_identity(parsed, env)))
+            config = _outcome(lambda: MMRConfig.from_yaml(str(scratch_yaml)))
+            if isinstance(config, MMRConfig):
+                assert typed_fields(config) == expected
+                if not env.get('IB_ACCOUNT'):
+                    assert config.ib.account == (config.ib.paper_account if config.paper_trading else config.ib.live_account)
+                if not env.get('IB_SERVER_PORT'):
+                    assert config.ib.server_port == (config.ib.paper_port if config.paper_trading else config.ib.live_port)
+            else:
+                assert config == expected
+            assert _outcome(lambda: written_back(Container(str(scratch_yaml)))) == expected
+
+
+def typed_fields(config: MMRConfig) -> tuple:
+    return (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading)
