@@ -228,6 +228,11 @@ TARGETS = [
     # last trade, which needs two keys. tests/test_rebalance_contracts.py runs
     # each postcondition against those wrong answers directly.
     ("trader.rebalance.sdk_gateway.price_from_snapshot", 10),
+    "trader.trading.service_identity.normalise_mode",
+    # Ten postconditions over two symbolic mappings: 10 s each is enough to find
+    # every wrong variant tried (accounts or ports swapped, the paper flag
+    # constant, another default mode) and keeps the target near two minutes.
+    ("trader.trading.service_identity.resolve_identity", 10),
 ]
 
 

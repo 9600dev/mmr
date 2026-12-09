@@ -1,4 +1,6 @@
 {
+  "trader/config.py\terror[invalid-assignment]": 1,
+  "trader/container.py\terror[invalid-argument-type]": 1,
   "trader/data/backtest_store.py\terror[invalid-type-form]": 2,
   "trader/data/data_access.py\terror[invalid-method-override]": 2,
   "trader/data/data_access.py\terror[unresolved-attribute]": 1,

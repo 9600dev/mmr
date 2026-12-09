@@ -361,6 +361,11 @@ only_mutate = [
     # against which gateway, and the journal check that runs before sizing.
     "trader/rebalance/sdk_gateway.py",
     "trader/rebalance/__main__.py",
+    # Which account, port and mode a process acts on (WP-20, 2026-12-10): the
+    # rule extracted from MMRConfig.from_yaml. A wrong answer is an order in an
+    # account the operator did not choose, and the inline rule had examples
+    # only - never one with TRADING_MODE in the environment.
+    "trader/trading/service_identity.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -736,4 +741,9 @@ pytest_add_cli_args_test_selection = [
     "tests/test_rebalance_contracts.py",
     "tests/invariants/test_rebalance_unreadable_book.py",
     "tests/invariants/test_rebalance_journal_current.py",
+    # WP-20: the identity lattice (every cell, through the pure function and
+    # through the real Container / Trader / StrategyRuntime) and the precedence
+    # examples with the table recorded before the extraction.
+    "tests/invariants/test_service_identity.py",
+    "tests/test_identity_precedence.py",
 ]

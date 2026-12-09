@@ -74,7 +74,11 @@ SCOPES: dict[str, dict[str, object]] = {
         # lines of trading-path code with zero type coverage. Baselined here so
         # the count can only ratchet down.
         "dirs": ["trader/data/", "trader/simulation/",
-                 "trader/strategy/strategy_runtime.py", "trader/sdk.py"],
+                 "trader/strategy/strategy_runtime.py", "trader/sdk.py",
+                 # Which account and mode a process acts on is decided in these
+                 # two (they delegate to trader/trading/service_identity.py, which
+                 # is in the kernel scope); neither was type-checked at all.
+                 "trader/config.py", "trader/container.py"],
         "baseline": REPO / "scripts" / "ty_baseline_advisory.json",
     },
 }

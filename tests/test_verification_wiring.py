@@ -111,6 +111,11 @@ _ORACLE_EXCLUSIONS = {
     # same fold, in milliseconds) is the audit WRITER in executioner.py, which
     # is not in the mutation scope.
     'tests/invariants/test_turnover_cap_machine.py',
+    # Resolves the real Trader through the real Container from the shipped
+    # config_defaults/trader.yaml, which mutmut does not copy into its sandbox;
+    # its subjects (Container.resolve, Trader.__init__) are outside the mutation
+    # scope, so it would constrain no mutant.
+    'tests/invariants/test_policy_keys.py',
 }
 
 
