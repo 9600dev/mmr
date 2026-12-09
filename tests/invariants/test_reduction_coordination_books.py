@@ -78,6 +78,10 @@ xfails, each with its pinned counterexamples:
 Everything else is stated on the domain where it holds: every working order
 on the exit's side carries an order id, and those of the exit's own owner
 were placed by this client.
+
+A strict xfail expects an ``AssertionError`` about the harm. Building the
+book is checked with ``_require``, which raises ``HarnessError``: a case
+whose book could not be built is an error, never the expected failure.
 """
 import asyncio
 import tempfile
@@ -135,6 +139,19 @@ def _class(owner):
     """The documented owner classes: every operator alias is one class, a
     strategy name is its own."""
     return 'operator' if owner in OPERATOR_ALIASES else owner
+
+
+class HarnessError(Exception):
+    """The book the fake broker holds is not the book the case describes.
+
+    Not an ``AssertionError``: the strict xfails below expect an
+    ``AssertionError`` about the harm, so a book that could not be built is an
+    error there, never the expected failure."""
+
+
+def _require(condition, message):
+    if not condition:
+        raise HarnessError(message)
 
 
 # ---------------------------------------------------------------------------
@@ -373,7 +390,7 @@ async def _play(home, case):
             lost = await trader.place_standalone_order(here, side, case.unconfirmed * unit, 'STP', aux_price=trigger,
                                                        order_ref='orb_lost', client_intent_id='lost-send')
             trader.client.subscribe_place_order.side_effect = send
-            assert not lost.is_success()
+            _require(not lost.is_success(), 'the earlier send was meant to be lost, and went through')
 
         trades, delivered, numbers = [], [], {}
         for index, order in enumerate(case.book):
@@ -382,10 +399,10 @@ async def _play(home, case):
             if order.ours and order.side == 'same' and order.where == 'here':
                 placed = await _rest(trader, here, side, order, order.total * unit, f'resting-{index}',
                                      trigger, target)
-                assert placed.is_success(), placed.error
+                _require(placed.is_success(), f'[{index}] could not be placed: {placed.error}')
                 trade = trader.placed[-1]
-                assert trade.order.orderType == order.kind and float(trade.order.totalQuantity) == order.total * unit, (
-                    f'harness: [{index}] was placed as {trade.order.orderType} {trade.order.totalQuantity}')
+                _require(trade.order.orderType == order.kind and float(trade.order.totalQuantity) == order.total * unit,
+                         f'[{index}] was placed as {trade.order.orderType} {trade.order.totalQuantity}')
                 if order.oca:
                     trade.order.ocaGroup, trade.order.ocaType = order.oca
                 if order.filled:
@@ -444,8 +461,8 @@ async def _play(home, case):
         session.cancelOrder.side_effect = cancel
         trader.inventory = case.held * unit
         claims = await trader.unobserved_reduction_quantity(here, side)
-        assert claims == case.unconfirmed * unit, (
-            f'harness: the reservation ledger holds {claims} unconfirmed, the case says {case.unconfirmed * unit}')
+        _require(claims == case.unconfirmed * unit,
+                 f'the reservation ledger holds {claims} unconfirmed, the case says {case.unconfirmed * unit}')
         already = len(trader.placed)
 
         quantity = case.quantity * unit
@@ -902,7 +919,7 @@ def test_a_strategy_displaces_only_orders_stamped_with_its_own_name(mine, theirs
 # 4. BUG-10: orders reported without an order id
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-10: a working order reported with order id 0 (a manual TWS / mobile order) is dropped from '
     'the competing set, so an exit is placed in full beside it'))
 @pytest.mark.parametrize('case', [
@@ -931,7 +948,7 @@ def test_an_exit_is_not_placed_in_full_beside_an_order_that_has_no_order_id(case
         f'{executable:g} can execute against {abs(case.held)} held\n{_describe(case, outcome)}')
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-10: orders reported with order id 0 are invisible to the first pass of reduction '
     'coordination (and collapse into one row per client), so working reductions can exceed the '
     'position by the whole size of the exit'))
@@ -951,7 +968,7 @@ def test_working_reductions_never_exceed_the_position_whoever_else_is_working(ca
 # 5. BUG-11: an order another client placed under the exit's own owner name
 # ---------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     "BUG-11: the orders to displace are picked by owner class only, so another client's working "
     'order under the same owner name is sent a cancel; IB applies the bare order id to OUR order '
     'of that number, and the exit then fails UNKNOWN'))
@@ -974,7 +991,7 @@ def test_no_cancel_is_sent_for_an_order_another_client_placed(case):
     assert outcome.refusal is None or 'UNKNOWN' not in outcome.refusal, what
 
 
-@pytest.mark.xfail(strict=True, reason=(
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'BUG-11: reduction coordination cancels by owner class without a client-id test, so an order '
     'this client did not place can be sent a cancel'))
 @settings(max_examples=200, **_XFAIL_SETTINGS)
