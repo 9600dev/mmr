@@ -19,22 +19,35 @@ were lifted out of ``trading_runtime.py`` unchanged. Three kinds of test here:
     transcriptions are frozen: when a rule is deliberately changed (the fix
     for BUG-01, the sign test in resize_plan), its transcription goes with it.
 
-  * The contracts hold on whatever ``deal`` generates from the type hints.
+  * The contracts hold on whatever ``deal`` generates from the type hints -
+    and, because the type hints say ``float`` and callers hand in more than
+    floats, NO postcondition fires on any value a function returns, whatever
+    kind of number it was given: an integer no double represents, a Decimal,
+    a numpy scalar. A postcondition that is false for some input is a new
+    exception on the order path where the inline code returned a number.
 """
 
+import asyncio
 import math
+import pathlib
+import tempfile
 from decimal import Decimal
+from fractions import Fraction
 from types import SimpleNamespace
 
 import deal
+import numpy as np
 import pytest
-from hypothesis import example, given, settings, strategies as st
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 
+from gate_money_fixtures import (
+    base_stock, close_trader, direct_order, money_trader, option, quote, stock,
+)
 from trader.trading import base_amount, gate_valuation, resize_plan as resize_rule
 from trader.trading.base_amount import NO_RATE, local_amount, shares_for_base_amount
 from trader.trading.gate_valuation import (
     aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation,
-    tier_valuation,
+    tier_live_price, tier_valuation,
 )
 from trader.trading.order_math import order_notional, whole_shares_for_notional
 from trader.trading.resize_plan import ResizePlan, resize_plan
@@ -165,6 +178,99 @@ def test_resize_plan_is_the_inline_code_it_replaced(held, target):
     assert then == now
 
 
+# --- an integer that no double represents, beside a float -------------------
+#
+# The second corner the module states. Python compares an int with a float
+# exactly and subtracts them as doubles, so the decision (comparisons) and the
+# trim (a subtraction) are made on different numbers. What comes back is what
+# the inline arithmetic returned; the contract says nothing about it rather
+# than raise (it raised, until a review found it).
+
+@pytest.mark.parametrize(('held', 'target', 'expected'), [
+    # the one share between them is lost when the integer is converted
+    (9007199254740996.0, 9007199254740995, ResizePlan('TRIM', 'SELL', 0.0, '')),
+    (-9007199254740993, -9007199254740992.0, ResizePlan('TRIM', 'BUY', 0.0, '')),
+    (1e30, 1000000000000000019884624838653, ResizePlan('TRIM', 'SELL', 0.0, '')),
+    # the trim is the double nearest to the position, which is larger than it
+    (10 ** 30, 8702.0, ResizePlan('TRIM', 'SELL', 1e30, '')),
+    # two integers are subtracted exactly: no corner
+    (2 ** 53 + 1, 2 ** 53, ResizePlan('TRIM', 'SELL', 1, '')),
+    (10 ** 30, 8702, ResizePlan('TRIM', 'SELL', 10 ** 30 - 8702, '')),
+    (-(2 ** 53 + 3), -5, ResizePlan('TRIM', 'BUY', 2 ** 53 - 2, '')),
+    # an integer that IS a double behaves as that double
+    (100.0, 60, ResizePlan('TRIM', 'SELL', 40.0, '')),
+    (2.0 ** 60, 2 ** 59, ResizePlan('TRIM', 'SELL', 2.0 ** 59, '')),
+    # and what a caller can really send - a huge integer target beside an
+    # ordinary position - is a grow or a cross, as any other number that size
+    (100.0, 2 ** 53 + 1, ResizePlan('DEFERRED', '', 0.0, GROWTH)),
+    (100.0, -(2 ** 53 + 1), ResizePlan('DEFERRED', '', 0.0, GROWTH)),
+    (0.0, 2 ** 64 - 1, ResizePlan('DEFERRED', '', 0.0, GROWTH)),
+    (-100.0, -(10 ** 30), ResizePlan('DEFERRED', '', 0.0, GROWTH)),
+])
+def test_resize_plan_with_an_integer_that_no_double_represents(held, target, expected):
+    assert resize_plan(held, target) == expected
+    assert _resize_inline(held, target) == (
+        (expected.action, expected.quantity) if expected.verdict == 'TRIM' else expected.reason)
+
+
+@pytest.mark.parametrize(('held', 'target', 'doubles'), [
+    (100.0, 60.0, True), (100.0, 60, True), (100, 60.0, True), (100, 60, True),
+    (True, 0.5, True), (0, 5.0, True), (2.0 ** 60, 2 ** 59, True),
+    (1e30, 1000000000000000019884624838656, True),          # that integer IS the double 1e30
+    (2 ** 53 + 1, 2 ** 53, True), (10 ** 30, 8702, True),   # two integers: exact, whatever their size
+    (10 ** 400, 5, True),
+    (9007199254740996.0, 9007199254740995, False),
+    (-9007199254740993, -9007199254740992.0, False),
+    (10 ** 30, 8702.0, False),
+    (1e30, 1000000000000000019884624838653, False),
+    (100.0, 2 ** 53 + 1, False),
+    (100.0, 10 ** 400, False),                              # too large to be a double at all
+    (10 ** 400, 100.0, False),
+    # not Python's arithmetic: no claim either way
+    (Decimal('100'), 60.0, False), (100.0, Decimal('60'), False), (Decimal('100'), Decimal('60'), False),
+    (Fraction(100), 60, False), (100.0, None, False), ('100', 60.0, False),
+    (np.float32(100.0), 60.0, False),
+])
+def test_the_resize_contract_exempts_only_an_integer_that_is_not_a_double_beside_a_float(
+        held, target, doubles):
+    assert resize_rule._integers_are_doubles(held, target) is doubles
+
+
+_whole = st.one_of(
+    st.integers(min_value=-2 ** 64, max_value=2 ** 64),
+    st.sampled_from([2 ** 53 + 1, -(2 ** 53 + 1), 9007199254740995, 10 ** 17 + 1, 10 ** 30, -10 ** 30,
+                     10 ** 400, -10 ** 400]),
+)
+# A float position of 2**53 shares or more beside an integer one or three away:
+# where the corner is.
+_beside_a_whole = st.integers(min_value=2 ** 53, max_value=2 ** 64).flatmap(lambda n: st.sampled_from([
+    (float(n), n - 1), (float(n), n - 3), (float(n), n + 1), (-float(n), -(n - 1)),
+    (n + 1, float(n)), (n - 1, float(n)), (n, float(n) - 2048.0), (float(n) + 2048.0, n),
+]))
+
+
+@settings(max_examples=5000, deadline=None)
+@given(case=st.one_of(st.tuples(st.one_of(_any_number, _whole), st.one_of(_any_number, _whole)),
+                      _beside_a_whole))
+@example(case=(9007199254740996.0, 9007199254740995))
+@example(case=(10 ** 30, 8702.0))
+@example(case=(1e30, 1000000000000000019884624838653))
+@example(case=(-9007199254740993, -9007199254740992.0))
+@example(case=(10 ** 400, 1.0))
+@example(case=(1.0, 10 ** 400))
+def test_resize_plan_is_the_inline_code_whatever_kind_of_whole_number_it_is_given(case):
+    """Value or exception type, integers above 2**53 and above 1e308 included:
+    no postcondition stands between the caller and what the inline code did."""
+    held, target = case
+
+    def now():
+        plan = resize_plan(held, target)
+        return ((plan.action, plan.quantity) if plan.verdict == 'TRIM'
+                else 'UNCHANGED' if plan.verdict == 'UNCHANGED' else plan.reason)
+
+    assert _same(_outcome(lambda: _resize_inline(held, target)), _outcome(now))
+
+
 # ===========================================================================
 # opening_valuation
 # ===========================================================================
@@ -249,18 +355,26 @@ def _opening_inline(action, order_type, limit_price, marketable_price, quantity,
     return (position_value, position_value_evaluable), bool(asked)
 
 
+# Integers that no double represents (the RPC carries an integer as an
+# integer), and one too large to be a double at all.
+_BEYOND_A_DOUBLE = [2 ** 53 + 1, 9007199254740995, 10 ** 17 + 1, 2 ** 64 - 1, -(2 ** 53 + 1)]
+_TOO_LARGE = 10 ** 400
+
 _odd = st.sampled_from([None, NAN, INF, -INF, -1.0, 0.0, -0.0, 'abc', '12.5', '', Decimal('10.25'),
-                        7, 0, True, False, 1.7976931348623157e308, 5e-324])
+                        7, 0, True, False, 1.7976931348623157e308, 5e-324, *_BEYOND_A_DOUBLE])
 _limit = st.one_of(_odd, st.floats(allow_nan=True, allow_infinity=True),
-                   st.floats(min_value=0.01, max_value=1e6))
+                   st.floats(min_value=0.01, max_value=1e6), st.just(_TOO_LARGE))
 _live = st.one_of(st.none(), st.floats(min_value=1e-3, max_value=1e6),
-                  st.floats(allow_nan=True, allow_infinity=True))
+                  st.floats(allow_nan=True, allow_infinity=True),
+                  st.sampled_from([*_BEYOND_A_DOUBLE, _TOO_LARGE, 7]))
 _quantity = st.one_of(st.floats(allow_nan=True, allow_infinity=True),
                       st.floats(min_value=-1e6, max_value=1e6),
                       st.integers(min_value=-5, max_value=10**6),
-                      st.sampled_from([0, 0.0, -0.0, NAN, 1e308, 5e-324, '10', 'ten', None]))
+                      st.sampled_from([0, 0.0, -0.0, NAN, 1e308, 5e-324, '10', 'ten', None,
+                                       *_BEYOND_A_DOUBLE, _TOO_LARGE]))
 _multiplier = st.one_of(st.floats(allow_nan=True, allow_infinity=True),
-                        st.sampled_from([1.0, 100.0, 0.0, -1.0, 0.001, NAN]))
+                        st.sampled_from([1.0, 100.0, 0.0, -1.0, 0.001, NAN, 100, *_BEYOND_A_DOUBLE,
+                                         _TOO_LARGE]))
 
 
 @settings(max_examples=5000, deadline=None)
@@ -376,6 +490,128 @@ def test_tier_valuation_is_the_inline_code_it_replaced(
     assert _same(then, now)
 
 
+# --- the live price the tier anchors on, and how lazily it is found ---------
+
+class _Uncoercible:
+    """float() raises something that is neither TypeError nor ValueError."""
+
+    def __float__(self):
+        raise RuntimeError('no float here')
+
+
+@pytest.mark.parametrize(('quote', 'action', 'anchor', 'price'), [
+    (QUOTE, 'BUY', 'marketable', 10.10),                      # a BUY pays the ask
+    (QUOTE, 'SELL', 'marketable', 9.90),                      # a SELL receives the bid
+    (QUOTE, ' buy ', 'marketable', 10.10),
+    (QUOTE, 'HOLD', 'marketable', 9.90),                      # anything that is not a BUY: the bid
+    (QUOTE, 'BUY', 'last', 10.00),                            # the budget anchor: the last trade first
+    (QUOTE, 'SELL', 'last', 10.00),
+    (QUOTE, 'BUY', 'anything-else', 10.10),
+    (dict(QUOTE, ask=NAN), 'BUY', 'marketable', 10.00),       # then the last trade
+    (dict(QUOTE, ask=-1.0, last=0.0), 'BUY', 'marketable', 9.50),     # then the close
+    (dict(QUOTE, last=None), 'BUY', 'last', 10.10),           # the last anchor falls back to the side
+    (dict(QUOTE, last=None, bid=INF), 'SELL', 'last', 9.50),
+    (dict(QUOTE, ask='10.10'), 'BUY', 'marketable', 10.10),   # a price as text is a price
+    (dict(QUOTE, ask=Decimal('10.10')), 'BUY', 'marketable', 10.10),
+    (dict(bid=NAN, ask=NAN, last=None, close=None), 'BUY', 'marketable', None),
+    (dict(bid=9.90, ask=None, last=-1.0, close=0.0), 'BUY', 'marketable', None),    # only the other side
+    (dict(bid=None, ask=None, last=None, close=None), 'SELL', 'last', None),
+])
+def test_the_live_price_the_tier_anchors_on(quote, action, anchor, price):
+    found = tier_live_price(quote['bid'], quote['ask'], quote['last'], quote['close'], action, anchor)
+    assert found == price
+    assert price is None or type(found) is float
+
+
+@pytest.mark.parametrize(('quote', 'action', 'anchor', 'price'), [
+    # a field AFTER the first usable one is never looked at
+    (dict(QUOTE, last=10 ** 400), 'BUY', 'marketable', 10.10),
+    (dict(QUOTE, close=_Uncoercible()), 'BUY', 'marketable', 10.10),
+    (dict(QUOTE, ask=_Uncoercible()), 'SELL', 'marketable', 9.90),     # the other side: never read
+    (dict(QUOTE, ask=10 ** 400, bid=_Uncoercible()), 'BUY', 'last', 10.00),
+    (dict(QUOTE, ask=NAN, close=10 ** 400), 'BUY', 'marketable', 10.00),
+])
+def test_the_walk_over_the_quote_stops_at_the_first_price(quote, action, anchor, price):
+    assert tier_live_price(quote['bid'], quote['ask'], quote['last'], quote['close'],
+                           action, anchor) == price
+    # ... and neither the valuation nor its contract goes back for the rest
+    assert tier_valuation(quote['bid'], quote['ask'], quote['last'], quote['close'], action,
+                          'MARKET', None, 10, 1.0, anchor=anchor) == (
+        pytest.approx(10 * price, rel=1e-12), True)
+
+
+@pytest.mark.parametrize(('quote', 'action', 'anchor', 'error'), [
+    # a field BEFORE the first usable one that cannot be coerced at all raises:
+    # the caller walks the quote inside its guard so that this is "no price"
+    (dict(QUOTE, ask=10 ** 400), 'BUY', 'marketable', OverflowError),
+    (dict(QUOTE, bid=_Uncoercible()), 'SELL', 'marketable', RuntimeError),
+    (dict(QUOTE, last=10 ** 400), 'BUY', 'last', OverflowError),
+    (dict(QUOTE, ask=NAN, last=_Uncoercible()), 'BUY', 'marketable', RuntimeError),
+    (dict(QUOTE, ask=None, last=None, close=-(10 ** 400)), 'BUY', 'marketable', OverflowError),
+])
+def test_a_field_that_cannot_be_coerced_at_all_raises_out_of_the_walk(quote, action, anchor, error):
+    with pytest.raises(error):
+        tier_live_price(quote['bid'], quote['ask'], quote['last'], quote['close'], action, anchor)
+    with pytest.raises(error):
+        tier_valuation(quote['bid'], quote['ask'], quote['last'], quote['close'], action,
+                       'MARKET', None, 10, 1.0, anchor=anchor)
+
+
+def _tier_as_the_call_site_runs_it(tick, action, order_type, limit_price, quantity, multiplier,
+                                   anchor='marketable', limit_pushes_up=True):
+    """``Trader._tier_notional`` as it is now (the snapshot request and the
+    currency conversion left out): only the side the order trades against is
+    read, the quote is walked once inside the guard, and what fails there is
+    "no live price"."""
+    act = str(action).strip().upper()
+    bid = ask = last = close = None
+    try:
+        if act == 'BUY':
+            ask = tick.ask
+        else:
+            bid = tick.bid
+        last, close = getattr(tick, 'last', None), getattr(tick, 'close', None)
+        tier_live_price(bid, ask, last, close, act, anchor)
+    except Exception:
+        bid = ask = last = close = None
+    return tier_valuation(bid, ask, last, close, act, order_type, limit_price, quantity, multiplier,
+                          anchor=anchor, limit_pushes_up=limit_pushes_up)
+
+
+_ABSENT = object()
+_any_tick_field = st.one_of(_tick_price, st.sampled_from([_TOO_LARGE, -_TOO_LARGE]),
+                            st.builds(_Uncoercible), st.just(_ABSENT))
+
+
+@settings(max_examples=5000, deadline=None)
+@given(bid=_any_tick_field, ask=_any_tick_field, last=_any_tick_field, close=_any_tick_field,
+       action=st.sampled_from(['BUY', 'SELL', 'buy', ' sell ', 'Buy', 'HOLD', '', 'BUY ']),
+       order_type=st.sampled_from(['MARKET', 'LIMIT', 'MKT', 'LMT', ' market ', 'limit', '']),
+       limit=st.one_of(_tick_price, st.just(_TOO_LARGE)), quantity=_quantity, multiplier=_multiplier,
+       anchor=st.sampled_from(['marketable', 'last', 'other']), pushes=st.booleans())
+@example(bid=_ABSENT, ask=10.10, last=10.00, close=9.50, action='BUY', order_type='MARKET',
+         limit=None, quantity=10, multiplier=1.0, anchor='marketable', pushes=True)
+@example(bid=9.90, ask=_TOO_LARGE, last=10.00, close=9.50, action='BUY', order_type='MARKET',
+         limit=None, quantity=10, multiplier=1.0, anchor='marketable', pushes=True)
+@example(bid=9.90, ask=_TOO_LARGE, last=10.00, close=9.50, action='BUY', order_type='LIMIT',
+         limit=99.0, quantity=10, multiplier=1.0, anchor='last', pushes=False)
+def test_the_tier_as_the_call_site_runs_it_is_the_inline_code_for_any_snapshot_object(
+        bid, ask, last, close, action, order_type, limit, quantity, multiplier, anchor, pushes):
+    """The pure valuation alone is NOT the inline code for a quote it cannot
+    read (it raises; the inline loop stood inside a guard). With the call
+    site's guard around the walk it is: snapshots with missing attributes,
+    fields that are not numbers, fields that cannot be coerced at all. The
+    real method is held to the same in tests/test_tier_wiring.py."""
+    tick = SimpleNamespace(**{name: value for name, value in
+                              (('bid', bid), ('ask', ask), ('last', last), ('close', close))
+                              if value is not _ABSENT})
+    then = _outcome(lambda: tuple(_tier_inline(tick, action, order_type, limit, quantity, multiplier,
+                                               anchor, pushes)))
+    now = _outcome(lambda: tuple(_tier_as_the_call_site_runs_it(
+        tick, action, order_type, limit, quantity, multiplier, anchor, pushes)))
+    assert _same(then, now)
+
+
 # ===========================================================================
 # aggregate_exposure
 # ===========================================================================
@@ -428,19 +664,21 @@ def _aggregate_inline(held, action, quantity, working, order_value):
     return abs(held + sign * (quantity + pending)) * (order_value / quantity)
 
 
+_whole_or_too_large = st.sampled_from([*_BEYOND_A_DOUBLE, _TOO_LARGE, 7, 0, True])
 _held = st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True),
-                  st.floats(min_value=-1e6, max_value=1e6), st.integers(min_value=-1000, max_value=1000))
+                  st.floats(min_value=-1e6, max_value=1e6), st.integers(min_value=-1000, max_value=1000),
+                  _whole_or_too_large)
 
 
 @settings(max_examples=5000, deadline=None)
 @given(held=_held, action=st.sampled_from(['BUY', 'SELL', 'buy', 'Sell', ' BUY', '']),
        quantity=st.one_of(st.floats(allow_nan=True, allow_infinity=True),
                           st.floats(min_value=-10, max_value=1e6), st.integers(-3, 1000),
-                          st.sampled_from(['10', None])),
+                          st.sampled_from(['10', None]), _whole_or_too_large),
        pending=st.one_of(st.floats(min_value=0, max_value=1e6),
-                         st.floats(allow_nan=True, allow_infinity=True)),
+                         st.floats(allow_nan=True, allow_infinity=True), _whole_or_too_large),
        order_value=st.one_of(st.floats(min_value=0, max_value=1e9),
-                             st.floats(allow_nan=True, allow_infinity=True)))
+                             st.floats(allow_nan=True, allow_infinity=True), _whole_or_too_large))
 def test_aggregate_exposure_is_the_inline_code_it_replaced(held, action, quantity, pending, order_value):
     """Value, exception type, and whether the working-order book is read."""
     then_reads, now_reads = [], []
@@ -529,13 +767,40 @@ def _amount_inline(equity_amount, base_per_local):
     return equity_amount / base_per_local
 
 
+@pytest.mark.parametrize(('amount', 'rate', 'expected'), [
+    (2 ** 53 + 1, 1.0, 9007199254740992.0),            # one below the integer: the nearest double
+    (9007199254740995, 1.0, 9007199254740996.0),       # one above it
+    (2 ** 53 + 1, 1, 9007199254740992.0),              # an integer rate: the quotient is rounded the same way
+    (2 ** 53 + 1, True, 9007199254740992.0),
+    (10 ** 30, 1.0, 1e30),
+    (10 ** 17 + 1, 1.40, 1e17 / 1.40),
+    (2 ** 53 + 1, 0.5, 2.0 ** 54),
+    (2 ** 64 - 1, 0.9999999999999999, 2.0 ** 64 / 0.9999999999999999),
+])
+def test_an_integer_amount_is_divided_as_the_double_nearest_to_it(amount, rate, expected):
+    """The RPC accepts an integer amount; one above 2**53 is not exactly any
+    double. The quotient is what the inline division gave - and it comes back:
+    a contract clause that compared it with the INTEGER raised instead, at a
+    rate of exactly 1, i.e. for every instrument in the account's currency."""
+    assert local_amount(amount, rate) == expected == _amount_inline(amount, rate)
+
+
 @settings(max_examples=3000, deadline=None)
 @given(amount=st.one_of(st.floats(allow_nan=True, allow_infinity=True),
                         st.floats(min_value=0, max_value=1e9), st.integers(-5, 10**7),
-                        st.sampled_from(['1420', Decimal('1420')])),
+                        st.integers(min_value=2 ** 53, max_value=2 ** 64),
+                        st.sampled_from(['1420', Decimal('1420'), Decimal('0.1'), True, 10 ** 30,
+                                         *_BEYOND_A_DOUBLE, _TOO_LARGE])),
        rate=st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True),
                       st.floats(min_value=0.001, max_value=1000), st.integers(-2, 5),
-                      st.sampled_from(['1.4', Decimal('1.4')])))
+                      st.sampled_from(['1.4', Decimal('1.4'), Decimal('1'), 1.0, 1.0, 1, True,
+                                       0.9999999999999999, 1.0000000000000002, 0.73,
+                                       2 ** 53 + 1, _TOO_LARGE])))
+@example(amount=2 ** 53 + 1, rate=1.0)
+@example(amount=9007199254740995, rate=1.0)
+@example(amount=10 ** 30, rate=True)
+@example(amount=Decimal('0.1'), rate=1)
+@example(amount=2 ** 53 + 1, rate=Decimal('1'))
 def test_local_amount_is_the_inline_code_it_replaced(amount, rate):
     then = _outcome(lambda: _amount_inline(amount, rate))
 
@@ -605,6 +870,22 @@ def test_the_resize_contract_knows_the_other_side_of_zero(held, target, other_si
     (('SELL', 'LIMIT', 1.00, 9.90, 721, -1.0), (5.0, True), True),
     (('SELL', 'LIMIT', 1.00, 9.90, 'many', 1.0), (5.0, True), True),
     (('BUY', 'LIMIT', -9.00, None, 793, 1.0), (5.0, True), True),
+    # no claim either for a live price or a multiplier whose arithmetic is not
+    # Python's own: the function multiplies by them as they are, the clause
+    # restates the bound in doubles, and the two differ in the last place
+    (('BUY', 'MARKET', None, np.float32(10.1), 707, 1.0), (7.07, True), True),
+    (('BUY', 'MARKET', None, 10.10, 707, np.float32(1.0)), (7.07, True), True),
+    (('BUY', 'MARKET', None, Fraction(101, 10), 707, 1.0), (7.07, True), True),
+    (('BUY', 'MARKET', None, Decimal('10.10'), 707, 1.0), (7.07, True), True),
+    (('BUY', 'LIMIT', 9.00, None, 793, Fraction(1)), (0.0, True), True),
+    (('BUY', 'MARKET', None, 10.10, 707, np.int64(1)), (7.07, True), True),
+    # ... while Python's ints, of any size, and numpy's float64 (which IS a
+    # Python float) are judged like any float
+    (('BUY', 'MARKET', None, 10, 707, 1), (7.07, True), False),
+    (('BUY', 'MARKET', None, 10, 707, 1), (7070, True), True),
+    (('BUY', 'MARKET', None, np.float64(10.10), 707, np.float64(1.0)), (7.07, True), False),
+    (('SELL', 'MARKET', None, 2 ** 53 + 1, 2, 1), (2.0 ** 54, True), True),
+    (('SELL', 'MARKET', None, 2 ** 53 + 1, 2, 1), (2.0 ** 53, True), False),
 ])
 def test_the_opening_value_clause_refuses_a_value_below_what_the_order_can_cost(order, result, holds):
     action, order_type, limit, live, quantity, multiplier = order
@@ -651,6 +932,12 @@ def test_the_tier_clause_refuses_a_notional_below_the_marketable_value(order, re
     ((NAN, NAN, 10.0, None), 'BUY', (100.0, True), True),        # the last trade is a live price
     ((NAN, NAN, None, 9.5), 'BUY', (95.0, True), True),          # so is the close
     ((0.0, -1.0, 'x', INF), 'BUY', (5.0, True), False),
+    # A field that cannot be coerced at all is not a price - and not an error
+    # in the clause: with anchor='last' the function never looked at the side.
+    ((10 ** 400, 10 ** 400, 10.0, None), 'BUY', (100.0, True), True),
+    ((_Uncoercible(), _Uncoercible(), None, 9.5), 'SELL', (95.0, True), True),
+    ((10 ** 400, 10 ** 400, None, None), 'BUY', (5.0, True), False),
+    ((None, _Uncoercible(), 'x', -(10 ** 400)), 'BUY', (5.0, True), False),
 ])
 def test_the_tier_clause_refuses_a_notional_with_no_live_price_behind_it(quote, action, result, holds):
     bid, ask, last, close = quote
@@ -700,6 +987,18 @@ def test_what_counts_as_a_price(price, usable):
     ((100, 'BUY', 30, 0.0, -300.0), -900.0, True),
     ((100, 'BUY', 30, INF, 300.0), 0.0, True),
     ((100, 'BUY', '30', 0.0, 300.0), 0.0, True),
+    # no claim for a number whose arithmetic is not Python's own
+    ((np.float32(1.4), 'BUY', 100, 0.0, 1414.0), 5.0, True),
+    ((0, 'BUY', Fraction(100), 0.0, 1414.0), 5.0, True),
+    ((0, 'BUY', 100, np.int64(7), 1414.0), 5.0, True),
+    ((0, 'BUY', 100, 0.0, Fraction(1414)), 5.0, True),
+    ((Decimal('0'), 'BUY', 100, 0.0, 1414.0), 5.0, True),
+    ((0, 'BUY', 10 ** 400, 0, 1414), 5.0, True),                 # nor for one too large to be a double
+    # ... while Python's ints, of any size, and numpy's float64 are judged
+    ((0, 'BUY', 100, 0, 1414), 5.0, False),
+    ((0, 'BUY', 2 ** 53 + 1, 0, 2 ** 53 + 1), 5.0, False),
+    ((0, 'BUY', 2 ** 53 + 1, 0, 2 ** 53 + 1), 2.0 ** 53, True),
+    ((np.float64(0.0), 'BUY', 100, 0.0, 1414.0), 5.0, False),
 ])
 def test_the_exposure_clause_refuses_an_add_judged_on_less_than_itself(order, result, holds):
     assert gate_valuation._never_below_the_order_itself(*order, result) is holds
@@ -715,9 +1014,39 @@ def test_the_exposure_clause_refuses_an_add_judged_on_less_than_itself(order, re
     (1420.0, 1.0, 1419.0, False),
     (0.0, 1.40, 5.0, False),                     # nothing converts to something
     (0.0, 1.40, 0.0, True),
+    # an integer amount is judged as the double the division used ...
+    (1420, 1.40, 1014.2857142857144, True),
+    (1420, 1.40, 1988.0, False),
+    (1420, 2, 710.0, True), (1420, 2, 2840.0, False),
+    (True, 1.0, 1.0, True), (True, 1.0, 2.0, False),
+    # ... so the nearest double to an integer no double represents is right,
+    # at a rate of exactly 1 too (2**53 + 1 is not 2**53: the integer
+    # comparison called this "fewer" and raised on the order path)
+    (2 ** 53 + 1, 1.0, 9007199254740992.0, True),
+    (9007199254740995, 1.0, 9007199254740996.0, True),
+    (2 ** 53 + 1, 1, 9007199254740992.0, True),
+    (10 ** 30, True, 1e30, True),
+    # ... and a wrong result for such an amount is still refused
+    (2 ** 53 + 1, 1.0, 9007199254740994.0, False),
+    (2 ** 53 + 1, 1.0, 9007199254740990.0, False),
+    (2 ** 53 + 1, 2.0, 2.0 ** 54, False),            # multiplied
+    (2 ** 53 + 1, 2.0, 2.0 ** 52, True),
+    (2 ** 53 + 1, 0.5, 2.0 ** 52, False),            # multiplied
+    (2 ** 53 + 1, 0.5, 2.0 ** 54, True),
     # no claim
     (1420.0, None, None, True), (1420.0, 1.40, None, True), (-5.0, 1.40, 99.0, True),
     (NAN, 1.40, 99.0, True), (1420.0, INF, 99.0, True), ('1420', 1.40, 99.0, True),
+    # ... nor for arithmetic that is not Python's floats: a Decimal divides and
+    # rounds by its own rules (Decimal('0.1') / 1 is below the double 0.1)
+    (Decimal('0.1'), 1, Decimal('0.1'), True),
+    (Decimal('1420'), 2, Decimal('2840'), True),
+    (2 ** 53 + 1, Decimal('1'), Decimal(2 ** 53 + 1), True),
+    (1420.0, Fraction(7, 5), 99.0, True),
+    (np.float32(1420.0), 1.40, 99.0, True),
+    (1420.0, np.float32(1.4), 99.0, True),
+    (np.float64(1420.0), 1.40, 1988.0, False),       # a numpy float64 IS a Python float
+    # ... nor for an integer too large to be a double at all
+    (10 ** 400, 1, 5.0, True), (1420, 10 ** 400, 5.0, True),
 ])
 def test_the_conversion_clause_refuses_an_amount_converted_the_wrong_way(amount, rate, result, holds):
     assert base_amount._converted_in_the_right_direction(amount, rate, result) is holds
@@ -737,7 +1066,221 @@ def test_the_contracts_hold_on_generated_inputs(function):
         case()
 
 
+# ===========================================================================
+# No postcondition fires on a value a function returns, whatever it is given
+# ===========================================================================
+#
+# ``deal.cases`` and CrossHair both draw from the type hints, and the hints
+# say ``float``. Callers hand in more than floats: the RPC carries a whole
+# number as an integer of any size, ib_async delivers Decimals, a frame
+# delivers numpy scalars. A postcondition that is false for one of those is
+# not a caught bug - it is a NEW exception on the order path, where the inline
+# code returned a number. The first version of this kernel had four such
+# clauses (found in review, and by the differential tests, 2026-12-10).
+#
+# So: for arguments of every kind, a function either returns - and then no
+# postcondition objects - or the arithmetic itself refuses the argument with
+# the exception it always raised. It never ends in a contract error.
+
+_any_kind_of_number = st.one_of(
+    st.floats(allow_nan=True, allow_infinity=True, allow_subnormal=True),
+    st.floats(min_value=-1e6, max_value=1e6),
+    st.integers(min_value=-1000, max_value=1000),
+    st.integers(min_value=-2 ** 70, max_value=2 ** 70),
+    st.sampled_from([
+        0, 0.0, -0.0, 1, 1.0, True, False, 5e-324, 1e-170, -1e-170, 1e308, 0.9999999999999999,
+        *_BEYOND_A_DOUBLE, 9007199254740996.0, 10 ** 30, 1e30, _TOO_LARGE, -_TOO_LARGE,
+        Decimal('10.5'), Decimal('0.1'), Decimal(2 ** 53 + 1), Decimal('NaN'), Decimal('-3'),
+        Fraction(1, 3), Fraction(2 ** 53 + 1), Fraction(-7, 2),
+        np.float64(10.1), np.float64(2.0 ** 53), np.float32(1.4), np.int64(7),
+        None, '10', 'ten',
+    ]),
+)
+# Two numbers that are nearly the same, in different clothes: where a
+# comparison and a subtraction can disagree.
+_a_number_and_its_neighbour = _any_kind_of_number.flatmap(lambda x: st.tuples(st.just(x), st.one_of(
+    st.just(x), st.sampled_from([0, 0.0, -0.0]), _any_kind_of_number,
+    st.sampled_from([-1, 1, -3, 2048.0, 0.5, -0.25]).map(lambda d: _or(lambda: x + d, x)),
+    st.sampled_from([-1.0, 0.5, 2.0, 3]).map(lambda f: _or(lambda: x * f, x)),
+    st.sampled_from([float, int]).map(lambda kind: _or(lambda: kind(x), x)),
+)))
+
+
+def _or(compute, otherwise):
+    try:
+        return compute()
+    except Exception:
+        return otherwise
+
+
+def _postcondition_that_fired(call):
+    """The message of the contract error ``call`` ended in, or None."""
+    try:
+        call()
+    except deal.PostContractError as ex:
+        return str(ex).split(' (where')[0]
+    except Exception:
+        return None             # the arithmetic refused the argument, as it did inline
+    return None
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=4000, deadline=None)
+@given(pair=st.one_of(st.tuples(_any_kind_of_number, _any_kind_of_number), _a_number_and_its_neighbour))
+@example(pair=(9007199254740996.0, 9007199254740995))
+@example(pair=(10 ** 30, 8702.0))
+@example(pair=(-9007199254740993, -9007199254740992.0))
+@example(pair=(1e-170, -1e-170))
+def test_no_postcondition_of_resize_plan_fires_on_what_it_returns(pair):
+    assert _postcondition_that_fired(lambda: resize_plan(*pair)) is None
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=4000, deadline=None)
+@given(amount=_any_kind_of_number,
+       rate=st.one_of(_any_kind_of_number, st.sampled_from([None, 1.0, 1, True, 1.4, 0.73])))
+@example(amount=2 ** 53 + 1, rate=1.0)
+@example(amount=10 ** 30, rate=True)
+@example(amount=Decimal('0.1'), rate=1)
+@example(amount=2 ** 53 + 1, rate=Decimal('1'))
+def test_no_postcondition_of_local_amount_fires_on_what_it_returns(amount, rate):
+    assert _postcondition_that_fired(lambda: local_amount(amount, rate)) is None
+    assert _postcondition_that_fired(lambda: shares_for_base_amount(amount, 10.10, rate, 1.0)) is None
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=4000, deadline=None)
+@given(action=st.sampled_from(['BUY', 'SELL', 'buy', '']),
+       order_type=st.sampled_from(['MARKET', 'LIMIT', 'LMT', '']),
+       limit=st.one_of(st.none(), _any_kind_of_number), live=st.one_of(st.none(), _any_kind_of_number),
+       quantity=_any_kind_of_number,
+       multiplier=st.one_of(st.sampled_from([1.0, 100.0, 100, 0.01]), _any_kind_of_number))
+@example(action='BUY', order_type='MARKET', limit=None, live=np.float32(1.4), quantity=3.0, multiplier=0.01)
+@example(action='BUY', order_type='LMT', limit=None, live=6312.0, quantity=-314.89,
+         multiplier=np.float32(1.4))
+def test_no_postcondition_of_opening_valuation_fires_on_what_it_returns(
+        action, order_type, limit, live, quantity, multiplier):
+    assert _postcondition_that_fired(lambda: opening_valuation(
+        action, order_type, limit, live, quantity, multiplier)) is None
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=4000, deadline=None)
+@given(bid=st.one_of(st.none(), _any_kind_of_number), ask=st.one_of(st.none(), _any_kind_of_number),
+       last=st.one_of(st.none(), _any_kind_of_number), close=st.one_of(st.none(), _any_kind_of_number),
+       action=st.sampled_from(['BUY', 'SELL', ' buy ', 'HOLD']),
+       order_type=st.sampled_from(['MARKET', 'LIMIT', 'LMT', 'MKT', ' market ']),
+       limit=st.one_of(st.none(), _any_kind_of_number), quantity=_any_kind_of_number,
+       multiplier=st.one_of(st.sampled_from([1.0, 100.0, 100, 0.01]), _any_kind_of_number),
+       anchor=st.sampled_from(['marketable', 'last', 'x']), pushes=st.booleans())
+@example(bid=9.90, ask=_TOO_LARGE, last=10.00, close=9.50, action='BUY', order_type='LIMIT',
+         limit=99.0, quantity=10, multiplier=1.0, anchor='last', pushes=False)
+def test_no_postcondition_of_tier_valuation_fires_on_what_it_returns(
+        bid, ask, last, close, action, order_type, limit, quantity, multiplier, anchor, pushes):
+    assert _postcondition_that_fired(lambda: tier_valuation(
+        bid, ask, last, close, action, order_type, limit, quantity, multiplier,
+        anchor=anchor, limit_pushes_up=pushes)) is None
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=4000, deadline=None)
+@given(held=st.one_of(st.none(), _any_kind_of_number), action=st.sampled_from(['BUY', 'SELL', 'buy', '']),
+       quantity=_any_kind_of_number, pending=st.one_of(st.just(0.0), _any_kind_of_number),
+       order_value=_any_kind_of_number)
+@example(held=np.float32(1.4), action='BUY', quantity=10000000000000000000002, pending=0.0,
+         order_value=1341068619663964900806)
+@example(held=1e-170, action='BUY', quantity=100000000000000003, pending=0, order_value=Fraction(1, 3))
+@example(held=6258.0, action='buy', quantity=9223372036854775806, pending=np.int64(7),
+         order_value=3.744192290867815e-29)
+def test_no_postcondition_of_aggregate_exposure_fires_on_what_it_returns(
+        held, action, quantity, pending, order_value):
+    assert _postcondition_that_fired(lambda: aggregate_exposure(
+        held, action, quantity, pending, order_value)) is None
+
+
+# ===========================================================================
+# What production composes in two steps is shares_for_base_amount
+# ===========================================================================
+#
+# Nothing in production calls ``shares_for_base_amount``: the direct path
+# reaches the same composition in two places (``local_amount`` in
+# ``Trader._place_order_simple``, the share count in ``TradeExecutioner.
+# helper_create_order``). This is the check that the function says what the
+# path does - through the real RPC handler, intent journal, gates and
+# chokepoint, in a CAD account with a rate, a multiplier and a spread.
+
+_AMOUNT_INSTRUMENTS = {'stock': (stock, 1.0, True), 'option': (option, 100.0, True),
+                       'base': (base_stock, 1.0, False)}
+
+
+def _placed_for_an_amount(name, action, amount, rate, bid, ask):
+    instrument, _, _ = _AMOUNT_INSTRUMENTS[name]
+    with tempfile.TemporaryDirectory(prefix='mmr-kernel-amount-') as directory:
+        contract = instrument()
+        book = {contract.conId: quote(contract, bid=bid, ask=ask, last=(bid + ask) / 2, close=bid)}
+        trader = money_trader(pathlib.Path(directory), net_liquidation=1e15, quotes=book,
+                              rates={} if rate is None else {'USD': rate})
+        try:
+            result = asyncio.run(direct_order(trader, contract, action, None, amount=amount))
+            return result, [(t.order.action, float(t.order.totalQuantity)) for t in trader.placed]
+        finally:
+            close_trader(trader)
+
+
+def _what_the_function_says(name, action, amount, rate, bid, ask):
+    """The shares, or the refusal text."""
+    _, multiplier, foreign = _AMOUNT_INSTRUMENTS[name]
+    try:
+        return shares_for_base_amount(amount, ask if action == 'BUY' else bid,
+                                      rate if foreign else 1.0, multiplier)
+    except ValueError as ex:
+        return str(ex)
+
+
+@pytest.mark.parametrize(('name', 'action', 'amount', 'rate', 'shares'), [
+    ('stock', 'BUY', 1420.0, 1.40, 100),            # 1,014.29 USD / 10.10
+    ('stock', 'SELL', 1420.0, 1.40, 102),           # 1,014.29 USD /  9.90
+    ('option', 'BUY', 2900.0, 1.40, 2),             # 2,071.43 USD / 1,010 (the option's ask here is 10.10)
+    ('base', 'BUY', 1420.0, 1.40, 140),             # no conversion: 1,420 CAD / 10.10
+    ('stock', 'BUY', 1420, 0.5, 281),               # an integer amount; a currency worth half a base unit
+    ('stock', 'BUY', 14.13, 1.40, 'does not cover one whole share'),
+    ('stock', 'BUY', 1420.0, None, NO_RATE),
+])
+def test_what_the_direct_path_places_for_an_amount_is_what_shares_for_base_amount_says(
+        name, action, amount, rate, shares):
+    said = _what_the_function_says(name, action, amount, rate, 9.90, 10.10)
+    result, orders = _placed_for_an_amount(name, action, amount, rate, 9.90, 10.10)
+    if isinstance(shares, int):
+        assert said == shares
+        assert result.is_success(), result.error
+        assert orders == [(action, float(shares))]
+    else:
+        assert shares in said and shares in result.error
+        assert not result.is_success() and orders == []
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(name=st.sampled_from(sorted(_AMOUNT_INSTRUMENTS)), action=st.sampled_from(['BUY', 'SELL']),
+       amount=st.one_of(st.integers(min_value=1, max_value=50_000_000).map(lambda cents: cents / 100),
+                        st.integers(min_value=1, max_value=500_000)),
+       rate=st.one_of(st.none(), st.integers(min_value=200, max_value=500_000).map(lambda n: n / 10_000)),
+       bid=st.integers(min_value=5, max_value=500_000).map(lambda cents: cents / 100),
+       spread=st.integers(min_value=1, max_value=200).map(lambda cents: cents / 100))
+def test_for_any_amount_the_direct_path_places_what_shares_for_base_amount_says(
+        name, action, amount, rate, bid, spread):
+    ask = round(bid + spread, 2)
+    said = _what_the_function_says(name, action, amount, rate, bid, ask)
+    result, orders = _placed_for_an_amount(name, action, amount, rate, bid, ask)
+    if isinstance(said, int):
+        assert result.is_success(), result.error
+        assert orders == [(action, float(said))]
+    else:
+        assert not result.is_success() and orders == []
+        assert said in result.error
+
+
 def test_the_modules_export_what_the_order_path_imports():
     assert gate_valuation.opening_valuation is opening_valuation
     assert gate_valuation.tier_valuation is tier_valuation
+    assert gate_valuation.tier_live_price is tier_live_price
     assert gate_valuation.aggregate_exposure is aggregate_exposure

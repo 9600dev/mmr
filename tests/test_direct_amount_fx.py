@@ -192,6 +192,71 @@ async def test_an_order_with_a_quantity_does_not_need_a_rate_for_an_amount_it_ig
 
 
 # ---------------------------------------------------------------------------
+# An amount sent as an integer
+# ---------------------------------------------------------------------------
+#
+# The RPC accepts an integer amount. Dividing it by the rate turns it into a
+# double, and an integer above 2**53 is not exactly any double: 2**53 + 1
+# divided by a rate of exactly 1 (every instrument in the account's own
+# currency) is 2**53. That is absurd money and it must stay what it always
+# was, an ordinary oversized order - the reduction in it goes out, the opening
+# half meets the cap. When the conversion was first extracted, a contract
+# clause compared the quotient with the INTEGER, called the missing one
+# "converted in the wrong direction", and raised out of the order path:
+# nothing placed, not even the exit (found in review, 2026-12-10).
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'amount', 'shares'), [
+    pytest.param(stock, 1420, 100, id='usd-stock'),                       # as 1420.0
+    pytest.param(base_stock, 1420, 100, id='base-currency-stock'),
+    pytest.param(option, 2900, 4, id='usd-option-x100'),
+    pytest.param(stock, True, None, id='true-is-one-dollar-and-buys-nothing'),
+])
+async def test_an_amount_sent_as_an_integer_is_sized_like_the_same_number_as_a_float(
+        desk, instrument, amount, shares):
+    trader = desk()
+    result = await direct_order(trader, instrument(), 'BUY', None, amount=amount)
+    if shares is None:
+        assert not result.is_success() and 'does not cover one whole share' in result.error
+        assert trader.placed == []
+    else:
+        assert result.is_success(), result.error
+        assert placed(trader) == [('BUY', float(shares), 'MKT', None)]
+
+
+BEYOND_A_DOUBLE = [2 ** 53 + 1, 9007199254740995, 10 ** 17 + 1, 2 ** 63 - 1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval', [False, True])
+@pytest.mark.parametrize('amount', BEYOND_A_DOUBLE)
+async def test_an_integer_amount_no_double_represents_is_still_an_ordinary_oversized_order(
+        desk, approval, amount):
+    """Long 500 of a stock in the account's own currency (rate exactly 1),
+    SELL for an amount of quadrillions: the 500 are sold; the short the rest
+    would open is refused - by the cap, or by the approval policy."""
+    assert float(amount) != amount                              # no double is this number
+    trader = desk(approval=approval, positions=[(base_stock(), 500)], net_liquidation=100_000.0)
+    result = await direct_order(trader, base_stock(), 'SELL', None, amount=amount)
+    assert sent(trader) == [('SELL', 500.0)]
+    outcome = result.execution_outcome
+    assert outcome['reduction']['status'] == 'SUBMITTED' and outcome['reduction']['quantity'] == 500.0
+    assert outcome['opening']['status'] == 'REJECTED'
+    assert ('position concentration too high' in outcome['opening']['error']
+            or 'approved proposal' in outcome['opening']['error'])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('amount', BEYOND_A_DOUBLE)
+async def test_an_integer_amount_no_double_represents_opens_nothing_and_says_why(desk, amount):
+    trader = desk(net_liquidation=100_000.0)
+    result = await direct_order(trader, base_stock(), 'BUY', None, amount=amount)
+    assert not result.is_success()
+    assert 'position concentration too high' in result.error
+    assert trader.placed == []
+
+
+# ---------------------------------------------------------------------------
 # For all amounts, prices, multipliers and rates
 # ---------------------------------------------------------------------------
 

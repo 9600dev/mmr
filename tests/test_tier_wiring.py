@@ -22,17 +22,22 @@ The last test is BUG-28: a NaN or infinite threshold switches the tier off.
 """
 
 import asyncio
+import logging
 import math
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async import Stock
 
 from gate_money_fixtures import (
     NAN, ORDER_PATHS, account_rows, base_stock, close_trader, dark, money_trader, option,
     orphan_stock, quote, sent, stock, submissions,
 )
+from trader.trading.executioner import TradeExecutioner
+from trader.trading.order_math import order_notional
 from trader.trading.trading_runtime import Trader
 
 KEY = 'server-secret'
@@ -116,6 +121,301 @@ async def test_the_tier_falls_back_to_the_last_trade_and_then_the_close(desk, li
     trader = desk(quotes={100: quote(stock(), **live)})
     assert await trader._tier_notional(stock(), action, 10, 'MARKET', None) == (
         pytest.approx(expected, rel=1e-12), True)
+
+
+# ---------------------------------------------------------------------------
+# What the tier reads from the snapshot, and what it does when it cannot
+# ---------------------------------------------------------------------------
+#
+# Three things about the read are behaviour, and the first extraction of this
+# valuation into a pure function changed two of them without a test noticing
+# (found in review, 2026-12-10):
+#
+#   * only the side the order trades against is read. A snapshot object that
+#     lacks the OTHER side is still a quote for this order;
+#   * the walk is lazy: the first field that is a price ends it, and a field
+#     after it is never looked at;
+#   * anything that goes wrong on the way - the request fails, the side the
+#     order trades against is not there, a field cannot be read as a number at
+#     all - is "no live price": one warning, (0.0, False), an open refused.
+#     It is never an exception out of the tier.
+
+class _NotANumber:
+    """A field whose float() raises something that is neither TypeError nor
+    ValueError - what an integer too large for a double does, by another route."""
+
+    def __float__(self):
+        raise RuntimeError('this field has no float')
+
+    def __repr__(self):
+        return '_NotANumber()'
+
+
+def _snapshot_of(**fields):
+    """A snapshot with exactly these attributes and no others."""
+    return {100: SimpleNamespace(contract=stock(), **fields)}
+
+
+NO_SNAPSHOT = 'approver tier: no snapshot price to value order'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('fields', 'action', 'expected'), [
+    (dict(ask=10.10, last=10.00, close=9.50), 'BUY', 101.0),          # no `bid` attribute at all
+    (dict(bid=9.90, last=10.00, close=9.50), 'SELL', 99.0),           # no `ask` attribute
+    (dict(ask=10.10), 'BUY', 101.0),                                  # nothing but the side it trades against
+    (dict(bid=9.90), 'SELL', 99.0),
+    (dict(ask=NAN, last=10.00), 'BUY', 100.0),                        # ... and its fallbacks still apply
+    (dict(bid=None, close=9.50), 'SELL', 95.0),
+])
+async def test_a_snapshot_without_the_side_the_order_does_not_trade_against_is_still_a_quote(
+        desk, caplog, fields, action, expected):
+    trader = desk(quotes=_snapshot_of(**fields))
+    with caplog.at_level('WARNING'):
+        assert await trader._tier_notional(stock(), action, 10, 'MARKET', None) == (
+            pytest.approx(expected, rel=1e-12), True)
+    assert NO_SNAPSHOT not in caplog.text
+    assert await trader.enforce_approver_tier(stock(), action, 10, 'MARKET', None, '') is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('fields', 'action'), [
+    (dict(bid=9.90, last=10.00, close=9.50), 'BUY'),                  # the ask is not there to be read
+    (dict(ask=10.10, last=10.00, close=9.50), 'SELL'),
+    (dict(last=10.00, close=9.50), 'BUY'),
+])
+async def test_a_snapshot_without_the_side_the_order_trades_against_is_no_live_price(
+        desk, caplog, fields, action):
+    """Not the last trade instead: an object without that side is not a quote."""
+    trader = desk(quotes=_snapshot_of(**fields))
+    with caplog.at_level('WARNING'):
+        assert await trader._tier_notional(stock(), action, 10, 'MARKET', None) == (0.0, False)
+    assert caplog.text.count(NO_SNAPSHOT) == 1
+    refusal = await trader.enforce_approver_tier(stock(), action, 10, 'LIMIT', 1.00, KEY)
+    assert refusal is not None and NOT_VALUED in refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('live', 'action'), [
+    (dict(ask=10 ** 400), 'BUY'),                                     # too large for a double
+    (dict(ask=_NotANumber()), 'BUY'),
+    (dict(bid=-(10 ** 400)), 'SELL'),
+    (dict(ask=NAN, last=10 ** 400), 'BUY'),                           # reached after an unset ask
+    (dict(ask=None, last=None, close=_NotANumber()), 'BUY'),
+])
+async def test_a_quote_field_that_cannot_be_read_as_a_number_is_no_live_price_not_an_error(
+        desk, caplog, live, action):
+    """The last trade (10.00) and the close (9.50) are prices, and are not
+    used: the walk ended on the field that could not be read."""
+    trader = desk(quotes={100: quote(stock(), **live)})
+    with caplog.at_level('WARNING'):
+        assert await trader._tier_notional(stock(), action, 10, 'MARKET', None) == (0.0, False)
+    assert caplog.text.count(NO_SNAPSHOT) == 1
+    refusal = await trader.enforce_approver_tier(stock(), action, 10, 'MARKET', None, '')
+    assert refusal is not None and NOT_VALUED in refusal
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('live', 'action', 'expected'), [
+    (dict(last=10 ** 400), 'BUY', 101.0),                             # the ask is a price: the walk ends there
+    (dict(close=_NotANumber()), 'BUY', 101.0),
+    (dict(ask=_NotANumber()), 'SELL', 99.0),                          # the other side is never read
+    (dict(ask=NAN, close=10 ** 400), 'BUY', 100.0),                   # the last trade ends it
+])
+async def test_a_field_after_the_first_usable_price_is_never_looked_at(desk, caplog, live, action, expected):
+    trader = desk(quotes={100: quote(stock(), **live)})
+    with caplog.at_level('WARNING'):
+        assert await trader._tier_notional(stock(), action, 10, 'MARKET', None) == (
+            pytest.approx(expected, rel=1e-12), True)
+    assert NO_SNAPSHOT not in caplog.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_with_the_budget_anchor_the_side_traded_against_is_not_looked_at_after_a_last_trade(
+        desk, caplog, action):
+    """``anchor='last'`` walks the last trade FIRST. The side the order trades
+    against comes after it and is never coerced - so a bid or an ask that
+    cannot be read at all is not an error for this valuation. (A contract
+    clause that re-read the quote in its own order made it one.)"""
+    budget = dict(target_currency='BASE', anchor='last', limit_pushes_up=False)
+    trader = desk(quotes={100: quote(stock(), bid=10 ** 400, ask=_NotANumber())})
+    with caplog.at_level('WARNING'):
+        assert await trader._tier_notional(stock(), action, 10, 'LIMIT', 99.0, **budget) == (
+            pytest.approx(140.0, rel=1e-12), True)             # 10 x 10.00 x 1.40
+    assert NO_SNAPSHOT not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_a_snapshot_request_that_fails_or_answers_nothing_is_no_live_price(desk, caplog):
+    trader = desk()
+    with caplog.at_level('WARNING'):
+        trader.client.get_snapshot = AsyncMock(side_effect=RuntimeError('10197: no market data'))
+        assert await trader._tier_notional(stock(), 'BUY', 10, 'LIMIT', 1.00) == (0.0, False)
+        trader.client.get_snapshot = AsyncMock(return_value=None)
+        assert await trader._tier_notional(stock(), 'SELL', 10, 'LIMIT', 1.00) == (0.0, False)
+    assert caplog.text.count(NO_SNAPSHOT) == 2
+    assert trader.client.get_snapshot.await_count == 1                # asked once, not again
+
+
+def _tier_notional_at_a46ee8a(trader, contract, action, quantity, order_type, limit_price,
+                              target_currency='USD', anchor='marketable', limit_pushes_up=True):
+    """trading_runtime.py@a46ee8a, ``Trader._tier_notional``, lines 1926-1972,
+    as it stood before any of it was extracted (``self`` is ``trader``; the
+    snapshot is requested through the same client). Frozen: it is what
+    "behaviour-preserving" is measured against."""
+    async def inline():
+        multiplier = TradeExecutioner._multiplier(contract)
+
+        act = str(action).strip().upper()
+        snapshot_price = None
+        try:
+            tick = await trader.client.get_snapshot(contract)
+            marketable = tick.ask if act == 'BUY' else tick.bid
+            last = getattr(tick, 'last', None)
+            candidates = ((last, marketable) if anchor == 'last' else (marketable, last))
+            for candidate in (*candidates, getattr(tick, 'close', None)):
+                try:
+                    price = float(candidate)
+                except (TypeError, ValueError):
+                    continue
+                if math.isfinite(price) and price > 0:
+                    snapshot_price = price
+                    break
+        except Exception as ex:
+            logging.warning(
+                'approver tier: no snapshot price to value order: %s', ex)
+
+        limit_val = None
+        if limit_pushes_up and str(order_type).strip().upper() != 'MARKET':
+            try:
+                lp = float(limit_price)
+                if math.isfinite(lp) and lp > 0:
+                    limit_val = lp
+            except (TypeError, ValueError):
+                pass
+
+        if snapshot_price is None:
+            return (0.0, False)
+        price = max(snapshot_price, limit_val) if limit_val is not None else snapshot_price
+        notional, evaluable = order_notional((price,), quantity, multiplier)
+        converted = trader.convert_notional(notional, contract.currency, target_currency) if evaluable else None
+        return (converted, True) if converted is not None else (0.0, False)
+
+    return inline()
+
+
+class _Warnings(logging.Handler):
+    """The 'no snapshot price' warnings one call logs."""
+
+    def __init__(self):
+        super().__init__(level=logging.WARNING)
+        self.lines = []
+
+    def emit(self, record):
+        if record.getMessage().startswith(NO_SNAPSHOT):
+            self.lines.append(record.getMessage())
+
+
+def _what_happened(trader, call, tick, mode):
+    """Run one valuation against one snapshot: its value or its exception
+    (type and text), how often the snapshot was asked for, and the warnings."""
+    async def snapshot(contract, *args, **kwargs):
+        if mode == 'raises':
+            raise RuntimeError('10197: no market data')
+        return None if mode == 'none' else tick
+
+    trader.client.get_snapshot = AsyncMock(side_effect=snapshot)
+    heard = _Warnings()
+    logging.getLogger().addHandler(heard)
+    try:
+        try:
+            outcome = ('value', asyncio.run(call()))
+        except Exception as ex:
+            outcome = ('raised', type(ex).__name__, str(ex))
+    finally:
+        logging.getLogger().removeHandler(heard)
+    return outcome, trader.client.get_snapshot.await_count, heard.lines
+
+
+def _same_outcome(a, b):
+    """Equal, where NaN equals NaN."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_same_outcome(x, y) for x, y in zip(a, b))
+    if isinstance(a, float) and isinstance(b, float) and math.isnan(a) and math.isnan(b):
+        return True
+    return type(a) is type(b) and a == b
+
+
+_MISSING = object()
+_field = st.one_of(
+    st.integers(min_value=1, max_value=100_000).map(lambda cents: cents / 100),
+    st.integers(min_value=1, max_value=100_000).map(lambda cents: cents / 100),
+    st.sampled_from([None, NAN, float('inf'), -float('inf'), -1.0, 0.0, -0.0, 'abc', '12.5', '',
+                     Decimal('10.25'), 7, 0, True, 2 ** 53 + 1, 10 ** 400, -(10 ** 400), 5e-324,
+                     1.7976931348623157e308]),
+    st.floats(allow_nan=True, allow_infinity=True),
+    st.just(_MISSING),
+    st.builds(_NotANumber),
+)
+_size = st.one_of(
+    st.integers(min_value=-5, max_value=10 ** 6),
+    st.floats(min_value=-1e6, max_value=1e6),
+    st.sampled_from([0, 0.0, NAN, float('inf'), 2 ** 53 + 1, 10 ** 400, '10', 'ten', None, Decimal('7')]),
+)
+_TIER_CONTRACTS = {
+    'stock': stock, 'option': option, 'option-no-multiplier': lambda: option(multiplier=''),
+    'base': base_stock, 'no-rate': orphan_stock, 'euro': euro_stock,
+}
+
+
+@pytest.fixture(scope='module')
+def tier_server(tmp_path_factory):
+    trader = money_trader(tmp_path_factory.mktemp('tier-read'), rates={'USD': 1.40, 'EUR': 1.50})
+    yield trader
+    close_trader(trader)
+
+
+@settings(max_examples=1500, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(bid=_field, ask=_field, last=_field, close=_field,
+       mode=st.sampled_from(['ok'] * 8 + ['raises', 'none']),
+       instrument=st.sampled_from(sorted(_TIER_CONTRACTS)),
+       action=st.sampled_from(['BUY', 'SELL', 'buy', ' sell ', 'Sell', 'HOLD', '', None, 5]),
+       quantity=_size,
+       order_type=st.sampled_from(['MARKET', 'LIMIT', 'MKT', 'LMT', ' market ', 'limit', '', None]),
+       limit=_field,
+       target=st.sampled_from(['USD', 'USD', 'BASE', 'EUR', 'SEK', '']),
+       anchor=st.sampled_from(['marketable', 'marketable', 'last', 'other']),
+       pushes=st.booleans())
+@example(bid=_MISSING, ask=10.10, last=10.00, close=9.50, mode='ok', instrument='stock', action='BUY',
+         quantity=10, order_type='MARKET', limit=None, target='USD', anchor='marketable', pushes=True)
+@example(bid=9.90, ask=_MISSING, last=10.00, close=9.50, mode='ok', instrument='stock', action='SELL',
+         quantity=10, order_type='LIMIT', limit=12.0, target='USD', anchor='marketable', pushes=True)
+@example(bid=9.90, ask=10 ** 400, last=10.00, close=9.50, mode='ok', instrument='stock', action='BUY',
+         quantity=10, order_type='MARKET', limit=None, target='USD', anchor='marketable', pushes=True)
+@example(bid=9.90, ask=10.10, last=_NotANumber(), close=9.50, mode='ok', instrument='option', action='BUY',
+         quantity=6, order_type='MARKET', limit=None, target='BASE', anchor='last', pushes=False)
+@example(bid=9.90, ask=10.10, last=10.00, close=9.50, mode='ok', instrument='stock', action='BUY',
+         quantity=10, order_type='LIMIT', limit=10 ** 400, target='USD', anchor='marketable', pushes=True)
+@example(bid=_MISSING, ask=_NotANumber(), last=0.01, close=_MISSING, mode='ok', instrument='base',
+         action='BUY', quantity=1, order_type='MARKET', limit=_MISSING, target='USD', anchor='last',
+         pushes=False)                                 # found by this property: a clause that re-read the ask
+def test_the_tier_notional_is_what_the_inline_code_returned_for_any_snapshot(
+        tier_server, bid, ask, last, close, mode, instrument, action, quantity, order_type, limit,
+        target, anchor, pushes):
+    """``Trader._tier_notional`` - the snapshot read, the pure valuation, the
+    currency conversion - against the method as it stood at a46ee8a, on
+    snapshots with missing attributes, fields that are not numbers and fields
+    that cannot be coerced at all: the same value or the same exception, the
+    same number of snapshot requests, the same warnings."""
+    fields = {name: value for name, value in
+              (('bid', bid), ('ask', ask), ('last', last), ('close', close)) if value is not _MISSING}
+    tick = SimpleNamespace(contract=stock(), **fields)
+    contract = _TIER_CONTRACTS[instrument]()
+    order = (contract, action, quantity, order_type, limit, target, anchor, pushes)
+    now = _what_happened(tier_server, lambda: tier_server._tier_notional(*order), tick, mode)
+    then = _what_happened(tier_server, lambda: _tier_notional_at_a46ee8a(tier_server, *order), tick, mode)
+    assert _same_outcome(now, then), f'now {now}\nthen {then}'
 
 
 @pytest.mark.asyncio
