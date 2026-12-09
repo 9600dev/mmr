@@ -64,6 +64,7 @@ from hypothesis import HealthCheck, event, example, given, settings, strategies 
 from ib_async import Order, OrderStatus, Position, Trade
 
 from gate_money_fixtures import OTHER_ACCOUNT, close_trader, money_trader, second_stock, stock
+from gate_money_fixtures import option
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.resize_plan import resize_plan
 
@@ -182,6 +183,54 @@ def test_in_whole_shares_a_resize_is_exactly_the_documented_rule(held, target):
         assert not plan.action and plan.quantity == 0.0 and plan.reason
 
 
+# A target as a caller sends it when it sends a whole number. The RPC carries
+# an integer as an integer, of any size the wire holds - far beyond 2**53,
+# where an integer stops being exactly a double.
+_WIRE_INTEGER = st.integers(min_value=-2**63, max_value=2**64 - 1)
+
+
+@st.composite
+def _position_and_integer_target(draw):
+    held = draw(_position)
+    target = draw(st.one_of(
+        st.floats(min_value=0.0, max_value=1.0).map(lambda f: int(held * f)),      # inside, or flat
+        st.just(int(held)),                                                          # at it, or just inside
+        st.floats(min_value=-4.0, max_value=4.0).map(lambda f: int(held * f)),     # beyond, through zero
+        _WIRE_INTEGER,
+        st.sampled_from([0, 2**53 + 1, -(2**53 + 1), 10**17 + 1, 2**63 - 1, -2**63, 2**64 - 1]),
+    ))
+    return held, target
+
+
+@settings(max_examples=2000, deadline=None)
+@given(case=_position_and_integer_target())
+@example(case=(100.0, 60))
+@example(case=(100.0, -50))
+@example(case=(-100.0, 0))
+@example(case=(100.0, 2**53 + 1))
+@example(case=(-100.0, -(2**53 + 1)))
+@example(case=(0.0, 2**64 - 1))
+@example(case=(1e12, 10**12 - 1))
+def test_a_target_sent_as_an_integer_trades_no_more_than_the_position_either(case):
+    """PROPERTY 1 again, for a target that arrives as an INTEGER rather than a
+    float. (The position is the broker's: a number of shares no larger than
+    the generator above draws. A position of 2**53 shares or more, beside an
+    integer target that no double represents, is the second corner stated in
+    ``trader.trading.resize_plan`` and is outside this property.)"""
+    held, target = case
+    plan = resize_plan(held, target)
+    if not plan.action and plan.quantity == 0.0:
+        event('nothing sent')
+        return
+    event('trim')
+    assert held != 0, 'a trim of a flat position is an opening'
+    assert plan.action == ('SELL' if held > 0 else 'BUY'), 'the trim is on the side that adds'
+    assert 0 < plan.quantity <= abs(held), 'the trim is larger than the position: it crosses zero'
+    after = held + _signed(plan.action, plan.quantity)
+    assert abs(after) <= abs(held), 'the position grew'
+    assert after == 0 or (after > 0) == (held > 0), 'the position changed sides'
+
+
 # ---------------------------------------------------------------------------
 # 3 + 4. The server
 # ---------------------------------------------------------------------------
@@ -236,10 +285,18 @@ def _resize_on_a_server(held, target, theirs, book):
             if theirs:
                 trader.rows.append(Position(OTHER_ACCOUNT, stock(), theirs, 10.0))
             trader.rows.append(Position(trader.ib_account, second_stock(), 777.0, 10.0))
+            # The pinned account also holds ANOTHER instrument with the same
+            # ticker - an option on the stock, 1,000 contracts - and works an
+            # order on each side of it. An instrument is its conId; told apart
+            # by name, those contracts are 1,000 more "shares" to trim.
+            trader.rows.append(Position(trader.ib_account, option(), 1000.0, 5.0))
             for number, (action, owner, instrument, status, quantity) in enumerate(book):
                 trader.placed.append(_working_order(
                     trader, stock() if instrument == 'this' else second_stock(), action, quantity,
                     trader.ib_account if owner == 'ours' else OTHER_ACCOUNT, status, 900 + number))
+            for number, action in enumerate(('SELL', 'BUY')):
+                trader.placed.append(_working_order(
+                    trader, option(), action, 50, trader.ib_account, 'Submitted', 980 + number))
             # the broker's answer to "open orders" carries whatever it carries
             trader.client.ib.reqOpenOrdersAsync.side_effect = None
             trader.client.ib.reqOpenOrdersAsync.return_value = list(trader.placed)

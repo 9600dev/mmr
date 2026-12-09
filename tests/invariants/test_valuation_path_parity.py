@@ -31,7 +31,20 @@ WHAT IS PINNED
 
       A. An order whose limit BOUNDS its cost (a BUY limit), or that carries
          no limit (a plain market order), gets the same verdict on both
-         paths. True today; it must stay true.
+         paths - whenever the quote has the side the order trades against
+         (the ask for a BUY, the bid for a SELL). True today; it must stay
+         true.
+
+         With that side UNSET and a last trade or a close still in the
+         quote, the paths do not agree today, and "the same verdict" would
+         be false: the expressive path goes on to the last trade and then
+         the close and can place the order; the direct path reads the ask /
+         the bid and nothing else, and refuses it. Nobody chose that
+         difference either, but it is in the cautious direction, so what is
+         pinned for such a quote is the harm alone: the direct path never
+         places an opening that the expressive path refuses. (What the
+         direct path answers today is pinned, as it is, in
+         tests/test_direct_path_valuation.py.)
 
       B. An order whose limit does NOT bound its cost - a SELL limit that
          opens a short, a market order with a limit riding along - gets the
@@ -67,10 +80,14 @@ USD_IN_CAD = 1.40
 
 
 def _opening_reaches_the_broker(path, *, name, action, held, quantity, kind, limit, bid, ask,
+                                unset=None,
                                 net_liquidation):
     """Send one order down one path on a fresh server; True when its OPENING
     shares were placed (for an order that crosses the position: its second
-    half; the reduction always goes first and is not the subject here)."""
+    half; the reduction always goes first and is not the subject here).
+
+    ``unset`` names fields of the quote to blank, as ``{field: value}`` with a
+    value that is not a price (NaN, None, IB's -1 and 0)."""
     instrument, _ = _INSTRUMENTS[name]
     contract = instrument()
     with tempfile.TemporaryDirectory(prefix='mmr-parity-spec-') as directory:
@@ -80,6 +97,8 @@ def _opening_reaches_the_broker(path, *, name, action, held, quantity, kind, lim
                                           last=round((bid + ask) / 2, 4), close=bid)})
         trader.check_order_margin = AsyncMock(return_value={
             'initMarginAfter': net_liquidation * 0.001, 'equityWithLoanAfter': net_liquidation})
+        for field, not_a_price in (unset or {}).items():
+            setattr(trader.quotes[contract.conId], field, not_a_price)
         try:
             if path == 'direct':
                 # `mmr buy/sell X --quantity Q [--limit L] [--market]`
@@ -161,6 +180,75 @@ def test_a_buy_limit_or_a_plain_market_order_gets_the_same_verdict_on_both_paths
         f'{"placed" if proposal else "refused"} (position it leaves: {room} of the cap)')
     # and the verdict is the right one, so the two are not agreeing on a mistake
     assert proposal == (room > 1)
+
+
+# What one field of a quote looks like when it is not a price: unset (NaN in
+# MMR's tickers, None in ib_async 3), and IB's -1 and 0 for "no quote".
+_NOT_A_PRICE = [float('nan'), None, -1.0, 0.0]
+_PLAIN_MARKET = [('BUY', 'market'), ('SELL', 'market')]
+
+
+def _sides(action):
+    """(the field the order trades against, the other one)."""
+    return ('ask', 'bid') if action == 'BUY' else ('bid', 'ask')
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(drawn=_opening_order(_PLAIN_MARKET), missing=st.sampled_from(_NOT_A_PRICE),
+       also=st.sampled_from([(), ('last',), ('close',), ('last', 'close')]))
+@example(drawn=(dict(name='stock', action='BUY', held=0, quantity=707, kind='market', limit=None,
+                     bid=9.90, ask=10.10, net_liquidation=100_000.0), 1.0003, 'flat'),
+         missing=float('nan'), also=('last', 'close'))
+def test_a_quote_without_the_side_the_order_does_not_trade_against_changes_nothing(drawn, missing, also):
+    """HALF A holds whatever else is missing from the quote: a BUY needs the
+    ask and a SELL the bid, on both paths, and neither needs the other side,
+    the last trade or the close."""
+    order, room, shape = drawn
+    _, other = _sides(order['action'])
+    direct, proposal = _both_paths(unset={field: missing for field in (other, *also)}, **order)
+    assert direct == proposal, (
+        f'{order} without {(other, *also)}: the direct path {"placed" if direct else "refused"} '
+        f'what the expressive path {"placed" if proposal else "refused"}')
+    assert proposal == (room > 1)
+
+
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(drawn=_opening_order(_PLAIN_MARKET), missing=st.sampled_from(_NOT_A_PRICE),
+       last_too=st.booleans())
+@example(drawn=(dict(name='stock', action='BUY', held=0, quantity=100, kind='market', limit=None,
+                     bid=9.90, ask=10.10, net_liquidation=100_000.0), 7.07, 'flat'),
+         missing=float('nan'), last_too=False)
+@example(drawn=(dict(name='stock', action='SELL', held=0, quantity=100, kind='market', limit=None,
+                     bid=9.90, ask=10.10, net_liquidation=100_000.0), 7.21, 'flat'),
+         missing=0.0, last_too=True)
+@example(drawn=(dict(name='option', action='BUY', held=-3, quantity=5, kind='market', limit=None,
+                     bid=4.90, ask=5.10, net_liquidation=100_000.0), 7.0, 'cross'),
+         missing=None, last_too=False)
+def test_with_the_side_it_trades_against_unset_the_direct_path_never_places_what_the_expressive_path_refuses(
+        drawn, missing, last_too):
+    """HALF A, for a quote WITHOUT the side the order trades against but with
+    a last trade (or only a close) in it. The two paths do not give the same
+    verdict here today - the expressive path values the order at the last
+    trade, then the close; the direct path does not value it at all - so what
+    is stated is the harm: an opening the expressive path refuses does not go
+    out on the direct path.
+
+    And so that "both refuse everything" does not satisfy it: where the price
+    the expressive path falls back to is not above the one the account was
+    sized at, an order that fits the cap IS placed there."""
+    order, room, shape = drawn
+    traded, _ = _sides(order['action'])
+    unset = {field: missing for field in ((traded, 'last') if last_too else (traded,))}
+    direct, proposal = _both_paths(unset=unset, **order)
+    event(f'expressive {"placed" if proposal else "refused"}, direct {"placed" if direct else "refused"}')
+    assert proposal or not direct, (
+        f'{order} without {tuple(unset)}: the direct path placed an opening that the expressive '
+        f'path refused (position it leaves at the marketable price: {room} of the cap)')
+    # The fallback is the mid-point (below the ask, above the bid) or, with the
+    # last trade unset too, the close, which this quote puts at the bid.
+    fallback_is_not_dearer = order['action'] == 'BUY' or last_too
+    if room > 1 and fallback_is_not_dearer:
+        assert proposal, f'{order} without {tuple(unset)}: refused on the expressive path although it fits'
 
 
 # ---------------------------------------------------------------------------

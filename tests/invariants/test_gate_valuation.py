@@ -42,6 +42,10 @@ WHAT IS PINNED
       5. with the tier on, no opening share whose marketable notional is
          above the threshold is placed without the key, nothing opens with no
          live price, and a reduction is never refused.
+         The notional is the one the SERVER recomputes, not a figure of the
+         client's: for an order whose limit is above the market that is the
+         value at its limit, and it is the limit that is held against the
+         threshold.
 
     Properties 4 and 5 each have a liveness half on purpose: "refuse
     everything" satisfies the safety half of both.
@@ -341,7 +345,8 @@ def test_an_order_is_placed_only_if_the_position_it_leaves_fits_the_cap(path, ca
     """PROPERTY 4. The account is sized so that the position the order leaves
     - what is held on its side, what is working on its side, and the order,
     at the price it can cost, times the multiplier, in the account's currency
-    - is ``room`` times the cap. Under 1 it must be placed; over 1, refused."""
+    - is the cap DIVIDED by ``room``. With ``room`` over 1 it fits and must be
+    placed; under 1 it is over the cap and must be refused."""
     name, action, held, quantity, working, bid, ask, rate, limit, room = case
     instrument, multiplier, foreign = _INSTRUMENTS[name]
     signed = held if action == 'BUY' else -held                 # the order ADDS to the position
@@ -410,6 +415,14 @@ def _tier_case(draw):
 @example(path='proposal', case=('option', 'BUY', 0, 6, 'limit-below', 4.9, 5.1, False, '', 0.9))
 @example(path='direct', case=('stock', 'BUY', 0, 20, 'limit-below', 9.9, 10.1, True, KEY, 2.0))
 @example(path='proposal', case=('stock', 'SELL', 100, 100, 'market', 9.9, 10.1, True, '', 0.5))
+@example(path='direct', case=('stock', 'SELL', 0, 10, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('stock', 'SELL', 0, 10, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='direct', case=('option', 'BUY', 0, 6, 'limit-above', 4.9, 5.1, False, 'WRONG', 1.1))
+@example(path='proposal', case=('option', 'BUY', 0, 6, 'limit-above', 4.9, 5.1, False, 'WRONG', 1.1))
+@example(path='direct', case=('stock', 'SELL', 10, 30, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='proposal', case=('stock', 'SELL', 10, 30, 'limit-above', 9.9, 10.1, False, '', 1.1))
+@example(path='direct', case=('stock', 'SELL', 0, 10, 'limit-above', 9.9, 10.1, False, '', 2.0))
+@example(path='proposal', case=('stock', 'BUY', -10, 30, 'limit-above', 9.9, 10.1, False, '', 2.0))
 def test_no_opening_above_the_threshold_without_the_key_and_no_exit_refused(path, case):
     """PROPERTY 5. The threshold is ``room`` times the marketable notional of
     the shares that OPEN exposure (quantity beyond what reduces the position),
@@ -421,6 +434,10 @@ def test_no_opening_above_the_threshold_without_the_key_and_no_exit_refused(path
       * above the threshold (room < 1) no share opens without the key;
       * with the key, or under the threshold with a limit that does not push
         the value up, every opening share is placed.
+      * a limit ABOVE the market is where the order can fill, and the notional
+        the server recomputes is taken there: without the key no share opens
+        when THAT is over the threshold, and every opening share is placed
+        when even that is under it.
     """
     name, action, held, quantity, kind, bid, ask, is_dark, key, room = case
     instrument, multiplier, _ = _INSTRUMENTS[name]
@@ -464,3 +481,18 @@ def test_no_opening_above_the_threshold_without_the_key_and_no_exit_refused(path
         assert opened == opening, f'{opening - opened} opening shares refused (key {key!r}, room {room})'
     else:
         event('under the threshold at the market, limit above it')
+        # No key, and a limit of 1.5 x the marketable price. That limit is
+        # where the order can fill (a sell limit fills at or above it; a buy
+        # limit above the ask is a promise to pay up to it), so the notional
+        # the SERVER recomputes is 1.5 x the marketable one: over a threshold
+        # of 1.1 x, under one of 2.0 x. Each order path hands the limit to
+        # the tier itself; with `None` in its place this branch is the only
+        # place that notices.
+        if room < 1.5:
+            assert opened == 0, (
+                f'{opened} shares opened without the key: at its limit of {limit} the order is '
+                f'{opening * limit * multiplier:.2f}, {1.5 / room:.2f}x the threshold')
+        else:
+            assert opened == opening, (
+                f'{opening - opened} opening shares refused although the order is under the '
+                f'threshold even at its limit of {limit} (room {room})')
