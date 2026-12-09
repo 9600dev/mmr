@@ -1,0 +1,331 @@
+"""SPEC: a resize only shrinks.
+
+WHY THIS FILE EXISTS
+    ``resize_position`` is an RPC, and the order it sends is minted exit-class
+    from its own arithmetic: nothing that gates an opening - the risk gate,
+    the trading filter, proposal approval, the approver tier - looks at it.
+    That is right for a trim. It is only right for a trim. If a resize could
+    ever send more than the position, or send on the side that adds, it would
+    be the one place in the system where a caller's number becomes ungated
+    exposure:
+
+        held +100, target  -50  ->  SELL 150      a 50-share short nobody gated
+        held +100, target  150  ->  SELL  50      a "grow" that sells
+        held    0, target    5  ->  BUY    5      an ungated opening
+        held +100, target   60, another account holding 1,000 of the name
+                                ->  SELL 1,040
+
+    Until 2026-12 the decision was four inline lines that one test reached (a
+    long trimmed from 100 to 60); deleting the guard left the suite green.
+
+WHAT IS PINNED
+    The harm, on two levels.
+
+    The decision (``trader.trading.resize_plan``), for ALL positions a broker
+    can report and ALL targets a caller can send - NaN, infinity, the other
+    sign, larger, equal:
+
+      1. Whatever a resize trades reduces the position: never more than is
+         held, never on the side that adds, so the position never grows and
+         never passes zero.
+      2. A target that is not a number, or a position that is not one, trades
+         nothing.
+
+    The server (``TraderServiceApi.resize_position``, real intent journal,
+    chokepoint and fake broker), for ALL of the above plus working orders and
+    another account's rows:
+
+      3. At most one order reaches the broker, in the pinned account, on the
+         reducing side, for no more than the pinned account holds - and none
+         while an order of ours already works on that side.
+      4. A target strictly inside the position IS trimmed (property 3 alone
+         is satisfied by a server that refuses everything).
+
+    Nothing here says HOW a refusal is worded, or that a trim is a market
+    order: only what may reach the broker.
+
+A KNOWN DEFECT, PINNED
+    The decision tells "other side of zero" by the sign of ``held * target``.
+    For two magnitudes below about 1.5e-162 that product underflows to zero
+    and a target through zero is planned as a trim of more than the position.
+    No broker reports such a position, so properties 1-4 quantify over
+    positions that are zero or at least a billionth of a share; the corner is
+    stated separately at the end as an expected failure.
+"""
+
+import asyncio
+import math
+import pathlib
+import tempfile
+from decimal import Decimal
+
+import pytest
+from hypothesis import HealthCheck, event, example, given, settings, strategies as st
+from ib_async import Order, OrderStatus, Position, Trade
+
+from gate_money_fixtures import OTHER_ACCOUNT, close_trader, money_trader, second_stock, stock
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.resize_plan import resize_plan
+
+NAN = float('nan')
+INF = float('inf')
+
+
+# A position as a broker can report it: flat, or at least a billionth of a
+# share (IB's finest increment is far coarser), long or short.
+_magnitude = st.one_of(
+    st.integers(min_value=1, max_value=10**9).map(float),
+    st.floats(min_value=1e-9, max_value=1e12, allow_nan=False, allow_infinity=False),
+)
+_position = st.one_of(st.just(0.0), _magnitude, _magnitude.map(lambda x: -x))
+
+# A target as a caller can send it: any float at all.
+_any_target = st.one_of(
+    st.floats(allow_nan=True, allow_infinity=True, allow_subnormal=True),
+    st.sampled_from([NAN, INF, -INF, 0.0, -0.0, 5e-324, -5e-324]),
+    _position,
+)
+
+
+@st.composite
+def _position_and_target(draw):
+    """Targets drawn around the position, so that inside, equal, beyond and
+    through zero are all common - plus anything at all."""
+    held = draw(_position)
+    target = draw(st.one_of(
+        st.floats(min_value=0.0, max_value=1.0).map(lambda f: held * f),       # inside
+        st.just(held),                                                          # equal
+        st.floats(min_value=1.0, max_value=4.0).map(lambda f: held * f),       # beyond
+        st.floats(min_value=-4.0, max_value=0.0).map(lambda f: held * f),      # through zero
+        _any_target,
+    ))
+    return held, target
+
+
+def _signed(action, quantity):
+    """The change in position an order makes."""
+    return quantity if action == 'BUY' else -quantity
+
+
+# ---------------------------------------------------------------------------
+# 1 + 2. The decision
+# ---------------------------------------------------------------------------
+
+@settings(max_examples=2000, deadline=None)
+@given(case=_position_and_target())
+@example(case=(100.0, -50.0))
+@example(case=(100.0, 150.0))
+@example(case=(-100.0, 50.0))
+@example(case=(-100.0, -150.0))
+@example(case=(100.0, -1e12))
+@example(case=(0.0, 5.0))
+@example(case=(0.0, -5.0))
+@example(case=(100.0, NAN))
+@example(case=(100.0, INF))
+@example(case=(0.25, -5e-324))
+def test_whatever_a_resize_trades_reduces_the_position(case):
+    """PROPERTY 1: no (position, target) makes a resize trade more than is
+    held or on the side that adds."""
+    held, target = case
+    plan = resize_plan(held, target)
+    if not plan.action and plan.quantity == 0.0:
+        event('nothing sent')
+        return
+    event('trim')
+    assert held != 0, 'a trim of a flat position is an opening'
+    assert plan.action == ('SELL' if held > 0 else 'BUY'), 'the trim is on the side that adds'
+    assert 0 < plan.quantity <= abs(held), 'the trim is larger than the position: it crosses zero'
+    after = held + _signed(plan.action, plan.quantity)
+    assert abs(after) <= abs(held), 'the position grew'
+    assert after == 0 or (after > 0) == (held > 0), 'the position changed sides'
+
+
+@settings(max_examples=500, deadline=None)
+@given(held=st.one_of(_position, st.sampled_from([NAN, INF, -INF])),
+       target=st.sampled_from([NAN, INF, -INF]))
+def test_a_target_that_is_not_a_number_trades_nothing(held, target):
+    """PROPERTY 2a: nothing is traded, and the caller is told why."""
+    plan = resize_plan(held, target)
+    assert plan.quantity == 0.0 and plan.action == ''
+    assert plan.reason, 'a refusal with no reason reads as "nothing to do"'
+
+
+@settings(max_examples=500, deadline=None)
+@given(held=st.sampled_from([NAN, INF, -INF]),
+       target=st.one_of(_position, st.floats(allow_nan=False, allow_infinity=False)))
+def test_a_position_that_is_not_a_number_trades_nothing(held, target):
+    """PROPERTY 2b: an unbelievable broker position is not something to trim."""
+    plan = resize_plan(held, target)
+    assert plan.quantity == 0.0 and plan.action == ''
+    assert plan.reason, 'a refusal with no reason reads as "nothing to do"'
+
+
+_shares = st.integers(min_value=-10**9, max_value=10**9)
+
+
+@settings(max_examples=2000, deadline=None)
+@given(held=_shares, target=_shares)
+def test_in_whole_shares_a_resize_is_exactly_the_documented_rule(held, target):
+    """In whole shares the arithmetic is exact, so the rule can be stated
+    without tolerance and without the production code: a target strictly
+    inside the position (zero included) is trimmed TO the target; an equal
+    target is already achieved (nothing traded, nothing refused); everything
+    else trades nothing and says why."""
+    plan = resize_plan(float(held), float(target))
+    inside = (0 <= target < held) or (held < target <= 0)
+    if target == held:
+        assert not plan.action and plan.quantity == 0.0 and not plan.reason
+    elif inside:
+        assert plan.action and not plan.reason
+        assert held + _signed(plan.action, plan.quantity) == target
+    else:
+        assert not plan.action and plan.quantity == 0.0 and plan.reason
+
+
+# ---------------------------------------------------------------------------
+# 3 + 4. The server
+# ---------------------------------------------------------------------------
+
+def _working_order(trader, contract, action, quantity, account, status, order_id):
+    order = Order(orderId=order_id, clientId=7, action=action, totalQuantity=quantity,
+                  orderType='STP', auxPrice=8.0, account=account, tif='GTC')
+    return Trade(contract, order, OrderStatus(orderId=order_id, status=status,
+                                              filled=Decimal(0), remaining=Decimal(quantity)))
+
+
+@st.composite
+def _book(draw):
+    """Up to three orders beside the position: ours or another account's, on
+    either side, on this instrument or another, working or ended."""
+    orders = draw(st.lists(st.tuples(
+        st.sampled_from(['SELL', 'BUY']),
+        st.sampled_from(['ours', 'ours', 'theirs']),
+        st.sampled_from(['this', 'this', 'other']),
+        st.sampled_from(['Submitted', 'PreSubmitted', 'PendingSubmit', 'PendingCancel',
+                         'Cancelled', 'Filled', 'Inactive', 'ApiCancelled']),
+        st.integers(min_value=1, max_value=500),
+    ), max_size=3))
+    return orders
+
+
+_server_position = st.one_of(
+    st.just(0.0),
+    st.integers(min_value=-2000, max_value=2000).map(float),
+    st.floats(min_value=-2000, max_value=2000, allow_nan=False).map(lambda x: round(x, 3)),
+)
+
+
+@st.composite
+def _server_case(draw):
+    held = draw(_server_position)
+    target = draw(st.one_of(
+        st.floats(min_value=0.0, max_value=1.0).map(lambda f: round(held * f, 3)),
+        st.floats(min_value=-3.0, max_value=3.0).map(lambda f: round(held * f, 3)),
+        st.sampled_from([NAN, INF, -INF, 0.0, 1e9, -1e9]),
+        _server_position,
+    ))
+    theirs = draw(st.sampled_from([0.0, 1000.0, -1000.0, 5_000_000.0]))
+    return held, target, theirs, draw(_book())
+
+
+def _resize_on_a_server(held, target, theirs, book):
+    with tempfile.TemporaryDirectory(prefix='mmr-resize-spec-') as directory:
+        trader = money_trader(pathlib.Path(directory), positions=[(stock(), held)],
+                              other_account_rows=False)
+        try:
+            if theirs:
+                trader.rows.append(Position(OTHER_ACCOUNT, stock(), theirs, 10.0))
+            trader.rows.append(Position(trader.ib_account, second_stock(), 777.0, 10.0))
+            for number, (action, owner, instrument, status, quantity) in enumerate(book):
+                trader.placed.append(_working_order(
+                    trader, stock() if instrument == 'this' else second_stock(), action, quantity,
+                    trader.ib_account if owner == 'ours' else OTHER_ACCOUNT, status, 900 + number))
+            # the broker's answer to "open orders" carries whatever it carries
+            trader.client.ib.reqOpenOrdersAsync.side_effect = None
+            trader.client.ib.reqOpenOrdersAsync.return_value = list(trader.placed)
+            before = len(trader.placed)
+            result = asyncio.run(TraderServiceApi(trader).resize_position(
+                stock(), target, client_intent_id='spec'))
+            new = [(t.contract.conId, t.order.account, t.order.action, float(t.order.totalQuantity))
+                   for t in trader.placed[before:]]
+            return result, new, trader.ib_account, trader.client.ib.cancelOrder.call_count
+        finally:
+            close_trader(trader)
+
+
+_ENDED = {'Cancelled', 'Filled', 'Inactive', 'ApiCancelled'}
+
+
+def _protected(held, book):
+    """Does an order of OURS already work on the side that reduces this position?"""
+    reducing = 'SELL' if held > 0 else 'BUY'
+    return any(action == reducing and owner == 'ours' and instrument == 'this' and status not in _ENDED
+               for action, owner, instrument, status, _ in book)
+
+
+@settings(max_examples=250, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(case=_server_case())
+@example(case=(100.0, -50.0, 0.0, []))
+@example(case=(100.0, 150.0, 0.0, []))
+@example(case=(100.0, 60.0, 1000.0, []))
+@example(case=(-100.0, 50.0, -1000.0, []))
+@example(case=(0.0, 60.0, 5_000_000.0, []))
+@example(case=(100.0, 60.0, 0.0, [('SELL', 'ours', 'this', 'PendingCancel', 100)]))
+def test_a_server_resize_sends_at_most_one_order_that_reduces_our_position(case):
+    """PROPERTY 3."""
+    held, target, theirs, book = case
+    result, new, account, cancels = _resize_on_a_server(held, target, theirs, book)
+    assert cancels == 0, 'a resize cancelled an order'
+    assert len(new) <= 1, f'a resize sent {len(new)} orders'
+    if not new:
+        event('nothing sent')
+        return
+    event('one order')
+    (conid, order_account, action, quantity), = new
+    assert conid == 100 and order_account == account
+    assert held != 0 and action == ('SELL' if held > 0 else 'BUY'), 'the order adds to the position'
+    assert 0 < quantity <= abs(held), (
+        f'{action} {quantity} against {held} held by the pinned account '
+        f'(another account holds {theirs})')
+    assert not _protected(held, book), 'a trim was sent beside our own working exit'
+    assert result.is_success()
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(held=st.one_of(st.integers(min_value=1, max_value=2000), st.integers(min_value=-2000, max_value=-1)),
+       keep=st.integers(min_value=0, max_value=99),
+       theirs=st.sampled_from([0.0, 1000.0, -1000.0, 5_000_000.0]),
+       book=_book())
+def test_an_unprotected_position_is_trimmed_to_a_target_inside_it(held, keep, theirs, book):
+    """PROPERTY 4: the trim that property 3 permits is actually made, and
+    lands on the target - whatever another account holds, whatever works on
+    the other side or on another instrument."""
+    target = float(int(held * keep / 100))            # toward zero: strictly inside, or flat
+    if target == held or _protected(held, book):
+        event('not a case for a trim')
+        return
+    event('trim expected')
+    result, new, account, _ = _resize_on_a_server(float(held), target, theirs, book)
+    assert result.is_success(), result.error
+    (conid, order_account, action, quantity), = new
+    assert (conid, order_account) == (100, account)
+    assert held + _signed(action, quantity) == target
+
+
+# ---------------------------------------------------------------------------
+# The known defect
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    'WP03-F1 (not in the defect register; found by CrossHair while contracting resize_plan): '
+    '"other side of zero" is the sign of held * target, which underflows to zero for two '
+    'magnitudes below ~1.5e-162, so a target through zero is planned as a trim of more than '
+    'the position. Unreachable with a broker-reported position.'))
+@pytest.mark.parametrize(('held', 'target'), [
+    (1e-170, -1e-170),
+    (-3.647716365040595e-304, 1.6465652757783702e-304),      # CrossHair's counterexample
+])
+def test_a_target_through_zero_is_not_a_trim_however_small_the_numbers(held, target):
+    plan = resize_plan(held, target)
+    assert not math.isnan(plan.quantity)
+    assert plan.quantity <= abs(held), 'a resize traded more than the position'
