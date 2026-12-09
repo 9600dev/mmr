@@ -371,6 +371,12 @@ only_mutate = [
     # inline in a module no test imported; 'never restart', 'restart without
     # limit or delay' and 'restart a cancelled runtime' passed the suite.
     "trader/trading/supervision_policy.py",
+    # WP-22: the data-farm tracker. While the gateway itself cannot reach IBKR
+    # every status flag stays green and the farm messages are the only signal
+    # (measured 2026-12-09). A tracker that forgets a broken farm, keeps a
+    # restored one, or restarts the outage clock on a repeated message either
+    # silences the one alert there is or raises it on a hiccup.
+    "trader/trading/ib_farms.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -753,4 +759,8 @@ pytest_add_cli_args_test_selection = [
     "tests/test_identity_precedence.py",
     # WP-21: the supervision policy's spec (every ending, every limit).
     "tests/invariants/test_supervision_policy.py",
+    # WP-22: the farm tracker against its model (every sequence of farm
+    # messages), and the example tests that predate it.
+    "tests/invariants/test_ib_farms_machine.py",
+    "tests/test_ib_farms.py",
 ]

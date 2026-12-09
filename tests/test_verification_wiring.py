@@ -119,6 +119,15 @@ _ORACLE_EXCLUSIONS = {
     # (trader/trading/risk_gate.py). With config_defaults/ copied, this file
     # can join the oracle and the exclusion can go.
     'tests/invariants/test_policy_keys.py',
+    # WP-22: state machines over the connection driver on the real stack (a
+    # Trader and an IBAIORx over real ib_async and an in-memory gateway). What
+    # they constrain is trading_runtime.py and ibreactive.py, neither of which
+    # is in only_mutate; every example boots a trader, so listing them would
+    # add that cost to each order_lifecycle mutant their setup happens to
+    # execute while constraining none of the mutated kernels. The farm tracker
+    # they also touch has its own machine in the oracle.
+    'tests/invariants/test_reconnect_driver_machine.py',
+    'tests/invariants/test_ticker_publication_machine.py',
 }
 
 
