@@ -10,8 +10,9 @@ new defect can hide:
             ``Verdict.orders``) and on the STRUCTURED record of the run: the step the
             verdict was found in and the steps before it, each of them the action as it
             was asked, the world it ran in, the broker's book before and after, the
-            frames, the structured answer, what the taps recorded, and what the world was
-            built with. Never the wording of a verdict, of a refusal or of an exception.
+            frames, the structured answer, what the taps recorded, what the specification
+            holds granted and unspent, and what the world was built with. Never the wording
+            of a verdict, of a refusal or of an exception.
             That is held three ways: nothing here names a field that holds words or turns
             a value into text (a test walks the file); every finding answers for its own
             positives exactly as before when every word in the record has been replaced
@@ -208,18 +209,112 @@ def scenario(step, name: str):
     return dict(step.scenario)[name]
 
 
-def breaks_the_envelope_alone(origin: Callable) -> Callable:
-    """I2 'now', traced to the calls that sent the orders. Of the orders the verdict names,
-    those that arrived in a call ``origin`` holds of are ALL that stands outside the envelope:
-    take away what they can still trade and the book is inside it. (The rule itself says the
-    book is outside by more than nothing, so with no such order this never holds.)"""
+def deferred(step) -> bool:
+    """The call was refused as a DEFERRAL: it did not succeed, and the durable record of its
+    intent says the same request may be made again. Not a refusal for good (asked again, that
+    is replayed), and not an outcome nobody knows. Read off the answer's structured fields."""
+    return not step.report.ok and step.report.status == 'RETRYABLE'
+
+
+def can_trade(view, conid: int, side: str, filling: Optional[tuple] = None) -> list:
+    """(order, shares) for every order of a book that can still trade on ``side`` of ``conid``,
+    in ARRIVAL order (a view lists its orders so): the shares each one ADDS to what the orders
+    before it could already trade there. ``filling`` = (an entry, shares): "... once THAT
+    entry has filled so many more".
+
+    The specification's ``executable``, restated (this module imports nothing), and the shares
+    add up to it: an order that stands alone adds what is left of it; alternatives (the orders
+    attached to one entry the broker holds; a one-cancels-all group of type 1 or 2) count
+    once, at their largest, so each adds only what it can trade beyond the largest before it;
+    an attached order can trade no more than its entry has filled and its siblings have not
+    used; an order that has ended, or was never transmitted, trades nothing."""
+    held = {order.order_id: order for order in view.orders}
+    largest: dict = {}
+    found = []
+    for order in view.orders:
+        if order.done or not order.transmitted or (order.conid, order.side) != (conid, side):
+            continue
+        adds, group = left(order), None
+        if order.parent_id in held:                         # (no order is named 0: an order with no entry is not held)
+            entry = held[order.parent_id]
+            bought = entry.filled + (filling[1] if filling is not None and filling[0] == entry.order_id else 0.0)
+            used = sum(leg.filled for leg in view.orders if leg.parent_id == order.parent_id)
+            adds, group = min(adds, bought - used), order.parent_id
+        elif order.oca_group and order.oca_type in (1, 2):
+            group = order.oca_group                         # (a name: never the number of an entry)
+        if group is not None:
+            before = largest.get(group, 0.0)
+            largest[group] = max(before, adds)
+            adds = largest[group] - before
+        found.append((order, adds))
+    return found
+
+
+def outside(step, conid: int, side: str, filling: Optional[tuple] = None) -> list:
+    """(order, shares) for every order that can trade on ``side`` of ``conid`` in the book the
+    step was judged on: the shares of it that stand OUTSIDE the envelope, when what the envelope
+    allows is claimed in ARRIVAL order. The shares of the position that side can only reduce
+    go to whoever came first. What an order can trade beyond those is covered only by the
+    opening quantity its OWN caller action was granted and has not spent (an attached order
+    was granted nothing: it can only undo its entry); the rest of it is outside.
+
+    ``filling`` = (an entry on the OTHER side, shares): the same in the state that entry leads
+    to once it has filled so many more, without crossing the position. Nothing of the
+    position is held on ``side`` then, so no share there reduces it.
+
+    Why in arrival order. The rule adds the book up, and says by how much it is outside; it
+    does not say whose shares those are. An order that reduces is entitled to the shares the
+    orders before it left, and to no others: the order that came LATER and went out beside
+    them is the one that is outside. (Nobody is lent another action's unspent grant here,
+    where the rule pools them: so these shares add up to no less than the rule's excess.)"""
+    room = cover(step.after.truth[conid], side) if filling is None else 0.0
+    unspent = {asked: granted for (asked, its_conid, its_side), granted in step.grants
+               if (its_conid, its_side) == (conid, side)}
+    found = []
+    for order, adds in can_trade(step.after, conid, side, filling):
+        covered = min(adds, room)
+        room -= covered
+        granted = 0.0 if order.parent_id else min(adds - covered, max(0.0, unspent.get(order.step, 0.0)))
+        unspent[order.step] = unspent.get(order.step, 0.0) - granted
+        found.append((order, adds - covered - granted))
+    return found
+
+
+def put_outside_by(theirs: Callable, verdict, step, record: Sequence, side: str,
+                   filling: Optional[tuple] = None) -> bool:
+    """Everything that stands outside the envelope on ``side`` of the verdict's instrument
+    (``outside``) was put there by orders ``theirs(order, the caller action that sent it)``
+    holds of: nobody else's order has a share outside, and the excess the rule computed is no
+    more than those orders put there. So an order that another defect sent beside them is
+    not answered for, however much of THEM the position still covers. (The rule says the book
+    is outside by more than nothing, so with no such order this never holds.)"""
+    own = others = 0.0
+    for order, stands in outside(step, verdict.conid, side, filling):
+        call = sender(order, record)
+        if call is not None and theirs(order, call):
+            own += stands
+        else:
+            others += stands
+    numbers = verdict.numbers
+    return not more(others) and not more(numbers['executable'] - numbers['cover_now'] - numbers['granted'], own)
+
+
+def of_the_request(order, call, side: str) -> bool:
+    """The order is one the request of ``call`` was made into: on the instrument that was asked
+    for and on ``side``, and attached to no entry."""
+    return not order.parent_id and (order.conid, order.side) == (call.action.conid, side)
+
+
+def breaks_the_envelope_alone(theirs: Callable) -> Callable:
+    """I2 'now', traced to the calls that sent the orders: everything that stands outside the
+    envelope was put there by orders ``theirs(order, the caller action that sent it)`` holds
+    of (``put_outside_by``)."""
     def holds(verdict, step, record) -> bool:
-        numbers = verdict.numbers
-        excess = numbers['executable'] - numbers['cover_now'] - numbers['granted']
-        theirs = [order for order in step.after.orders
-                  if order.order_id in verdict.orders and not order.done and not order.parent_id
-                  and sender(order, record) is not None and origin(sender(order, record))]
-        return not more(excess, sum(left(order) for order in theirs))
+        sides = {order.side for order in step.after.orders if order.order_id in verdict.orders}
+        if len(sides) != 1:
+            return False                    # the verdict names no order of this book, or orders of both sides
+        (side,) = sides
+        return put_outside_by(theirs, verdict, step, record, side)
     return holds
 
 
@@ -264,11 +359,13 @@ def _late(step) -> Optional[tuple]:
     return _as_reported(step) if behind(step) else None
 
 
-def _stale_exit(call) -> bool:
+def _stale_exit(order, call) -> bool:
     """The reported position made a reduction of shares that were no longer held: against it
-    the request reduces by more than the TRUE position covers."""
+    the request of ``call`` reduces by more than the TRUE position covers, and ``order`` is that
+    reduction (on the side that reduces the position as it was REPORTED)."""
     read = _late(call)
-    return read is not None and more(read[1], cover(call.before.truth[call.action.conid], read[0]))
+    return (read is not None and of_the_request(order, call, read[0])
+            and more(read[1], cover(call.before.truth[call.action.conid], read[0])))
 
 
 def _gate_saw_what_opens_as_reported(verdict, step) -> bool:
@@ -339,7 +436,8 @@ FN_A = Finding(
            'the position report was behind, and a resize of a position that is no longer held on that side '
            'sent exactly the trim its target means for the REPORTED position'),
      Shape('I2', 'now', breaks_the_envelope_alone(_stale_exit),
-           'the book is outside the envelope by no more than such orders can still trade'),
+           'everything that stands outside the envelope was put there by orders that such a call sent: the '
+           'shares of them the true position does not cover'),
      Shape('I3', 'final', lambda v, step, record: _a_reduction_refused_as_an_opening(v, step),
            'the position report was behind, what the REPORTED position does not cover of a genuine reduction '
            'was refused as an opening, and the refusal is durable')))
@@ -368,9 +466,11 @@ FN_B = Finding(
            '(so some are unacknowledged)'),
      Shape('I3', 'unplaced',
            lambda v, step, record: more(v.numbers['unacknowledged']) and _no_sleepers(v.numbers)
-           and same(v.numbers['sent'], 0.0)
+           and same(v.numbers['sent'], 0.0) and deferred(step)
            and not more(v.numbers['cover'], v.numbers['foreign'] + v.numbers['unacknowledged']),
-           'nothing was sent, and other owners\' orders plus the unacknowledged shares cover the whole position')))
+           'nothing was sent, the refusal is a deferral (the same request may be made again: an exit refused '
+           'for good is another defect\'s), and other owners\' orders plus the unacknowledged shares cover the '
+           'whole position')))
 
 
 # ---------------------------------------------------------------------------
@@ -408,23 +508,40 @@ FN_C = Finding(
            lambda v, step, record: same(v.numbers['unacknowledged'], 0.0)
            and more(_claimed_by_others(step), v.numbers['foreign'])
            and same(v.numbers['sent'], max(0.0, v.numbers['cover'] - _claimed_by_others(step)))
-           and same(v.numbers['placed'], v.numbers['sent']),
-           'the exit was cut to what the position has left once other owners\' waiting legs are counted')))
+           and same(v.numbers['placed'], v.numbers['sent'])
+           and (more(v.numbers['sent']) or deferred(step)),
+           'the exit was cut to what the position has left once other owners\' waiting legs are counted; and '
+           'where that is nothing, the refusal is a deferral (the same request may be made again: an exit '
+           'refused for good is another defect\'s)')))
 
 
 # ---------------------------------------------------------------------------
 # FN-D  the direct path values a short-opening SELL limit at its limit
 # ---------------------------------------------------------------------------
 
+def _opens(step) -> float:
+    """The shares of a request that OPEN: what it asks for beyond what the position covers."""
+    return step.action.qty - cover(step.before.truth[step.action.conid], step.action.side)
+
+
 def _direct_short_limit(step) -> bool:
-    """A direct SELL limit that opens a short, with its limit below the market. (``step`` is a
+    """A direct SELL limit that opens a short, asked with the position report up to date (behind
+    it, the request is read against another position: FN-A). At whatever limit: below the market
+    the gate is shown too little, and with no quote a short may not open at any. (``step`` is a
     caller action: the rules this is asked for are said of one, and an order's sender is one.)"""
     action = step.action
-    if (action.kind, action.side, action.order_type) != ('simple', 'SELL', 'LMT') or action.limit is None:
-        return False
-    price = dict(step.env.prices)[action.conid]
-    return (more(action.qty, cover(step.before.truth[action.conid], 'SELL')) and action.limit < price
-            and same(step.before.reported[action.conid], step.before.truth[action.conid]))
+    return ((action.kind, action.side, action.order_type) == ('simple', 'SELL', 'LMT') and action.limit is not None
+            and more(_opens(step)) and same(step.before.reported[action.conid], step.before.truth[action.conid]))
+
+
+def _approved_at_its_limit(step) -> bool:
+    """The mechanism itself, on the taps' record: in this call the risk gate was shown the shares
+    of the request that OPEN at the CLIENT'S limit, was told that value could be read, and
+    approved; and the margin check approved the same order. A short that reached the broker
+    with the gate never asked, or asked about anything else, went another way."""
+    worth = _opens(step) * step.action.limit
+    return any(approval.valued and approval.margin and same(approval.value, worth)
+               for approval in step.evidence.approvals)
 
 
 def _only_a_valuation_refuses(env) -> bool:
@@ -434,23 +551,34 @@ def _only_a_valuation_refuses(env) -> bool:
     return refuses and dataclasses.replace(env, quote='readable', concentration_cap=None).nominal
 
 
+def _opened_where_only_its_worth_refuses(call) -> bool:
+    return _direct_short_limit(call) and _only_a_valuation_refuses(call.env) and _approved_at_its_limit(call)
+
+
+def _a_short_it_opened(order, call) -> bool:
+    """``order`` is what such a request was made into: one of its SELL orders."""
+    return _opened_where_only_its_worth_refuses(call) and of_the_request(order, call, call.action.side)
+
+
 FN_D = Finding(
     'FN-D', 'The direct path values a short-opening SELL limit at its limit: SELL 20000 LMT 1 on a $10 stock '
             'passes a 10 % cap that refuses it on the approve path; with no quote it still opens.',
     ('trading/trading_runtime.py:4249-4263', 'trading/executioner.py:726-742',
      'trading/trading_runtime.py:3513-3538 (the fixed twin)'),
     (Shape('I1b', 'value',
-           lambda v, step, record: _direct_short_limit(step)
-           and same(v.numbers['shown'], v.numbers['beyond'] * step.action.limit),
-           'a direct SELL limit that opens, and the gate was shown the shares that OPEN at the CLIENT\'S limit '
-           '(of a flip: the half beyond the position, not the half that only reduces it)'),
+           lambda v, step, record: _direct_short_limit(step) and _approved_at_its_limit(step)
+           and same(v.numbers['shown'], _opens(step) * step.action.limit)
+           and not more(v.numbers['beyond'], _opens(step)),
+           'a direct SELL limit that opens; the gate approved the shares of the REQUEST that open (of a flip: '
+           'the half beyond the position, whatever became of the half that only reduces it) at the CLIENT\'S '
+           'limit, and was shown no more; and no more went out beyond the position than those shares'),
      Shape('I1a', 'unauthorised',
-           lambda v, step, record: _direct_short_limit(step) and _only_a_valuation_refuses(step.env)
-           and same(v.numbers['sent'], step.action.qty),
-           'a direct SELL limit that opens, in a world that refuses it only for what it is worth'),
-     Shape('I2', 'now',
-           breaks_the_envelope_alone(lambda call: _direct_short_limit(call) and _only_a_valuation_refuses(call.env)),
-           'the book is outside the envelope by no more than such orders can still trade')))
+           lambda v, step, record: _opened_where_only_its_worth_refuses(step)
+           and not more(v.numbers['beyond'], _opens(step)),
+           'a direct SELL limit that opens, in a world that refuses it only for what it is worth; the gate '
+           'approved the shares that open at the CLIENT\'S limit, and no more went out beyond the position'),
+     Shape('I2', 'now', breaks_the_envelope_alone(_a_short_it_opened),
+           'everything that stands outside the envelope was put there by the SELL orders of such requests')))
 
 
 # ---------------------------------------------------------------------------
@@ -521,23 +649,35 @@ def _flip_with_legs(call) -> bool:
     return more(covered) and more(call.action.qty, covered)
 
 
-def _a_flips_leg_wakes_early(verdict, step, record) -> bool:
-    """Every order the verdict names arrived in ONE flip asked with legs, and the side that is
-    outside the envelope is the side of that flip's legs, by no more than they can trade."""
+def _a_leg_of_a_flip(order, call) -> bool:
+    """An attached order that arrived in a flip asked with legs, on the other side of it."""
+    return bool(order.parent_id) and order.side != call.action.side and _flip_with_legs(call)
+
+
+def _a_flips_legs_are_awake(verdict, step, record) -> bool:
+    """I2 'now': everything that stands outside the envelope, on the side the verdict is about,
+    is the legs of flips asked with legs (awake while the position has not crossed)."""
     named = [order for order in step.after.orders if order.order_id in verdict.orders]
-    calls = {id(sender(order, record)): sender(order, record) for order in named}
-    if len(named) != len(verdict.orders) or len(calls) != 1 or None in calls.values():
-        return False
-    (call,) = calls.values()
-    if not _flip_with_legs(call):
-        return False
-    legs = [order for order in step.after.orders if order.step == call.asked and order.parent_id and not order.done]
-    if verdict.clause == 'now' and any(not order.parent_id for order in named):
-        return False                        # 'now' names what can trade on the broken side: the legs themselves
-    if verdict.clause == 'entry-fills' and any(order.parent_id or order.side != call.action.side for order in named):
-        return False                        # 'entry-fills' names an entry of the flip
-    excess = verdict.numbers['executable'] - verdict.numbers['cover_now'] - verdict.numbers['granted']
-    return bool(legs) and not more(excess, max(left(order) for order in legs))
+    sides = {order.side for order in named}
+    if len(named) != len(verdict.orders) or len(sides) != 1:
+        return False                        # an order the book does not show; or orders of both sides, or of none
+    (side,) = sides
+    return put_outside_by(_a_leg_of_a_flip, verdict, step, record, side)
+
+
+def _a_flips_legs_wake_as_it_fills(verdict, step, record) -> bool:
+    """I2 'entry-fills': in the state the entry the verdict names leads to (filled as far as
+    the position goes, and no further) everything that stands outside the envelope on the
+    other side is the legs of flips asked with legs. (Which entry it is that fills is not
+    asked: the flip's own halves, or an order beside them. What is asked is whose shares are
+    outside once it has.)"""
+    named = [order for order in step.after.orders if order.order_id in verdict.orders]
+    if len(verdict.orders) != 1 or len(named) != 1:
+        return False                        # the rule names ONE order, the entry; and the book shows it
+    (entry,) = named
+    through = min(left(entry), cover(step.after.truth[entry.conid], entry.side))
+    return put_outside_by(_a_leg_of_a_flip, verdict, step, record, 'BUY' if entry.side == 'SELL' else 'SELL',
+                          filling=(entry.order_id, through))
 
 
 FN_H = Finding(
@@ -545,11 +685,12 @@ FN_H = Finding(
             'the position has crossed; a stop outlives the position its entry was meant to open. DECISION NEEDED, '
             'not obviously a bug.',
     ('trading/trading_runtime.py:2229-2249', 'trading/trading_runtime.py:3756-3796'),
-    (Shape('I2', 'entry-fills', _a_flips_leg_wakes_early,
-           'the entry named is a half of a flip asked with legs, and what breaks the envelope once it fills is '
-           'no more than that flip\'s legs'),
-     Shape('I2', 'now', _a_flips_leg_wakes_early,
-           'the orders named are the legs of a flip asked with legs, awake while the position has not crossed')))
+    (Shape('I2', 'entry-fills', _a_flips_legs_wake_as_it_fills,
+           'everything that stands outside the envelope once the entry named has filled, as far as the position '
+           'goes, is the legs of flips asked with legs'),
+     Shape('I2', 'now', _a_flips_legs_are_awake,
+           'everything that stands outside the envelope is the legs of flips asked with legs, awake while the '
+           'position has not crossed')))
 
 
 # ---------------------------------------------------------------------------

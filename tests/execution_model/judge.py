@@ -10,7 +10,10 @@
     step = judge.cell(cell, perform)        one cell of the chokepoint table
 
 Each returns a ``Step``: what was asked, the broker's truth before and after, what the
-socket carried, what the caller was told, and everything the specification said of it.
+socket carried, what the caller was told, everything the specification said of it, and
+the opening quantity the specification then holds granted and unspent (its own ledger, as
+it stands: the envelope is stated in it, and a finding that answers for the envelope has
+to be able to say whose shares stand outside).
 ``judge.verdicts`` is what no pinned finding answers for; a clean run has none.
 
 THE PROTOCOL of a caller action, in order. Nothing in it is optional:
@@ -111,6 +114,8 @@ class Step:
     inexact: tuple = ()             # (order, ((field, type), ...)): numbers handed over inexact, for the record
     asked: int = 0                  # call: the specification's number for it (what an order's ``step`` names)
     scenario: tuple = ()            # ((name, value), ...): what the world was built with, beyond its Env
+    grants: tuple = ()              # (((caller action, conid, side), shares), ...): the opening quantity the
+    #                                 specification holds granted and not yet spent, when the step was judged
 
     @property
     def unattributed(self) -> tuple:
@@ -137,7 +142,7 @@ class Step:
                f'swallowed={len(evidence.swallowed)} tracker={bool(evidence.tracker_error)} '
                f'cancels={evidence.cancels!r} global={evidence.global_cancels} dropped={evidence.link_dropped}',
                f'  positions truth={sorted(self.after.truth.items())} told={sorted(self.after.told.items())} '
-               f'reported={sorted(self.after.reported.items())} up={self.after.session_up}']
+               f'reported={sorted(self.after.reported.items())} up={self.after.session_up} granted={self.grants!r}']
         out += [f'  wire {wire!r}' for wire in self.received]
         out += [f'  book {order!r}' for order in self.after.orders]
         out += [f'  inexact {entry!r}' for entry in self.inexact]
@@ -225,7 +230,8 @@ class Judge:
     def _record(self, kind: str, name: str, before, seen, verdicts, **more) -> Step:
         step = Step(number=len(self.steps) + 1, kind=kind, name=name, at=self.world.loop.elapsed(),
                     before=before, after=seen.view, received=seen.wires, evidence=seen.evidence,
-                    verdicts=tuple(verdicts), inexact=seen.inexact, scenario=self.scenario(), **more)
+                    verdicts=tuple(verdicts), inexact=seen.inexact, scenario=self.scenario(),
+                    grants=tuple(sorted(self.spec.grants.items())), **more)
         step = dataclasses.replace(step, attributed=self.attribution.sort(step, tuple(self.steps) + (step,)))
         self.steps.append(step)
         self._truth = seen.view
