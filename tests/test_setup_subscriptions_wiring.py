@@ -253,12 +253,14 @@ async def test_a_replay_that_failed_at_connect_is_retried_without_anyone_asking(
 @pytest.mark.parametrize('after_the_outage', ['flat', 'short_remains'])
 async def test_an_empty_position_list_is_flat_only_once_this_connection_has_read_positions(
         tmp_path, monkeypatch, after_the_outage):
-    """While MMR was disconnected the broker closed positions. On the new
+    """While MMR was disconnected the broker closed positions. The dropped
+    socket leaves ib_async with an empty list (it wipes its state); on the new
     connection ib_async's own startup fetch of positions times out, so its
-    list is empty because it was never loaded. Until MMR's own read completes,
-    "empty" must not be believed (a SELL would then be an opening short): the
-    last known holdings answer. Once the read completes, the broker's answer
-    stands - an account that is now flat reads flat, however stale the cache."""
+    list is empty because it was never loaded. Neither "empty" may be believed
+    (a SELL would then be an opening short): until MMR's own read completes on
+    the new connection the last known holdings answer. Once the read
+    completes, the broker's answer stands - an account that is now flat reads
+    flat, however stale the cache."""
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         gateway, trader = stack.gateway, stack.trader
         script_book(gateway)
@@ -267,6 +269,9 @@ async def test_an_empty_position_list_is_flat_only_once_this_connection_has_read
         assert holdings(trader) == before, 'the live list: this account only, sign kept'
 
         gateway.drop()
+        assert stack.ib is first and not first.isConnected() and first.positions() == [], (
+            'ib_async\'s own teardown: the connection that HAD read positions now lists none')
+        assert holdings(trader) == before, 'the wiped list of a dead socket is not flat'
         shorten_startup_sync(monkeypatch, 1.0)        # the reconnect's startup fetch gives up after a second
         del gateway.positions[(ACCOUNT, AAA.conId)]
         if after_the_outage == 'flat':

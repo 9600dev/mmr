@@ -533,9 +533,11 @@ async def until(predicate: Callable[[], bool], what: str, timeout: float = 10.0)
 
 
 def fill_events(store) -> list:
-    """ORDER_FILLED rows, oldest first (the store answers newest first)."""
+    """ORDER_FILLED rows in the order they were journaled (the store answers
+    newest first, by timestamp). The row id is that order; the timestamp is a
+    wall-clock reading and decides nothing here."""
     rows = store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_FILLED)
-    return sorted(rows, key=lambda event: (event.timestamp, event.id))
+    return sorted(rows, key=lambda event: event.id)
 
 
 def skip_reconnect_backoff(monkeypatch) -> None:
