@@ -287,3 +287,94 @@ def test_streams_the_trader_publishes_are_recovered_and_their_ticks_go_out_once(
         assert len([r for r in caplog.records if 'RECOVERED' in r.getMessage()]) == 1
     finally:
         world.close()
+
+
+# ----------------------------------------------------------------------- for as long as it stays dark
+#
+# The longest dark stretch above is five minutes. A loop that asked ten times
+# and then stopped - the feed never asked for again, with "retry every 60s
+# until ticks flow" as its last word - passed all of it. A competing session
+# is a phone left logged in: it lasts until someone notices.
+
+A_DAY = 24 * 60 * 60
+
+
+def _a_competing_session_stays_logged_in(wire, session) -> None:
+    """While the other session is open IB answers EVERY stream request with
+    10197 - the first burst, and each re-request after it (2026-11-06: about
+    thirty lines in 30 ms, "and again on every resubscribe pass")."""
+    seen = 0
+
+    def refuse_market_data() -> None:
+        nonlocal seen
+        new, seen = session.requests[seen:], len(session.requests)
+        for name, detail in new:
+            if name == 'mktData' and not detail['snapshot']:
+                wire.gateway.error(10197, COMPETING, req_id=detail['reqId'], session=session)
+
+    wire.gateway.observers.append(refuse_market_data)
+    refuse_market_data()
+    wire.settle()
+
+
+@pytest.mark.parametrize('ib_says_10197_again_each_time', [
+    pytest.param(True, id='IB answers every re-request with 10197'),
+    pytest.param(False, id='IB says nothing after the first burst'),
+])
+def test_a_feed_that_stays_dark_for_a_day_is_asked_for_again_every_minute_of_that_day(
+        wire, caplog, ib_says_10197_again_each_time):
+    client, session = _streaming(wire)
+    told = []
+    client.error_subject.subscribe(on_next=lambda error: told.append(error.errorCode))
+    lost_at = wire.loop.time()
+    if ib_says_10197_again_each_time:
+        _a_competing_session_stays_logged_in(wire, session)
+    else:
+        _lose_the_feed(wire, session)
+    loop_task = client._md_retry_task
+
+    with wire.quietly():
+        wire.advance(60 * 60 + 1)                               # looked at once after the first hour, so that a
+        assert len(session.asked('cancelMktData')) == 2 * 60    # loop that has turned into a storm fails here
+        wire.advance(A_DAY - 60 * 60)
+
+    passes = A_DAY // 60
+    cancelled = [at - lost_at for at in session.times('cancelMktData')]
+    assert len(cancelled) == 2 * passes, (
+        f'the streams were asked for again {len(cancelled) // 2} times in a day; '
+        f'the last time was {(A_DAY - cancelled[-1]) / 60:.0f} minutes before the end of it')
+    assert cancelled == [60 * minute for minute in range(1, passes + 1) for _stream in (AAPL, BHP)]
+    assert _stream_requests(session) == [AAPL.conId, BHP.conId] * (1 + passes)
+    assert told == [10197] * (2 * (1 + passes) if ib_says_10197_again_each_time else 2)
+    # at the end of the day it is where it was after the first minute: one line each, dark, and asking
+    assert session.streams() == {AAPL.conId: 1, BHP.conId: 1}
+    assert client._md_retry_action() == 'resubscribe'
+    assert client._md_retry_task is loop_task and not loop_task.done(), 'the loop of the first minute is not running'
+    assert wire.errors == []
+
+    # ... and the day's first tick ends it, as the first minute's would have
+    assert wire.gateway.tick(BHP.conId, bid=45.10, ask=45.30, last=45.20) == 1
+    with caplog.at_level(logging.WARNING):
+        wire.advance(60)
+        wire.advance(600)
+    assert len([r for r in caplog.records if 'RECOVERED' in r.getMessage()]) == 1
+    assert client._md_retry_action() == 'idle' and len(session.asked('cancelMktData')) == 2 * passes
+
+
+def test_a_tick_that_arrives_between_the_10197s_of_one_burst_is_not_recovery(wire):
+    """IB cuts the streams one after another, milliseconds apart, and one that
+    has not been cut yet can still tick. The loss is as late as its LAST
+    10197: measured from the first, that tick reads as "ticks flowed after
+    the loss", RECOVERED is said, and nothing is asked for again - with every
+    stream dark."""
+    client, session = _streaming(wire)
+    first_cut, cut_last = list(session.market_data)             # AAPL's request, then BHP's
+    wire.gateway.error(10197, COMPETING, req_id=first_cut)
+    wire.advance(0.01)
+    assert wire.gateway.tick(BHP.conId, bid=45.10, ask=45.30, last=45.20) == 1
+    wire.advance(0.01)
+    wire.gateway.error(10197, COMPETING, req_id=cut_last)
+    wire.advance(61)
+    assert client._md_retry_action() == 'resubscribe', 'a tick from before the last 10197 was taken for recovery'
+    assert len(session.asked('cancelMktData')) == 2
+    assert session.streams() == {AAPL.conId: 1, BHP.conId: 1}
