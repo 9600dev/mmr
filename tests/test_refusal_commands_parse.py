@@ -1,0 +1,239 @@
+"""Every `mmr ...` command a message tells the operator to run exists.
+
+When the system refuses something it usually says what to do next, as a
+command in backticks: "inspect them with `mmr reservations`", "resolve it with
+`mmr strategies resolve-intent ... --attest`". At that moment the operator has
+a blocked open or a deferred exit in front of them; an instruction that cannot
+be typed as written is worse than none.
+
+Two such instructions name commands the CLI does not have (BUG-107): every
+open refused behind a restore marker says to review `mmr execution-snapshot`
+and then run `mmr restore-marker ack --reason "..."` - the command is
+`restore-ack` (and it also needs `--attest`), and there is no
+`execution-snapshot` command - and the placement-deadline answer names
+`mmr execution-snapshot` too. Two existing tests assert those very texts
+(tests/test_restore_ack_marker.py:62, tests/test_reservation_rpc_deadline.py:43).
+
+So the rule is stated once, structurally, over every string the package can
+show: each backticked `mmr ...` is given to the CLI's own parser
+(`build_parser()`), with placeholders (`<id>`, `...`, NAME, an f-string field)
+filled in. The two known offenders are pinned as strict expected failures
+through the real paths that produce them.
+"""
+import ast
+import contextlib
+import io
+import json
+import re
+import shlex
+from pathlib import Path
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+import reactivex as rx
+from ib_async import Contract
+
+import trader
+from review.test_review_order_contract import _coordinated_trader, _stock
+from trader import mmr_cli as cli
+from trader.data.db_backup import RESTORE_MARKER
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.risk_gate import RiskGate, RiskLimits
+
+PACKAGE = Path(trader.__file__).resolve().parent
+BUG_107 = ('BUG-107: the restore-marker refusal and the placement-deadline answer name `mmr execution-snapshot` and '
+           '`mmr restore-marker ack`; the CLI has `restore-ack` (which also needs --attest) and no execution-snapshot')
+KNOWN_BUG_107 = {'mmr execution-snapshot', 'mmr restore-marker ack --reason "..."'}
+
+_PARSER = cli.build_parser()
+_COMMAND = re.compile(r'`(mmr [^`]*)`')
+_PLACEHOLDER = re.compile(r'^(<[^>]*>|\{[^}]*\}|%[sdr]|\.\.\.|[A-Z][A-Z0-9_]*(=[A-Z0-9_]+)?)$')
+
+
+def commands_in(text: str) -> list:
+    return _COMMAND.findall(text)
+
+
+def complaint(command: str):
+    """None when the CLI's parser accepts `command`; otherwise what it says.
+
+    A placeholder stands for a value, so it is replaced by one that every
+    argument type accepts. A mention that leaves required arguments out
+    (`mmr propose`, `mmr sweep run`) names a command without spelling out a
+    full invocation: that is not a complaint. A command, sub-command or flag
+    that does not exist is.
+    """
+    words = shlex.split(command)
+    assert words[0] == 'mmr', command
+    argv = ['1' if _PLACEHOLDER.match(word) else word for word in words[1:]]
+    errors = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(errors), contextlib.redirect_stdout(io.StringIO()):
+            _PARSER.parse_args(argv)
+        return None
+    except SystemExit:
+        said = errors.getvalue().strip().splitlines()[-1] if errors.getvalue().strip() else 'refused'
+        return None if 'the following arguments are required' in said else said
+
+
+# ── the rule has teeth ───────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('command', [
+    'mmr reservations',
+    'mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."',
+    'mmr restore-ack --status',
+    'mmr restore-ack --reason "positions reconciled against IB" --attest',
+    'mmr strategies resolve-intent %s --reason "..." --attest',
+    'mmr strategies intents --strategy {X} --conid {X}',
+    'mmr strategies adopt NAME CONID --attest',
+    'mmr close {X} --conid <id>',
+    'mmr sell SYMBOL --limit PRICE',
+    'mmr data compact --apply',
+    'mmr propose',                                           # a mention, not an invocation
+    'mmr propose ... --market',
+])
+def test_a_command_the_cli_has_is_accepted_with_its_placeholders(command):
+    assert complaint(command) is None
+
+
+@pytest.mark.parametrize('command, said', [
+    ('mmr execution-snapshot', 'invalid choice'),
+    ('mmr restore-marker ack --reason "..."', 'invalid choice'),
+    ('mmr no-such-command', 'invalid choice'),
+    ('mmr data nonsense', 'invalid choice'),
+    ('mmr strategies resolve-intnt 5', 'invalid choice'),
+    ('mmr reservations --settle-everything', 'unrecognized arguments'),
+    ('mmr restore-ack --reason', 'expected one argument'),
+    ('mmr cancel twelve', 'invalid int value'),
+])
+def test_a_command_the_cli_does_not_have_is_a_complaint(command, said):
+    assert said in (complaint(command) or '')
+
+
+# ── every string the package can show ────────────────────────────────────────
+
+def _docstrings(tree) -> set:
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
+            first = node.body[0]
+            if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant) and isinstance(first.value.value, str):
+                found.add(id(first.value))
+    return found
+
+
+def _text(node):
+    """The text of a string expression, with `{X}` where an f-string field is."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        return ''.join(part.value if isinstance(part, ast.Constant) else '{X}' for part in node.values)
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _text(node.left), _text(node.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _shown_commands() -> list:
+    """(module, command) for every backticked `mmr ...` in a string that is
+    not a docstring, anywhere in the package."""
+    found = []
+    for path in sorted(PACKAGE.rglob('*.py')):
+        tree = ast.parse(path.read_text())
+        docstrings = _docstrings(tree)
+        module = str(path.relative_to(PACKAGE.parent))
+
+        def visit(node):
+            text = _text(node) if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)) else None
+            if text is not None:
+                if id(node) not in docstrings:
+                    found.extend((module, command) for command in commands_in(text))
+                return
+            for child in ast.iter_child_nodes(node):
+                visit(child)
+
+        visit(tree)
+    return found
+
+
+SHOWN = _shown_commands()
+
+
+def test_the_scan_sees_the_instructions_it_is_about():
+    modules = {module for module, _ in SHOWN}
+    assert len(SHOWN) >= 60 and len(modules) >= 8, (len(SHOWN), sorted(modules))
+    for module, command in [
+        ('trader/trading/executioner.py', 'mmr reservations'),
+        ('trader/strategy/auto_executor.py', 'mmr strategies resolve-intent %s --reason "..." --attest'),
+        ('trader/trading/trading_runtime.py', 'mmr restore-marker ack --reason "..."'),
+        ('trader/messaging/trader_service_api.py', 'mmr execution-snapshot'),
+        ('trader/sdk.py', 'mmr reconcile'),
+    ]:
+        assert (module, command) in SHOWN, f'{module} no longer shows `{command}`: update this list'
+
+
+def test_every_command_a_message_names_exists_in_the_cli():
+    """Apart from the two commands of BUG-107, pinned below."""
+    wrong = sorted({(module, command, said) for module, command in SHOWN
+                    if command not in KNOWN_BUG_107 and (said := complaint(command)) is not None})
+    assert wrong == [], 'a message tells the operator to run a command the CLI refuses:\n' + '\n'.join(
+        f'  {module}: `{command}` -> {said}' for module, command, said in wrong)
+
+
+def test_the_two_known_wrong_commands_are_shown_by_exactly_the_two_documented_messages():
+    """So that a THIRD message naming them, or a new wrong command, is not
+    absorbed by the exception above."""
+    offenders = sorted((module, command) for module, command in SHOWN if command in KNOWN_BUG_107)
+    assert offenders == [
+        ('trader/messaging/trader_service_api.py', 'mmr execution-snapshot'),
+        ('trader/trading/trading_runtime.py', 'mmr execution-snapshot'),
+        ('trader/trading/trading_runtime.py', 'mmr restore-marker ack --reason "..."'),
+    ]
+
+
+# ── BUG-107, through the paths that say it ───────────────────────────────────
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_107)
+async def test_an_open_refused_behind_a_restore_marker_names_commands_that_exist(tmp_path):
+    trader_under_marker = _coordinated_trader(tmp_path)
+    trader_under_marker.risk_gate = RiskGate(RiskLimits(), trader_under_marker.event_store)
+    api = TraderServiceApi(trader_under_marker)
+    try:
+        (tmp_path / RESTORE_MARKER).write_text(json.dumps({'status': 'BROKER_RECONCILIATION_REQUIRED'}))
+        blocked = await api.place_expressive_order(_stock(), 'BUY', 1, {'order_type': 'MARKET'})
+        reason = api.restore_marker_status()['reason']
+    finally:
+        trader_under_marker.order_tracker.close(timeout=1)
+
+    assert not blocked.is_success() and 'reconciliation' in blocked.error
+    named = commands_in(blocked.error) + commands_in(reason)
+    assert named, 'the refusal no longer names a command at all'
+    assert [(command, complaint(command)) for command in named if complaint(command)] == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_107)
+async def test_a_placement_that_outlived_its_deadline_names_commands_that_exist(monkeypatch):
+    mocked = MagicMock()
+    mocked.require_proposal_approval = False
+    mocked.place_order_simple = AsyncMock(return_value=rx.never())
+    api = TraderServiceApi(mocked)
+    monkeypatch.setattr(TraderServiceApi, '_placement_deadline_s', staticmethod(lambda: 0.05))
+
+    result = await api.place_order_simple(Contract(conId=4391, symbol='AMD'), 'SELL', None, 1, None,
+                                          market_order=True, client_intent_id='slow-close')
+
+    assert not result.is_success() and result.error.startswith('UNKNOWN:')
+    named = commands_in(result.error)
+    assert 'mmr reservations' in named
+    assert [(command, complaint(command)) for command in named if complaint(command)] == []
+
+
+def test_the_acknowledgment_the_marker_refusal_means_needs_its_attestation():
+    """What the corrected text has to say: `restore-ack --reason` alone parses
+    and is then turned away by the handler."""
+    parsed = _PARSER.parse_args(['restore-ack', '--reason', 'reviewed'])
+    assert parsed.command == 'restore-ack' and parsed.reason == 'reviewed' and parsed.attest is False
+    assert _PARSER.parse_args(['restore-ack', '--reason', 'reviewed', '--attest']).attest is True
