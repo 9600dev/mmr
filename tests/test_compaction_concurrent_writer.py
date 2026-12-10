@@ -14,12 +14,24 @@ copy), passed the 102 tests of the compaction files - while a concurrent
 writer measurably lost acknowledged rows under both. A stress run alone does
 not catch the first: its window is one `link` and one `rename` wide.
 
-So the writers here are placed, not raced. Each is a real process using the
-store's own retrying connection (`DuckDBConnection.execute`); each is told to
-write at one exact moment of the rebuild - before the attach, while rows are
-copied, while the copy is verified, as the old file is set aside, as the new
-one is swapped in, after the swap - and reports whether it got in at once or
-was made to wait. The property is the harm, whatever each writer met:
+So the writers here are placed, not raced. They are real processes using the
+store's own connection (`DuckDBConnection.execute`), of two kinds:
+
+  * six that WAIT, as a service does. Each is told to write at one moment of
+    the rebuild - before the attach, just before the first table is copied
+    ('while rows are copied'), just before the rebuilt file is closed ('while
+    the copy is verified'), as the old file is set aside, as the new one is
+    swapped in, after the swap - retries until the file is free, and reports
+    whether it got in at once or was made to wait. They show where a writer
+    that was shut out ends up;
+  * one that ARRIVES and does not wait: a single attempt before every line
+    the rebuild runs and every call it makes, from its first to its last
+    (some 670 arrivals, 550 of them while the rebuilt file exists and is not
+    yet swapped in). The six leave most of a rebuild unwatched - a writer that
+    waits looks again only when its backoff runs out - and a rebuild that let
+    go of the source between two tables passed them.
+
+The property is the harm, whatever each writer met:
 
     every write a writer was told succeeded is in the file at the database
     path afterwards - or the compaction gave up and that file is the
@@ -35,6 +47,7 @@ import signal
 import subprocess
 import sys
 import threading
+import types
 from pathlib import Path
 
 import duckdb
@@ -266,6 +279,179 @@ def test_the_file_a_rebuild_keeps_is_the_one_it_replaced_as_it_was_when_writers_
     assert database_usage(kept)['dead_fraction'] > 0 == database_usage(database)['dead_fraction'], (
         'the kept file is not the one that had the dead rows')
     assert len(_rows(database, 'acknowledged')) == len(MOMENTS)
+
+
+# ── a write that arrives at ANY step of a rebuild ────────────────────────────
+#
+# The six writers above arrive where the test put them, and a writer that was
+# made to wait looks at the file again only when its backoff runs out. Between
+# the copy of the first table and the swap that leaves most of a rebuild with
+# nobody at the door: a rebuild that let go of the source after each table and
+# took it again passed every test of this file, eight runs in eight, while a
+# writer at each of its statements lost 18 acknowledged rows of 27.
+#
+# So here one process is asked to write before EVERY step of the rebuild's own
+# code: before each line it runs and before each call it makes - a statement
+# to the engine, a file operation, a comparison, whatever it is. Nothing in
+# the rebuild is wrapped or replaced: the interpreter reports the step it is
+# about to take, and the rebuild goes on when the writer has answered. The
+# writer does not wait. It makes one attempt through the store's own
+# connection, as a write that arrives at exactly that moment does; where the
+# store would start waiting for the file the attempt is over, and nothing was
+# written or acknowledged.
+#
+# What this cannot see: a file let go of and taken again INSIDE one call into
+# the engine or the operating system. No step lies between the two; only a
+# writer that races the rebuild can meet that (the stream of writes below).
+
+_ARRIVING_WRITER = r'''
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from trader.data.duckdb_store import DuckDBConnection
+
+class TheFileIsHeld(Exception):
+    pass
+
+def instead_of_waiting(seconds):
+    raise TheFileIsHeld()
+
+store = DuckDBConnection(sys.argv[2])
+time.sleep = instead_of_waiting                     # the store's wait between two attempts
+print('ready', flush=True)
+for request in sys.stdin:
+    try:
+        store.execute('INSERT INTO acknowledged VALUES (?)', [request.rstrip('\n')])
+    except TheFileIsHeld:
+        print('held', flush=True)
+    else:
+        print('written', flush=True)                # only after the insert returned
+'''
+
+
+class ArrivingWriter:
+    def __init__(self, database):
+        self.asked = []                             # (what was to be written, was it acknowledged?)
+        self.process = subprocess.Popen([sys.executable, '-c', _ARRIVING_WRITER, ROOT, str(database)],
+                                        stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        assert self.process.stdout.readline().strip() == 'ready', 'the arriving writer did not start'
+
+    def write_now(self, where):
+        label = f'{len(self.asked):04d} {where}'
+        self.process.stdin.write(label + '\n')
+        self.process.stdin.flush()
+        answer = self.process.stdout.readline().strip()
+        assert answer in ('written', 'held'), f'the arriving writer died at {label!r}: {answer!r}'
+        self.asked.append((label, answer == 'written'))
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.stdin.close()
+            self.process.wait(30)
+        self.process.stdout.close()
+
+
+class BeforeEveryStepOf:
+    """Calls `step(where)` before each line that the calling thread runs of
+    `module`'s own code, and before each call that code makes. Its own code is
+    its functions and what is nested in them (inner functions, lambdas,
+    generator expressions) - not the libraries they call, which are one step
+    each. Uses the interpreter's monitoring interface under a tool id of its
+    own, so a debugger, a profiler or a coverage run is left as it was."""
+
+    def __init__(self, module, step):
+        self.step, self.thread, self.tool = step, threading.current_thread(), None
+        # (Under the mutation runner the module also holds the runner's own dispatcher, `_mutmut_...`, which
+        # every call passes through. It is not the module's code and touches no file: it is left out.)
+        pending = [value.__code__ for name, value in vars(module).items()
+                   if isinstance(value, types.FunctionType) and value.__module__ == module.__name__
+                   and not name.startswith('_mutmut_')]
+        self.code = []
+        while pending:
+            code = pending.pop()
+            self.code.append(code)
+            pending += [nested for nested in code.co_consts if isinstance(nested, types.CodeType)]
+
+    def _line(self, code, line):
+        if threading.current_thread() is self.thread:
+            self.step(f'before {code.co_name}:{line}')
+
+    def _call(self, code, offset, callee, _first_argument):
+        if threading.current_thread() is self.thread:
+            line = next((line for start, end, line in code.co_lines() if start <= offset < end), None)
+            name = getattr(callee, '__qualname__', None) or type(callee).__name__
+            self.step(f'before {code.co_name}:{line} calls {name}')
+
+    def __enter__(self):
+        monitoring = sys.monitoring
+        free = [tool for tool in (3, 4) if monitoring.get_tool(tool) is None]     # the ids no standard tool owns
+        assert free, 'both spare monitoring tool ids are taken: this test cannot follow the rebuild'
+        self.tool = free[0]
+        monitoring.use_tool_id(self.tool, 'a writer before every step of a rebuild')
+        monitoring.register_callback(self.tool, monitoring.events.LINE, self._line)
+        monitoring.register_callback(self.tool, monitoring.events.CALL, self._call)
+        for code in self.code:
+            monitoring.set_local_events(self.tool, code, monitoring.events.LINE | monitoring.events.CALL)
+        return self
+
+    def __exit__(self, *exc):
+        monitoring = sys.monitoring
+        for code in self.code:
+            monitoring.set_local_events(self.tool, code, 0)
+        monitoring.register_callback(self.tool, monitoring.events.LINE, None)
+        monitoring.register_callback(self.tool, monitoring.events.CALL, None)
+        monitoring.free_tool_id(self.tool)
+
+
+@pytest.mark.parametrize('keep_old', [True, False])
+def test_a_write_that_arrives_at_any_step_of_a_rebuild_is_in_the_file_afterwards_if_it_was_acknowledged(
+        database, keep_old):
+    """For EVERY step a rebuild takes, from its first line to its last - the
+    copy of each table, each comparison, the old file set aside, the swap - a
+    write that arrives just before it: the ones that were acknowledged are in
+    the file at the database path when the rebuild is over, and no other row
+    is. (Had the rebuild given up, that file would be the untouched source,
+    and the same would have to be true of it.)"""
+    proposals, events = _rows(database, 'proposals'), _rows(database, 'events')
+    writer = ArrivingWriter(database)
+    being_built = []                                # at each arrival: is a rebuilt file there, not yet swapped in?
+
+    def arrive(where):
+        being_built.append(any(path.name.endswith('.tmp') for path in database.parent.iterdir()))
+        writer.write_now(where)
+
+    gave_up = None
+    try:
+        with BeforeEveryStepOf(db_compact, arrive):
+            try:
+                compact_database(database, keep_old=keep_old)
+            except CompactionError as error:
+                gave_up = error
+        arrive('after the rebuild')
+    finally:
+        writer.close()
+
+    acknowledged = [label for label, got_in in writer.asked if got_in]
+    in_the_file = [row[0] for row in _rows(database, 'acknowledged')]
+    lost = [label for label in acknowledged if label not in in_the_file]
+    assert not lost, (
+        f'{len(lost)} of {len(acknowledged)} writes that were acknowledged are not in the live file; '
+        f'the first of them arrived {lost[0][5:]}')
+    assert in_the_file == acknowledged, 'a row is in the file whose writer was never told it was written'
+    assert gave_up is None, f'the rebuild gave up beside a writer that never waits: {gave_up}'
+    assert _rows(database, 'proposals') == proposals and _rows(database, 'events') == events
+    assert database_usage(database)['dead_fraction'] == 0.0, 'the file at the path is not the rebuilt one'
+
+    # The writer was really there all the way through. It got in before the rebuild had touched the file and
+    # after it was over; it arrived inside each function that copies, compares and swaps; and several hundred
+    # of its arrivals fell while the rebuilt file existed and had not been swapped in - which is when a write
+    # into the old file is a write into a file about to be replaced.
+    assert writer.asked[0][1] and writer.asked[-1][1]
+    reached = {label.split(' before ')[1].split(':')[0] for label, _ in writer.asked[:-1]}
+    for function in ('compact_database', '_checkpoint', '_retry_on_lock', '_tables', '_columns',
+                     '_table_fingerprint', '_catalogue', '_wal_path'):
+        assert any(function in name for name in reached), f'no write arrived inside {function}'
+    assert sum(being_built) > 300, f'only {sum(being_built)} writes arrived while the rebuilt file was being made'
+    assert not being_built[0] and not being_built[-1]
 
 
 def _spoil_one_value(connection, statement):
