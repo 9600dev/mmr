@@ -1,0 +1,758 @@
+"""The rebalancer's production adapter (trader/rebalance/sdk_gateway.py): what it believes of a snapshot.
+
+Three things come out of the adapter and every one of them becomes money:
+
+* the PRICE each order of a batch is sized at (``price_from_snapshot``): the last trade if there is
+  one, else the midpoint of an uncrossed quote, else the previous close, else nothing. Until this file
+  the suite could not tell that order from any other: the fixture's midpoint equalled its last and no
+  snapshot carried a close beside a last, so "previous close first" and "midpoint before last" both
+  passed every test (gap register G62, S14-D67);
+* the BOOK the sleeve's holdings are clamped to (``stock_positions``): a read that fails must raise and
+  a size that cannot be read must never arrive as a number (G39, S14-D60);
+* the EVIDENCE the journal is filled from (``evidence_from_snapshot``): a broker number the adapter
+  cannot read must never turn into a fact (G62, S14-D64).
+
+The examples use three DIFFERENT numbers for last, midpoint and close on purpose, a second instrument,
+bid != ask != last, and a second account.
+"""
+from __future__ import annotations
+
+import datetime as dt
+import math
+import sys
+from decimal import Decimal
+from types import SimpleNamespace
+
+import pandas as pd
+import pytest
+from hypothesis import example, given, settings, strategies as st
+
+from rebalance_fakes import TODAY, make_doc
+from test_rebalance_gateway import ACCOUNT, FakeMMR, _row, order_row, receipt_row, snapshot_reply
+from trader.rebalance.fills import reconcile_sleeve
+from trader.rebalance.plan import Refusal, make_plan
+from trader.rebalance.ports import Execution, ExecutionEvidence, OrderObservation, ProposalRecord
+from trader.rebalance.sdk_gateway import SdkGateway, evidence_from_snapshot, price_from_snapshot
+from trader.rebalance.targets import validate_targets
+from trader.trading.proposal import TradeProposal
+
+UTC = dt.timezone.utc
+NAN = float('nan')
+INF = float('inf')
+UNSET = sys.float_info.max            # ib_async's UNSET_DOUBLE: finite, positive, and not a price
+MISSING = object()                    # the key is absent from the snapshot
+
+
+# ---------------------------------------------------------------------------
+# The documented rule, restated independently of the code under test
+# ---------------------------------------------------------------------------
+
+def _usable(value) -> float | None:
+    """A snapshot field is a price when it is a finite number above zero. Anything else is not."""
+    if value is MISSING or value is None or isinstance(value, str):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number > 0 else None
+
+
+def documented_price(last, bid, ask, close) -> float | None:
+    """sdk_gateway.price_from_snapshot's docstring: last, else bid/ask midpoint, else close - or None."""
+    last, bid, ask, close = _usable(last), _usable(bid), _usable(ask), _usable(close)
+    if last is not None:
+        return last
+    if bid is not None and ask is not None and ask >= bid:
+        return (bid + ask) / 2.0
+    return close
+
+
+def _snap(last=MISSING, bid=MISSING, ask=MISSING, close=MISSING) -> dict:
+    """A snapshot as MMR.snapshot returns it (the keys the adapter reads, plus ones it must ignore)."""
+    snap = {'symbol': 'AAPL', 'conId': 265598, 'bidSize': 3.0, 'askSize': 5.0, 'lastSize': 1.0,
+            'open': 77.0, 'high': 78.0, 'low': 76.0, 'volume': 1e6, 'exchange': 'NASDAQ', 'currency': 'USD'}
+    for key, value in (('last', last), ('bid', bid), ('ask', ask), ('close', close)):
+        if value is not MISSING:
+            snap[key] = value
+    return snap
+
+
+# ---------------------------------------------------------------------------
+# Precedence: three different numbers, so each wrong order gives a different answer
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('fields, expected', [
+    # last trade, quote and close all usable and all different: the last trade is the price
+    (dict(last=101.0, bid=99.0, ask=100.0, close=90.0), 101.0),
+    (dict(last=7.25, bid=400.0, ask=402.0, close=1500.0), 7.25),
+    # no last trade (NaN, IB's -1, zero, text, None, absent): the midpoint of the quote, not the close
+    (dict(last=NAN, bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(last=-1.0, bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(last=0.0, bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(last='n/a', bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(last=None, bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(last=INF, bid=99.0, ask=100.0, close=90.0), 99.5),
+    (dict(bid=250.0, ask=250.0), 250.0),                              # a locked quote is uncrossed
+    # no last trade and no usable quote: the previous close
+    (dict(last=NAN, bid=100.0, ask=99.0, close=90.0), 90.0),            # crossed
+    (dict(last=NAN, bid=99.0, ask=NAN, close=90.0), 90.0),              # one side only
+    (dict(last=NAN, bid=NAN, ask=100.0, close=90.0), 90.0),
+    (dict(last=NAN, bid=-1.0, ask=-1.0, close=90.0), 90.0),             # IB writes "no quote" as -1
+    (dict(last=NAN, bid=0.0, ask=100.0, close=90.0), 90.0),
+    (dict(close=120.0), 120.0),
+    # nothing usable: no price, and never a guess from one side of a quote
+    (dict(last=NAN, bid=99.0, ask=NAN, close=NAN), None),
+    (dict(bid=99.0), None),
+    (dict(ask=100.0), None),
+    (dict(bid=100.0, ask=99.0), None),
+    (dict(last=-5.0, bid=-1.0, ask=-1.0, close=0.0), None),
+    (dict(last=-INF, close=-INF), None),
+    (dict(last='', bid='x', ask=None, close='closed'), None),
+    (dict(), None),
+])
+def test_the_price_is_last_then_the_midpoint_of_an_uncrossed_quote_then_the_close(fields, expected):
+    assert price_from_snapshot(_snap(**fields)) == expected
+    assert documented_price(**{k: fields.get(k, MISSING) for k in ('last', 'bid', 'ask', 'close')}) == expected
+
+
+def test_no_snapshot_is_no_price():
+    assert price_from_snapshot(None) is None
+    assert price_from_snapshot({}) is None
+
+
+def test_numbers_that_arrive_as_other_numeric_types_are_read_as_numbers():
+    assert price_from_snapshot({'last': 200}) == 200.0                               # an int
+    assert price_from_snapshot({'last': Decimal('200.5'), 'close': 1.0}) == 200.5    # ib_async 3 holds Decimals
+    assert price_from_snapshot({'bid': Decimal('99'), 'ask': 100, 'close': 90.0}) == 99.5
+    assert isinstance(price_from_snapshot({'last': Decimal('200.5')}), float)
+
+
+_positive = st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False)
+_not_a_price = st.sampled_from([NAN, -1.0, 0.0, -0.0, INF, -INF, -250.0, None, 'n/a', '', MISSING])
+_field = st.one_of(_positive, _positive, _not_a_price, st.integers(1, 5000))
+# bid and ask drawn from one short list as well, so equal and crossed quotes are common
+_quote_side = st.one_of(_field, st.sampled_from([99.0, 100.0, 100.5]))
+
+
+@settings(max_examples=400, deadline=None)
+@example(last=101.0, bid=99.0, ask=100.0, close=90.0)       # all three usable, all different
+@example(last=NAN, bid=99.0, ask=100.0, close=90.0)         # quote and close usable, different
+@example(last=NAN, bid=100.0, ask=99.0, close=90.0)         # crossed quote
+@example(last=MISSING, bid=99.0, ask=MISSING, close=MISSING)  # one side of a quote alone
+@example(last=-1.0, bid=-1.0, ask=-1.0, close=-1.0)
+@given(last=_field, bid=_quote_side, ask=_quote_side, close=_field)
+def test_every_snapshot_is_priced_by_the_documented_rule_and_never_by_a_guess(last, bid, ask, close):
+    """For ALL mixes of usable numbers, NaN, IB's -1, zero, infinities, text, None and absent keys."""
+    price = price_from_snapshot(_snap(last, bid, ask, close))
+    assert price == documented_price(last, bid, ask, close)
+    if price is not None:
+        assert isinstance(price, float) and math.isfinite(price) and price > 0
+        # never invented: it is one of the snapshot's own numbers, or the midpoint of its quote
+        own = {_usable(last), _usable(close)}
+        if _usable(bid) is not None and _usable(ask) is not None:
+            own.add((_usable(bid) + _usable(ask)) / 2.0)
+        assert price in own
+
+
+TEN_KINDS = [MISSING, None, NAN, -1.0, 0.0, 'n/a', 90.0, 99.0, 100.0, 101.0]
+
+
+def test_every_combination_of_ten_kinds_of_field_value_is_priced_by_the_rule():
+    """Exhaustive over a finite domain: 10 values for each of last, bid, ask, close - 10,000 snapshots."""
+    import itertools
+    wrong = [(fields, price_from_snapshot(_snap(*fields)), documented_price(*fields))
+             for fields in itertools.product(TEN_KINDS, repeat=4)
+             if price_from_snapshot(_snap(*fields)) != documented_price(*fields)]
+    assert wrong == []
+    answers = {documented_price(*fields) for fields in itertools.product(TEN_KINDS, repeat=4)}
+    assert answers == {None, 90.0, 99.0, 100.0, 101.0, 94.5, 95.0, 95.5, 99.5, 100.5}    # every branch is reached
+
+
+# ---------------------------------------------------------------------------
+# The unset sentinel (register G62, skeptic's extra finding 5 for S14)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='WP16-F1 (G62 / S14 extra 5; the register gives this defect no BUG id): price_from_snapshot '
+                          "returns ib_async's unset sentinel (1.797e308) as a price, and infinity for a quote "
+                          'of two sentinels; the planner then sizes a held name to zero shares and plans a full '
+                          'SELL at an infinite notional instead of refusing UNPRICEABLE')
+@pytest.mark.parametrize('fields, expected', [
+    (dict(last=UNSET), None),
+    (dict(last=UNSET, bid=99.0, ask=100.0, close=90.0), 99.5),      # the next source in line, not the sentinel
+    (dict(last=NAN, bid=UNSET, ask=UNSET), None),                   # today: infinity
+    (dict(last=NAN, bid=99.0, ask=UNSET, close=90.0), 90.0),        # today: 8.99e307, half a sentinel
+    (dict(close=UNSET), None),
+])
+def test_the_unset_sentinel_is_never_a_price_nor_part_of_one(fields, expected):
+    """The documented rule with one more thing that is not a price: the value ib_async writes for "unset"."""
+    assert price_from_snapshot(_snap(**fields)) == expected
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='WP16-F1 (G62 / S14 extra 5; no BUG id in the register): with the unset sentinel as the price of '
+                          'a HELD, still-targeted name the plan is a full SELL of it, where an unpriceable name '
+                          'must refuse the whole plan')
+def test_a_held_name_priced_at_the_unset_sentinel_is_not_sold(tmp_duckdb_path):
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3}))
+    gateway = _gateway(tmp_duckdb_path, snapshots={'AAPL': {'last': UNSET}, 'MSFT': {'last': 400.0}},
+                       positions=[('AAPL', 'STK', 25.0), ('MSFT', 'STK', 7.0)])
+    gateway.record_fills([_journal_row('seed-aapl', 'AAPL', 25.0), _journal_row('seed-msft', 'MSFT', 7.0)])
+    try:
+        plan = make_plan(targets, gateway, today=TODAY)
+    except Refusal:
+        return
+    assert [(o.action, o.symbol) for o in plan.orders if o.symbol == 'AAPL'] == []
+
+
+def test_control_the_same_held_name_at_a_real_price_is_left_alone(tmp_duckdb_path):
+    """The scenario above with a real price: AAPL is on target and nothing is planned for it."""
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3}))
+    gateway = _gateway(tmp_duckdb_path, snapshots={'AAPL': {'last': 200.0}, 'MSFT': {'last': 400.0}},
+                       positions=[('AAPL', 'STK', 25.0), ('MSFT', 'STK', 7.0)])
+    gateway.record_fills([_journal_row('seed-aapl', 'AAPL', 25.0), _journal_row('seed-msft', 'MSFT', 7.0)])
+    plan = make_plan(targets, gateway, today=TODAY)
+    assert plan.holdings == {'AAPL': 25, 'MSFT': 7} and plan.orders == ()
+
+
+# ---------------------------------------------------------------------------
+# Through the adapter and the planner: the order QUANTITY follows the documented price
+# ---------------------------------------------------------------------------
+
+def _journal_row(exec_id, ticker, quantity):
+    from trader.rebalance.ports import Fill
+    return Fill(sleeve='s2p', ticker=ticker, trade_date=dt.date(2026, 9, 1), quantity=quantity, price=100.0,
+                commission=None, exec_id=exec_id, order_id='1', proposal_id=1,
+                recorded_at=dt.datetime(2026, 9, 1, 15, 0, tzinfo=UTC))
+
+
+def _gateway(duckdb_path, *, snapshots, positions=(), rows=(), exec_snapshot=None) -> SdkGateway:
+    frame = pd.DataFrame([{'symbol': s, 'secType': t, 'position': q} for s, t, q in positions])
+    return SdkGateway(FakeMMR(list(rows), frame, dict(snapshots), duckdb_path=duckdb_path,
+                              exec_snapshot=exec_snapshot))
+
+
+# AAPL trades: last 200 (25 shares of a $5,000 target), midpoint 250 (20), close 100 (50).
+# MSFT has no last trade: midpoint 400 (7 shares of $3,000), close 300 (10).
+# NVDA has neither: close 120 (8 shares of $1,000).
+THREE_SOURCES = {
+    'AAPL': {'last': 200.0, 'bid': 249.0, 'ask': 251.0, 'close': 100.0},
+    'MSFT': {'last': NAN, 'bid': 399.0, 'ask': 401.0, 'close': 300.0},
+    'NVDA': {'last': -1.0, 'bid': -1.0, 'ask': -1.0, 'close': 120.0},
+}
+
+
+def test_every_order_of_a_plan_is_sized_at_the_documented_price(tmp_duckdb_path):
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3, 'NVDA': 0.1}))
+    gateway = _gateway(tmp_duckdb_path, snapshots=THREE_SOURCES)
+    plan = make_plan(targets, gateway, today=TODAY)
+    assert sorted((o.symbol, o.action, o.quantity, o.price) for o in plan.orders) == [
+        ('AAPL', 'BUY', 25, 200.0), ('MSFT', 'BUY', 7, 400.0), ('NVDA', 'BUY', 8, 120.0)]
+    assert plan.gross_exposure_after == pytest.approx(25 * 200.0 + 7 * 400.0 + 8 * 120.0)
+
+
+def test_one_name_and_a_list_of_names_are_priced_alike_on_the_us_listing(tmp_duckdb_path):
+    gateway = _gateway(tmp_duckdb_path, snapshots=THREE_SOURCES)
+    one_by_one = {name: gateway.price(name) for name in THREE_SOURCES}
+    assert one_by_one == {'AAPL': 200.0, 'MSFT': 400.0, 'NVDA': 120.0}
+    assert gateway._mmr.last_snapshot_kw == {'exchange': 'SMART', 'currency': 'USD'}
+    assert gateway.price_many(['NVDA', 'AAPL', 'MSFT', 'GONE']) == {**one_by_one, 'GONE': None}
+    assert gateway._mmr.last_snapshot_kw == {'exchange': 'SMART', 'currency': 'USD'}
+
+
+def test_a_name_with_nothing_usable_refuses_the_plan_rather_than_being_sized_from_one_side(tmp_duckdb_path):
+    snapshots = dict(THREE_SOURCES, NVDA={'last': NAN, 'bid': 119.0, 'ask': NAN, 'close': NAN})
+    targets = validate_targets(make_doc(weights={'AAPL': 0.5, 'MSFT': 0.3, 'NVDA': 0.1}))
+    with pytest.raises(Refusal) as refusal:
+        make_plan(targets, _gateway(tmp_duckdb_path, snapshots=snapshots), today=TODAY)
+    assert refusal.value.code == 'UNPRICEABLE' and 'NVDA' in refusal.value.message
+
+
+# ---------------------------------------------------------------------------
+# The IB book the holdings are clamped to
+# ---------------------------------------------------------------------------
+
+def _book(lines, duckdb_path='') -> SdkGateway:
+    return _gateway(duckdb_path, snapshots={}, positions=lines)
+
+
+def test_a_positions_read_that_returns_nothing_raises_it_is_never_a_flat_book():
+    """ports.Broker: "Must raise (not return empty) when the read fails"."""
+    mmr = FakeMMR([], None, {})
+    with pytest.raises(ConnectionError) as failure:
+        SdkGateway(mmr).stock_positions()
+    assert str(failure.value) == 'positions() returned nothing' and mmr.calls == ['positions']
+
+
+def test_an_unreadable_book_refuses_the_plan_through_the_adapter(tmp_duckdb_path):
+    gateway = SdkGateway(FakeMMR([], None, {'AAPL': {'last': 200.0}}, duckdb_path=tmp_duckdb_path))
+    with pytest.raises(Refusal) as refusal:
+        make_plan(validate_targets(make_doc(weights={'AAPL': 0.5})), gateway, today=TODAY)
+    assert refusal.value.code == 'IB_UNREADABLE' and 'returned nothing' in refusal.value.message
+    assert 'snapshot' not in gateway._mmr.calls and not any(
+        isinstance(call, tuple) and call[0] == 'snapshots_by_symbol' for call in gateway._mmr.calls)
+
+
+def test_only_stock_lines_are_the_book_summed_per_upper_cased_symbol():
+    book = _book([('aapl', 'STK', 25.0), ('MSFT', 'STK', 7.0), ('EUR', 'CASH', 20_000.0), ('AAPL', 'STK', 5.0),
+                  ('AAPL', 'OPT', 3.0), ('ES', 'FUT', 2.0), ('MSFT', 'STK', -2.0)]).stock_positions()
+    assert book == {'AAPL': 30.0, 'MSFT': 5.0}
+
+
+@pytest.mark.parametrize('size', [NAN, INF, -INF, None])
+def test_a_size_ib_did_not_report_as_a_number_never_arrives_as_one(size):
+    """MMR.positions() stores NaN for a position ib_async reports without a size (ib_compat.num(None)).
+    Reading it as 0 would say "IB shows none"; reading it as anything finite would be inventing a size."""
+    book = _book([('AAPL', 'STK', size), ('MSFT', 'STK', 7.0)]).stock_positions()
+    assert not math.isfinite(book['AAPL']) and book['MSFT'] == 7.0
+
+
+def test_one_unreadable_line_makes_the_whole_name_unreadable_not_the_sum_of_the_rest():
+    book = _book([('AAPL', 'STK', 25.0), ('AAPL', 'STK', NAN), ('MSFT', 'STK', 7.0)]).stock_positions()
+    assert math.isnan(book['AAPL']) and book['MSFT'] == 7.0
+
+
+def test_a_name_with_an_unreadable_line_is_neither_held_nor_sold(tmp_duckdb_path):
+    """The journal says 25 AAPL and AAPL has left the targets. One of IB's two AAPL lines has no size, so
+    what the account holds is not known: nothing may be sold against it. (Refusing the whole plan is the
+    other right answer - what BUG-18's fix may do.)"""
+    gateway = _gateway(tmp_duckdb_path, snapshots={'AAPL': {'last': 200.0}, 'MSFT': {'last': 400.0}},
+                       positions=[('AAPL', 'STK', 25.0), ('AAPL', 'STK', NAN), ('MSFT', 'STK', 7.0)])
+    gateway.record_fills([_journal_row('seed-aapl', 'AAPL', 25.0), _journal_row('seed-msft', 'MSFT', 7.0)])
+    try:
+        plan = make_plan(validate_targets(make_doc(weights={'MSFT': 0.3})), gateway, today=TODAY)
+    except Refusal:
+        return
+    assert 'AAPL' not in plan.holdings and plan.holdings == {'MSFT': 7}
+    assert all(order.symbol != 'AAPL' for order in plan.orders)
+    assert any('AAPL' in warning for warning in plan.warnings)
+
+
+def test_a_size_that_is_not_a_number_at_all_refuses_the_plan(tmp_duckdb_path):
+    gateway = _gateway(tmp_duckdb_path, snapshots={'AAPL': {'last': 200.0}},
+                       positions=[('AAPL', 'STK', 'n/a')])
+    with pytest.raises(ValueError):
+        gateway.stock_positions()
+    with pytest.raises(Refusal) as refusal:
+        make_plan(validate_targets(make_doc(weights={'AAPL': 0.5})), gateway, today=TODAY)
+    assert refusal.value.code == 'IB_UNREADABLE'
+
+
+# ---------------------------------------------------------------------------
+# Broker evidence: what the adapter makes of numbers it cannot read
+# ---------------------------------------------------------------------------
+
+UNREADABLE = [NAN, INF, -INF, None, 'x', '']
+
+
+def _sleeve(duckdb_path, reply) -> SdkGateway:
+    """One EXECUTED AAPL BUY 25 (order 901) in sleeve_s2p, with the given execution_snapshot reply."""
+    rows = [_row(1, 'AAPL', 'BUY', 25, 'EXECUTED', meta={'submission_quantity': 25.0}, order_ids=[901])]
+    return _gateway(duckdb_path, snapshots={'AAPL': {'last': 200.0}}, positions=[('AAPL', 'STK', 25.0)],
+                    rows=rows, exec_snapshot=reply)
+
+
+def _refuses(action) -> bool:
+    try:
+        action()
+    except Refusal:
+        return True
+    return False
+
+
+@pytest.mark.parametrize('field', ['totalQuantity', 'cumQty'])
+@pytest.mark.parametrize('value', UNREADABLE)
+def test_a_quantity_the_broker_did_not_report_reads_as_zero_which_the_ports_define_as_not_reported(field, value):
+    """ports.OrderObservation.total_quantity and ports.Execution.cum_qty: "(0 = not reported)"."""
+    if field == 'totalQuantity':
+        evidence = evidence_from_snapshot(snapshot_reply(
+            orders=[order_row(901, 'AAPL', 'BUY', 'Submitted', filled=0.0, totalQuantity=value)]), [901])
+        assert evidence.orders[0].total_quantity == 0.0
+    else:
+        row = receipt_row('e1', 901, 25.0, 200.0)
+        row['cumQty'] = value
+        evidence = evidence_from_snapshot(snapshot_reply(executions=[row]), [901])
+        assert evidence.executions[0].cum_qty == 0.0
+
+
+def test_a_row_that_leaves_the_quantities_out_reads_as_not_reported():
+    order = order_row(901, 'AAPL', 'BUY', 'Submitted', filled=0.0)
+    del order['totalQuantity']
+    receipt = receipt_row('e1', 901, 25.0, 200.0)
+    del receipt['cumQty']
+    evidence = evidence_from_snapshot(snapshot_reply(orders=[order], executions=[receipt]), [901])
+    assert evidence.orders[0].total_quantity == 0.0 and evidence.executions[0].cum_qty == 0.0
+
+
+@pytest.mark.parametrize('value', UNREADABLE + [0.0, -1.0, UNSET])
+def test_a_receipt_price_that_is_not_a_price_is_stored_as_unknown_and_the_fill_is_still_journaled(
+        tmp_duckdb_path, value):
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0)],
+                           executions=[receipt_row('e1', 901, 25.0, value)])
+    assert evidence_from_snapshot(reply, [901]).executions[0].price is None
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    report = reconcile_sleeve('s2p', gateway)
+    assert report.inserted == 1 and report.holdings == {'AAPL': 25.0}
+    (journaled,) = report.matched
+    assert journaled.price is None and journaled.quantity == 25.0
+
+
+@pytest.mark.parametrize('field', ['shares', 'cumQty'])
+@pytest.mark.parametrize('value', UNREADABLE)
+def test_a_receipt_whose_quantities_cannot_be_read_journals_nothing(tmp_duckdb_path, field, value):
+    row = receipt_row('e1', 901, 25.0, 200.0)
+    row[field] = value
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0)], executions=[row])
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE' and gateway.sleeve_holdings('s2p') == {}
+
+
+@pytest.mark.parametrize('filled', UNREADABLE + [0.0, 25.0])
+def test_a_row_that_does_not_say_its_fill_quantity_is_known_is_unknown_and_refuses(tmp_duckdb_path, filled):
+    """A missing ``fillQuantityKnown`` reads as False: an old server, or a row the tracker restored."""
+    row = order_row(901, 'AAPL', 'BUY', 'Submitted', filled=filled, totalQuantity=25.0)
+    del row['fillQuantityKnown']
+    reply = snapshot_reply(orders=[row])
+    assert evidence_from_snapshot(reply, [901]).orders[0].fill_quantity_known is False
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE'
+    assert 'cannot establish the fill quantity' in refusal.value.message
+    assert gateway.sleeve_holdings('s2p') == {}
+
+
+@pytest.mark.parametrize('filled', UNREADABLE)
+def test_an_unreadable_fill_quantity_the_tracker_marked_unknown_refuses(tmp_duckdb_path, filled):
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Unknown', filled=filled, known=False,
+                                             totalQuantity=25.0)])
+    assert _refuses(lambda: reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply)))
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='WP16-F2 (G62 / S14-D64; the register gives this defect no BUG id): the adapter turns a fill '
+                          'quantity it cannot read into "0 filled, known", so match_executions resolves the order '
+                          'as positively unfilled instead of refusing; latent - the order tracker normalises '
+                          'such a report to fillQuantityKnown=False before it reaches the snapshot')
+@pytest.mark.parametrize('filled', UNREADABLE)
+def test_an_unreadable_fill_quantity_is_never_evidence_that_nothing_filled(tmp_duckdb_path, filled):
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Submitted', filled=filled, known=True,
+                                             totalQuantity=25.0)])
+    assert _refuses(lambda: reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply)))
+
+
+def test_control_a_known_zero_fill_is_evidence_that_nothing_filled(tmp_duckdb_path):
+    """The scenario above with a readable number: a working order that has filled nothing resolves."""
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Submitted', filled=0.0, known=True,
+                                             totalQuantity=25.0)])
+    report = reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply))
+    assert report.matched == () and [u.order_id for u in report.unfilled] == [901]
+    assert [(w.order_id, w.filled, w.total_quantity) for w in report.working] == [(901, 0.0, 25.0)]
+
+
+def test_rows_that_are_not_rows_are_dropped_and_the_order_is_then_unknown(tmp_duckdb_path):
+    reply = snapshot_reply(orders=[None, 'order 901', 901, ['orderId', 901]],
+                           executions=[None, 'e1', 25.0, ('execId', 'e1')], complete=False)
+    evidence = evidence_from_snapshot(reply, [901])
+    assert evidence.orders == () and evidence.executions == ()
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE' and 'unknown to the broker tracker' in refusal.value.message
+
+
+def test_evidence_of_another_account_or_another_order_is_not_this_sleeves(tmp_duckdb_path):
+    """A second account and a second instrument in the same snapshot."""
+    reply = snapshot_reply(
+        orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0),
+                order_row(901, 'AAPL', 'BUY', 'Filled', filled=99.0, account='U7654321'),
+                order_row(905, 'MSFT', 'SELL', 'Filled', filled=7.0)],
+        executions=[receipt_row('e1', 901, 25.0, 200.0),
+                    receipt_row('e2', 901, 99.0, 201.0, account='U7654321'),
+                    receipt_row('e3', 905, 7.0, 400.0)])
+    evidence = evidence_from_snapshot(reply, [901])
+    assert [(o.order_id, o.filled) for o in evidence.orders] == [(901, 25.0)]
+    assert [(e.exec_id, e.account, e.perm_id) for e in evidence.executions] == [('e1', ACCOUNT, 9010)]
+    report = reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply))
+    assert report.matched_by_symbol == {'AAPL': 25.0}
+
+
+def test_an_order_id_that_is_not_a_number_makes_the_evidence_unreadable_not_empty(tmp_duckdb_path):
+    reply = snapshot_reply(orders=[order_row('nine-oh-one', 'AAPL', 'BUY', 'Filled', filled=25.0)])
+    with pytest.raises(ValueError):
+        evidence_from_snapshot(reply, [901])
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply))
+    assert refusal.value.code == 'EXECUTIONS_UNREADABLE'
+
+
+@pytest.mark.parametrize('reply', [None, [], 'snapshot', 7])
+def test_a_reply_that_is_not_a_snapshot_is_a_failed_read(reply):
+    mmr = FakeMMR([], pd.DataFrame(), {})
+    mmr._exec_snapshot = reply
+    with pytest.raises(ConnectionError, match='not a snapshot'):
+        SdkGateway(mmr).execution_evidence([901])
+
+
+def test_the_execution_replay_scope_is_copied_only_from_a_mapping():
+    assert evidence_from_snapshot(snapshot_reply(), [901]).replay_scope == 'broker_available_recent_history'
+    assert evidence_from_snapshot(snapshot_reply(execution_replay=None), [901]).replay_scope == ''
+    assert evidence_from_snapshot(snapshot_reply(execution_replay='everything'), [901]).replay_scope == ''
+    assert evidence_from_snapshot(snapshot_reply(execution_replay={'scope': None}), [901]).replay_scope == ''
+    assert evidence_from_snapshot(snapshot_reply(observed_at=None, account=None), [901]).observed_at == ''
+    assert evidence_from_snapshot(snapshot_reply(observed_at=None, account=None), [901]).account == ''
+
+
+# ---------------------------------------------------------------------------
+# The execution time a journal row is dated by
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('value, expected', [
+    ('2026-09-29T14:31:05+00:00', dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC)),
+    ('2026-09-29T14:31:05Z', dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC)),
+    ('2026-09-29T10:31:05-04:00', dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC)),
+    ('2026-09-29T14:31:05', dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC)),              # naive = UTC
+    (dt.datetime(2026, 9, 29, 14, 31, 5), dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC)),
+    (dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC), dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC)),
+    ('yesterday', None), ('', None), ('Z', None), (None, None), (1759156265, None), (20260929.0, None),
+])
+def test_a_receipt_time_is_an_aware_instant_or_nothing(value, expected):
+    evidence = evidence_from_snapshot(snapshot_reply(executions=[receipt_row('e1', 901, 25.0, 200.0, time=value)]),
+                                      [901])
+    when = evidence.executions[0].time
+    assert when == expected
+    if when is not None:
+        assert when.tzinfo is not None and when.utcoffset() is not None
+
+
+def test_a_receipt_dated_by_a_new_york_offset_is_journaled_on_its_own_trade_date(tmp_duckdb_path):
+    """15:59:30 New York on the 28th, written with its own offset: the 28th, not the UTC date of arrival."""
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0)],
+                           executions=[receipt_row('e1', 901, 25.0, 199.5, time='2026-09-28T15:59:30-04:00')])
+    report = reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply))
+    assert [(f.exec_id, f.trade_date) for f in report.matched] == [('e1', dt.date(2026, 9, 28))]
+
+
+@pytest.mark.parametrize('value', ['yesterday', '', None, 1759156265])
+def test_a_receipt_without_a_readable_time_journals_nothing(tmp_duckdb_path, value):
+    reply = snapshot_reply(orders=[order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0)],
+                           executions=[receipt_row('e1', 901, 25.0, 200.0, time=value)])
+    gateway = _sleeve(tmp_duckdb_path, reply)
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE' and 'no execution time' in refusal.value.message
+    assert gateway.sleeve_holdings('s2p') == {}
+
+
+# ---------------------------------------------------------------------------
+# The rest of what crosses the adapter, field for field
+# ---------------------------------------------------------------------------
+
+def test_a_stored_proposal_reaches_the_planner_field_for_field():
+    """A proposal of ANOTHER group comes first in the store, a sleeve proposal with every field set second,
+    and one with nothing optional set last: the sleeve's two arrive, complete, in store order."""
+    created = dt.datetime(2026, 9, 1, 10, 0)
+    rows = [_row(8, 'TSLA', 'BUY', 9, 'EXECUTED', group='manual_ideas', order_ids=[908]),
+            TradeProposal(id=7, symbol='msft', action='sell', quantity=7.5, status='EXECUTED',
+                          source='rebalance:s2p:2026-08-31', group='sleeve_s2p', created_at=created,
+                          metadata={'submission_quantity': 7.5, 'con_id': 272093}, order_ids=['907', 917]),
+            TradeProposal(id=None, symbol='NVDA', action='BUY', quantity=None, status='PENDING', source=None,
+                          group='sleeve_s2p', created_at=None, metadata=None, order_ids=None),
+            TradeProposal(id=9, symbol='AMD', action='BUY', quantity=1, status='PENDING', group=None)]
+    mmr = FakeMMR(rows, pd.DataFrame(), {})
+    records = SdkGateway(mmr).proposals_in_group('sleeve_s2p')
+    assert records == [
+        ProposalRecord(id=7, symbol='MSFT', action='SELL', quantity=7.5, status='EXECUTED',
+                       source='rebalance:s2p:2026-08-31', group='sleeve_s2p', created_at=created,
+                       metadata={'submission_quantity': 7.5, 'con_id': 272093}, order_ids=(907, 917)),
+        ProposalRecord(id=0, symbol='NVDA', action='BUY', quantity=None, status='PENDING', source='',
+                       group='sleeve_s2p', created_at=None, metadata={}, order_ids=()),
+    ]
+    assert mmr.store.calls == [('query', None, 1_000_000)]              # every status, not the SDK's 50 newest
+
+
+def test_asking_about_no_orders_is_answered_without_the_broker_as_complete_evidence_of_nothing():
+    mmr = FakeMMR([], pd.DataFrame(), {})
+    assert SdkGateway(mmr).execution_evidence([]) == ExecutionEvidence(
+        account='', account_confirmed=True, receipts_available=True, history_complete=True, orders_complete=True,
+        observed_at='', orders=(), executions=(), complete=True, replay_scope='nothing requested')
+    assert mmr.calls == []
+
+
+def test_the_failed_read_names_what_came_back():
+    mmr = FakeMMR([], pd.DataFrame(), {})
+    mmr._exec_snapshot = ['not', 'a', 'snapshot']
+    with pytest.raises(ConnectionError) as failure:
+        SdkGateway(mmr).execution_evidence([901])
+    assert str(failure.value) == 'execution_snapshot returned list, not a snapshot'
+
+
+def test_an_order_observation_is_copied_field_for_field_and_what_the_broker_left_out_is_left_blank():
+    full = order_row(901, 'aapl', 'buy', 'Submitted', filled=20.0, totalQuantity=25.0, conId=265598,
+                     identityAmbiguous=True)
+    bare = {'orderId': 902, 'fillQuantityKnown': True, 'filled': 7.0}       # no symbol, side, status, conId, account
+    evidence = evidence_from_snapshot(snapshot_reply(orders=['garbage', full, bare]), [901, 902])
+    assert list(evidence.orders) == [
+        OrderObservation(order_id=901, symbol='AAPL', action='BUY', status='Submitted', filled=20.0,
+                         fill_quantity_known=True, con_id=265598, identity_ambiguous=True, total_quantity=25.0),
+        OrderObservation(order_id=902, symbol='', action='', status='', filled=7.0, fill_quantity_known=True,
+                         con_id=0, identity_ambiguous=False, total_quantity=0.0),
+    ]
+
+
+def test_an_observation_that_does_not_name_its_instrument_or_side_is_matched_on_the_proposals(tmp_duckdb_path):
+    """ports.OrderObservation.action: "'' when the broker never said". Blank is not a contradiction."""
+    reply = snapshot_reply(orders=[{'orderId': 901, 'status': 'Filled', 'filled': 25.0, 'fillQuantityKnown': True}],
+                           executions=[receipt_row('e1', 901, 25.0, 200.0)])
+    report = reconcile_sleeve('s2p', _sleeve(tmp_duckdb_path, reply))
+    assert report.inserted == 1 and report.matched_by_symbol == {'AAPL': 25.0}
+
+
+def test_a_receipt_is_copied_field_for_field_and_what_the_broker_left_out_is_left_blank():
+    full = receipt_row('e2', 901, 5.0, 0.5, cum_qty=25.0, time='2026-09-29T14:31:05+00:00')    # a sub-dollar price
+    bare = {'execId': 'e1', 'orderId': 901, 'shares': 20.0, 'cumQty': 20.0}
+    reply = snapshot_reply(executions=['garbage',                                        # not a row at all
+                                       {'execId': '', 'orderId': 901, 'shares': 1.0},   # no execId: not a receipt
+                                       receipt_row('e9', 777, 1.0, 1.0),                 # not asked about
+                                       receipt_row('e8', 901, 9.0, 1.0, account='U7654321'),   # another account
+                                       full, bare])
+    evidence = evidence_from_snapshot(reply, [901])
+    assert list(evidence.executions) == [
+        Execution(exec_id='e1', order_id=901, shares=20.0, cum_qty=20.0, price=None, time=None, account='',
+                  perm_id=0),
+        Execution(exec_id='e2', order_id=901, shares=5.0, cum_qty=25.0, price=0.5,
+                  time=dt.datetime(2026, 9, 29, 14, 31, 5, tzinfo=UTC), account=ACCOUNT, perm_id=9010),
+    ]
+
+
+def test_a_row_without_an_order_id_belongs_to_no_order_not_to_order_one():
+    reply = snapshot_reply(orders=[{'status': 'Filled', 'filled': 25.0, 'fillQuantityKnown': True, 'symbol': 'AAPL'},
+                                   {'orderId': None, 'status': 'Filled', 'filled': 25.0, 'fillQuantityKnown': True}],
+                           executions=[{'execId': 'e1', 'shares': 25.0, 'cumQty': 25.0},
+                                       {'execId': 'e2', 'orderId': 0, 'shares': 25.0, 'cumQty': 25.0}])
+    evidence = evidence_from_snapshot(reply, [1, 2])
+    assert evidence.orders == () and evidence.executions == ()
+
+
+def test_a_position_line_that_does_not_say_what_it_is_counts_as_a_stock():
+    frame = pd.DataFrame([{'symbol': 'AAPL', 'position': 25.0}, {'symbol': 'MSFT', 'position': 7.0}])
+    assert SdkGateway(FakeMMR([], frame, {})).stock_positions() == {'AAPL': 25.0, 'MSFT': 7.0}
+
+
+def test_net_liquidation_of_one_dollar_is_still_a_readable_number():
+    assert SdkGateway(FakeMMR([], pd.DataFrame(), {}, net_liq=(True, 1.0))).account_net_liquidation() == 1.0
+    assert SdkGateway(FakeMMR([], pd.DataFrame(), {}, net_liq=(True, -1.0))).account_net_liquidation() is None
+    assert SdkGateway(FakeMMR([], pd.DataFrame(), {}, net_liq=(True, INF))).account_net_liquidation() is None
+
+
+def test_a_batch_of_prices_that_fails_says_which_names_and_why(monkeypatch):
+    """sdk_gateway.price_many: "A batch that fails prices none of its names (None, with the reason logged)"."""
+    import logging
+
+    import trader.rebalance.sdk_gateway as gateway_module
+    from trader.common.logging_helper import setup_logging
+
+    class Collect(logging.Handler):
+        def __init__(self):
+            super().__init__()
+            self.said: list = []
+
+        def emit(self, record):
+            self.said.append((record.name, record.levelname, record.getMessage()))
+
+    # The first setup_logging() of a process reconfigures logging and would drop a handler attached
+    # before it (pytest's caplog included): ask for the logger first, then listen on it directly.
+    logger, listener = setup_logging(module_name='rebalance'), Collect()
+    monkeypatch.setattr(logger, 'level', logging.WARNING)
+    monkeypatch.setattr(logger, 'disabled', False)
+    logger.addHandler(listener)
+    monkeypatch.setattr(gateway_module, 'PRICE_BATCH', 3)
+    mmr = FakeMMR([], pd.DataFrame(), {name: {'last': 10.0} for name in ('A', 'B', 'C', 'D', 'E', 'F', 'G')})
+    mmr.batch_failure = lambda symbols: 'D' in symbols
+    try:
+        prices = SdkGateway(mmr).price_many(['A', 'B', 'C', 'D', 'E', 'F', 'G'])
+    finally:
+        logger.removeHandler(listener)
+    assert prices == {'A': 10.0, 'B': 10.0, 'C': 10.0, 'D': None, 'E': None, 'F': None, 'G': 10.0}
+    assert listener.said == [('rebalance', 'WARNING',
+                              'rebalance: pricing 3 names (D..F) failed: get_snapshots_batch timed out')]
+
+
+# ---------------------------------------------------------------------------
+# The production constructor and the journal's location
+# ---------------------------------------------------------------------------
+
+class _RecordingMMR:
+    """Stands in for trader.sdk.MMR in SdkGateway.connect(): records what it is built with and what is
+    called on it, and refuses everything the constructor has no business touching."""
+
+    instances: list = []
+
+    def __init__(self, *args, **kwargs):
+        self.built_with = (args, kwargs)
+        self.calls: list = []
+        type(self).instances.append(self)
+
+    def connect(self, *args, **kwargs):
+        self.calls.append(('connect', args, kwargs))
+        return self
+
+    def close(self):
+        self.calls.append(('close', (), {}))
+
+    def __getattr__(self, name):
+        raise AssertionError(f'SdkGateway.connect() touched MMR.{name}')
+
+
+@pytest.fixture
+def recording_mmr(monkeypatch):
+    import trader.sdk
+    _RecordingMMR.instances = []
+    monkeypatch.setattr(trader.sdk, 'MMR', _RecordingMMR)
+    return _RecordingMMR
+
+
+def test_connect_builds_one_sdk_connects_it_and_does_nothing_else(recording_mmr):
+    gateway = SdkGateway.connect(config_file='/etc/mmr/paper.yaml', timeout=7)
+    (mmr,) = recording_mmr.instances
+    assert mmr.built_with == ((), {'config_file': '/etc/mmr/paper.yaml', 'timeout': 7})
+    assert mmr.calls == [('connect', (), {})]
+    assert isinstance(gateway, SdkGateway) and gateway._mmr is mmr
+    gateway.close()
+    gateway.close()                                     # closing twice disconnects once
+    assert mmr.calls == [('connect', (), {}), ('close', (), {})]
+
+
+def test_connect_defaults_to_the_default_config_and_a_thirty_second_timeout(recording_mmr):
+    SdkGateway.connect()
+    (mmr,) = recording_mmr.instances
+    assert mmr.built_with == ((), {'config_file': '', 'timeout': 30})
+
+
+def test_the_cli_builds_its_gateway_with_the_config_it_was_given(recording_mmr):
+    from trader.rebalance.__main__ import _default_gateway
+    gateway = _default_gateway('/etc/mmr/live.yaml')
+    (mmr,) = recording_mmr.instances
+    assert mmr.built_with == ((), {'config_file': '/etc/mmr/live.yaml', 'timeout': 30})
+    assert mmr.calls == [('connect', (), {})] and isinstance(gateway, SdkGateway)
+
+
+@pytest.mark.parametrize('config', [{}, {'duckdb_path': ''}, {'duckdb_path': None}])
+def test_a_journal_with_no_configured_database_is_an_error_not_a_default_file(config):
+    mmr = FakeMMR([], pd.DataFrame(), {})
+    mmr._container = SimpleNamespace(config=lambda: config)
+    gateway = SdkGateway(mmr)
+    with pytest.raises(ValueError) as failure:
+        gateway.sleeve_holdings('s2p')
+    assert str(failure.value) == 'duckdb_path not configured'
+    with pytest.raises(ValueError, match='duckdb_path not configured'):
+        gateway.record_fills([_journal_row('e1', 'AAPL', 25.0)])
+
+
+def test_an_unreadable_journal_location_refuses_the_plan():
+    mmr = FakeMMR([], pd.DataFrame(), {'AAPL': {'last': 200.0}})
+    mmr._container = SimpleNamespace(config=lambda: {})
+    with pytest.raises(Refusal) as refusal:
+        make_plan(validate_targets(make_doc(weights={'AAPL': 0.5})), SdkGateway(mmr), today=TODAY)
+    assert refusal.value.code == 'JOURNAL_UNREADABLE' and 'duckdb_path not configured' in refusal.value.message

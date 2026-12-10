@@ -1,0 +1,158 @@
+"""The sleeve's holdings clamp (trader/rebalance/plan.reconcile_holdings).
+
+A sleeve holds ``floor(min(journal, IB))`` shares of a name, and a broker size that is not a finite
+number above zero is "IB shows none". The second half is one conjunct in one ``if``:
+
+    if not math.isfinite(broker_qty) or broker_qty <= 0:
+
+and until this file nothing failed when it was deleted (gap register G39, S14-D12): ``min(25.0, nan)``
+is 25.0 and ``nan <= 0`` is False, so with the guard gone a size IB could not report is held in full and a
+name that left the targets is SOLD against it.
+
+These tests were written against the inline expression, before the clamp was handed to the contracted
+kernel (``order_math.reducible_quantity``), and they pass unchanged after: a table of exact outcomes, the
+rule restated independently over every float, and the statement that the kernel and the inline expression
+are one function on everything the planner can hand them.
+"""
+from __future__ import annotations
+
+import math
+
+import pytest
+from hypothesis import example, given, settings, strategies as st
+
+from rebalance_fakes import TODAY, FakeGateway, held, make_doc
+from trader.rebalance.plan import Refusal, make_plan, reconcile_holdings
+from trader.rebalance.targets import validate_targets
+from trader.trading.order_math import reducible_quantity
+
+NAN = float('nan')
+INF = float('inf')
+ABSENT = object()
+FLAT = 'journal holds 25 but IB shows none — treated as flat'
+
+
+def _reconcile(journal, ib):
+    return reconcile_holdings({'AAPL': journal}, {} if ib is ABSENT else {'AAPL': ib})
+
+
+# ---------------------------------------------------------------------------
+# Exact outcomes, one name
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('ib', [NAN, INF, -INF, 0.0, -0.0, -3.0, ABSENT])
+def test_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):
+    """NaN is what MMR.positions() holds for a position reported without a size; +inf is no size either."""
+    assert _reconcile(25.0, ib) == ({}, [f'AAPL: {FLAT}'])
+
+
+@pytest.mark.parametrize('journal, ib, holding, warnings', [
+    (25.0, 25.0, {'AAPL': 25}, []),
+    (25.7, 30.0, {'AAPL': 25}, None),                                   # fractional journal: whole shares
+    (1.0, 1.0, {'AAPL': 1}, []),                                        # one share is a holding
+    (1.9, 1.0, {'AAPL': 1}, ['AAPL: journal holds 1.9, IB shows 1 — using 1']),
+    (25.0, 10.0, {'AAPL': 10}, ['AAPL: journal holds 25, IB shows 10 — using 10']),
+    (25.0, 24.5, {'AAPL': 24}, ['AAPL: journal holds 25, IB shows 24.5 — using 24']),
+    (25.0, 0.5, {}, ['AAPL: journal holds 25, IB shows 0.5 — using 0']),
+    (0.4, 30.0, {}, None),                                              # under one share: nothing held
+    (25.0, 50.0, {'AAPL': 25}, None),                                   # IB shows more: the sleeve's 25
+    (25.0, 1e300, {'AAPL': 25}, None),
+])
+def test_the_holding_is_the_whole_shares_of_the_smaller_of_journal_and_ib(journal, ib, holding, warnings):
+    got, said = _reconcile(journal, ib)
+    assert got == holding
+    if warnings is not None:
+        assert said == warnings
+
+
+@pytest.mark.parametrize('journal', [0.0, -5.0])
+def test_a_journal_that_holds_nothing_never_reaches_the_clamp(journal):
+    for ib in (25.0, NAN, INF, ABSENT):
+        assert _reconcile(journal, ib)[0] == {}
+
+
+# ---------------------------------------------------------------------------
+# The rule over every float, restated independently of the code
+# ---------------------------------------------------------------------------
+
+def _rule(journal: float, ib) -> int:
+    """Whole shares the sleeve holds of one name: 0 unless both sides are finite and above zero."""
+    if not (journal > 0):
+        return 0
+    if ib is ABSENT or not math.isfinite(ib) or not (ib > 0):
+        return 0
+    return math.floor(min(journal, ib))
+
+
+NAMES = ['AAA', 'BBB', 'CCC']
+_journal_qty = st.one_of(st.floats(-50.0, 600.0, allow_nan=False, allow_infinity=False), st.integers(-3, 60).map(float))
+_ib_qty = st.one_of(st.floats(-20.0, 800.0, allow_nan=False, allow_infinity=False), st.integers(-3, 60).map(float),
+                    st.sampled_from([NAN, INF, -INF, 0.0, 1e300]), st.floats(allow_nan=True, allow_infinity=True))
+
+
+@settings(max_examples=400, deadline=None)
+@example(journal={'AAA': 25.0}, ib={'AAA': NAN})
+@example(journal={'AAA': 25.0}, ib={'AAA': INF})
+@example(journal={'AAA': 25.0}, ib={'AAA': -INF})
+@example(journal={'AAA': 1.0}, ib={'AAA': 1.0})
+@example(journal={'AAA': 25.0, 'BBB': 7.0}, ib={})
+@given(journal=st.dictionaries(st.sampled_from(NAMES), _journal_qty, max_size=3),
+       ib=st.dictionaries(st.sampled_from(NAMES), _ib_qty, max_size=3))
+def test_holdings_follow_the_rule_for_every_journal_and_every_broker_book(journal, ib):
+    holdings, warnings = reconcile_holdings(journal, ib)
+    expected = {name: _rule(journal[name], ib.get(name, ABSENT)) for name in journal}
+    assert holdings == {name: shares for name, shares in expected.items() if shares > 0}
+    assert all(isinstance(shares, int) and shares > 0 for shares in holdings.values())
+    for name, quantity in journal.items():
+        unreadable = name not in ib or not math.isfinite(ib[name]) or not ib[name] > 0
+        said_flat = [w for w in warnings if w.startswith(f'{name}: ') and 'IB shows none' in w]
+        assert len(said_flat) == (1 if quantity > 0 and unreadable else 0), (name, quantity, ib.get(name), warnings)
+
+
+@settings(max_examples=400, deadline=None)
+@example(journal=25.0, ib=NAN)
+@example(journal=25.0, ib=INF)
+@example(journal=25.0, ib=-INF)
+@example(journal=25.0, ib=0.0)
+@example(journal=1.0, ib=1.0)
+@example(journal=5e-324, ib=5e-324)
+@given(journal=st.floats(min_value=0.0, exclude_min=True, allow_nan=False, allow_infinity=False),
+       ib=st.floats(allow_nan=True, allow_infinity=True))
+def test_the_contracted_kernel_and_the_inline_clamp_are_one_function(journal, ib):
+    """order_math.reducible_quantity(journal, ib) against the expression reconcile_holdings was written with,
+    for every finite journal quantity above zero (the only kind that reaches the clamp) and EVERY broker
+    float. 0.0 from the kernel is the inline guard's "IB shows none"."""
+    inline_flat = not math.isfinite(ib) or ib <= 0
+    kernel = reducible_quantity(journal, ib)
+    assert (kernel <= 0) == inline_flat
+    if not inline_flat:
+        assert kernel == min(journal, ib)
+        assert math.floor(kernel) == math.floor(min(journal, ib))
+
+
+# ---------------------------------------------------------------------------
+# Through the planner: what an unreadable size may and may not do
+# ---------------------------------------------------------------------------
+
+PRICES = {'AAPL': 200.0, 'MSFT': 400.0}
+
+
+@pytest.mark.parametrize('unreadable', [NAN, INF, -INF])
+def test_a_name_whose_broker_size_cannot_be_read_is_neither_held_nor_sold(unreadable):
+    """AAPL left the targets. The journal says 25; IB's size for it is not a number. Selling 25 would be
+    selling against a position nobody could read. (Refusing the whole plan is the other right answer:
+    it is what BUG-18's fix may do, and this test does not stand in its way.)"""
+    gateway = FakeGateway(fills=held(AAPL=25, MSFT=7), positions={'AAPL': unreadable, 'MSFT': 7}, prices=PRICES)
+    try:
+        plan = make_plan(validate_targets(make_doc(weights={'MSFT': 0.3})), gateway, today=TODAY)
+    except Refusal:
+        return
+    assert plan.holdings == {'MSFT': 7}
+    assert all(order.symbol != 'AAPL' for order in plan.orders)
+    assert [w for w in plan.warnings if 'AAPL' in w] == [f'AAPL: {FLAT}']
+
+
+def test_control_the_same_name_with_a_readable_size_is_sold_in_full():
+    gateway = FakeGateway(fills=held(AAPL=25, MSFT=7), positions={'AAPL': 25, 'MSFT': 7}, prices=PRICES)
+    plan = make_plan(validate_targets(make_doc(weights={'MSFT': 0.3})), gateway, today=TODAY)
+    assert [(o.action, o.symbol, o.quantity) for o in plan.orders] == [('SELL', 'AAPL', 25)]
