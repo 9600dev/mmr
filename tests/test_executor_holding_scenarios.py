@@ -34,13 +34,19 @@ that cannot be priced is silently absent). A third strict xfail has no number
 yet: the lifecycle machine found, on unmodified code, an exit that was deferred
 while its own position report trailed and is then held for as long as another
 strategy keeps its stop on the instrument.
+
+Each strict xfail expects an AssertionError, and only from the statements in
+its body that state the correct behaviour. Everything that leads up to them is
+set-up, and a set-up that stops arriving at the defect is an error, not an
+expected failure (see ``PremiseNotMet``).
 """
 import collections
+import contextlib
 import logging
 from types import SimpleNamespace
 
 import pytest
-from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import HealthCheck, Phase, given, settings, strategies as st
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness, ProcessDies
 from trader.strategy import auto_executor as auto_executor_module
@@ -69,6 +75,29 @@ def _open_owned(harness, quantity=140, strategy=OWNER, instrument=ALPHA, **field
     held = harness.holding(strategy, instrument.conid)
     assert held is not None and held['quantity'] == quantity
     return held
+
+
+class PremiseNotMet(Exception):
+    """The set-up of a pinned defect no longer arrives where its test needs it to be.
+
+    Deliberately NOT an AssertionError. pytest reports an AssertionError raised while a
+    strict xfail is being SET UP as "XFAIL at setup": a fixture that stopped reaching the
+    defect would keep its marker green for the wrong reason, and the marker would never
+    expire. Every strict xfail in this file therefore expects ``raises=AssertionError`` -
+    the statement in its body - and everything before that statement runs under
+    ``_premises``, which re-raises an AssertionError (a plain assert, or a contract deep
+    inside the executor) as this. Then: defect present = XFAIL; defect fixed =
+    XPASS(strict), a failure; set-up broken = an ERROR, never an expected failure.
+    """
+
+
+@contextlib.contextmanager
+def _premises(of):
+    """``with _premises(...):`` around set-up, or a decorator under ``@pytest.fixture``."""
+    try:
+        yield
+    except AssertionError as exc:
+        raise PremiseNotMet(f'{of}: {exc}') from exc
 
 
 # ---------------------------------------------------------------------------
@@ -259,6 +288,7 @@ def test_an_external_close_does_not_retire_the_holding_while_its_stop_cannot_be_
 
 
 @pytest.fixture
+@_premises('BUG-16, route (a)')
 def stop_whose_reply_was_lost(harness):
     """BUG-16, route (a): the stop is working, its placement reply never arrived, and the
     position is sold elsewhere before a later pass records the stop's id on the holding."""
@@ -277,8 +307,9 @@ def stop_whose_reply_was_lost(harness):
     return stop
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-16: an external retirement cancels only the tracked stop - a stop '
-                                       'whose placement reply was lost stays working with no position behind it')
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-16: an external retirement cancels only the tracked stop - a stop '
+                          'whose placement reply was lost stays working with no position behind it')
 def test_no_stop_outlives_an_external_retirement_when_its_placement_reply_was_lost(
         harness, stop_whose_reply_was_lost):
     assert _own_sells(harness) == [], (
@@ -286,6 +317,7 @@ def test_no_stop_outlives_an_external_retirement_when_its_placement_reply_was_lo
 
 
 @pytest.fixture
+@_premises('BUG-16, route (b)')
 def two_stops_for_one_holding(harness):
     """BUG-16, route (b): another authorised workflow replaced the stop with two halves that
     carry the strategy's reference; the holding records one of them."""
@@ -306,13 +338,15 @@ def two_stops_for_one_holding(harness):
     return halves
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-16: an external retirement cancels only the tracked stop - the other '
-                                       'half of a two-stop protection stays working')
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-16: an external retirement cancels only the tracked stop - the other '
+                          'half of a two-stop protection stays working')
 def test_no_stop_outlives_an_external_retirement_when_the_holding_had_two(harness, two_stops_for_one_holding):
     assert _own_sells(harness) == []
 
 
 @pytest.fixture
+@_premises('BUG-16, route (c)')
 def close_order_resting_when_the_position_is_sold_elsewhere(harness):
     """BUG-16, route (c), found by the lifecycle machine's model (2026-12-10): the strategy's own
     close was accepted and is resting unfilled - a market order sent after the close is held by
@@ -334,9 +368,10 @@ def close_order_resting_when_the_position_is_sold_elsewhere(harness):
     return resting
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-16: an external retirement cancels only the tracked stop - the '
-                                       'holding\'s own resting close order stays working and sells short when '
-                                       'it executes')
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-16: an external retirement cancels only the tracked stop - the '
+                          'holding\'s own resting close order stays working and sells short when '
+                          'it executes')
 def test_no_close_order_outlives_an_external_retirement(
         harness, close_order_resting_when_the_position_is_sold_elsewhere):
     assert _own_sells(harness) == [], (
@@ -345,6 +380,7 @@ def test_no_close_order_outlives_an_external_retirement(
 
 
 @pytest.fixture
+@_premises('BUG-16, the consequence of route (c)')
 def another_strategy_enters_beside_an_orphan_close(
         harness, close_order_resting_when_the_position_is_sold_elsewhere):
     """BUG-16, the consequence of route (c), found by the lifecycle machine at its long budget
@@ -359,8 +395,9 @@ def another_strategy_enters_beside_an_orphan_close(
     return bought
 
 
-@pytest.mark.xfail(strict=True, reason="BUG-16: the retired holding's resting close order executes later and sells "
-                                       "the shares ANOTHER strategy has bought since")
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="BUG-16: the retired holding's resting close order executes later and sells "
+                          "the shares ANOTHER strategy has bought since")
 def test_another_strategys_entry_is_never_sold_by_an_order_left_from_a_retired_holding(
         harness, another_strategy_enters_beside_an_orphan_close):
     broker = harness.broker
@@ -370,6 +407,7 @@ def test_another_strategys_entry_is_never_sold_by_an_order_left_from_a_retired_h
 
 
 @pytest.fixture
+@_premises('BUG-16, the consequence of route (a)')
 def reentry_beside_an_orphan_stop(harness, stop_whose_reply_was_lost):
     """BUG-16, the consequence: the strategy re-enters at half the price."""
     broker = harness.broker
@@ -383,8 +421,9 @@ def reentry_beside_an_orphan_stop(harness, stop_whose_reply_was_lost):
     return held
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-16: the orphan stop of the earlier holding is adopted by the next '
-                                       'entry by quantity alone - a stop ABOVE the new entry price')
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-16: the orphan stop of the earlier holding is adopted by the next '
+                          'entry by quantity alone - a stop ABOVE the new entry price')
 def test_a_new_entry_is_never_protected_by_a_stop_priced_off_an_earlier_holding(
         harness, reentry_beside_an_orphan_stop):
     cost = reentry_beside_an_orphan_stop['avg_cost']
@@ -820,6 +859,7 @@ def test_closing_one_holding_leaves_the_other_strategy_and_the_other_instrument_
 
 
 @pytest.fixture
+@_premises('an exit deferred inside the gap between a fill and its position report')
 def exit_deferred_while_its_position_report_trailed(harness):
     """Two strategies hold one instrument. OTHER's entry has just filled; IB has reported the
     execution and not yet the position it creates (0.38 s on 2026-12-09), so the account the
@@ -842,10 +882,11 @@ def exit_deferred_while_its_position_report_trailed(harness):
     return owners_stop
 
 
-@pytest.mark.xfail(strict=True, reason="NEW (found by WP-12's lifecycle machine, no BUG number yet): an exit deferred "
-                                       "while its own position report trailed waits for as long as ANOTHER "
-                                       "strategy's stop on the instrument keeps working, although the account "
-                                       "now holds the shares")
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="NEW (found by WP-12's lifecycle machine, no BUG number yet): an exit deferred "
+                          "while its own position report trailed waits for as long as ANOTHER "
+                          "strategy's stop on the instrument keeps working, although the account "
+                          "now holds the shares")
 def test_an_exit_deferred_while_its_position_report_trailed_goes_out_once_it_has_arrived(
         harness, exit_deferred_while_its_position_report_trailed):
     """The report arrives a moment later: the account holds 147 and OWNER's stop reserves 7 of
@@ -853,7 +894,8 @@ def test_an_exit_deferred_while_its_position_report_trailed_goes_out_once_it_has
     leave the exit waiting for OWNER to give up a stop that has nothing to do with it."""
     broker, owners_stop = harness.broker, exit_deferred_while_its_position_report_trailed
     broker.deliver_position_reports()
-    assert broker.position(ALPHA.conid) == 147
+    with _premises('the position report has arrived'):
+        assert broker.position(ALPHA.conid) == 147
     for _ in range(6):
         harness.clock.advance(301)
         harness.manage()
@@ -904,6 +946,7 @@ class _Heard(logging.Handler):
         self.records.append((record.levelno, record.getMessage()))
 
 
+@_premises('a priced holding, and what an operator is told about its protection')
 def _protection_seen(pct, price):
     """A priced holding under a given stop percentage, after three management passes: its
     working stops, and every WARNING-or-louder line of the executor that mentions protection."""
@@ -924,6 +967,11 @@ def _protection_seen(pct, price):
     # The holding is real and its cost is known: nothing about it is "pending".
     assert held['cost_evaluable'] and held['avg_cost'] == price
     assert any('OPENED' in message for _level, message in heard.records), 'premise: the executor is being heard'
+    # ...and a stop that IS working is the disaster stop: one order, the whole holding, strictly
+    # between zero and the entry. (Stated here so that a wrong stop can never pass for BUG-54.)
+    assert len(stops) <= 1 and all(
+        (stop['orderType'], stop['action'], stop['totalQuantity']) == ('STP', 'SELL', 140)
+        and 0 < stop['auxPrice'] < price for stop in stops), stops
     warnings = [message for level, message in heard.records
                 if level >= logging.WARNING and any(word in message.lower() for word in ('protect', 'stop'))]
     return SimpleNamespace(price=price, stops=stops, warnings=warnings)
@@ -943,9 +991,10 @@ def test_a_holding_whose_stop_can_be_priced_has_one(protection_seen_by_an_operat
     assert stop['orderType'] == 'STP' and stop['action'] == 'SELL'
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
-                                       'executor places nothing and logs nothing - the only dead-feed protection '
-                                       'is silently absent')
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
+                          'executor places nothing and logs nothing - the only dead-feed protection '
+                          'is silently absent')
 @pytest.mark.parametrize('protection_seen_by_an_operator', [('100', 100.0), ('150', 100.0), ('8', 0.0101)],
                          ids=['hundred-percent', 'above-hundred-percent', 'sub-cent-stop'], indirect=True)
 def test_a_holding_without_a_stop_says_why(protection_seen_by_an_operator):
@@ -954,15 +1003,17 @@ def test_a_holding_without_a_stop_says_why(protection_seen_by_an_operator):
     assert seen.stops or seen.warnings, 'no disaster stop and not a word about it at WARNING or above'
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
-                                       'executor places nothing and logs nothing')
-@settings(max_examples=20, derandomize=True, deadline=None, database=None,
+# No shrinking: the failure is expected, so the smallest example of it buys nothing and cost
+# 14 s on every run of this file (and of every mutant that reaches the executor).
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
+                          'executor places nothing and logs nothing')
+@settings(max_examples=20, derandomize=True, deadline=None, database=None, phases=[Phase.generate],
           suppress_health_check=[HealthCheck.too_slow])
 @given(pct=st.one_of(st.integers(1, 99), st.integers(100, 250)).map(str),
        price=st.sampled_from([0.0101, 0.02, 1.37, 37.25, 100.0, 4810.5]))
 def test_for_any_stop_percentage_and_entry_price_a_holding_has_a_stop_or_says_why(pct, price):
-    """The same statement over every configured percentage and a spread of entry prices."""
+    """The same statement over every configured percentage and a spread of entry prices.
+    (That a stop which IS placed protects the holding is a premise of ``_protection_seen``.)"""
     seen = _protection_seen(pct, price)
     assert seen.stops or seen.warnings, f'pct={pct} entry={price}: no disaster stop and not a word about it'
-    for stop in seen.stops:
-        assert 0 < stop['auxPrice'] < price and stop['totalQuantity'] == 140
