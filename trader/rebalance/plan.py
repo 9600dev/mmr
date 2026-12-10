@@ -26,7 +26,7 @@ from typing import Iterable, Mapping, Optional, Sequence
 
 from trader.rebalance.ports import Gateway, Pricer, ProposalRecord
 from trader.rebalance.targets import Targets
-from trader.trading.order_math import whole_shares_for_notional
+from trader.trading.order_math import reducible_quantity, whole_shares_for_notional
 
 MAX_TARGET_AGE_SESSIONS = 5          # D15: targets older than 5 trading days are refused
 DEFAULT_BAND_PCT = 0.25              # no-trade band as % of sleeve capital, per name
@@ -200,10 +200,14 @@ def reconcile_holdings(journal: Mapping[str, float],
                 warnings.append(f'{sym}: journal is net short {journal_qty:g} — treated as flat')
             continue
         broker_qty = ib.get(sym, 0.0)
-        if not math.isfinite(broker_qty) or broker_qty <= 0:
+        # The never-oversell clamp is the contracted kernel's (the one the executor's close and the
+        # protective stop use), not an inline min(): `min(25.0, nan)` is 25.0 and `nan <= 0` is False,
+        # so a size IB could not report would be held in full - and sold. 0.0 = none, or not knowable.
+        clamped = reducible_quantity(journal_qty, broker_qty)
+        if clamped <= 0:
             warnings.append(f'{sym}: journal holds {journal_qty:g} but IB shows none — treated as flat')
             continue
-        held = int(math.floor(min(journal_qty, broker_qty)))
+        held = int(math.floor(clamped))
         if broker_qty + 1e-9 < journal_qty:
             warnings.append(f'{sym}: journal holds {journal_qty:g}, IB shows {broker_qty:g} — using {held}')
         if held > 0:
