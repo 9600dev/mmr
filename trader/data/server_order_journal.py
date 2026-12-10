@@ -23,17 +23,32 @@ from trader.data.execution_journal import ExecutionJournal
 # TypeError and OverflowError are listed because they are what the body does
 # today for two inputs no caller passes (an unhashable `action`; an int
 # `quantity` too large for a float), not because they are intended.
+#
+# Every test a clause makes of an ARGUMENT is the body's own test, written
+# with the body's own operators and in the body's order (`conid <= 0`,
+# membership in the SET {'BUY', 'SELL'}, the truth value of the reference).
+# A paraphrase is the same for every value a caller passes and is not the
+# same for every object: `x in ('BUY', 'SELL')` compares where the set hashes
+# first, and `reference != ''` is not `bool(reference)` for a str subclass. A
+# clause that asked its own question could contradict the body about an input
+# the body had decided, and turn its ValueError into a contract error. For
+# the same reason a recorded field is compared with its argument the way a
+# container compares (the same object, or an equal one). One clause still
+# says more than the body's tests: the recorded quantity equals `float()` of
+# the one given. No NaN equals itself, so an object that compares as a finite
+# positive number and converts to NaN is refused here where the body alone
+# would record the NaN. No caller can pass one (`num()` gives a plain float).
 @deal.raises(ValueError, TypeError, OverflowError)
 @deal.reason(
     ValueError,
     lambda conid, action, quantity, is_exit, broker_reference: (
         not (conid is None and action is None and quantity is None and is_exit is None)
-        and not (isinstance(conid, int) and not isinstance(conid, bool) and conid > 0
-                 and action in ('BUY', 'SELL')
+        and not (isinstance(conid, int) and not isinstance(conid, bool) and not conid <= 0
+                 and action in {'BUY', 'SELL'}
                  and isinstance(is_exit, bool)
-                 and isinstance(quantity, (int, float)) and not isinstance(quantity, bool)
+                 and isinstance(quantity, (float, int)) and not isinstance(quantity, bool)
                  and math.isfinite(quantity) and 0 < quantity < sys.float_info.max
-                 and isinstance(broker_reference, str) and broker_reference != '')),
+                 and isinstance(broker_reference, str) and bool(broker_reference))),
     message='refused a scope that is exact, or the unscoped (legacy) form')
 @deal.ensure(
     lambda _: (_.result is None) == (
@@ -44,18 +59,18 @@ from trader.data.execution_journal import ExecutionJournal
     message='a scoped reservation carries exactly its five fields')
 @deal.ensure(
     lambda _: _.result is None or (
-        isinstance(_.conid, int) and not isinstance(_.conid, bool) and _.conid > 0
-        and _.result['conid'] == _.conid),
+        isinstance(_.conid, int) and not isinstance(_.conid, bool) and not _.conid <= 0
+        and (_.result['conid'] is _.conid or _.result['conid'] == _.conid)),
     message='a scoped reservation names an exact positive conId')
 @deal.ensure(
-    lambda _: _.result is None or (_.action in ('BUY', 'SELL') and _.result['action'] == _.action),
+    lambda _: _.result is None or (
+        _.action in {'BUY', 'SELL'} and (_.result['action'] is _.action or _.result['action'] == _.action)),
     message='a scoped reservation is a BUY or a SELL')
 @deal.ensure(
     lambda _: _.result is None or (
-        isinstance(_.quantity, (int, float)) and not isinstance(_.quantity, bool)
+        isinstance(_.quantity, (float, int)) and not isinstance(_.quantity, bool)
         and math.isfinite(_.quantity) and 0 < _.quantity < sys.float_info.max
-        and type(_.result['quantity']) is float and _.result['quantity'] == float(_.quantity)
-        and _.result['quantity'] > 0),
+        and type(_.result['quantity']) is float and _.result['quantity'] == float(_.quantity)),
     message='a scoped reservation has a finite positive quantity below the unset sentinel')
 @deal.ensure(
     lambda _: _.result is None or (
@@ -63,8 +78,9 @@ from trader.data.execution_journal import ExecutionJournal
     message='a scoped reservation says whether it is an exit')
 @deal.ensure(
     lambda _: _.result is None or (
-        isinstance(_.broker_reference, str) and _.broker_reference != ''
-        and _.result['broker_reference'] == _.broker_reference),
+        isinstance(_.broker_reference, str) and bool(_.broker_reference)
+        and (_.result['broker_reference'] is _.broker_reference
+             or _.result['broker_reference'] == _.broker_reference)),
     message='a scoped reservation carries the reference the broker order will carry')
 def _reservation_metadata(conid, action, quantity, is_exit, broker_reference):
     if conid is None and action is None and quantity is None and is_exit is None:
