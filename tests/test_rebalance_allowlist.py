@@ -12,15 +12,17 @@ functional test too, because no test executed it.
 Here every rule is the other way round: what the package MAY import, which members of the trading
 surface it may name (the surface is read off the real classes, so a method added to the SDK tomorrow is
 forbidden without anyone remembering to list it), what it may do with the SDK handle and the two stores,
-which SQL statements it may hold, which builtins and dunders it may touch, which members of a file path
-it may name (it reads targets files and writes, renames and removes nothing: a YAML file is another way
-to change what trades), and exactly which commands ``scripts/sleeve_upkeep.py`` may run. Anything else -
-including a new module - fails until it is added here by someone who has looked at it.
+which SQL statements it may hold and what it may call on a database connection, which builtins and
+dunders it may touch, which members of a file path it may name (it reads targets files and writes,
+renames and removes nothing: a YAML file is another way to change what trades), and exactly which
+commands ``scripts/sleeve_upkeep.py`` may run. Anything else - including a new module - fails until it
+is added here by someone who has looked at it.
 
 What a static check on Python cannot do is prove: it reads names, not types. A call made through a
-name the package already uses for its own data (``.append(`` on a DuckDB connection), or SQL assembled
-from pieces at run time, is not seen. The ports (``test_ports_cannot_express_a_trading_action``) and the
-fakes that raise on a trading call are the other two layers.
+name the package already uses for its own data (``.append(``, which on a DuckDB connection writes a
+table), on an object the rules cannot follow back to a connection, a store or the SDK, is not seen.
+The ports (``test_ports_cannot_express_a_trading_action``) and the fakes that raise on a trading call
+are the other two layers.
 """
 from __future__ import annotations
 
@@ -596,6 +598,71 @@ def test_what_is_executed_is_always_one_of_those_statements_written_out_in_place
                 executed[name] = executed.get(name, 0) + 1
     # fills.py: table-exists probe, schema, dedupe probe, insert, holdings, list. offline.py: the closes.
     assert executed == {'fills.py': 6, 'offline.py': 1}
+
+
+# A statement can be run without `execute` and without a literal: `conn.sql('UP' + 'DATE proposals ...')`,
+# `conn.executemany(verb + ' proposals SET status = ? WHERE id = ?', rows)`. So what may be CALLED on a
+# database connection is listed too. Per module: the names it uses that are also members of a DuckDB
+# connection or of the project's connection wrapper (the comment says what each is here). Names that
+# Python's own containers have as well (`append`, `values`) are not counted - the package appends to
+# lists everywhere - and are closed for the connection itself by the rule after this one.
+DATABASE_NAMES = {
+    '__main__.py': {'complete'},                                # ProposeResult.complete
+    'fills.py': {'execute', 'fetchone', 'fetchall',             # on the connection the wrapper hands a callback
+                 'execute_atomic', 'get_instance',              # on the wrapper
+                 'complete'},                                   # ExecutionEvidence.complete
+    'offline.py': {'execute', 'fetchall', 'close'},             # the read-only bars database
+    'render.py': {'complete'},
+    'sdk_gateway.py': {'close', 'query'},                       # SdkGateway.close; ProposalStore.query
+}
+
+
+@pytest.mark.parametrize('name', _modules())
+def test_a_module_names_only_the_listed_members_of_a_database_connection(name):
+    import duckdb
+    from trader.data.duckdb_store import DuckDBConnection
+    surface = _public_and_private(duckdb.DuckDBPyConnection) | _public_and_private(DuckDBConnection)
+    assert {'sql', 'executemany', 'execute', 'append', 'table', 'register', 'commit', 'cursor', 'query',
+            'execute_atomic'} <= surface                             # the guard on the guard
+    for container in (dict, list, set, frozenset, tuple, str):
+        surface -= set(dir(container))
+    assert {'sql', 'executemany', 'execute', 'table', 'register', 'execute_atomic'} <= surface
+    assert _attributes(name) & surface == DATABASE_NAMES.get(name, set()), f'trader/rebalance/{name}'
+
+
+def test_a_connection_is_only_asked_to_execute_and_what_it_answers_only_to_fetch():
+    """In the two modules that hold one. `append` is not in the table above - and a DuckDB connection
+    has an `append` that writes a table: on the connection itself only these are read, it is never
+    used as a value (so it has no other name), and what `execute` returns is fetched from or dropped."""
+    for name, handle, allowed in (('fills.py', 'conn', {'execute'}), ('offline.py', 'con', {'execute', 'close'})):
+        parents = _parents(name)
+        read = {node.attr for node in ast.walk(_tree(name)) if isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Name) and node.value.id == handle}
+        assert read == allowed, f'trader/rebalance/{name}: {sorted(read)} read off the connection'
+        for node in ast.walk(_tree(name)):
+            if isinstance(node, ast.Name) and node.id == handle and isinstance(node.ctx, ast.Load):
+                parent = parents[node]
+                to_the_table_probe = (isinstance(parent, ast.Call) and parent.args == [node] and not parent.keywords
+                                      and ast.unparse(parent.func) == 'self._exists')
+                assert (isinstance(parent, ast.Attribute) and parent.value is node) or to_the_table_probe, (
+                    f'{_where(name, node)}: the connection used as a value (aliased or handed on)')
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'execute'
+                    and isinstance(node.func.value, ast.Name) and node.func.value.id == handle):
+                user = parents[node]
+                fetched = isinstance(user, ast.Attribute) and user.attr in ('fetchone', 'fetchall')
+                assert fetched or isinstance(user, ast.Expr), (
+                    f'{_where(name, node)}: the result of execute() used for more than a fetch')
+    # fills.py never opens a connection: it is handed one by execute_atomic, in these callbacks only
+    callbacks = sorted(ast.unparse(node.args[0]) for node in ast.walk(_tree('fills.py')) if isinstance(node, ast.Call)
+                       and isinstance(node.func, ast.Attribute) and node.func.attr == 'execute_atomic')
+    assert callbacks == ['_insert', '_read', '_read', 'self._exists']
+    handed = [node for node in ast.walk(_tree('fills.py'))
+              if isinstance(node, ast.FunctionDef) and node.name in ('_exists', '_insert', '_read')]
+    assert len(handed) == 4 and all([argument.arg for argument in node.args.args] == ['conn'] for node in handed)
+    # offline.py: the one connection is the one opened read-only, bound to `con`
+    opened = [ast.unparse(node.targets[0]) for node in ast.walk(_tree('offline.py')) if isinstance(node, ast.Assign)
+              and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == 'duckdb.connect']
+    assert opened == ['con']
 
 
 def test_the_offline_bars_database_is_opened_read_only_and_the_journal_through_the_project_wrapper():

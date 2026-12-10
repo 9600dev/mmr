@@ -39,6 +39,17 @@ def _reconcile(journal, ib):
 # ---------------------------------------------------------------------------
 # Exact outcomes, one name
 # ---------------------------------------------------------------------------
+#
+# What the next test and the rule restated further down are NOT: a statement that "treated as flat" is
+# the right answer for a size nobody could read, or for a name IB does not list. That is BUG-18 - the
+# sleeve then buys the name again - pinned as strict xfails in
+# tests/invariants/test_rebalance_unreadable_book.py. These outcomes are pinned exactly because the
+# clamp was handed to the contracted kernel under them and had to come out the same. A fix of BUG-18
+# that refuses such a book (reconcile_holdings raising for a NaN / +-inf size, or for an empty book
+# beside a journal) is EXPECTED to fail the NaN / +-inf / absent rows here and `_rule` below: change
+# them with the fix. They are a characterization of today, not spec. The same goes for the two "IB
+# shows more: the sleeve's 25" rows of the next table if IB at a multiple of the journal is ever made
+# a refusal (BUG-19; the owner's decision, because the spec's P4 pins "outside shares" today).
 
 @pytest.mark.parametrize('ib', [NAN, INF, -INF, 0.0, -0.0, -3.0, ABSENT])
 def test_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):
@@ -76,7 +87,9 @@ def test_a_journal_that_holds_nothing_never_reaches_the_clamp(journal):
 # ---------------------------------------------------------------------------
 
 def _rule(journal: float, ib) -> int:
-    """Whole shares the sleeve holds of one name: 0 unless both sides are finite and above zero."""
+    """Whole shares the sleeve holds of one name: 0 unless both sides are finite and above zero.
+    (Today's rule. "0, and carry on" for an unreadable or absent broker size is what BUG-18's fix is
+    expected to change - see the note above.)"""
     if not (journal > 0):
         return 0
     if ib is ABSENT or not math.isfinite(ib) or not (ib > 0):

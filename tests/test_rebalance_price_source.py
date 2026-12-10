@@ -48,10 +48,15 @@ MISSING = object()                    # the key is absent from the snapshot
 # ---------------------------------------------------------------------------
 
 def _usable(value) -> float | None:
-    """A snapshot field is a price when it is a finite number above zero. Anything else is not."""
-    if value is MISSING or value is None or isinstance(value, str):
+    """A snapshot field is a price when it reads as a finite number above zero. Anything else is not.
+    "Reads as a number" is float()'s reading: a number, or text that spells one - pinned by exact
+    examples in "what a field that is not a float is read as", below."""
+    if value is MISSING or value is None:
         return None
-    number = float(value)
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
     return number if math.isfinite(number) and number > 0 else None
 
 
@@ -126,9 +131,34 @@ def test_numbers_that_arrive_as_other_numeric_types_are_read_as_numbers():
     assert isinstance(price_from_snapshot({'last': Decimal('200.5')}), float)
 
 
+# What a field that is not a float is read as. TODAY'S READING, pinned so that it cannot change
+# unnoticed - not a statement that it is right. MMR.snapshot and snapshots_by_symbol hand the adapter
+# floats and None; text or a bool is what a field would be after some other transport.
+#   * text that spells a number is read as that number (the planner's own check, plan._priced, reads a
+#     price the same way);
+#   * True is read as a price of $1.00. The planner refuses a bool price
+#     (tests/test_rebalance_mutation_kills.py::test_bool_and_text_prices_are_unpriceable) - and can no
+#     longer do so once the adapter has turned it into the float 1.0. Recorded for the owner.
+@pytest.mark.parametrize('value, read_as', [
+    ('101.5', 101.5), (' 101.5 ', 101.5), ('1e2', 100.0), ('7', 7.0),
+    (True, 1.0),
+    ('-3', None), ('0', None), ('nan', None), ('inf', None), ('', None), ('1,000', None), ('101.5 USD', None),
+    (False, None), ([101.5], None), ({'price': 101.5}, None),
+])
+def test_today_a_field_is_read_the_way_float_reads_it_numeric_text_and_true_included(value, read_as):
+    for field in ('last', 'close'):
+        assert price_from_snapshot(_snap(**{field: value})) == read_as
+    # as one side of a quote, beside a real ask of 200 (bid) or a real bid of 0.5 (ask)
+    assert price_from_snapshot(_snap(bid=value, ask=200.0)) == (None if read_as is None else (read_as + 200.0) / 2)
+    assert price_from_snapshot(_snap(bid=0.5, ask=value)) == (None if read_as is None else (0.5 + read_as) / 2)
+    assert _usable(value) == read_as                 # ... and the rule restated above reads it the same way
+
+
 _positive = st.floats(min_value=0.01, max_value=1e6, allow_nan=False, allow_infinity=False)
 _not_a_price = st.sampled_from([NAN, -1.0, 0.0, -0.0, INF, -INF, -250.0, None, 'n/a', '', MISSING])
-_field = st.one_of(_positive, _positive, _not_a_price, st.integers(1, 5000))
+# numbers that do not arrive as floats: text that spells one (or does not), a bool, a Decimal
+_not_a_float = st.sampled_from(['101.5', ' 7 ', '250', '-3', '0', 'nan', 'inf', True, False, Decimal('99.25')])
+_field = st.one_of(_positive, _positive, _not_a_price, st.integers(1, 5000), _not_a_float)
 # bid and ask drawn from one short list as well, so equal and crossed quotes are common
 _quote_side = st.one_of(_field, st.sampled_from([99.0, 100.0, 100.5]))
 
@@ -570,6 +600,21 @@ def test_a_stored_proposal_reaches_the_planner_field_for_field():
                        group='sleeve_s2p', created_at=None, metadata={}, order_ids=()),
     ]
     assert mmr.store.calls == [('query', None, 1_000_000)]              # every status, not the SDK's 50 newest
+
+
+def test_a_sleeve_whose_name_begins_with_another_sleeves_name_keeps_its_own_proposals():
+    """``sleeve_s2p`` and ``sleeve_s2p_live`` are two sleeves: a group is compared whole. Matched by its
+    beginning, the longer sleeve's proposals - and with them its broker order ids, the journal's only
+    evidence of what a sleeve bought - would be the shorter sleeve's as well."""
+    rows = [_row(1, 'AAPL', 'BUY', 25, 'EXECUTED', group='sleeve_s2p', order_ids=[901]),
+            _row(2, 'MSFT', 'BUY', 7, 'EXECUTED', group='sleeve_s2p_live', order_ids=[902]),
+            _row(3, 'NVDA', 'BUY', 4, 'PENDING', group='sleeve_s2'),
+            _row(4, 'TSLA', 'BUY', 9, 'PENDING', group='SLEEVE_S2P')]
+    gateway = SdkGateway(FakeMMR(rows, pd.DataFrame(), {}))
+    assert [(r.id, tuple(r.order_ids)) for r in gateway.proposals_in_group('sleeve_s2p')] == [(1, (901,))]
+    assert [(r.id, tuple(r.order_ids)) for r in gateway.proposals_in_group('sleeve_s2p_live')] == [(2, (902,))]
+    assert [r.id for r in gateway.proposals_in_group('sleeve_s2')] == [3]
+    assert gateway.proposals_in_group('sleeve') == [] and gateway.proposals_in_group('') == []
 
 
 def test_asking_about_no_orders_is_answered_without_the_broker_as_complete_evidence_of_nothing():

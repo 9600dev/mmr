@@ -67,6 +67,23 @@ def test_a_capital_of_at_most_six_significant_digits_reaches_next_months_decisio
     assert float(_capital_argument(capital)) == capital
 
 
+def test_the_capital_is_that_of_the_sleeves_newest_decision_not_of_an_older_one():
+    """Three months of decisions with three capitals (and a sidecar and a stray file that are not
+    decisions): next month is sized on the newest decision's capital."""
+    with tempfile.TemporaryDirectory() as tmp:
+        folder = Path(tmp) / 'paper_s2p'
+        folder.mkdir()
+        for as_of, capital in (('2026-06-30', 11_111), ('2026-08-31', 33_333), ('2026-07-31', 22_222)):
+            document = make_doc(sleeve='paper_s2p', capital_usd=capital, as_of=as_of, prices_as_of=as_of)
+            (folder / f'{as_of}.json').write_text(json.dumps(document), encoding='utf-8')
+        (folder / '2026-09-30.benchmark.json').write_text(json.dumps({'capital_usd': 99_999}), encoding='utf-8')
+        (folder / 'notes.json').write_text(json.dumps({'capital_usd': 88_888}), encoding='utf-8')
+        steps = upkeep.plan_steps(SESSION, ['paper_s2p'], Path(tmp), first_of_month=True, skip_bars=True,
+                                  python='python3', reports_dir=Path(tmp) / 'reports')
+    (targets,) = [step for step in steps if step.name == 'targets']
+    assert float(targets.argv[targets.argv.index('--capital') + 1]) == 33_333
+
+
 CHANGED_TODAY = [1_234_567.89, 123_456.78, 1_000_001.0, 12_345.67, 100_000.5, 2_500_000.25]
 
 
