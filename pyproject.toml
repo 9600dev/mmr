@@ -806,4 +806,16 @@ pytest_add_cli_args_test_selection = [
     "tests/test_compaction_concurrent_writer.py",
     "tests/test_db_backup.py",
     "tests/test_db_compact.py",
+    # WP-26 (services on state older than, or foreign to, the broker). The
+    # fast files only: a trader restarted on a journaled working order
+    # (order_lifecycle's hydration), and in auto_executor the rule that a
+    # holding the broker holds PART of is kept (_reconcile_once), the lookup
+    # of a stuck open's proposals by intent id (_resolve_unsubmitted_open) and
+    # the FILLED skip (_reconcile_intents). The restart state machines and the
+    # two-service scenarios are deliberately not here: they cover most of the
+    # executor and would be re-run for every surviving mutant.
+    "tests/invariants/test_stale_checkpoint_release.py",
+    "tests/test_executor_partial_broker_holding.py",
+    "tests/test_proposal_number_identity.py",
+    "tests/test_snapshot_pair_skew.py",
 ]

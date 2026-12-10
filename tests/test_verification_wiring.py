@@ -150,6 +150,13 @@ _ORACLE_EXCLUSIONS = {
     # function on the order path would pay it, for a file whose statements are
     # about a module that is not mutated.
     'tests/invariants/test_placement_fault_table.py',
+    # WP-26: an exhaustive table and a sampled property over journal states,
+    # each state built by two or three real trader starts (about 20 s). Its
+    # subject - the reservation classifier in trading_runtime.py - is outside
+    # the mutation scope; what it reaches inside the scope (the tracker's
+    # hydration in order_lifecycle.py) is constrained by
+    # tests/invariants/test_stale_checkpoint_release.py, which IS in the oracle.
+    'tests/invariants/test_reservation_release_exists.py',
 }
 
 
