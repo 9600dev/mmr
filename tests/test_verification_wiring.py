@@ -128,6 +128,21 @@ _ORACLE_EXCLUSIONS = {
     # they also touch has its own machine in the oracle.
     'tests/invariants/test_reconnect_driver_machine.py',
     'tests/invariants/test_ticker_publication_machine.py',
+    # WP-23 (price provenance). The quote path lives in
+    # trader/listeners/ibreactive.py, which is outside the mutation scope: no
+    # mutant is generated there for these to constrain. Their measure is the
+    # package's kill table (named wrong implementations applied by hand).
+    'tests/invariants/test_quote_completeness.py',
+    'tests/invariants/test_quote_request_leaves_feed.py',
+    'tests/invariants/test_snapshot_batch_identity.py',
+    # WP-23. Order-level properties through the real Trader on both order paths
+    # and through MMR.approve: the '> 0' price readers and the (missing) age
+    # check they pin are in trading_runtime.py, executioner.py and sdk.py, all
+    # outside the mutation scope, and each example builds a Trader (seconds per
+    # mutant if listed). They join the oracle of the pure module when the
+    # price selection is extracted (trader/trading/quote_price.py, WP-30).
+    'tests/invariants/test_no_quote_is_not_a_price.py',
+    'tests/invariants/test_price_has_an_age.py',
 }
 
 
