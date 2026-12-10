@@ -330,6 +330,22 @@ only_mutate = [
     # replaced by a constant disconnects a gate without any gate being wrong.
     "trader/trading/signal_codec.py",
     "trader/strategy/signal_handoff.py",
+    # WP-15 (2026-12-11). The risk gate's limits, their coercion and its
+    # decision, extracted from risk_gate.py into a module CrossHair can import.
+    # "Approved" used to be related only to its own record; here it is related
+    # to the limits, and a wrong comparison approves an order past a limit.
+    "trader/trading/gate_decision.py",
+    # The operator's instrument-level control (denylist / allowlist, venue and
+    # security-type rules). A wrong venue derivation lets a denied listing
+    # trade because the order was routed through SMART; it had no mutation
+    # measurement and the two branches that matter survived every test.
+    # KNOW WHAT THIS MEASURES: mutmut skips every DECORATED CLASS, and
+    # TradingFilter is a @dataclass, so is_allowed / is_empty / load / save are
+    # not mutated by this entry at all - only _string_list, _default_path and
+    # ReloadingTradingFilter (56 mutants). The filter's own methods were
+    # measured once by hand with mutmut's operators on the same source with the
+    # decorator written as a call after the class (224 mutants; WP-15 report).
+    "trader/trading/trading_filter.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -661,4 +677,22 @@ pytest_add_cli_args_test_selection = [
     "tests/invariants/test_signal_handoff_fields.py",
     "tests/test_worker_signal_boundary.py",
     "tests/test_signal_contracts.py",
+    # WP-15 (2026-12-11): the risk gate's decision and the trading filter.
+    # The characterization file is RiskGate.evaluate against a frozen copy of
+    # itself (verdict, reason text, record, event-store reads, log lines); the
+    # invariants are the limits as facts; the order-path files reach both
+    # modules through place_expressive_order and place_order_simple.
+    # NOT tests/invariants/test_turnover_cap_machine.py (see _ORACLE_EXCLUSIONS
+    # in tests/test_verification_wiring.py).
+    "tests/test_gate_decision_characterization.py",
+    "tests/invariants/test_gate_decision.py",
+    "tests/test_gate_decision_kills.py",
+    "tests/test_risk_gate_kills.py",
+    "tests/test_gate_inputs_order_path.py",
+    "tests/test_rate_bucket_order_paths.py",
+    "tests/test_turnover_audit_rows.py",
+    "tests/invariants/test_trading_filter_properties.py",
+    "tests/test_filter_venue_order_paths.py",
+    "tests/test_trading_filter.py",
+    "tests/test_trading_filter_kills.py",
 ]

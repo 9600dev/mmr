@@ -104,6 +104,13 @@ _ORACLE_EXCLUSIONS = {
     # it; in the oracle it would only add a real runtime, a temporary DuckDB and
     # sixty Hypothesis examples to every stats pass.
     'tests/invariants/test_tick_routing.py',
+    # WP-15. A state machine that places real orders through both order paths
+    # over a DuckDB event store: seconds per run, and minutes of Hypothesis
+    # shrinking for every mutant only it would kill. What it adds over
+    # tests/invariants/test_gate_decision.py (in the oracle, same window and
+    # same fold, in milliseconds) is the audit WRITER in executioner.py, which
+    # is not in the mutation scope.
+    'tests/invariants/test_turnover_cap_machine.py',
 }
 
 

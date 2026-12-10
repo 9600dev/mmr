@@ -174,6 +174,12 @@ TARGETS = [
     "trader.strategy.signal_handoff.stated_number",
     ("trader.strategy.signal_handoff.stated_count", 10),
     ("trader.strategy.signal_handoff.declared_conids", 10),
+    # WP-15: the risk gate. coerce_limit: a limit that gets through is finite,
+    # not negative, at most 1 when a fraction, of its field's type.
+    # gate_decision: an approved open implies every limit held on inputs that
+    # were read and are finite (three conditions, ~20 s each).
+    "trader.trading.gate_decision.coerce_limit",
+    "trader.trading.gate_decision.gate_decision",
 ]
 
 
