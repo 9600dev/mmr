@@ -180,6 +180,32 @@ TARGETS = [
     # were read and are finite (three conditions, ~20 s each).
     "trader.trading.gate_decision.coerce_limit",
     "trader.trading.gate_decision.gate_decision",
+    # WP-15, after review: the five checks gate_decision is made of, each on
+    # its own. When the decision was one function, the review seeded six
+    # defects into it and ran this budget: one was reported. The search spent
+    # its 20 s on the first checks and never reached concentration or
+    # turnover, so a clean result said nothing about them. Each check is now
+    # contracted and searched alone - it refuses exactly when its fact does
+    # not hold, and only a refusal carries a reason - and fifteen defects
+    # seeded one at a time into the checks (isfinite guards removed, a cap that
+    # forgets the order being judged, a limit that never binds, a history that
+    # was not read taken as empty, ...) are each reported NOT-CLEAN on their
+    # own check at 20 s per condition.
+    # KNOW WHAT EACH ENTRY COVERS. CrossHair does not report a callee's failed
+    # postcondition against its caller, so a defect INSIDE a check shows on
+    # the check's entry and not on gate_decision's: all fifteen are clean
+    # there, by design. The gate_decision entry covers the composition - that
+    # the decision stops at the first refusal and approves only on all five
+    # facts. Of eight defects seeded into the composition itself, six are
+    # reported at this budget; a check dropped from the END of the sequence
+    # (order rate, turnover) is not, and is held by tests instead
+    # (tests/test_gate_decision_kills.py, tests/invariants/test_gate_decision.py).
+    # The matrix, with timings, is in the WP-15 report.
+    "trader.trading.gate_decision.open_orders_check",
+    "trader.trading.gate_decision.daily_loss_check",
+    "trader.trading.gate_decision.concentration_check",
+    "trader.trading.gate_decision.order_rate_check",
+    "trader.trading.gate_decision.turnover_check",
 ]
 
 
