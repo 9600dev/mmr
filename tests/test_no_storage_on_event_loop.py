@@ -23,12 +23,27 @@ made during an operation:
 * and, deterministically: with nobody else holding the file, nothing sleeps
   on the loop thread - the store waits for a held file by sleeping, so a
   sleep there is the loop standing still.
+
+The other store on the placement path is the SQLite sidecar - the intent /
+reservation journal and the lifecycle tracker's durable record - which is
+shared with strategy_service and waits up to five seconds for its lock. Every
+transaction on it is handed to a worker thread today, during every placement
+below. That is pinned as well: a call that loses its worker thread is the
+opposite of the allow-list shrinking.
+
+And one statement about the CURE. Taking the gate's history read off the loop
+means a worker thread and a deadline, and what is done when the deadline
+expires is where the cure can go wrong: on a virtual clock, an opening order
+is never at the broker before the history read made for it has answered,
+however long that takes (``tests/invariants/test_unreadable_order_history.py``
+says the same for a read that fails).
 """
 import asyncio
 
 import pytest
 
-from order_lock_harness import (LONG, SHORT, UNHELD, SleepRecorder, StorageRecorder, close_trader,
+from order_lock_harness import (LONG, SHORT, UNHELD, SidecarRecorder, SleepRecorder, StorageRecorder,
+                                book_trader, close_trader, named, placements_over, run_on_virtual_clock,
                                 storage_trader)
 from trader.data.position_groups import PositionGroupStore
 from trader.data.proposal_store import ProposalStore
@@ -235,3 +250,123 @@ async def test_with_nobody_else_holding_the_file_nothing_sleeps_on_the_event_loo
 async def test_no_storage_call_runs_on_the_event_loop_at_all(tmp_path, monkeypatch, operation):
     on_loop, _sleeps, _off_loop = await _observe(tmp_path, monkeypatch, operation)
     assert on_loop == set()
+
+
+# --------------------------------------------------------------------------- the SQLite sidecar
+
+_PLACEMENTS = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
+               for operation in ON_THE_LOOP if operation not in (_reconcile, _get_universes)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', _PLACEMENTS)
+async def test_no_sidecar_transaction_runs_on_the_event_loop_while_an_order_is_placed(
+        tmp_path, monkeypatch, operation):
+    """The claim of the intent, the reservations read, the reservation of the
+    broker's order id, the submission audit, the intent's row read back and
+    its final status: all of them, for an exit and for an open."""
+    trader = _trader(tmp_path)
+    try:
+        call = operation(trader)
+        sidecar = SidecarRecorder().install(monkeypatch)
+        result = await call()
+        assert result.is_success(), result.error
+        on_loop, off_loop = sidecar.on_watched_thread(), sidecar.off_watched_thread()
+    finally:
+        close_trader(trader)
+    assert not on_loop, (
+        f'a transaction on the SQLite sidecar now runs on the trader\'s event-loop thread: {sorted(set(on_loop))}. '
+        'The sidecar is shared with strategy_service: behind another writer the call waits up to five seconds, '
+        'and for that long no fill is processed and no other order is placed')
+    assert len(off_loop) >= 5, f'the recorder is not seeing the journal on this path: {off_loop}'
+
+
+# --------------------------------------------------------------------------- the cure, and what it must not do
+
+READ_TAKES_S = 3600.0        # longer than any deadline a history read could be given
+
+
+class _SlowHistory:
+    """The gate's order history, whose ``slow``-th read takes ``READ_TAKES_S``
+    on the loop's clock - on whichever thread it is made - and then answers."""
+
+    def __init__(self, inner, loop, slow):
+        self.inner, self.loop, self.slow = inner, loop, slow
+        self.reads = 0
+        self.answered_at = None
+
+    def append(self, event):
+        self.inner.append(event)
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        if self.reads != self.slow:
+            return self.inner.query_since(since, event_type)
+        self.loop.takes(READ_TAKES_S)
+        answer = self.inner.query_since(since, event_type)
+        self.answered_at = self.loop.time()
+        return answer
+
+
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+@pytest.mark.parametrize('slow', [1, 2, 3], ids=['the order rate', 'the submissions of the day', 'the fills of the day'])
+def test_an_opening_order_is_never_at_the_broker_before_its_order_history_has_answered(path, slow):
+    """Today the read blocks the loop, so nothing can overtake it. Once it is
+    made in a worker thread under a deadline, a deadline that expires must not
+    be read as "no history": the rate limit and the turnover cap would switch
+    themselves off for exactly as long as the trading database is held. A cure
+    that raises nothing - ``asyncio.wait`` with a timeout, and an approval when
+    the task is not done - passes every test that fails the read with an
+    exception; it does not pass this one.
+
+    Stated without the deadline's length or its answer: whatever was sent, was
+    sent after the history had been read. A refusal sends nothing and passes.
+    """
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three reads are made
+            history = _SlowHistory(trader.risk_gate.event_store, loop, slow)
+            trader.risk_gate.event_store = history
+            if path == 'direct path':
+                opening = TraderServiceApi(trader).place_order_simple(UNHELD, 'BUY', None, 40, None, market_order=True)
+            else:
+                opening = trader.place_expressive_order(UNHELD, 'BUY', 40, {'order_type': 'MARKET'})
+            await named('open', opening)
+            await asyncio.sleep(READ_TAKES_S)       # a read that was left behind in a worker answers
+            await placements_over()
+            assert history.answered_at is not None, (
+                f'the gate made {history.reads} history read(s): the slow one was never made, nothing is shown')
+            early = [when for _action, _quantity, conid, when in trader.sent
+                     if conid == UNHELD.conId and when < history.answered_at]
+            assert not early, (
+                f'an opening order reached the broker at {early[0]:g} s; the order history it depends on '
+                f'answered at {history.answered_at:g} s')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+def test_an_exit_does_not_wait_for_a_slow_order_history(path):
+    """The control for the test above, and the other half of the cure: the
+    history is an opening-policy input, so a reduction is at the broker at
+    once, however long the history would take."""
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0
+            history = _SlowHistory(trader.risk_gate.event_store, loop, 1)
+            trader.risk_gate.event_store = history
+            if path == 'direct path':
+                closing = TraderServiceApi(trader).place_order_simple(SHORT, 'BUY', None, 40, None, market_order=True)
+            else:
+                closing = trader.place_expressive_order(SHORT, 'BUY', 40, {'order_type': 'MARKET'})
+            closed = await named('exit', closing)
+            assert closed.is_success(), closed.error
+            assert trader.sent == [('BUY', 40.0, SHORT.conId, 0.0)]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
