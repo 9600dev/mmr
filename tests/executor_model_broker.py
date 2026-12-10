@@ -41,6 +41,10 @@ WHAT THE MODEL ASSUMES ABOUT THE WORLD (stated, because the invariants lean on i
       SELL go short; here the request is judged when it is placed instead).
     * An external close is the operator flattening the instrument in TWS: the
       whole account position goes, manual shares included.
+    * An order is reported with its number and a known fill quantity unless a
+      test says otherwise (``report_by_reference_only``, ``lose_track_of_fills``).
+      Both change what the trader SHOWS of an order, never what the order does
+      at the broker: it can still execute, and the model goes on judging it.
 """
 import copy
 import datetime as dt
@@ -274,6 +278,7 @@ class ModelBroker:
             self.deliver_position_report(conid)
         if self.remainder(row) <= EPSILON:
             row['status'] = row['brokerStatus'] = 'Filled'
+            row['fillQuantityKnown'] = True         # a fill that completes the order is a known quantity
         return amount
 
     def deliver_position_report(self, conid):
@@ -366,6 +371,16 @@ class ModelBroker:
         """The trader can read this order back by its reference and permanent id, not by number
         (IB's completed / recovered orders carry order id 0)."""
         self.orders[int(order_id)]['orderId'] = 0
+
+    def lose_track_of_fills(self, order_id):
+        """The trader cannot say how much of this order has filled: its tracker restored a
+        checkpoint after a restart, or IB completed the order without reporting a quantity.
+        It then reports the row as the real tracker does (trader/trading/order_lifecycle.py,
+        ``_restore_checkpoint`` / ``_merge_observation``): ``fillQuantityKnown`` false and the
+        status 'Unknown', the broker's own last status beside it - until a fill that completes
+        the order makes the quantity known again. What the order DOES at the broker is
+        unchanged: it can still execute."""
+        self.orders[int(order_id)]['fillQuantityKnown'] = False
 
     # --------------------------------------------------------- the SDK surface
     def resolve(self, symbol, sec_type='STK', exchange='', universe='', currency=''):
@@ -577,7 +592,10 @@ class ModelBroker:
                     continue
             elif ids and row['orderId'] not in ids:
                 continue
-            rows.append(dict(row))
+            shown = dict(row)
+            if shown['fillQuantityKnown'] is False:
+                shown['status'] = 'Unknown'         # see lose_track_of_fills; brokerStatus is the truth
+            rows.append(shown)
         scoped = [row for row in self.orders.values() if intent_id and row['clientIntentId'] == intent_id]
         retry_safe = bool(intent_id and self.claims.get(intent_id) == 'RETRYABLE' and not scoped)
         complete = self.snapshot_fault != 'incomplete'

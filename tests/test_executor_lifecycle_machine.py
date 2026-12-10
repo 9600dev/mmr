@@ -954,3 +954,30 @@ def test_the_models_reduce_only_endpoint_displaces_the_owners_stop_and_sells_no_
     assert reply.is_success() and broker.working_stops(ORB, ALPHA.conid) == []
     sold, = broker.placed(kinds=('emergency',))
     assert sold['totalQuantity'] == 40 and broker.position(ALPHA.conid) == 0 and broker.violations == []
+
+
+def test_the_model_reports_an_order_whose_fills_the_trader_lost_track_of_as_the_trader_does():
+    """``lose_track_of_fills``: the row is SHOWN with ``fillQuantityKnown`` false and the status
+    'Unknown', the broker's own status beside it (the real tracker's shape for it), while the
+    order goes on working at the broker - and a fill that completes it is a known quantity
+    again. The scenario that pins the executor's UNKNOWN close leans on exactly this."""
+    broker = _owned_position()
+    broker.note_exit_request(ORB, ALPHA.conid)
+    broker.fill_next = 0
+    assert _ask_to_close(broker, 140).is_success()
+    resting, = broker.working_closes(ORB, ALPHA.conid)
+    order_id = resting['orderId']
+
+    broker.lose_track_of_fills(order_id)
+
+    shown, = [row for row in broker.execution_snapshot()['orders'] if row['permId'] == resting['permId']]
+    assert (shown['status'], shown['brokerStatus'], shown['fillQuantityKnown']) == ('Unknown', 'Submitted', False)
+    assert broker.working_closes(ORB, ALPHA.conid) == [resting], 'the order itself can still execute'
+    assert broker.fill(order_id, 40) == 40
+    shown, = [row for row in broker.execution_snapshot()['orders'] if row['permId'] == resting['permId']]
+    assert (shown['status'], shown['filled'], shown['fillQuantityKnown']) == ('Unknown', 40, False)
+    assert broker.fill(order_id) == 100             # the rest: the order is complete
+    shown, = [row for row in broker.execution_snapshot()['orders'] if row['permId'] == resting['permId']]
+    assert (shown['status'], shown['brokerStatus'], shown['filled'], shown['fillQuantityKnown']) \
+        == ('Filled', 'Filled', 140, True)
+    assert broker.position(ALPHA.conid) == 0 and broker.violations == []

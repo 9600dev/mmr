@@ -574,18 +574,35 @@ def _fault_the_durable_close_once(harness, monkeypatch):
     monkeypatch.setattr(harness.executor, '_position_snapshot', flaky)
 
 
-def test_a_close_in_flight_without_an_order_id_keeps_a_second_close_from_being_sent(harness, monkeypatch):
+@pytest.mark.parametrize('fill_quantity', ['known', 'unknown'])
+def test_a_close_in_flight_without_an_order_id_keeps_a_second_close_from_being_sent(
+        harness, monkeypatch, fill_quantity):
     """The emergency reduction is working at the broker and can be read back by its reference
-    only (order id 0). It has no order id to show - and still owns the holding's reduction."""
+    only (order id 0). It has no order id to show - and still owns the holding's reduction.
+
+    ``unknown``: nor can the trader say how much of it has filled. That is how the real
+    tracker reports an order it knows by reference alone after a restart (``fillQuantityKnown``
+    false, status 'Unknown'; tests/test_native_zero_id_emergency_reservation.py builds the
+    same row on the native stack), and the executor then files the restored close UNKNOWN,
+    not WORKING. It reserves the reduction just the same: a second SELL of 140 beside an
+    order that can still sell 140 is two closes for one holding. With every order reported
+    as "quantity known", the UNKNOWN entry of the executor's list of in-flight statuses could
+    be deleted and nothing failed - not this file, not the lifecycle machines, not the 96
+    pre-existing test files that reach the executor (2026-12-11 review).
+    """
     broker = harness.broker
     _open_owned(harness)
     broker.fill_next = 0                        # the reduction is accepted and rests unfilled
     _fault_the_durable_close_once(harness, monkeypatch)
     harness.clock.advance(60)
     harness.sell(OWNER, ALPHA.conid)
+    broker.fill_next = None
     emergency, = broker.placed(owner=OWNER, kinds=('emergency',))
     assert emergency['totalQuantity'] == 140 and emergency['status'] == 'Submitted'
-    broker.report_by_reference_only(emergency['permId'] - 10_000)
+    order_id = emergency['orderId']
+    broker.report_by_reference_only(order_id)
+    if fill_quantity == 'unknown':
+        broker.lose_track_of_fills(order_id)
 
     for _ in range(3):
         harness.manage()
@@ -593,22 +610,48 @@ def test_a_close_in_flight_without_an_order_id_keeps_a_second_close_from_being_s
     closes = {row['intent_id']: row for row in harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')}
     restored = closes.pop(emergency['clientIntentId'])
     durable, = closes.values()
-    assert (restored['status'], restored['payload']['order_ids']) == ('WORKING', [])
+    assert (restored['status'], restored['payload']['order_ids']) == (
+        'WORKING' if fill_quantity == 'known' else 'UNKNOWN', [])
     assert durable['status'] == 'WAITING' and not durable['payload'].get('order_ids')
     assert broker.placed(owner=OWNER, kinds=('close',)) == [], 'a second close was sent beside the first'
     assert [row['permId'] for row in broker.working_closes(OWNER, ALPHA.conid)] == [emergency['permId']]
     assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
     assert broker.violations == []
 
+    # The market reaches the one reduction that was sent: that is the exit, and the request
+    # that waited behind it is retired without ever having sent anything.
+    assert broker.fill(order_id) == 140
+    harness.manage()
 
-def test_a_close_that_holds_a_broker_order_id_reserves_the_reduction_whatever_its_status(harness):
-    """The other half of the same rule, on a hand-made journal row.
+    assert harness.holding(OWNER, ALPHA.conid) is None and _statuses(harness) == ['CLOSED']
+    assert broker.position(ALPHA.conid) == 0
+    assert [(row['totalQuantity'], row['status']) for row in broker.placed(owner=OWNER, action='SELL',
+                                                                           kinds=('close', 'emergency'))] \
+        == [(140, 'Filled')], 'the exit took more than the one order'
+    assert harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE', active=True) == []
+    assert _own_sells(harness) == [] and broker.violations == []
 
-    No path of the current executor leaves a close in a status outside
-    SUBMITTING / UNKNOWN / WORKING while it holds an order id; a row restored
-    from a backup or written by another build can. Its order id is broker
-    evidence, and a second submitter beside it is the failure the rule exists
-    to prevent.
+
+@pytest.mark.parametrize('status, order_ids', [('WAITING', [777]), ('SUBMITTING', []), ('UNKNOWN', []), ('WORKING', [])],
+                         ids=['an order id, in a status that is not in flight', 'SUBMITTING, no order id',
+                              'UNKNOWN, no order id', 'WORKING, no order id'])
+def test_another_close_of_the_holding_reserves_its_reduction_by_an_order_id_or_by_being_in_flight(
+        harness, status, order_ids):
+    """The same rule on a hand-made journal row, one reason at a time.
+
+    Another close of the holding owns its reduction when it HOLDS A BROKER ORDER ID - whatever
+    its status: no path of the current executor leaves a close outside SUBMITTING / UNKNOWN /
+    WORKING while it holds one, but a row restored from a backup or written by another build
+    can - or when it is IN FLIGHT, in any of those three statuses, order id or not. A close
+    that died after claiming its submission and before proposing anything is SUBMITTING with
+    no order id; one whose fills the trader cannot state is UNKNOWN (pinned on its real route
+    above); one read back by reference alone is WORKING. Each is a submission whose outcome
+    is not known to be "nothing sent", and a second submitter beside it is the failure the
+    rule exists to prevent. (Each status is one entry of a list: deleting SUBMITTING or
+    UNKNOWN from it passed every test until 2026-12-11.)
+
+    The other close here is a restored emergency reduction the trader has no record of, so
+    it sends nothing itself: whatever is sent in this test, the durable close sent it.
     """
     broker = harness.broker
     held = _open_owned(harness)
@@ -617,19 +660,24 @@ def test_a_close_that_holds_a_broker_order_id_reserves_the_reduction_whatever_it
     harness.sell(OWNER, ALPHA.conid)
     durable, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
     assert durable['status'] == 'WAITING' and len(broker.working_stops(OWNER, ALPHA.conid)) == 1
+    assert broker.faults == {}, 'premise: nothing but the other close stands in the way from here on'
     other = harness.executor.intents.restore_exit(
         'emergency-restored-from-another-build', OWNER, ALPHA.conid,
-        dict(bar_ts=durable['payload']['bar_ts'], reason='restored', order_ids=[777], emergency=True,
+        dict(bar_ts=durable['payload']['bar_ts'], reason='restored', order_ids=order_ids, emergency=True,
              ownership_epoch=held['ownership_epoch'], ownership_started_at=held['ownership_started_at'],
              exit_request_active=True))
-    harness.executor.intents.update(other, status='WAITING')
+    harness.executor.intents.update(other, status=status)
 
     for _ in range(3):
         harness.manage()
 
-    assert broker.placed(owner=OWNER, kinds=('close', 'emergency')) == []
+    assert broker.placed(owner=OWNER, kinds=('close', 'emergency')) == [], 'a second submitter went ahead'
     assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
     assert len(broker.working_stops(OWNER, ALPHA.conid)) == 1, 'and its own stop was left in place meanwhile'
+    still, = [row for row in harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+              if row['intent_id'] == other['intent_id']]
+    assert (still['status'], still['payload']['order_ids']) == (status, order_ids), (
+        'premise: the other close is as it was made - it is what the durable close waited for')
     assert broker.violations == []
 
 
