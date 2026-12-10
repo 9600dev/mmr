@@ -48,6 +48,12 @@ name, and the (fake) journal table also holds another sleeve's journal - 1,000 A
 `s2p` whenever the sleeve is called something else - which must be as it was after every step. Two
 pinned sequences run two sleeves in ONE account, one proposal store and one production journal
 through the command line. P14 of the spec says the same for all pairs of histories.
+
+Measured again with the name drawn (five runs each, as above): the six wrong implementations of the
+earlier list, 5 of 5 each; journal rows written under `s2p`, the planner reading the journal of
+`s2p`, the journal check and `reconcile --sleeve` asking about `s2p`, every sleeve's group being
+`sleeve_s2p`: 5 of 5 each; reconcile reporting the journal sums of `s2p` (which only its journal
+check reads): 3 of 5; nothing changed: 5 of 5 pass. Each of them fails a pinned sequence too.
 """
 from __future__ import annotations
 
