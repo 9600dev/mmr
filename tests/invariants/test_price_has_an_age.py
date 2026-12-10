@@ -54,7 +54,9 @@ NO repair at the server's consumers reaches this one, and none of the shapes
 above sees it. It is not a shape of the first property: it has a property of
 its own, with its own controls, further down (APPROVALS). A repair confined
 to the server turns the first property XPASS and leaves that one failing; a
-repair confined to approve does the opposite.
+repair confined to approve does the opposite. The second half is asserted on
+this path too: a proposal that names its quantity and only reduces a
+position is placed whatever the quote says.
 
 Two more consumers take a value from the quote without being either of
 those, and each has a statement of its own after approve's:
@@ -510,8 +512,11 @@ APPROVALS = [('BUY', 'LIMIT'), ('BUY', 'MARKET'), ('SELL', 'LIMIT'), ('SELL', 'M
 SHORT_LIMIT = 4.50                               # a sell limit below the market, as in the LIMIT-SHORT shape above
 
 
-async def _approve(side: str, order_type: str, *, age_s: float, data_type, halted, quote=QUOTE):
-    """Propose to put AMOUNT into the instrument and approve the proposal.
+async def _approve(side: str, order_type: str, *, age_s: float, data_type, halted, quote=QUOTE,
+                   held: int = 0, quantity=None):
+    """Propose to put AMOUNT into the instrument - or, with ``quantity``, to
+    trade that many shares against a position of ``held`` - and approve the
+    proposal.
 
     Both sides of the RPC are the real ones: ``MMR.approve`` with its
     proposal store and state machine in front of ``TraderServiceApi`` - the
@@ -528,11 +533,12 @@ async def _approve(side: str, order_type: str, *, age_s: float, data_type, halte
     execution = (ExecutionSpec(order_type='MARKET') if limit is None
                  else ExecutionSpec(order_type='LIMIT', limit_price=limit))
     with tempfile.TemporaryDirectory() as directory:
-        trader, wire, live = await _stage(held=0, age_s=age_s, data_type=data_type, halted=halted, quote=quote,
+        trader, wire, live = await _stage(held=held, age_s=age_s, data_type=data_type, halted=halted, quote=quote,
                                           durable=directory)
         try:
             store = ProposalStore(trader.duckdb_path)                   # the database the server reads proposals from
-            proposal_id = store.add(TradeProposal(symbol=OWN.symbol, action=side, amount=AMOUNT, execution=execution))
+            size = dict(amount=AMOUNT) if quantity is None else dict(quantity=quantity)
+            proposal_id = store.add(TradeProposal(symbol=OWN.symbol, action=side, execution=execution, **size))
             sdk = MMR.__new__(MMR)
             sdk._client = InProcessRpc(TraderServiceApi(trader), asyncio.get_running_loop())
             sdk._container, sdk._prop_store = None, store
@@ -554,6 +560,29 @@ def test_approve_turns_an_amount_into_shares_and_sends_them_on_a_fresh_live_unha
     assert answer.is_success() and status == 'EXECUTED', f'refused on a usable quote: {answer.error}'
     assert len(placed) == 1 and placed[0][0] == side and placed[0][2] == ('MKT' if order_type == 'MARKET' else 'LMT')
     assert 1_790 <= placed[0][1] <= 1_804, f'9,000 at about 5.00 is about 1,800 shares, not {placed[0][1]:g}'
+
+
+@pytest.mark.parametrize('state', [
+    (6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL),
+    (1.0, MarketDataType.DELAYED, None),
+    (2 * 3_600.0, MarketDataType.FROZEN, HaltedStatus.VOLATILITY),
+], ids=['six-hours-old-and-halted', 'delayed', 'frozen-two-hours-old-and-halted'])
+@pytest.mark.parametrize('position', ['long', 'short'])
+@pytest.mark.parametrize('order_type', ['MARKET', 'LIMIT'])
+def test_approve_of_a_proposal_that_only_reduces_a_position_is_placed_whatever_the_quote_says(
+        state, position, order_type):
+    """The second half of the invariant on this path, and the repair of the
+    first half that goes too far: an approve that asks for the quote of every
+    proposal and refuses on an unusable one refuses this exit. The proposal
+    names its quantity, so nothing about it is sized on a quote."""
+    age_s, data_type, halted = state
+    held, side = (SHARES, 'SELL') if position == 'long' else (-SHARES, 'BUY')
+    placed, answer, status = asyncio.run(_approve(
+        side, order_type, age_s=age_s, data_type=data_type, halted=halted, held=held, quantity=SHARES))
+    assert [(action, shares) for action, shares, _ in placed] == [(side, float(SHARES))], (
+        f'the exit {side} {SHARES} of a {position} position, approved on a quote {age_s:.0f}s old, {data_type.name}, '
+        f'halted={halted}, was not placed: {answer.error}')
+    assert answer.is_success() and status == 'EXECUTED'
 
 
 def test_control_approve_turns_the_same_amount_into_half_the_shares_at_twice_the_price():
