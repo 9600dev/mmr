@@ -14,13 +14,19 @@ that boundary, and each is stated here over generated inputs:
    quantity are real, finite numbers - or a refusal. A NaN probability is sized
    at FULL confidence by the executor (``max(0, min(1, nan))`` is 1), so "the
    worker failed" is the only safe outcome. It is refused on both sides
-   independently: the child cannot send it and the parent will not accept it.
+   independently: the child's sender raises and puts nothing on the pipe, and
+   the parent will not accept it from a child that sent it all the same.
 3. **A refusal names what was wrong**, and nothing but a signal's own fields is
    accepted.
 
-The properties are stated on the codec. A last class holds the worker to it:
-``callback_worker``'s two functions answer exactly as the codec does, for every
-payload.
+The properties are stated on the codec - with one exception. What leaves the
+child is written by ``callback_worker._send_json`` (every response of a child
+goes through it), and the refusal of a non-finite number on the child's side is
+that function's, not the codec's. So wherever a property says "the child
+sends", it is that function that sends: a property that encoded the wire form
+with an encoder of its own would hold whether or not the child refuses. A last
+class holds the worker to the codec: ``callback_worker``'s two functions answer
+exactly as the codec does, for every payload.
 
 Two contracts the code does not keep today are pinned as ``xfail(strict)``:
 ``max_hold_bars`` is None or a positive whole number of bars (BUG-08), and
@@ -76,10 +82,29 @@ _signals = st.builds(
 )
 
 
+class _ParentEnd:
+    """The pipe as the child sees it: something to write frames to. It keeps
+    every frame, so "nothing was sent" can be said of a refusal."""
+
+    def __init__(self):
+        self.frames = []
+
+    def send_bytes(self, frame):
+        self.frames.append(frame)
+
+
+def _child_sends(pipe, wire):
+    """One callback's result leaves the child, as it does in the worker: through
+    ``callback_worker._send_json``, the child's only way to write to the pipe."""
+    callback_worker._send_json(pipe, {'kind': 'result', 'signal': wire})
+
+
 def _pipe(signal):
-    """Child encodes, the text crosses, the parent decodes."""
-    text = json.dumps(signal_to_wire(signal), allow_nan=False)          # what the child may send
-    return signal_from_wire(json.loads(text))
+    """The child encodes and sends, the frame crosses, the parent decodes."""
+    pipe = _ParentEnd()
+    _child_sends(pipe, signal_to_wire(signal))
+    frame, = pipe.frames
+    return signal_from_wire(json.loads(frame)['signal'])
 
 
 def _received(signal, **replaced):
@@ -179,9 +204,13 @@ class TestANumberTheExecutorCannotUseNeverArrives:
     @_SETTINGS
     @given(signal=_signals, field=st.sampled_from(NUMERIC_FIELDS), value=_not_finite)
     def test_the_child_cannot_send_a_number_that_is_not_finite(self, signal, field, value):
-        wire = signal_to_wire(replace(signal, **{field: value}))
+        """Through the worker's own sender. The codec does not launder the number
+        (it is still in the wire form), the sender refuses to encode it, and not
+        one byte of the refused result is on the pipe."""
+        pipe = _ParentEnd()
         with pytest.raises(ValueError):
-            json.dumps(wire, allow_nan=False)
+            _child_sends(pipe, signal_to_wire(replace(signal, **{field: value})))
+        assert pipe.frames == []
 
     @_SETTINGS
     @given(signal=_signals, field=st.sampled_from(NUMERIC_FIELDS),
