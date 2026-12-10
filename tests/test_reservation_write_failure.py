@@ -25,7 +25,9 @@ decision above turns on telling them from an outage by exception type: a
 malformed scope, a reservation with no claim, a rewrite of a recorded scope.
 None of those lines was executed by any test either.
 """
+import collections
 import datetime as dt
+import inspect
 import itertools
 import math
 import sqlite3
@@ -35,6 +37,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import deal
+import pandas as pd
 import pytest
 from ib_async import Position, Stock
 
@@ -807,9 +810,11 @@ def test_the_scope_rule_agrees_with_its_documentation_on_every_combination_of_fi
 # The rule's body is mutation-tested against the table above. Its deal
 # contract is not: decorators are never mutated, and CrossHair cannot reach
 # the accepting path of this function (it cannot solve a string through the
-# hash of the body's ``{'BUY', 'SELL'}``). So the contract's own clauses are
-# exercised here: each must reject the wrong result it names. A clause that
-# accepted everything would otherwise look exactly like one that works.
+# hash of the body's ``{'BUY', 'SELL'}``), nor the unscoped one, and does not
+# evaluate the refusal clause at all (scripts/crosshair_check.py records what
+# was measured). So the contract's own clauses are exercised here: each must
+# reject the wrong result it names. A clause that accepted everything would
+# otherwise look exactly like one that works.
 
 _ARGS = (100, 'SELL', 40.0, True, 'the-reference')
 _RESULT = dict(conid=100, action='SELL', quantity=40.0, is_exit=1, broker_reference='the-reference')
@@ -854,6 +859,8 @@ WRONG_RESULTS = [
     ('finite positive quantity', _args(quantity='40'), dict(_RESULT, quantity=40.0)),
     ('finite positive quantity', _args(quantity=40), dict(_RESULT, quantity=40)),          # not stored as a float
     ('finite positive quantity', _ARGS, dict(_RESULT, quantity=41.0)),
+    ('finite positive quantity', _ARGS, dict(_RESULT, quantity=-40.0)),
+    ('finite positive quantity', _ARGS, dict(_RESULT, quantity=float('nan'))),
     ('whether it is an exit', _args(is_exit=1), _RESULT),
     ('whether it is an exit', _args(is_exit=None), dict(_RESULT, is_exit=0)),
     ('whether it is an exit', _ARGS, dict(_RESULT, is_exit=0)),
@@ -887,10 +894,15 @@ def test_a_refusal_is_justified_only_for_a_scope_that_is_neither_exact_nor_unsco
     reason, = _contracts(deal.introspection.Reason)
     assert reason.event is ValueError
     for malformed in (_args(conid=0), _args(action='SHORT'), _args(quantity=float('nan')), _args(is_exit=1),
-                      _args(broker_reference=''), _args(conid=None)):
+                      _args(broker_reference=''), _args(conid=None),
+                      # ...and what the rule refuses although a paraphrase of it would not (see the end of the file)
+                      _args(action=_EqualToEverySide()), _args(action=pd.NA), _args(conid=_BothAboveAndBelow(5)),
+                      _args(broker_reference=_FalseReference('ref'))):
         reason.validate(*malformed)
     for sound in (_ARGS, _args(quantity=1), (None, None, None, None, 'the-reference'),
-                  (None, None, None, None, None)):
+                  (None, None, None, None, None),
+                  _args(action=_InTheSetOfSides()), _args(conid=_NeitherAboveNorBelow(5)),
+                  _args(broker_reference=_TrueEmptyReference(''))):
         with pytest.raises(deal.ReasonContractError):
             reason.validate(*sound)
 
@@ -905,4 +917,109 @@ def test_the_rule_may_raise_nothing_a_caller_would_take_for_something_else():
         _reservation_metadata(100, ['SELL'], 40.0, True, 'the-reference')          # an unhashable side
     with pytest.raises(OverflowError):
         _reservation_metadata(100, 'SELL', 10 ** 400, True, 'the-reference')       # an int no float can hold
+
+
+# -- the contract and the rule are one rule ------------------------------------
+# A contract that restated the rule in its own words would agree with it about
+# every value a caller passes and could still contradict it about an object:
+# ``x in ('BUY', 'SELL')`` asks whether x EQUALS one of them, the rule's set
+# asks for its hash first; ``reference != ''`` is not the truth value of a str
+# subclass; ``conid > 0`` is not ``not conid <= 0`` for an int that answers
+# both. A clause that asked its own question turned the rule's ValueError into
+# a contract error (which the caller takes for a storage outage), or refused
+# a scope the rule had recorded. The objects below are built to tell such a
+# paraphrase from the rule's own test; none of them can come from a caller.
+
+class _EqualToEverySide:
+    """Equal to 'BUY' wherever it is compared; not in a SET of sides."""
+
+    def __eq__(self, other):
+        return True
+
+    def __hash__(self):
+        return 12345
+
+
+class _InTheSetOfSides(_EqualToEverySide):
+    def __hash__(self):
+        return hash('BUY')
+
+
+class _FalseReference(str):
+    def __bool__(self):
+        return False
+
+
+class _TrueEmptyReference(str):
+    def __bool__(self):
+        return True
+
+
+class _UnequalToItself(str):
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return False
+
+
+class _NeitherAboveNorBelow(int):
+    def __le__(self, other):
+        return False
+
+    def __gt__(self, other):
+        return False
+
+
+class _BothAboveAndBelow(int):
+    def __le__(self, other):
+        return True
+
+    def __gt__(self, other):
+        return True
+
+
+class _BetweenAnyTwoNumbers(float):
+    def __lt__(self, other):
+        return True
+
+    def __gt__(self, other):
+        return True
+
+
+_ODD_SCOPES = dict(
+    conid=[100, 0, True, None, _NeitherAboveNorBelow(5), _BothAboveAndBelow(5)],
+    action=['SELL', 'SHORT', None, ['SELL'], pd.NA, _EqualToEverySide(), _InTheSetOfSides()],
+    quantity=[40, 2.5, 0, None, float('nan'), 10 ** 400, _BetweenAnyTwoNumbers(-2.5)],
+    is_exit=[True, False, None, 1],
+    broker_reference=['the-reference', '', None, 7, _FalseReference('ref'), _TrueEmptyReference(''),
+                      _UnequalToItself('ref')],
+)
+
+
+def _what_happens(function, scope):
+    try:
+        return function(*scope)
+    except Exception as refusal:
+        return type(refusal), str(refusal)
+
+
+def test_the_contract_never_contradicts_the_rule_it_is_on():
+    """For every combination of the values above - 8,232 scopes - the rule
+    under its contract does exactly what the rule alone does: the same scope
+    recorded, or the same exception with the same words."""
+    rule = inspect.unwrap(_reservation_metadata)            # the body, without its contract
+    assert rule is not _reservation_metadata and list(deal.introspection.get_contracts(rule)) == []
+    outcomes = collections.Counter()
+    for scope in itertools.product(*_ODD_SCOPES.values()):
+        alone, contracted = _what_happens(rule, scope), _what_happens(_reservation_metadata, scope)
+        assert contracted == alone, f'{scope!r}: the rule alone gives {alone!r}, under its contract {contracted!r}'
+        outcomes[alone[0].__name__ if isinstance(alone, tuple) else type(alone).__name__] += 1
+    # Every kind of outcome is among them, and the odd objects are among the
+    # scopes that are recorded, not only among those that are refused.
+    assert set(outcomes) == {'dict', 'NoneType', 'ValueError', 'TypeError', 'OverflowError'}
+    assert sum(outcomes.values()) == 8_232
+    recorded = _reservation_metadata(_NeitherAboveNorBelow(5), _InTheSetOfSides(), _BetweenAnyTwoNumbers(-2.5), True,
+                                     _UnequalToItself('ref'))
+    assert (type(recorded['conid']), type(recorded['action']), type(recorded['broker_reference'])) == (
+        _NeitherAboveNorBelow, _InTheSetOfSides, _UnequalToItself)
 
