@@ -422,6 +422,36 @@ def test_over_the_production_journal_a_sale_sent_as_two_orders_leaves_the_sleeve
         sleeve.close()
 
 
+@pytest.mark.parametrize('order_ids, receipts, resolved', [
+    ((901,), [('a', 901, 40.0)], True),                              # one order: its receipt covers the 40
+    ((901, 902), [('a', 901, 25.0), ('b', 902, 15.0)], False),       # two orders: 25 + 15 cover the 40 - refused
+])
+def test_today_receipts_alone_never_resolve_a_proposal_that_was_sent_as_two_orders(order_ids, receipts, resolved):
+    """WP16-F5, a finding recorded for the owner. TODAY'S ANSWER, pinned - fail-closed, so not a defect
+    marker. When the order tracker never observed an order, reconcile accepts receipts that account for
+    the whole SUBMITTED quantity, which is the proposal's. A proposal sent as two orders has two chains
+    of receipts and each is measured against that whole: neither order resolves, reconcile refuses and
+    plan / propose refuse with it for as long as the tracker has no observation - where the same 40
+    shares sent as one order are journaled. Nothing wrong is journaled or bought; the sleeve is stuck."""
+    from rebalance_fakes import FakeGateway, evidence, executed, receipt
+    from trader.rebalance.fills import check_journal_current, reconcile_sleeve
+    from trader.rebalance.plan import Refusal
+    gateway = FakeGateway(
+        proposals=[executed(1, 'AAPL', 'BUY', 40, order_ids=order_ids)], positions={'AAPL': 40.0},
+        evidence=evidence([], [receipt(*one) for one in receipts], complete=False))      # no observation at all
+    if resolved:
+        assert reconcile_sleeve('s2p', gateway).holdings == {'AAPL': 40.0}
+        check_journal_current('s2p', gateway)
+        return
+    with pytest.raises(Refusal) as refusal:
+        reconcile_sleeve('s2p', gateway)
+    assert refusal.value.code == 'EXECUTIONS_INCOMPLETE'
+    assert 'receipts cover 25 of the submitted 40' in refusal.value.message and gateway.recorded == []
+    with pytest.raises(Refusal) as refusal:
+        check_journal_current('s2p', gateway)
+    assert refusal.value.code == 'JOURNAL_UNCONFIRMED'
+
+
 # ---------------------------------------------------------------------------
 # BUG-09 on the real stack: ProposalStore, MMR.propose, SdkGateway, tracker rows
 # ---------------------------------------------------------------------------
