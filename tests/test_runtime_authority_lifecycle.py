@@ -322,6 +322,43 @@ class TestAWorkerResultUnderTheCurrentGeneration:
         work, = runtime.submitted
         assert (work.action, work.conid, work.state_running) == (Action.SELL, 1111, False)
 
+    NOT_RECORDED = {
+        'the audit store': dict(store=OSError('database is locked')),
+        'the signal topic': dict(topic=ConnectionError('message bus is down')),
+        'the audit store and the signal topic': dict(store=OSError('database is locked'),
+                                                     topic=ConnectionError('message bus is down')),
+    }
+
+    @pytest.mark.parametrize('action', [Action.SELL, Action.BUY])
+    @pytest.mark.parametrize('broken', sorted(NOT_RECORDED))
+    def test_it_is_handed_over_when_its_audit_record_or_its_publication_fails(self, service, action, broken, caplog):
+        """The audit row and the signal topic are records OF the signal. Losing
+        one must not lose the signal: for a SELL that is the strategy's exit,
+        left to nothing but its disaster stop."""
+        runtime, strategy, generation = _armed(service)
+        failure = self.NOT_RECORDED[broken]
+        runtime.event_store.append.side_effect = failure.get('store')
+        runtime.zmq_messagebus_client.write.side_effect = failure.get('topic')
+
+        with caplog.at_level(logging.ERROR):
+            runtime._callback_result(strategy, CallbackResult(1111, BAR, generation,
+                                                              Signal('x', action, 0.6, 0.4, conid=ELSEWHERE)))
+
+        work, = runtime.submitted
+        assert (work.action, work.conid, work.strategy_name) == (action, 1111, 'review')
+        assert work.deployment_generation == generation and work.state_running is True
+        assert [record for record in caplog.records if record.levelno >= logging.ERROR], 'and the loss is said aloud'
+
+    def test_control_with_both_working_the_signal_is_recorded_published_and_handed_over(self, service):
+        runtime, strategy, generation = _armed(service)
+        runtime._callback_result(strategy, CallbackResult(1111, BAR, generation,
+                                                          Signal('x', Action.SELL, 0.6, 0.4, conid=ELSEWHERE)))
+        work, = runtime.submitted
+        assert (work.action, work.conid) == (Action.SELL, 1111)
+        recorded = runtime.event_store.append.call_args.args[0]
+        assert (recorded.strategy_name, recorded.conid) == ('review', 1111)
+        assert runtime.zmq_messagebus_client.write.call_count == 1
+
 
 # ---------------------------------------------------------------------------
 # A disable survives a restart of the service.
