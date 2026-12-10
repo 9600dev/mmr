@@ -20,14 +20,41 @@ This module keeps the harness and replaces the numbers:
   * a second stock, a stock in an unknown currency and an option (x100) exist
     beside the harness's own stock.
 
+THE OTHER ACCOUNT IS ONE THIS LOGIN MANAGES
+    IB reports positions, orders and account values only for accounts the
+    login manages, so rows of an account it does not manage cannot occur at a
+    broker. Rows of a SECOND MANAGED account can: one login can manage
+    several accounts (an advisor or master login does), and that is the case
+    the service pins ``ib_account`` for. So ``managedAccounts()`` here
+    answers with both, the other one first (as a master account is listed),
+    and the pinned account is told apart from "an account of ours" and from
+    "the first account of ours":
+
+        ours = the pinned ``ib_account``                       (right)
+        ours = any account in ``managedAccounts()``            reads 5,000,000
+                                                               shares and a
+                                                               USD rate of 77
+        ours = ``managedAccounts()[0]``                        reads only the
+                                                               other account
+
+    With ``managedAccounts()`` answering the pinned account alone (as this
+    fixture did until a review, 2026-12-10) the second reading passed every
+    test built on it.
+
+    The account rows are ordered against the reader that forgets the account
+    altogether: the other account's NetLiquidation comes FIRST (the gate takes
+    the first row it accepts) and its exchange rate LAST (the FX table keeps
+    the last row it accepts).
+
 Nothing here decides anything: it is all input.
 """
 
 import datetime as dt
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
-from ib_async import Option, Position, Stock
+from ib_async import Option, Order, OrderStatus, Position, Stock, Trade
 
 from review.test_review_order_contract import _coordinated_trader, _stock, _trader
 from trader.data.event_store import EventType
@@ -39,6 +66,9 @@ from trader.trading.trading_runtime import Trader
 OTHER_ACCOUNT = 'DU_SOMEONE_ELSE'
 USD_IN_CAD = 1.40
 NAN = float('nan')
+# The servers here are "started" at one fixed instant (it is only ever printed
+# in an error message): nothing in these fixtures reads the wall clock.
+STARTED = dt.datetime(2026, 12, 8, 9, 30)
 
 
 def stock():
@@ -85,17 +115,22 @@ def dark(contract):
 def account_rows(trader, net_liquidation, base='CAD', rates=None):
     """The account values IB reports: NetLiquidation in the base currency and
     one ``$LEDGER-ExchangeRate`` row per foreign currency (value = base units
-    per one unit of that currency), plus the same rows for another account,
-    which must never be read."""
+    per one unit of that currency), plus the same rows for another account
+    this login manages, which must never be read.
+
+    The other account's rows stand where a reader that forgets the account
+    would take them: its NetLiquidation before the pinned account's (the
+    first row accepted is the account's worth), its exchange rate after the
+    pinned account's (the last row accepted is the rate)."""
     rates = {'USD': USD_IN_CAD} if rates is None else rates
-    rows = [SimpleNamespace(account=trader.ib_account, tag='NetLiquidation',
+    rows = [SimpleNamespace(account=OTHER_ACCOUNT, tag='NetLiquidation',
+                            currency=base, value='987654321'),
+            SimpleNamespace(account=trader.ib_account, tag='NetLiquidation',
                             currency=base, value=str(net_liquidation))]
     rows += [SimpleNamespace(account=trader.ib_account, tag='$LEDGER-ExchangeRate',
                              currency=currency, value=str(rate))
              for currency, rate in rates.items()]
-    rows += [SimpleNamespace(account=OTHER_ACCOUNT, tag='NetLiquidation',
-                             currency=base, value='987654321'),
-             SimpleNamespace(account=OTHER_ACCOUNT, tag='$LEDGER-ExchangeRate',
+    rows += [SimpleNamespace(account=OTHER_ACCOUNT, tag='$LEDGER-ExchangeRate',
                              currency='USD', value='77.0')]
     return rows
 
@@ -112,19 +147,22 @@ def money_trader(tmp_path=None, *, positions=None, net_liquidation=100_000.0, ba
     account holds. The broker's record list also carries a large position of
     ANOTHER account in every one of those instruments (and in the harness's
     stock), because a reader that forgets the account is otherwise
-    indistinguishable from one that remembers it.
+    indistinguishable from one that remembers it. That account is one this
+    login manages (see the module docstring): "ours" has to mean the pinned
+    account, not any account of ours.
     """
     if tmp_path is not None:
         tmp_path.mkdir(parents=True, exist_ok=True)
     trader = _coordinated_trader(tmp_path, held=0) if tmp_path is not None else _trader(held=0)
-    trader.startup_time = dt.datetime.now()
+    trader.startup_time = STARTED
     trader.risk_gate = RiskGate(limits or RiskLimits(), trader.event_store)
     broker = trader.client.ib
 
     # One source for NetLiquidation and the FX rates: the account rows.
     rows = account_rows(trader, net_liquidation, base, rates)
     broker.accountValues = lambda: rows
-    broker.managedAccounts = lambda: [trader.ib_account]
+    # The login manages two accounts and the pinned one is not the first.
+    broker.managedAccounts = lambda: [OTHER_ACCOUNT, trader.ib_account]
     trader.book.get_open_order_count = lambda: 0
     # The account PnL feed is I/O; "read, and flat on the day" is its value here.
     trader._read_account_daily_pnl = lambda: (0.0, True)
@@ -165,6 +203,19 @@ def money_trader(tmp_path=None, *, positions=None, net_liquidation=100_000.0, ba
     trader._positions_synced_ib = broker
     trader.get_positions = Trader.get_positions.__get__(trader)
     return trader
+
+
+def resting_order(trader, contract, action, quantity, *, account=None, status='Submitted',
+                  limit=9.00, order_id=950):
+    """A limit order already working at the broker when the test begins, as an
+    open-orders answer reports it - for the pinned account, or for the other
+    account this login manages (``account=OTHER_ACCOUNT``)."""
+    order = Order(orderId=order_id, clientId=7, action=action, totalQuantity=quantity,
+                  orderType='LMT', lmtPrice=limit, account=account or trader.ib_account, tif='GTC')
+    trade = Trade(contract, order, OrderStatus(orderId=order_id, status=status,
+                                               filled=Decimal(0), remaining=Decimal(quantity)))
+    trader.placed.append(trade)
+    return trade
 
 
 async def direct_order(trader, contract, action, quantity, limit=None, *, amount=None,

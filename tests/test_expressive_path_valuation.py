@@ -34,8 +34,8 @@ from ib_async import OrderStatus
 from unittest.mock import AsyncMock
 
 from gate_money_fixtures import (
-    NAN, base_stock, close_trader, dark, money_trader, option, orphan_stock, placed,
-    proposal_path_order, quote, second_stock, sent, stock, submissions,
+    NAN, OTHER_ACCOUNT, base_stock, close_trader, dark, money_trader, option, orphan_stock, placed,
+    proposal_path_order, quote, resting_order, second_stock, sent, stock, submissions,
 )
 
 TOO_CONCENTRATED = 'position concentration too high'
@@ -287,6 +287,26 @@ async def test_a_working_order_on_the_other_side_or_another_instrument_does_not_
     assert (await proposal_path_order(trader, second_stock(), 'BUY', 100, 9.00)).is_success()
     assert (await proposal_path_order(trader, stock(), 'BUY', 141)).is_success()     # the full cap is free
     assert sent(trader) == [('SELL', 100.0), ('BUY', 100.0), ('BUY', 141.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_working_order_of_the_other_managed_account_does_not_count(desk):
+    """The login manages a second account, and that account has a SELL 100
+    resting on this very instrument. It is that account's exposure, not this
+    one's: the full cap is free here (a short of 144, 1,995.84 of 2,000 CAD)
+    - and it is still a cap (145 are one too many)."""
+    trader = desk(net_liquidation=20_000.0)
+    theirs = resting_order(trader, stock(), 'SELL', 100, account=OTHER_ACCOUNT, limit=12.00)
+    assert (await proposal_path_order(trader, stock(), 'SELL', 144)).is_success()
+    assert sent(trader) == [('SELL', 100.0), ('SELL', 144.0)]         # theirs, then ours
+    assert theirs.orderStatus.status == 'Submitted'                    # and theirs was not touched
+    trader.client.ib.cancelOrder.assert_not_called()
+
+    over = desk(net_liquidation=20_000.0)
+    resting_order(over, stock(), 'SELL', 100, account=OTHER_ACCOUNT, limit=12.00)
+    refused = await proposal_path_order(over, stock(), 'SELL', 145)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert sent(over) == [('SELL', 100.0)]
 
 
 def _positions_unreadable(trader):

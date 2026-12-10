@@ -38,8 +38,8 @@ from ib_async import OrderStatus
 from unittest.mock import AsyncMock
 
 from gate_money_fixtures import (
-    NAN, base_stock, close_trader, dark, direct_order, money_trader, option, orphan_stock, placed,
-    quote, second_stock, sent, stock, submissions,
+    NAN, OTHER_ACCOUNT, base_stock, close_trader, dark, direct_order, money_trader, option, orphan_stock,
+    placed, quote, resting_order, second_stock, sent, stock, submissions,
 )
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
 
@@ -427,6 +427,26 @@ async def test_a_working_order_on_the_other_side_does_not_count(desk):
     assert (await direct_order(trader, stock(), 'SELL', 100, 12.00)).is_success()   # a resting short offer
     assert (await direct_order(trader, stock(), 'BUY', 141)).is_success()           # the full cap is free
     assert sent(trader) == [('SELL', 100.0), ('BUY', 141.0)]
+
+
+@pytest.mark.asyncio
+async def test_a_working_order_of_the_other_managed_account_does_not_count(desk):
+    """The login manages a second account, and that account has a BUY 100
+    resting on this very instrument. It is that account's exposure, not this
+    one's: the full cap is free here (141 shares, 1,993.74 of 2,000 CAD) - and
+    it is still a cap (142 are one too many)."""
+    trader = desk(net_liquidation=20_000.0)
+    theirs = resting_order(trader, stock(), 'BUY', 100, account=OTHER_ACCOUNT)
+    assert (await direct_order(trader, stock(), 'BUY', 141)).is_success()
+    assert sent(trader) == [('BUY', 100.0), ('BUY', 141.0)]           # theirs, then ours
+    assert theirs.orderStatus.status == 'Submitted'                    # and theirs was not touched
+    trader.client.ib.cancelOrder.assert_not_called()
+
+    over = desk(net_liquidation=20_000.0)
+    resting_order(over, stock(), 'BUY', 100, account=OTHER_ACCOUNT)
+    refused = await direct_order(over, stock(), 'BUY', 142)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert sent(over) == [('BUY', 100.0)]
 
 
 @pytest.mark.asyncio
