@@ -842,3 +842,240 @@ def test_an_owner_never_has_two_active_intents_while_no_finished_one_is_made_out
                             assert all(row['status'] not in TERMINAL for row in active)
         finally:
             subject.close()
+
+
+# ── a field written by a connection that last saw an older version ───────────
+#
+# Everything above writes a STATUS with every update, and reports an intent by
+# its status. So nothing there depends on what `IntentStore.update` reads
+# before it writes: the last writer's status wins whichever version it merged
+# into. The executor's updates are not like that. Most carry fields - broker
+# order ids, the filled quantity, the proposal number - and many carry a field
+# and NO status (`update(intent, proposal_id=...)`, `order_ids=...`,
+# `resume_approval=True`). Such a write is a read, a merge and a write, and
+# the read must be of the journal: a connection that merges into the version
+# it remembers puts back the status and the fields of that version, and takes
+# out everything the other connection has written since. Measured with such a
+# store (the merge of `update` made into the connection's memory, one line):
+# A creates an exit, B records it WORKING with its broker ids and fills, A
+# adds the proposal number - and both connections then read a CREATED intent
+# with no order, which is an exit the executor sends again. Every test above
+# passed on it. The journal as shipped reads the row: nothing below fails.
+
+@pytest.mark.parametrize('known_to_the_first_as', ['the intent as it was handed out', 'its id only'])
+def test_a_field_added_through_one_connection_takes_nothing_out_that_another_has_written_since(
+        shared, known_to_the_first_as):
+    stores = [shared(IntentStore), shared(IntentStore)]
+    held = stores[0].create('orb_amd', 4391, 'CLOSE', {'reason': 'time exit'})
+    handle = held if known_to_the_first_as == 'the intent as it was handed out' else {'intent_id': held['intent_id']}
+
+    stores[1].update({'intent_id': held['intent_id']}, status='WORKING', order_ids=[1901, 1902],
+                     cumulative_filled=40.5)
+    stores[0].update(handle, proposal_id=77)              # a field of its own, and no status
+
+    written = {'reason': 'time exit', 'order_ids': [1901, 1902], 'cumulative_filled': 40.5, 'proposal_id': 77}
+    for name, row in [('the first connection was told', handle),
+                      ('the first connection reads', stores[0].get(held['intent_id'])),
+                      ('the second connection reads', stores[1].get(held['intent_id']))]:
+        assert row['status'] == 'WORKING', (
+            f'{name} status {row["status"]}: a working exit is back where it was before its order was sent')
+        assert {key: row['payload'].get(key) for key in written} == written, (
+            f'{name} {row["payload"]}: a field one connection was told is written is gone')
+
+
+def test_exit_authority_retained_through_two_connections_is_what_both_retained(shared):
+    """Two explicit SELLs for one holding reach the journal through two
+    connections. The exit may cover what either of them captured; authority
+    merged into what one connection remembers drops the other's, and the
+    shares it covered stay unsold."""
+    stores = [shared(IntentStore), shared(IntentStore)]
+    held = stores[0].create('orb_amd', 4391, 'CLOSE', {'reason': 'signal'})
+    earlier = {'positions': [{'entry_bar_ts': '2026-12-08T14:31:00+00:00', 'proposal_id': 77}], 'openings': {}}
+    later = {'positions': [{'entry_bar_ts': '2026-12-08T15:02:00+00:00', 'proposal_id': 78}],
+             'openings': {'auto-opening': {'entry_bar_ts': '2026-12-08T15:02:00+00:00', 'proposal_id': None}}}
+
+    stores[1].retain_exit_scope({'intent_id': held['intent_id']}, earlier)
+    stores[0].retain_exit_scope(held, later)
+
+    for store in stores:
+        scope = store.get(held['intent_id'])['payload']['explicit_exit_scope']
+        assert scope['positions'] == earlier['positions'] + later['positions'], scope
+        assert scope['openings'] == later['openings']
+
+
+class _NamedThroughOne(_Named):
+    """The calls of `_Named`, all made through ONE connection of each kind:
+    whichever connection a call names, it is the same one."""
+
+    def __init__(self, directory: str, before: list):
+        Sidecar.__init__(self, directory, 1)
+        self.server, self.intents = self.server * 2, self.intents * 2
+        self.made = {}
+        for op in before:
+            self.apply(op)
+
+
+@pytest.mark.parametrize('before', sorted(_BEFORE))
+def test_calls_made_one_after_the_other_through_two_connections_end_as_they_do_through_one(before):
+    """What "as if one had been made after the other" above is measured
+    against. Its two orders are themselves made through two connections, so a
+    journal that answers one connection from what it remembers gives the same
+    wrong answer on both sides of that comparison. Here each order of every
+    pair is made through two connections and through one: what the calls are
+    told, and what is read afterwards, is the same."""
+    for first in sorted(_AT_ONCE):
+        for second in sorted(_AT_ONCE):
+            for calls in ([_AT_ONCE[first][0], _AT_ONCE[second][1]], [_AT_ONCE[second][1], _AT_ONCE[first][0]]):
+                outcomes = []
+                for journal in (_NamedThroughOne, _Named):
+                    with tempfile.TemporaryDirectory() as directory:
+                        made = journal(directory, _BEFORE[before])
+                        try:
+                            outcomes.append(([made.apply(call) for call in calls], made.everything()))
+                        finally:
+                            made.close()
+                through_one, through_two = outcomes
+                assert through_two == through_one, (
+                    f'{before}: {calls[0]} and then {calls[1]} are told {through_two[0]!r} through two connections '
+                    f'and {through_one[0]!r} through one'
+                    f'{"" if through_two[1] == through_one[1] else "; and what is read afterwards differs"}')
+
+
+# The same for ALL sequences, with what the status-only machine at the top
+# leaves out: fields, and connections that behave as the services do - each
+# keeps the intent as it was last handed it and passes THAT to its next call.
+#
+# Left out on purpose: `finish_exit_request`, whose answer depends by design on
+# what its caller last saw (an older observation must not consume a newer
+# request), so one connection - which has always just seen everything - is not
+# what it can be compared with.
+
+_FIELDS = [('proposal_id', 77), ('proposal_id', 78), ('order_ids', [1901]), ('order_ids', [1901, 1902]),
+           ('cumulative_filled', 40.5), ('resume_approval', True)]
+_BINDINGS = [('ownership_epoch', 3), ('ownership_epoch', 4)]      # made once: a second, different one is refused
+_SCOPES = [
+    {'positions': [{'entry_bar_ts': '2026-12-08T14:31:00+00:00', 'proposal_id': 77}], 'openings': {}},
+    {'positions': [{'entry_bar_ts': '2026-12-08T15:02:00+00:00', 'proposal_id': 78}],
+     'openings': {'auto-opening': {'entry_bar_ts': '2026-12-08T15:02:00+00:00', 'proposal_id': None}}},
+]
+_REQUESTS = [
+    {'request_id': 'request-1', 'bar_ts': '2026-12-08T15:30:00+00:00', 'reason': 'time exit',
+     'entry_bar_ts': '2026-12-08T14:31:00+00:00', 'policy_entry_bar_ts': '2026-12-08T14:31:00+00:00'},
+    {'request_id': 'request-2', 'bar_ts': '2026-12-08T15:45:00+00:00', 'reason': 'signal',
+     'entry_bar_ts': '2026-12-08T15:02:00+00:00', 'policy_entry_bar_ts': None},
+]
+
+which_intent = st.sampled_from([0, 0, 0, 1])                      # mostly the first one made: both sides on one intent
+creation = st.tuples(st.just('create'), side, st.sampled_from(OWNERS), st.sampled_from(KINDS))
+intent_operation = st.one_of(
+    creation,
+    st.tuples(st.just('status'), side, which_intent, st.sampled_from(INTENT_STATUSES)),
+    st.tuples(st.just('field'), side, which_intent, st.sampled_from(_FIELDS)),              # and NO status
+    st.tuples(st.just('field'), side, which_intent, st.sampled_from(_BINDINGS)),
+    st.tuples(st.just('status and field'), side, which_intent, st.sampled_from(INTENT_STATUSES),
+              st.sampled_from(_FIELDS + _BINDINGS)),
+    st.tuples(st.just('exit authority'), side, which_intent, st.sampled_from(_SCOPES)),
+    st.tuples(st.just('newer exit request'), side, which_intent, st.sampled_from(_REQUESTS)),
+    st.tuples(st.just('get'), side, which_intent),
+    st.tuples(st.just('intents'), side, st.sampled_from(OWNERS), st.sampled_from(KINDS), st.booleans()),
+)
+# An intent first, so that what follows has something to act on; then anything.
+intent_operations = st.tuples(creation, st.lists(intent_operation, min_size=3, max_size=24)).map(
+    lambda drawn: [drawn[0], *drawn[1]])
+
+
+class _Handed(Sidecar):
+    """`Sidecar` for the executor's intents alone, where what a connection is
+    told is the whole intent - its fields too, less the wall-clock instant it
+    was created at - and each connection keeps what it was last handed."""
+
+    def __init__(self, directory: str, connections: int):
+        super().__init__(directory, connections)
+        self.handed: list[dict[str, dict]] = [{} for _ in self.intents]
+
+    def _intent(self, row: dict) -> tuple:
+        fields = {key: value for key, value in row['payload'].items() if key != 'intent_created_at'}
+        return super()._intent(row) + (fields,)
+
+    def _hand(self, which: int, row: dict) -> tuple:
+        self.handed[which % len(self.handed)][row['intent_id']] = row
+        return self._intent(row)
+
+    def apply(self, op) -> object:
+        name, which = op[0], op[1]
+        intents = self.intents[which % len(self.intents)]
+        try:
+            if name == 'create':
+                (strategy, conid), kind = op[2], op[3]
+                return self._hand(which, intents.create(strategy, conid, kind, {'reason': 'signal'}))
+            if name == 'intents':
+                (strategy, conid), kind, active = op[2], op[3], op[4]
+                rows = intents.all(strategy=strategy, conid=conid, kind=kind, active=active)
+                return sorted((self._hand(which, row) for row in rows), key=lambda told: told[0])
+            if op[2] >= len(self.created):
+                return 'no such intent yet'
+            intent_id = self.created[op[2]]
+            if name == 'get':
+                return self._hand(which, intents.get(intent_id))
+            handle = self.handed[which % len(self.handed)].setdefault(intent_id, {'intent_id': intent_id})
+            if name == 'status':
+                intents.update(handle, status=op[3])
+            elif name == 'field':
+                intents.update(handle, **{op[3][0]: op[3][1]})
+            elif name == 'status and field':
+                intents.update(handle, status=op[3], **{op[4][0]: op[4][1]})
+            elif name == 'exit authority':
+                intents.retain_exit_scope(handle, op[3])
+            elif name == 'newer exit request':
+                intents.retain_exit_successor(handle, op[3])
+            else:
+                raise AssertionError(op)
+            return self._intent(handle)
+        except sqlite3.Error:
+            raise                             # a storage error is never an acceptable answer here
+        except AssertionError:
+            raise
+        except Exception as ex:
+            return ('refused', type(ex).__name__, str(ex))
+
+    def read_through(self, which: int) -> list:
+        return [self._intent(self.intents[which % len(self.intents)].get(intent_id)) for intent_id in self.created]
+
+
+# A status and broker ids written through one connection, then a field and no
+# status through the one that created the intent; an ownership binding made
+# through one connection and attempted again, differently, through the other;
+# exit authority and a newer exit request from both sides.
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'),
+          ('status and field', 1, 0, 'WORKING', ('order_ids', [1901, 1902])),
+          ('field', 0, 0, ('proposal_id', 77))])
+@example([('create', 1, ('orb_bhp', 4036812), 'OPEN'),
+          ('field', 0, 0, ('ownership_epoch', 3)),
+          ('field', 1, 0, ('ownership_epoch', 4)),
+          ('get', 0, 0)])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'),
+          ('exit authority', 1, 0, _SCOPES[0]),
+          ('newer exit request', 1, 0, _REQUESTS[0]),
+          ('exit authority', 0, 0, _SCOPES[1]),
+          ('newer exit request', 0, 0, _REQUESTS[1])])
+@settings(max_examples=150, deadline=None, suppress_health_check=list(HealthCheck))
+@given(intent_operations)
+def test_two_connections_that_keep_what_they_were_handed_are_told_what_one_would_have_been(operations):
+    """For ALL sequences of executor-intent calls - a status, a field and no
+    status, both, exit authority, a newer exit request, reads - and ALL
+    assignments of each to one of two connections: every answer, the intent's
+    fields included, equals the answer one connection gives to the same
+    sequence; and when it is over, each connection reads every intent as the
+    one does."""
+    with tempfile.TemporaryDirectory() as single, tempfile.TemporaryDirectory() as both:
+        reference, subject = _Handed(single, 1), _Handed(both, 2)
+        try:
+            for index, op in enumerate(operations):
+                expected, told = reference.apply(op), subject.apply(op)
+                assert told == expected, f'operation {index} {op}: one connection is told {expected!r}, two {told!r}'
+            for which in (0, 1):
+                assert subject.read_through(which) == reference.read_through(0), (
+                    f'after {operations}: connection {which} does not read what was written')
+        finally:
+            reference.close()
+            subject.close()
