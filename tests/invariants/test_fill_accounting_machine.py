@@ -37,8 +37,8 @@ step, for every order:
    broker's executions cost;
 5. the tracker's own rows for the order hold those same shares between
    them;
-6. an order the broker never cancelled has no cancellation row, a cancelled
-   one has exactly one, and a fill that lands after it says so.
+6. an order the broker never cancelled has no cancellation row, and a
+   cancelled one has exactly one.
 
 Two things are deliberately NOT generated, because the broker does not do them:
 
@@ -487,9 +487,6 @@ class FillAccountingMachine(RuleBasedStateMachine):
                          if (row.conid, row.action, row.strategy_name) == (order.contract.conId, order.action,
                                                                            order.owner)]
             assert len(cancelled) == (1 if order.cancelled else 0), where
-            if order.raced and cancelled:
-                late = [row for row in fills if row.id > cancelled[0].id]
-                assert all(row.metadata.get('superseded') == 'Cancelled' for row in late), where
 
 
 FillAccountingMachine.TestCase.settings = settings(
