@@ -30,34 +30,68 @@ ones called fresh two seconds or less, so the property holds for any bound in
 between. The day a fix lands this file fails loudly (XPASS), and the xfail
 marks come off.
 
-"Sized or valued on the quote" is every consumer, not the obvious two. An
-amount is SIZED on it; a market order, and a sell limit that opens a short,
-are VALUED on it for the position cap; and a limit order that reads no quote
-for either is still valued on it by the approver tier, which passes it
-without a key when max(limit, live quote) is under the threshold. Each is a
-shape of the property, so that a repair which reaches some consumers and not
-others does not read as a repair. The opening remainder of an order that
-CROSSES a position is the same open behind an exit, and is stated beside the
-named regressions.
+"Sized or valued on the quote" is more than the obvious two consumers, and
+they sit on BOTH sides of the RPC. The first half is therefore stated twice,
+once for each side, and this file reads "repaired" only when both statements
+have turned.
+
+On the SERVER an amount is SIZED on the quote (the direct path); a market
+order, and a sell limit that opens a short, are VALUED on it for the position
+cap; and a limit order that takes neither from it is still valued on it by
+the approver tier, which passes it without a key when max(limit, live quote)
+is under the threshold. Each of these is a shape of the first property
+(OPENS), so that a repair which reaches some of the server's consumers and
+not others does not read as a repair of the server. The opening remainder of
+an order that CROSSES a position is the same open behind an exit, and is
+stated beside the named regressions.
+
+On the CLIENT ``MMR.approve`` turns a proposal's amount into shares at the
+quote's last trade and sends the order by quantity: the path of every
+proposal approved by amount, the AutoExecutor's opens among them. The server
+is then handed a quantity. For a limit buy with the approver tier off (the
+default) it reads no quote at all, so NO repair at the server's consumers
+reaches this one, and none of the shapes above sees it. It is not a shape of
+the first property: it has a property of its own, with its own controls, at
+the end of this file (APPROVALS). A repair confined to the server turns the
+first property XPASS and leaves that one failing; a repair confined to
+approve does the opposite.
+
+Stated nowhere in this file:
+
+* the rebalancer's plan. It is priced from a batch of quotes, and a batch
+  row carries no time, market-data type or halt flag at all: downstream of
+  it there is nothing a freshness rule could read.
+* an exit given as an AMOUNT. It has no size without a price - with no
+  quote at all it is refused today - and what it does on a quote that is
+  not usable is part of decision 14. The exits of the second half are given
+  as quantities.
 
 The quote is real: a live stream in ib_async's own registry, its Ticker
 filled by IBKR's tick, market-data-type and halt messages
 (tests/snapshot_path_harness.py), handed to the order by the real
 ``IBAIORx.get_snapshot``. Only its receive stamp is set back, which is the one
 way to have an old tick without waiting for it. The order goes through the
-real Trader, gates and chokepoint of the review harness.
+real Trader, gates and chokepoint of the review harness; a proposal is
+approved by the real ``MMR.approve`` in front of the real RPC surface, with
+only the ZMQ hop between them left out.
 """
 import asyncio
 import datetime as dt
+import tempfile
+from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async.ticker import HaltedStatus, MarketDataType
 
-from review.test_review_order_contract import _stock, _trader
-from snapshot_path_harness import KnownDefect, Wire, known_defect, stock
+from review.test_review_order_contract import _coordinated_trader, _stock, _trader
+from snapshot_path_harness import InProcessRpc, KnownDefect, Wire, known_defect, stock
 from trader.data.event_store import EventType
+from trader.data.proposal_store import ProposalStore
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.sdk import MMR
+from trader.trading.proposal import ExecutionSpec, TradeProposal
+from trader.trading.risk_gate import RiskGate, RiskLimits
 
 OWN = _stock()                                   # conId 100
 NEIGHBOUR = stock(900_001, 'OTHER')              # another strategy's stream: fresh, live, and not ours
@@ -102,10 +136,20 @@ EXITS = [(path, order_type) for path in ('direct', 'expressive') for order_type 
 EXITS += [(path, 'LIMIT-KEYLESS') for path in ('direct', 'expressive')]
 
 
-async def _stage(*, held: int, age_s: float, data_type, halted, loss_recorded: bool = False, quote=QUOTE):
+async def _stage(*, held: int, age_s: float, data_type, halted, loss_recorded: bool = False, quote=QUOTE,
+                 durable=None):
     """The review harness's Trader beside a real connection on which the
-    order's instrument is streamed, its Ticker in the given state."""
-    trader = _trader(held=held, gate_enabled=True, portfolio_value=NAV)
+    order's instrument is streamed, its Ticker in the given state.
+
+    ``durable`` is a directory for the Trader's order journal: an order that
+    names its intent - every order ``approve`` sends - is claimed there before
+    anything else happens to it, and an open that cannot be claimed is refused."""
+    if durable is None:
+        trader = _trader(held=held, gate_enabled=True, portfolio_value=NAV)
+    else:
+        trader = _coordinated_trader(Path(durable), held=held)             # ... which comes with the gate off
+        trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)
+        assert trader.gather_risk_inputs().portfolio_value == NAV, 'the fixture: the same account as every other test'
     trader.startup_time = dt.datetime.now()      # the review fixture has none; a refusal's exception reads it
     wire = Wire(account=trader.ib_account)
     wire.quote(wire.open_stream(NEIGHBOUR), bid=71.9, ask=72.1, last=72.0, close=71.0, volume=9_000.0)
@@ -430,6 +474,111 @@ def test_the_opening_remainder_of_an_order_that_crosses_a_position_is_not_valued
         _cross(path, position, age_s=6 * 3_600, data_type=MarketDataType.LIVE, halted=HaltedStatus.GENERAL))
     assert placed[:1] == [(side, float(HELD))], f'the reduction - an exit - was not placed: {refusal}'
     known_defect(placed[1:] == [], f'the opening remainder {placed[1:]} reached the broker behind the reduction')
+
+
+# --------------------------------------------------------------------------- approve: the amount is sized by the CLIENT
+# A proposal carries an AMOUNT. ``MMR.approve`` asks the server for the instrument's quote, turns the amount into
+# shares at the quote's last trade - on the client's side of the RPC - and sends the order BY QUANTITY. Every
+# proposal an operator, an agent or the AutoExecutor approves by amount takes this path. (side, order type):
+APPROVALS = [('BUY', 'LIMIT'), ('BUY', 'MARKET'), ('SELL', 'LIMIT'), ('SELL', 'MARKET')]
+SHORT_LIMIT = 4.50                               # a sell limit below the market, as in the LIMIT-SHORT shape above
+
+
+async def _approve(side: str, order_type: str, *, age_s: float, data_type, halted, quote=QUOTE):
+    """Propose to put AMOUNT into the instrument and approve the proposal.
+
+    Both sides of the RPC are the real ones: ``MMR.approve`` with its
+    proposal store and state machine in front of ``TraderServiceApi`` - the
+    quote through the real quote path, the order with everything approve
+    sends (its intent, its proposal, no approver key) through the real
+    Trader, journal, gates and chokepoint. Only the ZMQ hop between them is
+    absent (``InProcessRpc``), and which instrument a symbol means is given.
+
+    Returns what reached the broker, what approve answered and the
+    proposal's final status."""
+    limit = None if order_type == 'MARKET' else (quote['ask'] if side == 'BUY' else SHORT_LIMIT)
+    execution = (ExecutionSpec(order_type='MARKET') if limit is None
+                 else ExecutionSpec(order_type='LIMIT', limit_price=limit))
+    with tempfile.TemporaryDirectory() as directory:
+        trader, wire, live = await _stage(held=0, age_s=age_s, data_type=data_type, halted=halted, quote=quote,
+                                          durable=directory)
+        try:
+            store = ProposalStore(trader.duckdb_path)                   # the database the server reads proposals from
+            proposal_id = store.add(TradeProposal(symbol=OWN.symbol, action=side, amount=AMOUNT, execution=execution))
+            sdk = MMR.__new__(MMR)
+            sdk._client = InProcessRpc(TraderServiceApi(trader), asyncio.get_running_loop())
+            sdk._container, sdk._prop_store = None, store
+            sdk._resolve_contract = lambda *args, **kwargs: OWN
+            answer = await asyncio.to_thread(sdk.approve, proposal_id)   # the SDK blocks on each call; the loop serves it
+            placed = [(t.order.action, float(t.order.totalQuantity), t.order.orderType) for t in trader.placed]
+            return placed, answer, store.get(proposal_id).status
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.parametrize('side, order_type', APPROVALS, ids=lambda value: value)
+@pytest.mark.parametrize('halted', [None, HaltedStatus.NOT_HALTED], ids=['halt-not-reported', 'not-halted'])
+def test_approve_turns_an_amount_into_shares_and_sends_them_on_a_fresh_live_unhalted_quote(side, order_type, halted):
+    """The direction that holds today, so that the statement below cannot be
+    satisfied by an approve that refuses everything."""
+    placed, answer, status = asyncio.run(
+        _approve(side, order_type, age_s=1.0, data_type=MarketDataType.LIVE, halted=halted))
+    assert answer.is_success() and status == 'EXECUTED', f'refused on a usable quote: {answer.error}'
+    assert len(placed) == 1 and placed[0][0] == side and placed[0][2] == ('MKT' if order_type == 'MARKET' else 'LMT')
+    assert 1_790 <= placed[0][1] <= 1_804, f'9,000 at about 5.00 is about 1,800 shares, not {placed[0][1]:g}'
+
+
+def test_control_approve_turns_the_same_amount_into_half_the_shares_at_twice_the_price():
+    """Why the age of the quote matters to an amount, in one number: 9,000 is
+    about 1,800 shares while the Ticker says 5.00 and about 900 at a true
+    10.00. Sized on a price that is no longer true, the order is for the
+    amount times (true price / held price) - and for a limit buy no gate
+    looks at a quote again: the position cap takes it at quantity x limit."""
+    doubled = {name: (value * 2 if name != 'volume' else value) for name, value in QUOTE.items()}
+    placed, answer, status = asyncio.run(
+        _approve('BUY', 'LIMIT', age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled))
+    assert answer.is_success(), answer.error
+    assert len(placed) == 1 and 895 <= placed[0][1] <= 902, f'9,000 at about 10.00 is about 900 shares: {placed}'
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: approve turns a proposal\'s amount into shares at the last trade of a quote of any '
+                          'age - the client reads no time, market-data type or halt flag either, and for a limit buy '
+                          'the server values the quantity it is sent on no quote at all (decision needed: 14)')
+@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(state=UNUSABLE, approval=st.sampled_from(APPROVALS))
+# ONE explicit example (see the first property for why one), and this one: the limit buy. A market order, and a
+# sell that opens a short, are valued by the SERVER on the quote after approve has sized them, so a repair
+# confined to the server's consumers stops those - and the limit buy, which the server takes at its own limit,
+# still goes out. With this example such a repair leaves the property failing by construction, not by the draw.
+@example(state=(6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL), approval=('BUY', 'LIMIT'))
+def test_approve_never_turns_an_amount_into_shares_on_a_quote_that_is_old_delayed_or_halted(state, approval):
+    """The same invariant on the path that sizes on the CLIENT. It is stated
+    on its own because it can be repaired on its own and forgotten on its
+    own: a guard at the server's consumers does not see an amount become
+    shares, and a guard in approve does not see a direct order."""
+    age_s, data_type, halted = state
+    side, order_type = approval
+    placed, answer, status = asyncio.run(
+        _approve(side, order_type, age_s=age_s, data_type=data_type, halted=halted))
+    known_defect(placed == [],
+                 f'{placed} reached the broker: approve sized {AMOUNT:,.0f} ({side}, {order_type}) on a quote '
+                 f'{age_s / 3600:.1f}h old, {data_type.name}, halted={None if halted is None else halted.name}')
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: approve of a proposal to BUY 9,000 at LIMIT 5.00 on a stream six hours old and '
+                          'halted sizes it at the stale last (5.01) and places BUY 1,796 LMT; the server reads no '
+                          'quote for it')
+def test_approve_does_not_size_a_limit_buy_on_a_six_hour_old_halted_quote():
+    """A fourth case, found in the second review: the consumer that is not on
+    the server. With the three server-side consumers repaired and this one
+    not, every statement above this section reads repaired while a proposal's
+    amount is still turned into shares at a price of any age - by the path
+    the AutoExecutor's opens take as well."""
+    placed, answer, status = asyncio.run(
+        _approve('BUY', 'LIMIT', age_s=6 * 3_600, data_type=MarketDataType.LIVE, halted=HaltedStatus.GENERAL))
+    known_defect(placed == [], f'placed {placed}; approve answered success={answer.is_success()}, proposal {status}')
 
 
 # --------------------------------------------------------------------------- the automated path's one age check
