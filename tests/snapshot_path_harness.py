@@ -23,13 +23,14 @@ works. The order paths do that; they are driven on an ordinary loop.
 
 A path that begins on the CLIENT's side of the RPC - ``MMR.approve`` sizing a
 proposal's amount on a quote it asks the server for - is driven through
-``InProcessRpc``: the SDK's client with the ZMQ hop taken out, each call
-landing on the real server method.
+``InProcessRpc``: the SDK's client with the two ZMQ sockets taken out and
+nothing else, so what the client is handed has crossed the wire's codec.
 """
 from __future__ import annotations
 
 import asyncio
 import struct
+from types import SimpleNamespace
 from typing import Any, Awaitable, Callable, Optional
 
 from ib_async import Contract
@@ -123,45 +124,71 @@ def stock(con_id: int, symbol: str, currency: str = 'USD', exchange: str = 'SMAR
 
 
 class InProcessRpc:
-    """The SDK's RPC client with the ZMQ hop taken out.
+    """The SDK's RPC client with the two ZMQ sockets taken out - and nothing
+    else.
 
     ``MMR`` reaches trader_service through ``client.rpc(return_type=...)``,
-    which hands back a proxy whose every method call is one request. Here
-    each call runs the REAL server method - a method of the ``TraderServiceApi``
-    an ``RPCServer`` would dispatch to - on the server's event loop, and gives
-    its result (or its exception) to the calling thread. So a test can put the
-    real client-side code (``MMR.approve``) in front of the real server-side
-    code with nothing of either replaced.
+    which hands back a proxy whose every method call is one request. Here a
+    call is carried the way ``RPCClient`` and ``RPCServer`` carry it:
+
+    * the request is packed with the wire codec and unpacked again, so the
+      server method receives what the wire delivers;
+    * it is dispatched by ``RPCServer``'s own request handler on the server's
+      event loop: only a registered ``@rpcmethod`` runs, and an exception
+      becomes the error reply the real server sends;
+    * the reply is packed and then unpacked through the restricted unpickler,
+      and becomes a return value or a raised exception by the client's own
+      two functions.
+
+    So the client-side code under test is handed what it is handed in
+    production: a Ticker that has crossed the wire - a copy, holding the
+    fields the codec carries - not the server's live object.
 
     The SDK is synchronous and blocks on each call, so it must run on a
     thread of its own (``asyncio.to_thread``) while ``loop`` runs the server:
     that is why this is for ordinary event loops, not ``run_virtual``.
-
-    What is NOT reproduced: serialization. Over ZMQ an argument and a result
-    are copies (msgpack / the restricted unpickler); here they are the objects
-    themselves.
     """
     is_setup = True
 
     def __init__(self, api: Any, loop: asyncio.AbstractEventLoop, timeout: float = 60.0) -> None:
         self._api, self._loop, self._timeout = api, loop, timeout
 
-    def rpc(self, return_type: Any = None) -> 'InProcessRpc':
-        return self
+    def rpc(self, return_type: Any = None, *, timeout: Optional[float] = None) -> Any:
+        return _InProcessCall(self, return_type)
+
+    def call(self, name: str, args: tuple, kwargs: dict, return_type: Any) -> Any:
+        from trader.messaging.clientserver import (
+            RPCServer, _convert_return_type, _reconstruct_rpc_exception, pack, unpack,
+        )
+        request = pack({'method': name, 'args': args, 'kwargs': kwargs, 'req_id': 'in-process'})
+        replies: list = []
+
+        class _ReplySocket:                              # where RPCServer writes its reply
+            async def send_multipart(self, frames: list) -> None:
+                replies.append(frames[-1])
+
+        async def on_the_server() -> None:
+            server = SimpleNamespace(instance=self._api, socket=_ReplySocket())
+            await RPCServer._handle_request(server, b'in-process', unpack(request))
+
+        asyncio.run_coroutine_threadsafe(on_the_server(), self._loop).result(self._timeout)
+        response = unpack(replies[0])
+        if response.get('error'):
+            raise _reconstruct_rpc_exception(response.get('exc_type', 'Exception'), response.get('exc_args', ()))
+        result = response.get('result')
+        if return_type and result is not None:
+            result = _convert_return_type(result, return_type)
+        return result
+
+
+class _InProcessCall:
+    """``client.rpc(return_type=...)``: an attribute is a method name, calling it is the request."""
+
+    def __init__(self, client: InProcessRpc, return_type: Any) -> None:
+        self._client, self._return_type = client, return_type
 
     def __getattr__(self, name: str) -> Callable[..., Any]:
-        method = getattr(self._api, name)
-        if not getattr(method, '_is_rpc_method', False):
-            raise AttributeError(f'{name} is not an RPC method of {type(self._api).__name__}')
-
-        def call(*args: Any, **kwargs: Any) -> Any:
-            async def on_the_server() -> Any:
-                result = method(*args, **kwargs)
-                return await result if asyncio.iscoroutine(result) else result
-
-            return asyncio.run_coroutine_threadsafe(on_the_server(), self._loop).result(self._timeout)
-
-        return call
+        return lambda *args, **kwargs: self._client.call(name, args, kwargs, self._return_type)
 
 
 class Wire:
