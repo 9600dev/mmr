@@ -255,6 +255,50 @@ class TestTheRpcReportsARefusedEnable:
         assert not answer.is_success()
 
 
+class TestTheRpcAsksTheRuntimeWhateverStateTheStrategyIsIn:
+    """``mmr strategies enable`` on a strategy that is already RUNNING is not a
+    no-op the RPC may answer by itself: between two reconcile passes it is how
+    an operator finds out that the source was edited after its PASS, and it is
+    what takes the strategy's authority away when it was. The answer is the
+    runtime's, for the gauntlet evidence in force NOW."""
+
+    ALREADY = ['installed', 'running', 'disabled']
+
+    @pytest.mark.parametrize('already', ALREADY)
+    @pytest.mark.parametrize('evidence', sorted(EVIDENCE))
+    def test_the_answer_is_the_gauntlets_for_the_evidence_in_force_now(self, deployment, already, evidence):
+        deployment.load()                                # armed, before enforcement was switched on
+        if already != 'installed':
+            assert deployment.enable() == StrategyState.RUNNING and deployment.may_open()
+        if already == 'disabled':
+            assert deployment.runtime.disable_strategy(deployment.NAME) == StrategyState.DISABLED
+        deployment.enforce()
+        deployment.establish(evidence)
+
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+
+        assert answer.is_success() is EVIDENCE[evidence], f'{already}, {evidence}: {answer}'
+        assert deployment.may_open() is EVIDENCE[evidence]
+        if EVIDENCE[evidence]:
+            assert answer.obj == StrategyState.RUNNING
+
+    def test_a_running_strategy_edited_after_its_pass_is_refused_and_loses_the_authority_it_had(self, deployment):
+        """The same fact as one sequence: PASS, load, enable, edit, enable again."""
+        deployment.enforce()
+        deployment.record()
+        deployment.load()
+        api = StrategyServiceApi(deployment.runtime)
+        assert asyncio.run(api.enable_strategy(deployment.NAME)).is_success() and deployment.may_open()
+        generation = deployment.strategy.ctx.deployment_generation
+
+        deployment.edit_source()                         # reconcile has not run yet
+
+        answer = asyncio.run(api.enable_strategy(deployment.NAME))
+        assert not answer.is_success()
+        assert not deployment.runtime._opening_authorized(deployment.NAME, generation)
+        assert not deployment.may_open()
+
+
 class _Worker:
     """Stands in for the child process. ``refuse`` makes its start fail."""
     refuse = False
