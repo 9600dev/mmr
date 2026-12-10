@@ -551,6 +551,21 @@ def test_a_receipt_for_part_of_what_the_order_status_already_shows_does_not_shri
     assert sum(book.quantities()) == 60
 
 
+def test_two_orders_with_the_same_number_that_have_executed_the_same_quantity_are_both_journaled(book):
+    """Order numbers are per client: the strategy's buy and another client's
+    sell are both numbered 17, and each has executed 100 shares. Two hundred
+    shares traded, in two orders. A ledger that knew a fill by its order's
+    NUMBER and cumulative quantity would take the second for the first told
+    again, and keep one. (The machine reaches such a pair in fewer than half
+    of its runs; pinned so that it is reached every time.)"""
+    buy = _BrokerOrder(SLOTS[0], [(D(100), D('10.00'))])        # client 7, order 17, AAA
+    sell = _BrokerOrder(SLOTS[1], [(D(100), D('20.00'))])       # client 9, order 17, BBB
+    for order in (buy, sell):
+        order.executed = 1
+        book.tracker.on_trade(Trade(order.contract, order.order(), order.status(1)))
+    assert book.quantities() == [100, 100]
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
     'NEW-WP07-C (latent): a fill journaled from evidence that carries no permanent id is journaled AGAIN when '
     'the completed-order report (permanent id only, no order id) arrives - nothing links the two identities'))
