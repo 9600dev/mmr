@@ -16,6 +16,10 @@ WHAT IS HERE
     * ``gate_decision(limits, inputs)`` — the decision, as a function of plain
       values. ``RiskGate.evaluate`` gathers the inputs (the account figures its
       caller hands it, the event-store counts it reads itself) and calls this.
+    * the five checks the decision is made of, in order — ``open_orders_check``,
+      ``daily_loss_check``, ``concentration_check``, ``order_rate_check``,
+      ``turnover_check`` — and beside each the FACT it checks
+      (``open_orders_hold`` ... ``turnover_holds``).
 
     This module imports nothing that does I/O, so the functions here are
     ``deal``-contracted, CrossHair targets (scripts/crosshair_check.py) and in
@@ -24,10 +28,16 @@ WHAT IS HERE
 WHAT THE CONTRACTS SAY
     ``coerce_limit``: a limit that got through is finite, not negative, at
     most 1 when it is a fraction of the account, and has its field's type.
+    Each check: it refuses exactly when its fact does not hold, and a refusal
+    — nothing else — carries a reason.
     ``gate_decision``: an approval implies every limit the order was subject
-    to held, on inputs that were read and are finite (``approval_is_justified``
-    states it as facts); the verdict agrees with its own tri-state record; a
-    refusal says why.
+    to held, on inputs that were read and are finite (``approval_is_justified``:
+    the five facts together); the verdict agrees with its own tri-state
+    record; a refusal says why.
+
+    The checks are contracted one by one because a symbolic search has a
+    budget: over the whole decision it is spent before the third check is
+    reached. Over one check it is not.
 """
 
 import math
@@ -192,70 +202,109 @@ def turnover_caps(limits: GateLimits) -> Tuple[float, float]:
             float(limits.max_daily_open_notional_per_strategy or 0.0))
 
 
-def approval_is_justified(limits: GateLimits, inputs: GateInputs) -> bool:
-    """Whether an open with these inputs breaches nothing: every limit it is
-    subject to holds, on inputs that were read and are finite.
+# --------------------------------------------------------------------------
+# The limits, as FACTS about the inputs.
+#
+# One per check: whether an opening order with these inputs is within that
+# limit, on inputs that were read and are finite. They are what the contracts
+# below are written in. A check is a sequence of refusals with reasons and
+# records; a fact is one boolean about the inputs. Stating the rule twice, in
+# two shapes, is what lets the two disagree and a contract catch it.
+#
+# Each limit is stated as the NEGATION of its breach (``not count >= cap``, not
+# ``count < cap``). For numbers the two say the same thing. They differ for
+# NaN, where every comparison is False: a NaN *limit* breaches nothing today —
+# which is why ``coerce_limit`` refuses to produce one — and a fact says what
+# the decision does for the limits it is given, not what one would wish for
+# limits it should never see. The same goes for "the turnover caps are on": it
+# is the negation of "both are off" (``<= 0``), so a NaN cap is on.
+# --------------------------------------------------------------------------
 
-    This is the postcondition of ``gate_decision``, written as a list of facts
-    about the inputs instead of a sequence of refusals with reasons and
-    records, so that the two can disagree and a contract can catch it.
+def open_orders_hold(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Working orders below the cap."""
+    return not inputs.open_order_count >= limits.max_open_orders
 
-    Each limit is stated as the NEGATION of its breach (``not (count >= cap)``
-    and not ``count < cap``). For numbers the two say the same thing. They
-    differ for NaN, where every comparison is False: a NaN *limit* breaches
-    nothing today, which is why ``coerce_limit`` refuses to produce one, and
-    this predicate says what the decision does for the limits it is given
-    rather than what one would wish for limits it should never see.
-    """
-    # Open orders below the cap.
-    if inputs.open_order_count >= limits.max_open_orders:
-        return False
-    # Daily loss within the limit, on a daily PnL that was read.
+
+def daily_loss_holds(limits: GateLimits, inputs: GateInputs) -> bool:
+    """The day's loss within the limit, on a daily PnL that was read and is a
+    number."""
     if not inputs.daily_pnl_evaluable or not math.isfinite(inputs.daily_pnl):
         return False
-    if inputs.daily_pnl < -limits.max_daily_loss:
+    return not inputs.daily_pnl < -limits.max_daily_loss
+
+
+def concentration_holds(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Concentration within the cap, on a NetLiquidation and an order value
+    that were read and are numbers — or nothing to bound: a forex order, or an
+    order worth nothing (which concentrates nothing)."""
+    if is_forex(inputs.sec_type):
+        return True
+    if not inputs.portfolio_value_evaluable or not math.isfinite(inputs.portfolio_value):
         return False
-    forex = is_forex(inputs.sec_type)
-    if not forex:
-        # Concentration within the cap, on a NetLiquidation and an order value
-        # that were read. An order worth nothing concentrates nothing.
-        if not inputs.portfolio_value_evaluable or not math.isfinite(inputs.portfolio_value):
-            return False
-        if not inputs.position_value_evaluable or not math.isfinite(inputs.position_value):
-            return False
-        if inputs.position_value > 0:
-            if inputs.portfolio_value <= 0:
-                return False
-            exposure = (inputs.position_value if inputs.aggregate_position_value is None
-                        else inputs.aggregate_position_value)
-            if not math.isfinite(exposure) or exposure < 0:
-                return False
-            if exposure / inputs.portfolio_value > limits.max_position_size_pct:
-                return False
-    # Order rate below the limit, on a count that was read.
-    if inputs.recent_order_count is None:
+    if not inputs.position_value_evaluable or not math.isfinite(inputs.position_value):
         return False
-    if inputs.recent_order_count >= limits.max_signals_per_hour:
-        return False
-    account_cap, strategy_cap = turnover_caps(limits)
-    if (account_cap > 0 or strategy_cap > 0) and not forex:
-        # The day's opening notional within each cap that is on, counting this
-        # order, on a history that was read and holds nothing unvalued.
-        turnover = inputs.turnover
-        if turnover is None or turnover.unvaluable:
+    if inputs.position_value > 0:
+        if inputs.portfolio_value <= 0:
             return False
-        this_order = inputs.position_value if inputs.position_value > 0 else 0.0
-        if strategy_cap > 0 and turnover.spent_by_source + this_order > strategy_cap:
+        exposure = (inputs.position_value if inputs.aggregate_position_value is None
+                    else inputs.aggregate_position_value)
+        if not math.isfinite(exposure) or exposure < 0:
             return False
-        if account_cap > 0 and turnover.spent + this_order > account_cap:
+        if exposure / inputs.portfolio_value > limits.max_position_size_pct:
             return False
     return True
 
 
+def order_rate_holds(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Opening orders in the last hour below the limit, on a count that was
+    read."""
+    if inputs.recent_order_count is None:
+        return False
+    return not inputs.recent_order_count >= limits.max_signals_per_hour
+
+
+def turnover_holds(limits: GateLimits, inputs: GateInputs) -> bool:
+    """The day's opening notional within each cap that is on, counting this
+    order, on a history that was read and holds nothing unvalued — or no cap to
+    hold: both are off, or the order is forex."""
+    account_cap, strategy_cap = turnover_caps(limits)
+    if (account_cap <= 0 and strategy_cap <= 0) or is_forex(inputs.sec_type):
+        return True
+    turnover = inputs.turnover
+    if turnover is None or turnover.unvaluable:
+        return False
+    this_order = inputs.position_value if inputs.position_value > 0 else 0.0
+    if strategy_cap > 0 and turnover.spent_by_source + this_order > strategy_cap:
+        return False
+    if account_cap > 0 and turnover.spent + this_order > account_cap:
+        return False
+    return True
+
+
+def approval_is_justified(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Whether an open with these inputs breaches nothing: every limit it is
+    subject to holds, on inputs that were read and are finite.
+
+    This is the postcondition of ``gate_decision``: the five facts above, all
+    of them. Each is also the contract of its own check, where it is checked
+    symbolically on its own.
+    """
+    return (open_orders_hold(limits, inputs)
+            and daily_loss_holds(limits, inputs)
+            and concentration_holds(limits, inputs)
+            and order_rate_holds(limits, inputs)
+            and turnover_holds(limits, inputs))
+
+
+def check_refuses(record: str) -> bool:
+    """One check's record refuses when the check failed or its input could not
+    be read. 'pass', 'skipped:<why>' and no record at all do not."""
+    return str(record) == 'fail' or str(record).startswith('unevaluable:')
+
+
 def record_refuses(checks: Dict[str, str]) -> bool:
     """A tri-state record refuses when a check failed or could not be read."""
-    return any(str(value) == 'fail' or str(value).startswith('unevaluable:')
-               for value in checks.values())
+    return any(check_refuses(value) for value in checks.values())
 
 
 # --------------------------------------------------------------------------
@@ -269,8 +318,21 @@ def record_refuses(checks: Dict[str, str]) -> bool:
 # They are functions of their own so that each can be checked on its own: a
 # symbolic search for an input on which the whole decision approves wrongly
 # spends its budget on the first two checks and never reaches the last three.
+#
+# Every check carries the same two contracts:
+#   EXACT   it refuses exactly when its fact does not hold — never an order
+#           the limit allows, never an approval the limit forbids, and never
+#           on an input that was not read or is not a number;
+#   SAYS SO a refusal carries a reason and nothing else does, which is what
+#           ``gate_decision`` stops on.
 # --------------------------------------------------------------------------
 
+@deal.ensure(
+    lambda _: check_refuses(_.result[0]) is not open_orders_hold(_.limits, _.inputs),
+    message='the open-order check must refuse exactly when the cap is reached')
+@deal.ensure(
+    lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
+    message='a check that refuses must say why, and one that does not must give no reason')
 def open_orders_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """Working orders below the cap."""
     if inputs.open_order_count >= limits.max_open_orders:
@@ -279,6 +341,12 @@ def open_orders_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]
     return ('pass', '')
 
 
+@deal.ensure(
+    lambda _: check_refuses(_.result[0]) is not daily_loss_holds(_.limits, _.inputs),
+    message='the daily-loss check must refuse exactly when the loss is past the limit or the daily PnL was not read')
+@deal.ensure(
+    lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
+    message='a check that refuses must say why, and one that does not must give no reason')
 def daily_loss_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """The day's loss within the limit — an unreadable daily PnL is NOT a pass."""
     if not inputs.daily_pnl_evaluable or not math.isfinite(inputs.daily_pnl):
@@ -291,6 +359,12 @@ def daily_loss_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     return ('pass', '')
 
 
+@deal.ensure(
+    lambda _: check_refuses(_.result[0]) is not concentration_holds(_.limits, _.inputs),
+    message='the concentration check must refuse exactly when the cap is breached or a figure was not read')
+@deal.ensure(
+    lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
+    message='a check that refuses must say why, and one that does not must give no reason')
 def concentration_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """Position concentration within the cap.
 
@@ -329,6 +403,12 @@ def concentration_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, st
         return ('skipped:zero-notional', '')
 
 
+@deal.ensure(
+    lambda _: check_refuses(_.result[0]) is not order_rate_holds(_.limits, _.inputs),
+    message='the order-rate check must refuse exactly when the limit is reached or the count was not read')
+@deal.ensure(
+    lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
+    message='a check that refuses must say why, and one that does not must give no reason')
 def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """Opening orders by this owner in the last hour below the limit.
 
@@ -356,6 +436,12 @@ def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     return ('pass', '')
 
 
+@deal.ensure(
+    lambda _: check_refuses(_.result[0]) is not turnover_holds(_.limits, _.inputs),
+    message='the turnover check must refuse exactly when a cap is breached or the day was not read or not valued')
+@deal.ensure(
+    lambda _: bool(_.result[1]) is check_refuses(_.result[0]),
+    message='a check that refuses must say why, and one that does not must give no reason')
 def turnover_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
     """Cumulative OPENING notional for the trading day, per strategy and for
     the account. The record is EMPTY when no cap applies to the order.
