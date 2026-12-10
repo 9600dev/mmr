@@ -234,6 +234,27 @@ async def test_a_claim_the_tracker_has_matched_is_decided_by_that_evidence_not_b
 
 
 @pytest.mark.asyncio
+async def test_a_claim_with_no_scope_of_its_own_reserves_what_its_one_broker_row_says(server, clock):
+    """A claim migrated from before scopes existed knows only its physical
+    identity. While exactly one broker row carries that identity, the row
+    supplies the instrument, side and size it reserves - and nothing releases
+    it short of that row's final evidence."""
+    sent = await _send_that_never_arrived(server, clock, age=GRACE + 60)
+    _stamp(server, conid=None, action=None, quantity=None, is_exit=None, broker_reference=None, reserved_at=None)
+    _tracker_row(server, sent, orderRef='server_capacity')        # an old orderRef carries no intent id
+    journal = server.server_order_journal()
+
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
+    assert await server.unobserved_reduction_quantity(_stock(), 'BUY') == 0
+    listed, = await server.list_order_reservations()
+    assert (listed['conid'], listed['action'], listed['quantity'], listed['blocking']) == (
+        _stock().conId, 'SELL', 40, True)
+    assert journal.settlements(server.ib_account) == [] and len(journal.reservations(server.ib_account)) == 1
+    result = await _close(server)
+    assert not result.is_success() and not server.placed
+
+
+@pytest.mark.asyncio
 async def test_terminal_broker_evidence_retires_the_claim_without_an_audit_row(server, clock):
     """The other way out, for contrast: exact broker evidence needs no reason."""
     sent = await _send_that_never_arrived(server, clock, age=1)
@@ -389,7 +410,7 @@ def test_broker_evidence_settles_exactly_the_orders_it_names(journal):
 
 @pytest.mark.parametrize('reason', ['', '   ', '\n\t', None, 7])
 def test_no_reservation_is_retired_without_broker_evidence_and_without_a_reason(journal, reason):
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='^reservation settlement requires a non-empty reason$'):
         journal.record_settlement('the-intent', CLIENT_ID, 17, account='DU_FAKE', reason=reason, actor='operator')
 
     assert _books(journal) == {17: 0, 18: 0}

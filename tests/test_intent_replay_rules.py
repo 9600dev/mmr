@@ -111,7 +111,7 @@ def test_an_intent_id_is_never_given_to_another_request_or_account(journal, stat
     journal.finish('one-request', status, 'why it ended')
     before = _record(journal, 'one-request')
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match='^intent ID reused with a different account or payload$'):
         journal.claim('one-request', **dict(dict(fingerprint='payload', account='DU_FAKE'), **other))
 
     assert _record(journal, 'one-request') == before
@@ -130,6 +130,43 @@ def test_reserving_an_order_spends_a_retryable_intent_at_once(journal):
     for status in STATUSES:
         journal.finish('one-request', status)
         assert journal.claim('one-request', 'payload', 'DU_FAKE') is False, status
+
+
+def test_claims_are_read_back_in_bulk_exactly_as_they_were_made(tmp_path):
+    """``get_many`` answers "which of these broker order references are
+    intents of mine, whose, and since when" for a whole open-order listing at
+    once. 1,201 references here, so the read spans three of its chunks."""
+    journal = ServerOrderJournal(str(tmp_path / 'orders.duckdb'))
+    try:
+        for intent, account in (('first', 'DU_FAKE'), ('middle', 'DU_OTHER'), ('last', 'DU_FAKE')):
+            journal.claim(intent, 'payload', account)
+        journal.reserve_order('middle', 17, 7, **SCOPE)
+        journal.reserve_order('middle', 18, 8, **dict(SCOPE, quantity=15))
+        strangers = [f'not-an-intent-{index}' for index in range(1198)]
+        asked = ['first'] + strangers[:499] + ['middle'] + strangers[499:] + ['last', 'first']
+        assert len(asked) == 1202 and asked[500] == 'middle'
+
+        found = journal.get_many(asked)
+
+        assert sorted(found) == ['first', 'last', 'middle']
+        assert found['middle'] == dict(intent_id='middle', account='DU_OTHER',
+                                       created_at=journal.get('middle')['created_at'],
+                                       orders=[{'orderId': 17, 'clientId': 7}, {'orderId': 18, 'clientId': 8}])
+        assert (found['first']['account'], found['first']['orders']) == ('DU_FAKE', [])
+        assert journal.get_many([]) == {} and journal.get_many(strangers[:3]) == {}
+    finally:
+        journal.journal.close()
+
+
+@pytest.mark.parametrize('bad', [[''], ['fine', ''], [None], ['fine', 7], [b'bytes']])
+def test_a_bulk_read_refuses_a_reference_that_cannot_be_an_intent_id(tmp_path, bad):
+    journal = ServerOrderJournal(str(tmp_path / 'orders.duckdb'))
+    try:
+        journal.claim('fine', 'payload', 'DU_FAKE')
+        with pytest.raises(ValueError, match='^broker intent IDs must be nonempty strings$'):
+            journal.get_many(bad)
+    finally:
+        journal.journal.close()
 
 
 # ---------------------------------------------------------------------------

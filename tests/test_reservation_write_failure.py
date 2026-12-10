@@ -33,6 +33,7 @@ import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
+import deal
 import pytest
 from ib_async import Position, Stock
 
@@ -292,6 +293,34 @@ async def test_an_in_memory_reservation_reserves_only_its_own_instrument_and_sid
     assert await server.unobserved_reduction_quantity(other, 'BUY') == 0
 
 
+@pytest.mark.asyncio
+async def test_two_journals_that_disagree_about_one_order_stop_every_reduction(servers):
+    """The same physical order (intent, client, order id) recorded in memory
+    and durably with different sizes: neither can be believed, so capacity is
+    unknown and no reduction is sized from it."""
+    server = servers(held=100)
+
+    async def no_receipt(contract, order):
+        raise ConnectionError('the send did not report back')
+
+    acknowledged = server.client.subscribe_place_order.side_effect
+    server.client.subscribe_place_order.side_effect = no_receipt
+    await _send(server, 'expressive', 'SELL', 40, 'the-exit')         # reserved durably, SELL 40
+    server.client.subscribe_place_order.side_effect = acknowledged
+    durable, = _durable(server)
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
+    memory = server._emergency_order_journal = EmergencyOrderJournal()
+    memory.claim('the-exit', 'payload', server.ib_account)
+    memory.reserve_order('the-exit', durable['order_id'], CLIENT_ID, conid=_stock().conId, action='SELL',
+                         quantity=15, is_exit=True)
+
+    with pytest.raises(RuntimeError, match='UNKNOWN'):
+        await server.unobserved_reduction_quantity(_stock(), 'SELL')
+    result = await _send(server, 'expressive', 'SELL', 20, 'another-exit', owner='orb_other')
+
+    assert not result.is_success() and server.placed == []
+
+
 # ---------------------------------------------------------------------------
 # A contradiction is not an outage
 # ---------------------------------------------------------------------------
@@ -450,6 +479,20 @@ async def test_an_open_whose_claim_cannot_be_written_is_not_sent(servers, path):
 
 
 @pytest.mark.asyncio
+async def test_a_resize_whose_claim_cannot_be_written_is_refused_and_sends_nothing(servers):
+    """Only the three order operations fall back to a claim in memory. A
+    resize is a trim, but an optional one: without a durable claim it waits."""
+    server = servers(held=100)
+    _claims_cannot_be_written(server, sqlite3.OperationalError('database is locked'))
+
+    result = await server.resize_position(_stock(), 60, client_intent_id='resize-1')
+
+    assert not result.is_success() and server.placed == []
+    assert await _on_the_books(server) == []
+    assert getattr(server, '_emergency_order_journal', None) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['expressive', 'simple'])
 @pytest.mark.parametrize('held,action,quantity', FLIPS)
 async def test_a_flip_whose_claim_cannot_be_written_closes_the_position_and_opens_nothing(
@@ -473,6 +516,9 @@ async def test_a_flip_whose_claim_cannot_be_written_closes_the_position_and_open
 # ===========================================================================
 
 EXACT = dict(conid=100, action='SELL', quantity=40.0, is_exit=True, broker_reference='the-reference')
+# What the caller is told, word for word: these texts travel to the operator unchanged.
+_MALFORMED_SCOPE = '^reservation requires exact conId, action and finite positive quantity$'
+_REWRITTEN = '^physical reservation metadata is immutable$'
 
 
 @pytest.fixture(params=['durable', 'in-memory'])
@@ -511,7 +557,7 @@ def test_a_scope_with_one_field_wrong_is_refused_and_records_nothing(journal, fi
     sized around. A scope that cannot bound a send must not get on the books."""
     journal.claim('the-intent', 'payload', 'DU_FAKE')
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=_MALFORMED_SCOPE):
         journal.reserve_order('the-intent', 17, 7, **dict(EXACT, **{field: value}))
 
     assert journal.list_reservations(None, include_settled=True) == []
@@ -565,6 +611,7 @@ def test_a_reservation_needs_a_claim(journal):
         # The durable journal's refusal must read as a rule, not as an outage:
         # anything but ValueError makes the caller fall back to memory.
         assert isinstance(refusal.value, ValueError)
+        assert str(refusal.value) == 'broker submission has no durable intent claim'
     assert journal.list_reservations(None, include_settled=True) == []
     assert journal.get('never-claimed') is None
 
@@ -578,7 +625,7 @@ def test_a_recorded_scope_is_never_rewritten(journal, field, value):
     journal.claim('the-intent', 'payload', 'DU_FAKE')
     journal.reserve_order('the-intent', 17, 7, **EXACT)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=_REWRITTEN):
         journal.reserve_order('the-intent', 17, 7, **dict(EXACT, **{field: value}))
 
     row, = journal.reservations('DU_FAKE')
@@ -591,7 +638,7 @@ def test_an_unscoped_reservation_cannot_be_given_a_scope_afterwards(journal):
     journal.claim('the-intent', 'payload', 'DU_FAKE')
     journal.reserve_order('the-intent', 17, 7)
 
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match=_REWRITTEN):
         journal.reserve_order('the-intent', 17, 7, **EXACT)
 
     row, = journal.reservations('DU_FAKE')
@@ -702,4 +749,108 @@ def test_the_scope_rule_agrees_with_its_documentation_on_every_combination_of_fi
             refused += 1
     assert (recorded, unscoped) == (4 * 2 * 5 * 2 * 2, len(_REFERENCES))
     assert recorded + unscoped + refused == 47_520
+
+
+# -- the contract on the scope rule -------------------------------------------
+# The rule's body is mutation-tested against the table above. Its deal
+# contract is not: decorators are never mutated, and CrossHair cannot reach
+# the accepting path of this function (it cannot solve a string through the
+# hash of the body's ``{'BUY', 'SELL'}``). So the contract's own clauses are
+# exercised here: each must reject the wrong result it names. A clause that
+# accepted everything would otherwise look exactly like one that works.
+
+_ARGS = (100, 'SELL', 40.0, True, 'the-reference')
+_RESULT = dict(conid=100, action='SELL', quantity=40.0, is_exit=1, broker_reference='the-reference')
+
+
+def _args(**changed):
+    return tuple(dict(zip(('conid', 'action', 'quantity', 'is_exit', 'broker_reference'), _ARGS), **changed).values())
+
+
+def _contracts(kind):
+    return [contract for contract in deal.introspection.get_contracts(_reservation_metadata)
+            if isinstance(contract, kind)]
+
+
+def _clause(words):
+    clause, = [contract for contract in _contracts(deal.introspection.Ensure) if words in contract.message]
+    return clause
+
+
+# (the clause, the scope asked for, the wrong thing a broken body would return)
+WRONG_RESULTS = [
+    ('only the all-None scope', _ARGS, None),
+    ('only the all-None scope', _args(conid=None), None),
+    ('only the all-None scope', _args(conid=None, action=None, quantity=None), None),
+    ('only the all-None scope', (None, None, None, None, 'the-reference'), _RESULT),
+    ('exactly its five fields', _ARGS, {name: value for name, value in _RESULT.items() if name != 'is_exit'}),
+    ('exactly its five fields', _ARGS, dict(_RESULT, settled=0)),
+    ('exact positive conId', _args(conid=0), dict(_RESULT, conid=0)),
+    ('exact positive conId', _args(conid=-100), dict(_RESULT, conid=-100)),
+    ('exact positive conId', _args(conid=True), dict(_RESULT, conid=True)),
+    ('exact positive conId', _args(conid='100'), dict(_RESULT, conid='100')),
+    ('exact positive conId', _ARGS, dict(_RESULT, conid=101)),
+    ('a BUY or a SELL', _args(action='SHORT'), dict(_RESULT, action='SHORT')),
+    ('a BUY or a SELL', _args(action='sell'), dict(_RESULT, action='sell')),
+    ('a BUY or a SELL', _ARGS, dict(_RESULT, action='BUY')),
+    ('finite positive quantity', _args(quantity=0), dict(_RESULT, quantity=0.0)),
+    ('finite positive quantity', _args(quantity=-40.0), dict(_RESULT, quantity=-40.0)),
+    ('finite positive quantity', _args(quantity=float('nan')), dict(_RESULT, quantity=float('nan'))),
+    ('finite positive quantity', _args(quantity=float('inf')), dict(_RESULT, quantity=float('inf'))),
+    ('finite positive quantity', _args(quantity=sys.float_info.max), dict(_RESULT, quantity=sys.float_info.max)),
+    ('finite positive quantity', _args(quantity=True), dict(_RESULT, quantity=1.0)),
+    ('finite positive quantity', _args(quantity='40'), dict(_RESULT, quantity=40.0)),
+    ('finite positive quantity', _args(quantity=40), dict(_RESULT, quantity=40)),          # not stored as a float
+    ('finite positive quantity', _ARGS, dict(_RESULT, quantity=41.0)),
+    ('whether it is an exit', _args(is_exit=1), _RESULT),
+    ('whether it is an exit', _args(is_exit=None), dict(_RESULT, is_exit=0)),
+    ('whether it is an exit', _ARGS, dict(_RESULT, is_exit=0)),
+    ('whether it is an exit', _ARGS, dict(_RESULT, is_exit=2)),
+    ('reference the broker order will carry', _args(broker_reference=''), dict(_RESULT, broker_reference='')),
+    ('reference the broker order will carry', _args(broker_reference=7), dict(_RESULT, broker_reference=7)),
+    ('reference the broker order will carry', _ARGS, dict(_RESULT, broker_reference='another-reference')),
+]
+
+
+@pytest.mark.parametrize('clause,scope,wrong', WRONG_RESULTS,
+                         ids=[f'{clause}/{index}' for index, (clause, _, _) in enumerate(WRONG_RESULTS)])
+def test_each_clause_of_the_contract_rejects_the_wrong_result_it_names(clause, scope, wrong):
+    with pytest.raises(deal.PostContractError):
+        _clause(clause).validate(*scope, result=wrong)
+
+
+def test_the_contract_has_exactly_the_clauses_exercised_above_and_all_accept_what_the_rule_returns():
+    clauses = _contracts(deal.introspection.Ensure)
+    assert sorted(clause.message for clause in clauses) == sorted(
+        _clause(words).message for words in {words for words, _, _ in WRONG_RESULTS})
+    for scope in (_ARGS, _args(action='BUY', quantity=1, is_exit=False), (None, None, None, None, 'the-reference')):
+        returned = _reservation_metadata(*scope)
+        for clause in clauses:
+            clause.validate(*scope, result=returned)
+
+
+def test_a_refusal_is_justified_only_for_a_scope_that_is_neither_exact_nor_unscoped():
+    """The other half of the contract: ValueError is how the journal says
+    "malformed", and it may say so about nothing else."""
+    reason, = _contracts(deal.introspection.Reason)
+    assert reason.event is ValueError
+    for malformed in (_args(conid=0), _args(action='SHORT'), _args(quantity=float('nan')), _args(is_exit=1),
+                      _args(broker_reference=''), _args(conid=None)):
+        reason.validate(*malformed)
+    for sound in (_ARGS, _args(quantity=1), (None, None, None, None, 'the-reference'),
+                  (None, None, None, None, None)):
+        with pytest.raises(deal.ReasonContractError):
+            reason.validate(*sound)
+
+
+def test_the_rule_may_raise_nothing_a_caller_would_take_for_something_else():
+    """ValueError is the rule's refusal. The two others are what the body does
+    today for inputs no caller passes; the list is closed, so a new exception
+    type cannot slip out of the rule unannounced."""
+    raises, = _contracts(deal.introspection.Raises)
+    assert set(raises.exceptions) == {ValueError, TypeError, OverflowError}
+    with pytest.raises(TypeError):
+        _reservation_metadata(100, ['SELL'], 40.0, True, 'the-reference')          # an unhashable side
+    with pytest.raises(OverflowError):
+        _reservation_metadata(100, 'SELL', 10 ** 400, True, 'the-reference')       # an int no float can hold
 

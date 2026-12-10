@@ -31,7 +31,7 @@ from ib_async import IB, Stock
 from ib3_harness import make_ready, order_ids_sent
 from trader.common.ib_compat import new_limit_order, new_stop_order
 from trader.common.reactivex import EventSubject
-from trader.data.server_order_journal import ServerOrderJournal
+from trader.data.server_order_journal import EmergencyOrderJournal, ServerOrderJournal
 from trader.listeners.ibreactive import IBAIORx
 from trader.trading.trading_runtime import Trader, _CURRENT_INTENT, _CURRENT_JOURNAL
 
@@ -75,13 +75,15 @@ class _Desk:
         self.adapter.ib = native
         self.adapter.trades_subject = EventSubject(native.orderStatusEvent)
 
-    async def place(self, is_exit=True):
+    async def place(self, is_exit=True, journal=None):
         """Claim, reserve and send one order through the real allocator and
-        the real ``IB.placeOrder``; return the id written to the wire."""
+        the real ``IB.placeOrder``; return the id written to the wire. The
+        record is made in ``journal`` (the durable one unless told otherwise)."""
+        journal = journal or self.journal
         self.intents += 1
         intent = f'intent-{self.intents}'
-        assert self.journal.claim(intent, 'payload', ACCOUNT)
-        intent_token, journal_token = _CURRENT_INTENT.set(intent), _CURRENT_JOURNAL.set(self.journal)
+        assert journal.claim(intent, 'payload', ACCOUNT)
+        intent_token, journal_token = _CURRENT_INTENT.set(intent), _CURRENT_JOURNAL.set(journal)
         try:
             order = (new_stop_order('SELL', 1, 8, account=ACCOUNT, orderRef='owner', tif='GTC') if is_exit
                      else new_limit_order('BUY', 1, 9.5, account=ACCOUNT, orderRef='owner', tif='DAY'))
@@ -256,3 +258,31 @@ async def test_an_exit_does_not_wait_for_a_journal_that_cannot_be_read_and_the_f
     assert await desk.place() == 53, 'the floor must be taken as soon as the journal can be read'
     assert await desk.place() == 54
     assert len(set(desk.wire_ids())) == len(desk.wire_ids())
+
+
+# ---------------------------------------------------------------------------
+# An id the durable journal never heard of
+# ---------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    'WP-14 finding (no register id yet): an order id reserved only in the in-memory journal (an exit sent '
+    'while the durable journal could not be written) is not in the durable floor, so a gateway that '
+    'restarts its counter hands the same id out a second time'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('trader_restarts', [False, True], ids=['gateway-restarts', 'gateway-and-trader-restart'])
+async def test_an_id_used_by_an_exit_recorded_only_in_memory_is_not_handed_out_again(desk, trader_restarts):
+    """The exit below went to the broker under id 53 while storage was down;
+    only the process's memory knows. The floor is read from the durable
+    journal alone, whose highest id is 52."""
+    desk.start_process()
+    desk.connect(50)
+    assert [await desk.place() for _ in range(3)] == [50, 51, 52]
+    in_memory_only = await desk.place(journal=EmergencyOrderJournal())
+    assert in_memory_only == 53 and desk.journal.max_order_id(CLIENT_ID) == 52
+
+    if trader_restarts:
+        desk.start_process()
+    desk.connect(10)                                        # the gateway was recreated
+
+    assert await desk.place() != in_memory_only
+    assert len(set(desk.wire_ids())) == len(desk.wire_ids()), f'an order id went out twice: {desk.wire_ids()}'
