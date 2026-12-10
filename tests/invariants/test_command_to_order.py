@@ -17,12 +17,19 @@ WHAT IS PINNED
 
       1. `buy` and `sell` send exactly the side, size, price and instrument
          that were typed - through the SDK and through the command line.
+         The security type is part of the instrument: an order typed for a
+         derivative is not sent for the stock of the same name, nor a stock
+         order for whatever else the SDK has cached under that name.
       2. `close` never adds to a position and never takes it through zero: the
          order is on the reducing side, for no more than is held, at market,
          on the position's own contract. A flat position sends nothing.
          The size asked for may carry a minus sign (`--quantity -40`, or
          `quantity=-40` from a script that hands a short's size on): it is
          the same request, and the side is still the position's.
+         Nor does it matter which of the server's two reads lists the
+         position. `mmr close` looks in the portfolio summary and, when that
+         has no row for what was typed, in the positions read; a position
+         IB has reported and not yet valued is only in the second.
       3. A position whose size is not a number sends nothing.      (BUG-24)
       4. When two open positions share a ticker, a command acts on the
          listing its caller named and on no other, and a bare ticker is
@@ -48,6 +55,19 @@ WHAT IS NOT SAID
     TestARequestedSizeThatIsNoSize. What IS said of them here is the harm
     alone: whatever is asked for, nothing is sent that could add to the
     position or take it through zero.
+    Nothing, yet, about three things that came to light when the books here
+    were given positions that only the positions read lists (2026-12-10;
+    none is in the register, each is in the package report and pinned as it
+    stands in tests/test_cli_buy_sell_dispatch.py::
+    TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists). Whether
+    such a position is closed when it is a DERIVATIVE: it is refused today,
+    and nothing is sent. Whether a bare ticker is refused when one of its
+    two listings is in the summary and the other only in the positions
+    read: today the listed one is closed. Whether `close-all-positions`,
+    `protect` or ``MMR.close_position`` by itself sees such a position at
+    all: they do not. For every one of them the harm is still said: what a
+    close sends is one reducing order for a position the command named, for
+    no more than that position holds.
 
 Everything on the near side of the RPC is production code
 (``tests/command_harness.py``): the parser, the dispatcher, the SDK, the
@@ -60,6 +80,7 @@ from hypothesis import assume, example, given, settings, strategies as st
 
 from command_harness import (AMD, AMD_CALL, BHP_ADR, BHP_ASX, LISTINGS, SHOP, TOYOTA, Desk, Holding,
                              no_role_and_no_key, number, run_cli, sdk_over)
+from command_harness import AMD_CFD, book_of
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -165,6 +186,14 @@ def _is_what_was_typed(order, typed):
 class TestBuyAndSellSendWhatWasAskedFor:
 
     @_SETTINGS
+    # The case the generators reach in fewer than one example in a hundred (see the pinned test below):
+    # the AMD option is typed while the AMD stock is what the SDK has cached under that ticker.
+    @example(typed=dict(verb='buy', named=dict(symbol='AMD', sec_type='OPT'), listing=AMD_CALL, quantity=1.0,
+                        amount=None, limit=None, market=True, overnight=False),
+             holdings=[Holding(AMD, 11.0, 150.0)], warm=True)
+    @example(typed=dict(verb='sell', named=dict(symbol='AMD', sec_type='OPT'), listing=AMD_CALL, quantity=None,
+                        amount=2500.0, limit=4.5, market=False, overnight=True),
+             holdings=[Holding(SHOP, -40.0, 90.0), Holding(AMD, 11.0, 150.0)], warm=True)
     @given(typed=_orders(), holdings=_books(), warm=st.booleans())
     def test_through_the_sdk(self, typed, holdings, warm):
         mmr, rpc = _sdk(holdings, warm)
@@ -215,6 +244,39 @@ class TestBuyAndSellSendWhatWasAskedFor:
 
         order = _the_one_order(rpc)
         assert (order.con_id, order['action'], order['quantity']) == (listing.con_id, verb.upper(), quantity)
+
+    @pytest.mark.parametrize('route', ['sdk', 'command line'])
+    @pytest.mark.parametrize('verb', ['buy', 'sell'])
+    @pytest.mark.parametrize(('sec_type', 'cached', 'listing'), [
+        ('OPT', AMD, AMD_CALL),         # the stock is cached; the option is typed
+        (None, AMD_CFD, AMD),           # something that is not the stock is cached under its name; a stock is typed
+        ('CFD', AMD, AMD_CFD),          # and the other way about
+    ], ids=['the option, stock cached', 'a stock, cfd cached', 'the cfd, stock cached'])
+    def test_pinned_the_security_type_is_part_of_the_instrument(self, sec_type, cached, listing, verb, route):
+        """Pinned from the two properties above (policy 3). They can meet this
+        only when one example has an SDK that has read the portfolio, the AMD
+        stock in the book and an order naming the AMD option - fewer than one
+        example in a hundred - so an SDK that ignored the security type
+        whenever it had a contract cached under the ticker, and sent the
+        STOCK for `buy AMD --sectype OPT`, passed this file in 4 runs of 53.
+
+        The second case is one no generated book holds: a position that is
+        not the stock and is filed under the stock's name (a CFD on it). The
+        slip then turns a plain stock order into an order for that."""
+        mmr, rpc = sdk_over(Desk(holdings=[Holding(cached, 11.0, 150.0), Holding(SHOP, -40.0, 90.0)],
+                                 listings=LISTINGS + (AMD_CFD,)))
+        mmr.portfolio()             # the REPL after `portfolio`; any script that has read the book
+        typed = dict(verb=verb, listing=listing, quantity=3.0, amount=None, limit=None, market=True,
+                     overnight=False)
+
+        if route == 'sdk':
+            hint = {} if sec_type is None else {'sec_type': sec_type}      # none typed: a stock, the default
+            getattr(mmr, verb)('AMD', quantity=3.0, market=True, **hint)
+        else:
+            run_cli(mmr, [verb, 'AMD', '--market', '--quantity', '3']
+                    + ([] if sec_type is None else ['--sectype', sec_type]), interactive=True)
+
+        _is_what_was_typed(_the_one_order(rpc), typed)
 
 
 # --------------------------------------------------------------------------- 2. close
@@ -392,6 +454,13 @@ def _close_every_way(listing, size, requested):
         'command line': lambda mmr: run_cli(
             mmr, ['close', '--conid', str(listing.con_id), '--yes'] + quantity_option),
     }
+    if listing.sec_type == 'STK':
+        # The command line's second read: the row comes from the positions, because the summary has none.
+        # (A derivative on this route is refused whatever its size - see WHAT IS NOT SAID - so it could not
+        # tell a position with a size from one without.)
+        routes['command line, the position only in the positions read'] = lambda mmr: (
+            _only_the_positions_read_lists_them(mmr),
+            run_cli(mmr, ['close', '--conid', str(listing.con_id), '--yes'] + quantity_option))
     sent = {}
     for name, route in routes.items():
         mmr, rpc = _sdk([Holding(listing, size, 50.0)], warm=False)
@@ -568,3 +637,188 @@ class TestTwoListingsOneTicker:
         mmr, rpc = _sdk(holdings, warm=False)
         _run(_BARE_OTHER[command], mmr, quantity)
         assert rpc.changes() == []
+
+
+# --------------------------------------------------------------------------- 2 and 4, whichever read lists the position
+#
+# Added 2026-12-10 (review round 2). `mmr close` reads the position from the
+# portfolio summary and, when that has no row for what was typed, from the
+# positions read. Every book above answers the two reads with the same
+# holdings, so no property took the second route: with it deleted from the
+# handler, or with the sign of a position read through it lost (a short closed
+# by SELLING), every test in this file passed. The books below answer the
+# positions read with every holding and the summary with only some - what the
+# server reports between IB's position and the portfolio item that values it.
+
+def _only_the_positions_read_lists_them(mmr):
+    """IB has reported every position of this SDK's book and valued none of them."""
+    for holding in book_of(mmr):
+        holding.in_summary = False
+
+
+@st.composite
+def _books_ib_has_partly_valued(draw, *, both_bhp=None, bhp_in_summary=None):
+    """``_books`` in which the portfolio summary lists only some of the holdings
+    (drawn for each one; ``bhp_in_summary`` fixes it for the BHP listings).
+    The positions read lists them all."""
+    holdings = draw(_books(both_bhp=both_bhp))
+    for holding in holdings:
+        fixed = bhp_in_summary is not None and holding.listing in (BHP_ASX, BHP_ADR)
+        holding.in_summary = bhp_in_summary if fixed else draw(st.booleans())
+    return holdings
+
+
+@st.composite
+def _a_book_and_a_stock_in_it_that_the_summary_does_not_list(draw):
+    holdings = draw(_books_ib_has_partly_valued(both_bhp=False))
+    stocks = [holding for holding in holdings if holding.listing.sec_type == 'STK']
+    assume(stocks)
+    target = draw(st.sampled_from(stocks))
+    target.in_summary = False
+    return holdings, target
+
+
+def _type_a_close(mmr, data, target, requested):
+    """`mmr close` of ``target``, by ticker or by conId, the size typed either
+    way the command line takes one."""
+    symbol = target.listing.local_symbol or target.listing.symbol
+    by_conid = symbol.isdigit() or data.draw(st.booleans())         # a number is read as a row, not a ticker
+    size = []
+    if requested is not None:
+        text = number(requested)
+        plain = text.lstrip('-').replace('.', '', 1).isdigit()      # '-inf', 'nan' or '1e-05' need the '='
+        size = ['--quantity', text] if plain and data.draw(st.booleans()) else [f'--quantity={text}']
+    run_cli(mmr, ['close'] + (['--conid', str(target.listing.con_id)] if by_conid else [symbol]) + size + ['--yes'])
+
+
+class TestCloseWhicheverReadListsThePosition:
+    """Statement 2 is about the position, not about which of the server's two
+    reads reported it."""
+
+    @_SETTINGS
+    @given(book=_a_book_and_a_stock_in_it_that_the_summary_does_not_list(),
+           requested=st.one_of(_requested, _requested_with_a_minus_sign), warm=st.booleans(), data=st.data())
+    def test_a_position_only_the_positions_read_lists_is_closed_like_any_other(self, book, requested, warm, data):
+        """Any book, any of its stocks, any size asked for with either sign, by
+        ticker or by conId: one order, at market, on that position's contract
+        and reducing side, for the size asked or for what is held, whichever
+        is smaller."""
+        holdings, target = book
+        mmr, rpc = _sdk(holdings, warm)
+
+        _type_a_close(mmr, data, target, requested)
+
+        order = _the_one_order(rpc)
+        assert order.con_id == target.listing.con_id
+        _reduces(order, target.position, None if requested is None else abs(requested))
+
+    @_SETTINGS
+    @given(flat=st.sampled_from([0.0, -0.0]), requested=st.one_of(_requested, _requested_with_a_minus_sign),
+           listing=st.sampled_from(LISTINGS), beside_it_in_the_summary=st.booleans(), data=st.data())
+    def test_a_flat_position_only_the_positions_read_lists_sends_nothing(
+            self, flat, requested, listing, beside_it_in_the_summary, data):
+        target = Holding(listing, flat, 50.0, in_summary=False)
+        beside_it = Holding(SHOP if listing is not SHOP else AMD, 10.0, 5.0, in_summary=beside_it_in_the_summary)
+        mmr, rpc = _sdk([target, beside_it], warm=False)
+
+        _type_a_close(mmr, data, target, requested)
+
+        assert rpc.changes() == []
+
+    @_SETTINGS
+    @given(holdings=_books_ib_has_partly_valued(), requested=_requested_anything, warm=st.booleans(), data=st.data())
+    def test_whatever_is_asked_of_whatever_book_nothing_sent_can_add_to_a_position_or_cross_it(
+            self, holdings, requested, warm, data):
+        """Any book at all: one BHP listing or both, each holding in the summary
+        or only in the positions read, the derivative included. Any position
+        in it, any route, any size a float can be. What a close sends is at
+        most one order, at market, for a position the command named - by its
+        conId or, failing that, one that carries the ticker - on that
+        position's reducing side and for no more than that position holds."""
+        assume(holdings)
+        target = data.draw(st.sampled_from(holdings))
+        symbol = target.listing.local_symbol or target.listing.symbol
+        named = {holding.listing.con_id: holding.position for holding in holdings
+                 if (holding.listing.local_symbol or holding.listing.symbol) == symbol}
+        mmr, rpc = _sdk(holdings, warm)
+
+        _ask_to_close(mmr, data, target, requested)
+
+        changes = rpc.changes()
+        assert len(changes) <= 1, [(call.method, call.arguments) for call in changes]
+        for order in changes:
+            assert order.method == 'place_order_simple' and order.con_id in named
+            held = named[order.con_id]
+            assert order['action'] == ('SELL' if held > 0 else 'BUY')
+            assert not order['quantity'] > abs(held), f'{order["quantity"]} of a position of {abs(held)}'
+            assert order['market_order'] is True and order['limit_price'] is None
+            assert order['equity_amount'] is None
+
+    @_SETTINGS
+    @given(holdings=_books(both_bhp=False), requested=st.one_of(_requested, _requested_with_a_minus_sign),
+           data=st.data())
+    def test_a_caller_that_hands_over_the_size_and_no_conid_closes_the_position_it_names(
+            self, holdings, requested, data):
+        """A caller that has read the portfolio and passes a row's size on
+        without its conId. The contract is then the SDK's to find, and it is
+        the one the ticker names in the book - not whichever contract the SDK
+        happens to hold."""
+        assume(holdings)
+        target = data.draw(st.sampled_from(holdings))
+        mmr, rpc = _sdk(holdings, warm=True)
+
+        result = mmr.close_position(target.listing.local_symbol or target.listing.symbol, quantity=requested,
+                                    _pos_size=target.position)
+
+        assert result.is_success(), result.error
+        order = _the_one_order(rpc)
+        assert order.con_id == target.listing.con_id
+        _reduces(order, target.position, None if requested is None else abs(requested))
+
+
+class TestTwoListingsOneTickerWhicheverReadListsThem:
+    """Statement 4 for the same books. (A bare ticker with one listing in each
+    read is the case WHAT IS NOT SAID sets aside.)"""
+
+    @_SETTINGS
+    @given(holdings=_books_ib_has_partly_valued(both_bhp=True, bhp_in_summary=False), warm=st.booleans(),
+           command=st.sampled_from(sorted(_BARE_CLOSE)), quantity=st.integers(min_value=1, max_value=5).map(float))
+    def test_close_refuses_the_bare_ticker_when_only_the_positions_read_lists_the_two(
+            self, holdings, warm, command, quantity):
+        mmr, rpc = _sdk(holdings, warm)
+        _run(_BARE_CLOSE[command], mmr, quantity)
+        assert rpc.changes() == [], f'{command} sent {[(c.method, c.con_id) for c in rpc.changes()]}'
+
+    @_SETTINGS
+    @given(holdings=_books_ib_has_partly_valued(both_bhp=True), warm=st.booleans(),
+           command=st.sampled_from(['cli close by conId', 'cli close by conId alone']),
+           listing=st.sampled_from([BHP_ASX, BHP_ADR]), quantity=st.integers(min_value=1, max_value=5).map(float))
+    def test_a_close_by_conid_closes_that_listing_whichever_read_lists_it(
+            self, holdings, warm, command, listing, quantity):
+        held = next(holding.position for holding in holdings if holding.listing is listing)
+        mmr, rpc = _sdk(holdings, warm)
+
+        _NAMING[command](mmr, listing, {}, quantity)
+
+        order = _the_one_order(rpc)
+        assert order.con_id == listing.con_id
+        _reduces(order, held, quantity if command == 'cli close by conId' else None)
+
+    @_SETTINGS
+    @given(holdings=_books_ib_has_partly_valued(both_bhp=True), warm=st.booleans(),
+           command=st.sampled_from(sorted(_NAMING)), named=st.sampled_from(_HINTS),
+           quantity=st.integers(min_value=1, max_value=5).map(float))
+    def test_a_command_that_names_a_listing_never_acts_on_the_other_one(
+            self, holdings, warm, command, named, quantity):
+        """Whichever read lists either of them. (Whether the named listing is
+        acted on at all is said above for `close` on the command line; the
+        SDK's own close does not see a position the summary does not list.)"""
+        hints, listing = named
+        mmr, rpc = _sdk(holdings, warm)
+
+        _run(_NAMING[command], mmr, listing, hints, quantity)
+
+        sent = rpc.orders()
+        assert len(sent) <= 1 and {call.con_id for call in sent} <= {listing.con_id}, (
+            f'{command} naming conId {listing.con_id} sent {[(c.method, c.con_id) for c in sent]}')
+        assert rpc.sent('cancel_order', 'cancel_all') == []
