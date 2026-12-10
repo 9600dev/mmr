@@ -22,9 +22,37 @@ an order sent to one exchange around SMART. This file pins each rule against
 a written-out table, checks on the WIRE (real chokepoint, real ``IB``) that
 every path sends a US stock through SMART with its listing named, and states
 the property the four should satisfy together: the same instrument goes to
-the same venue. That property fails today for a blank-exchange non-US stock
-(SMART from the resolver and the RPC boundary, the listing exchange from the
-chokepoint): a strict xfail, pending one shared ``route(contract)``.
+the same venue.
+
+A contract that names an exchange satisfies it (a generated property). A
+contract that names NONE is where the three server-side rules are three
+different pieces of code, and today it falls into four classes, each pinned
+cell by cell over security type x listing x currency
+(``TestAContractWithNoExchange``):
+
+* ONE VENUE. A stock or an option (``STK`` / ``OPT``) listed on one of the
+  chokepoint's eight US venues, whatever its currency, or in US dollars,
+  whatever its listing: SMART with the listing named, by every path.
+* TWO VENUES - the disagreement, a strict xfail per cell
+  (``ROUTING_DISAGREEMENT``), pending one shared ``route(contract)``. A stock
+  or an option, alike, whose listing is NOT one of the chokepoint's eight and
+  whose currency is not USD: the chokepoint sends it to its listing exchange,
+  the resolver and the RPC boundary through SMART. That is a foreign listing
+  (SEHK / HKD), and it is also the six US listing venues ``ib_compat`` knows
+  and the chokepoint's own list lacks (NYSENAT, PSX, BEX, CHX, PINK,
+  OTCLNKECN) whenever the currency is blank or not USD.
+* REFUSED AT THE CHOKEPOINT, ROUTED BY THE OTHER TWO. Everything else the
+  resolver can route: any other security type (ETF, WAR, CFD, BOND, FUND and
+  a blank type through SMART, CASH through IDEALPRO, a FUT / IND / CRYPTO
+  that names a listing to that exchange) and a stock or an option with no
+  listing (SMART). Left OUT of the agreement statement, by name: it is not a
+  venue disagreement - no order leaves for two venues. The order entries of
+  the RPC API and the emergency close route before the chokepoint, which
+  refuses what its own rule cannot route before a frame is written. It is
+  asserted as today's behaviour instead, because one shared
+  ``route(contract)`` will change it.
+* REFUSED BY ALL THREE. A future, an index or crypto with neither an exchange
+  nor a listing.
 """
 import asyncio
 import copy
@@ -51,6 +79,8 @@ US_LISTING_VENUES = ('NYSE', 'NASDAQ', 'AMEX', 'ARCA', 'BATS', 'IEX', 'ISLAND', 
                      'NYSENAT', 'PSX', 'BEX', 'CHX', 'PINK', 'OTCLNKECN')
 # The US venues the chokepoint's blank-exchange rule and the SDK each name themselves.
 CHOKEPOINT_US_VENUES = ('NYSE', 'NASDAQ', 'AMEX', 'ARCA', 'BATS', 'IEX', 'ISLAND', 'NYSEARCA')
+# ... and the six of the fourteen that the chokepoint's own list does not hold.
+US_VENUES_THE_CHOKEPOINT_LACKS = ('NYSENAT', 'PSX', 'BEX', 'CHX', 'PINK', 'OTCLNKECN')
 SDK_US_ROUTES = ('SMART', 'NYSE', 'NASDAQ', 'AMEX', 'ARCA', 'BATS', 'IEX', 'ISLAND')
 NON_US_VENUES = ('ASX', 'SEHK', 'LSE', 'LSEETF', 'TSE', 'TSEJ', 'IBIS', 'AEB', 'SBF', 'SWX', 'VENTURE')
 OTHER_ROUTES = ('SMART', 'IDEALPRO', 'CME', 'CBOE', 'NYMEX', 'PAXOS')
@@ -60,8 +90,9 @@ CURRENCIES = ('USD', 'AUD', 'HKD', 'CAD', 'EUR', 'GBP', 'JPY', '')
 SMART_WHEN_BLANK = ('STK', 'ETF', 'OPT', 'WAR', 'CFD', 'BOND', 'FUND', '')
 
 ROUTING_DISAGREEMENT = (
-    'routing disagreement (G68): a blank-exchange non-US stock is routed SMART by Trader.routable_contract and '
-    'the RPC boundary, and to its listing exchange by the chokepoint')
+    'routing disagreement (G68): a stock or an option that names no exchange, is listed on a venue the chokepoint '
+    'does not name (anything but its eight US venues) and is not in US dollars goes to its listing exchange from '
+    'the chokepoint and through SMART from Trader.routable_contract and the RPC boundary')
 
 
 def _contract(sec_type='STK', exchange='', primary='', currency='USD', **more):
@@ -79,24 +110,32 @@ def _identity(contract):
 REFUSED = 'REFUSED'
 
 
-async def _send(tmp, contract):
+async def _send_each(tmp, contracts):
+    """Hand each of ``contracts`` to the real chokepoint of one trader, as an
+    exit of 10 of the 100 shares it holds, and read the socket after each."""
     trader, ib, gateway = trader_on_real_ib(tmp, held=100)
     gateway.acknowledge_orders('Submitted')
+    outcomes = []
     try:
-        order = new_market_order('SELL', 10, account=trader.ib_account, tif='DAY')
-        observable = await trader.executioner.subscribe_place_order_direct(mint_approved_order(
-            contract, order, is_exit=True, exit_reason=ExitReason.VALIDATED_STANDALONE))
-        errors = []
-        observable.subscribe(on_next=lambda _: None, on_error=errors.append)
-        requests = gateway.place_requests()
-        if errors:
-            assert requests == [], 'a refused order was written to the socket'
-            assert 'no routing exchange' in str(errors[0]), errors[0]
-            return REFUSED
-        request, = requests
-        assert (request.contract.conId, request.contract.symbol, request.contract.secType,
-                request.contract.currency) == (contract.conId, contract.symbol, contract.secType, contract.currency)
-        return request.contract.exchange, request.contract.primaryExch
+        for contract in contracts:
+            written = len(gateway.place_requests())
+            order = new_market_order('SELL', 10, account=trader.ib_account, tif='DAY')
+            observable = await trader.executioner.subscribe_place_order_direct(mint_approved_order(
+                contract, order, is_exit=True, exit_reason=ExitReason.VALIDATED_STANDALONE))
+            errors = []
+            observable.subscribe(on_next=lambda _: None, on_error=errors.append)
+            requests = gateway.place_requests()[written:]
+            if errors:
+                assert requests == [], 'a refused order was written to the socket'
+                assert 'no routing exchange' in str(errors[0]), errors[0]
+                outcomes.append(REFUSED)
+                continue
+            request, = requests
+            assert (request.contract.conId, request.contract.symbol, request.contract.secType,
+                    request.contract.currency) == (contract.conId, contract.symbol, contract.secType, contract.currency)
+            outcomes.append((request.contract.exchange, request.contract.primaryExch))
+            await asyncio.sleep(0)          # the gateway takes the order before the next one is handed over
+        return outcomes
     finally:
         close_trader(trader)
 
@@ -105,7 +144,7 @@ def at_the_chokepoint(contract):
     """``(exchange, primaryExchange)`` on the wire when the real chokepoint is
     handed ``contract`` for an exit, or ``REFUSED`` (and nothing written)."""
     with tempfile.TemporaryDirectory() as tmp:
-        return asyncio.run(_send(Path(tmp), copy.copy(contract)))
+        return asyncio.run(_send_each(Path(tmp), [copy.copy(contract)]))[0]
 
 
 def via_the_rpc_boundary(contract):
@@ -120,6 +159,14 @@ def via_the_sdk(contract):
     return via_the_rpc_boundary(MMR._to_contract(contract))
 
 
+def by_every_server_path(contract):
+    """``(at_the_chokepoint, via_the_rpc_boundary, via_the_resolver)`` of one
+    contract, the three orders handed to one trader instead of three."""
+    with tempfile.TemporaryDirectory() as tmp:
+        return tuple(asyncio.run(_send_each(Path(tmp), [
+            copy.copy(contract), copy.copy(_routed(Trader, copy.copy(contract))), Trader.routable_contract(contract)])))
+
+
 # ---------------------------------------------------------------------------
 # The listing-route shape
 # ---------------------------------------------------------------------------
@@ -128,6 +175,10 @@ class TestTheListingVenueTable:
     def test_the_table_above_is_the_one_the_code_holds(self):
         assert set(US_LISTING_VENUES) == ib_compat.US_LISTING_VENUES
         assert len(US_LISTING_VENUES) == len(set(US_LISTING_VENUES)) == 14
+
+    def test_the_chokepoints_eight_and_the_six_it_lacks_are_the_fourteen(self):
+        assert sorted(CHOKEPOINT_US_VENUES + US_VENUES_THE_CHOKEPOINT_LACKS) == sorted(US_LISTING_VENUES)
+        assert (len(CHOKEPOINT_US_VENUES), len(US_VENUES_THE_CHOKEPOINT_LACKS)) == (8, 6)
 
     @pytest.mark.parametrize('venue', US_LISTING_VENUES)
     @pytest.mark.parametrize('sec_type', ['STK', 'ETF', 'stk', ' Etf '])
@@ -296,20 +347,31 @@ class TestTheChokepoint:
     def test_a_listing_route_leaves_through_smart_with_the_listing_named(self, venue):
         assert at_the_chokepoint(_contract('STK', venue, '')) == ('SMART', venue)
 
+    # A stock and an option alike, in each of the four rules for a contract with no exchange.
     @pytest.mark.parametrize('venue', CHOKEPOINT_US_VENUES)
     @pytest.mark.parametrize('currency', ['USD', 'CAD', ''])
-    def test_no_exchange_and_a_us_listing_is_smart_whatever_the_currency(self, venue, currency):
-        assert at_the_chokepoint(_contract('STK', '', venue, currency)) == ('SMART', venue)
+    @pytest.mark.parametrize('sec_type', ['STK', 'OPT'])
+    def test_no_exchange_and_a_us_listing_is_smart_whatever_the_currency(self, sec_type, venue, currency):
+        assert at_the_chokepoint(_contract(sec_type, '', venue, currency)) == ('SMART', venue)
 
-    @pytest.mark.parametrize('primary', ['LSEETF', 'SEHK', 'PINK', 'NYSENAT'])
-    def test_no_exchange_and_a_us_dollar_instrument_is_smart_whatever_the_listing(self, primary):
-        assert at_the_chokepoint(_contract('STK', '', primary, 'USD')) == ('SMART', primary)
+    @pytest.mark.parametrize('primary', ['LSEETF', 'SEHK', 'PINK', 'NYSENAT', 'CBOE'])
+    @pytest.mark.parametrize('sec_type', ['STK', 'OPT'])
+    def test_no_exchange_and_a_us_dollar_instrument_is_smart_whatever_the_listing(self, sec_type, primary):
+        assert at_the_chokepoint(_contract(sec_type, '', primary, 'USD')) == ('SMART', primary)
 
     @pytest.mark.parametrize('primary, currency', [('SEHK', 'HKD'), ('ASX', 'AUD'), ('LSE', 'GBP'), ('TSE', 'CAD'), ('IBIS', '')])
     @pytest.mark.parametrize('sec_type', ['STK', 'OPT'])
     def test_no_exchange_and_a_foreign_listing_goes_to_the_listing_exchange(self, sec_type, primary, currency):
         # Some SEHK names refuse SMART; the listing exchange is always a valid route.
         assert at_the_chokepoint(_contract(sec_type, '', primary, currency)) == (primary, primary)
+
+    @pytest.mark.parametrize('venue', US_VENUES_THE_CHOKEPOINT_LACKS)
+    @pytest.mark.parametrize('currency', ['CAD', ''])
+    @pytest.mark.parametrize('sec_type', ['STK', 'OPT'])
+    def test_no_exchange_and_a_us_venue_its_own_list_lacks_goes_to_that_exchange_too(self, sec_type, venue, currency):
+        # Its list is eight venues, not the fourteen of `is_inventory_listing_route`: the other six are
+        # "foreign" to this rule, and only the US-dollar clause sends them through SMART.
+        assert at_the_chokepoint(_contract(sec_type, '', venue, currency)) == (venue, venue)
 
     def test_lower_case_listing_is_read(self):
         assert at_the_chokepoint(_contract('STK', '', 'nyse', '')) == ('SMART', 'nyse')
@@ -354,6 +416,19 @@ class TestTheSdk:
         built = MMR._to_contract(dict(conId=100, symbol='AUDIT', exchange='', primaryExchange='ASX',
                                       currency='AUD', validExchanges='SMART,ASX'))
         assert (built.exchange, built.primaryExchange) == ('SMART', 'ASX')
+
+    @pytest.mark.parametrize('route', SDK_US_ROUTES + ('nyse',))
+    def test_an_object_that_carries_its_valid_exchanges_is_read_as_the_row_is(self, route):
+        # A Contract has no such field; a definition-shaped record does, and takes the other branch of the rule.
+        def record(exchange, valid):
+            return SimpleNamespace(conId=100, symbol='AUDIT', secType='STK', exchange=exchange, primaryExchange='',
+                                   currency='AUD', multiplier='', validExchanges=valid)
+        kept = MMR._to_contract(record(route, 'SMART,NYSE,ARCA'))
+        assert (kept.exchange, kept.primaryExchange, kept.conId, kept.secType) == (route, '', 100, 'STK')
+        routed = MMR._to_contract(record('ASX', 'SMART, ASX'))
+        assert (routed.exchange, routed.primaryExchange) == ('SMART', 'ASX')
+        direct = MMR._to_contract(record('SEHK', 'SEHK'))
+        assert (direct.exchange, direct.primaryExchange) == ('SEHK', '')
 
 
 def _resolved(exchange, primary='', valid='', sec_type='STK', currency='USD'):
@@ -438,13 +513,136 @@ class TestEveryPathSendsTheSameInstrumentToTheSameVenue:
         sent = _contract(contract.secType, direct[0], direct[1], contract.currency)
         assert at_the_chokepoint(sent) == direct
 
-    @pytest.mark.parametrize('primary', ['NYSE', 'NASDAQ', 'LSEETF', 'SEHK'])
-    def test_a_us_dollar_stock_with_no_exchange_goes_to_one_venue_by_every_server_path(self, primary):
-        contract = _contract('STK', '', primary, 'USD')
-        assert at_the_chokepoint(contract) == via_the_rpc_boundary(contract) == via_the_resolver(contract) == ('SMART', primary)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=ROUTING_DISAGREEMENT)
-    @pytest.mark.parametrize('primary, currency', [('SEHK', 'HKD'), ('ASX', 'AUD'), ('LSE', 'GBP'), ('TSE', 'CAD'), ('IBIS', 'EUR')])
-    def test_a_foreign_stock_with_no_exchange_goes_to_one_venue_by_every_server_path(self, primary, currency):
-        contract = _contract('STK', '', primary, currency)
-        assert at_the_chokepoint(contract) == via_the_rpc_boundary(contract) == via_the_resolver(contract)
+# ---------------------------------------------------------------------------
+# Together: a contract that names no exchange
+# ---------------------------------------------------------------------------
+
+# Security type x listing x currency. Every security type against no listing and one listing of each kind - the
+# 180 contracts the disagreement was measured on - and, for the two types the chokepoint routes itself (where the
+# venue lists decide), every US listing venue, four foreign ones and two derivatives exchanges as well.
+MEASURED_LISTINGS = ('', 'NYSE', 'PINK', 'SEHK', 'CME')
+STOCK_AND_OPTION_LISTINGS = ('',) + US_LISTING_VENUES + ('SEHK', 'ASX', 'LSEETF', 'TSE', 'CBOE', 'CME')
+NO_EXCHANGE_CURRENCIES = ('USD', 'HKD', '')
+NO_EXCHANGE_GRID = tuple(
+    (sec_type, listing, currency)
+    for sec_type in SEC_TYPES
+    for listing in (STOCK_AND_OPTION_LISTINGS if sec_type in ('STK', 'OPT') else MEASURED_LISTINGS)
+    for currency in NO_EXCHANGE_CURRENCIES)
+
+
+def with_no_exchange(sec_type, listing, currency):
+    """TODAY's table for a contract that names no exchange: what the chokepoint
+    does with it as it is, and what it sends once the resolver - which is also
+    what the RPC boundary calls - has routed it."""
+    if sec_type in ('STK', 'OPT'):
+        if not listing:
+            return REFUSED, ('SMART', '')
+        if listing in CHOKEPOINT_US_VENUES or currency == 'USD':
+            return ('SMART', listing), ('SMART', listing)
+        return (listing, listing), ('SMART', listing)                   # the disagreement
+    if sec_type == 'CASH':
+        return REFUSED, ('IDEALPRO', listing)
+    if sec_type in SMART_WHEN_BLANK:
+        return REFUSED, ('SMART', listing)
+    return REFUSED, ((listing, listing) if listing else REFUSED)        # a future, an index, crypto
+
+
+def _class_of(cell):
+    direct, routed = with_no_exchange(*cell)
+    if direct == routed:
+        return 'refused by all three' if direct == REFUSED else 'one venue'
+    return 'refused at the chokepoint only' if direct == REFUSED else 'two venues'
+
+
+ONE_VENUE = [cell for cell in NO_EXCHANGE_GRID if _class_of(cell) == 'one venue']
+TWO_VENUES = [cell for cell in NO_EXCHANGE_GRID if _class_of(cell) == 'two venues']
+REFUSED_AT_THE_CHOKEPOINT_ONLY = [cell for cell in NO_EXCHANGE_GRID if _class_of(cell) == 'refused at the chokepoint only']
+REFUSED_BY_ALL_THREE = [cell for cell in NO_EXCHANGE_GRID if _class_of(cell) == 'refused by all three']
+# A few contracts of each class, in that order, for what need not be repeated cell by cell.
+A_FEW_OF_EACH_CLASS = [('STK', 'NYSE', 'USD'), ('OPT', 'SEHK', 'HKD'), ('ETF', 'NYSE', 'USD'), ('CASH', '', 'USD'),
+                       ('FUT', 'CME', 'USD'), ('STK', '', ''), ('FUT', '', 'USD')]
+
+
+def _cells(cells, disagreeing=()):
+    disagreement = pytest.mark.xfail(strict=True, raises=AssertionError, reason=ROUTING_DISAGREEMENT)
+    return [pytest.param(*cell, id='-'.join(part or 'none' for part in cell),
+                         marks=[disagreement] if cell in disagreeing else []) for cell in cells]
+
+
+class TestAContractWithNoExchange:
+    """The one region where the chokepoint, the RPC boundary and the resolver
+    decide with different code: the four classes of the module docstring, each
+    read off the wire by all three paths."""
+
+    def test_the_grid_falls_into_the_four_classes(self):
+        classes = (ONE_VENUE, TWO_VENUES, REFUSED_AT_THE_CHOKEPOINT_ONLY, REFUSED_BY_ALL_THREE)
+        assert len(NO_EXCHANGE_GRID) == len(set(NO_EXCHANGE_GRID)) == 276
+        assert sorted(cell for cells in classes for cell in cells) == sorted(NO_EXCHANGE_GRID)
+        assert [len(cells) for cells in classes] == [72, 48, 147, 9]
+        # Over every security type against {no listing, NYSE, PINK, SEHK, CME} - the 180 contracts the
+        # disagreement was measured on: 12 to one venue, 12 to two, 147 refused at the chokepoint only and
+        # 9 refused by all three.
+        measured = [cell for cell in NO_EXCHANGE_GRID if cell[1] in MEASURED_LISTINGS]
+        assert len(measured) == 180
+        assert [sum(cell in cells for cell in measured) for cells in classes] == [12, 12, 147, 9]
+        # The disagreement is a stock's and an option's alike, on every listing the chokepoint does not name -
+        # six of them US listing venues - whenever the currency is not USD.
+        assert {sec_type for sec_type, _, _ in TWO_VENUES} == {'STK', 'OPT'}
+        assert {listing for _, listing, _ in TWO_VENUES} == set(US_VENUES_THE_CHOKEPOINT_LACKS) | {
+            'SEHK', 'ASX', 'LSEETF', 'TSE', 'CBOE', 'CME'}
+        assert {currency for _, _, currency in TWO_VENUES} == {'HKD', ''}
+        assert [[cell in cells for cells in classes].index(True) for cell in A_FEW_OF_EACH_CLASS] == [0, 1, 2, 2, 2, 2, 3]
+
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(A_FEW_OF_EACH_CLASS))
+    def test_three_orders_through_one_trader_are_read_as_three_traders_would_be(self, sec_type, listing, currency):
+        contract = _contract(sec_type, '', listing, currency)
+        assert by_every_server_path(contract) == (
+            at_the_chokepoint(contract), via_the_rpc_boundary(contract), via_the_resolver(contract))
+
+    # ---- today's behaviour, class by class ----
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(ONE_VENUE))
+    def test_a_stock_or_an_option_on_one_of_the_chokepoints_eight_venues_or_in_us_dollars_is_smart_by_all_three(
+            self, sec_type, listing, currency):
+        assert by_every_server_path(_contract(sec_type, '', listing, currency)) == (('SMART', listing),) * 3
+
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(TWO_VENUES))
+    def test_any_other_listed_stock_or_option_goes_to_its_listing_exchange_from_the_chokepoint_and_smart_from_the_other_two(
+            self, sec_type, listing, currency):
+        assert by_every_server_path(_contract(sec_type, '', listing, currency)) == (
+            (listing, listing), ('SMART', listing), ('SMART', listing))
+
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(REFUSED_AT_THE_CHOKEPOINT_ONLY))
+    def test_anything_else_the_resolver_can_route_is_refused_at_the_chokepoint_and_sent_by_the_other_two(
+            self, sec_type, listing, currency):
+        # Not two venues: one path writes nothing. Every order entry routes before the chokepoint, whose own
+        # rule is the backstop for a record handed over unrouted - and that rule knows a listed stock or option.
+        if sec_type == 'CASH':
+            routed = ('IDEALPRO', listing)
+        elif sec_type in SMART_WHEN_BLANK:              # ... a stock or an option with no listing among them
+            routed = ('SMART', listing)
+        else:
+            routed = (listing, listing)                 # a future, an index, crypto: the venue it names
+        assert by_every_server_path(_contract(sec_type, '', listing, currency)) == (REFUSED, routed, routed)
+
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(REFUSED_BY_ALL_THREE))
+    def test_a_future_an_index_or_crypto_that_names_no_venue_at_all_is_refused_by_all_three(
+            self, sec_type, listing, currency):
+        assert by_every_server_path(_contract(sec_type, '', listing, currency)) == (REFUSED,) * 3
+
+    # ---- the property ----
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(
+        [cell for cell in NO_EXCHANGE_GRID if cell in ONE_VENUE or cell in TWO_VENUES], disagreeing=TWO_VENUES))
+    def test_a_listed_stock_or_option_goes_to_one_venue_by_every_server_path(self, sec_type, listing, currency):
+        # Every contract the chokepoint itself would send. Which venue is right where the rules part ways is
+        # for the shared route(contract) to say; that the three name the same one is the property.
+        direct, rpc, resolver = by_every_server_path(_contract(sec_type, '', listing, currency))
+        assert direct == rpc == resolver
+
+    @pytest.mark.parametrize('sec_type, listing, currency', _cells(A_FEW_OF_EACH_CLASS))
+    def test_the_sdk_hands_it_to_the_rpc_boundary_as_it_is(self, sec_type, listing, currency):
+        # The fourth path adds nothing here: a Contract carries no list of valid exchanges for the SDK to go by.
+        contract = _contract(sec_type, '', listing, currency)
+        built = MMR._to_contract(contract)
+        assert (built.exchange, built.primaryExchange, built.conId, built.currency) == ('', listing, 100, currency)
+        assert via_the_sdk(contract) == via_the_rpc_boundary(contract)
