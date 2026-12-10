@@ -560,6 +560,9 @@ class ModelBroker:
             self.claims[client_intent_id] = 'RETRYABLE'
             return Reply(ok=False, error=f'REJECTED: intent {client_intent_id}: no position to reduce')
         fault = self.faults.pop('emergency', None)
+        if fault == 'vanish':
+            # The request never reached the trader: no claim, no order, no answer.
+            raise ConnectionError('trader service did not answer')
         if fault == 'refuse':
             self.claims[client_intent_id] = 'RETRYABLE'
             return Reply(ok=False, error=f'REJECTED: intent {client_intent_id}: trader refused')

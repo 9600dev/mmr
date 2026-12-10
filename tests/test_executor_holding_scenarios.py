@@ -47,6 +47,18 @@ is what the first set of scenarios never put side by side:
   recovered reduction the trader cannot answer for, a BUY beside an unresolved
   exit.
 
+Closing that review turned up one more of the same kind, which no test that
+reaches the executor caught: the retry proof as the EMERGENCY path reads it.
+Its scenario is here, with what becomes of an exit whose one emergency request
+never arrived.
+
+Three tests pin TODAY'S behaviour where the intended outcome is the owner's to
+state; their names begin ``test_today_`` and their docstrings say what is
+undecided: an exit that waits for an entry which left no broker evidence, a
+close whose approval never reached the trader (no stop, no exit, until an
+operator resolves it), and an exit whose emergency request never reached the
+trader (left to the next signal; the instrument reserved until a restart).
+
 Two defects are pinned as strict xfails (tests/invariants/README.md, policy 2):
 BUG-16 (an external retirement cancels only the tracked stop: three routes to an
 order left working with no holding behind it, and two consequences - the next
@@ -1259,6 +1271,132 @@ def test_a_reduction_recovered_from_the_broker_is_not_sent_again_while_the_trade
         assert broker.position(ALPHA.conid) == 100, 'the manual shares are not the strategy\'s to sell'
         assert [row['permId'] for row in broker.placed(owner=OWNER, action='SELL')] == [emergency['permId']]
         assert broker.approve_calls == approvals and broker.violations == []
+
+
+@pytest.mark.parametrize('unanswered', ['the request never reached the trader',
+                                        'the trader refused it, and its replies carry no retry proof'])
+def test_an_emergency_reduction_nobody_can_account_for_is_not_asked_for_again_and_the_exit_is_handed_back(
+        harness, monkeypatch, unanswered):
+    """The journal-independent path asked the trader for a reduction ONCE and has nothing to
+    show for it: no order at the broker, and no statement from the trader that none was sent -
+    it has no record of the request, or it is a build whose replies do not carry
+    ``retry_safe``. Two things then hold together:
+
+    * the reduction is not asked for a second time - an order might still appear, and the
+      durable close stands back for as long as that attempt is unaccounted for, leaving the
+      holding behind its stop;
+    * the exit is not lost - that wait is bounded (two minutes), and when it is over the
+      durable close takes the exit, cancels the stop then and not before, and sells the 140
+      once. The 100 manual shares stay.
+
+    The same fail-closed default as two tests up, read by the other path. Flipping it THERE
+    passed every test of this package and all 96 pre-existing test files that reach the
+    executor (measured while closing the 2026-12-11 review).
+    """
+    broker = harness.broker
+    broker.hold_manual(ALPHA.conid, 100)
+    _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    _fault_the_durable_close_once(harness, monkeypatch)
+    if unanswered == 'the request never reached the trader':
+        broker.faults['emergency'] = 'vanish'
+    else:
+        broker.faults['emergency'] = 'refuse'
+        answer = broker.execution_snapshot
+
+        def without_the_proof(intent_id='', order_ids=None):
+            reply = answer(intent_id=intent_id, order_ids=order_ids)
+            del reply['retry_safe']
+            return reply
+
+        broker.execution_snapshot = without_the_proof
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    asked, = broker.emergency_calls
+    assert (asked['con_id'], asked['quantity'], asked['strategy_name']) == (ALPHA.conid, 140, OWNER)
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == [], 'premise: nothing was placed'
+
+    for _ in range(5):                          # 100 of the 120 seconds the attempt is given
+        harness.clock.advance(20)
+        harness.manage()
+
+    assert broker.emergency_calls == [asked], 'the reduction was asked for again without proof that the first sent nothing'
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == [], (
+        'a second submitter went ahead while the first attempt was unaccounted for')
+    assert _own_sells(harness) == [stop], 'and the holding keeps its stop meanwhile'
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 240
+
+    harness.clock.advance(30)                   # the two minutes are over
+    harness.manage()
+
+    assert [(broker.fact(row)['kind'], row['totalQuantity'], row['status'])
+            for row in broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency'))] \
+        == [('close', 140, 'Filled')], 'the exit was not handed back to the durable close'
+    assert broker.emergency_calls == [asked]
+    assert harness.holding(OWNER, ALPHA.conid) is None and _statuses(harness) == ['CLOSED']
+    assert broker.position(ALPHA.conid) == 100, 'the manual shares are not the strategy\'s to sell'
+    assert _own_sells(harness) == [] and broker.violations == []
+
+
+def test_today_an_exit_whose_emergency_request_never_reached_the_trader_is_left_to_the_next_signal(harness):
+    """PINS TODAY'S BEHAVIOUR - the intended outcome is the owner's to state.
+
+    The same lost request, with the journal DOWN when the strategy says SELL - which is when
+    the journal-independent path is taken in earnest. Now there is no durable close to hand
+    the exit back to: there was no journal to write one in. The executor does not ask the
+    trader again (above), and when the journal is back nothing else asks either. The holding
+    stays open - behind its stop, which is the difference from the close whose approval never
+    arrived - through every management pass, until the strategy says SELL again; a strategy
+    that signals an exit once has, in effect, lost it.
+
+    The unanswered request also stays on the executor's books, in memory, where no operator
+    command reaches it (``resolve-intent`` works on journal rows), and reserves the instrument:
+    after the exit has completed, every new entry of this strategy in it is refused until the
+    strategy service is restarted. Whether an attempt the trader has no record of should be
+    released after a bounded wait - as the durable close is released from waiting for it - is
+    the owner's decision; this test is there so that neither a second reduction nor a silent
+    release appears unnoticed. Found while closing the 2026-12-11 review; reported, not fixed.
+    """
+    broker = harness.broker
+    _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    harness.clock.advance(60)
+    harness.break_journal()                     # the SELL takes the journal-independent path...
+    broker.faults['emergency'] = 'vanish'       # ...and its one request never reaches the trader
+    harness.sell(OWNER, ALPHA.conid)
+    harness.mend_journal()
+    asked, = broker.emergency_calls
+    assert asked['client_intent_id'] not in broker.claims, 'premise: the trader has no record of the request'
+    assert harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE') == [], 'premise: no durable close exists'
+
+    for _ in range(6):
+        harness.clock.advance(61)
+        harness.manage()
+
+    assert broker.emergency_calls == [asked], 'the reduction was asked for again without proof'
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == []
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
+    assert _own_sells(harness) == [stop], 'the holding is behind its stop all the while'
+    assert harness.executor.status_metrics()['emergency_exit_intents'] == 1
+
+    harness.clock.advance(61)
+    harness.sell(OWNER, ALPHA.conid)            # the strategy asks again: this is what completes the exit
+
+    assert [(broker.fact(row)['kind'], row['totalQuantity'], row['status'])
+            for row in broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency'))] \
+        == [('close', 140, 'Filled')]
+    assert harness.holding(OWNER, ALPHA.conid) is None and broker.position(ALPHA.conid) == 0
+    assert broker.emergency_calls == [asked] and _own_sells(harness) == []
+
+    harness.clock.advance(600)
+    harness.buy(OWNER, ALPHA.conid, 140)        # ten minutes later the strategy wants back in
+    assert len(broker.placed(owner=OWNER, action='BUY')) == 1, 'today: refused while the old request is on the books'
+    assert harness.executor.status_metrics()['emergency_exit_intents'] == 1
+    harness.restart()                           # what releases it today
+    harness.clock.advance(61)
+    harness.buy(OWNER, ALPHA.conid, 140)
+    assert len(broker.placed(owner=OWNER, action='BUY')) == 2 and harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    assert broker.violations == []
 
 
 # ---------------------------------------------------------------------------
