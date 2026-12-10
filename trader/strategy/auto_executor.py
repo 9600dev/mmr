@@ -229,6 +229,10 @@ def decide_signal(
     The decision itself is ``trader.trading.signal_decision.decide``, over
     plain values and under contract; this reads them off the work item.
     """
+    # Every field of the work item is read here, and the bar and the action
+    # are formatted, on every call - the inline decision touched none of it
+    # once the kill switch had decided. For a SignalWork that cannot be told
+    # apart; for an object that is not one, a missing field now raises first.
     kind, reason, quantity = decide(
         action='BUY' if work.action == Action.BUY else 'SELL' if work.action == Action.SELL else '',
         auto_execute=work.auto_execute,
@@ -2088,6 +2092,9 @@ class AutoExecutor:
             # which reserves the key: no later open, and for a close no retry
             # and no stop (it was cancelled first). REJECTED lets the next
             # pass retry the exit and re-place protection.
+            # (Read here, ahead of the deferral check and the reconciliation;
+            # inline it was read after both. It is a plain attribute of the
+            # reply, so when it is read changes nothing.)
             not_submitted = getattr(result, 'not_submitted', False) is True
             deferral = (deferral_text(error)
                         if classify_submission(kind, True, False, error, not_submitted, False) == DEFERRED
@@ -2910,12 +2917,18 @@ class AutoExecutor:
                     continue
                 # The size is decided by the pure, contracted
                 # trader.trading.emergency_quantity from what memory holds
-                # about each intent of this key. Nothing is read here: the
-                # sizing is handed the intents one at a time, as it reaches
-                # them, and reads each fact when it asks (_emergency_facts) -
-                # as the loop that stood here did. A payload it has no reason
-                # to look at cannot stop the exit, and one it must look at
-                # stops it with the exception the read raised.
+                # about each intent of this key. Of the intents nothing is
+                # read here: the sizing is handed them one at a time, as it
+                # reaches them, and reads each fact when it asks
+                # (_emergency_facts) - as the loop that stood here did. A
+                # payload it has no reason to look at cannot stop the exit,
+                # and one it must look at stops it with the exception the
+                # read raised.
+                # One read IS earlier than it was: the request's two entry
+                # cells are taken here, once, where the loop took them inside
+                # itself for each receipt it counted. The request is a dict
+                # this executor builds and .get cannot raise, so nothing that
+                # can be observed has moved.
                 quantity = float(owned['quantity'])
                 checkpoints = owned.get('fill_checkpoints', {})
                 sizing = emergency_inventory_as_reached(
