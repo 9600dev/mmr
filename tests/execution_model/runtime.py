@@ -67,24 +67,42 @@ and records, three things:
 
     operator-files   any path under ``~/.config/mmr``, ``~/.local/share/mmr`` or
                      ``~/.mmr`` that is opened, listed, created, removed, renamed or
-                     copied; an SQLite database there; and, because DuckDB opens its
-                     files in native code where no audit event is raised, a
-                     ``duckdb.connect`` there (a pass-through on that one function)
+                     copied; an SQLite database there (a path, or a URI in any of its
+                     forms); and, because DuckDB opens its files in native code where
+                     no audit event is raised, a ``duckdb.connect`` there (a
+                     pass-through on that one function)
     network          a socket that connects or binds, a host name that is resolved;
                      and ANY ZMQ socket. ZMQ dials and binds in native code, where no
                      audit event is raised, so the socket itself is refused, where it
                      is made: a pass-through on ``zmq.Context.socket`` and on
                      ``zmq.Socket.__init__`` (one made without a context's help).
                      The services of a running stack listen on ZMQ ports
-    process          a child process
+    process          a child process: ``subprocess``, ``os.fork`` / ``exec`` /
+                     ``posix_spawn`` / ``system`` (audit events), and one started by
+                     ``multiprocessing``. Its 'spawn' and 'forkserver' methods (and
+                     its resource tracker) call the interpreter's fork-and-exec
+                     themselves and raise no event, so the one function all three
+                     start a process with is refused: a pass-through on
+                     ``multiprocessing.util.spawnv_passfds``. A child would have no
+                     sentry of its own, and importing ``trader`` there reads the
+                     operator's logging configuration
 
 A refusal raises ``Trespass`` at the point of the attempt, so the file is never
-touched and the socket never made. The code under test may well catch it
-(``except Exception``), so every one is also kept: a World fails when it is
-closed with any on record.
+touched, the socket never made and the process never started. The code under
+test may well catch it (``except Exception``), so every one is also kept: a
+World fails when it is closed with any on record.
 
-One audit hook cannot see everything. ``os.stat`` raises no event: looking at a
-path is not opening it.
+WHAT THE SENTRY DOES NOT SEE. One audit hook and four pass-throughs cannot see
+everything:
+
+    ``os.stat``            raises no event: looking at a path is not opening it
+    DuckDB ``ATTACH``      ``duckdb.connect`` is judged; a database a connection that is
+                           already open ATTACHes by SQL is opened in native code and is
+                           not. (Nothing a World runs attaches one: the compaction and
+                           backup tools do, and they are operator acts.)
+    what is already open   a file or a socket opened before the World existed raises
+                           no event when it is used (the log directory is refused up
+                           front for that reason)
 """
 from __future__ import annotations
 
@@ -97,12 +115,14 @@ import functools
 import inspect
 import json
 import logging
+import multiprocessing.util
 import os
 import sys
 import tempfile
 import threading
 import time as _real_time
 import traceback
+import urllib.parse
 import weakref
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -154,8 +174,8 @@ from .vloop import VirtualClock, VirtualLoop, _in_creation_order               #
 __all__ = [
     'AbsentStrategyService', 'CLOCKED', 'CLOCK_READS', 'DEFERRED', 'ENVIRONMENT', 'LOOP', 'MemoryEvents', 'NoReply',
     'NullMessageBus', 'NullPublisher', 'OPERATOR_ROOTS', 'REPLACED', 'Replaced', 'Runtime', 'SENTRY', 'Sentry',
-    'SocketlessRPCServer', 'Swallowed', 'Trespass', 'Violation', 'WORLD_MODULES', 'clock_reads', 'dates',
-    'forget_process_state', 'reconstruct_rpc_error', 'unreached_time_reads', 'unreviewed_clock_reads',
+    'SocketlessRPCServer', 'Swallowed', 'Trespass', 'Violation', 'WORLD_CLOCK', 'WORLD_MODULES', 'clock_reads',
+    'dates', 'forget_process_state', 'reconstruct_rpc_error', 'unreached_time_reads', 'unreviewed_clock_reads',
     'wait_out_midnight',
 ]
 
@@ -235,6 +255,10 @@ REPLACED = (
              _NO_SOCKET),
     Replaced('zmq.sugar.socket.Socket', '__init__', 'a pass-through that refuses every ZMQ socket', 'tap',
              _NO_SOCKET),
+    Replaced('multiprocessing.util', 'spawnv_passfds', 'a pass-through that refuses every child process '
+             'multiprocessing starts', 'tap',
+             'Nothing: no process is started in a World, so nothing passes through. One that is started is '
+             'refused and fails the world.'),
     Replaced(LOOP, 'exception_handler', 'a handler that keeps what a callback raised, and what asyncio says '
              'of a task or a future when it is finalised', 'tap',
              'Nothing. (With logging on, the report is passed on to asyncio\'s own handler.)'),
@@ -358,8 +382,11 @@ class Sentry:
         and by where the file system says it leads (a symlink does not get round this)."""
         try:
             text = os.fsdecode(os.fspath(path))
-            if text.startswith('file:'):            # an SQLite URI
-                text = text[5:].split('?', 1)[0]
+            if text.startswith('file:'):            # an SQLite URI: file:[//authority]/path[?query][#fragment]
+                text = text[5:].split('?', 1)[0].split('#', 1)[0]
+                if text.startswith('//'):           # the authority is empty or 'localhost'; the path follows it
+                    text = '/' + text[2:].partition('/')[2]
+                text = urllib.parse.unquote(text)   # %HH escapes, as SQLite reads them
             if not text or text == ':memory:':
                 return False
             forms = (os.path.abspath(text), os.path.realpath(text))
@@ -882,7 +909,9 @@ class Runtime:
 
     ``patch`` and ``tap`` are for whoever else needs a name replaced while the Runtime
     is installed (the judge's taps on the risk gate, a test's spy): what goes in through
-    them comes out with everything else, so there is still one place that knows.
+    them comes out with everything else, so there is still one place that knows. A tap
+    goes on a module or a CLASS, never on one object: objects of the process are replaced
+    by a restart and by a reconnect, and a tap on a class sees them all (``tap``).
     """
 
     current: Optional['Runtime'] = None
@@ -965,6 +994,7 @@ class Runtime:
         self.tap(duckdb, 'connect', before=self._judge_database)
         self.tap(zmq.Context, 'socket', before=self._judge_socket)
         self.tap(zmq.Socket, '__init__', before=self._judge_bare_socket)
+        self.tap(multiprocessing.util, 'spawnv_passfds', before=self._judge_spawn)
         # The world's own loop: what it is told of, and how its tasks are made.
         previous_handler = self.loop.get_exception_handler()
         self.loop.set_exception_handler(self._loop_caught)
@@ -1027,15 +1057,39 @@ class Runtime:
 
     def tap(self, owner: Any, name: str, *, before: Optional[Callable] = None,
             after: Optional[Callable] = None) -> None:
-        """A pass-through on the callable ``owner.name``. ``before(args, kwargs)`` runs
-        first; ``after(args, kwargs, result)`` once it has returned (for a coroutine
-        function: once it has been awaited). The call itself is the real one's, with the
-        real arguments and the real result: a tap records, it does not alter. (``before``
-        may raise, which stops the call; the sentry's refusal is the one that does.)"""
+        """A pass-through on the callable ``owner.name``, where ``owner`` is a MODULE or a
+        CLASS. ``before(args, kwargs)`` runs first; ``after(args, kwargs, result)`` once it
+        has returned (for a coroutine function: once it has been awaited). The call itself
+        is the real one's, with the real arguments and the real result: a tap records, it
+        does not alter. (``before`` may raise, which stops the call; the sentry's refusal
+        is the one that does.) For a method, ``args[0]`` is the object it was called on.
+
+        An INSTANCE is refused, here, when the tap is made. A function set on an instance
+        is not bound, so the real method would be called without its ``self``: on the risk
+        gate that ``TypeError`` became production's own refusal of the order (journaled
+        REJECTED, nothing on the wire) and the world had nothing to say about it. And one
+        object is the wrong thing to tap in a world: a restart replaces the risk gate and
+        a reconnect the ``IB``, and a tap on the old one would go on recording nothing,
+        in silence. A tap on the class sees every process and every connection, and tells
+        the objects apart by ``args[0]``.
+
+        What is not callable (a property, a constant) is refused too: a tap passes a call
+        through, and putting a function there would change what the name answers."""
+        if not (inspect.ismodule(owner) or inspect.isclass(owner)):
+            kind = type(owner).__qualname__
+            raise TypeError(
+                f'a tap goes on a module or a class, not on an instance ({self._owner_name(owner)}, {name!r}): '
+                f'its method would be called without self, and a tap on one object is gone, in silence, when a '
+                f'restart or a reconnect replaces the object. Tap the class, tap({kind}, {name!r}, ...): it sees '
+                f'every instance, as args[0]')
         raw = inspect.getattr_static(owner, name)
         wrap = (staticmethod if isinstance(raw, staticmethod) else
                 classmethod if isinstance(raw, classmethod) else None)
         real = raw.__func__ if wrap is not None else raw
+        if not callable(real):
+            raise TypeError(f'{self._owner_name(owner)}.{name} is {type(raw).__name__}, not something that is '
+                            f'called: a tap passes a call through, and a function put there would alter what '
+                            f'the name answers')
 
         if inspect.iscoroutinefunction(real):
             @functools.wraps(real)
@@ -1209,6 +1263,17 @@ class Runtime:
             what = _socket_type(args[2] if len(args) > 2 else kwargs.get('socket_type'))
         SENTRY.refuse('network', 'zmq.Socket', what)
 
+    @staticmethod
+    def _judge_spawn(args: tuple, kwargs: dict) -> None:
+        """Before ``multiprocessing.util.spawnv_passfds``: the one function the 'spawn' and
+        'forkserver' start methods, and the resource tracker, start a process with. It
+        calls the interpreter's fork-and-exec itself, which raises no audit event. (The
+        'fork' method raises ``os.fork``, and a child asked of a fork server that is
+        already running is asked over a socket: the hook sees both.)"""
+        program = args[0] if args else kwargs.get('path')
+        SENTRY.refuse('process', 'multiprocessing.spawn',
+                      os.fsdecode(program) if isinstance(program, (str, bytes, os.PathLike)) else repr(program))
+
     def watch_tracker(self, tracker: Any) -> None:
         """The world hands over the lifecycle tracker production built, at every boot. The
         ``flush`` of its class is tapped (once) for the waits production loses to the
@@ -1266,6 +1331,24 @@ class Runtime:
                 closed += 1
         self._journals.clear()
         return closed
+
+    def close_process_sockets(self) -> None:
+        """What the operating system does when a process ends, for its sockets: close the
+        connection of every ``IB`` the process built that still has one. After a
+        ``shutdown()`` that did its work there is none; this is for one that failed before
+        it got that far.
+
+        It is not tidiness. An ``IB`` left connected disconnects ITSELF when it is
+        garbage-collected (``IB.__del__``), at whatever later moment a collection happens
+        to run, and ib_async announces every lost connection on a module-wide event that
+        cancels whichever synchronous ``IB`` call is under way in the process. So the
+        remains of one world's process cancelled the ``connect()`` of a LATER world's:
+        production's connect retried after a real pause (its backoff), and that world was
+        left with an exception its own code had not swallowed. Whether it happened was the
+        garbage collector's choice. (Call it on the loop's thread, with the loop alive.)"""
+        for client in self.clients:
+            with contextlib.suppress(Exception):    # as IB.__del__ does: it must not stop the rest of the ending
+                client.disconnect()
 
     def process_ended(self) -> None:
         """The process has ended. Its journals are closed, and the Runtime lets go of it.
@@ -1369,10 +1452,12 @@ def reconstruct_rpc_error(exc_type: str, exc_args: Any) -> Exception:
 # path, and has to say here whether a wait or a decision now runs on the wall clock inside
 # a world that believes time is a number.
 #
-# "The name is replaced" reaches exactly this far: an expression that looks ``time`` up in
-# the module's own namespace AT THE MOMENT IT RUNS. In a module of ``CLOCKED`` a read that
-# is spelt ``time.<something>`` and is not that is NOT the world's, and has to be on the
-# list like any other real clock:
+# "The name is replaced" reaches exactly this far: an expression spelt ``time.<something>``
+# that looks ``time`` up in the module's own namespace AT THE MOMENT IT RUNS, where
+# ``<something>`` is one of the things the world's clock ANSWERS ITSELF (``WORLD_CLOCK``:
+# ``monotonic``, ``perf_counter``, ``time``, their ``_ns`` forms and ``sleep``). In a module
+# of ``CLOCKED`` every other way to the ``time`` module is NOT the world's, and has to be on
+# the list like any other real clock:
 #
 #   a scope that binds the name itself      ``import time`` inside a function makes ``time``
 #                                           the real module there (and in what is nested in
@@ -1383,12 +1468,39 @@ def reconstruct_rpc_error(exc_type: str, exc_args: Any) -> Exception:
 #                                           clock before any Runtime existed
 #   another name for the module, or a       ``import time as t``, ``from time import sleep``:
 #   function imported from it               the replacement is of the name ``time``
+#   the module itself, handed on            ``_wall = time``, ``def f(clock=time)``,
+#                                           ``class C: clock = time``, ``getattr(time, 'time')``,
+#                                           ``{'wall': time}``: a load of the bare name that is
+#                                           not the base of an attribute. What is then read
+#                                           through the other name (``_wall.time()``) is spelt
+#                                           like a method of anything, and no scan can follow
+#                                           an object. So the hand-over itself is the read, at
+#                                           import or in a function alike
+#   what the world's clock does not answer  ``time.localtime()``, ``time.strftime(...)``,
+#                                           ``time.clock_gettime(...)``: ``VirtualClock`` hands
+#                                           every attribute it does not define to the real
+#                                           module, so these read the REAL clock through the
+#                                           replaced name. After a virtual hour they are an hour
+#                                           behind ``time.time()``. Everything of the module is
+#                                           taken for a clock but a short list that reads none
+#                                           (``_READS_NO_CLOCK``): what is unknown is reported
 #
 # What a scan of clock READS cannot see is a wait that reads no clock at all
 # (``threading.Event().wait(1.0)``, ``queue.get(timeout=...)``, ``thread.join(1.0)``). Such
 # a wait on the loop's thread stops the world for real seconds and changes nothing in its
 # virtual schedule; what stands guard there is what a world COSTS (a test fails at five
 # times the recorded cost of a boot and of a caller step), not this list.
+#
+# And no scan of spellings is complete. This one reads names; it does not follow objects.
+# It does not see a clock fetched under a computed name (``getattr(datetime, 'now')``,
+# ``globals()['time']``) or asked for in a string (``pd.Timestamp('now')``), a clock handed
+# in by another module, or a function that is CALLED while its module is imported and
+# returns one (``NOW = make_clock()``: the body is taken to run later). What stands guard
+# there is behaviour: a real DEADLINE inside a world never comes, because virtual time
+# passes in no real time, so the request that waits on it is hung at the world's bound, by
+# name; a real clock that DECIDES something shows when a scenario lets enough virtual time
+# pass for the decision to differ (the pinned transcript here, the long waits of the
+# families later), and otherwise does not show.
 #
 # The inventory is of ``trader``. The LIBRARIES the order path waits in were read by hand
 # (ib_async 3.1: every wall-clock read is a stamp, but for the request registry; reactivex:
@@ -1559,9 +1671,29 @@ DEFERRED = (
     'trader.strategy.parameters', 'trader.strategy.strategy_runtime',
 )
 
+# A clock read on ANY object (but ``asyncio``, whose sleep is the loop's): ``datetime.now``,
+# ``date.today``, ``pd.Timestamp.now``, ``self.ib.sleep``, ``something.monotonic()``.
 _CLOCK_ATTRIBUTES = frozenset({
-    'now', 'utcnow', 'today', 'monotonic', 'monotonic_ns', 'perf_counter', 'perf_counter_ns', 'time_ns', 'sleep'})
-_TIME_MODULE_ONLY = frozenset({'time', 'localtime', 'gmtime', 'strftime', 'ctime', 'asctime'})
+    'now', 'utcnow', 'today', 'monotonic', 'monotonic_ns', 'perf_counter', 'perf_counter_ns', 'time_ns', 'sleep',
+    'clock_gettime', 'clock_gettime_ns'})
+
+# What the world's clock answers ITSELF, read off the class so that the two cannot drift.
+# ``VirtualClock.__getattr__`` hands everything else to the real ``time`` module: in a
+# module whose ``time`` is replaced, ``time.localtime()`` is still the real clock.
+WORLD_CLOCK = frozenset(name for name, member in vars(VirtualClock).items()
+                        if callable(member) and not name.startswith('_'))
+
+# The attributes of the ``time`` module that read no clock. Every other one is taken for a
+# clock read (``localtime``, ``gmtime``, ``ctime``, ``asctime`` and ``strftime`` read it when
+# they are given no time; ``clock_gettime``, ``process_time``, ``thread_time`` always do), and
+# so is one this list has never heard of.
+_READS_NO_CLOCK = frozenset({
+    'struct_time', 'mktime', 'strptime', 'timezone', 'altzone', 'daylight', 'tzname', 'tzset', 'get_clock_info',
+    'clock_getres'})
+
+
+def _reads_no_clock(attribute: str) -> bool:
+    return attribute in _READS_NO_CLOCK or attribute.startswith('CLOCK_')       # CLOCK_MONOTONIC ...: constants
 
 
 _FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
@@ -1602,14 +1734,18 @@ def _binds(scope) -> set:
 
 
 def _fetches_the_time_module(node) -> bool:
-    """``__import__('time')``, ``import_module('time')``, ``sys.modules['time']``: the time
-    module, fetched without an ``import`` statement."""
+    """``__import__('time')``, ``import_module('time')`` (by its own name, or as an attribute
+    of anything), ``sys.modules['time']``, ``sys.modules.get('time')``: the time module,
+    fetched without an ``import`` statement."""
     def names_time(value) -> bool:
         return isinstance(value, ast.Constant) and value.value == 'time'
     if isinstance(node, ast.Call) and node.args and names_time(node.args[0]):
         function = node.func
-        return (isinstance(function, ast.Name) and function.id == '__import__') or (
-            isinstance(function, ast.Attribute) and function.attr == 'import_module')
+        if isinstance(function, ast.Name):
+            return function.id in ('__import__', 'import_module')
+        return isinstance(function, ast.Attribute) and (
+            function.attr == 'import_module'
+            or (function.attr in ('get', 'pop', '__getitem__') and ast.unparse(function.value) == 'sys.modules'))
     return isinstance(node, ast.Subscript) and ast.unparse(node.value) == 'sys.modules' and names_time(node.slice)
 
 
@@ -1619,8 +1755,9 @@ def clock_reads(source: str) -> tuple:
     Returns ``(reads, time_names, bare)``. ``reads`` is ``{function: {'time': n, 'other': m}}``:
 
     ``time``    reads that a replacement of the module's name ``time`` REACHES: spelt
-                ``time.<something>``, and looking ``time`` up in the module's own namespace
-                at the moment they run.
+                ``time.<something>``, looking ``time`` up in the module's own namespace
+                at the moment they run, for a ``<something>`` the world's clock answers
+                itself (``WORLD_CLOCK``).
     ``other``   every other clock read: ``datetime.now``, ``date.today``, ``pd.Timestamp.now``,
                 a ``sleep`` or a ``monotonic`` on anything; and every read of the ``time``
                 module that such a replacement does NOT reach:
@@ -1632,7 +1769,15 @@ def clock_reads(source: str) -> tuple:
                   What is bound there is the real clock, for good;
                 * through another name for the module (``import time as t``), through a
                   function imported from it (``from time import sleep``), or the module
-                  fetched some other way (``__import__('time')``, ``sys.modules['time']``).
+                  fetched some other way (``__import__('time')``, ``sys.modules['time']``);
+                * the module ITSELF, taken by its bare name (``_wall = time``,
+                  ``def f(clock=time)``, ``getattr(time, 'time')``, ``{'wall': time}``):
+                  counted once, where it is taken, because what is read through the
+                  other name afterwards cannot be followed;
+                * an attribute the world's clock does not answer (``time.localtime()``,
+                  ``time.strftime(...)``, ``time.clock_gettime(...)``): the replaced
+                  name hands it to the real module. Everything of the module counts
+                  but what is known to read no clock (``time.mktime``, ``time.CLOCK_...``).
 
     ``time_names`` are the names the module binds to the ``time`` module anywhere, and
     ``bare`` the functions it imports FROM it by name.
@@ -1663,7 +1808,11 @@ def _scan_clocks(source: str) -> tuple:
         if isinstance(node, ast.Import):
             time_names.update(alias.asname or alias.name for alias in node.names if alias.name == 'time')
         elif isinstance(node, ast.ImportFrom) and node.module == 'time':
-            bare.update(alias.asname or alias.name for alias in node.names)
+            for alias in node.names:
+                if alias.name == '*':               # everything the module offers, each under its own name
+                    bare.update(name for name in dir(_real_time) if not name.startswith('_'))
+                else:
+                    bare.add(alias.asname or alias.name)
     watched = time_names | bare
     reads: dict = {}
     unreached: dict = {}
@@ -1699,15 +1848,21 @@ def _scan_clocks(source: str) -> tuple:
             for part in node.body:                  # a class body runs where its ``class`` statement runs
                 visit(part, inner, at_import, closed, own)
             return
-        which, of_time = None, False
+        which, of_time, through = None, False, None
         if isinstance(node, ast.Attribute):
             base = ast.unparse(node.value)
-            if base in time_names and (node.attr in _CLOCK_ATTRIBUTES or node.attr in _TIME_MODULE_ONLY):
-                reached = base == 'time' and not at_import and base not in closed and base not in here
-                which, of_time = ('time' if reached else 'other'), True
+            if base in time_names:
+                through = node.value                # the name is the base of this attribute: not a bare load
+                if node.attr in WORLD_CLOCK:
+                    reached = base == 'time' and not at_import and base not in closed and base not in here
+                    which, of_time = ('time' if reached else 'other'), True
+                elif not _reads_no_clock(node.attr):
+                    which, of_time = 'other', True  # the real module's, whatever the name is bound to
             elif node.attr in _CLOCK_ATTRIBUTES and base != 'asyncio':
                 which = 'other'
-        elif isinstance(node, ast.Name) and node.id in bare and isinstance(node.ctx, ast.Load):
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load) and (
+                node.id in bare or node.id in time_names):
+            # A function imported from the module; or the module itself, handed on under its bare name.
             which, of_time = 'other', True
         elif _fetches_the_time_module(node):
             which, of_time = 'other', True
@@ -1717,7 +1872,8 @@ def _scan_clocks(source: str) -> tuple:
             if of_time and which == 'other':
                 unreached[function] = unreached.get(function, 0) + 1
         for child in ast.iter_child_nodes(node):
-            visit(child, scope, at_import, closed, here)
+            if child is not through:
+                visit(child, scope, at_import, closed, here)
 
     visit(tree, (), True, frozenset(), frozenset())
     return reads, time_names, bare, unreached
@@ -1730,7 +1886,8 @@ def unreviewed_clock_reads(module_name: str, source: str) -> dict:
 
     In a module of ``CLOCKED`` the reads that the replacement of its ``time`` reaches are
     the world's and are not counted. Every other read is, those spelt ``time.<something>``
-    included: a function-local ``import time``, a default argument, a module-level alias
+    included: a function-local ``import time``, a default argument, a module-level alias,
+    the module handed on by its bare name, an attribute the world's clock does not answer
     (see ``clock_reads``)."""
     reads, _time_names, _bare = clock_reads(source)
     virtual = module_name in {module.__name__ for module in CLOCKED}

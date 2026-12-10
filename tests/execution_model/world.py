@@ -52,9 +52,16 @@ is handed to the Runtime, which keeps every one of them that was LOST with the
 threads at work (``Runtime.watch_tracker``); a world in which that happened is
 void, and says so.
 
-STEP BOUNDARIES. ``settle``, ``advance``, ``call`` and ``request`` each end with the
-lifecycle tracker flushed: its worker threads are real, so what they write is
-waited for, in real time, before anything is read back.
+STEP BOUNDARIES. ``boot`` (so a new World, and ``restart``), ``settle``, ``advance``,
+``arrive``, ``call`` and ``request`` each end with the lifecycle tracker flushed:
+its worker threads are real, so what they write is waited for, in real time,
+before anything is read back. A boot's flush comes when production's connect
+handler is over, once, and nothing runs after it. It is not a formality: when
+the ZMQ servers take time to start, ``connect()`` attaches the tracker's journal
+after the start-up sync has ended, the tracker's threads start THEN on whatever
+the execution replay handed them, and without the flush a process restarted on a
+database with history was handed back with those threads still writing (in a
+third to a half of the restarts measured).
 
 NOTHING FAILS SILENTLY. A World is closed strictly. ``close()`` raises ``WorldFault``
 if anything reached for the operator's files, the network (a ZMQ socket
@@ -64,7 +71,12 @@ a frame the real client could not decode); if the date changed under the World;
 if one of production's own real-time waits for the tracker's threads ran out
 with the threads at work (the machine's verdict, not the code's:
 ``Runtime.starved``); or if the code under test swallowed an exception that
-nobody took (``take_swallowed``: the judge turns those into verdicts).
+nobody took (``take_swallowed``: the judge turns those into verdicts). The
+teardown is not exempt: a production ``shutdown()`` that raises, a task that
+dies or reaches outside the world while the loop is being finished (after the
+faults above were read), a name that cannot be put back, a directory that
+cannot be removed are on the same report, and every step of the teardown still
+runs.
 
 Swallowed means: caught by eventkit around an event handler; raised by a
 callback of the loop; or the exception a TASK ended with and nobody retrieved.
@@ -77,10 +89,13 @@ with an exception nobody retrieves, and a task destroyed while pending.
 
 What a World does not model: a process that starts while the gateway is down
 (production retries on the wall clock, with jitter); a process killed rather
-than shut down; the five seconds ``graceful_shutdown`` gives pending tasks (in
-production a reconnect loop whose backoff ends inside them reconnects, and syncs
-again, before the process exits); two processes at once; a real strategy
-service.
+than shut down; a process after one whose ``shutdown()`` FAILED (the failure is
+raised by ``restart()`` and reported by a strict ``close()``, the world ends what
+it can of that process, and then starts no other: what a failed shutdown leaves
+on the loop cannot be told from the broker's own timers); the five seconds
+``graceful_shutdown`` gives pending tasks (in production a reconnect loop whose
+backoff ends inside them reconnects, and syncs again, before the process exits);
+two processes at once; a real strategy service.
 """
 from __future__ import annotations
 
@@ -225,6 +240,7 @@ class World:
         self.runtime: Optional[Runtime] = None
         self.directory: Optional[Path] = None
         self._closed = False
+        self._unended: Optional[str] = None             # why a process could not be shut down, if one could not
         self._seen: set = set()                         # ids of the loop errors the caller has been shown
         self._taken = 0                                 # how many swallowed exceptions have been taken
         self._requests = 0
@@ -289,9 +305,18 @@ class World:
 
         It returns when the connect handler production runs for a new connection has
         returned: the start-up sync is over, in whatever state it ended. With a broker
-        that answers, that takes no virtual time beyond what the ZMQ servers take."""
+        that answers, that takes no virtual time beyond what the ZMQ servers take.
+
+        A boot is a step, and ends as every step does: with the lifecycle tracker
+        flushed, once, after the handler is over (STEP BOUNDARIES in the module docstring)."""
         if self.trader is not None:
             raise WorldError('a process is already running in this world: restart() ends it first')
+        if self._unended is not None:
+            raise BootIncomplete(
+                f'a process of this world could not be shut down ({self._unended}). The world ended what it '
+                f'could of it (its socket, its tracker\'s threads, its tasks, its journals). Whatever periodic '
+                f'jobs such a shutdown did not dispose of are timers on the loop, like the broker\'s own: they '
+                f'cannot be told apart, and could act beside the next process. None is started in this world')
         if not self.gateway.listening:
             raise BootIncomplete(
                 'the gateway is down. A process that starts now retries on the wall clock, with jitter '
@@ -335,13 +360,25 @@ class World:
         return self.instant
 
     def _end_process(self) -> None:
-        """The process ends: production's ``shutdown()``, and then nothing of it is left."""
+        """The process ends: production's ``shutdown()``, and then nothing of it is left.
+
+        A ``shutdown()`` that FAILS is raised, as it is (production's entry point would only
+        have logged it). The world still ends what it can of that process, as an operating
+        system would: its socket and the lifecycle tracker's threads, which the shutdown
+        did not get to, then its tasks and its journals. It cannot end whatever periodic
+        jobs such a shutdown did not dispose of (they are timers on the loop, like the
+        broker's own), so no other process is started in such a world (``boot``)."""
         trader, self.trader, self.api = self.trader, None, None
         if trader is None:
             return
         try:
             self._drive(lambda: self.loop.run(trader.shutdown(), self.CALL_LIMIT))   # <<< the production coroutine
-        except BaseException:
+        except BaseException as error:
+            self._unended = f'{type(error).__name__}: {error}'
+            # Its socket must not outlive it either. Left connected, its ``IB`` disconnects
+            # itself whenever it is garbage-collected, and ib_async then cancels whatever
+            # synchronous call another ``IB`` of the process is in: a LATER world's connect.
+            self.runtime.close_process_sockets()
             tracker = getattr(trader, 'order_tracker', None)
             if tracker is not None:
                 tracker.close()                         # its threads must not outlive a shutdown that failed

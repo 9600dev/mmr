@@ -6,20 +6,27 @@ What these tests hold the world to:
 * it BOOTS BY CALLING PRODUCTION: ``Trader.connect()`` starts a process and
   ``Trader.shutdown()`` ends one. The harness builds none of what ``connect()`` builds,
   and ``trader_service.main()`` does nothing to a Trader that the world does not do;
-* what is replaced is exactly what ``runtime.REPLACED`` declares, and all of it is put back;
+* what is replaced is exactly what ``runtime.REPLACED`` declares, and all of it is put back
+  (also when an install fails half way, and when one name cannot be put back);
   the harness assigns to nothing of production's but through the Runtime and three seams;
+  a tap goes on a module or a class and alters nothing, and an instance is refused;
 * no ZMQ socket exists, in ANY world: one that is made is refused where it is made and
   fails the world; requests still go through production's RPC dispatch and codec;
 * the limits and the trading filter are production's loaders reading the world's files;
 * an order goes end to end; a dropped socket is healed by production's reconnect loop;
 * a boot returns when production's connect handler is over, however slow the broker, and
-  every step (settle, advance, arrive, call, request) ends with the tracker flushed;
-* while a World exists nothing reaches the operator's files, the network or another process;
+  every step (boot and restart, settle, advance, arrive, call, request) ends with the
+  tracker flushed;
+* while a World exists nothing reaches the operator's files, the network or another process
+  (a child ``multiprocessing`` would start included);
 * nothing fails silently: what the code under test swallowed fails the world unless taken,
   and a TASK that died is on record at once, whoever still holds it (no garbage collector
-  is waited for);
+  is waited for). The teardown is not exempt: a ``shutdown()`` that raises, and what dies
+  or reaches outside the world while the loop is being finished, are on a strict close's
+  report;
 * time is the world's: production's waits keep their values and cost nothing, and a clock
-  that enters a clocked module past the name ``time`` is found by the inventory;
+  that enters a clocked module past the name ``time`` is found by the inventory, the
+  module handed on under another name and what the world's clock does not answer included;
 * the boot interleaving is a parameter, BINARY in the model; finding FN-T reproduces where
   production shares the verdict, and a control on the tracker alone, in real time, pins
   what the model cannot show;
@@ -41,6 +48,8 @@ import importlib
 import inspect
 import json
 import logging
+import multiprocessing
+import multiprocessing.util
 import os
 import re
 import shutil
@@ -86,6 +95,7 @@ from trader.data.server_order_journal import ServerOrderJournal
 from trader.data.universe import UniverseAccessor
 from trader.listeners import ibreactive
 from trader.listeners.ibreactive import IBAIORx
+from trader.messaging.clientserver import pack, unpack
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import trading_runtime
 from trader.trading.book import BookSubject
@@ -97,6 +107,14 @@ from trader.trading.trading_runtime import Trader
 
 REPOSITORY = Path(__file__).resolve().parent.parent
 HARNESS = (Path(world_module.__file__), Path(fakes.__file__))
+
+# A thread that stalls is named by the harness after 120 REAL seconds (``TrackerStalled``,
+# ``ThreadStalled``, the submission-audit wait), never by a pytest timeout. The suite runs
+# with --timeout=60, under which those names could not be reached at all: a stalled thread
+# would be a pytest timeout raised inside whatever callback was running. No test here waits
+# for anything like that long (the whole file takes half a minute); the bound below only
+# makes room for the names.
+pytestmark = pytest.mark.timeout(300)
 
 
 def contract(instrument=X, exchange='SMART') -> Contract:
@@ -294,6 +312,15 @@ def test_a_world_refuses_what_it_does_not_model():
             World()
         assert instance.ib.isConnected() and Runtime.current is instance.runtime     # and it was not disturbed
         assert asyncio.get_event_loop_policy().get_event_loop() is instance.loop
+        # Nor is a Runtime of somebody's own installed beside the world's, or the sentry armed twice.
+        replaced, second = instance.runtime.replaced, Runtime(instance.loop, instance.config_dir)
+        with pytest.raises(RuntimeError, match='a World already exists in this process'):
+            second.__enter__()
+        assert second.installed is False and second.replaced == ()
+        with pytest.raises(RuntimeError, match='the sentry is already armed'):
+            SENTRY.arm(object())
+        assert SENTRY.disarm(object()) == [] and SENTRY.armed       # only the Runtime that armed it stands it down
+        assert Runtime.current is instance.runtime and instance.runtime.replaced == replaced
         with pytest.raises(WorldError, match='already running'):
             instance.boot()
         assert market(instance, 'BUY', 10, 'm1').is_success()
@@ -338,6 +365,7 @@ def _replaceable() -> dict:
         'eventkit logger': eventkit.event.logger,
         'duckdb.connect': duckdb.connect,
         'zmq sockets': (vars(zmq.Context)['socket'], vars(zmq.Socket)['__init__']),
+        'spawn': multiprocessing.util.spawnv_passfds,
         'logging': logging.root.manager.disable,
         'environment': {name: os.environ.get(name) for name in ENVIRONMENT},
         'databases': dict(DuckDBConnection._instances),
@@ -355,12 +383,13 @@ def test_everything_a_world_replaces_is_put_back():
         changed = {name for name in before if during[name] != before[name]}
         assert changed == {
             'config directory', 'zmq', 'event store', 'clocks', 'request registry', 'scheduler now', 'pacing',
-            'new_ib', 'journal', 'tracker flush', 'eventkit logger', 'duckdb.connect', 'zmq sockets', 'logging',
-            'environment', 'databases', 'request locks', 'current', 'armed'}
+            'new_ib', 'journal', 'tracker flush', 'eventkit logger', 'duckdb.connect', 'zmq sockets', 'spawn',
+            'logging', 'environment', 'databases', 'request locks', 'current', 'armed'}
         # What is set on the world's own loop is declared too, and nothing else is set on it.
         assert instance.loop.get_task_factory() == instance.runtime._make_task
         assert instance.loop.get_exception_handler() == instance.runtime._loop_caught
-        loop = instance.loop
+        loop, runtime = instance.loop, instance.runtime
+        assert runtime.installed is True and asyncio.get_event_loop_policy().get_event_loop() is loop
         assert during['config directory'] == instance.config_dir
         assert during['environment'] == {'TRADER_CONFIG': str(instance.config_dir / 'trader.yaml'),
                                          'MMR_APPROVER_KEY': None, 'MMR_LINK_RECONNECT_PROBES': None,
@@ -370,8 +399,13 @@ def test_everything_a_world_replaces_is_put_back():
         instance.gateway.drop()
         instance.advance(3.0)
         instance.restart()
-    assert _replaceable() == before
+    assert _replaceable() == before and runtime.installed is False
     assert loop.get_task_factory() is None and loop.get_exception_handler() is None    # as the loop was made
+    # The thread is left as asyncio.run() leaves it, with NO current loop: a closed one left
+    # in place would be handed to the next test that asks asyncio for a loop.
+    assert loop.is_closed()
+    with pytest.raises(RuntimeError, match='no current event loop'):
+        asyncio.get_event_loop_policy().get_event_loop()
 
 
 def test_everything_is_put_back_when_the_boot_itself_fails(monkeypatch):
@@ -389,6 +423,57 @@ def test_everything_is_put_back_when_the_boot_itself_fails(monkeypatch):
     assert set(threading.enumerate()) <= leftovers
     with World(positions={X: 100}) as instance:                 # and the next world is none the worse
         assert market(instance, 'SELL', 40, 'm1').is_success()
+
+
+def test_a_runtime_that_cannot_be_installed_puts_back_what_it_had_replaced(monkeypatch):
+    """The record of dead tasks leans on one flag of this interpreter's asyncio
+    (``Future._log_traceback``), and the Runtime asks for it at EVERY install, on the
+    world's own loop: an interpreter without it stops a World there, by name, instead of
+    letting every dead task pass for a healthy one. The question comes late in the install.
+    By then the config directory, the clocks, the ZMQ names and the rest are replaced, and
+    an install that fails half way puts all of it back before it raises."""
+    before = _replaceable()
+    asked = []
+
+    def no_such_flag(loop):
+        asked.append((type(loop), Runtime.current is not None, container.MMR_CONFIG_DIR != before['config directory'],
+                      trading_runtime.time is not time, SENTRY.armed))
+        raise RuntimeError('this interpreter\'s asyncio has no Future._log_traceback')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(fakes, '_check_unretrieved_flag', no_such_flag)
+        with pytest.raises(RuntimeError, match='no Future._log_traceback'):
+            World(positions={X: 100})
+    assert asked == [(VirtualLoop, True, True, True, False)]       # once, of the world's loop, in mid-install
+    assert World.current is None and _replaceable() == before
+    with World(positions={X: 100}) as instance:                 # and the next world is none the worse
+        assert market(instance, 'SELL', 40, 'm1').is_success()
+
+
+def test_a_name_that_cannot_be_put_back_does_not_stop_the_rest_from_being_put_back():
+    """Everything a Runtime replaced is put back when it leaves, the last thing first. One
+    that cannot be (here the very first one tried) is reported by a strict close, and the
+    rest is put back all the same: a failure half way through the undoing must not leave
+    a process with production's clocks and ZMQ names still replaced."""
+    class Latch:
+        """A name that can be given a value, and never be without one again."""
+        value = 'as it was'
+
+        def __delattr__(self, name):
+            raise RuntimeError('this name cannot be taken away again')
+
+    before, latch = _replaceable(), Latch()
+    instance = World(positions={X: 100})
+    assert market(instance, 'SELL', 40, 'm1').is_success()
+    runtime = instance.runtime
+    runtime.patch(latch, 'value', 'replaced')               # the last thing replaced: the first to be put back
+    assert latch.value == 'replaced' and runtime.replaced[-1] == (f'{__name__}.{Latch.__qualname__} instance', 'value')
+    with pytest.raises(WorldFault, match='^this world did not end clean: something could not be put back: '
+                                         'RuntimeError: this name cannot be taken away again$'):
+        instance.close()
+    assert latch.value == 'replaced'                        # that one could not be ...
+    assert _replaceable() == before and runtime.installed is False     # ... and everything else was
+    assert World.current is None and not instance.directory.exists()
 
 
 def test_a_process_that_does_not_come_up_is_not_left_half_alive(world, monkeypatch):
@@ -421,6 +506,27 @@ def test_a_process_that_does_not_come_up_is_not_left_half_alive(world, monkeypat
     assert 'connected_event' in left.trace and 'subscribe_positions' in left.trace
     world.boot()                                            # the world goes on with a process that does
     assert market(world, 'SELL', 10, 'm1').is_success()
+
+
+def test_a_process_that_neither_comes_up_nor_shuts_down_is_the_last_one_a_world_starts(world, monkeypatch):
+    """The process above did not come up but could be shut down, and the world went on.
+    One whose ``connect()`` fails before it has built anything cannot: production's
+    ``shutdown()`` of a Trader that never connected fails in its turn. The failure that is
+    raised is still the boot's own; the other one is not lost, and it is why no further
+    process is started in that world (what a shutdown that failed may have left behind is
+    not something a world can tell, so it does not guess that it was nothing)."""
+    def at_once(self):
+        raise RuntimeError('connect() failed before it had built anything')
+    with monkeypatch.context() as patch:
+        patch.setattr(Trader, 'connect', at_once)
+        with pytest.raises(RuntimeError, match='^connect.. failed before it had built anything$'):
+            world.restart()
+    assert world.trader is None and asyncio.all_tasks(world.loop) == set() and not world.gateway.session_up
+    with pytest.raises(BootIncomplete, match=r'a process of this world could not be shut down \(\w+Error: .+\)\. '
+                                             r'.*None is started in this world$'):
+        world.boot()
+    assert world.trader is None and world.processes == 2 and world.take_swallowed() == []
+    world.check()
 
 
 # The start-up request a broker leaves unanswered -> the virtual seconds until the connect
@@ -581,6 +687,46 @@ def test_a_name_replaced_through_the_runtime_comes_back_with_the_rest(world):
     assert 'MMR_A_VARIABLE_THAT_WAS_NOT_THERE' not in os.environ
 
 
+def test_a_tap_goes_on_a_module_or_a_class_and_an_instance_is_refused_where_the_tap_is_made(world):
+    """A tap records and does not alter. A pass-through set on an INSTANCE is not bound, so
+    the real method was called without its ``self``: tapped on the risk gate of the running
+    process, ``evaluate`` raised ``TypeError`` inside production's call, production made a
+    durable refusal of it (the intent journaled REJECTED, nothing on the wire) and the world
+    had nothing to say. So an instance is refused where the tap is made, with the way to do
+    it in the message; and so is a name that is not called at all. The class is the thing
+    to tap: it sees every object, as ``args[0]``, the one a restart puts in place included."""
+    runtime, gate = world.runtime, world.trader.risk_gate
+    assert market(world, 'BUY', 10, 'control').is_success()
+    untouched = (runtime.replaced, dict(vars(gate)), dict(vars(world.trader)))
+    seen = []
+    for owner, name in ((gate, 'evaluate'), (world.trader, 'margin_checks'), (world.ib.client, 'placeOrder'),
+                        (world.trader.order_tracker, 'flush')):
+        with pytest.raises(TypeError, match='a tap goes on a module or a class, not on an instance') as refused:
+            runtime.tap(owner, name, before=lambda args, kwargs: seen.append(args))
+        assert f'tap({type(owner).__qualname__}, {name!r}, ...)' in str(refused.value)
+    assert "(trader.trading.order_lifecycle.OrderLifecycleTracker instance, 'flush')" in str(refused.value)
+    # What is not called is not tapped either: a property, a constant.
+    with pytest.raises(TypeError, match='OrderLifecycleTracker.health is property, not something that is called'):
+        runtime.tap(OrderLifecycleTracker, 'health', after=lambda args, kwargs, health: seen.append(health))
+    with pytest.raises(TypeError, match='CANCEL_WAIT_TIMEOUT_S is float, not something that is called'):
+        runtime.tap(TradeExecutioner, 'CANCEL_WAIT_TIMEOUT_S')
+    with pytest.raises(AttributeError):
+        runtime.tap(RiskGate, 'no_such_method')
+    # Nothing was put anywhere, and the same open is placed as it was before any of it.
+    assert (runtime.replaced, dict(vars(gate)), dict(vars(world.trader))) == untouched and seen == []
+    assert world.trader.order_tracker.health['healthy'] is True and TradeExecutioner.CANCEL_WAIT_TIMEOUT_S == 8.0
+    assert market(world, 'BUY', 10, 'open').is_success() and status(world, 'open') == 'SUBMITTED'
+    assert [(frame.action, frame.quantity_text) for frame in orders(world)] == [('BUY', '10')] * 2
+    assert world.take_swallowed() == []
+
+    # On the class: the gate of this process, and after a restart the gate of the next one.
+    runtime.tap(RiskGate, 'evaluate', before=lambda args, kwargs: seen.append(args[0]))
+    assert market(world, 'BUY', 10, 'open-2').is_success() and seen == [gate]
+    world.restart()
+    assert world.trader.risk_gate is not gate
+    assert market(world, 'BUY', 10, 'open-3').is_success() and seen == [gate, world.trader.risk_gate]
+
+
 def _sets_on_others(source: str) -> set:
     """(function, target) for every place a module's source assigns to an attribute of
     something that is not ``self``, calls ``setattr`` / ``delattr``, or writes ``os.environ``."""
@@ -690,6 +836,7 @@ def test_a_zmq_socket_made_anywhere_in_a_world_is_refused_and_fails_it():
     services of a running stack listen on ZMQ ports.) The spy above counted a life of exits
     and saw no socket; one made on the OPENING path went unseen by every test."""
     context, on_asyncio = zmq.Context(), zmq.asyncio.Context()
+    existing = context.socket(zmq.PAIR)                     # made before the world: a socket somebody already has
     try:
         instance = World(positions={X: 100})
         asked = []
@@ -708,12 +855,20 @@ def test_a_zmq_socket_made_anywhere_in_a_world_is_refused_and_fails_it():
         assert ' in a_socket_on_the_opening_path' in violation.where[-1]
         assert str(violation) == "network: zmq.Context.socket 'PUSH' on thread MainThread"
 
-        # However it is made: by either kind of context, or without a context's help.
+        # However it is made: by either kind of context, or without a context's help; and a
+        # second object for a socket that exists already (a shadow), which is how a socket
+        # made before the world would be put to use inside it.
+        shadow = 'a shadow of an existing socket'
         ways = [(lambda: context.socket(zmq.DEALER), 'zmq.Context.socket', 'DEALER'),
                 (lambda: on_asyncio.socket(zmq.ROUTER), 'zmq.Context.socket', 'ROUTER'),
                 (lambda: context.socket(socket_type=zmq.PUB), 'zmq.Context.socket', 'PUB'),
                 (lambda: zmq.Socket(context, zmq.SUB), 'zmq.Socket', 'SUB'),
-                (lambda: zmq.asyncio.Socket(on_asyncio, zmq.PULL), 'zmq.Socket', 'PULL')]
+                (lambda: zmq.asyncio.Socket(on_asyncio, zmq.PULL), 'zmq.Socket', 'PULL'),
+                (lambda: zmq.Socket(ctx_or_socket=context, socket_type=zmq.REQ), 'zmq.Socket', 'REQ'),
+                (lambda: zmq.Socket(existing), 'zmq.Socket', shadow),
+                (lambda: zmq.Socket(shadow=existing), 'zmq.Socket', shadow),
+                (lambda: zmq.Socket.shadow(existing.underlying), 'zmq.Socket', shadow),
+                (lambda: zmq.asyncio.Socket(existing), 'zmq.Socket', shadow)]
         for make, event, kind in ways:
             with pytest.raises(Trespass, match=f"network: {event} '{kind}'"):
                 make()
@@ -723,12 +878,13 @@ def test_a_zmq_socket_made_anywhere_in_a_world_is_refused_and_fails_it():
             instance.check()
         with pytest.raises(WorldFault, match='did not end clean.*network: zmq') as fault:
             instance.close()
-        assert str(fault.value).count('network: zmq') == 6
+        assert str(fault.value).count('network: zmq') == 1 + len(ways) == 11
         # Outside a world a socket is a socket again, made by the same contexts.
-        assert not SENTRY.armed
+        assert not SENTRY.armed and not existing.closed
         context.socket(zmq.DEALER).close(linger=0)
         zmq.Socket(context, zmq.SUB).close(linger=0)
     finally:
+        existing.close(linger=0)
         context.term()
         on_asyncio.term()
 
@@ -800,6 +956,36 @@ def test_a_request_is_refused_when_the_server_is_not_serving(world):
     assert market(world, 'SELL', 10, 'm2').is_success()
 
 
+def test_a_server_that_is_closed_cancels_the_requests_it_is_serving_as_productions_does(world):
+    """Production's RPC server cancels the requests in flight when it is closed (that is
+    what a shutdown in the middle of a request does to it), and the server with its socket
+    taken out keeps that: each request's task is cancelled, in the order the requests
+    were made, and its caller with it. A world makes one request at a time, so nothing
+    else here shows it; two callers at one instant will."""
+    ended = []
+
+    async def never(self):
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            ended.append(asyncio.current_task())            # the request's own task: a handler runs in it
+            raise
+    world.runtime.patch(Trader, 'ping_ib', never)
+    server = world.trader.zmq_rpc_server
+    callers = [world.loop.create_task(server.dispatch(pack(
+        {'method': 'ping_ib', 'args': (), 'kwargs': {}, 'req_id': f'r{number}'}))) for number in range(3)]
+    world.settle()
+    serving = vloop._in_creation_order(server._requests)
+    assert len(serving) == 3 and not any(task.done() for task in (*serving, *callers)) and ended == []
+    server.close()
+    assert not server.serving
+    world.settle()
+    assert ended == serving and all(task.cancelled() for task in (*serving, *callers))
+    assert server._requests == set() and world.take_swallowed() == []
+    world.loop.run(server.serve())                          # and it serves again, as before
+    assert world.request('get_universes') == {'portfolio': 0}
+
+
 def test_a_request_the_server_never_answers_is_not_mistaken_for_an_answer(world, monkeypatch):
     """Production's dispatch swallows a reply it cannot send (it logs, and its client times
     out with the outcome UNKNOWN). Here that is ``NoReply``: the order may well be at the
@@ -810,6 +996,28 @@ def test_a_request_the_server_never_answers_is_not_mistaken_for_an_answer(world,
     with pytest.raises(fakes.NoReply, match='sent no reply'):
         market(world, 'SELL', 10, 'm1')
     assert [frame.quantity_text for frame in orders(world)] == ['10'] and status(world, 'm1') == 'SUBMITTED'
+
+
+def test_a_reply_to_some_other_request_is_not_taken_for_the_answer(world, monkeypatch):
+    """Production's client drops a reply whose request id is not the one it is waiting for
+    (a stale reply), and goes on waiting. A world hands back only a reply to THIS request:
+    anything else is named, and no result is made of it."""
+    replies = {'another request': lambda reply: dict(reply, req_id='w0'),
+               'no request at all': lambda reply: {key: value for key, value in reply.items() if key != 'req_id'},
+               'not a reply': lambda reply: [reply['req_id'], reply['result']]}
+    sent = []
+
+    async def crossed(self, frames):
+        reply = unpack(frames[-1])
+        sent.append(reply['req_id'])
+        self._replies[bytes(frames[0])] = pack(answer(reply))
+    with monkeypatch.context() as patch:
+        patch.setattr(type(world.trader.zmq_rpc_server.socket), 'send_multipart', crossed)
+        for number, answer in enumerate(replies.values(), start=1):
+            with pytest.raises(WorldError, match=f'the reply to request w{number} is not a reply to it'):
+                world.request('get_universes')
+    assert sent == ['w1', 'w2', 'w3']                       # the server answered each; the world took none of it
+    assert world.request('get_universes') == {'portfolio': 0}
 
 
 # ---------------------------------------------------------------------------
@@ -875,6 +1083,33 @@ def test_the_trading_filter_is_the_reloading_one_and_an_edited_yaml_decides_the_
 
     world.restart()                                         # a new process reads the file as it now stands
     assert not market(world, 'BUY', 10, 'open-y3', Y).is_success()
+
+
+def test_the_filter_and_the_account_a_world_begins_with_are_the_scenarios_own():
+    """Two facts fixed when a world begins, each of which decides its very first order: the
+    trading filter it starts with (``denylist``), and the NetLiquidation of the account
+    (``net_liquidation``; None: the account stream has no such row, and production cannot
+    size a position against an account whose value it cannot read)."""
+    with World(positions={X: 100}, denylist=['SIMX']) as denied:
+        assert yaml.safe_load((denied.config_dir / 'trading_filters.yaml').read_text())['denylist'] == ['SIMX']
+        assert denied.trader.risk_gate.trading_filter.denylist == ['SIMX']
+        assert not market(denied, 'BUY', 10, 'open-x').is_success() and status(denied, 'open-x') == 'REJECTED'
+        assert market(denied, 'BUY', 10, 'open-y', Y).is_success()         # the other instrument is not denied
+        assert market(denied, 'SELL', 10, 'exit-x').is_success()           # and a filter never refuses an exit
+        assert [(frame.action, frame.symbol) for frame in orders(denied)] == [('BUY', 'SIMY'), ('SELL', 'SIMX')]
+
+    # 3,000 shares at 10.00 are 30,000: 3 % of a million (production's cap is 10 %), 12 % of a
+    # quarter of one, and of an account with no NetLiquidation nobody can say.
+    outcomes = {}
+    for stated in (1_000_000.0, 250_000.0, None):
+        with World(positions={X: 100}, net_liquidation=stated) as instance:
+            rows = [row.value for row in instance.ib.accountValues() if row.tag == 'NetLiquidation']
+            opened = market(instance, 'BUY', 3000, 'open').is_success()
+            assert market(instance, 'SELL', 10, 'exit').is_success()       # an exit needs no NetLiquidation
+            outcomes[stated] = (rows, opened, status(instance, 'open'), [frame.action for frame in orders(instance)])
+    assert outcomes == {1_000_000.0: (['1000000.00'], True, 'SUBMITTED', ['BUY', 'SELL']),
+                        250_000.0: (['250000.00'], False, 'REJECTED', ['SELL']),
+                        None: ([], False, 'REJECTED', ['SELL'])}
 
 
 def test_the_restore_marker_is_a_file_beside_the_database(world):
@@ -1001,6 +1236,44 @@ def test_the_reconnect_loop_backs_off_as_production_does_while_the_gateway_is_do
     assert market(world, 'SELL', 10, 'm1').is_success()
 
 
+def test_a_sync_that_fails_after_a_reconnect_is_retried_by_the_production_reconnect_loop(world):
+    """The reconnect loop is production's to its last line. Reconnecting is not the end of
+    it: the loop then runs the connect handler ITSELF, and a sync that fails there (here the
+    broker leaves the positions unanswered) is the loop's to catch. It comes round again
+    after its next backoff, and again, until a sync succeeds; nothing dies in a task nobody
+    awaits, and once the broker answers the process heals without anybody's help.
+
+    (On a process's FIRST connect there is no such loop around the handler: the same
+    unanswered request leaves the process up and unsynced for good. That one is a finding,
+    reported upward; see ``test_a_boot_returns_when_the_connect_handler_is_over_and_not_before``.)"""
+    assert limit(world, 'SELL', 40, 11.0, 'resting').is_success()
+    world.gateway.answers['positions'] = False
+    dropped_at = world.loop.elapsed()
+    assert world.gateway.drop()
+
+    def asked() -> list:
+        return [at - dropped_at for at, way, _session, name, _message in world.gateway.transcript
+                if (way, name) == ('>', 'REQ_POSITIONS') and at >= dropped_at]
+
+    world.advance(75.0)
+    # Reconnected two seconds after the drop, as ever. ib_async's own sync gives the positions
+    # ten seconds; then production's handler asks, thirty seconds each time, with four
+    # seconds of backoff between its first failure and its second attempt.
+    assert asked() == pytest.approx([2.0, 12.0, 46.0])
+    assert world.ib.isConnected() and world.trader._positions_synced_ib is not world.ib
+    assert world.trader._reconnecting is True               # the loop has not given up, and says so
+    assert world.take_swallowed() == []                     # the failures were the loop's to catch, and it caught them
+    world.gateway.answers['positions'] = True
+    world.advance(8.99)
+    assert asked() == pytest.approx([2.0, 12.0, 46.0])      # eight seconds of backoff after the second failure, at 76
+    world.advance(0.01)
+    assert asked() == pytest.approx([2.0, 12.0, 46.0, 84.0])
+    assert world.trader._positions_synced_ib is world.ib and world.trader._reconnecting is False
+    assert [row.position for row in world.trader.get_positions()] == [100]
+    assert [session.up for session in world.gateway.sessions] == [False, True]      # one reconnect; three syncs
+    assert market(world, 'SELL', 10, 'after').is_success() and world.take_swallowed() == []
+
+
 # ---------------------------------------------------------------------------
 # A process that ends leaves nothing behind
 # ---------------------------------------------------------------------------
@@ -1035,6 +1308,14 @@ def test_nothing_of_a_process_that_ended_is_left_on_the_loop_or_holding_a_file()
             with pytest.raises(sqlite3.ProgrammingError, match='closed'):
                 journal._connection.execute('select 1')
         assert DuckDBConnection._instances == {} and ibreactive._REQUEST_LOCKS == {}
+        # (Closed by the Runtime, as an operating system closes the files of a process that
+        # ends: every journal opened while it is installed, each of them once.)
+        assert instance.runtime.close_process_files() == 0
+        another = ExecutionJournal(str(instance.data_dir / 'another.duckdb'))
+        assert another._connection.execute('select 1').fetchone()[0] == 1
+        assert instance.runtime.close_process_files() == 1 and instance.runtime.close_process_files() == 0
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            another._connection.execute('select 1')
         # The tracker's two threads ended with the process, and it left no other like them.
         assert not any(worker.is_alive() for worker in workers)
         started_here = {thread.name for thread in set(threading.enumerate()) - threads_before}
@@ -1066,6 +1347,131 @@ def test_worlds_leave_no_thread_and_no_open_file_behind():
         a_life(events)
         assert set(threading.enumerate()) <= threads
         assert descriptors() <= open_files
+
+
+_SHUTDOWN = Trader.shutdown
+
+
+async def _fails_before_anything(self):
+    raise RuntimeError('shutdown() failed before it had ended anything')
+
+
+async def _fails_after_everything(self):
+    await _SHUTDOWN(self)
+    raise RuntimeError('shutdown() failed when it had ended everything')
+
+
+class Halt(BaseException):
+    """Not an ``Exception``: what a Ctrl-C is to a teardown."""
+
+
+async def _is_interrupted(self):
+    raise Halt('the shutdown was interrupted')
+
+
+def _a_process_at_work(world) -> tuple:
+    """A process with an order working; its tracker's two threads, its two journals, and
+    every ``IB`` it has built (the one it is connected through is the last)."""
+    assert market(world, 'SELL', 10, 'm1').is_success()
+    tracker = world.trader.order_tracker
+    workers = [tracker._worker, tracker._delivery_worker]
+    assert all(worker.is_alive() for worker in workers) and world.ib.isConnected() and world.gateway.session_up
+    return (workers, [world.trader.server_order_journal().journal, tracker._journal],
+            list(world.runtime.clients))
+
+
+def _is_ended(world, workers, journals, clients) -> None:
+    """What the world ends of a process whatever its shutdown did, as an operating system
+    would: its socket is closed, its tracker's threads have stopped, its journals are
+    closed, its registries forgotten."""
+    assert world.trader is None and world.api is None
+    assert not world.gateway.session_up and not any(client.client.isConnected() for client in clients)
+    assert not any(worker.is_alive() for worker in workers)
+    for journal in journals:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            journal._connection.execute('select 1')
+    assert DuckDBConnection._instances == {} and ibreactive._REQUEST_LOCKS == {}
+
+
+@pytest.mark.parametrize('fails', [_fails_before_anything, _fails_after_everything])
+def test_a_shutdown_that_fails_is_raised_by_a_restart_and_the_world_starts_no_other_process(fails, monkeypatch):
+    """Production's ``shutdown()`` can fail, and its entry point would only log that. A
+    restart raises the failure as it is. The process is ended all the same, as an operating
+    system ends one: its socket is closed and the lifecycle tracker's threads are stopped
+    by the world, because the shutdown that should have done both did not get that far;
+    then its tasks, and its journals.
+
+    Neither is tidiness. The threads are real: left alone they outlive the world. And an
+    ``IB`` left connected disconnects itself when it is garbage-collected, whenever that
+    is, and ib_async then cancels whatever synchronous call another ``IB`` in the process
+    is making: the remains of this world's process cancelled the ``connect()`` of a later
+    test's world (which production retried after a real second, leaving that world with an
+    exception nobody there had swallowed).
+
+    What a world cannot end are the periodic jobs such a shutdown never disposed of: they
+    are timers on the loop, like the broker's own. So no other process is started in that
+    world, by name; a new process beside the remains of the old one would be a scenario
+    nobody asked for."""
+    with World(positions={X: 100}) as instance:
+        workers, journals, clients = _a_process_at_work(instance)
+        with monkeypatch.context() as patch:
+            patch.setattr(Trader, 'shutdown', fails)
+            with pytest.raises(RuntimeError, match=r'^shutdown\(\) failed (before|when) it had ended'):
+                instance.restart()
+        _is_ended(instance, workers, journals, clients)
+        assert asyncio.all_tasks(instance.loop) == set() and instance.processes == 1
+        assert [session.up for session in instance.gateway.sessions] == [False]
+        for start in (instance.boot, instance.restart):
+            with pytest.raises(BootIncomplete, match=r'could not be shut down \(RuntimeError: shutdown\(\) failed '
+                                                     r'.*None is started in this world'):
+                start()
+        assert instance.trader is None and instance.processes == 1
+        with pytest.raises(WorldError, match='no process is running'):
+            market(instance, 'SELL', 10, 'm2')
+        # The caller was shown the failure (the restart raised it), so the world is not at
+        # fault for it: it is checked, and closed, clean.
+        instance.check()
+
+
+@pytest.mark.parametrize('fails', [_fails_before_anything, _fails_after_everything])
+def test_a_shutdown_that_fails_when_a_world_is_closed_is_on_the_closes_report(fails, monkeypatch):
+    """At a close nobody is shown the failure but the close itself: a strict one reports
+    'the process could not be shut down', after it has ended what it could of the process
+    and put everything back. (A world in which production cannot shut down must not end
+    clean; and it must not leave its replacements, or two threads, behind either.)"""
+    before, threads = _replaceable(), set(threading.enumerate())
+    instance = World(positions={X: 100})
+    workers, journals, clients = _a_process_at_work(instance)
+    directory, loop = instance.directory, instance.loop
+    monkeypatch.setattr(Trader, 'shutdown', fails)
+    with pytest.raises(WorldFault, match=r'^this world did not end clean: the process could not be shut down: '
+                                         r'RuntimeError: shutdown\(\) failed (before|when) it had ended') as fault:
+        instance.close()
+    assert str(fault.value).count('could not be shut down') == 1
+    _is_ended(instance, workers, journals, clients)
+    assert World.current is None and Runtime.current is None and not SENTRY.armed
+    assert loop.is_closed() and not directory.exists()
+    assert _replaceable() == before and set(threading.enumerate()) <= threads
+
+
+def test_an_interruption_does_not_stop_a_world_from_being_taken_down(monkeypatch):
+    """What is not an ``Exception`` (a Ctrl-C in the middle of a run) is let through by a
+    close, but only when every step of the teardown has run: the process ended, the loop
+    finished, every replacement put back, the directory removed. It is raised as it is, not
+    wrapped in a report, and whether the close was strict makes no difference to that."""
+    before, threads = _replaceable(), set(threading.enumerate())
+    for strict in (True, False):
+        instance = World(positions={X: 100})
+        workers, journals, clients = _a_process_at_work(instance)
+        directory, loop = instance.directory, instance.loop
+        with monkeypatch.context() as patch:
+            patch.setattr(Trader, 'shutdown', _is_interrupted)
+            with pytest.raises(Halt, match='the shutdown was interrupted'):
+                instance.close(strict=strict)
+        _is_ended(instance, workers, journals, clients)
+        assert World.current is None and Runtime.current is None and not SENTRY.armed
+        assert loop.is_closed() and not directory.exists()
+        assert _replaceable() == before and set(threading.enumerate()) <= threads
 
 
 def test_cancel_pending_cancels_every_task_in_creation_order_and_leaves_timers_alone():
@@ -1131,8 +1537,16 @@ def _reach_for(root: Path, how: str, scratch: Path):
         glob.glob(str(root / NOWHERE / '*.yaml'))
     elif how == 'sqlite':
         sqlite3.connect(f'file:{target}?mode=ro', uri=True).close()
+    elif how == 'sqlite, a URI with an authority':
+        sqlite3.connect(f'file://localhost{target}?mode=ro', uri=True).close()
+    elif how == 'sqlite, a URI with an empty authority and an escape':
+        sqlite3.connect(f'file://{target.parent}/n%65ver.yaml?mode=ro#fragment', uri=True).close()
     elif how == 'duckdb':
         duckdb.connect(str(target), read_only=True).close()
+    elif how == 'duckdb, by keyword':
+        duckdb.connect(database=str(target), read_only=True).close()
+    elif how == 'duckdb, a path object by keyword':
+        duckdb.connect(read_only=True, database=target).close()
     elif how == 'symlink':
         open(scratch / 'link' / NOWHERE / 'never.yaml').close()
     elif how == 'relative':
@@ -1145,7 +1559,9 @@ def _reach_for(root: Path, how: str, scratch: Path):
 
 
 WAYS = ['open', 'open for writing', 'os.open', 'pathlib', 'bytes', 'listdir', 'scandir', 'mkdir', 'remove', 'rename',
-        'rename into', 'copy into', 'glob', 'sqlite', 'duckdb', 'symlink', 'relative', 'another case']
+        'rename into', 'copy into', 'glob', 'sqlite', 'sqlite, a URI with an authority',
+        'sqlite, a URI with an empty authority and an escape', 'duckdb', 'duckdb, by keyword',
+        'duckdb, a path object by keyword', 'symlink', 'relative', 'another case']
 
 
 @pytest.mark.parametrize('how', WAYS)
@@ -1215,6 +1631,11 @@ def test_a_trespass_that_was_swallowed_still_fails_the_world():
     assert caught == [Trespass, Trespass]
     assert [violation.thread for violation in SENTRY.violations] == ['MainThread', 'some-worker']
     assert all('reach' in violation.where[-1] for violation in SENTRY.violations)
+    # ... and how it got there: the frames above the attempt, outermost first (the ten innermost).
+    here, on_the_thread = (violation.where for violation in SENTRY.violations)
+    assert len(here) == 10 and ' in test_a_trespass_that_was_swallowed_still_fails_the_world' in here[-2]
+    assert [frame.rpartition(' in ')[2] for frame in on_the_thread] == [
+        '_bootstrap', '_bootstrap_inner', 'run', 'reach']
     with pytest.raises(WorldFault) as fault:
         instance.close()
     assert str(fault.value).count('operator-files') == 2
@@ -1256,6 +1677,51 @@ def test_a_world_may_not_use_the_network_or_start_a_process(tmp_path):
     assert SENTRY.violations == []
 
 
+def _a_child():
+    """What a child process would run. None is ever started."""
+
+
+def test_a_child_process_multiprocessing_would_start_is_refused_whatever_the_start_method():
+    """``multiprocessing`` does not go through ``subprocess``. Its 'spawn' method (the
+    default on macOS, and the one the strategy service starts its callback workers with)
+    and its 'forkserver' method call the interpreter's fork-and-exec themselves, and that
+    raises no audit event: a child started that way went unseen. It would have no sentry
+    of its own, and importing ``trader`` there reads the operator's logging configuration.
+    So the one function they start a process with is refused. (The 'fork' method raises
+    ``os.fork``, which is on the hook's table and is tested there.)"""
+    assert set(multiprocessing.get_all_start_methods()) >= {'spawn', 'forkserver'}
+    children, real = multiprocessing.active_children(), multiprocessing.util.spawnv_passfds
+    started = []
+    with World() as instance:
+        assert multiprocessing.util.spawnv_passfds is not real
+        for method in ('spawn', 'forkserver'):
+            process = multiprocessing.get_context(method).Process(target=_a_child, name=f'a-{method}-child')
+            before = len(SENTRY.violations)
+            with pytest.raises(Trespass, match='process: |network: '):
+                process.start()
+            started.append(process)
+            [refusal] = SENTRY.violations[before:]
+            if method == 'spawn':
+                # Its own child, or the resource tracker it starts before its first one: the same function.
+                assert (refusal.kind, refusal.event, refusal.what) == (
+                    'process', 'multiprocessing.spawn', sys.executable)
+            else:
+                # A fork server is started with that function too (and so is the resource tracker
+                # before it). Where a resource tracker is already running, the fork server gets
+                # as far as its listening socket; one that is already running is asked over a
+                # socket. Which of the three it is depends on what ran before this test in the
+                # process; every one of them is a refusal, and no child exists after any.
+                assert (refusal.kind, refusal.event) in {
+                    ('process', 'multiprocessing.spawn'), ('network', 'socket.bind'), ('network', 'socket.connect')}
+        assert set(multiprocessing.active_children()) <= set(children)     # no child that was not there before
+        with pytest.raises(WorldFault, match='process: multiprocessing.spawn'):
+            instance.check()
+        SENTRY.violations.clear()                           # this test reached on purpose
+    assert all(process.pid is None and not process.is_alive() for process in started)
+    # Outside a world a process is a process again.
+    assert not SENTRY.armed and multiprocessing.util.spawnv_passfds is real
+
+
 def test_a_whole_life_reaches_for_nothing_outside_the_world_and_the_world_owns_its_files():
     """Boot, orders, a fill, a drop, a restart, a long wait and the end, on the real event
     store: the sentry records nothing, and every database and journal is in the world's
@@ -1287,10 +1753,18 @@ def test_the_sentry_knows_the_operators_directories_however_they_are_spelt():
     home = Path('~').expanduser()
     for path in (home / '.config/mmr', home / '.config/mmr/trader.yaml', home / '.local/share/mmr/data/mmr.duckdb',
                  home / '.local/share/mmr/logs', home / '.mmr/data.duckdb', str(home / '.config/mmr/x').encode(),
-                 f'file:{home}/.config/mmr/x.sqlite3?mode=ro', home / '.config/../.config/mmr/x'):
+                 f'file:{home}/.config/mmr/x.sqlite3?mode=ro', home / '.config/../.config/mmr/x',
+                 # An SQLite URI in each of its forms: an authority (empty, or localhost), a
+                 # fragment, an escaped character. SQLite opens the same file for all of them.
+                 f'file://localhost{home}/.config/mmr/x.sqlite3?mode=ro', f'file://{home}/.local/share/mmr/x.sqlite3',
+                 f'file:{home}/.config/mmr/x.sqlite3#fragment', f'file:{home}/.config/mm%72/x.sqlite3',
+                 f'file://localhost{home}/.%6dmr/data.sqlite3?mode=ro#fragment', f'file:{home}/.config/mmr#fragment',
+                 f'file:{home}/.local/share/mmr?mode=ro'):
         assert under(path), path
     for path in (home / '.config', home / '.config/mmrx/trader.yaml', home / '.local/share', '/tmp/x', ':memory:', '',
-                 7, home / '.config/mmr-backup/x'):
+                 7, home / '.config/mmr-backup/x', 'file::memory:?cache=shared', 'file://localhost/tmp/x.sqlite3',
+                 'file:///tmp/x.sqlite3?mode=ro', f'file://localhost{home}/.config/mmrx/y.sqlite3', 'file:',
+                 f'file://{home}/.config#/mmr/x'):
         assert not under(path), path
     assert under(container.MMR_CONFIG_DIR) and under(fakes.logging_helper._DEFAULT_LOG_DIR)
 
@@ -1464,6 +1938,27 @@ def test_an_exception_the_code_swallowed_fails_the_world_unless_somebody_takes_i
     instance.settle()
     with pytest.raises(WorldFault, match='swallowed and nobody took it.*ZeroDivisionError'):
         instance.close()
+
+
+@pytest.mark.parametrize('quiet', [True, False])
+def test_what_the_loop_caught_goes_on_to_asyncios_own_handler_only_in_a_world_with_logging_on(quiet, monkeypatch):
+    """The world's loop is given an exception handler that keeps what a callback raised.
+    That is all it does in a quiet world (the default: logging is off, and there is nobody
+    to tell). With logging on, the report is also passed on to asyncio's own handler, so
+    that a world somebody is reading says what production's log would have said."""
+    passed = []
+    with World(quiet=quiet) as instance:
+        monkeypatch.setattr(instance.loop, 'default_exception_handler', passed.append)
+        instance.loop.call_soon(lambda: 1 / 0)
+        instance.settle()
+        [caught] = instance.take_swallowed()
+        assert (caught.source, caught.error) == ('loop', 'ZeroDivisionError: division by zero')
+        if quiet:
+            assert passed == [] and logging.root.manager.disable == logging.CRITICAL
+        else:
+            [context] = passed
+            assert isinstance(context['exception'], ZeroDivisionError) and 'Exception in callback' in context['message']
+            assert logging.root.manager.disable < logging.DEBUG
 
 
 async def _dies(why: str, after: float = 0.0):
@@ -1642,6 +2137,61 @@ def test_what_dies_as_the_loop_is_finished_fails_a_strict_close_too():
     assert task.done() and instance.loop.is_closed()
 
 
+def test_what_reaches_outside_the_world_as_the_loop_is_finished_fails_a_strict_close_too(monkeypatch):
+    """The same of the sentry. What is wrong with a world as a harness is read when its
+    process has ended, BEFORE its loop is finished; and finishing the loop cancels what is
+    left on it. A task that answers that by reaching for the operator's files is refused
+    like anything else, and the refusal is on the close's report though the faults had
+    been read by then: the teardown is inside the world, not after it."""
+    late, early = OPERATOR[0] / NOWHERE / 'never.yaml', OPERATOR[1] / NOWHERE / 'never.yaml'
+    refused = []
+
+    async def stubborn():
+        try:
+            await asyncio.sleep(1000.0)
+        except asyncio.CancelledError:
+            pass                                            # the end of the process: swallowed, and it goes on
+        try:
+            await asyncio.sleep(1000.0)
+        except asyncio.CancelledError:
+            try:
+                open(late).close()                          # reached for as the loop is finished ...
+            except Exception as error:                      # noqa: BLE001 - ... and swallowed, as code may well do
+                refused.append(type(error))
+
+    instance = World()
+    instance.loop.create_task(stubborn())
+    instance.settle()
+    with pytest.raises(Trespass):
+        open(early).close()                                 # one that the faults do see, for comparison
+    read, faults = [], instance.faults
+    monkeypatch.setattr(instance, 'faults', lambda: read.append(faults()) or read[-1])
+    with pytest.raises(WorldFault, match='this world did not end clean: operator-files: open') as fault:
+        instance.close()
+    assert refused == [Trespass]
+    [seen_before_the_loop_was_finished] = read
+    assert len(seen_before_the_loop_was_finished) == 1 and str(early) in seen_before_the_loop_was_finished[0]
+    said = str(fault.value)
+    assert said.count('operator-files: open') == 2 and str(early) in said and str(late) in said
+    assert not SENTRY.armed and SENTRY.violations == [] and instance.loop.is_closed()
+    assert [violation.what for violation in instance.runtime.violations] == [str(early), str(late)]
+    assert not late.parent.exists() and not early.parent.exists()      # refused BEFORE it happened
+
+
+def test_a_directory_a_world_could_not_remove_is_on_the_closes_report(monkeypatch):
+    """Thousands of worlds run in one process, each on a directory of its own. One that is
+    left behind is said, not left to fill a disk in silence."""
+    instance = World(positions={X: 100})
+    directory = instance.directory
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, 'rmtree', lambda path, ignore_errors=False: None)
+        with pytest.raises(WorldFault, match="^this world did not end clean: the world's directory could not be "
+                                             f'removed: {re.escape(str(directory))}$'):
+            instance.close()
+    assert directory.is_dir() and World.current is None and Runtime.current is None and not SENTRY.armed
+    shutil.rmtree(directory)
+
+
 def test_a_world_left_open_can_be_abandoned_so_that_one_failure_stays_one():
     """What the fixture at the top of this file does after every test."""
     instance = World(positions={X: 100})
@@ -1676,7 +2226,12 @@ def test_a_loop_error_is_a_fault_only_if_nobody_was_shown_it(world):
         world.close()
 
 
-def test_a_tracker_that_does_not_drain_is_named_not_waited_for_in_silence(world):
+def test_a_tracker_that_does_not_drain_is_named_not_waited_for_in_silence(world, request):
+    # The name comes after 120 real seconds, and so do the loop's ``ThreadStalled`` and the
+    # submission-audit wait: all of them inside the bound pytest is given for this file.
+    bound = request.node.get_closest_marker('timeout')
+    assert bound is not None and bound.args == (300,)
+    assert World.THREAD_PATIENCE == VirtualLoop.THREAD_PATIENCE == World.AUDIT_PATIENCE == 120.0 < bound.args[0]
     tracker = world.trader.order_tracker
     asked = []
 
@@ -1757,6 +2312,99 @@ def test_every_step_ends_with_the_lifecycle_tracker_flushed(world):
         del tracker.flush
 
 
+@pytest.mark.parametrize('events', ['memory', 'duckdb'])
+@pytest.mark.parametrize('zmq_start', [0.0, 2.0])
+def test_a_boot_ends_with_the_lifecycle_tracker_flushed_once_when_the_connect_handler_is_over(
+        zmq_start, events, monkeypatch):
+    """STEP BOUNDARIES. A boot is a step: ``boot()``, and so a new World and ``restart()``,
+    ENDS with the tracker's threads waited for. Once, on the driver's thread, between two
+    runs of the loop, when production's connect handler is over; and the loop is not run
+    again before the boot returns. So the process that is handed back has written what its
+    start-up handed the tracker, and the first read finds it.
+
+    That flush is not a formality. With ZMQ servers that take longer than the second
+    production gives the tracker after the execution replay, ``connect()`` attaches the
+    tracker's journal AFTER the start-up sync has ended: the tracker's threads start then,
+    on the observations the replay handed them, while ``connect()`` goes on. On a database
+    with execution history the boot's flush is the only thing that waits for them (without
+    it the tracker was still at work when ``restart()`` returned in a third to a half of
+    the restarts measured). That is a race between real threads, so it is made certain here:
+    in those rows the tracker's thread is HELD at its first write until the world's own
+    flush begins.
+    At ``zmq_start`` 0 the journal is attached before the replay ends and production's own
+    wait covers the replay, so there the thread is left alone (held, it would lose
+    production its second and void the world)."""
+    driver = threading.current_thread()
+    flush, handler, run_forever = OrderLifecycleTracker.flush, Trader.connected_event, VirtualLoop.run_forever
+    seen, runs, busy, written = [], [], [], []
+    released = threading.Event()
+
+    def flushed(self, timeout=5.0):
+        # The world's own flushes: on the driver's thread, between two runs of the loop.
+        # (Production's are on worker threads; they pass through unrecorded.)
+        world = World.current
+        if threading.current_thread() is driver and world is not None and not world.loop.is_running():
+            seen.append(('flush', self, timeout, world.trader._in_connected_event, world.loop.elapsed(), len(runs)))
+            busy.append(self._queue.unfinished_tasks)
+            released.set()
+        return flush(self, timeout)
+
+    async def handled(self):
+        try:
+            return await handler(self)
+        finally:
+            seen.append(('handler over', self.order_tracker))
+
+    def counted(self):
+        runs.append(self)
+        return run_forever(self)
+
+    def hold(args, kwargs):                                 # on the tracker's own thread
+        written.append(released.wait(30.0))
+
+    def ended_as_a_step_ends(world) -> None:
+        tracker = world.trader.order_tracker
+        # One flush, of this process's tracker, with the world's patience, after the handler
+        # was over; and neither the clock nor the loop has moved since it began.
+        assert seen == [('handler over', tracker),
+                        ('flush', tracker, World.THREAD_PATIENCE, False, world.loop.elapsed(), len(runs))]
+        assert tracker._queue.unfinished_tasks == 0 and not tracker._pending_outbox()
+        del seen[:]
+
+    monkeypatch.setattr(OrderLifecycleTracker, 'flush', flushed)
+    monkeypatch.setattr(Trader, 'connected_event', handled)
+    monkeypatch.setattr(VirtualLoop, 'run_forever', counted)
+    with World(positions={X: 100}, events=events, zmq_start=zmq_start) as instance:
+        ended_as_a_step_ends(instance)                      # the boot a new World begins with
+        assert instance.loop.elapsed() == 2 * zmq_start
+        # A database with history: a resting order the next process inherits, and a fill it replays.
+        assert limit(instance, 'SELL', 40, 11.0, 'resting').is_success()
+        assert instance.request('place_expressive_order', contract(), 'BUY', 50, {'order_type': 'MARKET'},
+                                client_intent_id='history').is_success()
+        [bought] = [order for order in instance.gateway.live_orders() if order.action == 'BUY']
+        assert instance.gateway.fill(bought) == 50
+        instance.settle()
+        first, slow = instance.trader, zmq_start > REPLAY_SECOND
+        if slow:
+            instance.runtime.tap(OrderLifecycleTracker, '_persist_observation', before=hold)
+        del seen[:], busy[:]
+        released.clear()
+        try:
+            instance.restart()
+        finally:
+            released.set()                                  # whatever happened, no thread is left held
+        assert instance.trader is not first
+        ended_as_a_step_ends(instance)                      # ... and the boot of a restart
+        if slow:
+            # The tracker was at work when the world's flush began (its thread was held at the
+            # first thing the replay had handed it) and had written all of it when the boot returned.
+            assert busy[0] > 0 and written and all(written)
+            assert instance.trader.order_tracker.health['replay_required'] is True     # finding FN-T's state
+        else:
+            assert written == [] and instance.trader.order_tracker.health['healthy'] is True
+        assert status(instance, 'history') == 'SUBMITTED' and instance.runtime.starved == []
+
+
 def test_a_wait_production_lost_to_the_machine_voids_the_world(world):
     """Production waits for the tracker's threads on a worker thread, against a REAL deadline
     of its own: one second after the execution replay, five at a shutdown. Lost with the
@@ -1769,6 +2417,20 @@ def test_a_wait_production_lost_to_the_machine_voids_the_world(world):
     def production_waits(of, seconds=0.02):
         return world.loop.run(asyncio.to_thread(of.flush, seconds))    # off the loop, as production calls it
 
+    def cannot_deliver():
+        raise OSError('the event store cannot be written')
+
+    def the_delivery_thread_says(error: str) -> bool:
+        """Wake the tracker's delivery thread and wait until it reports ``error`` (on a thread
+        of its own: the driver does not sleep)."""
+        def poll():
+            deadline = time.monotonic() + 60.0
+            while tracker._delivery_error != error and time.monotonic() < deadline:
+                tracker._delivery_wake.set()
+                time.sleep(0.001)
+            return tracker._delivery_error == error
+        return world.loop.run(asyncio.to_thread(poll))
+
     assert production_waits(tracker) is True and starved == []         # drained in time: nothing to keep
     tracker._queue.unfinished_tasks += 1                                # an observation its worker is still at
     try:
@@ -1776,6 +2438,15 @@ def test_a_wait_production_lost_to_the_machine_voids_the_world(world):
         tracker._ingest_error = 'the journal cannot be written'
         assert production_waits(tracker) is False and starved == []    # an error on record: the code's
         tracker._ingest_error = ''
+        # ... and the same of the OTHER thread's error, the audit delivery's. (Made for real: a
+        # delivery that succeeds clears the error, so one written in by hand would not last.)
+        tracker._deliver = cannot_deliver
+        try:
+            assert the_delivery_thread_says('the event store cannot be written')
+            assert production_waits(tracker) is False and starved == []
+        finally:
+            del tracker._deliver
+        assert the_delivery_thread_says('')
         at = world.loop.elapsed()
         assert production_waits(tracker) is False
         assert starved == [(0.02, at)]
@@ -1913,7 +2584,23 @@ def test_the_clock_of_the_order_path_is_the_worlds_and_the_date_stays_real(world
     world.advance(3600.0)
     assert (loop.time() - before[0], loop.wall() - before[1]) == (3600.0, pytest.approx(3600.0))
     assert trading_runtime.time.monotonic() == before[0] + 3600.0
-    # ... and so is what reactivex's schedulers call now.
+    # What the world's clock answers ITSELF is ``WORLD_CLOCK``, each of them the world's ...
+    clock = world.runtime.clock
+    assert fakes.WORLD_CLOCK == {name for name in vars(type(clock)) if not name.startswith('_')}
+    assert (clock.monotonic(), clock.perf_counter(), clock.time()) == (loop.time(), loop.time(), loop.wall())
+    assert (clock.monotonic_ns(), clock.perf_counter_ns(), clock.time_ns()) == (
+        int(loop.time() * 1e9), int(loop.time() * 1e9), int(loop.wall() * 1e9))
+    assert clock.sleep.__self__ is clock
+    # ... and everything else of the time module is handed over as it is, the REAL clock
+    # included. An hour of the world has passed and none of the machine's: a clocked module
+    # that asks ``time.localtime()`` or ``time.clock_gettime()`` is an hour behind its own
+    # ``time.time()``. That is why the inventory takes such a read for a real one.
+    for name in ('localtime', 'gmtime', 'ctime', 'asctime', 'strftime', 'clock_gettime', 'clock_gettime_ns',
+                 'process_time', 'thread_time', 'mktime'):
+        assert name not in fakes.WORLD_CLOCK and getattr(clock, name) is getattr(time, name)
+    assert clock.time() - time.mktime(clock.localtime()) == pytest.approx(3600.0, abs=120.0)
+    assert clock.time() - clock.clock_gettime(time.CLOCK_REALTIME) == pytest.approx(3600.0, abs=120.0)
+    # What reactivex's schedulers call now is the world's too.
     now = reactivex.scheduler.scheduler.default_now()
     assert now.tzinfo is not None and now.timestamp() == pytest.approx(loop.wall())
     # Not the lifecycle tracker's: its waits run on real threads against real deadlines.
@@ -2060,8 +2747,10 @@ def test_every_clock_read_on_the_order_path_is_the_worlds_or_on_the_reviewed_lis
 
 def test_the_clock_scan_finds_a_clock_however_it_is_spelt():
     """``time`` counts the reads a replacement of the module's name ``time`` reaches: spelt
-    ``time.<something>`` and looked up in the module's namespace when they run. Everything
-    else is ``other``, however much it looks like the first kind."""
+    ``time.<something>``, looked up in the module's namespace when they run, for a
+    ``<something>`` the world's clock answers itself. Everything else is ``other``, however
+    much it looks like the first kind: the module handed on under its bare name, and an
+    attribute the world's clock passes to the real module, included."""
     source = '''
 import time
 import time as _t
@@ -2089,7 +2778,7 @@ class Service:
         return loop.time(), asyncio.get_running_loop().time()
 
     def quiet(self):
-        return time.strftime('%H:%M')
+        return time.strftime('%H:%M')       # not one the world's clock answers: the real module's
 
     def waits(self, timeout, clock=time.monotonic):     # a default argument: bound at import
         import time                         # a name of its own for the REAL module
@@ -2119,7 +2808,7 @@ def nested_default():
     reads, time_names, bare = clock_reads(source)
     assert reads == {
         '<module>': {'time': 0, 'other': 2}, 'Service': {'time': 0, 'other': 1},
-        'Service.step': {'time': 2, 'other': 5}, 'Service.quiet': {'time': 1, 'other': 0},
+        'Service.step': {'time': 2, 'other': 5}, 'Service.quiet': {'time': 0, 'other': 1},
         'Service.waits': {'time': 0, 'other': 2}, 'Service.waits.poll': {'time': 0, 'other': 1},
         'Service.decorated': {'time': 1, 'other': 1}, 'named_like_the_module': {'time': 0, 'other': 1},
         'fetched': {'time': 0, 'other': 3}, 'nested_default': {'time': 1, 'other': 0},
@@ -2127,8 +2816,8 @@ def nested_default():
     assert (time_names, bare) == ({'time', '_t'}, {'mono'})
     # The reads of the time module among those ``other``: what gets past a replacement of the name.
     assert fakes.unreached_time_reads(source) == {
-        '<module>': 1, 'Service': 1, 'Service.step': 2, 'Service.waits': 2, 'Service.waits.poll': 1,
-        'Service.decorated': 1, 'named_like_the_module': 1, 'fetched': 3}
+        '<module>': 1, 'Service': 1, 'Service.step': 2, 'Service.quiet': 1, 'Service.waits': 2,
+        'Service.waits.poll': 1, 'Service.decorated': 1, 'named_like_the_module': 1, 'fetched': 3}
     # Held against the reviewed list: a module is reported function by function ...
     assert unreviewed_clock_reads('some.module', source) == {
         '<module>': (2, 0), 'Service': (1, 0), 'Service.decorated': (2, 0), 'Service.quiet': (1, 0),
@@ -2167,6 +2856,64 @@ def nested_default():
             ('@retry(pause=time.sleep)\ndef added():\n    pass\n', {'added': (1, 0)}),
         'the module fetched without an import statement':
             ('def added():\n    return __import__("time")\n', {'added': (1, 0)}),
+        'the module fetched from the table of modules, or by importlib\'s function under its own name':
+            ('def added():\n    return sys.modules.get("time"), import_module("time")\n', {'added': (2, 0)}),
+        # The module ITSELF, handed on under its bare name. What is read through the other
+        # name afterwards (``_wall.time()``) is spelt like a method of anything and cannot be
+        # followed, so the hand-over is the read. The first is the shape that went unseen in
+        # production's reservation grace: ``_wall = time`` under the import, ``_wall.time()``.
+        'the module under another name, by assignment':
+            ('_wall = time\n\ndef added(reserved_at):\n    return _wall.time() - reserved_at >= 30\n',
+             {'<module>': (1, 0)}),
+        'the module as a default argument':
+            ('def added(reserved_at, clock=time):\n    return clock.time() - reserved_at >= 30\n',
+             {'added': (1, 0)}),
+        'the module as a class attribute':
+            ('class Added:\n    clock = time\n\n    def now(self):\n        return self.clock.time()\n',
+             {'Added': (1, 0)}),
+        'a function of the module taken with getattr at import':
+            ('NOW = getattr(time, "time")\n\ndef added():\n    return NOW()\n', {'<module>': (1, 0)}),
+        'a dict of clocks':
+            ('CLOCKS = {"wall": time}\n\ndef added():\n    return CLOCKS["wall"].time()\n', {'<module>': (1, 0)}),
+        'the module handed on inside a function':
+            ('def added(tracker):\n    tracker.clock = time\n', {'added': (1, 0)}),
+        # What the world's clock does not answer itself goes to the REAL module through the
+        # replaced name: after a virtual hour these are an hour behind ``time.time()``.
+        'a clock the world does not answer: clock_gettime':
+            ('def added():\n    return time.clock_gettime(time.CLOCK_MONOTONIC)\n', {'added': (1, 0)}),
+        'clock_gettime_ns':
+            ('def added():\n    return time.clock_gettime_ns(time.CLOCK_REALTIME)\n', {'added': (1, 0)}),
+        'the calendar functions, which read the real clock when they are given no time':
+            ('def added():\n    return (time.localtime(), time.gmtime(), time.ctime(), time.asctime(),\n'
+             '            time.strftime("%H:%M"))\n', {'added': (5, 0)}),
+        'the processor clocks':
+            ('def added():\n    return time.process_time() + time.thread_time()\n', {'added': (2, 0)}),
+        'an attribute of the module nobody has heard of':
+            ('def added():\n    return time.a_clock_of_tomorrow()\n', {'added': (1, 0)}),
+        # A scope with a ``time`` of its own, however it comes by one: what is read through
+        # the name there is not read through the module's name, whatever the name holds.
+        'a local variable of that name':
+            ('def added(real):\n    time = real\n    return time.monotonic()\n', {'added': (1, 0)}),
+        'a local variable bound deep in the body, by a loop':
+            ('def added(clocks):\n    if clocks:\n        for time in clocks:\n            break\n'
+             '    return time.monotonic()\n', {'added': (1, 0)}),
+        'a nested function of that name':
+            ('def added():\n    def time():\n        return 0.0\n    return time.monotonic()\n', {'added': (1, 0)}),
+        'something imported under that name':
+            ('def added():\n    from datetime import datetime as time\n    return time.monotonic()\n',
+             {'added': (1, 0)}),
+        'the name an exception is caught under':
+            ('def added():\n    try:\n        return 0.0\n    except OSError as time:\n'
+             '        return time.monotonic()\n', {'added': (1, 0)}),
+        'a name captured by a match':
+            ('def added(clock):\n    match clock:\n        case [*time]:\n            return time.monotonic()\n'
+             '        case time:\n            return time.monotonic()\n', {'added': (2, 0)}),
+        'the rest of a mapping in a match':
+            ('def added(clock):\n    match clock:\n        case {**time}:\n            return time.monotonic()\n',
+             {'added': (1, 0)}),
+        'a class decorator and a base class, evaluated when the module is imported':
+            ('@registered(clock=time.monotonic)\nclass Added(sized(time.perf_counter)):\n    pass\n',
+             {'Added': (2, 0)}),
     }
     assert fakes.unreached_time_reads(real) == {}
     for spelling, (addition, reported) in past_the_name.items():
@@ -2174,6 +2921,26 @@ def nested_default():
         assert unreviewed_clock_reads(name, seeded) == reported, spelling
         assert fakes.unreached_time_reads(seeded) == {function: found for function, (found, _) in reported.items()}
         assert clock_reads(seeded)[1:] == ({'time'}, set()), spelling       # the old construction check saw nothing
+    # The world's clock answers these itself, so through the module's name they are the
+    # world's; and what reads no clock is no read at all. Neither is reported.
+    assert fakes.WORLD_CLOCK == {'monotonic', 'monotonic_ns', 'perf_counter', 'perf_counter_ns', 'time', 'time_ns',
+                                 'sleep'}
+    quiet = real + ('\n\ndef added(stamp):\n'
+                    '    time.sleep(time.perf_counter_ns() - time.monotonic_ns() + time.time_ns())\n'
+                    '    return (time.mktime(stamp), time.strptime("12", "%H"), time.struct_time, time.timezone,\n'
+                    '            time.CLOCK_MONOTONIC, time.get_clock_info("monotonic"))\n')
+    assert unreviewed_clock_reads(name, quiet) == {} and fakes.unreached_time_reads(quiet) == {}
+    assert clock_reads(quiet)[0]['added'] == {'time': 4, 'other': 0}
+    # Read through another name, the same attributes are an ordinary clock read on some
+    # object (reported), though not one of the ``time`` module's that the scan can vouch for.
+    aliased = real + '\n\n_wall = time\n\ndef added(deadline):\n    return _wall.monotonic() < deadline\n'
+    assert unreviewed_clock_reads(name, aliased) == {'<module>': (1, 0), 'added': (1, 0)}
+    assert fakes.unreached_time_reads(aliased) == {'<module>': 1}
+    # Everything the module offers, imported under its own names: each one used is a read,
+    # and the module no longer reaches the time module "through the one name and no other".
+    starred = real + '\n\nfrom time import *\n\ndef added(deadline):\n    return monotonic() < deadline or sleep(1)\n'
+    assert unreviewed_clock_reads(name, starred) == {'added': (2, 0)}
+    assert {'monotonic', 'sleep', 'time', 'perf_counter'} <= clock_reads(starred)[2]
 
 
 _A_LIFE = '''
