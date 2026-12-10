@@ -19,6 +19,7 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime as dt
+import math
 import os
 import shutil
 import tempfile
@@ -102,6 +103,15 @@ class Quote:
     last: Any = 100.0
     ask: Any = 100.5
     bid: Any = 99.5
+
+    def scaled(self, factor: float) -> 'Quote':
+        """A quote ``factor`` times this one, side by side. A side that holds
+        no price here ("none") gets a usable one: the result always prices."""
+        def side(value, otherwise):
+            is_a_price = (isinstance(value, (int, float)) and not isinstance(value, bool)
+                          and math.isfinite(value) and value > 0)
+            return (value if is_a_price else otherwise) * factor
+        return Quote(last=side(self.last, 41.0), ask=side(self.ask, 41.5), bid=side(self.bid, 40.5))
 
 
 # --------------------------------------------------------------------------
@@ -360,3 +370,24 @@ def backdate(store: ProposalStore, proposal_id: int, age: dt.timedelta, *,
 def sent(rpc: RecordingRpc) -> list[dict]:
     """What left the SDK for the trader, one dict per placement request."""
     return rpc.placements
+
+
+def quote_each_listing(rpc: RecordingRpc, traded: Instrument, quote: Quote) -> None:
+    """Give every listing a quote of its own; ``traded`` trades at ``quote``.
+
+    With one quote for every instrument a test cannot tell WHICH listing's
+    price sized an order. After this:
+
+      * ``traded`` answers with ``quote`` - which may hold no price at all;
+      * every other listing of the catalogue (the one that shares ``traded``'s
+        ticker among them) answers with a multiple of it, three times and up:
+        sized from one of those, an amount buys a third of what it should or
+        less - and a quote with no price becomes one that has a price;
+      * a request that names NO listing, or one the catalogue does not hold,
+        answers with a decoy at a tenth of the price: sized from it, an amount
+        buys ten times too much.
+    """
+    rpc.quote = quote.scaled(0.1)
+    others = [instrument for instrument in rpc.catalogue if instrument.con_id != traded.con_id]
+    rpc.quotes = {other.con_id: quote.scaled(3.0 + index) for index, other in enumerate(others)}
+    rpc.quotes[traded.con_id] = quote
