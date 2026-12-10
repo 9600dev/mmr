@@ -15,17 +15,28 @@ The rule as the code has it today, and as these tests pin it:
    is then "realized today". Whether the row should carry the execution time
    instead is the owner's decision (register, decision 13); the execution time
    itself is kept, in the receipt.
-2. It is stored in the ledger's own clock: the naive wall time of the writing
-   process's zone, to the microsecond - the same clock ORDER_SUBMITTED rows are
-   stamped with (``datetime.now()``), so one day window fits both.
+2. Nor is it dated when the row is WRITTEN. Between the hearing and the row
+   there are two writes - the tracker's own journal, then the ledger - and
+   either can be late: a busy journal, a ledger held by a bulk writer, a
+   process that dies in between and delivers its outbox at the next start.
+   The row says when the fill was heard, however long the writing took.
+3. It is stored in the ledger's own clock: the naive wall time of the writing
+   process's zone, to the microsecond. That is the clock of a row stamped
+   ``datetime.now()`` - which is how the executioner stamps an ORDER_SUBMITTED
+   row before it hands it to the tracker (read from executioner.py, not tested
+   here). What IS tested: a submission stamped so and a fill heard at the same
+   instant leave the tracker's outbox with the same timestamp, so one day
+   window fits both.
 
-The clock is frozen (no assertion reads the wall clock) and the process zone
-is pinned per test; a zone other than UTC is what tells "converted" from
-"stripped".
+The clock is the test's (no assertion reads the wall clock): it stands still
+unless a test moves it, and where "observed" and "written" are told apart it
+is moved three hours between the two. The process zone is pinned per test; a
+zone other than UTC is what tells "converted" from "stripped".
 """
 import asyncio
 import datetime as dt
 import os
+import threading
 import time
 from decimal import Decimal as D
 from types import SimpleNamespace
@@ -37,7 +48,7 @@ from ib_async import Contract
 from ib_async.objects import CommissionReport, Execution, Fill
 from ib_async.order import Order, OrderStatus, Trade
 
-from trader.data.event_store import EventStore, EventType
+from trader.data.event_store import EventStore, EventType, TradingEvent
 from trader.trading import order_lifecycle
 from trader.trading.execution_replay import replay_execution_history
 from trader.trading.order_lifecycle import OrderLifecycleTracker
@@ -147,6 +158,67 @@ def test_a_fill_is_dated_when_it_was_learned_not_when_it_traded(ledger, zone, pa
     assert dt.datetime.fromisoformat(stored['time']) == traded, 'the execution time is kept, in the receipt'
 
 
+LATE_WRITES = ['the tracker\'s journal is busy', 'the ledger is locked',
+               'the process dies before the ledger is written']
+
+
+def heard_on_the_loop(tracker, trade) -> None:
+    """As IB delivers it: on a running event loop, where the tracker hands the
+    observation to its worker and does not wait for any write."""
+    async def hear():
+        tracker.on_trade(trade)
+
+    asyncio.run(hear())
+
+
+@pytest.mark.parametrize('late', LATE_WRITES)
+def test_a_fill_row_that_is_written_late_is_still_dated_when_the_fill_was_heard(ledger, late):
+    """The fill is heard at 15:00:00.123456 New York. Three hours pass on the
+    clock before its row can stand in the ledger, for one of three reasons:
+
+    * the tracker's own journal is busy, so the observation waits in memory;
+    * the ledger refuses the row (another writer holds DuckDB) and takes it
+      on a later attempt;
+    * the ledger refuses the row and the process dies; the row is in the
+      journal's outbox, and the NEXT process delivers it.
+
+    In all three the row reads 15:00:00.123456. Dated at the write it would
+    read 18:00 - a lag that is zero on a quiet day and unbounded on the day
+    the ledger was locked or the service was down, which is the day somebody
+    reads "realized today" and the turnover window most carefully."""
+    zone = 'America/New_York'
+    book = ledger(zone)
+    fill = sell(31, 3131, filled='12.5', average='20.125', status='Filled')
+    if late == 'the tracker\'s journal is busy':
+        with book.tracker._journal.transaction():           # held: the worker cannot journal the observation
+            heard_on_the_loop(book.tracker, fill)
+            book.clock.now = OBSERVED + dt.timedelta(hours=3)
+    else:
+        write, refused = book.store.append_once, threading.Event()
+
+        def locked(event, identity):
+            if refused.is_set() and late == 'the ledger is locked':
+                return write(event, identity)
+            if not refused.is_set():
+                book.clock.now = OBSERVED + dt.timedelta(hours=3)       # time passes before it can be written
+                refused.set()
+            raise OSError('the ledger is held by another writer')
+
+        book.store.append_once = locked
+        heard_on_the_loop(book.tracker, fill)
+        assert refused.wait(10.0), 'the row was due, and the ledger refused it'
+        if late == 'the process dies before the ledger is written':
+            assert book.fills() == []
+            book.tracker.close(timeout=0)                   # nothing more is written by this process
+            book = ledger(zone)                             # the next start: same journal, same ledger
+
+    assert book.tracker.flush(10.0), book.tracker.health
+    assert book.clock.now == OBSERVED + dt.timedelta(hours=3)
+    row, = book.fills()
+    assert row.timestamp == wall(OBSERVED, zone)
+    assert (row.action, row.quantity, row.price, row.timestamp.microsecond) == ('SELL', 12.5, 20.125, 123456)
+
+
 def test_ledger_order_is_the_order_of_hearing_whatever_order_the_executions_happened_in(ledger):
     """Two exits. The second one MMR hears of traded first (it is learned in a
     replay two seconds later). The ledger lists them in the order they were
@@ -180,3 +252,27 @@ def test_a_fill_and_the_cancellation_of_its_remainder_are_dated_on_the_same_cloc
     cancel, = book.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_CANCELLED)
     assert fill.timestamp == wall(OBSERVED, zone)
     assert cancel.timestamp - fill.timestamp == dt.timedelta(seconds=1)
+
+
+@pytest.mark.parametrize('zone', ['America/New_York', 'Asia/Kolkata'])
+def test_a_submission_and_a_fill_of_the_same_instant_are_the_same_instant_in_the_ledger(ledger, zone):
+    """The order-rate limit and the daily turnover cap count ORDER_SUBMITTED
+    rows; "realized today" and the PnL pairing read ORDER_FILLED rows. Both
+    kinds reach the ledger through the tracker's outbox, and they arrive in
+    different dress: a submission carries the process's wall clock with no
+    zone (``datetime.now()``), a fill the tracker's own zone-aware instant.
+    For one and the same instant the two rows must read the same - hours
+    apart, a fill would stand before the submission of its own order, and the
+    two windows would cut different days."""
+    book = ledger(zone)
+    stamped_by_the_executioner = wall(OBSERVED, zone)       # what datetime.now() reads at that instant, in this zone
+    book.tracker.record_submission(TradingEvent(
+        event_type=EventType.ORDER_SUBMITTED, timestamp=stamped_by_the_executioner, strategy_name='vwap', conid=222,
+        symbol='BBB', action='SELL', quantity=12.5, order_id=31,
+        metadata={'submission_identity': f'submission:{ACCOUNT}:7:i-exit:31'}))
+    book.tracker.on_trade(sell(31, 3131, filled='12.5', average='20.125', status='Filled'))
+
+    submission, = book.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_SUBMITTED)
+    fill, = book.fills()
+    assert submission.timestamp == fill.timestamp == wall(OBSERVED, zone)
+    assert submission.timestamp.tzinfo is None and fill.timestamp.tzinfo is None
