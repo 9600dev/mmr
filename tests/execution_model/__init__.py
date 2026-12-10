@@ -38,6 +38,20 @@ ABOVE the socket:
 
 Their tests are ``tests/test_execution_model_world.py``.
 
+BETWEEN the world and the specification (``tests/invariants/execution_spec.py``,
+which imports nothing of the code it judges and is never handed one of its objects):
+
+    observe.py     the ONLY module that knows what a production object looks like:
+                   the gateway's records, a reply, a journal row and the taps on the
+                   risk gate become the specification's own dataclasses
+    judge.py       the step protocol: a caller arrives, the call runs to its answer,
+                   every fill is told, the specification judges; a step is always run
+    findings.py    pinned findings: where the unmodified code is known to leave the
+                   specification, each matched by an exact predicate on the structured
+                   record, counted, under a recorded ceiling
+
+Their tests are ``tests/test_execution_model_judge.py``.
+
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
 """

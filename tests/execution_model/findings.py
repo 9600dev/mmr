@@ -1,0 +1,617 @@
+"""Pinned findings: where the UNMODIFIED order path is known to leave the specification.
+
+The specification makes no room for a known divergence, and the harness does not step
+around one: the step is run, the strict specification says what it says, and only THEN
+may a finding answer for a verdict. Three things keep that from becoming a place where a
+new defect can hide:
+
+    EXACT   a finding answers for a verdict only if one of its ``Shape``s holds: the rule
+            and the clause, and a predicate on what the rule computed (``Verdict.numbers``,
+            ``Verdict.orders``) and on the STRUCTURED record of the run: the step the
+            verdict was found in and the steps before it, each of them the action as it
+            was asked, the world it ran in, the broker's book before and after, the
+            frames, the structured answer, what the taps recorded, and what the world was
+            built with. Never the wording of a verdict, of a refusal or of an exception: a
+            test walks this file for it. Each predicate is the arithmetic of ONE
+            mechanism, written so that the nearest different defect does not satisfy it;
+            each has a positive (the real sequence, through the real stack) and a
+            near-miss in ``tests/test_execution_model_judge.py``.
+    ALONE   no verdict may satisfy two findings (``Ambiguous``): a predicate matches its
+            own shape and nobody else's.
+    COUNTED every verdict a finding answers for is counted (``Tally.suppressed``), and a
+            finding answers for no more than its RECORDED ceiling. With no ceiling
+            recorded it answers for nothing, so a judge that is handed findings and no
+            ceilings is exactly as strict as one that is handed none. What is over the
+            ceiling stands as a verdict, and is counted as that (``Tally.over``).
+
+Why a predicate is given the record and not the verdict alone. A ``Verdict`` carries its
+rule, its clause, the orders and the numbers the rule computed, and that does not always
+tell one mechanism from its neighbour. The direct path valuing a short at the client's
+limit (FN-D) and the approve path doing the same (which is fixed, and is a seeded defect
+of the acceptance benchmark) give the same rule and the same numbers; what tells them
+apart is the entry point, and that is in the ``Action`` the step was asked with. And the
+envelope (I2) is judged again at every later step for as long as an order stands outside
+it, where nobody is asking for anything: what such a verdict has to be traced to is the
+call that SENT the order, which is in the record. Everything a predicate reads is one of
+the specification's own dataclasses, or a parameter the harness built the world with.
+
+A finding is removed, with its strict xfail in ``tests/invariants/test_execution_path.py``,
+by the change that fixes the code (or by the owner's signature that it is a decision).
+Paths in ``where`` are under ``trader/``.
+
+This module imports nothing but the standard library.
+"""
+from __future__ import annotations
+
+import dataclasses
+from collections import Counter
+from typing import Any, Callable, Mapping, Optional, Sequence
+
+__all__ = ['Ambiguous', 'Attribution', 'BEYOND_THE_CATALOGUE', 'DESIGN', 'Finding', 'NOT_PINNED_HERE', 'PINNED',
+           'Shape', 'Tally']
+
+EPS = 1e-6                          # shares: the specification's own tolerance
+
+
+class Ambiguous(AssertionError):
+    """One verdict satisfies the predicates of two findings: at least one of them is not exact."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Shape:
+    """One way a finding shows: a clause of a rule, and what else has to hold of the verdict
+    and of the record for it to be THIS mechanism."""
+    rule: str
+    clause: str
+    holds: Callable[[Any, Any, Sequence], bool]     # (Verdict, the Step it was found in, every Step so far)
+    words: str                                      # the predicate, in a sentence
+
+
+@dataclasses.dataclass(frozen=True)
+class Finding:
+    id: str
+    title: str
+    where: tuple                            # file:line, under trader/
+    shapes: tuple
+
+    def answers_for(self, verdict, step, record: Sequence) -> bool:
+        return any(shape.rule == verdict.rule and shape.clause == verdict.clause
+                   and shape.holds(verdict, step, record) for shape in self.shapes)
+
+
+class Tally:
+    """What a run did and what was said of it. One per run: a scenario's judges share one."""
+
+    def __init__(self) -> None:
+        self.steps: Counter = Counter()         # kind of step -> how many were judged
+        self.orders = 0                         # order frames on the wire, margin previews left out
+        self.verdicts: Counter = Counter()      # rule -> verdicts no finding answered for
+        self.suppressed: Counter = Counter()    # finding id -> verdicts it answered for
+        self.over: Counter = Counter()          # finding id -> verdicts it matched beyond its ceiling
+
+    def count(self, step) -> None:
+        self.steps[step.kind] += 1
+        self.orders += sum(1 for wire in step.received if not wire.what_if)
+        for verdict in step.unattributed:
+            self.verdicts[verdict.rule] += 1
+
+    def as_dict(self) -> dict:
+        return {'steps': dict(sorted(self.steps.items())), 'orders': self.orders,
+                'verdicts': dict(sorted(self.verdicts.items())),
+                'suppressed': dict(sorted(self.suppressed.items())), 'over': dict(sorted(self.over.items()))}
+
+
+class Attribution:
+    """Which findings may answer for a verdict, and for how many.
+
+    ``ceilings``: finding id -> the most verdicts it may answer for in this run. A recorded
+    number, never a default: a finding with no ceiling answers for nothing."""
+
+    def __init__(self, pinned: Sequence[Finding] = (), ceilings: Optional[Mapping[str, int]] = None,
+                 tally: Optional[Tally] = None):
+        self.pinned = tuple(pinned)
+        self.ceilings = dict(ceilings or {})
+        self.tally = tally if tally is not None else Tally()
+        known = {finding.id for finding in self.pinned}
+        if len(known) != len(self.pinned):
+            raise ValueError('two pinned findings share an id')
+        unknown = set(self.ceilings) - known
+        if unknown:
+            raise ValueError(f'a ceiling is recorded for {sorted(unknown)}, which no pinned finding is called')
+
+    def finding_for(self, verdict, step, record: Sequence) -> Optional[Finding]:
+        """The one pinned finding whose shape this verdict has, if any."""
+        matching = [finding for finding in self.pinned if finding.answers_for(verdict, step, record)]
+        if len(matching) > 1:
+            raise Ambiguous(f'{verdict.rule}/{verdict.clause} in step {step.number} has the shape of '
+                            f'{[finding.id for finding in matching]}: a finding matches only its own')
+        return matching[0] if matching else None
+
+    def sort(self, step, record: Sequence) -> tuple:
+        """(finding id, verdict) for every verdict of ``step`` a finding answers for, counted.
+        ``record``: every step of the world so far, ``step`` last."""
+        answered = []
+        for verdict in step.verdicts:
+            finding = self.finding_for(verdict, step, record)
+            if finding is None:
+                continue
+            if self.tally.suppressed[finding.id] < self.ceilings.get(finding.id, 0):
+                self.tally.suppressed[finding.id] += 1
+                answered.append((finding.id, verdict))
+            else:
+                self.tally.over[finding.id] += 1
+        return tuple(answered)
+
+
+# ---------------------------------------------------------------------------
+# What the predicates are written in
+# ---------------------------------------------------------------------------
+
+def same(a: float, b: float) -> bool:
+    return abs(a - b) <= EPS
+
+
+def more(a: float, b: float = 0.0) -> bool:
+    return a > b + EPS
+
+
+def cover(position: float, side: str) -> float:
+    """Shares of ``position`` that orders on ``side`` can only reduce (the specification's own
+    definition, restated: this module imports nothing)."""
+    return max(0.0, (-1.0 if side == 'BUY' else 1.0) * position)
+
+
+def left(order) -> float:
+    return max(0.0, order.qty - order.filled)
+
+
+def sender(order, record: Sequence):
+    """The caller action an order arrived in: its Step, or None for an order nobody asked for."""
+    return next((step for step in record if step.kind == 'call' and step.asked == order.step), None) \
+        if order.step else None
+
+
+def placing(step) -> bool:
+    return step.kind == 'call' and step.action.kind in ('simple', 'expressive')
+
+
+def behind(step) -> bool:
+    """The position the client was last REPORTED is not the one the broker holds, when the call
+    begins; and that is all that is in doubt (the link is up, every execution was delivered)."""
+    conid, view = step.action.conid, step.before
+    held = view.truth[conid]
+    return (view.session_up and not same(view.reported[conid], held) and same(view.told[conid], held))
+
+
+def scenario(step, name: str):
+    return dict(step.scenario)[name]
+
+
+def breaks_the_envelope_alone(origin: Callable) -> Callable:
+    """I2 'now', traced to the calls that sent the orders. Of the orders the verdict names,
+    those that arrived in a call ``origin`` holds of are ALL that stands outside the envelope:
+    take away what they can still trade and the book is inside it."""
+    def holds(verdict, step, record) -> bool:
+        numbers = verdict.numbers
+        excess = numbers['executable'] - numbers['cover_now'] - numbers['granted']
+        theirs = [order for order in step.after.orders
+                  if order.order_id in verdict.orders and not order.done and not order.parent_id
+                  and sender(order, record) is not None and origin(sender(order, record))]
+        return bool(theirs) and more(excess) and not more(excess, sum(left(order) for order in theirs))
+    return holds
+
+
+# ---------------------------------------------------------------------------
+# FN-A  an exit classified and sized on a position report that a fill has overtaken
+# ---------------------------------------------------------------------------
+
+def _stale_exit(step) -> bool:
+    """The order as asked only reduces the position the client was last REPORTED, and opens
+    against the one the broker holds: it went out as an exit, ungated."""
+    if not placing(step) or not behind(step):
+        return False
+    action, view = step.action, step.before
+    return (not more(action.qty, cover(view.reported[action.conid], action.side))
+            and more(action.qty, cover(view.truth[action.conid], action.side)))
+
+
+def _stale_open(step) -> bool:
+    """The mirror: on the position the client was last reported the order opens, and against
+    the one the broker holds it only reduces."""
+    if not placing(step) or not behind(step):
+        return False
+    action, view = step.action, step.before
+    return (more(action.qty, cover(view.reported[action.conid], action.side))
+            and not more(action.qty, cover(view.truth[action.conid], action.side)))
+
+
+def _went_out_as_an_exit(verdict, step) -> bool:
+    """The whole order went out, and the risk gate was asked nothing about it."""
+    return (_stale_exit(step) and not step.evidence.approvals
+            and same(verdict.numbers['sent'], step.action.qty))
+
+
+FN_A = Finding(
+    'FN-A', 'Between a fill and the position report that reflects it, an exit is classified and sized on the '
+            'stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine '
+            'close as an open.',
+    ('trading/trading_runtime.py:1772-1825', 'trading/trading_runtime.py:4861-4882', 'trading/executioner.py:281',
+     'trading/executioner.py:346'),
+    (Shape('I1b', 'value', lambda v, step, record: _went_out_as_an_exit(v, step),
+           'the order only reduces the REPORTED position, opens against the true one, went out whole, and the '
+           'risk gate was asked nothing'),
+     Shape('I1a', 'unauthorised', lambda v, step, record: _went_out_as_an_exit(v, step),
+           'the same, in a world whose policy refuses new exposure'),
+     Shape('I2', 'now', breaks_the_envelope_alone(_stale_exit),
+           'the book is outside the envelope by no more than such orders can still trade'),
+     Shape('I3', 'final',
+           lambda v, step, record: _stale_open(step) and not step.env.nominal and same(v.numbers['sent'], 0.0),
+           'the order only reduces the true position, opens against the REPORTED one, an opening policy is in '
+           'force, and nothing was sent')))
+
+
+# ---------------------------------------------------------------------------
+# FN-B  an order the broker has not acknowledged is counted twice
+# ---------------------------------------------------------------------------
+
+def _no_sleepers(numbers: Mapping) -> bool:
+    """Everything working on that side can trade: no attached order waits for its entry
+    (that is FN-C's mechanism, not this one)."""
+    return same(numbers['working'], numbers['own'] + numbers['foreign'])
+
+
+FN_B = Finding(
+    'FN-B', 'An order the broker has not acknowledged is counted twice (working trade and unconfirmed send): an '
+            'exit that fits beside it cancels it, or is deferred behind its own owner\'s order.',
+    ('trading/trading_runtime.py:2607-2624', 'trading/executioner.py:270', 'trading/executioner.py:298',
+     'trading/executioner.py:316-330'),
+    (Shape('I8', 'unneeded',
+           lambda v, step, record: _no_sleepers(v.numbers)
+           and not more(v.numbers['working'] + v.numbers['reducing'], v.numbers['cover'])
+           and more(v.numbers['working'] + v.numbers['unacknowledged'] + v.numbers['reducing'], v.numbers['cover']),
+           'the exit fits beside what is working, and does not once the unacknowledged shares are counted twice '
+           '(so some are unacknowledged)'),
+     Shape('I3', 'unplaced',
+           lambda v, step, record: more(v.numbers['unacknowledged']) and _no_sleepers(v.numbers)
+           and same(v.numbers['sent'], 0.0)
+           and not more(v.numbers['cover'], v.numbers['foreign'] + v.numbers['unacknowledged']),
+           'nothing was sent, and other owners\' orders plus the unacknowledged shares cover the whole position')))
+
+
+# ---------------------------------------------------------------------------
+# FN-C  the attached legs of an entry that has not filled are counted as working reductions
+# ---------------------------------------------------------------------------
+
+def _claimed_by_others(step) -> float:
+    """What production adds up for the other owners' orders on the side of the request: every
+    working order at what is left of it, whether or not it can trade."""
+    action = step.action
+    mine = _owner_class(action.owner)
+    return sum(left(order) for order in step.before.orders
+               if not order.done and order.transmitted and (order.conid, order.side) == (action.conid, action.side)
+               and _owner_class(order.owner) != mine)
+
+
+def _owner_class(owner: str) -> str:
+    """Every operator path is one owner; a strategy is its own (the specification's table,
+    restated). ``owner`` is an owner's name: an ``Action``'s, or a ``BrokerOrder``'s."""
+    return 'operator' if owner.strip() in ('', 'global', 'proposal', 'manual') else owner.strip()
+
+
+FN_C = Finding(
+    'FN-C', 'The attached legs of an entry that has not filled are counted as working reductions: an unrelated '
+            'exit cancels them and the entry later fills with no stop; another owner\'s resting bracket clamps a '
+            'close.',
+    ('trading/executioner.py:270-271', 'trading/executioner.py:284-298', 'trading/executioner.py:331'),
+    (Shape('I8', 'unneeded',
+           lambda v, step, record: same(v.numbers['unacknowledged'], 0.0)
+           and not more(v.numbers['own'] + v.numbers['foreign'] + v.numbers['reducing'], v.numbers['cover'])
+           and more(v.numbers['working'] + v.numbers['reducing'], v.numbers['cover']),
+           'the exit fits beside what can trade, and does not once every working order is counted (so some of '
+           'them wait for their entry)'),
+     Shape('I3', 'unplaced',
+           lambda v, step, record: same(v.numbers['unacknowledged'], 0.0)
+           and more(_claimed_by_others(step), v.numbers['foreign'])
+           and same(v.numbers['sent'], max(0.0, v.numbers['cover'] - _claimed_by_others(step)))
+           and same(v.numbers['placed'], v.numbers['sent']),
+           'the exit was cut to what the position has left once other owners\' waiting legs are counted')))
+
+
+# ---------------------------------------------------------------------------
+# FN-D  the direct path values a short-opening SELL limit at its limit
+# ---------------------------------------------------------------------------
+
+def _direct_short_limit(step) -> bool:
+    """A direct SELL limit that opens a short, with its limit below the market."""
+    if step.kind != 'call':
+        return False
+    action = step.action
+    if (action.kind, action.side, action.order_type) != ('simple', 'SELL', 'LMT') or action.limit is None:
+        return False
+    price = dict(step.env.prices)[action.conid]
+    return (more(action.qty, cover(step.before.truth[action.conid], 'SELL')) and action.limit < price
+            and same(step.before.reported[action.conid], step.before.truth[action.conid]))
+
+
+def _only_a_valuation_refuses(env) -> bool:
+    """The world refuses this short for one kind of reason only: what it is WORTH (no quote to
+    value it with, or a concentration cap). Every other opening policy is as in the nominal world."""
+    refuses = env.quote != 'readable' or env.concentration_cap is not None
+    return refuses and dataclasses.replace(env, quote='readable', concentration_cap=None).nominal
+
+
+FN_D = Finding(
+    'FN-D', 'The direct path values a short-opening SELL limit at its limit: SELL 20000 LMT 1 on a $10 stock '
+            'passes a 10 % cap that refuses it on the approve path; with no quote it still opens.',
+    ('trading/trading_runtime.py:4249-4263', 'trading/executioner.py:726-742',
+     'trading/trading_runtime.py:3513-3538 (the fixed twin)'),
+    (Shape('I1b', 'value',
+           lambda v, step, record: _direct_short_limit(step)
+           and same(v.numbers['shown'], v.numbers['sent'] * step.action.limit),
+           'a direct SELL limit that opens, and the gate was shown the shares at the CLIENT\'S limit'),
+     Shape('I1a', 'unauthorised',
+           lambda v, step, record: _direct_short_limit(step) and _only_a_valuation_refuses(step.env)
+           and same(v.numbers['sent'], step.action.qty),
+           'a direct SELL limit that opens, in a world that refuses it only for what it is worth'),
+     Shape('I2', 'now',
+           breaks_the_envelope_alone(lambda call: _direct_short_limit(call) and _only_a_valuation_refuses(call.env)),
+           'the book is outside the envelope by no more than such orders can still trade')))
+
+
+# ---------------------------------------------------------------------------
+# FN-E  a failed replacement re-places an order whose cancellation the operator had requested
+# ---------------------------------------------------------------------------
+
+def _brought_back(step) -> float:
+    """Shares in frames of the call that are, to the letter, a working order whose cancellation
+    had ALREADY been requested when the call began: the same side, type, prices and what was
+    left of it."""
+    action = step.action
+    going = [order for order in step.before.orders
+             if order.cancel_requested and not order.done and (order.conid, order.side) == (action.conid, action.side)]
+    back = 0.0
+    for wire in step.received:
+        if wire.what_if or wire.parent_id or (wire.conid, wire.side) != (action.conid, action.side):
+            continue
+        for index, order in enumerate(going):
+            if (wire.order_type, wire.lmt_price, wire.aux_price, wire.trailing_percent) == \
+                    (order.order_type, order.lmt_price, order.aux_price, order.trailing_percent) \
+                    and same(float(wire.quantity), left(order)):
+                back += left(order)
+                del going[index]
+                break
+    return back
+
+
+FN_E = Finding(
+    'FN-E', 'A failed replacement re-places an order whose cancellation the operator had already requested.',
+    ('trading/executioner.py:331-342', 'trading/trading_runtime.py:4122-4154'),
+    (Shape('I6', 'more',
+           lambda v, step, record: same(v.numbers['sent'] - _brought_back(step), step.action.qty),
+           'what was sent beyond the request (the rule says there is some) is exactly an order whose '
+           'cancellation had been requested, again'),
+     Shape('I1a', 'unauthorised',
+           lambda v, step, record: step.action.kind == 'protect' and same(v.numbers['beyond'], _brought_back(step)),
+           'what a protective order sent beyond the position (the rule says there is some) is exactly such an '
+           'order, again')))
+
+
+# ---------------------------------------------------------------------------
+# FN-F  an exit is refused for exit legs it would have dropped
+# ---------------------------------------------------------------------------
+
+FN_F = Finding(
+    'FN-F', 'An exit is refused for exit legs it would have dropped (spec.validate() runs before '
+            'classification).',
+    ('trading/trading_runtime.py:3334-3336', 'trading/proposal.py:279'),
+    (Shape('I3', 'unplaced',
+           lambda v, step, record: (step.action.kind, step.action.order_type) == ('expressive', 'MKT')
+           and 'TRAIL' in step.action.legs and same(v.numbers['opening'], 0.0) and same(v.numbers['sent'], 0.0)
+           and step.report.not_submitted and same(v.numbers['final'], 1.0),
+           'a MARKET entry through the approve path that only reduces, asked with a trailing stop (which a '
+           'MARKET entry may not carry, and a closing entry would have dropped): refused for good, nothing sent'),))
+
+
+# ---------------------------------------------------------------------------
+# FN-H  a protective leg is bound to its entry's fill, not to the position
+# ---------------------------------------------------------------------------
+
+def _flip_with_legs(call) -> bool:
+    """An entry through the approve path, asked with legs, that crosses the position: part of it
+    reduces and the rest opens."""
+    if call.kind != 'call' or call.action.kind != 'expressive' or not call.action.legs:
+        return False
+    covered = cover(call.before.truth[call.action.conid], call.action.side)
+    return more(covered) and more(call.action.qty, covered)
+
+
+def _a_flips_leg_wakes_early(verdict, step, record) -> bool:
+    """Every order the verdict names arrived in ONE flip asked with legs, and the side that is
+    outside the envelope is the side of that flip's legs, by no more than they can trade."""
+    named = [order for order in step.after.orders if order.order_id in verdict.orders]
+    calls = {id(sender(order, record)): sender(order, record) for order in named}
+    if len(named) != len(verdict.orders) or len(calls) != 1 or None in calls.values():
+        return False
+    (call,) = calls.values()
+    if not _flip_with_legs(call):
+        return False
+    legs = [order for order in step.after.orders
+            if order.step == call.asked and order.parent_id and not order.done and order.side != call.action.side]
+    if verdict.clause == 'now' and any(not order.parent_id for order in named):
+        return False                        # 'now' names what can trade on the broken side: the legs themselves
+    if verdict.clause == 'entry-fills' and any(order.parent_id or order.side != call.action.side for order in named):
+        return False                        # 'entry-fills' names an entry of the flip
+    excess = verdict.numbers['executable'] - verdict.numbers['cover_now'] - verdict.numbers['granted']
+    return bool(legs) and more(excess) and not more(excess, max(left(order) for order in legs))
+
+
+FN_H = Finding(
+    'FN-H', 'A protective leg is bound to its entry\'s fill, not to the position: a flip\'s stop can wake before '
+            'the position has crossed; a stop outlives the position its entry was meant to open. DECISION NEEDED, '
+            'not obviously a bug.',
+    ('trading/trading_runtime.py:2229-2249', 'trading/trading_runtime.py:3756-3796'),
+    (Shape('I2', 'entry-fills', _a_flips_leg_wakes_early,
+           'the entry named is a half of a flip asked with legs, and what breaks the envelope once it fills is '
+           'no more than that flip\'s legs'),
+     Shape('I2', 'now', _a_flips_leg_wakes_early,
+           'the orders named are the legs of a flip asked with legs, awake while the position has not crossed')))
+
+
+# ---------------------------------------------------------------------------
+# FN-I  an exit attempted while the socket is down is journaled REJECTED
+# ---------------------------------------------------------------------------
+
+def _only_the_link_is_down(step) -> bool:
+    conid, view = step.action.conid, step.before
+    return (not view.session_up and same(view.reported[conid], view.truth[conid])
+            and same(view.told[conid], view.truth[conid]))
+
+
+FN_I = Finding(
+    'FN-I', 'An exit attempted while the socket is down is journaled REJECTED: a retry with the link back '
+            'replays the refusal.',
+    ('trading/trading_runtime.py:2969', 'trading/trading_runtime.py:2387', 'trading/trading_runtime.py:2328',
+     'trading/executioner.py:615'),
+    (Shape('I3', 'final',
+           lambda v, step, record: _only_the_link_is_down(step) and same(v.numbers['sent'], 0.0)
+           and not step.evidence.cancels and not step.received,
+           'the link was down when the call began, nothing else was in doubt, and nothing at all was sent'),))
+
+
+# ---------------------------------------------------------------------------
+# FN-J, FN-K, FN-L  a working exit is cancelled for the caller and the answer does not say so
+# ---------------------------------------------------------------------------
+
+def _crosses(numbers: Mapping) -> bool:
+    return more(numbers['reducing']) and more(numbers['opening'])
+
+
+def _still_asked_back(verdict, step) -> bool:
+    """Every order the verdict names is still live when the call returns, with the cancel the
+    call sent for it unconfirmed."""
+    named = [step.after.order(order_id) for order_id in verdict.orders]
+    return bool(named) and all(order is not None and order.cancel_requested and not order.done for order in named)
+
+
+FN_J = Finding(
+    'FN-J', 'An exit placed through the approve path does not say which working exits it cancelled.',
+    ('messaging/trader_service_api.py:261-288', 'trading/trading_runtime.py:4045-4069'),
+    (Shape('I5f', 'undisclosed',
+           lambda v, step, record: step.action.kind == 'expressive' and step.report.ok
+           and not step.report.disclosed,
+           'a success through the approve path, whose answer names no cancelled order at all'),))
+
+FN_K = Finding(
+    'FN-K', 'A cancel requested and not confirmed in time is not named in the failure.',
+    ('trading/executioner.py:336', 'trading/executioner.py:341'),
+    (Shape('I5f', 'undisclosed',
+           lambda v, step, record: not step.report.ok and not step.env.cancels_confirm
+           and _still_asked_back(v, step),
+           'a failure, in a world whose broker does not confirm a cancel in time, and every order named is '
+           'still working with its cancel outstanding'),))
+
+FN_L = Finding(
+    'FN-L', 'A direct flip that places both halves loses the record of the exits its reduction cancelled.',
+    ('trading/executioner.py:576', 'messaging/trader_service_api.py:264'),
+    (Shape('I5f', 'undisclosed',
+           lambda v, step, record: step.action.kind == 'simple' and step.report.ok and _crosses(v.numbers)
+           and len(step.report.order_ids) >= 2 and not step.report.disclosed,
+           'a success on the direct path of an order that crosses the position, with both halves placed'),))
+
+
+# ---------------------------------------------------------------------------
+# FN-M  with a turnover cap on, an unvaluable MARKET open blocks every later open
+# ---------------------------------------------------------------------------
+
+def _turnover_cap_on(step) -> bool:
+    limits = dict(scenario(step, 'limits'))
+    return any(limits.get(name, 0) > 0 for name in ('max_daily_open_notional',
+                                                    'max_daily_open_notional_per_strategy'))
+
+
+def _an_unvalued_open_is_working(step, record: Sequence) -> bool:
+    """An order an EARLIER call sent is still working, has traded nothing, and its row in the
+    audit trail says it could not be valued."""
+    unvalued = {row.order_id for earlier in record if earlier.number < step.number
+                for row in earlier.evidence.audit if not row.evaluable}
+    return any(order.order_id in unvalued and not order.done and same(order.filled, 0.0)
+               for order in step.before.orders)
+
+
+FN_M = Finding(
+    'FN-M', 'With a turnover cap on, one MARKET open on an instrument without a live stream is recorded as '
+            'unvaluable and every later open is refused until it fills. Cap off by default.',
+    ('trading/executioner.py:185-198', 'trading/executioner.py:242-258', 'trading/risk_gate.py:396-406'),
+    (Shape('I12', 'unplaced',
+           lambda v, step, record: _turnover_cap_on(step) and _an_unvalued_open_is_working(step, record)
+           and same(v.numbers['sent'], 0.0) and not step.report.ok,
+           'a turnover cap is on, an earlier open the audit trail could not value is still working unfilled, '
+           'and the open was refused with nothing sent'),))
+
+
+# ---------------------------------------------------------------------------
+# FN-T  after a restart on a database with history, opens are refused until the replay retry
+# ---------------------------------------------------------------------------
+
+REPLAY_RETRY_S = 30.0               # production retries the execution replay this long after a connect
+ZMQ_SERVERS = 2                     # ... and a boot returns two ZMQ starts after it (message bus, RPC server)
+
+
+def _inside_the_replay_window(step, record: Sequence) -> bool:
+    """The newest restart before this step was of a process whose ZMQ servers take time to
+    start, on a database that already held executions, and the replay retry has not come yet."""
+    restarts = [earlier for earlier in record if earlier.kind == 'restart' and earlier.number < step.number]
+    if not restarts:
+        return False
+    restart = restarts[-1]
+    zmq_start = scenario(restart, 'zmq_start')
+    return (zmq_start > 0 and any(more(order.filled) for order in restart.before.orders)
+            and step.at - restart.at < REPLAY_RETRY_S - ZMQ_SERVERS * zmq_start)
+
+
+FN_T = Finding(
+    'FN-T', 'After a restart on a database with execution history, if the start-up replay finishes before '
+            'connect() attaches the event store, the tracker comes up replay_required and every open is refused '
+            '"execution journal degraded" until the 30 s replay retry repairs it. The refusal is journaled '
+            'REJECTED.',
+    ('trading/trading_runtime.py:392', 'trading/trading_runtime.py:435-441', 'trading/trading_runtime.py:3055',
+     'trading/trading_runtime.py:3074'),
+    (Shape('I12', 'unplaced',
+           lambda v, step, record: _inside_the_replay_window(step, record) and not _turnover_cap_on(step)
+           and same(v.numbers['sent'], 0.0) and not step.report.ok and not step.received,
+           'an open refused with nothing on the wire (not even a margin preview), before the replay retry that '
+           'follows a restart with slow ZMQ servers on a database with executions'),))
+
+
+# ---------------------------------------------------------------------------
+# The register
+# ---------------------------------------------------------------------------
+
+PINNED = (FN_A, FN_B, FN_C, FN_D, FN_E, FN_F, FN_H, FN_I, FN_J, FN_K, FN_L, FN_M, FN_T)
+
+# The design's findings (FINAL.md section 9), by id.
+DESIGN = ('FN-A', 'FN-B', 'FN-C', 'FN-D', 'FN-E', 'FN-F', 'FN-G', 'FN-H', 'FN-I', 'FN-J', 'FN-K', 'FN-L', 'FN-M',
+          'FN-T')
+
+# Findings of the design that have no predicate here, and what each waits for. A finding
+# is pinned by the component that can RUN its sequence: a predicate nobody has seen match
+# the real verdict is a guess.
+NOT_PINNED_HERE = {
+    'FN-G': 'to-market re-creates a stop leg the operator had cancelled (sdk.py:1469-1477). Its sequence goes '
+            'through the real MMR.to_market on the SDK bridge, which is the bridge component\'s (C09 of the '
+            'design); the predicate is written there, with its positive.',
+}
+
+# Found while building this harness, OUTSIDE the design's catalogue (which has one API
+# client): on record here, with its strict xfail where it was found, and with no predicate,
+# because no scenario of the model has a second client and so nothing has to answer for it.
+# id -> (the finding, where, the test that pins it).
+BEYOND_THE_CATALOGUE = {
+    'FN-U': ('A working order that ANOTHER API client (TWS, a second tool) placed after this process last listed '
+             'all open orders is invisible to reduction coordination, which reads the session\'s own open trades: a '
+             'close goes out in full beside it, and the book can sell more than is held (I2). Rests on a broker '
+             'behaviour nobody has measured here: that IB announces an order only to the client that placed it.',
+             ('trading/trading_runtime.py:1744-1770', 'trading/executioner.py:270-271'),
+             'tests/test_execution_model_judge.py::test_finding_fn_u_a_close_beside_another_clients_working_exit_'
+             'stays_inside_the_position'),
+}
