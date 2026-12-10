@@ -9,6 +9,9 @@ pin what is new with the extraction and what neither of those reaches:
     ``RiskGate.evaluate`` uses as its request to read the event store;
   * that the contracts are LIVE: a decision that disagrees with its
     postcondition raises instead of returning;
+  * the five checks the decision is made of, each on its own: what it returns
+    for each way it can end, the fact it is held to in both directions, and
+    that the decision is the first of them that refuses;
   * ``RiskLimits`` is still the same record after its fields moved to
     ``GateLimits`` (names, order, defaults, repr, equality), and its loader's
     two branches no test executed (``TRADER_CONFIG``, an unreadable YAML).
@@ -28,8 +31,11 @@ import pytest
 from trader.trading import gate_decision as gate_decision_module
 from trader.trading import risk_gate as risk_gate_module
 from trader.trading.gate_decision import (GateInputs, GateLimits, RiskGateResult, TurnoverHistory,
-                                          approval_is_justified, coerce_limit, gate_decision,
-                                          is_forex, record_refuses, turnover_caps)
+                                          approval_is_justified, check_refuses, coerce_limit,
+                                          concentration_check, concentration_holds, daily_loss_check,
+                                          daily_loss_holds, gate_decision, is_forex, open_orders_check,
+                                          open_orders_hold, order_rate_check, order_rate_holds,
+                                          record_refuses, turnover_caps, turnover_check, turnover_holds)
 from trader.trading.risk_gate import RiskLimits
 
 NAN = float('nan')
@@ -326,6 +332,302 @@ def test_only_the_two_fractions_are_capped_at_one():
     for key in ('max_daily_loss', 'max_leverage', 'max_daily_open_notional',
                 'max_daily_open_notional_per_strategy', 'max_open_orders', 'max_signals_per_hour'):
         assert coerce_limit(key, 2) == 2
+
+
+# --------------------------------------------------------------------------
+# The five checks the decision is made of
+# --------------------------------------------------------------------------
+#
+# Each check is a function of its own so that its contract can be searched
+# symbolically within a budget (scripts/crosshair_check.py). These pin what a
+# check returns — ``(record, reason)``, the reason empty exactly when the order
+# is let through — and that ``gate_decision`` is the first refusal among them.
+
+NOTHING = ''
+
+LIMITS = RiskLimits(max_daily_open_notional=5_000.0, max_daily_open_notional_per_strategy=1_500.0)
+DAY = TurnoverHistory('orb_googl', spent=3_000.0, spent_by_source=400.0, unvaluable=0)
+
+
+def test_the_decision_is_these_five_checks_in_this_order():
+    assert [(name, check.__name__) for name, check in gate_decision_module._CHECKS] == [
+        ('max_open_orders', 'open_orders_check'), ('daily_loss', 'daily_loss_check'),
+        ('concentration', 'concentration_check'), ('order_rate', 'order_rate_check'),
+        ('daily_turnover', 'turnover_check')]
+    assert [check for _, check in gate_decision_module._CHECKS] == [
+        open_orders_check, daily_loss_check, concentration_check, order_rate_check, turnover_check]
+    assert [fact.__name__ for fact in FACTS] == [
+        'open_orders_hold', 'daily_loss_holds', 'concentration_holds', 'order_rate_holds', 'turnover_holds']
+
+
+@pytest.mark.parametrize('check, change, expected', [
+    (open_orders_check, {}, ('pass', NOTHING)),
+    (open_orders_check, {'open_order_count': 14}, ('pass', NOTHING)),
+    (open_orders_check, {'open_order_count': 15}, ('fail', 'max open orders exceeded: 15 >= 15')),
+    (open_orders_check, {'open_order_count': 400}, ('fail', 'max open orders exceeded: 400 >= 15')),
+
+    (daily_loss_check, {}, ('pass', NOTHING)),
+    (daily_loss_check, {'daily_pnl': -1_000.0}, ('pass', NOTHING)),
+    (daily_loss_check, {'daily_pnl': -1_000.01}, ('fail', 'daily loss limit exceeded: -1000.01 < -1000.0')),
+    (daily_loss_check, {'daily_pnl_evaluable': False}, (
+        'unevaluable:daily-pnl',
+        'daily PnL could not be read — refusing to open new exposure without the daily-loss check (fail-closed)')),
+    (daily_loss_check, {'daily_pnl': NAN}, (
+        'unevaluable:daily-pnl',
+        'daily PnL could not be read — refusing to open new exposure without the daily-loss check (fail-closed)')),
+
+    (concentration_check, {}, ('pass', NOTHING)),
+    (concentration_check, {'sec_type': 'CASH', 'portfolio_value': NAN}, ('skipped:forex-cash', NOTHING)),
+    (concentration_check, {'position_value': 0.0}, ('skipped:zero-notional', NOTHING)),
+    (concentration_check, {'position_value': -50.0}, ('skipped:zero-notional', NOTHING)),
+    (concentration_check, {'portfolio_value_evaluable': False}, (
+        'unevaluable:portfolio-value',
+        'portfolio value (NetLiquidation) could not be read — refusing to open new exposure without '
+        'the concentration check (fail-closed)')),
+    (concentration_check, {'position_value': float('inf')}, (
+        'unevaluable:position-value',
+        'no price available to value the position — refusing to open new exposure without the '
+        'concentration check (fail-closed)')),
+    (concentration_check, {'portfolio_value': 0.0}, (
+        'fail', 'position concentration too high: position value 1000.00 against portfolio value 0.00')),
+    (concentration_check, {'portfolio_value': -5.0}, (
+        'fail', 'position concentration too high: position value 1000.00 against portfolio value -5.00')),
+    (concentration_check, {'aggregate_position_value': -0.01}, (
+        'unevaluable:aggregate-position', 'aggregate position could not be valued')),
+    (concentration_check, {'aggregate_position_value': NAN}, (
+        'unevaluable:aggregate-position', 'aggregate position could not be valued')),
+    (concentration_check, {'position_value': 100_000.0}, ('pass', NOTHING)),
+    (concentration_check, {'position_value': 100_000.01}, (
+        'fail', 'position concentration too high: 10.00% > 10.00%')),
+    (concentration_check, {'aggregate_position_value': 250_000.0}, (
+        'fail', 'position concentration too high: 25.00% > 10.00%')),
+
+    (order_rate_check, {}, ('pass', NOTHING)),
+    (order_rate_check, {'recent_order_count': 19}, ('pass', NOTHING)),
+    (order_rate_check, {'recent_order_count': 20}, ('fail', 'order rate limit exceeded: 20 >= 20/hour')),
+    (order_rate_check, {'recent_order_count': None}, (
+        'unevaluable:order-history-not-read',
+        "the last hour's order submissions were not read — refusing to open new exposure without the "
+        'order-rate check (fail-closed)')),
+
+    (turnover_check, {'turnover': DAY}, ('pass', NOTHING)),
+    (turnover_check, {'turnover': DAY, 'sec_type': 'cash'}, (NOTHING, NOTHING)),
+    (turnover_check, {'turnover': None}, (
+        'unevaluable:turnover-history-not-read',
+        "today's opening submissions were not read — refusing to open while a turnover cap is active "
+        '(fail-closed)')),
+    (turnover_check, {'turnover': dataclasses.replace(DAY, unvaluable=2)}, (
+        'unevaluable:turnover-history',
+        "2 of today's opening submissions could not be valued by this build, so today's turnover "
+        '(>= $3,000) is only a lower bound — refusing to open while a turnover cap is active '
+        '(fail-closed). This is a live valuation failure, not old history: check that market data is '
+        'flowing for the symbols being traded.')),
+    (turnover_check, {'turnover': dataclasses.replace(DAY, spent_by_source=500.0)}, ('pass', NOTHING)),
+    (turnover_check, {'turnover': dataclasses.replace(DAY, spent_by_source=500.01)}, (
+        'fail', 'daily turnover cap for orb_googl: $500 opened today + $1,000 this order > $1,500')),
+    (turnover_check, {'turnover': dataclasses.replace(DAY, spent=4_000.0)}, ('pass', NOTHING)),
+    (turnover_check, {'turnover': dataclasses.replace(DAY, spent=4_000.01)}, (
+        'fail', 'daily account turnover cap: $4,000 opened today + $1,000 this order > $5,000')),
+    # both caps breached: the owner's is the one named
+    (turnover_check, {'turnover': dataclasses.replace(DAY, spent=9_000.0, spent_by_source=9_000.0)}, (
+        'fail', 'daily turnover cap for orb_googl: $9,000 opened today + $1,000 this order > $1,500')),
+    # an order worth nothing adds nothing, even to a day that is exactly full
+    (turnover_check, {'turnover': dataclasses.replace(DAY, spent=5_000.0), 'position_value': -50.0},
+     ('pass', NOTHING)),
+])
+def test_each_check_returns_its_record_and_says_why_only_when_it_refuses(check, change, expected):
+    outcome = check(LIMITS, _inputs(**change))
+    assert outcome == expected
+    assert type(outcome) is tuple and [type(part) for part in outcome] == [str, str]
+
+
+def test_no_turnover_record_at_all_when_both_caps_are_off():
+    """Nothing is recorded about a feature that is switched off — not even for
+    a day that was never read, or could not be valued."""
+    for turnover in (None, DAY, dataclasses.replace(DAY, unvaluable=3, spent=9e9)):
+        assert turnover_check(RiskLimits(), _inputs(turnover=turnover)) == (NOTHING, NOTHING)
+    negative = RiskLimits(max_daily_open_notional=-1.0, max_daily_open_notional_per_strategy=-0.5)
+    assert turnover_check(negative, _inputs(turnover=None)) == (NOTHING, NOTHING)
+
+
+FACTS = [open_orders_hold, daily_loss_holds, concentration_holds, order_rate_holds, turnover_holds]
+CHECKS = [open_orders_check, daily_loss_check, concentration_check, order_rate_check, turnover_check]
+
+# One input per way a check can end, for the two properties below.
+EVERY_WAY_A_CHECK_CAN_END = [
+    {}, {'open_order_count': 15}, {'daily_pnl': -1_000.01}, {'daily_pnl_evaluable': False},
+    {'daily_pnl': NAN}, {'sec_type': 'CASH'}, {'position_value': 0.0}, {'portfolio_value': NAN},
+    {'portfolio_value_evaluable': False}, {'position_value': NAN}, {'position_value_evaluable': False},
+    {'portfolio_value': -1.0}, {'aggregate_position_value': -1.0}, {'aggregate_position_value': 9e9},
+    {'recent_order_count': None}, {'recent_order_count': 20}, {'turnover': None},
+    {'turnover': dataclasses.replace(DAY, unvaluable=1)},
+    {'turnover': dataclasses.replace(DAY, spent_by_source=1_400.0)},
+    {'turnover': dataclasses.replace(DAY, spent=4_900.0)},
+    {'sec_type': 'CASH', 'turnover': None},
+]
+
+
+@pytest.mark.parametrize('limits', [RiskLimits(), LIMITS], ids=['caps-off', 'capped'])
+@pytest.mark.parametrize('change', EVERY_WAY_A_CHECK_CAN_END, ids=str)
+def test_a_check_refuses_exactly_when_its_fact_does_not_hold(limits, change):
+    """The contract of every check, on one input per way it can end: refused
+    exactly when the fact is false, and a reason exactly when refused."""
+    inputs = _inputs(**{'turnover': DAY, **change})
+    for check, fact in zip(CHECKS, FACTS):
+        record, reason = check(limits, inputs)
+        assert check_refuses(record) is (not fact(limits, inputs)), (check.__name__, record)
+        assert bool(reason) is check_refuses(record), (check.__name__, record, reason)
+
+
+@pytest.mark.parametrize('limits', [RiskLimits(), LIMITS], ids=['caps-off', 'capped'])
+@pytest.mark.parametrize('change', EVERY_WAY_A_CHECK_CAN_END, ids=str)
+def test_the_decision_is_the_first_check_that_refuses(limits, change):
+    """The record holds every check up to and including the first refusal and
+    nothing after it; the reason is that check's; an approval is all five
+    facts, and carries a turnover entry only when a cap applied."""
+    inputs = _inputs(**{'turnover': DAY, **change})
+    result = gate_decision(limits, inputs)
+    expected, refusal = {}, NOTHING
+    for name, check in gate_decision_module._CHECKS:
+        record, reason = check(limits, inputs)
+        if record:
+            expected[name] = record
+        if reason:
+            refusal = reason
+            break
+    assert result == RiskGateResult(approved=not refusal, reason=refusal, checks=expected)
+    assert list(result.checks) == list(expected)
+    assert result.approved is all(fact(limits, inputs) for fact in FACTS)
+    assert result.approved is approval_is_justified(limits, inputs)
+
+
+@pytest.mark.parametrize('record, refuses', [
+    ('pass', False), ('', False), ('skipped:forex-cash', False), ('skipped:zero-notional', False),
+    ('fail', True), ('unevaluable:daily-pnl', True), ('unevaluable:', True),
+    ('failed', False), ('FAIL', False), ('unevaluable', False), ('skipped:fail', False), (None, False),
+])
+def test_one_checks_record_refuses_on_fail_or_unevaluable_and_on_nothing_else(record, refuses):
+    assert check_refuses(record) is refuses
+    assert record_refuses({'a': 'pass', 'b': record}) is refuses
+
+
+@pytest.mark.parametrize('fact, change, holds', [
+    (open_orders_hold, {'open_order_count': 14}, True),
+    (open_orders_hold, {'open_order_count': 15}, False),
+    (daily_loss_holds, {'daily_pnl': -1_000.0}, True),
+    (daily_loss_holds, {'daily_pnl': -1_000.01}, False),
+    (daily_loss_holds, {'daily_pnl': float('inf')}, False),
+    (daily_loss_holds, {'daily_pnl_evaluable': False}, False),
+    (concentration_holds, {'sec_type': 'CASH', 'portfolio_value_evaluable': False}, True),
+    (concentration_holds, {'position_value': 100_000.0}, True),
+    (concentration_holds, {'position_value': 100_000.01}, False),
+    (concentration_holds, {'position_value': 0.0, 'portfolio_value': -1.0}, True),
+    (concentration_holds, {'portfolio_value': 0.0}, False),
+    (concentration_holds, {'aggregate_position_value': 100_000.0}, True),
+    (concentration_holds, {'aggregate_position_value': -0.01}, False),
+    (concentration_holds, {'aggregate_position_value': float('inf')}, False),
+    (order_rate_holds, {'recent_order_count': 19}, True),
+    (order_rate_holds, {'recent_order_count': 20}, False),
+    (order_rate_holds, {'recent_order_count': None}, False),
+])
+def test_each_fact_alone_at_its_boundary_under_the_default_limits(fact, change, holds):
+    assert fact(RiskLimits(), _inputs(**change)) is holds
+
+
+NAN_CAP = RiskLimits(max_daily_open_notional=NAN)
+NAN_EVERYWHERE = RiskLimits(max_position_size_pct=NAN, max_daily_loss=NAN, max_open_orders=NAN,
+                            max_signals_per_hour=NAN, max_daily_open_notional=NAN,
+                            max_daily_open_notional_per_strategy=NAN)
+
+
+@pytest.mark.parametrize('limits', [NAN_CAP, NAN_EVERYWHERE,
+                                    RiskLimits(max_daily_open_notional=-1.0,
+                                               max_daily_open_notional_per_strategy=NAN)],
+                         ids=['nan-account-cap', 'nan-everywhere', 'nan-beside-negative'])
+@pytest.mark.parametrize('turnover, sec_type, holds', [
+    (None, 'STK', False),                                         # the day is asked for: the cap is ON
+    (dataclasses.replace(DAY, unvaluable=1), 'STK', False),
+    (dataclasses.replace(DAY, spent=9e12, spent_by_source=9e12), 'STK', True),   # and binds nothing
+    (None, 'CASH', True),
+])
+def test_under_a_cap_that_is_not_a_number_the_fact_says_what_the_decision_does(
+        limits, turnover, sec_type, holds):
+    """``coerce_limit`` refuses NaN; a RiskLimits assigned in code can hold it.
+    "The caps are off" is ``both <= 0``, which NaN is not: the cap is on, the
+    day must have been read and valued, and nothing ever exceeds it. The fact
+    and the check agree on that — it is the same statement — so the contract
+    holds for every limit the gate can be handed, not only the ones it should
+    be."""
+    inputs = _inputs(turnover=turnover, sec_type=sec_type)
+    assert turnover_holds(limits, inputs) is holds
+    record, reason = turnover_check(limits, inputs)
+    assert check_refuses(record) is (not holds) and bool(reason) is (not holds)
+    assert gate_decision(limits, inputs).approved is holds
+    assert approval_is_justified(limits, inputs) is holds
+
+
+@pytest.mark.parametrize('check, fact, message', [
+    (open_orders_check, 'open_orders_hold',
+     'the open-order check must refuse exactly when the cap is reached'),
+    (daily_loss_check, 'daily_loss_holds',
+     'the daily-loss check must refuse exactly when the loss is past the limit or the daily PnL was not read'),
+    (concentration_check, 'concentration_holds',
+     'the concentration check must refuse exactly when the cap is breached or a figure was not read'),
+    (order_rate_check, 'order_rate_holds',
+     'the order-rate check must refuse exactly when the limit is reached or the count was not read'),
+    (turnover_check, 'turnover_holds',
+     'the turnover check must refuse exactly when a cap is breached or the day was not read or not valued'),
+])
+def test_a_check_that_disagrees_with_its_fact_is_raised_not_returned(monkeypatch, check, fact, message):
+    """Each check's contract is live, in BOTH directions: a check that lets
+    through what its fact forbids raises, and so does one that refuses what
+    its fact allows. Nothing is returned either way — not from the check, and
+    not from the decision that called it."""
+    inputs = _inputs(turnover=DAY)
+    assert check(LIMITS, inputs)[1] == NOTHING                    # as written: lets the order through
+    monkeypatch.setattr(gate_decision_module, fact, lambda limits, inputs: False)
+    with pytest.raises(deal.PostContractError) as violated:
+        check(LIMITS, inputs)
+    assert message in str(violated.value)
+    with pytest.raises(deal.PostContractError):
+        gate_decision(LIMITS, inputs)
+
+    monkeypatch.setattr(gate_decision_module, fact, lambda limits, inputs: True)
+    refused = {open_orders_check: {'open_order_count': 99}, daily_loss_check: {'daily_pnl': NAN},
+               concentration_check: {'portfolio_value': NAN}, order_rate_check: {'recent_order_count': None},
+               turnover_check: {'turnover': None}}[check]
+    with pytest.raises(deal.PostContractError) as violated:
+        check(LIMITS, _inputs(**{'turnover': DAY, **refused}))
+    assert message in str(violated.value)
+
+
+def test_a_refusal_without_a_reason_or_a_reason_without_a_refusal_is_raised_not_returned(monkeypatch):
+    """The second contract of every check: ``gate_decision`` stops on the
+    reason, so a refusing record that came with none would be walked past."""
+    monkeypatch.setattr(gate_decision_module, 'check_refuses', lambda record: True)
+    monkeypatch.setattr(gate_decision_module, 'open_orders_hold', lambda limits, inputs: False)
+    with pytest.raises(deal.PostContractError) as violated:
+        open_orders_check(LIMITS, _inputs())
+    assert 'a check that refuses must say why, and one that does not must give no reason' in str(violated.value)
+
+
+def test_a_check_walked_past_without_a_reason_cannot_become_an_approval(monkeypatch):
+    """... and if a check ever did return a refusing record with no reason, the
+    decision's own contract still stands: the verdict must agree with its
+    record."""
+    monkeypatch.setattr(gate_decision_module, '_CHECKS', (
+        ('max_open_orders', lambda limits, inputs: ('fail', '')),))
+    with pytest.raises(deal.PostContractError) as violated:
+        gate_decision(RiskLimits(), _inputs())
+    assert 'a verdict and its record must agree' in str(violated.value)
+    monkeypatch.setattr(gate_decision_module, '_CHECKS', (
+        ('max_open_orders', lambda limits, inputs: ('pass', 'said something')),))
+    with pytest.raises(deal.PostContractError) as violated:
+        gate_decision(RiskLimits(), _inputs())
+    assert 'a verdict and its record must agree' in str(violated.value)
+    monkeypatch.setattr(gate_decision_module, '_CHECKS', ())
+    with pytest.raises(deal.PostContractError):
+        gate_decision(RiskLimits(), _inputs())              # no check at all is not an approval
 
 
 # --------------------------------------------------------------------------
