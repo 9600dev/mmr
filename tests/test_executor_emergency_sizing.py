@@ -560,3 +560,52 @@ def test_a_contract_never_changes_what_a_call_does():
             assert result_of(function, arguments) == result_of(bare, arguments), (function.__name__, arguments)
             count += 1
         assert count >= 19
+
+
+@pytest.mark.parametrize('evidence', [dict(proposal_id=101), dict(order_ids=[777])],
+                         ids=['it-recorded-a-proposal', 'it-recorded-an-order-id'])
+def test_a_waiting_close_that_got_as_far_as_a_proposal_or_an_order_holds_the_emergency_back(
+        tmp_path, monkeypatch, evidence):
+    """The other side of the deferred close above. A WAITING close is provably
+    unsent only while it has NO proposal and NO order id. Once it records
+    either, something may be at the broker that nobody has reconciled: the
+    emergency exit stays pending rather than selling beside it.
+
+    (Found by mutating the hand-off: ignoring either clause passed every test.)"""
+    import sys
+
+    sdk = SnapshotSDK()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    open_owned(executor)
+    sdk.accepted.append(dict(orderId=555, orderRef='proposal', conId=CONID, status='Submitted', action='SELL',
+                             orderType='STP', totalQuantity=100.0, filled=0.0, clientIntentId='proposal:12'))
+    approve = sdk.approve
+
+    def deferring(pid, **kwargs):
+        if sdk.propose_calls[-1]['action'] != 'SELL':
+            return approve(pid)
+        sdk.approve_calls.append(pid)
+        return FakeResult(ok=False, error=DEFERRED)
+
+    monkeypatch.setattr(sdk, 'approve', deferring)
+    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+    close, = executor.intents.all(kind='CLOSE')
+    executor.intents.update(close, **evidence)
+    close = executor.intents.get(close['intent_id'])
+    assert close['status'] == 'WAITING'
+    assert bool(close['payload'].get('proposal_id')) != bool(close['payload'].get('order_ids')), 'exactly one of them'
+    calls = _endpoint(sdk)
+    faults = []
+    monkeypatch.setattr('trader.strategy.auto_executor.logging.exception',
+                        lambda message, *args, **kwargs: faults.append(sys.exc_info()[1]))
+
+    executor._remember_emergency_exit(OWNER, CONID, TS + pd.Timedelta(minutes=2),
+                                      'time exit (local state unavailable)',
+                                      entry_bar_ts=TS, capture_explicit=False)
+    executor._snapshot_cache = None
+    executor._retry_emergency_exits()
+
+    assert calls == [], 'nothing is sold while that close is unaccounted for'
+    assert [(type(fault), str(fault)) for fault in faults] == [
+        (AutoExecutionError, 'unresolved broker execution; emergency exit remains pending')]
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140

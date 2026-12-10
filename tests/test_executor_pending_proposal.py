@@ -615,3 +615,59 @@ def test_TODAY_a_nan_creation_time_reads_as_an_earlier_process():
     process. No writer produces a NaN creation time today."""
     assert predates_process(1000.0, float('nan')) is True
     assert predates_process(float('nan'), 999.0) is True
+
+
+# ---------------------------------------------------------------------------
+# Found by mutating the lines that hand the ladder its facts (2026-12-10)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('older', ['REJECTED', 'EXPIRED', 'PENDING'])
+def test_among_several_proposals_the_one_that_reached_approval_is_judged_not_the_oldest(
+        tmp_path, monkeypatch, older):
+    """The lookup finds two proposals carrying the intent's id: an older one
+    that never reached approval and a later one that did. The later one is the
+    intent's - approval WAS reached, so only the trader can prove nothing was
+    sent. Judging the oldest instead retires the opening as "never approved"
+    while an order may be working: with `approval_reached(row[1])` replaced by
+    a constant, every test passed."""
+    executor, sdk, store, path, stuck = _stuck_opening(tmp_path, monkeypatch, died_in='approve')
+    first = stuck['payload']['proposal_id']
+    original = store.get(first)
+    second = store.add(TradeProposal(symbol=original.symbol, action=original.action, quantity=original.quantity,
+                                     source=original.source, metadata=dict(original.metadata)))
+    assert second > first and store.get(second).metadata['client_intent_id'] == stuck['intent_id']
+    _move_proposal(store, first, older)
+    _move_proposal(store, second, 'APPROVED')
+    executor.intents.update(stuck, proposal_id=None)          # the crash pre-empted the id write
+    _trader_says(sdk, monkeypatch, 'no')
+
+    restarted = _later_process(path, sdk, stuck)
+    restarted.manage_positions()
+    restarted.manage_positions()
+
+    intent = restarted.intents.get(stuck['intent_id'])
+    assert intent['status'] == STILL_RESERVED and 'never_submitted' not in intent['payload']
+    assert intent['payload']['proposal_id'] == second, 'the proposal that reached approval is adopted'
+    assert store.get(first).status == older and store.get(second).status == 'APPROVED'
+    assert sdk.approve_calls == [] and sdk.broker == {}
+
+    # ...and with the trader's proof it is that proposal the proof is about.
+    sdk.retry_safe = True
+    restarted._snapshot_cache = None
+    restarted.manage_positions()
+    intent = restarted.intents.get(stuck['intent_id'])
+    assert intent['status'] == RESOLVED and f'#{second}' in intent['payload']['never_submitted_proof']
+
+
+def test_an_executor_that_does_not_know_when_it_started_judges_nothing(tmp_path, monkeypatch):
+    """No start time, no way to tell an intent of an earlier process from one
+    still in flight: the reservation is kept, and asking is not an error."""
+    executor, sdk, store, path, stuck = _stuck_opening(tmp_path, monkeypatch, died_in='propose')
+    restarted = _later_process(path, sdk, stuck)
+    del restarted._started_at
+    assert not hasattr(restarted, '_started_at')
+
+    restarted._resolve_unsubmitted_open(restarted.intents.get(stuck['intent_id']))
+
+    intent = restarted.intents.get(stuck['intent_id'])
+    assert intent['status'] == STILL_RESERVED and 'never_submitted' not in intent['payload']
