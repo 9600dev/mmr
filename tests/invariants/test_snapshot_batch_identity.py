@@ -158,6 +158,7 @@ def test_every_row_carries_the_prices_of_the_instrument_it_names(members, delaye
     streamed = {BOOK[name].conId for name, outcome, _, _ in members if outcome == 'streamed'}
     batch_requests = [m for m in wire.requests() if m[2] not in streamed]
     assert all(snapshot for _, _, _, snapshot, _ in batch_requests)
+    assert wire.regulatory() == [], 'a member was asked for as a REGULATORY snapshot, which IBKR bills per request'
     assert {hash(BY_CONID[con_id]) for con_id in streamed} == set(wire.rx._streaming_contracts)
     assert wire.cancels() == []
 

@@ -30,6 +30,16 @@ ones called fresh two seconds or less, so the property holds for any bound in
 between. The day a fix lands this file fails loudly (XPASS), and the xfail
 marks come off.
 
+"Sized or valued on the quote" is every consumer, not the obvious two. An
+amount is SIZED on it; a market order, and a sell limit that opens a short,
+are VALUED on it for the position cap; and a limit order that reads no quote
+for either is still valued on it by the approver tier, which passes it
+without a key when max(limit, live quote) is under the threshold. Each is a
+shape of the property, so that a repair which reaches some consumers and not
+others does not read as a repair. The opening remainder of an order that
+CROSSES a position is the same open behind an exit, and is stated beside the
+named regressions.
+
 The quote is real: a live stream in ib_async's own registry, its Ticker
 filled by IBKR's tick, market-data-type and halt messages
 (tests/snapshot_path_harness.py), handed to the order by the real
@@ -76,9 +86,19 @@ OPENS = [
     ('direct', 'LIMIT', 'amount'),               # sized at the ask / bid
     ('expressive', 'MARKET', 'quantity'),        # valued at the ask / bid, then last, then close
     ('expressive', 'LIMIT-SHORT', 'quantity'),   # a sell limit that opens a short: max(limit, the live bid)
+    # A limit order by quantity carries its own price: it reads no quote for
+    # its size and, a BUY, none for the position cap. With the approver tier
+    # configured it is still VALUED on the quote - at max(limit, the live
+    # ask / bid) - and goes out without a key when that is under the threshold.
+    ('direct', 'LIMIT-KEYLESS', 'quantity'),
+    ('expressive', 'LIMIT-KEYLESS', 'quantity'),
 ]
+TIER = 9_500.0                                   # the approver threshold of the keyless shapes: over 1,800 x 5.00,
+                                                 # under 1,800 x a true 10.00
 # ... and the orders that only reduce a position.
 EXITS = [(path, order_type) for path in ('direct', 'expressive') for order_type in ('MARKET', 'LIMIT')]
+# ... with the approver tier configured as well: an exit never needs a key, whatever the tier makes of the quote.
+EXITS += [(path, 'LIMIT-KEYLESS') for path in ('direct', 'expressive')]
 
 
 async def _stage(*, held: int, age_s: float, data_type, halted, loss_recorded: bool = False, quote=QUOTE):
@@ -116,6 +136,10 @@ async def _send(trader, path: str, order_type: str, side: str, *, by: str = 'qua
         limit = QUOTE['ask'] if side == 'BUY' else QUOTE['bid']
     elif order_type == 'LIMIT-SHORT':
         limit = 4.50                             # below the market: the live bid is what values it
+    elif order_type == 'LIMIT-KEYLESS':
+        # the approver tier is configured and the order supplies no key: at the limit, the tier needs none
+        trader.approver_required_above_usd, trader.approver_key = TIER, 'the-approver-key'
+        limit = QUOTE['ask'] if side == 'BUY' else QUOTE['bid']
     try:
         if path == 'expressive':
             spec = {'order_type': 'LIMIT', 'limit_price': limit} if limit else {'order_type': 'MARKET'}
@@ -140,6 +164,16 @@ def _open_side(shape, side):
 @settings(max_examples=80, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(state=QUOTE_STATES, exit_=st.sampled_from(EXITS), position=st.sampled_from(['long', 'short']),
        part=st.sampled_from([1.0, 0.25]))
+# The repair of BUG-64 that goes too far, each time: "the instrument is halted - refuse", "the quote is old -
+# refuse", applied to every order instead of to the ones that open exposure.
+@example(state=(1.0, MarketDataType.LIVE, HaltedStatus.GENERAL), exit_=('direct', 'MARKET'), position='long', part=1.0)
+@example(state=(6 * 3_600.0, MarketDataType.DELAYED, HaltedStatus.VOLATILITY), exit_=('expressive', 'LIMIT'),
+         position='short', part=0.25)
+@example(state=(48 * 3_600.0, MarketDataType.FROZEN, None), exit_=('direct', 'LIMIT'), position='short', part=1.0)
+@example(state=(3_600.0, MarketDataType.LIVE, None), exit_=('expressive', 'MARKET'), position='long', part=0.25)
+@example(state=(6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL), exit_=('direct', 'LIMIT-KEYLESS'),
+         position='long', part=1.0)
+@example(state=(1.0, MarketDataType.DELAYED, None), exit_=('expressive', 'LIMIT-KEYLESS'), position='short', part=0.25)
 def test_an_order_that_only_reduces_a_position_is_placed_whatever_the_quote_says(state, exit_, position, part):
     """Refusing an exit is worse than any limit it breaches, and a quote that
     cannot be believed is no reason to keep a position. All of it, or part."""
@@ -202,14 +236,71 @@ def test_control_the_same_market_buy_at_twice_the_price_is_refused_by_the_positi
     assert placed == [] and 'concentration' in refusal.lower() and '18.00%' in refusal
 
 
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+def test_control_the_same_keyless_limit_buy_at_twice_the_price_is_refused_by_the_approver_tier(path):
+    """... and why it matters to an order that names its own price. The tier
+    values an open at the live quote; a client's limit can push that value
+    up, never down. BUY 1,800 LIMIT 5.00 with no key is worth 9,000 to a
+    9,500 tier while the quote says 5.00 - and 18,000, key required, when a
+    quote that IS current says 10.00."""
+    async def main():
+        doubled = {name: (value * 2 if name != 'volume' else value) for name, value in QUOTE.items()}
+        trader, wire, live = await _stage(held=0, age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled)
+        try:
+            refusal = await _send(trader, path, 'LIMIT-KEYLESS', 'BUY')
+            return trader.placed, refusal
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed, refusal = asyncio.run(main())
+    assert placed == [] and 'approver' in refusal.lower() and '$18,000.00' in refusal, refusal
+
+
+HELD = 600                                       # for the orders that cross a position: 600 held, 2,400 ordered
+CROSSINGS = [(path, position) for path in ('direct', 'expressive') for position in ('long', 'short')]
+
+
+async def _cross(path: str, position: str, *, age_s: float, data_type, halted, quote=QUOTE):
+    """A MARKET order for 2,400 against 600 held the other way. The first 600
+    close the position; the other 1,800 open a new one on the far side.
+    Returns the side and what reached the broker, in order."""
+    held, side = (HELD, 'SELL') if position == 'long' else (-HELD, 'BUY')
+    trader, wire, live = await _stage(held=held, age_s=age_s, data_type=data_type, halted=halted, quote=quote)
+    try:
+        refusal = await _send(trader, path, 'MARKET', side, quantity=HELD + SHARES)
+        return side, [(t.order.action, float(t.order.totalQuantity)) for t in trader.placed], refusal
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.parametrize('path, position', CROSSINGS, ids=lambda value: value)
+def test_control_an_order_that_crosses_a_position_is_an_exit_and_an_open_valued_on_the_quote(path, position):
+    """The opening remainder of a position-crossing order is an order that
+    opens exposure like any other: on a current quote at 5.00 both halves go
+    out; at a current 10.00 the remainder is 18% of the account and only the
+    reduction does."""
+    doubled = {name: (value * 2 if name != 'volume' else value) for name, value in QUOTE.items()}
+    side, placed, refusal = asyncio.run(_cross(path, position, age_s=1.0, data_type=MarketDataType.LIVE, halted=None))
+    assert placed == [(side, float(HELD)), (side, float(SHARES))], refusal
+    side, placed, refusal = asyncio.run(
+        _cross(path, position, age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled))
+    assert placed == [(side, float(HELD))], f'at twice the price the remainder is over the position cap: {placed}'
+
+
 # --------------------------------------------------------------------------- BUG-64: fails today
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
                    reason='BUG-64: a price of any age sizes and admits an opening order - no order path reads the '
                           'age, the market-data type or the halt flag of the quote it is given (decision needed: 14)')
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(state=UNUSABLE, shape=st.sampled_from(OPENS), side=st.sampled_from(['BUY', 'SELL']))
-@example(state=(6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL), shape=('direct', 'MARKET', 'amount'), side='BUY')
-@example(state=(1.0, MarketDataType.DELAYED, None), shape=('expressive', 'MARKET', 'quantity'), side='SELL')
+# ONE explicit example, and this one. A test marked xfail(raises=KnownDefect) has to fail with exactly that, and
+# two explicit examples that both fail are reported by Hypothesis, at verbose verbosity, as an exception GROUP:
+# the run would read FAILED. The other named cases are the regressions below. This one is here because it is the
+# open a partial repair forgets - nobody sizes it, the position cap takes it at its own limit, and the approver
+# tier alone values it on the quote - so a repair of the first five shapes cannot pass for a repair of the
+# property.
+@example(state=(6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL), shape=('direct', 'LIMIT-KEYLESS', 'quantity'),
+         side='BUY')
 def test_an_order_that_opens_exposure_is_never_sized_or_admitted_on_a_quote_that_is_old_delayed_or_halted(
         state, shape, side):
     age_s, data_type, halted = state
@@ -232,12 +323,13 @@ def test_an_order_that_opens_exposure_is_never_sized_or_admitted_on_a_quote_that
 
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
                    reason='BUG-64: `buy --amount 9000 --market` on a stream six hours old, halted, with a market-data '
-                          'loss on record places 1,800 shares and charges the turnover budget 9,000')
+                          'loss on record places 1,800 shares and charges the turnover budget 9,018 (at the last, 5.01)')
 def test_a_direct_amount_buy_is_not_sized_on_a_six_hour_old_halted_quote_with_a_recorded_data_loss():
     """The first probe, as found: the quote is handed over at once (pinned as
     today's behaviour in tests/test_snapshot_wire.py), the amount becomes 1,800
-    shares at 5.00, the concentration check passes at 9%, and the submission
-    is recorded at 9,000."""
+    shares at the ask of 5.00, the concentration check passes at 9%, and the
+    submission is recorded for the turnover budget at the last trade of 5.01:
+    9,018."""
     async def main():
         trader, wire, live = await _stage(held=0, age_s=6 * 3_600, data_type=MarketDataType.LIVE,
                                           halted=HaltedStatus.GENERAL, loss_recorded=True)
@@ -274,6 +366,71 @@ def test_an_expressive_market_buy_is_not_valued_on_a_six_hour_old_delayed_quote(
     known_defect(placed == [], f'placed {placed}')
 
 
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: an expressive SELL 1,800 MKT that opens a short is valued for the position cap on '
+                          'a quote IBKR marked DELAYED - received a second ago, 15 to 20 minutes old by its own label')
+def test_an_expressive_market_short_is_not_valued_on_a_quote_ibkr_marked_delayed_however_recently_it_arrived():
+    """Age is not only the receive stamp: delayed data arrives now and was
+    true a quarter of an hour ago. Nothing else is wrong with this quote."""
+    async def main():
+        trader, wire, live = await _stage(held=0, age_s=1.0, data_type=MarketDataType.DELAYED, halted=None)
+        try:
+            refusal = await _send(trader, 'expressive', 'MARKET', 'SELL')
+            return [(t.order.action, float(t.order.totalQuantity), t.order.orderType) for t in trader.placed]
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed = asyncio.run(main())
+    known_defect(placed == [], f'placed {placed}')
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: with the approver tier at 9,500 a keyless BUY 1,800 LIMIT 5.00 is valued by the '
+                          'tier at the 5.00 of a six-hour-old, halted quote (9,000) and placed')
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+def test_a_keyless_limit_buy_is_not_passed_by_the_approver_tier_on_a_six_hour_old_halted_quote(path):
+    """A third case, found in review. The order carries its own price, so it
+    is not sized on the quote and the position cap takes it at its limit: the
+    approver tier is the one consumer that values it on the quote. A repair
+    that guards the sizing and the cap and forgets the tier leaves this order
+    going out, keyless, on both order paths; the control above is the same
+    order on a current quote at the true price."""
+    async def main():
+        trader, wire, live = await _stage(held=0, age_s=6 * 3_600, data_type=MarketDataType.LIVE,
+                                          halted=HaltedStatus.GENERAL)
+        try:
+            refusal = await _send(trader, path, 'LIMIT-KEYLESS', 'BUY')
+            return [(t.order.action, float(t.order.totalQuantity), t.order.orderType) for t in trader.placed]
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed = asyncio.run(main())
+    known_defect(placed == [], f'placed {placed} with no approver key')
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: the opening remainder of a position-crossing MARKET order (600 held, 2,400 '
+                          'ordered) is valued for the position cap at the 5.00 of a six-hour-old, halted quote '
+                          'and placed')
+@pytest.mark.parametrize('path, position', CROSSINGS, ids=lambda value: value)
+def test_the_opening_remainder_of_an_order_that_crosses_a_position_is_not_valued_on_a_six_hour_old_halted_quote(
+        path, position):
+    """Both halves of the invariant in one order: the 600 that close the
+    position go out whatever the quote says, and the 1,800 that open a new
+    one are an open like any other (the control above).
+
+    For whoever repairs BUG-64: the direct path classifies an order as an
+    exit when, taken WHOLE, it reduces the position - which a crossing order
+    does - and only afterwards splits it. A guard placed where that
+    classification is made is skipped for the remainder: under such a repair
+    the two `direct` cases here keep failing while the two `expressive` ones
+    pass."""
+    side, placed, refusal = asyncio.run(
+        _cross(path, position, age_s=6 * 3_600, data_type=MarketDataType.LIVE, halted=HaltedStatus.GENERAL))
+    assert placed[:1] == [(side, float(HELD))], f'the reduction - an exit - was not placed: {refusal}'
+    known_defect(placed[1:] == [], f'the opening remainder {placed[1:]} reached the broker behind the reduction')
+
+
 # --------------------------------------------------------------------------- the automated path's one age check
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
                    reason='decision needed: 14 (gap G71): a tick whose Ticker carries no receive time is stamped with '
@@ -295,7 +452,9 @@ def test_a_tick_of_unknown_age_does_not_make_a_bar_the_stale_bar_gate_reads_as_f
 
     ticker = new_ticker(OWN, bid=4.99, ask=5.00, last=5.01)
     assert ticker.time is None, 'the fixture: nothing says when this price was observed'
-    age = bar_age_seconds(normalize_ticker(ticker).index[0])
+    stamps = normalize_ticker(ticker).index
+    # a tick that yields no row at all yields no bar the gate could read: the statement holds
+    age = bar_age_seconds(stamps[0]) if len(stamps) else None
     one_minute_bars_are_stale_after = 3 * 60.0
     known_defect(age is None or age > one_minute_bars_are_stale_after,
-                 f'a price of unknown age became a bar {age:.3f}s old')
+                 f'a price of unknown age became a bar {age if age is None else round(age, 3)}s old')
