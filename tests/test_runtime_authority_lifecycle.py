@@ -20,7 +20,8 @@ temporary files and a temporary DuckDB. No broker, no socket, no child process.
 
 Two regressions are pinned as ``xfail(strict)`` and name their defect: BUG-14 (a
 disable whose persistence write fails is reported as done and undone by a
-restart) and BUG-15 (one malformed entry stops every later entry, including a
+restart - or, with no restart at all, by the next edit of the entry or of the
+source) and BUG-15 (one malformed entry stops every later entry, including a
 disarm; an emptied file is a silent no-op). BUG-15 is about an entry that RAISES
 out of the loader. An entry that fails inside it is recorded and the pass goes
 on; that the entries behind such an entry are applied is pinned here as working
@@ -457,6 +458,35 @@ class TestEnableAndDisableSurviveARestart:
         reopened = restarted._opening_authorized('review', again.ctx.deployment_generation)
         assert not answer.is_success() or not reopened, (
             f'the RPC answered {answer} and after a restart the strategy is {again.state.name}, '
+            f'authorized to open: {reopened}')
+
+    @pytest.mark.xfail(strict=True, reason=(
+        'BUG-14: the same lost write needs no restart to be undone - the store still says ENABLED, so '
+        'the next edit of the entry or of the source reloads the strategy RUNNING and authorized to open'))
+    @pytest.mark.parametrize('edit', ['a parameter edit', 'a source edit'])
+    def test_a_disable_that_could_not_be_stored_is_not_undone_by_the_next_edit(self, service, monkeypatch, edit):
+        """Either the operator is told the disable did not stick, or it sticks -
+        through a reload in the same process as well as through a restart. (With
+        a working store it does: test_a_disable_is_not_undone_by_a_reload.)"""
+        runtime, strategy, generation = _armed(service)
+        stored = DuckDBConnection.execute_atomic
+
+        def locked(self, fn, *args, **kwargs):
+            raise OSError('database is locked')
+        monkeypatch.setattr(DuckDBConnection, 'execute_atomic', locked)
+        answer = asyncio.run(StrategyServiceApi(runtime).disable_strategy('review'))
+        monkeypatch.setattr(DuckDBConnection, 'execute_atomic', stored)
+
+        if edit == 'a parameter edit':
+            service.write([service.entry(params={'THRESHOLD': 9})])
+        else:
+            service.module.write_text(_SOURCE + '\n# edited\n')
+        runtime._reconcile_sync()
+
+        current = runtime.get_strategy('review')
+        reopened = runtime._opening_authorized('review', current.ctx.deployment_generation)
+        assert not answer.is_success() or not reopened, (
+            f'the RPC answered {answer} and after {edit} the strategy is {current.state.name}, '
             f'authorized to open: {reopened}')
 
     def test_control_the_same_disable_with_a_working_store_is_reported_and_sticks(self, service):
