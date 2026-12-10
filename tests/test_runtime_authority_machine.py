@@ -27,6 +27,21 @@ and the second.
 Deliberately NOT generated, because each is a known defect pinned elsewhere as
 ``xfail(strict)``: an entry without module / class_name and an emptied file
 (BUG-15), and a failing persistence write (BUG-14).
+
+What the machine reaches. "For ALL sequences" is the property it states; thirty
+examples of thirty steps are a sample of them, drawn with a weight on signals
+in flight, and a green run is evidence about that sample only. Two wrong
+loaders were found that the machine notices in some of its runs and not in
+others, when each run starts from an empty example database: a reload that
+starts a strategy nobody enabled (9 runs of 18, over two measurements), and a
+pass over the file that stops at an entry whose load failed (11 runs of 15).
+Both need a particular pair of steps - an edit of a deployment that was never
+enabled; a failing entry standing in the file ahead of an entry that changes -
+and neither is about a signal in flight. They are pinned as examples, certain
+in every run: for every kind of edit and every way a load can fail in
+tests/test_runtime_authority_lifecycle.py, and end to end in
+``TestTwoSequencesTheMachineDoesNotReliablyReach`` below. A fault that only
+this machine notices should be given its own example in the same way.
 """
 import os
 import shutil
@@ -445,6 +460,67 @@ class TestABuyAndTheGenerationItWasComputedUnder:
         first.on_fatal(CallbackFailure(None, None, first.generation, 'CallbackWorkerError', 'old process exited'))
         assert strategy.state == StrategyState.RUNNING
         assert stack.authorized('alpha', stack.current_generation('alpha'))
+
+
+class TestTwoSequencesTheMachineDoesNotReliablyReach:
+    """Each of these is a wrong loader the machine below notices in some runs
+    and not in others (see "What the machine reaches" in the module docstring).
+    Here they are certain. tests/test_runtime_authority_lifecycle.py holds the
+    same two facts for every way a load can fail and every kind of edit; these
+    are their end: what reaches the strategy's code, and what reaches the broker."""
+
+    @pytest.mark.parametrize('edit', ['a parameter edit', 'a source edit'])
+    def test_an_edit_of_a_strategy_nobody_enabled_computes_nothing_and_opens_nothing(self, stack, edit):
+        """Deployed and armed, never enabled. A reload that started what it
+        loads would hand its code every bar and let its BUYs through."""
+        stack.entries['alpha'] = stack.entry('alpha')
+        stack.apply()
+        deployed = stack.runtime.get_strategy('alpha')
+        assert deployed.state == StrategyState.INSTALLED and deployed.ctx.auto_execute is True
+
+        if edit == 'a parameter edit':
+            stack.entries['alpha'] = stack.entry('alpha', threshold=6)
+            stack.apply()
+        else:
+            stack.modules['alpha'].write_text(_SOURCE + '\n# edited\n')
+            stack.runtime._reconcile_sync()
+
+        current = stack.runtime.get_strategy('alpha')
+        generation = stack.current_generation('alpha')
+        assert current is not deployed, 'the entry or the source did change'
+        assert current.state == StrategyState.INSTALLED and not stack.authorized('alpha', generation)
+        for conid in sorted(LISTINGS) * 2:
+            stack.bar(conid)
+        assert stack.in_flight() == [], 'a bar was handed to the code of a strategy nobody started'
+
+        # And were a result to come back for it all the same, under its own generation:
+        _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=1, seconds=70)
+        stack.runtime._callback_result(current, CallbackResult(
+            2222, BASE + pd.Timedelta(minutes=1), generation,
+            Signal('x', Action.BUY, 0.6, 0.4, conid=ELSEWHERE, quantity=10)))
+        stack.run_executor()
+        assert stack.sdk.propose_calls == [] and stack.sdk.approve_calls == [] and stack.sdk.broker == {}
+
+    @pytest.mark.parametrize('breakage', sorted(BREAKAGES))
+    def test_a_disarm_behind_an_entry_that_cannot_load_stops_the_next_buy(self, stack, breakage):
+        """The file's first entry fails to load; the second disarms the strategy
+        that is trading. A pass that stopped at the failure would leave it armed."""
+        _armed_and_running(stack)
+        waiting = _dispatch_one_bar(stack)               # computed while alpha was still armed
+
+        stack.entries = {'beta': stack.entry('beta', **BREAKAGES[breakage]),
+                         'alpha': stack.entry('alpha', armed=False)}
+        stack.apply()
+
+        assert stack.runtime.get_strategy('beta') is None, 'the first entry did fail to load'
+        current = stack.runtime.get_strategy('alpha')
+        assert current.ctx.auto_execute is False and current.state == StrategyState.RUNNING
+        assert stack.deliver(waiting) == [], 'a BUY of the superseded, armed deployment'
+        stack.bar(2222)                                  # the disarmed deployment computes the next bar
+        after, = stack.in_flight()
+        assert after.generation == stack.current_generation('alpha') != waiting.generation
+        assert stack.deliver(after) == [], 'a BUY of the disarmed deployment'
+        assert stack.sdk.approve_calls == [] and stack.sdk.broker == {}
 
 
 # ---------------------------------------------------------------------------
