@@ -67,7 +67,7 @@ from unittest.mock import AsyncMock
 
 import duckdb
 import pytest
-from hypothesis import HealthCheck, settings, strategies as st
+from hypothesis import HealthCheck, Phase, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 from ib_async import Contract
 from ib_async.objects import CommissionReport, Execution, Fill
@@ -494,6 +494,15 @@ FillAccountingMachine.TestCase.settings = settings(
     stateful_step_count=30,
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large, HealthCheck.filter_too_much],
+    # A failing sequence is reported as it was generated, not minimised. One
+    # example drives a real journal and a real ledger (about half a second),
+    # and Hypothesis works on a failure for up to five minutes - longer than
+    # the suite's per-test timeout, so a red run ended in a timeout that showed
+    # no sequence at all, and each mutant that only this machine kills cost
+    # the mutation pass minutes. What is generated, and so what is caught, is
+    # the same. To have a failure minimised, delete this line and run this
+    # file alone with --timeout=0.
+    phases=(Phase.explicit, Phase.reuse, Phase.generate, Phase.target),
 )
 
 TestFillAccounting = FillAccountingMachine.TestCase
