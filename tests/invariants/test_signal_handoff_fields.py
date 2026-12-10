@@ -323,6 +323,12 @@ class TestTheDeclaredEnvelope:
 # ---------------------------------------------------------------------------
 
 class TestNumbersTheExecutorCannotUse:
+    # This is the HAND-OFF's half of BUG-21, and it stays red until the hand-off
+    # itself is changed. The defect is where the executor turns a NaN confidence
+    # into full size; a fix made there closes BUG-21 and leaves this xfailed,
+    # correctly - what is asked here is that a number the executor cannot use
+    # never reaches it from an in-process strategy at all, as it never does
+    # from a strategy in a child process.
     @pytest.mark.xfail(strict=True, reason=(
         'BUG-21: a NaN (or infinite) probability or risk from an in-process strategy is handed to the '
         'executor as it is, and max(0.0, min(1.0, nan)) there sizes the open at full confidence'))
