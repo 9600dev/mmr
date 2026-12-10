@@ -221,8 +221,10 @@ def test_a_transaction_owns_the_write_lock_before_it_has_written_anything(tmp_pa
 
 
 def test_a_reader_on_another_connection_is_not_blocked_by_an_open_transaction(tmp_path):
-    """WAL: the backup and an operator's read-only look do not wait for a
-    service's transaction, and see the last COMMITTED state."""
+    """The backup and an operator's read-only look do not wait for a service's
+    transaction, and see the last COMMITTED state. (True of a rollback journal
+    as well, as long as the transaction has not come to its commit: the test
+    after this one is the half that needs WAL.)"""
     journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
     other = _other_connection(journal)
     try:
@@ -236,6 +238,34 @@ def test_a_reader_on_another_connection_is_not_blocked_by_an_open_transaction(tm
         assert seen == ['first', 'uncommitted']
     finally:
         other.close()
+        journal.close()
+
+
+def test_a_reader_that_is_still_reading_does_not_keep_a_service_from_committing(tmp_path):
+    """WAL, in what it is for. The backup's online copy and an operator's look
+    hold a read open for as long as they take. Under a rollback journal a
+    commit has to wait until every reader has gone, and gives up as `database
+    is locked` when the busy wait runs out: an intent claim, or the record of
+    a fill, refused because somebody was reading. (The wait itself is the 5 s
+    pinned above; it is shortened here so that a failure does not spend it.)"""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    reader = _other_connection(journal)
+    everything = 'SELECT intent_id FROM execution_intents ORDER BY intent_id'
+    try:
+        with journal.transaction() as conn:
+            conn.execute('PRAGMA busy_timeout=20')
+            conn.execute("INSERT INTO execution_intents VALUES ('first', 's', 1, 'OPEN', 'CREATED', '{}', 1.0)")
+        reader.execute('BEGIN')
+        assert reader.execute(everything).fetchall() == [('first',)]          # its read is open from here on
+
+        with journal.transaction() as conn:
+            conn.execute("INSERT INTO execution_intents VALUES ('second', 's', 2, 'CLOSE', 'CREATED', '{}', 2.0)")
+
+        assert reader.execute(everything).fetchall() == [('first',)], 'a read in progress changed under the reader'
+        reader.execute('COMMIT')
+        assert reader.execute(everything).fetchall() == [('first',), ('second',)]
+    finally:
+        reader.close()
         journal.close()
 
 

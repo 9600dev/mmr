@@ -248,6 +248,26 @@ def test_every_write_acknowledged_around_a_rebuild_is_in_the_file_afterwards(reb
     assert met['while rows are copied'] == 'made to wait' and met['as the new file is swapped in'] == 'made to wait'
 
 
+def test_the_file_a_rebuild_keeps_is_the_one_it_replaced_as_it_was_when_writers_were_shut_out(rebuild, database):
+    """The kept file is the way back if the rebuilt one turns out wrong, so it
+    has to be the OLD file: what was acknowledged before the source was
+    attached and nothing that came after - not a second name for the file that
+    is live now, which every later write would change too."""
+    events = _rows(database, 'events')
+    run = rebuild()
+
+    summary = run.run(keep_old=True)
+
+    kept = Path(summary['old_file'])
+    assert kept.parent == database.parent and not os.path.samefile(kept, database), (
+        'the kept file and the live database are one file')
+    assert _rows(kept, 'acknowledged') == [('before the source is attached',)]
+    assert _rows(kept, 'events') == events
+    assert database_usage(kept)['dead_fraction'] > 0 == database_usage(database)['dead_fraction'], (
+        'the kept file is not the one that had the dead rows')
+    assert len(_rows(database, 'acknowledged')) == len(MOMENTS)
+
+
 def _spoil_one_value(connection, statement):
     """Same rows, same count, one value different - in the REBUILT table only."""
     if statement.startswith('INSERT INTO _new.main."events"'):
