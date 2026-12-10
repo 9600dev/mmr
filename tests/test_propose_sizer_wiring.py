@@ -38,6 +38,11 @@ from trader.trading.position_sizing import PositionSizingConfig
 BASE = 10_000.0          # base_position_usd: what a confidence-1.0 proposal is sized at before adjustments
 QUOTE = Quote(last=100.0, ask=100.2, bid=99.8)      # spread 0.4%: under the 0.5% penalty threshold
 
+# The real reader of the risk gate's daily-loss limit. The `desk` fixture
+# replaces it (so that no test reads ~/.config/mmr); the test of that hop puts
+# it back and points it at a trader.yaml of its own.
+_REAL_GATE_DAILY_LOSS_LIMIT = sdk_module._gate_daily_loss_limit
+
 
 def _daily_bars(path: str, key: str, *, daily_range: float, volume: float, price: float = 100.0,
                 days: int = 40) -> None:
@@ -206,9 +211,11 @@ def test_the_account_caps_reach_the_sizer(desk):
     ('at the position limit',
      [_position('AMD', AMD.con_id, 'USD', 100, 140.0, 25.0), _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -10.0),
       _position('SHOP', SHOP.con_id, 'CAD', 50, 120.0, 5.0)], 3, 'max_positions'),
+    # Down 2,500 USD and 1,000 AUD against a 2,000 limit: past it as the raw sum
+    # the sizer is handed today (3,500) and in the account's currency (2,910).
     ('past the daily loss limit',
-     [_position('AMD', AMD.con_id, 'USD', 100, 140.0, -1_500.0),
-      _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -700.0)], 20, 'daily_loss_limit'),
+     [_position('AMD', AMD.con_id, 'USD', 100, 140.0, -2_500.0),
+      _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -1_000.0)], 20, 'daily_loss_limit'),
 ])
 def test_a_sizer_refusal_stores_an_unsized_proposal_that_approval_never_sends(
         desk, why, portfolio, limit, capped_by):
@@ -230,6 +237,49 @@ def test_a_sizer_refusal_stores_an_unsized_proposal_that_approval_never_sends(
 
     assert sent(desk.rpc) == [] and not reply.is_success() and reply.not_submitted is True
     assert desk.sdk._proposal_store().get(proposal.id).status == 'FAILED'
+
+
+@pytest.mark.parametrize('sizing_limit, gate_limit, refused', [
+    (50_000.0, 1_000.0, True),        # only the GATE's limit can refuse this day
+    (1_000.0, 50_000.0, True),        # only the sizing config's can
+    (50_000.0, 50_000.0, False),      # neither is reached: the same day is sized
+], ids=['the gate is the tighter', 'the sizing config is the tighter', 'neither is reached'])
+def test_the_risk_gates_daily_loss_limit_reaches_the_sizer(
+        desk, monkeypatch, tmp_path, sizing_limit, gate_limit, refused):
+    """The risk gate is what refuses orders, so sizing enforces the STRICTER of
+    its own ``daily_loss_limit_usd`` and the gate's ``risk_limits.max_daily_loss``
+    (a looser sizing limit never fired: sizing said 2,000 while orders stopped
+    at 1,000). The gate's limit is read here by the real
+    ``_gate_daily_loss_limit`` from a trader.yaml on disk.
+
+    The day is down 3,000 USD and 2,000 AUD: 5,000 as the raw sum the sizer is
+    handed today, 3,980 in the account's currency - past 1,000 and nowhere near
+    50,000 whichever of the two is meant. With the sizing limit at 50,000 only
+    the gate's 1,000 can refuse.
+    """
+    trader_yaml = tmp_path / 'trader.yaml'
+    trader_yaml.write_text(f'risk_limits:\n  max_daily_loss: {gate_limit}\n')
+    monkeypatch.setenv('TRADER_CONFIG', str(trader_yaml))
+    monkeypatch.setattr(sdk_module, '_gate_daily_loss_limit', _REAL_GATE_DAILY_LOSS_LIMIT)
+    assert sdk_module._gate_daily_loss_limit() == gate_limit, 'the limit is read from that trader.yaml'
+    desk.config.daily_loss_limit_usd = sizing_limit
+    desk.rpc.portfolio = [_position('AMD', AMD.con_id, 'USD', 100, 140.0, -3_000.0),
+                          _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -2_000.0)]
+
+    proposal = desk.propose(NVDA)
+
+    result = proposal.metadata['sizing_result']
+    if refused:
+        assert proposal.amount is None and proposal.quantity is None
+        assert proposal.metadata['sizing_blocked'] is True and 'auto_sized' not in proposal.metadata
+        assert result['capped_by'] == 'daily_loss_limit' and result['amount'] == 0
+        assert any('1,000' in warning for warning in result['warnings']), 'the limit in force is the stricter one'
+        reply = desk.sdk.approve(proposal.id)
+        assert sent(desk.rpc) == [] and not reply.is_success() and reply.not_submitted is True
+    else:
+        assert proposal.amount == pytest.approx(BASE)
+        assert proposal.metadata['auto_sized'] is True and 'sizing_blocked' not in proposal.metadata
+        assert result['capped_by'] != 'daily_loss_limit'
 
 
 @pytest.mark.parametrize('broken', ['the sizing config cannot be parsed', 'the sizer raises'])
@@ -270,6 +320,8 @@ def test_an_auto_sized_amount_is_the_budget_approval_spends(desk):
 
     proposal = desk.propose(AMD)
     assert proposal.amount == pytest.approx(4_000.0)
+    trusted = desk.sdk.proposal_detail(proposal.id)['trusted']
+    assert trusted['amount'] == proposal.amount and trusted['quantity'] is None, 'the sizer\'s amount is what is reviewed'
     reply = desk.sdk.approve(proposal.id)
 
     assert reply.is_success(), reply.error
