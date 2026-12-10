@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 from trader.sdk import MMR
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import argparse
 import asyncio
@@ -15139,21 +15139,142 @@ _REPL_OFFLINE_STYLE = 'fg:ansiyellow'
 REPL_MODE_TTL_S = 10.0
 
 
-def repl_prompt_fragments(mode: Optional[str], vi_tag: Optional[tuple] = None) -> list:
+def repl_prompt_fragments(mode: Optional[str], vi_tag: Optional[tuple] = None,
+                          link: Optional[tuple] = None) -> list:
     """The REPL prompt as prompt_toolkit fragments: ``[paper] mmr> ``.
 
     ``mode`` is what the connected trader_service reports (``MMR.trading_mode``):
     'paper', 'live', or None when it cannot be asked - shown as ``[offline]``,
-    never as a guess from local configuration. ``vi_tag`` is ``(style, letter)``
-    for the vi input mode, or None in emacs mode.
+    never as a guess from local configuration. ``link`` is ``(text, style)``
+    when that service's link to IB is not healthy (``[paper] [IB DOWN 12m]
+    mmr> ``) and None otherwise: a healthy link adds nothing. ``vi_tag`` is
+    ``(style, letter)`` for the vi input mode, or None in emacs mode.
     """
     label = mode if mode in _REPL_MODE_STYLE else 'offline'
     fragments = [(_REPL_MODE_STYLE.get(label, _REPL_OFFLINE_STYLE), f'[{label}]'), ('', ' ')]
+    if link is not None and label != 'offline':
+        text, style = link
+        fragments += [(style, f'[{text}]'), ('', ' ')]
     if vi_tag is not None:
         style, letter = vi_tag
         fragments += [(style, f'[{letter}]'), ('', ' ')]
     fragments.append(('', 'mmr> '))
     return fragments
+
+
+_REPL_LINK_DOWN_STYLE = 'bold fg:ansiwhite bg:ansired'
+_REPL_LINK_DEGRADED_STYLE = 'fg:ansiyellow'
+
+
+def _short_duration(seconds: Any) -> str:
+    """``45s``, ``12m``, ``2h05m`` - '' for anything that is not a duration."""
+    try:
+        whole = int(float(seconds))
+    except (TypeError, ValueError, OverflowError):
+        return ''
+    if whole < 0:
+        return ''
+    if whole < 60:
+        return f'{whole}s'
+    if whole < 3600:
+        return f'{whole // 60}m'
+    return f'{whole // 3600}h{(whole % 3600) // 60:02d}m'
+
+
+class LinkWarning(NamedTuple):
+    """Why the service's link to IB is not healthy, as the prompt shows it."""
+    kind: str                   # 'down' | 'silent' | 'farms': what an outage is timed by
+    label: str                  # 'IB DOWN', 'IB SILENT', 'farms down: 5'
+    lasted_s: Optional[float]   # how long, when the SERVICE says so; None when it does not
+    style: str
+
+
+def ib_link_warning(status: Any) -> Optional[LinkWarning]:
+    """The warning for a trader_service status dict (``MMR.link_status``), or None.
+
+    Read strictly: a flag counts only when it is the boolean False, so a
+    field an older service does not send, or one that is still None (no
+    probe has completed yet), is never a warning. No status at all is None
+    too: the prompt already says ``[offline]`` then.
+
+      IB DOWN         the gateway socket is gone, or the gateway reports its
+                      IBKR session lost (IB 1100): no data, no order routing
+      IB SILENT       the socket is up and IB has stopped answering
+      farms down: N   the gateway reports N data farms broken. One is routine;
+                      all of them is the gateway cut off from IBKR, which no
+                      other flag shows until the network returns
+    """
+    if not isinstance(status, dict):
+        return None
+    if status.get('ib_connected') is False or status.get('ib_upstream_connected') is False:
+        return LinkWarning('down', 'IB DOWN', _seconds(status.get('ib_upstream_down_s')), _REPL_LINK_DOWN_STYLE)
+    if status.get('ib_answering') is False:
+        return LinkWarning('silent', 'IB SILENT', _seconds(status.get('ib_silent_s')), _REPL_LINK_DOWN_STYLE)
+    farms = status.get('ib_farms_down')
+    if isinstance(farms, (list, tuple)) and len(farms) > 0:
+        return LinkWarning('farms', f'farms down: {len(farms)}', None, _REPL_LINK_DEGRADED_STYLE)
+    return None
+
+
+def _seconds(value: Any) -> Optional[float]:
+    """A finite, non-negative number of seconds, or None."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if value == value and 0 <= value < float('inf') else None
+
+
+class ReplLink:
+    """The service's IB link as the REPL last saw it, asked at most every ``ttl`` seconds.
+
+    Like :class:`ReplMode`: :meth:`current` does no I/O (it is called on every
+    redraw), :meth:`refresh` asks when the last answer is stale and never
+    raises. An outage is shown with how long it has lasted: the service's own
+    figure when it gives one (``[IB SILENT 95s]``), otherwise how long THIS
+    REPL has been seeing it, marked ``+`` because that is a lower bound
+    (``[IB DOWN 3m+]``). Broken farms carry no duration.
+    """
+
+    def __init__(self, ask, ttl: float = 10.0, clock=time.monotonic):
+        self._ask = ask
+        self._ttl = ttl
+        self._clock = clock
+        self._warning: Optional[LinkWarning] = None
+        self._asked_at: Optional[float] = None
+        self._seen_since: Optional[float] = None
+
+    def current(self) -> Optional[tuple]:
+        """``(text, style)`` to draw, or None when the link is healthy or unknown."""
+        warning = self._warning
+        if warning is None:
+            return None
+        text = warning.label
+        if warning.kind != 'farms':
+            if warning.lasted_s is not None:
+                text = f'{text} {_short_duration(warning.lasted_s)}'
+            elif self._seen_since is not None:
+                text = f'{text} {_short_duration(self._clock() - self._seen_since)}+'
+        return (text, warning.style)
+
+    def clear(self) -> None:
+        """Forget the link: the service cannot be asked (the prompt says ``[offline]``)."""
+        self._warning = None
+        self._seen_since = None
+        self._asked_at = None
+
+    def refresh(self, force: bool = False) -> Optional[tuple]:
+        now = self._clock()
+        if force or self._asked_at is None or now - self._asked_at >= self._ttl:
+            try:
+                warning = ib_link_warning(self._ask())
+            except Exception:
+                warning = None
+            before = self._warning.kind if self._warning else None
+            after = warning.kind if warning else None
+            if after != before:
+                self._seen_since = now if after else None
+            self._warning = warning
+            self._asked_at = now
+        return self.current()
 
 
 class ReplMode:
@@ -15199,17 +15320,19 @@ def _vi_input_tag(input_mode: Any) -> tuple:
     return ('fg:ansiyellow', 'N')
 
 
-def repl_prompt(service_mode: ReplMode, vi_enabled: bool, get_app: Any = None) -> list:
+def repl_prompt(service_mode: ReplMode, vi_enabled: bool, get_app: Any = None,
+                service_link: Optional[ReplLink] = None) -> list:
     """What the REPL draws before the cursor. Called on every redraw: no I/O."""
+    link = service_link.current() if service_link is not None else None
     if not vi_enabled:
-        return repl_prompt_fragments(service_mode.current())
+        return repl_prompt_fragments(service_mode.current(), link=link)
     try:
         if get_app is None:
             from prompt_toolkit.application import get_app
         vi_tag = _vi_input_tag(get_app().vi_state.input_mode)
     except Exception:
         vi_tag = ('fg:ansigreen', 'I')
-    return repl_prompt_fragments(service_mode.current(), vi_tag)
+    return repl_prompt_fragments(service_mode.current(), vi_tag, link=link)
 
 
 def repl(mmr: MMR):
@@ -15240,9 +15363,20 @@ def repl(mmr: MMR):
         event.app.output.flush()
 
     service_mode = ReplMode(mmr.trading_mode, ttl=REPL_MODE_TTL_S)
+    service_link = ReplLink(mmr.link_status, ttl=REPL_MODE_TTL_S)
+
+    def _refresh_service(force: bool = False) -> Optional[str]:
+        # A service that cannot say which account it is on is not asked a
+        # second question it cannot answer: one timeout, not two.
+        mode_now = service_mode.refresh(force=force)
+        if mode_now is None:
+            service_link.clear()
+        else:
+            service_link.refresh(force=force)
+        return mode_now
 
     def _get_prompt():
-        return repl_prompt(service_mode, vi_mode[0])
+        return repl_prompt(service_mode, vi_mode[0], service_link=service_link)
 
     session = PromptSession(
         history=FileHistory(str(history_file)),
@@ -15253,13 +15387,17 @@ def repl(mmr: MMR):
     )
 
     console.print('[bold]MMR Trading REPL[/bold]  (type "help" for commands, Ctrl+C twice to exit)')
-    started_on = service_mode.refresh(force=True)
+    started_on = _refresh_service(force=True)
     if started_on == 'live':
         console.print('[bold white on red] LIVE [/bold white on red] connected to a trader_service on a LIVE account')
     elif started_on == 'paper':
         console.print('[cyan]connected to a trader_service on a paper account[/cyan]')
     else:
         console.print('[yellow]trader_service cannot be asked which account it is on: the prompt shows \\[offline][/yellow]')
+    link_at_start = service_link.current()
+    if link_at_start is not None:
+        console.print(f'[bold yellow]the service reports its link to IB is not healthy: {link_at_start[0]}[/bold yellow]'
+                      ' (see `status`)')
 
     _last_interrupt = [0.0]
 
@@ -15268,7 +15406,7 @@ def repl(mmr: MMR):
             # Asked again at most every few seconds: a service that was
             # restarted on the other account, or went away, shows in the
             # prompt the next time it is drawn.
-            service_mode.refresh()
+            _refresh_service()
             text = session.prompt(_get_prompt).strip()
             _last_interrupt[0] = 0.0
         except KeyboardInterrupt:

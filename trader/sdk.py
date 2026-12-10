@@ -3848,6 +3848,21 @@ class MMR:
             return None
         return account_trading_mode(account)
 
+    def link_status(self, timeout: float = 2.0) -> Optional[dict]:
+        """What the trader_service says about its own link to IB, in one call.
+
+        The service's status dict as it sends it (``ib_connected``,
+        ``ib_upstream_connected``, ``ib_upstream_error``, ``ib_answering``,
+        ``ib_silent_s``, ``ib_farms_down`` ...), or None when the service
+        cannot be asked within ``timeout`` seconds. Unlike :meth:`status` it
+        makes one request and adds nothing: it is what the REPL prompt reads.
+        """
+        try:
+            answer = consume(self._rpc.rpc(return_type=dict, timeout=timeout).get_status())
+        except Exception:
+            return None
+        return answer if isinstance(answer, dict) else None
+
     def status(self) -> dict:
         """Check connectivity to trader_service via ZMQ RPC with diagnostics.
 
