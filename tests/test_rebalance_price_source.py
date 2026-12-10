@@ -654,6 +654,43 @@ def test_an_observation_that_does_not_name_its_instrument_or_side_is_matched_on_
     assert report.inserted == 1 and report.matched_by_symbol == {'AAPL': 25.0}
 
 
+def _bought_then_sold(duckdb_path, reply) -> SdkGateway:
+    """The sleeve bought 25 AAPL (proposal 1, order 901 - journaled) and then sold them (proposal 2, order
+    902). The account also holds 30 AAPL that are somebody else's."""
+    rows = [_row(1, 'AAPL', 'BUY', 25, 'EXECUTED', meta={'submission_quantity': 25.0}, order_ids=[901]),
+            _row(2, 'AAPL', 'SELL', 25, 'EXECUTED', source='rebalance:s2p:2026-09-28',
+                 meta={'submission_quantity': 25.0}, order_ids=[902])]
+    gateway = _gateway(duckdb_path, snapshots={'AAPL': {'last': 200.0}, 'MSFT': {'last': 400.0}},
+                       positions=[('AAPL', 'STK', 30.0)], rows=rows, exec_snapshot=reply)
+    gateway.record_fills([_journal_row('b1', 'AAPL', 25.0)])
+    return gateway
+
+
+_BOUGHT = order_row(901, 'AAPL', 'BUY', 'Filled', filled=25.0)
+_BOTH_RECEIPTS = [receipt_row('b1', 901, 25.0, 200.0), receipt_row('s1', 902, 25.0, 201.0)]
+
+
+@pytest.mark.parametrize('reply', [
+    snapshot_reply(orders=[_BOUGHT, {'orderId': 902, 'status': 'Filled', 'filled': 25.0, 'fillQuantityKnown': True}],
+                   executions=_BOTH_RECEIPTS),
+    snapshot_reply(orders=[_BOUGHT], executions=_BOTH_RECEIPTS, complete=False),
+], ids=['the broker names no side for the sale', 'the order tracker never observed the sale'])
+def test_a_sale_the_broker_does_not_name_is_journaled_as_a_sale(tmp_duckdb_path, reply):
+    """The two ways the evidence can leave the side of an order unsaid: an observation without an action
+    (ports.OrderObservation: "'' when the broker never said") and no observation at all, the order then
+    being settled by receipts that cover everything it submitted. On both the side is the PROPOSAL's.
+    The examples of these two paths were both purchases until the second review, so a row signed BUY
+    whenever the broker was silent passed: the sleeve that sold its 25 AAPL held 50, and with 30 of
+    somebody else's in the account its next plan sold 30 shares that were not its own."""
+    gateway = _bought_then_sold(tmp_duckdb_path, reply)
+    report = reconcile_sleeve('s2p', gateway)
+    assert report.inserted == 1
+    assert [(f.exec_id, f.ticker, f.quantity) for f in report.matched] == [('b1', 'AAPL', 25.0), ('s1', 'AAPL', -25.0)]
+    assert report.holdings.get('AAPL', 0.0) == 0.0 and gateway.sleeve_holdings('s2p').get('AAPL', 0.0) == 0.0
+    plan = make_plan(validate_targets(make_doc(weights={'MSFT': 0.3})), gateway, today=TODAY)
+    assert plan.holdings == {} and plan.sells == []
+
+
 def test_a_receipt_is_copied_field_for_field_and_what_the_broker_left_out_is_left_blank():
     full = receipt_row('e2', 901, 5.0, 0.5, cum_qty=25.0, time='2026-09-29T14:31:05+00:00')    # a sub-dollar price
     bare = {'execId': 'e1', 'orderId': 901, 'shares': 20.0, 'cumQty': 20.0}
@@ -695,8 +732,8 @@ def test_a_batch_of_prices_that_fails_says_which_names_and_why(monkeypatch):
     """sdk_gateway.price_many: "A batch that fails prices none of its names (None, with the reason logged)"."""
     import logging
 
+    import trader.common.logging_helper as logging_helper
     import trader.rebalance.sdk_gateway as gateway_module
-    from trader.common.logging_helper import setup_logging
 
     class Collect(logging.Handler):
         def __init__(self):
@@ -704,24 +741,21 @@ def test_a_batch_of_prices_that_fails_says_which_names_and_why(monkeypatch):
             self.said: list = []
 
         def emit(self, record):
-            self.said.append((record.name, record.levelname, record.getMessage()))
+            self.said.append((record.levelname, record.getMessage()))
 
-    # The first setup_logging() of a process reconfigures logging and would drop a handler attached
-    # before it (pytest's caplog included): ask for the logger first, then listen on it directly.
-    logger, listener = setup_logging(module_name='rebalance'), Collect()
-    monkeypatch.setattr(logger, 'level', logging.WARNING)
-    monkeypatch.setattr(logger, 'disabled', False)
+    # The adapter asks logging_helper.setup_logging for its logger at the moment a batch fails. The
+    # real one configures the process's logging from ~/.config/mmr/logging.yaml; here it is asked for
+    # the logger by name and handed one this test built, so nothing of the operator's is read.
+    logger, listener, asked = logging.Logger('a-logger-this-test-built', logging.WARNING), Collect(), []
     logger.addHandler(listener)
+    monkeypatch.setattr(logging_helper, 'setup_logging', lambda *args, **kwargs: asked.append((args, kwargs)) or logger)
     monkeypatch.setattr(gateway_module, 'PRICE_BATCH', 3)
     mmr = FakeMMR([], pd.DataFrame(), {name: {'last': 10.0} for name in ('A', 'B', 'C', 'D', 'E', 'F', 'G')})
     mmr.batch_failure = lambda symbols: 'D' in symbols
-    try:
-        prices = SdkGateway(mmr).price_many(['A', 'B', 'C', 'D', 'E', 'F', 'G'])
-    finally:
-        logger.removeHandler(listener)
+    prices = SdkGateway(mmr).price_many(['A', 'B', 'C', 'D', 'E', 'F', 'G'])
     assert prices == {'A': 10.0, 'B': 10.0, 'C': 10.0, 'D': None, 'E': None, 'F': None, 'G': 10.0}
-    assert listener.said == [('rebalance', 'WARNING',
-                              'rebalance: pricing 3 names (D..F) failed: get_snapshots_batch timed out')]
+    assert asked == [((), {'module_name': 'rebalance'})]
+    assert listener.said == [('WARNING', 'rebalance: pricing 3 names (D..F) failed: get_snapshots_batch timed out')]
 
 
 # ---------------------------------------------------------------------------
