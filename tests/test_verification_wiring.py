@@ -91,6 +91,11 @@ _ORACLE_EXCLUSIONS = {
     # Everything it constrains is in trader/sdk.py and trader/mmr_cli.py, which
     # are outside only_mutate; its wrong implementations are applied by hand
     # (the WP-10 kill table). Move it to the oracle if either file enters scope.
+    # (To be exact: one of its properties, the resize one, also RUNS
+    # trader/trading/base_currency.py, which is in scope. That module is at
+    # 100% on its own three oracle files, so leaving this one out loses no
+    # kill there; putting it in would add seventeen CLI-driven properties to
+    # the coverage pass of every mutation run.)
     'tests/invariants/test_command_to_order.py',
 }
 
