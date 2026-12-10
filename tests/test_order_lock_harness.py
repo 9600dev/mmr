@@ -1,0 +1,171 @@
+"""The instruments of ``tests/order_lock_harness.py``, tested.
+
+The tests of this package state seconds on a virtual clock and name the
+placement that held the account order lock. Whether such a statement means
+anything once the code under test STOPS WAITING for something - which is what
+every fix of a deadline does - rests on properties of the instruments that the
+unmodified code never exercises. Each of them was wrong at some point, and each
+was found by applying a plausible fix and watching a test say the wrong thing:
+
+* a job that nobody waits for any more is still at work, and the clock must not
+  move while it works (an open that a wrong deadline cure approved at 5 s was
+  reported sent at 3600 s, or at 5 s, depending on which thread ran first);
+* a job that is still waiting out a virtual wait when a test ends is let go:
+  the run ends at once and no thread is left behind (a reply at 23 s beside an
+  append held for 60 s ended the run with an error instead);
+* a hold on the order lock is filed under the PLACEMENT, whichever of its
+  tasks takes the lock, and ``placements_over`` waits for all of them (a
+  handler that answers and lets the placement go on runs it in another task).
+"""
+import asyncio
+import threading
+import time
+
+import pytest
+
+from order_lock_harness import LockLedger, named, placements_over, run_on_virtual_clock
+
+
+# --------------------------------------------------------------------------- the clock and worker threads
+
+def test_a_wait_costs_no_real_time_and_reads_exactly():
+    async def main(loop):
+        await asyncio.sleep(15.0)
+        assert loop.time() == 15.0
+        await asyncio.to_thread(loop.takes, 4.1)            # a job that takes virtual time
+        assert loop.time() == 15.0 + 4.1
+        loop.takes(2.5)                                     # a call that blocks the loop thread
+        assert loop.time() == 15.0 + 4.1 + 2.5
+
+    run_on_virtual_clock(main)
+
+
+def test_the_clock_stands_still_while_a_job_nobody_waits_for_is_at_work():
+    """A deadline gives up on a job that waits an hour. A second job then does
+    real work: the clock reads the deadline's instant when it is done, not the
+    first job's hour."""
+    async def main(loop):
+        def given_up_on():
+            loop.takes(3600.0)
+
+        def at_work():
+            time.sleep(0.05)                # real work: the clock must not move under it
+            return loop.time()
+
+        with pytest.raises(asyncio.TimeoutError):
+            await asyncio.wait_for(asyncio.to_thread(given_up_on), timeout=5.0)
+        assert loop.time() == 5.0
+        seen_by_the_job = await asyncio.to_thread(at_work)
+        assert (seen_by_the_job, loop.time()) == (5.0, 5.0)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('waited_for', [False, True], ids=['nobody waits for the job', 'a task waits for the job'])
+def test_a_job_still_waiting_out_a_virtual_wait_when_the_run_ends_is_let_go(waited_for):
+    """The run returns what it returns, at the instant it returns it, and the
+    job has run to its end by then: its thread was joined, not left behind."""
+    finished = threading.Event()
+
+    async def main(loop):
+        def held():
+            loop.takes(3600.0)
+            finished.set()
+
+        job = asyncio.to_thread(held)
+        if waited_for:
+            async def waiting():
+                await job
+            asyncio.ensure_future(waiting())
+        else:
+            asyncio.ensure_future(job)
+        await asyncio.sleep(23.0)
+        return loop.time()
+
+    assert run_on_virtual_clock(main) == 23.0
+    assert finished.is_set(), 'the job was left behind in its thread'
+
+
+def test_a_job_that_ends_before_the_run_does_is_not_cut_short():
+    """The control for the test above: letting go happens at the END of a run."""
+    async def main(loop):
+        seen = []
+
+        def held():
+            loop.takes(60.0)
+            seen.append(loop.time())
+
+        asyncio.ensure_future(asyncio.to_thread(held))
+        await asyncio.sleep(100.0)
+        return seen
+
+    assert run_on_virtual_clock(main) == [60.0]
+
+
+# --------------------------------------------------------------------------- the lock and its placements
+
+def test_a_hold_is_filed_under_the_placement_whichever_of_its_tasks_takes_the_lock():
+    async def main(loop):
+        lock = LockLedger()
+
+        async def placement():
+            async with lock:
+                await asyncio.sleep(2.0)
+
+        async def answers_and_lets_the_placement_go_on():
+            task = asyncio.ensure_future(placement())
+            await asyncio.wait({task}, timeout=1.0)
+            return 'answered'
+
+        first = named('first', answers_and_lets_the_placement_go_on())
+        await asyncio.sleep(0.5)
+        named('second', placement())
+        assert await first == 'answered' and loop.time() == 1.0
+        await placements_over()
+        assert loop.time() == 4.0                               # the first holds it 0 to 2, the second 2 to 4
+        assert (lock.waited_for('first'), lock.held_for('first')) == (0.0, 2.0)
+        assert (lock.waited_for('second'), lock.held_for('second')) == (1.5, 2.0)
+
+    run_on_virtual_clock(main)
+
+
+def test_a_placement_that_never_took_the_lock_is_not_an_assertion_error():
+    """A strict xfail expects its own assertion to fail: a placement that was
+    cancelled in the queue must not look like one."""
+    async def main(loop):
+        lock = LockLedger()
+
+        async def holder():
+            async with lock:
+                await asyncio.sleep(60.0)
+
+        async def queued():
+            async with lock:
+                pass
+
+        named('holder', holder())
+        await asyncio.sleep(1.0)
+        waiting = named('queued', queued())
+        await asyncio.sleep(1.0)
+        waiting.cancel()
+        await placements_over()
+        assert lock.held_for('holder') == 60.0
+        with pytest.raises(LookupError) as raised:
+            lock.waited_for('queued')
+        assert not isinstance(raised.value, AssertionError)
+
+    run_on_virtual_clock(main)
+
+
+def test_placements_over_returns_at_once_when_nothing_is_left_and_says_so_when_one_never_ends():
+    async def main(loop):
+        await placements_over()
+        assert loop.time() == 0.0
+        stuck = named('stuck', asyncio.Event().wait())
+        with pytest.raises(TimeoutError) as raised:
+            await placements_over(within=30.0)
+        assert not isinstance(raised.value, AssertionError)
+        assert loop.time() == 30.0
+        stuck.cancel()
+
+    run_on_virtual_clock(main)

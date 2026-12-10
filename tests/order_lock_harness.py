@@ -12,27 +12,32 @@ the CLOCK, and the edges at which the clock is read:
     "Nothing else can run" includes worker threads: while a job handed to a
     thread (``asyncio.to_thread``) is running the clock stands still, so a
     journal write that takes three real milliseconds takes zero virtual
-    seconds. A job that should TAKE virtual time says so with
+    seconds - also when a deadline has given up on the job and nobody waits
+    for it any more. A job that should TAKE virtual time says so with
     ``sleep_in_thread``; a call that blocks the loop thread itself says so
     with ``stall`` - the clock moves and nothing else runs, which is what a
     blocked event loop is.
 
 ``LockLedger``
     The account order lock, recording when each placement asked for it, got
-    it and gave it back.
+    it and gave it back. A placement is whatever ``named`` started, in however
+    many tasks it runs; ``placements_over`` waits for all of them to end.
 
 ``Quotes``
     A market-data source that answers per instrument after a stated wait, with
     a stated part of a quote, or not at all.
 
-``StorageRecorder`` / ``SleepRecorder``
-    Which thread each DuckDB transaction and each ``time.sleep`` ran on.
+``StorageRecorder`` / ``SidecarRecorder`` / ``SleepRecorder``
+    Which thread each DuckDB transaction, each transaction on the SQLite
+    sidecar and each ``time.sleep`` ran on.
 
 Real time is used in exactly one place: a worker-thread job is waited for.
 """
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import contextvars
 import datetime as dt
 import functools
 import os
@@ -65,9 +70,14 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
         self._virtual_now = 0.0
         self._jobs_running = 0
         self._jobs_parked = 0
+        #: token -> the release of a job that is waiting out a virtual wait
+        self._parked: dict = {}
+        self._run_over = False
         self._waiting_since: Optional[float] = None
         #: What was handed to a worker thread, in order: the function's name.
         self.thread_jobs: list[str] = []
+        self._pool = concurrent.futures.ThreadPoolExecutor(thread_name_prefix='asyncio')
+        self.set_default_executor(self._pool)
         self._real_select = self._selector.select
         self._selector.select = self._select  # type: ignore[method-assign]
 
@@ -76,18 +86,55 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
         return self._virtual_now
 
     def run_in_executor(self, executor, func, *args):  # type: ignore[override]
-        future = super().run_in_executor(executor, func, *args)
+        pool = executor or self._pool
+        handed_over: list = []
+
+        class _Pool:
+            """Hands the job to the real pool and keeps the pool's own future for it."""
+
+            def submit(self, function, *arguments):
+                handed_over.append(pool.submit(function, *arguments))
+                return handed_over[0]
+
         self._jobs_running += 1
-        future.add_done_callback(self._job_finished)
+        try:
+            future = super().run_in_executor(_Pool(), func, *args)
+        except BaseException:
+            self._jobs_running -= 1
+            raise
+        in_thread = handed_over[0]
+
+        def no_longer_waited_for(waited: asyncio.Future) -> None:
+            if waited.cancelled():
+                # Nobody waits for the job any more (a deadline gave up on
+                # it), but a thread may still be in it: it counts as running
+                # until that thread is out of it, or the clock would move
+                # while it works.
+                in_thread.add_done_callback(lambda _done: self._from_any_thread(self._job_over))
+            else:
+                self._job_over()
+
+        future.add_done_callback(no_longer_waited_for)
         # asyncio.to_thread hands over partial(context.run, function, *args).
         job = func.args[0] if isinstance(func, functools.partial) and func.args else func
         self.thread_jobs.append(getattr(job, '__qualname__', None) or repr(job))
         return future
 
-    def _job_finished(self, _future) -> None:
+    def _job_over(self) -> None:
         self._jobs_running -= 1
 
+    def _from_any_thread(self, callback) -> None:
+        try:
+            self.call_soon_threadsafe(callback)
+        except RuntimeError:
+            pass        # the loop is closed: nothing is being counted any more
+
     async def shutdown_default_executor(self, timeout=None):  # type: ignore[override]
+        # The run is over. A job that is still waiting out a virtual wait has
+        # nobody left to wait for it: let it go, so that its thread can be joined.
+        self._run_over = True
+        for release in list(self._parked.values()):
+            release()
         # Joining the worker threads is real work outside the loop: without
         # this the clock would jump straight to the join's own timeout.
         self._jobs_running += 1
@@ -132,14 +179,24 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
         """Called inside a worker-thread job: that job takes ``seconds`` of virtual time."""
         assert not self.on_loop_thread(), 'a blocking call on the loop thread is stall()'
         woke = threading.Event()
+        token = object()
+        timers: list = []           # the timer of this wait, while the job is parked
 
-        def unpark() -> None:
-            self._jobs_parked -= 1
+        def release() -> None:
+            # From the timer when the virtual wait is over, or from the end of
+            # the run. Either way once: the other one finds nothing to do.
+            if self._parked.pop(token, None) is not None:
+                timers.pop().cancel()
+                self._jobs_parked -= 1
             woke.set()
 
         def park() -> None:
+            if self._run_over:
+                woke.set()
+                return
             self._jobs_parked += 1
-            self.call_later(seconds, unpark)
+            timers.append(self.call_later(seconds, release))
+            self._parked[token] = release
 
         self.call_soon_threadsafe(park)
         if not woke.wait(self.REAL_STALL_LIMIT_S):
@@ -196,6 +253,13 @@ async def heartbeat(gaps: list, period: float = 0.01) -> None:
 
 # --------------------------------------------------------------------------- the lock
 
+#: The placement a task is working for. ``named`` sets it and every task
+#: started on that placement's behalf inherits it, so a hold is filed under the
+#: placement whichever of its tasks takes the lock: a handler that answers at
+#: a deadline and lets the placement go on runs it in a task of its own.
+_PLACEMENT: contextvars.ContextVar[str] = contextvars.ContextVar('order_lock_harness.placement', default='')
+
+
 class LockLedger(asyncio.Lock):
     """The account order lock, with a record of every hold.
 
@@ -213,32 +277,63 @@ class LockLedger(asyncio.Lock):
         asked = loop.time()
         taken = await super().acquire()
         task = asyncio.current_task()
-        self.holds.append({'task': task.get_name() if task else '', 'asked': asked,
-                           'taken': loop.time(), 'released': None})
+        self.holds.append({'placement': _PLACEMENT.get() or (task.get_name() if task else ''),
+                           'asked': asked, 'taken': loop.time(), 'released': None})
         return taken
 
     def release(self) -> None:
         self.holds[-1]['released'] = asyncio.get_running_loop().time()
         super().release()
 
-    def _hold(self, task_name: str) -> dict:
-        hold, = [h for h in self.holds if h['task'] == task_name]
-        return hold
+    def _hold(self, placement: str) -> dict:
+        holds = [h for h in self.holds if h['placement'] == placement]
+        if len(holds) != 1:
+            # Not an AssertionError: a strict xfail expects its own assertion
+            # to fail, and must not hide a placement that never took the lock.
+            raise LookupError(f'{placement!r} held the order lock {len(holds)} times, not once; '
+                              f'the holds were: {[h["placement"] for h in self.holds]}')
+        return holds[0]
 
-    def held_for(self, task_name: str) -> float:
-        """Seconds the named task held the lock (its single hold)."""
-        hold = self._hold(task_name)
+    def held_for(self, placement: str) -> float:
+        """Seconds the named placement held the lock (its single hold)."""
+        hold = self._hold(placement)
         return hold['released'] - hold['taken']
 
-    def waited_for(self, task_name: str) -> float:
-        """Seconds the named task queued for the lock before it got it."""
-        hold = self._hold(task_name)
+    def waited_for(self, placement: str) -> float:
+        """Seconds the named placement queued for the lock before it got it."""
+        hold = self._hold(placement)
         return hold['taken'] - hold['asked']
 
 
 def named(name: str, coroutine) -> asyncio.Task:
-    """A task whose name is what ``LockLedger`` files its hold under."""
-    return asyncio.get_running_loop().create_task(coroutine, name=name)
+    """Start ``coroutine`` as the placement ``name``: the name ``LockLedger``
+    files its hold under, in whichever of the placement's tasks takes the lock."""
+    context = contextvars.copy_context()
+    context.run(_PLACEMENT.set, name)
+    return asyncio.get_running_loop().create_task(coroutine, name=name, context=context)
+
+
+async def placements_over(within: float = 3600.0) -> None:
+    """Wait, on the loop's clock, until every task of every ``named`` placement has ended.
+
+    A reply is not the end of a placement. A handler that answers UNKNOWN at a
+    deadline may leave the placement running - that is what "the order MAY have
+    been placed" means - and what it then sends reaches the broker after the
+    reply. A test about what reached the broker waits for this first. With
+    nothing left running it returns at once and no time passes.
+    """
+    loop = asyncio.get_running_loop()
+    me = asyncio.current_task()
+    give_up = loop.time() + within
+    while True:
+        running = [task for task in asyncio.all_tasks()
+                   if task is not me and not task.done() and task.get_context().get(_PLACEMENT)]
+        if not running:
+            return
+        if loop.time() >= give_up:
+            # Not an AssertionError, for the same reason as in LockLedger._hold.
+            raise TimeoutError(f'{len(running)} placement task(s) still running after {within:g} s: {running}')
+        await asyncio.wait(running, timeout=give_up - loop.time())
 
 
 # --------------------------------------------------------------------------- the book and the broker
@@ -445,9 +540,9 @@ class SleepRecorder:
         return [(seconds, caller) for seconds, watched, caller in self.calls if watched]
 
 
-class StorageRecorder:
-    """Every DuckDB transaction (``DuckDBConnection.execute_atomic``) made while
-    installed: which thread, and on whose behalf.
+class _TransactionRecorder:
+    """Every transaction on one kind of store made while installed: which
+    thread, and on whose behalf.
 
     The label is read off the call stack: the storage method that opened the
     transaction and the class of the first caller outside the storage layer,
@@ -456,8 +551,11 @@ class StorageRecorder:
     the method it does it in is free to change.
     """
 
-    _STORAGE_FILES = ('duckdb_store.py', 'event_store.py', 'proposal_store.py', 'position_groups.py',
-                      'universe.py', 'data_access.py', 'store.py')
+    #: The files of the storage layer, and the one among them that only opens
+    #: the transaction (its own frames never name the storage method).
+    _STORAGE_FILES: tuple = ()
+    _TRANSACTION_FILE = ''
+    _UNNAMED = ''
     #: The package's own directory - not the substring '/trader/', which is in
     #: every path of a checkout that lives under a directory of that name.
     _PACKAGE = os.path.dirname(os.path.abspath(trader_package.__file__)) + os.sep
@@ -466,34 +564,23 @@ class StorageRecorder:
         self.calls: list[tuple[bool, str]] = []            # (on the watched thread, label)
         self._watched = threading.get_ident()
 
-    def install(self, monkeypatch) -> 'StorageRecorder':
-        """Watch the calling thread (the test's event loop runs on it)."""
-        from trader.data.duckdb_store import DuckDBConnection
-        self._watched = threading.get_ident()
-        real = DuckDBConnection.execute_atomic
-        recorder = self
+    def _record(self) -> None:
+        """Called by the patched method, with that method's caller two frames up."""
+        self.calls.append((threading.get_ident() == self._watched, self._label(sys._getframe(2))))
 
-        def recording(connection, *args, **kwargs):
-            recorder.calls.append((threading.get_ident() == recorder._watched, recorder._label()))
-            return real(connection, *args, **kwargs)
-
-        monkeypatch.setattr(DuckDBConnection, 'execute_atomic', recording)
-        return self
-
-    def _label(self) -> str:
-        frame = sys._getframe(2)
+    def _label(self, frame) -> str:
         storage = None
         while frame is not None:
             code = frame.f_code
             filename = os.path.basename(code.co_filename)
             if os.path.abspath(code.co_filename).startswith(self._PACKAGE):
                 if filename in self._STORAGE_FILES:
-                    if filename != 'duckdb_store.py':
+                    if filename != self._TRANSACTION_FILE:
                         storage = code.co_qualname
                 else:
-                    return f'{storage or "DuckDBConnection"} < {code.co_qualname.split(".")[0]}'
+                    return f'{storage or self._UNNAMED} < {code.co_qualname.split(".")[0]}'
             frame = frame.f_back
-        return f'{storage or "DuckDBConnection"} < (no caller in trader/)'
+        return f'{storage or self._UNNAMED} < (no caller in trader/)'
 
     def forget(self) -> None:
         self.calls.clear()
@@ -503,3 +590,56 @@ class StorageRecorder:
 
     def off_watched_thread(self) -> list[str]:
         return [label for watched, label in self.calls if not watched]
+
+
+class StorageRecorder(_TransactionRecorder):
+    """Every DuckDB transaction (``DuckDBConnection.execute_atomic``)."""
+
+    _STORAGE_FILES = ('duckdb_store.py', 'event_store.py', 'proposal_store.py', 'position_groups.py',
+                      'universe.py', 'data_access.py', 'store.py')
+    _TRANSACTION_FILE = 'duckdb_store.py'
+    _UNNAMED = 'DuckDBConnection'
+
+    def install(self, monkeypatch) -> 'StorageRecorder':
+        """Watch the calling thread (the test's event loop runs on it)."""
+        from trader.data.duckdb_store import DuckDBConnection
+        self._watched = threading.get_ident()
+        real = DuckDBConnection.execute_atomic
+        recorder = self
+
+        def recording(connection, *args, **kwargs):
+            recorder._record()
+            return real(connection, *args, **kwargs)
+
+        monkeypatch.setattr(DuckDBConnection, 'execute_atomic', recording)
+        return self
+
+
+class SidecarRecorder(_TransactionRecorder):
+    """Every transaction on the SQLite sidecar (``ExecutionJournal.transaction``):
+    the intent / reservation journal and the lifecycle tracker's durable record,
+    e.g. ``ServerOrderJournal.claim < Trader``.
+
+    The sidecar is shared with strategy_service and waits up to five seconds
+    for its lock (``BEGIN IMMEDIATE`` behind another writer): a transaction on
+    the event-loop thread is the loop standing still for that long.
+    """
+
+    _STORAGE_FILES = ('execution_journal.py', 'server_order_journal.py', 'execution_intents.py',
+                      'order_lifecycle.py')
+    _TRANSACTION_FILE = 'execution_journal.py'
+    _UNNAMED = 'ExecutionJournal'
+
+    def install(self, monkeypatch) -> 'SidecarRecorder':
+        """Watch the calling thread (the test's event loop runs on it)."""
+        from trader.data.execution_journal import ExecutionJournal
+        self._watched = threading.get_ident()
+        real = ExecutionJournal.transaction
+        recorder = self
+
+        def recording(journal):
+            recorder._record()
+            return real(journal)
+
+        monkeypatch.setattr(ExecutionJournal, 'transaction', recording)
+        return self
