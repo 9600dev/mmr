@@ -20,6 +20,14 @@ a refusal hands exactly one job to a worker thread; a refusal whose row cannot b
 written still places nothing; a stale close whose row cannot be written is still
 sent. Strict xfail (the owner's decision 20): a refusal, and the exit queued
 behind it, are answered while the row is still being written.
+
+What the plain tests say about the row's COST is structural, not a duration: the
+jobs a refusal hands to worker threads are listed (and every await under the lock
+is in the census of ``tests/test_placement_await_budget.py``), so a second job or
+a new wait is noticed. An append that is merely SLOW inside the one job is not:
+real time spent in a worker thread does not move the virtual clock, and no plain
+test here times it. That statement is the strict xfails at the end, whose store
+says how long it is held.
 """
 import asyncio
 
@@ -27,7 +35,7 @@ import duckdb
 import pytest
 
 from order_lock_harness import (CALLS, FOREIGN, LONG, SHORT, UNHELD, book_trader, close_trader, named,
-                                run_on_virtual_clock)
+                                placements_over, run_on_virtual_clock)
 from trader.data.event_store import EventType
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.trading_filter import TradingFilter
@@ -56,6 +64,18 @@ OPENS = [
 
 def _close(trader):
     return TraderServiceApi(trader).place_order_simple(LONG, 'SELL', None, 100, None, market_order=True)
+
+
+async def _written(placement):
+    """The placement's reply, once everything it started has ended.
+
+    Whether the reply waits for the audit row is the owner's decision 20 (the
+    strict xfails at the end): the statements about the ROW - that it exists,
+    what it says, that it is the one job handed to a thread - are read when the
+    row has been written, so they hold whether or not the reply waited for it."""
+    reply = await named('order', placement)
+    await placements_over()
+    return reply
 
 
 # The four ways the direct path refuses an open after it has built the order.
@@ -108,7 +128,7 @@ def test_a_refused_open_leaves_exactly_one_audit_row_that_describes_it(contract,
         trader = book_trader(BOOK)
         try:
             refuse(trader)
-            refused = await _open(trader, contract, quantity)
+            refused = await _written(_open(trader, contract, quantity))
             assert not refused.is_success() and reason in str(refused.error)
             assert trader.sent == []
             row, = _refused_rows(trader)
@@ -131,7 +151,7 @@ def test_a_close_that_went_stale_leaves_one_audit_row_and_is_still_sent():
         trader = book_trader(BOOK)
         try:
             _position_moves_before_the_chokepoint(trader)
-            placed = await _close(trader)
+            placed = await _written(_close(trader))
             assert placed.is_success(), placed.error
             assert [(a, q, c) for a, q, c, _when in trader.sent] == [('SELL', 100.0, LONG.conId)]
             row, = _refused_rows(trader)
@@ -148,7 +168,7 @@ def test_an_order_that_is_placed_leaves_no_refusal_row():
         trader = book_trader(BOOK)
         try:
             for call in (_open, _close):
-                assert (await call(trader)).is_success()
+                assert (await _written(call(trader))).is_success()
             assert _refused_rows(trader) == []
             assert len(trader.sent) == 2
         finally:
@@ -162,13 +182,20 @@ def test_an_order_that_is_placed_leaves_no_refusal_row():
 @pytest.mark.parametrize('refuse, reason', REFUSALS)
 def test_a_refusal_hands_one_job_to_a_worker_thread_and_it_is_the_row(refuse, reason):
     """Every job handed to a thread under the lock is a wait every other order
-    queues behind. A refusal has one, and it is the append of its row."""
+    queues behind. A refusal has one, and it is the append of its row.
+
+    A list, like the census: a change that hands a refusal a second job on
+    purpose (the gate's history read moved off the event loop - the fix of
+    BUG-68 - is one) states the new job's bound there and adds it here."""
     async def main(loop):
         trader = book_trader(BOOK)
         try:
             refuse(trader)
-            await _open(trader)
-            assert loop.thread_jobs == ['_MemoryEvents.append']
+            await _written(_open(trader))
+            assert loop.thread_jobs == ['_MemoryEvents.append'], (
+                f'the jobs a refusal hands to worker threads under the order lock are now {loop.thread_jobs}: '
+                'each is a wait every other order of the account queues behind. If the new one is meant, state '
+                'its bound in CENSUS (tests/test_placement_await_budget.py) and list it here')
         finally:
             close_trader(trader)
 

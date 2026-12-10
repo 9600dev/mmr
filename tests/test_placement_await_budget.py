@@ -252,10 +252,18 @@ def test_no_wait_under_the_order_lock_is_missing_from_the_census():
 
 def test_the_census_lists_nothing_that_is_no_longer_there():
     """The list only shrinks, and it does shrink: an entry whose wait is gone
-    is removed, so that the wait cannot come back unnoticed."""
+    is removed, so that the wait cannot come back unnoticed.
+
+    An entry also goes stale when the call is still made and only its
+    ``await asyncio.to_thread(...)`` is gone. That is not the list shrinking:
+    the call has moved ONTO the event loop, where it blocks everything."""
     found, _scope = _awaits_under_the_lock()
     stale = _pinned() - found
-    assert not stale, f'remove these from CENSUS - the code no longer waits for them: {sorted(stale.items())}'
+    assert not stale, (
+        f'the code no longer awaits these under the order lock: {sorted(stale.items())}. If the wait itself is '
+        'gone, remove the entry from CENSUS. If the call is still made WITHOUT `await asyncio.to_thread(...)`, '
+        'do not: it now runs on the event-loop thread, which stands still for as long as the store takes '
+        '(tests/test_no_storage_on_event_loop.py names the call)')
 
 
 def test_the_census_is_reading_the_placement_path():
