@@ -349,6 +349,54 @@ def test_an_opening_order_is_never_at_the_broker_before_its_order_history_has_an
 
 
 @pytest.mark.parametrize('path', ['direct path', 'approve path'])
+@pytest.mark.parametrize('slow', [1, 2, 3], ids=['the order rate', 'the submissions of the day', 'the fills of the day'])
+def test_the_open_that_follows_a_placed_open_is_never_at_the_broker_before_its_order_history_has_answered(
+        path, slow):
+    """The same statement for a Trader whose gate has answered before.
+
+    In the test above the slow read is among the first of the gate's life: a
+    deadline that expires there has nothing to answer from, so a cure that
+    refuses then passes it. Once an open has been placed there is something -
+    the history read for THAT order, or the approval it was given - and a
+    deadline answered from it sends the next open on a count that is one
+    order out of date, for as long as the trading database is held.
+    """
+    async def main(loop):
+        trader = book_trader(BOOK)
+
+        def open_(quantity):
+            if path == 'direct path':
+                return TraderServiceApi(trader).place_order_simple(
+                    UNHELD, 'BUY', None, quantity, None, market_order=True)
+            return trader.place_expressive_order(UNHELD, 'BUY', quantity, {'order_type': 'MARKET'})
+
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three reads are made
+            placed = await named('first open', open_(40))
+            assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            assert at_the_broker == 1
+            # the same gate, the same store: the read that is slow is one made for the NEXT open
+            history = _SlowHistory(trader.risk_gate.event_store, loop, slow)
+            trader.risk_gate.event_store = history
+            await named('next open', open_(25))
+            await asyncio.sleep(READ_TAKES_S)       # a read that was left behind in a worker answers
+            await placements_over()
+            assert history.answered_at is not None, (
+                f'the gate made {history.reads} history read(s) for the next open: the slow one was never made, '
+                'nothing is shown')
+            early = [when for _action, _quantity, _conid, when in trader.sent[at_the_broker:]
+                     if when < history.answered_at]
+            assert not early, (
+                f'the next opening order reached the broker at {early[0]:g} s; the order history it depends on '
+                f'answered at {history.answered_at:g} s')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
 def test_an_exit_does_not_wait_for_a_slow_order_history(path):
     """The control for the test above, and the other half of the cure: the
     history is an opening-policy input, so a reduction is at the broker at
