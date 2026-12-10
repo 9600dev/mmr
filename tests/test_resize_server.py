@@ -487,6 +487,92 @@ async def test_a_numpy_target_that_is_not_a_number_is_refused_like_any_other(res
 
 
 # ---------------------------------------------------------------------------
+# WP03-F2: a target that is a numpy integer at the least its type can hold
+# ---------------------------------------------------------------------------
+#
+# The one kind of numpy target for which the answer is NOT right. "Is the
+# target larger than the position" is ``abs(target) > abs(held)``, and the
+# abs() of a numpy signed integer at its type's minimum (int8 -128, int16
+# -32768, int32 -2**31, int64 -2**63) is that minimum again: a negative
+# number, larger than nothing. Such a target is never seen as a grow, and the
+# order it becomes is minted exit-class - no risk gate, no approval, no tier:
+#
+#     flat,       target int8  -128    ->  BUY    128   an opening
+#     short 100,  target int16 -32768  ->  BUY 32,668   through zero, a long of 32,568
+#     short 100,  target int8  -128    ->  BUY     28   asked to GROW the short, it buys
+#
+# The same numbers as Python's own are a grow and are deferred (the tests
+# above, and test_a_target_that_grows_or_crosses_zero_is_deferred_...).
+#
+# Not in the defect register; found 2026-12-10, when a contract clause of
+# resize_plan was found to fire on exactly the first of these. It is a defect
+# of the arithmetic as it stood inline at a46ee8a, and is not fixed here: the
+# correct behaviour is asserted and the tests are strict expected failures,
+# so the fix makes them pass and the marker expire.
+
+WP03_F2 = (
+    'WP03-F2 (not in the defect register; found 2026-12-10): a resize target that is a numpy signed '
+    "integer at its type's minimum passes the grow guard, because the abs() of that minimum is the "
+    'minimum again; the server then sends a BUY from flat, or a BUY through zero from a short, minted '
+    'exit-class. Reachable by a raw RPC client (a numpy scalar survives the wire); the SDK and the CLI '
+    'send Python numbers')
+
+
+async def _a_row_of_zero(trader):
+    """Flat, as IB reports an instrument that was closed during the session:
+    the answer to a positions request still carries its row, with a size of
+    zero (ib_async 3 delivers the Decimal)."""
+    trader.rows.insert(0, Position(trader.ib_account, stock(), Decimal('0'), Decimal('10')))
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy says "overflow" and carries on
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=WP03_F2)
+@pytest.mark.parametrize('target', [np.int8(-128), np.int16(-32768), np.int32(-2 ** 31), np.int64(-2 ** 63)])
+async def test_a_resize_of_a_flat_position_sends_nothing_whatever_kind_of_number_the_target_is(
+        resize_on, target):
+    """Flat in the pinned account. A target of -128 sent as a numpy int8 puts
+    a BUY of 128 at the broker; as an int64, -2**63 puts one of nine
+    quintillion shares there."""
+    result, trader = await resize_on(0, target, prepare=_a_row_of_zero)
+    assert trader.placed == [], f'{_new(trader)} sent from a flat position'
+    assert not result.is_success()
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=WP03_F2)
+@pytest.mark.parametrize(('held', 'target'), [
+    (-100, np.int16(-32768)),        # BUY 32,668: through zero, into a long of 32,568
+    (-63, np.int8(-128)),            # BUY 65: through zero by two shares
+    (-100, np.int8(-128)),           # BUY 28: a reduction nobody asked for
+    (-20_000, np.int16(-32768)),     # BUY 12,768
+])
+async def test_a_resize_asked_to_grow_a_short_sends_nothing_whatever_kind_of_number_the_target_is(
+        resize_on, held, target):
+    """A target BEYOND the short is a grow: an opening, which a resize never
+    sends. Read through a wrapped abs() it is a "trim" - of the distance from
+    the position to the far end of the type's range."""
+    result, trader = await resize_on(held, target)
+    assert trader.placed == [], f'{_new(trader)} sent for a target beyond a short of {-held}'
+    assert not result.is_success()
+
+
+@pytest.mark.asyncio
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize('target', [np.int8(-128), np.int64(-2 ** 63)])
+async def test_with_no_position_row_at_all_such_a_target_reaches_the_broker_as_nothing(resize_on, target):
+    """The same request for an instrument the account has no row for: the
+    position is the int 0, the "trim" is the wrapped number itself (-128), and
+    the placement chokepoint refuses a negative quantity. Nothing is sent -
+    today by that accident, after the fix by the rule. Only the harm is
+    asserted, so this holds either way."""
+    result, trader = await resize_on(0, target)
+    assert trader.placed == [] and submissions(trader) == []
+    assert not result.is_success()
+
+
+# ---------------------------------------------------------------------------
 # For all (held, target): the rule, against an oracle written here
 # ---------------------------------------------------------------------------
 
