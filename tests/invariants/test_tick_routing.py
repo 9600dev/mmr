@@ -363,3 +363,154 @@ class TestAConIdIsNeverLookedUpAsATicker:
     def test_a_quoted_4391_is_refused_or_is_amd_and_never_the_tokyo_ticker(self, tmp_path):
         runtime, trader = _configured_with(tmp_path, '["4391"]')
         assert 999001 not in runtime.strategies and 999001 not in trader.published
+
+
+# ---------------------------------------------------------------------------
+# Whatever instrument a signal NAMES.
+# ---------------------------------------------------------------------------
+#
+# ``Signal`` has a ``conid`` field, and a strategy's own code fills it in. The
+# stand-ins above leave it at 0, so with them alone the sentence "the SignalWork
+# the executor is handed carries that conId" was checked only for signals that
+# name nothing: a runtime that executed a signal on the instrument the signal
+# NAMES - passing ``signal.conid or conId`` on, for an in-process strategy or for
+# a worker's result - passed this file and every other test in the repository.
+# A strategy would then trade whatever instrument its code wrote, declared or
+# not. Below, every signal names an instrument: the one its bar came from,
+# another one the strategy declared, one only another strategy declared, or one
+# nobody declared.
+
+NOBODYS = 404
+
+_ELSEWHERE = '''
+from trader.trading.strategy import Strategy, Signal
+from trader.objects import Action
+
+class Elsewhere(Strategy):
+    """Buys on every bar and addresses its signal to the instrument it was told to name."""
+    NAMED = 0
+    def on_prices(self, prices):
+        return Signal(self.name, Action.BUY, 0.6, 0.4, conid=self.NAMED,
+                      metadata={'named': self.NAMED, 'closes': sorted({float(value) for value in prices['close']})})
+'''
+
+
+class ChildThatNamesAnInstrument(RecordingChild):
+    """The child process of an ``Elsewhere`` strategy: answers BUY at once, with
+    a signal addressed to the instrument in its deployment's ``NAMED``."""
+    answered = []
+
+    def __init__(self, *, context, initial_state, **_):
+        super().__init__(context=context, initial_state=initial_state)
+        self.named = context.params['NAMED']
+
+    def submit(self, conid, frame, bar_ts, generation, on_result, on_error, max_pending=None):
+        type(self).answered.append((self.name, conid, self.named))
+        on_result(CallbackResult(conid, bar_ts, generation,
+                                 Signal(self.name, Action.BUY, 0.6, 0.4, conid=self.named)))
+        return True
+
+
+def _naming_service(directory, isolated):
+    runtime = _service(directory, TraderService(), isolated=isolated)
+    (Path(directory) / 'strategies' / 'elsewhere.py').write_text(_ELSEWHERE)
+    return runtime
+
+
+def _naming_entry(name, conids, universe, named):
+    entry = _entry(name, conids, universe)
+    entry.update(module='elsewhere.py', class_name='Elsewhere', params={'NAMED': named})
+    return entry
+
+
+def _what_the_signals_named(runtime, isolated):
+    """(strategy, the instrument its bar came from, the instrument its signal
+    named), for every signal a stand-in returned."""
+    if isolated:
+        return list(ChildThatNamesAnInstrument.answered)
+    return [(call.args[1].source_name, int(call.args[1].metadata['closes'][0]), call.args[1].metadata['named'])
+            for call in runtime.zmq_messagebus_client.write.call_args_list]
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=list(HealthCheck))
+@given(deployments=st.fixed_dictionaries({name: _DEPLOYMENT for name in NAMES}),
+       named=st.fixed_dictionaries({name: st.sampled_from(CONIDS + (NOBODYS,)) for name in NAMES}),
+       steps=st.lists(st.tuples(st.sampled_from(CONIDS), st.integers(min_value=1, max_value=45)),
+                      min_size=6, max_size=45),
+       isolated=st.booleans())
+def test_a_signal_is_executed_on_the_instrument_its_bar_came_from_whatever_instrument_it_names(
+        deployments, named, steps, isolated):
+    directory = tempfile.mkdtemp(prefix='wp13-named-')
+    ChildThatNamesAnInstrument.answered = []
+    installed = callback_worker_module.StrategyCallbackWorker
+    callback_worker_module.StrategyCallbackWorker = ChildThatNamesAnInstrument
+    try:
+        runtime = _naming_service(directory, isolated)
+        _configure(runtime, [_naming_entry(name, d['conids'], d['universe'], named[name])
+                             for name, d in deployments.items()])
+        for name, d in deployments.items():
+            if d['running']:
+                assert runtime.enable_strategy(name) == StrategyState.RUNNING
+
+        clock, volume, ticks = OPEN, dict.fromkeys(CONIDS, 1000), {conid: [] for conid in CONIDS}
+        for conid, seconds in steps:
+            clock += pd.Timedelta(seconds=seconds)
+            volume[conid] += 5
+            ticks[conid].append(clock)
+            _tick(runtime, conid, clock, volume[conid])
+
+        # The model is the one above: the instrument is the one whose bar completed.
+        declared = {name: set(d['conids']) | set(UNIVERSES.get(d['universe'], ())) for name, d in deployments.items()}
+        completed = {conid: sorted({stamp.floor('min') for stamp in stamps} - {stamps[-1].floor('min')})
+                     if stamps else [] for conid, stamps in ticks.items()}
+        expected = Counter((name, conid, bar) for name, d in deployments.items() if d['running']
+                           for conid in declared[name] for bar in completed[conid])
+
+        handed = Counter((work.strategy_name, work.conid, pd.Timestamp(work.bar_ts).tz_convert('UTC'))
+                         for work in runtime.handed)
+        assert handed == expected, 'a signal was executed on an instrument other than the one its bar came from'
+
+        # ...and the stand-ins did what this test is about: every signal was
+        # addressed to its deployment's NAMED instrument, whichever bar it was for.
+        answers = _what_the_signals_named(runtime, isolated)
+        assert Counter((name, conid) for name, conid, _ in answers) == Counter(
+            (name, conid) for name, conid, _ in expected.elements())
+        assert all(instrument == named[name] for name, _, instrument in answers)
+    finally:
+        callback_worker_module.StrategyCallbackWorker = installed
+        DuckDBConnection._instances.clear()
+        shutil.rmtree(directory, ignore_errors=True)
+
+
+class TestASignalThatNamesAnotherInstrument:
+    """One at a time: 'a' watches 11 and nothing else, 'b' watches 22."""
+
+    @pytest.mark.parametrize('isolated', [False, True], ids=['in-process', 'child-process'])
+    @pytest.mark.parametrize('named', [22, 33, NOBODYS],
+                             ids=['one-another-strategy-declared', 'one-the-trader-knows-and-nobody-declared',
+                                  'one-nobody-knows'])
+    def test_is_executed_on_the_instrument_its_bar_came_from(self, tmp_path, monkeypatch, isolated, named):
+        ChildThatNamesAnInstrument.answered = []
+        monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', ChildThatNamesAnInstrument)
+        runtime = _naming_service(tmp_path, isolated)
+        _configure(runtime, [_naming_entry('a', [11], None, named), _naming_entry('b', [22], None, 0)])
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+
+        for minute in range(3):                          # two completed bars of 11; 22 trades and b is not running
+            _tick(runtime, 11, OPEN + pd.Timedelta(minutes=minute, seconds=5), 1000 + minute)
+            _tick(runtime, 22, OPEN + pd.Timedelta(minutes=minute, seconds=7), 1000 + minute)
+
+        assert _what_the_signals_named(runtime, isolated) == [('a', 11, named)] * 2, 'the stand-in did name it'
+        assert [(work.strategy_name, work.conid) for work in runtime.handed] == [('a', 11)] * 2
+        assert _routed(runtime, 'a') == [11], 'and naming an instrument does not subscribe to it'
+
+    @pytest.mark.parametrize('isolated', [False, True], ids=['in-process', 'child-process'])
+    def test_control_a_signal_that_names_its_own_instrument_is_executed_there(self, tmp_path, monkeypatch, isolated):
+        ChildThatNamesAnInstrument.answered = []
+        monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', ChildThatNamesAnInstrument)
+        runtime = _naming_service(tmp_path, isolated)
+        _configure(runtime, [_naming_entry('a', [11], None, 11)])
+        assert runtime.enable_strategy('a') == StrategyState.RUNNING
+        for minute in range(2):
+            _tick(runtime, 11, OPEN + pd.Timedelta(minutes=minute, seconds=5), 1000 + minute)
+        assert [(work.strategy_name, work.conid) for work in runtime.handed] == [('a', 11)]
