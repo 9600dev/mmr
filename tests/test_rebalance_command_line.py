@@ -460,6 +460,71 @@ def test_reconcile_dry_run_is_passed_through_and_writes_nothing(tmp_path):
     assert code == 0 and len(gateway.recorded) == 2
 
 
+def _two_sleeves_one_store():
+    """Sleeve `s2p` bought 25 AAPL (proposal 1, order 901) and sleeve `beta` 7 MSFT and 4 TSLA (proposals
+    2 and 3, orders 902 and 903): one proposal store, one broker, one journal. Nothing is journaled.
+    Each sleeve also has a proposal of an older batch that was never approved (#4 is s2p's, #5 beta's)."""
+    aapl, aapl_receipt = filled_order(901, 'AAPL', 'BUY', 25, 200.0, exec_id='x1')
+    msft, msft_receipt = filled_order(902, 'MSFT', 'BUY', 7, 400.0, exec_id='x2')
+    tsla, tsla_receipt = filled_order(903, 'TSLA', 'BUY', 4, 250.0, exec_id='x3')
+    beta = dict(group='sleeve_beta', source='rebalance:beta:2026-08-31')
+    return FakeGateway(proposals=[executed(1, 'AAPL', 'BUY', 25), executed(2, 'MSFT', 'BUY', 7, **beta),
+                                  executed(3, 'TSLA', 'BUY', 4, **beta),
+                                  executed(4, 'AAPL', 'BUY', 1, status='PENDING'),
+                                  executed(5, 'MSFT', 'BUY', 2, status='PENDING', **beta)],
+                       evidence=evidence([aapl, msft, tsla], [aapl_receipt, msft_receipt, tsla_receipt]),
+                       positions={'AAPL': 25, 'MSFT': 7, 'TSLA': 4}, prices=PRICES)
+
+
+def test_every_command_is_about_the_sleeve_it_is_given(tmp_path, capsys):
+    """Every other test of this file types `s2p`. A command line that reconciled, checked or planned
+    `s2p` whatever it was told passed all of them."""
+    gateway = _two_sleeves_one_store()
+    write_targets(tmp_path / 'dir', make_doc(sleeve='beta', weights={'MSFT': 0.28, 'TSLA': 0.1}), sleeve_dir=True)
+    beta = ['--sleeve', 'beta', '--targets-dir', str(tmp_path / 'dir'), *TODAY]
+
+    code, out = run(['plan', *beta], gateway)                      # beta's fills are not journaled: refused
+    assert (code, out) == (1, '') and gateway.journal == {}
+    code, out = run(['status', 'beta', '--targets-dir', str(tmp_path / 'dir'), '--json'], gateway)
+    assert code == 0 and json.loads(out)['journal']['detail'].startswith('UNRECONCILED_EXECUTIONS: ')
+
+    code, out = run(['reconcile', '--sleeve', 'beta', '--dry-run', '--json'], gateway)
+    report = json.loads(out)
+    assert code == 0 and report['sleeve'] == 'beta' and report['inserted'] == 0 and gateway.recorded == []
+    assert [(row['ticker'], row['quantity']) for row in report['matched']] == [('MSFT', 7.0), ('TSLA', 4.0)]
+    code, out = run(['reconcile', '--sleeve', 'beta', '--json'], gateway)
+    report = json.loads(out)
+    assert code == 0 and report['sleeve'] == 'beta' and report['inserted'] == 2
+    assert report['holdings'] == {'MSFT': 7.0, 'TSLA': 4.0}
+    assert gateway.journal == {'beta': {'MSFT': 7.0, 'TSLA': 4.0}}             # filed under beta; s2p has no journal
+    assert [(fill.sleeve, fill.ticker, fill.proposal_id) for fill in gateway.recorded] == [
+        ('beta', 'MSFT', 2), ('beta', 'TSLA', 3)]
+
+    code, out = run(['plan', *beta, '--json'], gateway)            # now current: sized from BETA's journal
+    plan = json.loads(out)
+    assert code == 0 and (plan['sleeve'], plan['group']) == ('beta', 'sleeve_beta')
+    assert plan['holdings_before'] == {'MSFT': 7, 'TSLA': 4} and plan['orders'] == []
+    code, out = run(['status', 'beta', '--targets-dir', str(tmp_path / 'dir'), '--json'], gateway)
+    status = json.loads(out)
+    assert code == 0 and (status['sleeve'], status['group']) == ('beta', 'sleeve_beta')
+    assert status['journal'] == {'current': True, 'detail': ''}
+    assert {line['symbol']: line['shares'] for line in status['holdings']} == {'MSFT': 7, 'TSLA': 4}
+    assert [proposal['id'] for proposal in status['open_proposals']] == [5]        # beta's, not s2p's #4
+    assert [proposal['id'] for proposal in plan['open_proposals']] == [5]
+    capsys.readouterr()
+    code, out = run(['propose', *beta], gateway)                   # an older batch of BETA's is open: #5, not #4
+    assert code == 1 and gateway.propose_calls == []
+    assert capsys.readouterr().err == ('refused (SLEEVE_BUSY): sleeve beta has open proposals from another batch: '
+                                       '#5 (rebalance:beta:2026-08-31); resolve them before proposing a new batch\n')
+
+    code, out = run(['status', 's2p', '--json'], gateway)          # ... and s2p is still behind, by its own 25 AAPL
+    assert code == 0 and 'AAPL +25' in json.loads(out)['journal']['detail']
+    assert [proposal['id'] for proposal in json.loads(out)['open_proposals']] == [4]
+    code, out = run(['reconcile', '--sleeve', 's2p', '--json'], gateway)
+    assert code == 0 and json.loads(out)['holdings'] == {'AAPL': 25.0}
+    assert gateway.journal == {'beta': {'MSFT': 7.0, 'TSLA': 4.0}, 's2p': {'AAPL': 25.0}}
+
+
 def test_the_band_and_the_sells_only_flag_reach_the_planner(tmp_path):
     path = write_targets(tmp_path, make_doc(weights={'MSFT': 0.9}))                   # 22 MSFT; AAPL has left
     gateway = FakeGateway(prices=PRICES, fills=held(AAPL=10, MSFT=12), positions={'AAPL': 10, 'MSFT': 12})

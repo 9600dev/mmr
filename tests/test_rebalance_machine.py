@@ -40,6 +40,14 @@ the sequence.
 Its journal is the fake's, which drops a repeated execution by itself: that the REBALANCER journals
 an execution once is shown over the production journal, by the pinned sequences further down and by
 P13 of tests/invariants/test_rebalance_journal_current.py.
+
+A sleeve has a NAME, and until the second review every sleeve here - and in every other rebalancer
+test - was called `s2p`: journal rows written under `s2p`, the journal of `s2p` read by the planner
+and `reconcile --sleeve` reconciling `s2p` whatever it was told all passed. The machine now draws the
+name, and the (fake) journal table also holds another sleeve's journal - 1,000 AAA under the name
+`s2p` whenever the sleeve is called something else - which must be as it was after every step. Two
+pinned sequences run two sleeves in ONE account, one proposal store and one production journal
+through the command line. P14 of the spec says the same for all pairs of histories.
 """
 from __future__ import annotations
 
@@ -83,24 +91,40 @@ class Sleeve:
     Its journal is the fake's (fast: what the state machine needs) or, with ``stored_journal``, the
     production ``SleeveFillsStore`` in a DuckDB file of its own - the only journal over which "an
     execution is journaled once" says anything about the rebalancer rather than about the fake.
+
+    ``name`` is the sleeve's: every test of this file was of a sleeve called ``s2p`` until the second
+    review, and a rebalancer that journaled, read or reconciled ``s2p`` whatever it was asked passed
+    them all. ``beside`` is another ``Sleeve`` to share the broker ACCOUNT, the proposal store and the
+    journal table with - two sleeves trading the same names, as two sleeves of one paper account do.
+    ``neighbour`` puts a journal of that name into the same (fake) table: rows that are not this
+    sleeve's, and that nothing it does may change or count.
     """
 
-    def __init__(self, weights, seed=None, band: str = '0.25', outside: float = 0.0, stored_journal: bool = False):
+    NEIGHBOURS_ROWS = {'AAA': 1000.0, 'DDD': 3.0}
+
+    def __init__(self, weights, seed=None, band: str = '0.25', outside: float = 0.0, stored_journal: bool = False,
+                 name: str = 's2p', beside: 'Sleeve | None' = None, neighbour: str = ''):
         self._tmp = tempfile.TemporaryDirectory()
-        self.path = write_targets(Path(self._tmp.name), make_doc(weights=weights, capital_usd=CAPITAL))
+        self.name, self.group, self.neighbour = name, f'sleeve_{name}', neighbour
+        self.path = write_targets(Path(self._tmp.name), make_doc(weights=weights, capital_usd=CAPITAL, sleeve=name))
         self.targets = load_targets(self.path)
         self.target = {name: int(weights.get(name, 0.0) * CAPITAL // price) for name, price in PRICES.items()}
         self.band = band
-        self.broker = Broker()
-        self.gateway = (StoredJournalBrokerGateway(self.broker, prices=PRICES,
-                                                   duckdb_path=Path(self._tmp.name) / 'sleeve.duckdb')
-                        if stored_journal else BrokerGateway(self.broker, prices=PRICES))
+        if beside is not None:
+            self.broker, self.gateway = beside.broker, beside.gateway
+        else:
+            self.broker = Broker()
+            seeded = {'fills': {neighbour: dict(self.NEIGHBOURS_ROWS)}} if neighbour else {}
+            self.gateway = (StoredJournalBrokerGateway(self.broker, prices=PRICES,
+                                                       duckdb_path=Path(self._tmp.name) / 'sleeve.duckdb')
+                            if stored_journal else BrokerGateway(self.broker, prices=PRICES, **seeded))
+        self.stored_journal = isinstance(self.gateway, StoredJournalBrokerGateway)
         self.operator = Operator(self.gateway)
         self.refusal = ''
         if outside:
             self.broker.trade_outside_the_sleeve(OUTSIDE_ONLY, outside)
-        for name, shares in sorted((seed or {}).items()):
-            self._earlier_batch(name, shares)
+        for ticker, shares in sorted((seed or {}).items()):
+            self._earlier_batch(ticker, shares)
         if seed:
             assert self.reconcile() == 0
 
@@ -110,10 +134,19 @@ class Sleeve:
     def _earlier_batch(self, name: str, shares: int) -> None:
         """Last month's BUY: proposed, approved, filled - and journaled by the reconcile that follows."""
         record = ProposalRecord(id=len(self.gateway.proposals) + 1, symbol=name, action='BUY', quantity=float(shares),
-                                status='PENDING', source='rebalance:s2p:2026-08-31', group='sleeve_s2p')
+                                status='PENDING', source=f'rebalance:{self.name}:2026-08-31', group=self.group)
         self.gateway.proposals.append(record)
         order = self.operator.approve(record)
         self.broker.fill(order.order_id, shares)
+
+    # -- what is this sleeve's, in an account and a proposal store it may share --------------------
+    def proposals(self, *statuses: str) -> list[ProposalRecord]:
+        return [record for record in self.gateway.proposals
+                if record.group == self.group and (not statuses or record.status in statuses)]
+
+    def orders(self) -> list:
+        mine = {record.id for record in self.proposals()}
+        return [order for order in self.broker.orders.values() if order.proposal_id in mine]
 
     # -- the command line ------------------------------------------------------------------------
     def _run(self, argv) -> tuple[int, str]:
@@ -140,30 +173,36 @@ class Sleeve:
         return code, self.gateway.proposals[before:]
 
     def reconcile(self) -> int:
-        return self._run(['reconcile', '--sleeve', 's2p'])[0]
+        return self._run(['reconcile', '--sleeve', self.name])[0]
 
     def newly_journaled(self) -> int | None:
         """`reconcile --json`: how many executions it reports as new to the journal - None when it fails."""
-        code, out = self._run(['reconcile', '--sleeve', 's2p', '--json'])
+        code, out = self._run(['reconcile', '--sleeve', self.name, '--json'])
         return int(json.loads(out)['inserted']) if code == 0 else None
 
     # -- broker truth ----------------------------------------------------------------------------
     def held(self, name: str) -> float:
         """What the sleeve's own orders have executed: its position, whatever the journal says."""
-        return self.broker.executed(name)
+        return float(sum(order.sign * order.filled for order in self.orders() if order.symbol == name))
 
     def working(self, name: str) -> float:
         """Signed shares its orders can still execute."""
-        return float(sum(order.sign * order.remaining for order in self.broker.working_orders()
-                         if order.symbol == name))
+        return float(sum(order.sign * order.remaining for order in self.orders()
+                         if order.working and order.symbol == name))
 
     def proposed(self, name: str) -> float:
         """Signed shares in proposals an approval would still send."""
         return float(sum((1 if record.action == 'BUY' else -1) * float(record.quantity or 0)
-                         for record in self.operator.proposals('PENDING', 'APPROVED') if record.symbol == name))
+                         for record in self.proposals('PENDING', 'APPROVED') if record.symbol == name))
+
+    def journal_of(self, sleeve: str) -> dict:
+        """The per-name sums the journal holds under a sleeve's name - this one's or another's."""
+        if self.stored_journal:
+            return dict(self.gateway.store.holdings(sleeve))
+        return {name: quantity for name, quantity in self.gateway.journal.get(sleeve, {}).items()}
 
     def journal(self, name: str) -> float:
-        return float(self.gateway.journal.get('s2p', {}).get(name, 0.0))
+        return float(self.journal_of(self.name).get(name, 0.0))
 
     def journal_is_behind(self) -> bool:
         """Some name's executions are not all in the journal: the sleeve reads as holding less than it does."""
@@ -184,13 +223,19 @@ class Sleeve:
     def check(self) -> None:
         assert self.asked_twice() == {}
         for name in PRICES:
-            selling = -sum(order.sign * order.remaining for order in self.broker.working_orders()
-                           if order.symbol == name and order.action == 'SELL')
-            selling += sum(float(record.quantity or 0) for record in self.operator.proposals('PENDING', 'APPROVED')
+            selling = -sum(order.sign * order.remaining for order in self.orders()
+                           if order.working and order.symbol == name and order.action == 'SELL')
+            selling += sum(float(record.quantity or 0) for record in self.proposals('PENDING', 'APPROVED')
                            if record.symbol == name and record.action == 'SELL')
             assert selling <= self.held(name), f'{name}: selling {selling:g} of the {self.held(name):g} it holds'
             assert self.broker.positions.get(name, 0.0) >= 0
         assert all(record.symbol != OUTSIDE_ONLY for record in self.gateway.proposals)
+        if self.neighbour:
+            # the other journal in the table is as it was, and nothing of this sleeve's is filed
+            # under any name but its own
+            assert self.journal_of(self.neighbour) == self.NEIGHBOURS_ROWS
+            assert set(self.gateway.journal) <= {self.name, self.neighbour}
+            assert all(fill.sleeve == self.name for fill in self.gateway.recorded)
 
 
 # ---------------------------------------------------------------------------
@@ -422,6 +467,103 @@ def test_over_the_production_journal_a_sale_sent_as_two_orders_leaves_the_sleeve
         sleeve.close()
 
 
+# ---------------------------------------------------------------------------
+# Two sleeves in one account, one proposal store and one journal table
+# ---------------------------------------------------------------------------
+
+def _filed(sleeve: Sleeve) -> dict:
+    """Every row of the journal table by the sleeve it is filed under, read off the table itself."""
+    return {name: sorted((row.ticker, row.quantity) for row in rows)
+            for name, rows in sleeve.gateway.journals().items()}
+
+
+def _approved_and_filled(sleeve: Sleeve, batch) -> None:
+    for record in batch:
+        order = sleeve.operator.approve(record)
+        sleeve.broker.fill(order.order_id, order.remaining)
+
+
+def test_two_sleeves_in_one_account_and_one_journal_keep_their_own_books_through_the_command_line():
+    """`alpha` targets 100 AAA and 125 BBB, `s2p_live` 50 AAA and 40 CCC: the same account, the same
+    proposal store, the same `sleeve_fills` table, and one name in common. Each command is typed for one
+    of them and is about that one: what it journals is filed under its name, what it plans is sized
+    from its journal, and the other's unjournaled executions are the other's problem."""
+    alpha = Sleeve(WEIGHTS[0], name='alpha', stored_journal=True)
+    live = Sleeve(WEIGHTS[1], name='s2p_live', beside=alpha)
+    try:
+        code, batch = alpha.propose()
+        assert code == 0 and sorted((r.action, r.quantity, r.symbol, r.group, r.source) for r in batch) == [
+            ('BUY', 100.0, 'AAA', 'sleeve_alpha', 'rebalance:alpha:2026-09-28'),
+            ('BUY', 125.0, 'BBB', 'sleeve_alpha', 'rebalance:alpha:2026-09-28')]
+        code, created = alpha.propose()                      # its own open batch blocks a second one ...
+        assert (code, created) == (1, []) and 'DUPLICATE_BATCH' in alpha.refusal
+        _approved_and_filled(alpha, batch)
+        code, created = alpha.propose()                      # filled and not journaled: alpha may not plan
+        assert (code, created) == (1, []) and 'UNRECONCILED_EXECUTIONS' in alpha.refusal
+        assert _filed(alpha) == {}
+
+        # ... and the other sleeve may: nothing of ITS is unjournaled or open, and the 100 AAA in the
+        # account are not its own - it buys its whole target
+        code, batch = live.propose()
+        assert code == 0 and sorted((r.action, r.quantity, r.symbol, r.group, r.source) for r in batch) == [
+            ('BUY', 40.0, 'CCC', 'sleeve_s2p_live', 'rebalance:s2p_live:2026-09-28'),
+            ('BUY', 50.0, 'AAA', 'sleeve_s2p_live', 'rebalance:s2p_live:2026-09-28')]
+        code, created = live.propose()
+        assert (code, created) == (1, []) and 'DUPLICATE_BATCH' in live.refusal
+        assert sorted(live.gateway.groups) == ['sleeve_alpha', 'sleeve_s2p_live']       # each batch made its own group
+        assert {record.metadata['rebalance']['sleeve'] for record in batch} == {'s2p_live'}
+        _approved_and_filled(live, batch)
+        assert alpha.broker.positions == {'AAA': 150.0, 'BBB': 125.0, 'CCC': 40.0}
+
+        assert alpha.newly_journaled() == 2                  # `reconcile --sleeve alpha`: alpha's two, under alpha
+        assert _filed(alpha) == {'alpha': [('AAA', 100.0), ('BBB', 125.0)]}
+        code, created = alpha.propose()                      # alpha is current and on target ...
+        assert (code, created) == (1, []) and 'NOTHING_TO_DO' in alpha.refusal
+        code, created = live.propose()                       # ... and the other sleeve is still behind
+        assert (code, created) == (1, []) and 'UNRECONCILED_EXECUTIONS' in live.refusal
+
+        assert live.newly_journaled() == 2
+        assert _filed(alpha) == {'alpha': [('AAA', 100.0), ('BBB', 125.0)], 's2p_live': [('AAA', 50.0), ('CCC', 40.0)]}
+        assert alpha.journal_of('alpha') == {'AAA': 100.0, 'BBB': 125.0}
+        assert live.journal_of('s2p_live') == {'AAA': 50.0, 'CCC': 40.0} and live.journal_of('s2p') == {}
+        for sleeve in (alpha, live):                         # again, for each: nothing new, nothing to do
+            assert sleeve.newly_journaled() == 0
+            code, created = sleeve.propose()
+            assert (code, created) == (1, []) and 'NOTHING_TO_DO' in sleeve.refusal
+            sleeve.check()
+        assert (alpha.held('AAA'), live.held('AAA'), alpha.broker.positions['AAA']) == (100.0, 50.0, 150.0)
+    finally:
+        live.close()
+        alpha.close()
+
+
+def test_a_sleeve_that_leaves_a_name_sells_its_own_shares_of_it_and_the_other_sleeves_stay():
+    """`s2p` holds 100 AAA and AAA has left its targets; `s2p_live` - a sleeve whose name begins with the
+    other's - holds 50 AAA and is on target in it. The account holds 150. `s2p` sells its 100, not 150,
+    its sale is journaled against ITS journal, and the other sleeve's 50 are neither sold nor bought."""
+    s2p = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0', stored_journal=True)             # targets: BBB, CCC, DDD
+    live = Sleeve(WEIGHTS[1], seed={'AAA': 50}, band='0', name='s2p_live', beside=s2p)     # targets: 50 AAA, 40 CCC
+    try:
+        assert _filed(s2p) == {'s2p': [('AAA', 100.0)], 's2p_live': [('AAA', 50.0)]}
+        assert s2p.broker.positions == {'AAA': 150.0}
+        code, batch = s2p.propose(sells_only=True)
+        assert code == 0 and [(r.action, r.quantity, r.symbol, r.group) for r in batch] == [
+            ('SELL', 100.0, 'AAA', 'sleeve_s2p')]
+        _approved_and_filled(s2p, batch)
+        assert s2p.newly_journaled() == 1
+        assert _filed(s2p) == {'s2p': [('AAA', -100.0), ('AAA', 100.0)], 's2p_live': [('AAA', 50.0)]}
+        assert (s2p.journal('AAA'), live.journal('AAA'), s2p.broker.positions['AAA']) == (0.0, 50.0, 50.0)
+        code, batch = live.propose()                         # on target in AAA: it buys its CCC and nothing else
+        assert code == 0 and [(r.action, r.quantity, r.symbol, r.group) for r in batch] == [
+            ('BUY', 40.0, 'CCC', 'sleeve_s2p_live')]
+        assert all(action == 'BUY' and name != 'AAA' for action, _, name in s2p.planned())
+        for sleeve in (s2p, live):
+            sleeve.check()
+    finally:
+        live.close()
+        s2p.close()
+
+
 @pytest.mark.parametrize('order_ids, receipts, resolved', [
     ((901,), [('a', 901, 40.0)], True),                              # one order: its receipt covers the 40
     ((901, 902), [('a', 901, 25.0), ('b', 902, 15.0)], False),       # two orders: 25 + 15 cover the 40 - refused
@@ -623,9 +765,14 @@ class SleeveMachine(RuleBasedStateMachine):
 
     @initialize(weights=st.sampled_from(WEIGHTS),
                 seed=st.dictionaries(st.sampled_from(sorted(PRICES)), st.sampled_from([10, 60, 130]), max_size=3),
-                band=st.sampled_from(['0', '0.25', '2']), outside=st.sampled_from([0.0, 0.0, 40.0]))
-    def a_sleeve(self, weights, seed, band, outside):
-        self.sleeve = Sleeve(weights, seed=seed, band=band, outside=outside)
+                band=st.sampled_from(['0', '0.25', '2']), outside=st.sampled_from([0.0, 0.0, 40.0]),
+                name=st.sampled_from(['s2p', 'alpha', 's2p_live']))
+    def a_sleeve(self, weights, seed, band, outside, name):
+        # The table also holds the journal of another sleeve, which holds two of the same names - under
+        # the name `s2p` whenever this sleeve is called something else, so that a rebalancer that reads
+        # or writes `s2p` whatever it is asked finds 1,000 AAA there, or leaves its rows there.
+        self.sleeve = Sleeve(weights, seed=seed, band=band, outside=outside, name=name,
+                             neighbour='s2p' if name != 's2p' else 's2p_live')
 
     # -- the rebalancer --------------------------------------------------------------------------
     @precondition(lambda self: self._what_a_plan_reads() != self._planned_in)
@@ -655,7 +802,7 @@ class SleeveMachine(RuleBasedStateMachine):
             # executions the journal lacks: the sleeve would read as holding less than it does
             assert code == 1 and created == [], 'proposed on a journal that is behind the broker'
         if code == 0:
-            assert created and all(record.status == 'PENDING' and record.group == 'sleeve_s2p'
+            assert created and all(record.status == 'PENDING' and record.group == sleeve.group
                                    and record.source == sleeve.targets.source for record in created)
             assert all(float(record.quantity) == int(record.quantity) >= 1 for record in created)
             assert not sells_only or all(record.action == 'SELL' for record in created)

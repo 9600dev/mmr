@@ -179,6 +179,28 @@ class StoredJournal:
         self.calls.append(('record_fills', {'n': len(fills)}))
         return self.store.record(fills)
 
+    def journals(self) -> dict:
+        """Every row of the table, by the sleeve it is FILED under - whatever name that is. Read off the
+        table itself in one go, not through the store's per-sleeve reads: which sleeve a row belongs to
+        is then not the answer of the code under test."""
+        from trader.rebalance.fills import TABLE
+        from trader.rebalance.ports import Fill
+
+        def _read(conn) -> list:
+            if not self.store._exists(conn):
+                return []
+            return conn.execute(
+                'SELECT sleeve, ticker, trade_date, quantity, price, commission, exec_id, order_id, proposal_id, '
+                f'recorded_at FROM {TABLE} ORDER BY sleeve, trade_date, recorded_at, exec_id').fetchall()
+
+        filed: dict = {}
+        for row in self.store.db.execute_atomic(_read):
+            filed.setdefault(str(row[0]), []).append(Fill(
+                sleeve=str(row[0]), ticker=str(row[1]), trade_date=row[2], quantity=float(row[3]),
+                price=None if row[4] is None else float(row[4]), commission=None if row[5] is None else float(row[5]),
+                exec_id=str(row[6]), order_id=str(row[7]), proposal_id=int(row[8]), recorded_at=row[9]))
+        return filed
+
 
 class StoredJournalGateway(StoredJournal, FakeGateway):
     """``FakeGateway`` (evidence built by hand) over the production journal."""
