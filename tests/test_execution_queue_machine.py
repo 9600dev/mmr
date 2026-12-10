@@ -283,6 +283,22 @@ def test_the_stop_sentinel_waits_for_everything_admitted_before_and_after_it():
     assert q.get() is None and q.get() is None      # and it stays stopped
 
 
+def test_a_bar_is_served_before_a_management_pass_requested_at_the_same_clock_reading():
+    """Arrival order on a clock too coarse to tell two admissions apart: a bar waits behind
+    at most the one pass that was requested BEFORE it arrived, so a pass requested after
+    the bar at the same reading does not go first (the bar carries the time-exit check)."""
+    clock = SteppedClock()
+    real = execution_queue_module.time
+    execution_queue_module.time = clock
+    try:
+        q = ExecutionWorkQueue()
+        bar, management = _work(KEYS[0], None, 'bar'), ManagementWork()
+        assert q.put(bar) and q.put(management)             # the clock did not move in between
+        assert q.get() is bar and q.get() is management
+    finally:
+        execution_queue_module.time = real
+
+
 def test_a_blocked_worker_is_woken_by_new_work():
     q = ExecutionWorkQueue()
     served = []
@@ -305,12 +321,22 @@ def test_a_wait_with_a_deadline_gives_up_at_the_deadline_and_not_before():
         waits = []
 
         def wait(remaining):                        # the condition's wait: time passes, nothing arrives
+            assert remaining > 0, 'the queue asked to wait for no time at all'
             waits.append(remaining)
             clock.now += remaining
         q._condition.wait = wait
         with pytest.raises(queue.Empty):
             q.get(timeout=2.5)
         assert waits == [2.5] and clock.now == 1002.5
+
+        def woken_early(remaining):                 # woken with nothing to serve, half a second early
+            assert remaining > 0, 'the queue asked to wait for no time at all'
+            waits.append(remaining)
+            clock.now += 2.0 if remaining > 0.5 else remaining
+        q._condition.wait = woken_early
+        with pytest.raises(queue.Empty):
+            q.get(timeout=2.5)
+        assert waits[1:] == [2.5, 0.5] and clock.now == 1005.0, 'it waits out what is left, and no longer'
 
         late = _work(KEYS[0], None, 'arrives while waiting')
 
@@ -320,13 +346,13 @@ def test_a_wait_with_a_deadline_gives_up_at_the_deadline_and_not_before():
             assert q.admit(late) is None
         q._condition.wait = work_arrives
         assert q.get(timeout=4.0) is late
-        assert waits == [2.5, 4.0]
+        assert waits[3:] == [4.0]
 
         def no_deadline(remaining):
             waits.append(remaining)
             assert q.put(None)
         q._condition.wait = no_deadline
-        assert q.get() is None and waits[-1] is None    # no timeout: wait until told
+        assert q.get() is None and waits[4:] == [None]  # no timeout: wait until told
     finally:
         execution_queue_module.time = real
 

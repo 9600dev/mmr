@@ -241,6 +241,21 @@ def test_the_cache_serves_the_last_durable_observations_through_a_journal_outage
     assert store.has_pending_open('vwap_bravo', CONID) is False
 
 
+def test_what_a_worker_does_to_its_own_copy_afterwards_is_not_what_the_store_remembers(store):
+    """The cache is the last DURABLE observation. A worker that goes on editing the intent it
+    was handed - before it has written anything - has not changed what a reader is served
+    during an outage (the competing-close check and the pending-entry check read exactly that)."""
+    intent = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts=ENTRY_TEXT, order_ids=[71]), status='WORKING')
+    store.update(intent, cumulative_filled=40.0)
+    intent['status'] = 'FILLED'
+    intent['payload']['order_ids'].append(72)
+    intent['payload']['never_written'] = True
+    remembered, = store.cached()
+    assert _facts(remembered) == _facts(_stored(store, intent['intent_id']))
+    assert remembered['status'] == 'WORKING' and remembered['payload']['order_ids'] == [71]
+    assert 'never_written' not in remembered['payload']
+
+
 def test_a_restarted_store_knows_nothing_until_it_has_read_the_journal(tmp_path):
     path = str(tmp_path / 'execution.duckdb')
     first = IntentStore(path)
@@ -588,12 +603,19 @@ def test_which_submissions_still_hold_the_cooldown(store, monkeypatch, kind, sta
     assert store.submitted_recently(OWNER, CONID, 0.0) is False
 
 
-def test_an_older_refused_attempt_does_not_hide_a_recent_real_one(store, monkeypatch):
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 1000.0)
-    store.create(OWNER, CONID, 'OPEN', dict(bar_ts=ENTRY_TEXT, submitted_at=990.0), status='REJECTED')
-    store.create(OWNER, CONID, 'OPEN', dict(bar_ts=ENTRY_TEXT, submitted_at=980.0, never_submitted=True),
-                 status='RESOLVED')
-    store.create(OWNER, CONID, 'OPEN', dict(bar_ts=ENTRY_TEXT, submitted_at=970.0), status='FILLED')
+def test_attempts_that_hold_no_cooldown_do_not_hide_a_real_one_listed_after_them(store, monkeypatch):
+    """Every attempt is looked at: a refused one and a proven-unsent one, listed first, must
+    not end the search before the submission that really reached the broker."""
+    now = [0.0]
+    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: now[0])
+    for written_at, status, payload in [(901.0, 'REJECTED', dict(submitted_at=990.0)),
+                                        (902.0, 'RESOLVED', dict(submitted_at=980.0, never_submitted=True)),
+                                        (903.0, 'FILLED', dict(submitted_at=970.0))]:
+        now[0] = written_at                         # the store lists by last write: this is the order
+        store.create(OWNER, CONID, 'OPEN', dict(bar_ts=ENTRY_TEXT, **payload), status=status)
+    now[0] = 1000.0
+    assert [row['status'] for row in store.all(strategy=OWNER, conid=CONID, kind='OPEN')] == [
+        'REJECTED', 'RESOLVED', 'FILLED'], 'premise: the two that hold no cooldown are listed first'
     assert store.submitted_recently(OWNER, CONID, 100.0) is True
     assert store.submitted_recently(OWNER, CONID, 25.0) is False
 
