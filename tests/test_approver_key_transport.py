@@ -119,6 +119,34 @@ def test_a_resume_sends_the_key_given_to_the_resume_not_a_remembered_one(tmp_duc
     assert [request['approver_key'] for request in sent(rpc)] == [OPERATOR_KEY, '']
 
 
+@pytest.mark.parametrize('explicit, environment, expected', [
+    (OPERATOR_KEY, None, OPERATOR_KEY),
+    (OPERATOR_KEY, ENV_KEY, OPERATOR_KEY),
+    (None, ENV_KEY, ENV_KEY),
+    ('', ENV_KEY, ''),
+], ids=['explicit', 'explicit over the environment', 'the environment', 'explicitly none'])
+def test_a_resume_carries_the_key_it_is_given_like_a_first_attempt(
+        tmp_duckdb_path, monkeypatch, explicit, environment, expected):
+    """The other half: the retry of an approval above the threshold needs the
+    key as much as the first attempt did, and gets it by the same rule - the
+    explicit argument, else the process environment, else none. Being a resume
+    changes nothing about which key leaves."""
+    _set_env(monkeypatch, None)
+    rpc = RecordingRpc()
+    sdk = make_sdk(tmp_duckdb_path, rpc)
+    proposal_id, _, _ = sdk.propose('BHP', 'BUY', quantity=40.0, **BHP.hints)
+    rpc.faults['place_expressive_order'] = TimeoutError('no reply within the RPC timeout')
+    sdk.approve(proposal_id, approver_key='the-first-attempts-key')
+    rpc.faults.clear()
+    _set_env(monkeypatch, environment)
+
+    resumed = (sdk.approve(proposal_id, resume=True) if explicit is None
+               else sdk.approve(proposal_id, approver_key=explicit, resume=True))
+
+    assert resumed.is_success(), resumed.error
+    assert [request['approver_key'] for request in sent(rpc)] == ['the-first-attempts-key', expected]
+
+
 # --------------------------------------------------------------------------
 # The whole way: SDK -> RPC API -> the real tier
 # --------------------------------------------------------------------------
