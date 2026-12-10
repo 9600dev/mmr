@@ -583,6 +583,43 @@ async def test_a_stock_is_valued_as_a_stock_whatever_multiplier_the_caller_wrote
     assert placed(trader) == []
 
 
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-27: the order's notional is converted at the rate of the currency the CLIENT wrote on the "
+    'contract — the same USD stock described as JPY is converted at 0.0094 instead of 1.42, a '
+    '150th of its size, so a 50%-of-NAV open passes the 10% cap'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_a_stock_is_valued_in_its_own_currency_whatever_currency_the_caller_wrote(path):
+    """conId 100 trades in USD. Described as a JPY instrument, BUY 8,800 at
+    10.00 is 827 CAD to the gate and 124,960 CAD at the broker."""
+    trader, _ = gate_trader(net_liquidation=NET_LIQUIDATION)
+    described = audit()
+    described.currency = 'JPY'
+    result = await place(trader, path, described, 'BUY', 8_800, limit=10.0)
+    shut_down(trader)
+    assert not result.is_success()
+    assert placed(trader) == []
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-27: the forex exemption is granted on the security type the CLIENT wrote — the same stock '
+    "described as secType 'CASH' is not previewed for margin and skips the concentration cap, so a "
+    '50%-of-NAV open is placed'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_a_stock_is_not_exempt_as_forex_because_the_caller_called_it_cash(path):
+    """A currency conversion is exempt from concentration and from the margin
+    preview. Whether an order IS one must be read from the instrument the conId
+    names, not from a field of the request."""
+    trader, _ = gate_trader(net_liquidation=NET_LIQUIDATION)
+    described = audit()
+    described.secType = 'CASH'
+    result = await place(trader, path, described, 'BUY', 8_800, limit=10.0)
+    shut_down(trader)
+    assert not result.is_success()
+    assert placed(trader) == []
+
+
 # --------------------------------------------------------------------------
 # The production branch: the same answers under a durable intent
 # --------------------------------------------------------------------------
