@@ -1,0 +1,214 @@
+"""A quote belongs to the instrument it is reported for.
+
+The rebalancer prices a sleeve, `orders` values a book and a scan ranks a
+market from ONE batch of quotes: N requests in flight on one connection, their
+ticks, refusals and silences interleaved however IBKR sends them, and one row
+back per instrument. A row is then matched to a name and turned into shares.
+Nothing downstream can check a row: it carries a conId and five numbers. If
+the numbers are another instrument's - a neighbour's ticks taken for this
+request, the first contract's id stamped on every row, a refused name paired
+with whatever arrived - the plan is sized on the wrong price and looks fine.
+
+The invariant, for EVERY batch and EVERY interleaving of its members' ticks,
+errors and silences:
+
+* every row names an instrument that was asked for, at most once, and carries
+  exactly the prices IBKR delivered FOR THAT INSTRUMENT'S request;
+* an instrument that was refused, or never answered, has no row - it is never
+  given a neighbour's prices or made-up ones;
+* through the SDK, every name the caller asked for gets its own instrument's
+  quote or None.
+
+The whole path is real: ``MMR.snapshots_by_symbol`` -> the RPC method ->
+``Trader.get_snapshots_batch`` -> ``IBAIORx.get_snapshots_batch`` -> ib_async,
+with ticks and errors delivered as protobuf frames for each request's own id
+(tests/snapshot_path_harness.py). Only the socket and the ZMQ hop are absent.
+Two of the instruments share a ticker on different exchanges, so identity by
+symbol is not identity.
+
+Scope: instruments with a conId (every SDK and scanner path resolves one
+before it asks). Two contracts WITHOUT a conId in one batch share their ticks
+today - a tick is matched to a request by conId, and 0 equals 0. That is
+latent (the RPC accepts any contract; no caller sends one) and is deliberately
+outside this property rather than asserted either way.
+"""
+import asyncio
+import math
+from unittest.mock import MagicMock
+
+from hypothesis import HealthCheck, example, given, settings, strategies as st
+
+from snapshot_path_harness import Wire, at, run_virtual, stock
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.sdk import MMR
+from trader.trading.trading_runtime import Trader
+
+# name the caller uses -> the instrument it means. BHP is listed twice.
+BOOK = {
+    'AAPL': stock(265598, 'AAPL'),
+    'MSFT': stock(272093, 'MSFT'),
+    'BHP': stock(4036812, 'BHP', currency='AUD', exchange='ASX', primary='ASX'),
+    'BHP.US': stock(40546227, 'BHP', currency='USD', exchange='SMART', primary='NYSE'),
+    'BRK.B': stock(72063691, 'BRK B', primary='NYSE'),
+    '7203': stock(28399393, '7203', currency='JPY', exchange='TSEJ', primary='TSEJ'),
+    'SHEL': stock(563373811, 'SHEL', currency='GBP', exchange='LSE', primary='LSE'),
+}
+NAMES = sorted(BOOK)
+BY_CONID = {contract.conId: contract for contract in BOOK.values()}
+FIELDS = ('bid', 'ask', 'last', 'open', 'high', 'low', 'close', 'volume')
+
+
+def truth(contract) -> dict:
+    """The quote IBKR holds for ``contract``: distinct for every instrument
+    and every field, so a row built from the wrong Ticker or the wrong field
+    cannot equal it by accident."""
+    base = 10.0 + (contract.conId % 9_973) / 7.0
+    return dict(bid=round(base - 0.11, 4), ask=round(base + 0.13, 4), last=round(base + 0.02, 4),
+                open=round(base - 0.5, 4), high=round(base + 1.7, 4), low=round(base - 1.3, 4),
+                close=round(base - 0.9, 4), volume=float(1_000 + contract.conId % 8_191))
+
+
+OUTCOMES = ('complete', 'in two packets', 'partial', 'refused', 'silent', 'streamed')
+_TIMES = st.integers(min_value=1, max_value=14).map(lambda k: round(0.07 + 0.23 * k, 2))      # all inside 3.3 s
+MEMBERS = st.lists(st.tuples(st.sampled_from(NAMES), st.sampled_from(OUTCOMES), _TIMES, _TIMES),
+                   min_size=1, max_size=6, unique_by=lambda member: member[0])
+
+
+def _expected_fields(outcome: str, contract) -> dict | None:
+    """What a row for ``contract`` must hold, or None when it must not exist."""
+    quote = truth(contract)
+    if outcome in ('complete', 'in two packets', 'streamed'):
+        return quote
+    if outcome == 'partial':
+        return {name: (quote[name] if name in ('last', 'close') else math.nan) for name in FIELDS}
+    return None
+
+
+async def _ask(wire: Wire, members, delayed: bool):
+    """Ask the RPC surface for the batch and deliver every member's outcome,
+    interleaved by the members' own times."""
+    trader = object.__new__(Trader)
+    trader.client = wire.rx
+    api = TraderServiceApi(trader)
+    for name, outcome, _, _ in members:
+        if outcome == 'streamed':               # a strategy already streams it: fully quoted, before the batch
+            wire.quote(wire.open_stream(BOOK[name]), **truth(BOOK[name]))
+    mark = wire.mark()
+    pending = asyncio.ensure_future(api.get_snapshots_batch([BOOK[name] for name, *_ in members], delayed))
+    await asyncio.sleep(0.01)                   # every member's request goes out
+    for name, outcome, first, second in members:
+        contract, quote = BOOK[name], truth(BOOK[name])
+        if outcome in ('streamed', 'silent'):
+            continue
+        req_id = wire.request_id(contract.conId, mark)
+        if outcome == 'complete':
+            at(first, lambda r=req_id, q=quote: wire.quote(r, **q))
+        elif outcome == 'in two packets':       # the quote server and the price server answer separately
+            book = {k: quote[k] for k in ('bid', 'ask')}
+            rest = {k: quote[k] for k in FIELDS if k not in book}
+            at(min(first, second), lambda r=req_id, q=book: wire.quote(r, **q))
+            at(max(first, second) + 0.01, lambda r=req_id, q=rest: wire.quote(r, **q))
+        elif outcome == 'partial':
+            at(first, lambda r=req_id, q=quote: wire.quote(r, last=q['last'], close=q['close']))
+        elif outcome == 'refused':
+            at(first, lambda r=req_id: wire.error(r, 354, 'Requested market data is not subscribed.'))
+    return await pending
+
+
+def _same(value, expected) -> bool:
+    if isinstance(expected, float) and math.isnan(expected):
+        return isinstance(value, float) and math.isnan(value)
+    return value == expected
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(members=MEMBERS, delayed=st.booleans())
+@example(members=[('BHP', 'complete', 0.3, 0.3), ('BHP.US', 'refused', 0.3, 0.3)], delayed=False)
+@example(members=[('AAPL', 'refused', 0.3, 0.3), ('MSFT', 'complete', 0.53, 0.3), ('7203', 'silent', 0.3, 0.3)],
+         delayed=True)
+@example(members=[('MSFT', 'in two packets', 0.3, 2.37), ('BRK.B', 'in two packets', 0.53, 0.76),
+                  ('AAPL', 'partial', 0.53, 0.3)], delayed=False)
+def test_every_row_carries_the_prices_of_the_instrument_it_names(members, delayed):
+    async def main():
+        wire = Wire()
+        rows = await _ask(wire, members, delayed)
+        return wire, rows
+
+    wire, rows = run_virtual(main)
+    asked = {BOOK[name].conId: outcome for name, outcome, _, _ in members}
+    seen = [row['conId'] for row in rows]
+    assert len(seen) == len(set(seen)), f'an instrument has two rows: {seen}'
+    assert set(seen) <= set(asked), f'a row for an instrument nobody asked for: {set(seen) - set(asked)}'
+
+    for row in rows:
+        contract = BY_CONID[row['conId']]
+        expected = _expected_fields(asked[row['conId']], contract)
+        assert expected is not None, (
+            f'{contract.symbol} ({row["conId"]}) was {asked[row["conId"]]} and still has a row: {row}')
+        for name in FIELDS:
+            assert _same(row[name], expected[name]), (
+                f'{contract.symbol} ({row["conId"]}) {name}: the row says {row[name]}, IBKR sent {expected[name]} '
+                f'for this instrument')
+        assert (row['symbol'], row['currency']) == (contract.symbol, contract.currency)
+
+    answered = {con_id for con_id, outcome in asked.items() if outcome not in ('refused', 'silent')}
+    assert answered <= set(seen), f'an instrument that answered has no row: {answered - set(seen)}'
+
+    # every request was a one-time snapshot, and the batch left the feeds as it found them
+    streamed = {BOOK[name].conId for name, outcome, _, _ in members if outcome == 'streamed'}
+    batch_requests = [m for m in wire.requests() if m[2] not in streamed]
+    assert all(snapshot for _, _, _, snapshot, _ in batch_requests)
+    assert {hash(BY_CONID[con_id]) for con_id in streamed} == set(wire.rx._streaming_contracts)
+    assert wire.cancels() == []
+
+
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(members=MEMBERS, unresolvable=st.sets(st.sampled_from(NAMES), max_size=2), delayed=st.booleans())
+@example(members=[('BRK.B', 'complete', 0.3, 0.3), ('BHP', 'refused', 0.53, 0.3), ('BHP.US', 'complete', 0.3, 0.3)],
+         unresolvable=set(), delayed=False)
+def test_through_the_sdk_every_name_gets_its_own_instruments_quote_or_none(members, unresolvable, delayed):
+    """What the rebalancer's pricer and `orders` call. The SDK matches rows to
+    the names it was asked for; the transport between them is replaced by a
+    direct call to the server method, run to completion on a connection of its
+    own."""
+    plan = {name: (outcome, first, second) for name, outcome, first, second in members}
+    asked_for = []
+
+    def over_the_wire(contracts, delayed_flag):
+        by_conid = {BOOK[name].conId: name for name in plan}
+        wanted = [(by_conid[c.conId], *plan[by_conid[c.conId]]) for c in contracts]
+        asked_for.append(([c.conId for c in contracts], delayed_flag))
+
+        async def main():
+            return await _ask(Wire(), wanted, delayed_flag)
+
+        return run_virtual(main)
+
+    def resolve(symbol, exchange='', currency=''):
+        if symbol in unresolvable:
+            raise ValueError(f'{symbol} resolves to several listings')
+        return BOOK[symbol]
+
+    client = MagicMock()
+    client.is_setup = True
+    client.rpc.return_value.get_snapshots_batch.side_effect = over_the_wire
+    client.rpc.return_value.get_trades.return_value = {}          # no working orders of our own
+    sdk = MMR.__new__(MMR)
+    sdk._client = client
+    sdk._resolve_contract = resolve
+
+    answers = sdk.snapshots_by_symbol(list(plan), delayed=delayed)
+
+    assert set(answers) == set(plan), 'every name asked for has an answer, and no other'
+    resolvable = [name for name in plan if name not in unresolvable]
+    assert asked_for == ([([BOOK[name].conId for name in resolvable], delayed)] if resolvable else [])
+    for name, (outcome, _, _) in plan.items():
+        answer, contract = answers[name], BOOK[name]
+        expected = None if name in unresolvable else _expected_fields(outcome, contract)
+        if expected is None:
+            assert answer is None, f'{name} was {"unresolvable" if name in unresolvable else outcome}: {answer}'
+            continue
+        assert answer is not None and answer['conId'] == contract.conId, f'{name}: {answer}'
+        for field in FIELDS:
+            assert _same(answer[field], expected[field]), (
+                f'{name} ({contract.conId}) {field}: the SDK says {answer[field]}, IBKR sent {expected[field]}')

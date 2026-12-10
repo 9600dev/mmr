@@ -1,0 +1,285 @@
+""""No quote" is never a price.
+
+When IBKR has no quote for a side it does not stay silent: it sends -1. After
+the close a live stream holds bid = ask = -1 beside the day's last trade; a
+name that has not traded holds last = -1; a zero can arrive as a price. To
+arithmetic these are numbers. An opening order valued at |-1| = 1.00 a share,
+or at 0, is inside every limit there is: the position cap, the approver
+tier, the amount it was sized from.
+
+The invariant, for EVERY quote whose bid, ask, last and close are any mix of
+{a real price, NaN, None, IBKR's -1, 0, ib_async's unset sentinel} and every
+order that opens exposure on it:
+
+* if the order reaches the broker, then at SOME real price that quote holds
+  it is within the limit that admitted it - the position cap, the approver
+  threshold when no key was given, the amount it was sized from;
+* so a quote that holds no real price admits nothing, and nothing is sent.
+
+"Some real price" and not "the right one" on purpose: which of a quote's real
+prices each consumer prefers is another property (the valuation properties of
+the first wave). This one is about the values that are not prices at all, and
+it holds whatever the preference.
+
+The orders go through the real Trader, gates and chokepoint of the review
+harness on both order paths, and through the real ``MMR.approve`` sizing. The
+instruments are not unit: a yen stock (FX 0.0065), an option (multiplier 100),
+bid != ask != last != close, and a neighbour's Ticker ahead of the order's own
+in the ticker cache.
+"""
+import asyncio
+import datetime as dt
+import math
+import sys
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+from hypothesis import HealthCheck, example, given, settings, strategies as st
+from ib_async import Option, Stock
+
+from review.test_review_order_contract import _stock, _trader
+from trader.common.ib_compat import new_ticker
+from trader.common.reactivex import SuccessFail
+from trader.data.event_store import EventType
+from trader.data.proposal_store import ProposalStore
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.sdk import MMR
+from trader.trading.proposal import ExecutionSpec, TradeProposal
+
+JPY_TO_BASE = 0.0065
+# instrument -> (contract, quantity of the order, base-currency value of one unit of price x quantity)
+INSTRUMENTS = {
+    'a stock': (_stock(), 1_000, 1_000 * 1.0),
+    'a yen stock': (Stock('NIPPON', 'SMART', 'JPY', conId=101, primaryExchange='TSEJ'), 1_000, 1_000 * JPY_TO_BASE),
+    'an option x100': (Option('AUDIT', '20261218', 200, 'C', 'SMART', multiplier='100', conId=200, currency='USD'),
+                       10, 10 * 100.0),
+}
+NEIGHBOUR = Stock('OTHER', 'SMART', 'USD', conId=999)
+
+# A real price is one of two levels, in base-currency value of the whole order:
+LOW, HIGH = 40_000.0, 400_000.0
+SPREAD = dict(bid=0.9975, ask=1.0025, last=1.0, close=0.9875)        # bid != ask != last != close
+NOT_A_PRICE = {'NaN': math.nan, 'None': None, '-1': -1.0, '0': 0.0, 'unset': sys.float_info.max}
+KINDS = ('low', 'high') + tuple(NOT_A_PRICE)
+SIDES = ('bid', 'ask', 'last', 'close')
+QUOTES = st.fixed_dictionaries({side: st.sampled_from(KINDS) for side in SIDES})
+
+
+def _quote_fields(instrument: str, kinds: dict) -> dict:
+    _, _, unit = INSTRUMENTS[instrument]
+    fields = {}
+    for side, kind in kinds.items():
+        if kind in NOT_A_PRICE:
+            fields[side] = NOT_A_PRICE[kind]
+        else:
+            fields[side] = (LOW if kind == 'low' else HIGH) * SPREAD[side] / unit
+    return fields
+
+
+def _real_prices(fields: dict, kinds: dict) -> list:
+    return [fields[side] for side in SIDES if kinds[side] in ('low', 'high')]
+
+
+def _world(instrument: str, kinds: dict, *, nav: float, tier: float = 0.0):
+    contract, quantity, unit = INSTRUMENTS[instrument]
+    fields = _quote_fields(instrument, kinds)
+    trader = _trader(held=0, gate_enabled=True, portfolio_value=nav)
+    trader.startup_time = dt.datetime.now()      # the review fixture has none; a refusal's exception reads it
+    quote = new_ticker(contract, **fields)
+    neighbour = new_ticker(NEIGHBOUR, bid=1.99, ask=2.01, last=2.0, close=1.98)   # real, cheap, and not ours
+
+    async def get_snapshot(asked, delayed=False):
+        assert int(asked.conId) == int(contract.conId), 'the quote was asked for another instrument'
+        return quote
+
+    trader.client.get_snapshot = get_snapshot
+    trader.client.ib.tickers = lambda: [neighbour, quote]
+    trader.client.ib.accountValues = lambda: [
+        SimpleNamespace(account=trader.ib_account, tag='NetLiquidation', currency='USD', value=str(nav)),
+        SimpleNamespace(account=trader.ib_account, tag='ExchangeRate', currency='JPY', value=str(JPY_TO_BASE)),
+        SimpleNamespace(account='DU_SOMEBODY_ELSE', tag='ExchangeRate', currency='JPY', value='99'),
+    ]
+    if tier:
+        trader.approver_required_above_usd = tier
+        trader.approver_key = 'the-approver-key'          # configured; the orders below supply none
+    return trader, contract, quantity, unit, fields
+
+
+async def _send(trader, contract, path: str, side: str, quantity, *, amount=None, limit=None) -> str:
+    """Place the order; '' when it was accepted, else the refusal."""
+    try:
+        if path == 'expressive':
+            spec = {'order_type': 'LIMIT', 'limit_price': limit} if limit else {'order_type': 'MARKET'}
+            result = await trader.place_expressive_order(contract, side, quantity, spec)
+        else:
+            result = await TraderServiceApi(trader).place_order_simple(
+                contract, side, equity_amount=amount, quantity=None if amount else quantity,
+                limit_price=limit, market_order=limit is None)
+        refusal = '' if result.is_success() else str(result.error or 'refused')
+    except Exception as ex:                      # noqa: BLE001 - the direct path raises some of its refusals
+        refusal = f'{type(ex).__name__}: {ex}'
+    assert not refusal.startswith(('AttributeError', 'NameError', 'KeyError', 'TypeError')), (
+        f'not a refusal - the order path fell over: {refusal}')
+    return refusal
+
+
+def _marketable(side: str) -> str:
+    return 'ask' if side == 'BUY' else 'bid'
+
+
+# --------------------------------------------------------------------------- the position cap
+NAV = 1_000_000.0                                # the cap is 10%: LOW (40,000) is inside it, HIGH (400,000) is not
+CAP = 0.10 * NAV
+AMOUNT = 40_050.0                                # for the amount-sized orders: about LOW
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(sorted(INSTRUMENTS)),
+       path=st.sampled_from(['expressive', 'direct by quantity', 'direct by amount']),
+       side=st.sampled_from(['BUY', 'SELL']), kinds=QUOTES)
+# After the close: no book (IBKR: -1 on both sides), a last trade at ten times the cap.
+@example(instrument='a stock', path='expressive', side='BUY', kinds=dict(bid='-1', ask='-1', last='high', close='high'))
+@example(instrument='a stock', path='expressive', side='SELL', kinds=dict(bid='0', ask='0', last='high', close='high'))
+@example(instrument='a yen stock', path='expressive', side='BUY', kinds=dict(bid='-1', ask='-1', last='-1', close='NaN'))
+@example(instrument='an option x100', path='expressive', side='BUY', kinds=dict(bid='NaN', ask='0', last='NaN', close='NaN'))
+@example(instrument='a stock', path='direct by quantity', side='BUY', kinds=dict(bid='-1', ask='-1', last='high', close='high'))
+@example(instrument='a stock', path='direct by quantity', side='BUY', kinds=dict(bid='NaN', ask='0', last='NaN', close='NaN'))
+@example(instrument='a yen stock', path='direct by quantity', side='SELL', kinds=dict(bid='0', ask='high', last='high', close='high'))
+@example(instrument='a stock', path='direct by amount', side='BUY', kinds=dict(bid='low', ask='-1', last='low', close='low'))
+@example(instrument='a stock', path='expressive', side='BUY', kinds=dict(bid='None', ask='unset', last='None', close='unset'))
+def test_a_market_open_is_never_admitted_under_the_position_cap_at_a_price_its_quote_does_not_hold(
+        instrument, path, side, kinds):
+    async def main():
+        trader, contract, quantity, unit, fields = _world(instrument, kinds, nav=NAV)
+        try:
+            refusal = await _send(trader, contract, path.split(' by ')[0], side, quantity,
+                                  amount=AMOUNT if path.endswith('amount') else None)
+            submitted = [e.metadata for e in trader.event_store.events if e.event_type == EventType.ORDER_SUBMITTED]
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted, unit, fields
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed, refusal, submitted, unit, fields = asyncio.run(main())
+    real = _real_prices(fields, kinds)
+    per_share = unit / INSTRUMENTS[instrument][1]            # base-currency value of one share at price 1
+    if placed:
+        (shares,) = placed
+        assert any(shares * price * per_share <= CAP for price in real), (
+            f'{side} {shares:g} {instrument} reached the broker under a {CAP:,.0f} position cap; at the real prices '
+            f'its quote holds it is worth {[round(shares * p * per_share) for p in real]} (quote: {kinds})')
+        if path.endswith('amount'):
+            assert any(shares * price * per_share <= AMOUNT * (1 + 1e-9) for price in real), (
+                f'{shares:g} shares were sized from {AMOUNT:,.0f}; at the real prices of the quote they cost '
+                f'{[round(shares * p * per_share) for p in real]} (quote: {kinds})')
+        # ... and what is written down for the turnover budget is a real price of the order's OWN quote
+        (record,) = submitted
+        if record['notional_evaluable']:
+            assert any(math.isclose(record['notional'], shares * price * per_share, rel_tol=1e-9) for price in real), (
+                f'recorded {record["notional"]}, which is no real price of this quote times {shares:g} (quote: {kinds})')
+    else:
+        assert submitted == [], 'nothing reached the broker and yet a submission is on record'
+    # The other direction: a real price on the side the order trades against, inside the cap, is a quote.
+    if kinds[_marketable(side)] == 'low':
+        assert placed, f'{side} on a real {_marketable(side)} inside the cap was refused: {refusal}'
+
+
+# --------------------------------------------------------------------------- the approver tier
+TIER_NAV = 10_000_000.0                          # cap 1,000,000: LOW and HIGH are both inside it
+THRESHOLD = 100_000.0                            # ... and only HIGH needs the approver's key
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(sorted(INSTRUMENTS)), path=st.sampled_from(['expressive', 'direct']),
+       order_type=st.sampled_from(['MARKET', 'LIMIT']), side=st.sampled_from(['BUY', 'SELL']), kinds=QUOTES)
+@example(instrument='a stock', path='expressive', order_type='MARKET', side='BUY',
+         kinds=dict(bid='-1', ask='-1', last='high', close='high'))
+@example(instrument='a stock', path='expressive', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='0', ask='0', last='high', close='high'))
+@example(instrument='a yen stock', path='direct', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='-1', ask='-1', last='high', close='NaN'))
+@example(instrument='an option x100', path='direct', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='NaN', ask='0', last='NaN', close='NaN'))
+@example(instrument='a stock', path='expressive', order_type='MARKET', side='SELL',
+         kinds=dict(bid='-1', ask='high', last='high', close='-1'))
+def test_an_open_never_passes_the_approver_tier_without_a_key_at_a_price_its_quote_does_not_hold(
+        instrument, path, order_type, side, kinds):
+    """The tier values an open at the live quote; a client's limit can push
+    that value up, never down. The limit here is LOW, so a keyless order is
+    only ever legitimate when the quote itself holds a real price at or under
+    the threshold."""
+    async def main():
+        trader, contract, quantity, unit, fields = _world(instrument, kinds, nav=TIER_NAV, tier=THRESHOLD)
+        limit = round(LOW / unit, 2) if order_type == 'LIMIT' else None
+        try:
+            refusal = await _send(trader, contract, path, side, quantity, limit=limit)
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal, unit, fields
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed, refusal, unit, fields = asyncio.run(main())
+    real = _real_prices(fields, kinds)
+    per_share = unit / INSTRUMENTS[instrument][1]
+    if placed:
+        (shares,) = placed
+        assert any(shares * price * per_share <= THRESHOLD for price in real), (
+            f'{side} {shares:g} {instrument} ({order_type}) reached the broker with no approver key under a '
+            f'{THRESHOLD:,.0f} threshold; at the real prices its quote holds it is worth '
+            f'{[round(shares * p * per_share) for p in real]} (quote: {kinds})')
+    if order_type == 'MARKET' and kinds[_marketable(side)] == 'low':
+        assert placed, f'a keyless {side} on a real {_marketable(side)} under the threshold was refused: {refusal}'
+
+
+# --------------------------------------------------------------------------- approve: an amount becomes shares
+APPROVE_QUOTES = st.fixed_dictionaries({side: st.sampled_from(KINDS) for side in ('last', 'ask', 'bid')})
+APPROVE_AMOUNT = 1_000_000.0                     # covers at least two units of every instrument at HIGH
+
+
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(sorted(INSTRUMENTS)), side=st.sampled_from(['BUY', 'SELL']), kinds=APPROVE_QUOTES)
+# ib_async writes -1 into `last` when IBKR reports no last trade; the book is real.
+@example(instrument='a stock', side='BUY', kinds=dict(last='-1', ask='high', bid='high'))
+@example(instrument='a yen stock', side='BUY', kinds=dict(last='-1', ask='low', bid='low'))
+@example(instrument='an option x100', side='BUY', kinds=dict(last='-1', ask='-1', bid='-1'))
+@example(instrument='a stock', side='SELL', kinds=dict(last='0', ask='-1', bid='NaN'))
+@example(instrument='a stock', side='BUY', kinds=dict(last='None', ask='unset', bid='0'))
+def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not_hold(instrument, side, kinds):
+    """``MMR.approve`` of a proposal that carries an amount: the quantity it
+    sends is sized from the server's quote. The transport is replaced; the
+    sizing, the proposal store and the state machine are real."""
+    contract, _, unit = INSTRUMENTS[instrument]
+    per_share = unit / INSTRUMENTS[instrument][1]
+    fields = _quote_fields(instrument, {**kinds, 'close': 'NaN'})
+    with tempfile.TemporaryDirectory() as directory:
+        store = ProposalStore(str(Path(directory) / 'proposals.duckdb'))
+        proposal_id = store.add(TradeProposal(symbol=contract.symbol, action=side, amount=APPROVE_AMOUNT,
+                                              execution=ExecutionSpec(order_type='MARKET')))
+        server = MagicMock()
+        server.get_snapshot.return_value = new_ticker(contract, **fields)
+        server.get_fx_rates.return_value = {'USD': 1.0, 'JPY': JPY_TO_BASE}
+        server.place_expressive_order.return_value = SuccessFail.success(obj=[])
+        client = MagicMock()
+        client.is_setup = True
+        client.rpc.return_value = server
+        sdk = MMR.__new__(MMR)
+        sdk._client, sdk._container, sdk._prop_store = client, None, store
+        sdk._resolve_contract = lambda *args, **kwargs: contract
+
+        result = sdk.approve(proposal_id)
+        status = store.get(proposal_id).status
+
+    real = [fields[name] for name in ('last', 'ask', 'bid') if kinds[name] in ('low', 'high')]
+    if server.place_expressive_order.called:
+        quantity = server.place_expressive_order.call_args.kwargs['quantity']
+        assert any(quantity * price * per_share <= APPROVE_AMOUNT * (1 + 1e-9) for price in real), (
+            f'{APPROVE_AMOUNT:,.0f} became {quantity:g} {instrument}; at the real prices of the quote that is '
+            f'{[round(quantity * p * per_share) for p in real]} (quote: {kinds})')
+        assert result.is_success() and status == 'EXECUTED'
+    else:
+        assert not result.is_success() and status == 'FAILED'
+        assert result.not_submitted, 'nothing was sent, and the failure must say so'
+    # The other direction: IBKR's ways of saying "no price here" do not hide the real price beside them.
+    if real and 'unset' not in kinds.values():
+        assert server.place_expressive_order.called, (
+            f'the quote holds a real price and the amount was not sized on it: {result.error} (quote: {kinds})')
