@@ -1198,6 +1198,41 @@ def test_a_deferred_exit_goes_out_once_the_order_it_was_deferred_behind_is_gone(
     assert broker.violations == []
 
 
+def test_a_deferred_exit_is_released_by_the_order_it_named_whatever_else_that_owner_has_working_since(
+        harness, exit_deferred_while_its_position_report_trailed):
+    """What the control above cannot tell apart: "the order the deferral named is gone" and
+    "the other strategy has nothing working any more". There the exit goes out in the very
+    pass that replaces OWNER's stop. Here the replacement is already working while the
+    deferral is still inside its first backoff step - and when the step is over the exit goes
+    out all the same. The deferral named ONE order and that order is gone; the new stop
+    reserves 7 of the 147 the account holds.
+
+    Waiting for ANY working SELL of another owner would never end: a protected holding always
+    has one. That wrong implementation passed every test of this package and the 96
+    pre-existing files that reach the executor (2026-12-11 review).
+    """
+    broker, owners_stop = harness.broker, exit_deferred_while_its_position_report_trailed
+    broker.deliver_position_reports()
+    broker.broker_cancels(owners_stop['orderId'])
+    harness.clock.advance(1)                    # well inside the deferral's first backoff step
+    harness.manage()
+    replacement, = broker.working_stops(OWNER, ALPHA.conid)
+    assert replacement['orderId'] != owners_stop['orderId'] and broker.remainder(replacement) == 7, (
+        'premise: OWNER has a NEW stop working on the instrument')
+    assert broker.placed(owner=OTHER, action='SELL', kinds=('close',)) == [] \
+        and harness.holding(OTHER, ALPHA.conid)['quantity'] == 140, 'premise: the exit is still waiting out its backoff'
+
+    harness.clock.advance(301)                  # longer than every backoff step
+    harness.manage()
+
+    assert [(row['totalQuantity'], row['status']) for row in broker.placed(owner=OTHER, action='SELL', kinds=('close',))] \
+        == [(140, 'Filled')], f"the exit waits for order {replacement['orderId']}, which its deferral never named"
+    assert harness.holding(OTHER, ALPHA.conid) is None
+    assert broker.position(ALPHA.conid) == 7 and harness.holding(OWNER, ALPHA.conid)['quantity'] == 7
+    assert broker.working_stops(OWNER, ALPHA.conid) == [replacement]
+    assert broker.violations == []
+
+
 # ---------------------------------------------------------------------------
 # The stop follows the account, not the attribution.
 # ---------------------------------------------------------------------------
