@@ -29,6 +29,21 @@ import math
 import deal
 
 
+def _can_be_valued(value: float, currency: str, fx_rates: dict[str, float]) -> bool:
+    """``value`` is finite, ``currency`` is named, and ``fx_rates`` holds a
+    finite, positive rate for it.
+
+    These are the refusals the module exists for, stated as a condition on
+    what may be answered. Without it a function that valued a blank currency,
+    or multiplied by a rate of zero, satisfied every other condition below (a
+    zero is on either side of zero and no larger than the value).
+    """
+    if not currency or currency not in fx_rates:
+        return False
+    rate = float(fx_rates[currency])
+    return math.isfinite(rate) and rate > 0 and math.isfinite(value)
+
+
 def _same_side(value: float, result: float) -> bool:
     """``result`` is on the side of zero ``value`` is on.
 
@@ -59,14 +74,30 @@ def _scaled_the_way_the_rate_says(value: float, rate: float, result: float) -> b
 # changes for such input. No order-path caller produces it: the server's
 # ``fx_rates_to_base`` drops rows that do not parse, and values are floats by
 # the time they arrive.
+#
+# The conditions on a number that does come back are evaluated on NUMBERS:
+# ``float(value)`` and ``float(result)``, which the body has already required
+# to exist (``math.isfinite`` converts both). Evaluated on the objects, they
+# refused a value the body accepts - one that converts to a float and
+# multiplies with one but is not ordered against a number (a class with only
+# ``__float__`` and ``__mul__``; a ``MagicMock``, which is what a test double
+# hands over): a ``TypeError`` from inside the contract, where the method this
+# function came from returned the product.
+#
+# deal evaluates the conditions bottom-up, so the first one asked is whether
+# there was anything to value and a rate to value it at.
 @deal.raises(ValueError, TypeError, OverflowError)
 @deal.ensure(lambda _: math.isfinite(_.result),
              message='a base-currency value is always a finite number')
-@deal.ensure(lambda _: _same_side(_.value, _.result),
+@deal.ensure(lambda _: _same_side(float(_.value), float(_.result)),
              message='conversion never moves a value to the other side of zero')
-@deal.ensure(lambda _: _scaled_the_way_the_rate_says(_.value, float(_.fx_rates[_.currency]), _.result),
+@deal.ensure(lambda _: _scaled_the_way_the_rate_says(
+                 float(_.value), float(_.fx_rates[_.currency]), float(_.result)),
              message='the rate is base currency per unit of local currency: '
                      'above 1 it never shrinks a value, below 1 it never grows one')
+@deal.ensure(lambda _: _can_be_valued(_.value, _.currency, _.fx_rates),
+             message='a number comes back only for a finite value in a named currency '
+                     'whose rate is finite and positive')
 def to_base(value: float, currency: str, fx_rates: dict[str, float]) -> float:
     """``value`` (an amount in ``currency``) in base currency: ``value * fx_rates[currency]``.
 
