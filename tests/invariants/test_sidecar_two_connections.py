@@ -42,6 +42,7 @@ from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import example
 
 import trader
 from trader.data.server_order_journal import ServerOrderJournal
@@ -159,6 +160,25 @@ def test_two_connections_are_told_exactly_what_one_would_have_been(operations):
             subject.close()
 
 
+# A finding of this package, with no BUG id yet, made by the property below.
+# `IntentStore.create` keeps one outstanding intent of a kind per holding;
+# `IntentStore.update` has no rule about where a status may go. So a FINISHED
+# intent can be made outstanding again - and when its successor was created in
+# between, the holding has two. Hypothesis reaches that sequence in about one
+# run of the property in forty (measured: 1 of 40 runs on a fresh example
+# database, and once in the full suite). It is pinned as an explicit example
+# so that the property fails the same way every time, and the property is an
+# expected failure until the store has a rule. The plain sequence, and the two
+# halves of the property that hold today, are at the end of this file.
+_A_FINISHED_INTENT_MADE_OUTSTANDING_AGAIN = (
+    'new finding of WP-25, no BUG id yet: IntentStore.update has no rule about where a status may go - a finished '
+    'intent can be made outstanding again, and with its successor already created one holding has two active '
+    'intents of one kind')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_FINISHED_INTENT_MADE_OUTSTANDING_AGAIN)
+@example([('create', 0, ('orb_amd', 4391), 'OPEN'), ('update', 0, 0, 'FILLED'),
+          ('create', 0, ('orb_amd', 4391), 'OPEN'), ('update', 0, 0, 'CREATED')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(operation, min_size=1, max_size=30))
 def test_an_intent_id_is_never_won_twice_and_an_owner_never_has_two_active_intents(operations):
@@ -743,3 +763,82 @@ def test_an_intent_handed_back_through_another_connection_can_be_taken_up_by_the
     assert journals[1].claim('close-1', 'sell-40-bhp', 'U222') is False
     for journal in journals:
         assert journal.get('close-1')['status'] == 'CLAIMED'
+
+
+# ── a finished intent made outstanding again ─────────────────────────────────
+#
+# The counterexample to "an owner never has two active intents", as a plain
+# sequence: an open fills, the next signal gets a new intent, and something -
+# a late observation of the first order - writes a status that is not final
+# onto the first. Refusing that write and keeping the first intent finished
+# are both right; what is wrong is two outstanding OPEN intents for one
+# holding, which is what the journal reports today.
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_FINISHED_INTENT_MADE_OUTSTANDING_AGAIN)
+@pytest.mark.parametrize('through', [0, 1])
+def test_a_finished_intent_is_not_outstanding_again_beside_the_one_that_followed_it(shared, through):
+    stores = [shared(IntentStore), shared(IntentStore)]
+    first = stores[0].create('orb_amd', 4391, 'OPEN', {'reason': 'signal'})
+    stores[0].update(first, status='FILLED', filled_quantity=100.5)
+    followed = stores[1].create('orb_amd', 4391, 'OPEN', {'reason': 'next signal'})
+    assert followed['intent_id'] != first['intent_id'] and followed['status'] == 'CREATED'
+
+    try:
+        stores[through].update({'intent_id': first['intent_id']}, status='UNKNOWN')
+    except ValueError:
+        pass                                  # refused: one of the two right answers
+
+    for store in stores:
+        outstanding = store.all(strategy='orb_amd', conid=4391, kind='OPEN', active=True)
+        assert [row['intent_id'] for row in outstanding] == [followed['intent_id']], (
+            f'{len(outstanding)} outstanding OPEN intents for one holding: '
+            f'{[(row["payload"]["reason"], row["status"]) for row in outstanding]}')
+
+
+# The two halves of the property above that hold today, each on its own, so
+# that neither stops being checked while the whole is an expected failure.
+
+@settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
+@given(st.lists(operation, min_size=1, max_size=30))
+def test_an_intent_id_is_never_won_twice_with_nothing_in_between(operations):
+    """For ALL sequences, on either connection: between two wins of one intent
+    id somebody handed it back."""
+    with tempfile.TemporaryDirectory() as shared:
+        subject = Sidecar(shared, 2)
+        try:
+            holder: dict[str, bool] = {}
+            for op in operations:
+                told = subject.apply(op)
+                if op[0] == 'claim' and told is True:
+                    assert not holder.get(op[2]), f'{op[2]} was claimed twice with nothing in between: {operations}'
+                    holder[op[2]] = True
+                elif op[0] == 'finish':
+                    holder[op[2]] = False
+        finally:
+            subject.close()
+
+
+@settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
+@given(st.lists(operation, min_size=1, max_size=30))
+def test_an_owner_never_has_two_active_intents_while_no_finished_one_is_made_outstanding_again(operations):
+    """For ALL sequences that leave finished intents finished: no connection
+    ever sees two unfinished intents of one kind for one holding. (The one
+    step left out is the finding pinned above.)"""
+    with tempfile.TemporaryDirectory() as shared:
+        subject = Sidecar(shared, 2)
+        try:
+            status_of: dict[int, str] = {}        # each intent's last known status, by its label
+            for op in operations:
+                if op[0] == 'update' and status_of.get(op[2]) in TERMINAL and op[3] not in TERMINAL:
+                    continue
+                told = subject.apply(op)
+                if op[0] in ('create', 'update') and isinstance(told, tuple) and told[0] != 'refused':
+                    status_of[told[0]] = told[4]
+                for which in (0, 1):
+                    for strategy, conid in OWNERS:
+                        for kind in KINDS:
+                            active = subject.intents[which].all(strategy=strategy, conid=conid, kind=kind, active=True)
+                            assert len(active) <= 1, f'{strategy}/{conid}/{kind}: {len(active)} active intents'
+                            assert all(row['status'] not in TERMINAL for row in active)
+        finally:
+            subject.close()
