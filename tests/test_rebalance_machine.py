@@ -732,6 +732,10 @@ class SleeveMachine(RuleBasedStateMachine):
             self.sleeve.check()
 
 
+# 250 sleeves that ran to the end of their steps. Hypothesis also switches a random subset of the rules
+# off for each example, and abandons - without counting it - an example in which no rule it left on
+# can be taken (a sleeve that may not `propose` has nothing else to do). Measured: 250 passing, about
+# 300 abandoned early, six seconds. That is what filter_too_much is suppressed for.
 SleeveMachine.TestCase.settings = settings(
     max_examples=250, stateful_step_count=30, deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much, HealthCheck.data_too_large])
