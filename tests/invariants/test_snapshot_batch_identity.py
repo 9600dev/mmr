@@ -14,6 +14,10 @@ errors and silences:
 
 * every row names an instrument that was asked for, at most once, and carries
   exactly the prices IBKR delivered FOR THAT INSTRUMENT'S request;
+* a field IBKR did not deliver is unset in the row. It is not filled in from
+  the instrument's own other fields either: a name with a book and no trade
+  has no last - not its previous close, which a consumer would then take for
+  a trade - and a name with no previous close has none, not its last;
 * an instrument that was refused, or never answered, has no row - it is never
   given a neighbour's prices or made-up ones;
 * through the SDK, every name the caller asked for gets its own instrument's
@@ -68,20 +72,41 @@ def truth(contract) -> dict:
                 close=round(base - 0.9, 4), volume=float(1_000 + contract.conId % 8_191))
 
 
-OUTCOMES = ('complete', 'in two packets', 'partial', 'refused', 'silent', 'streamed')
+# An answer IN PART: IBKR delivers these fields for the request and no others. Each is a state a market is
+# really in. Between them `last` and `close` - the two a wrong row would most plausibly lend each other - are
+# each seen delivered WITHOUT the other, beside a book.
+IN_PART = {
+    'partial': ('last', 'close'),                            # after hours: a trade from an earlier session, no book
+    'no last trade': ('bid', 'ask', 'close', 'volume'),      # a book, and nothing has traded
+    'no previous close': ('bid', 'ask', 'last'),             # quoted and traded, with no earlier session
+}
+OUTCOMES = ('complete', 'in two packets', 'partial', 'refused', 'silent', 'streamed',
+            'no last trade', 'no previous close')
 _TIMES = st.integers(min_value=1, max_value=14).map(lambda k: round(0.07 + 0.23 * k, 2))      # all inside 3.3 s
 MEMBERS = st.lists(st.tuples(st.sampled_from(NAMES), st.sampled_from(OUTCOMES), _TIMES, _TIMES),
                    min_size=1, max_size=6, unique_by=lambda member: member[0])
 
 
-def _expected_fields(outcome: str, contract) -> dict | None:
+def _expected_fields(outcome, contract) -> dict | None:
     """What a row for ``contract`` must hold, or None when it must not exist."""
     quote = truth(contract)
     if outcome in ('complete', 'in two packets', 'streamed'):
         return quote
-    if outcome == 'partial':
-        return {name: (quote[name] if name in ('last', 'close') else math.nan) for name in FIELDS}
+    delivered = _delivered(outcome)
+    if delivered is not None:                   # in part: IBKR's value where it delivered one, nothing elsewhere
+        return {name: (quote[name] if name in delivered else math.nan) for name in FIELDS}
     return None
+
+
+def _delivered(outcome) -> tuple | None:
+    """The fields IBKR delivers for a request with this outcome, or None when
+    it delivers none. An outcome is one of the names above or - an answer in
+    part, spelled out - the tuple of the fields delivered."""
+    if outcome in ('complete', 'in two packets', 'streamed'):
+        return FIELDS
+    if isinstance(outcome, tuple):
+        return outcome
+    return IN_PART.get(outcome)
 
 
 async def _ask(wire: Wire, members, delayed: bool):
@@ -108,10 +133,11 @@ async def _ask(wire: Wire, members, delayed: bool):
             rest = {k: quote[k] for k in FIELDS if k not in book}
             at(min(first, second), lambda r=req_id, q=book: wire.quote(r, **q))
             at(max(first, second) + 0.01, lambda r=req_id, q=rest: wire.quote(r, **q))
-        elif outcome == 'partial':
-            at(first, lambda r=req_id, q=quote: wire.quote(r, last=q['last'], close=q['close']))
         elif outcome == 'refused':
             at(first, lambda r=req_id: wire.error(r, 354, 'Requested market data is not subscribed.'))
+        else:                                   # answered in part: these fields, in one packet, and no others
+            part = {k: quote[k] for k in _delivered(outcome)}
+            at(first, lambda r=req_id, q=part: wire.quote(r, **q))
     return await pending
 
 
@@ -128,6 +154,11 @@ def _same(value, expected) -> bool:
          delayed=True)
 @example(members=[('MSFT', 'in two packets', 0.3, 2.37), ('BRK.B', 'in two packets', 0.53, 0.76),
                   ('AAPL', 'partial', 0.53, 0.3)], delayed=False)
+# Both listings of one ticker answered: two rows, one for each conId. Identity by symbol keeps one of them.
+@example(members=[('BHP', 'complete', 0.3, 0.3), ('BHP.US', 'complete', 0.53, 0.3)], delayed=False)
+# A book and no trade: the row has no last. A name with no earlier session: the row has no previous close.
+@example(members=[('7203', 'no last trade', 0.3, 0.3), ('SHEL', 'complete', 0.53, 0.3)], delayed=False)
+@example(members=[('AAPL', 'no previous close', 0.53, 0.3), ('MSFT', 'partial', 0.3, 0.3)], delayed=True)
 def test_every_row_carries_the_prices_of_the_instrument_it_names(members, delayed):
     async def main():
         wire = Wire()
@@ -150,6 +181,11 @@ def test_every_row_carries_the_prices_of_the_instrument_it_names(members, delaye
                 f'{contract.symbol} ({row["conId"]}) {name}: the row says {row[name]}, IBKR sent {expected[name]} '
                 f'for this instrument')
         assert (row['symbol'], row['currency']) == (contract.symbol, contract.currency)
+        # ... and the venue it names is its own instrument's - the one thing that tells two listings of a ticker
+        # apart to whoever reads the row - not a neighbour's
+        assert row['exchange'] in (contract.primaryExchange, contract.exchange), (
+            f'{contract.symbol} ({row["conId"]}) trades on {contract.primaryExchange} / {contract.exchange}; '
+            f'the row says {row["exchange"]}')
 
     answered = {con_id for con_id, outcome in asked.items() if outcome not in ('refused', 'silent')}
     assert answered <= set(seen), f'an instrument that answered has no row: {answered - set(seen)}'
@@ -163,10 +199,47 @@ def test_every_row_carries_the_prices_of_the_instrument_it_names(members, delaye
     assert wire.cancels() == []
 
 
+# Every way of being answered in part, not only the named ones: any of the eight fields, in the order of FIELDS.
+_ANY_FIELDS = st.sets(st.sampled_from(FIELDS), min_size=1).map(lambda some: tuple(f for f in FIELDS if f in some))
+IN_PART_MEMBERS = st.lists(st.tuples(st.sampled_from(NAMES), _ANY_FIELDS, _TIMES, _TIMES),
+                           min_size=1, max_size=4, unique_by=lambda member: member[0])
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(members=IN_PART_MEMBERS, delayed=st.booleans())
+# One side of a book each; the day's range and no price beside a namesake with a trade; a volume and nothing else.
+@example(members=[('MSFT', ('ask',), 0.3, 0.3), ('AAPL', ('bid',), 0.53, 0.3)], delayed=False)
+@example(members=[('BHP', ('open', 'high', 'low'), 0.3, 0.3), ('BHP.US', ('last',), 0.53, 0.3)], delayed=False)
+@example(members=[('SHEL', ('volume',), 0.3, 0.3)], delayed=True)
+def test_a_row_holds_what_ibkr_delivered_and_nothing_in_place_of_what_it_did_not(members, delayed):
+    """The outcomes of the property above are states a market is really in.
+    This is every other way of being answered in part: for EVERY subset of
+    the eight fields, a row holds IBKR's value for each field that was
+    delivered and nothing for each that was not - whatever the row itself,
+    or a neighbour's, holds that could have been put there instead."""
+    async def main():
+        return await _ask(Wire(), members, delayed)
+
+    rows = run_virtual(main)
+    by_conid = {row['conId']: row for row in rows}
+    assert len(by_conid) == len(rows) == len(members), (
+        f'every member was answered, if only in part: {len(rows)} rows for {len(members)} members')
+    for name, delivered, _, _ in members:
+        contract = BOOK[name]
+        row, quote = by_conid[contract.conId], truth(contract)
+        for field in FIELDS:
+            assert _same(row[field], quote[field] if field in delivered else math.nan), (
+                f'{name} ({contract.conId}) {field}: the row says {row[field]}; IBKR '
+                + (f'sent {quote[field]}' if field in delivered else f'sent nothing for it, only {delivered}'))
+
+
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(members=MEMBERS, unresolvable=st.sets(st.sampled_from(NAMES), max_size=2), delayed=st.booleans())
 @example(members=[('BRK.B', 'complete', 0.3, 0.3), ('BHP', 'refused', 0.53, 0.3), ('BHP.US', 'complete', 0.3, 0.3)],
          unresolvable=set(), delayed=False)
+@example(members=[('BHP', 'complete', 0.3, 0.3), ('BHP.US', 'complete', 0.53, 0.3)], unresolvable=set(), delayed=False)
+@example(members=[('7203', 'no last trade', 0.3, 0.3), ('AAPL', 'no previous close', 0.53, 0.3)],
+         unresolvable=set(), delayed=True)
 def test_through_the_sdk_every_name_gets_its_own_instruments_quote_or_none(members, unresolvable, delayed):
     """What the rebalancer's pricer and `orders` call. The SDK matches rows to
     the names it was asked for; the transport between them is replaced by a
