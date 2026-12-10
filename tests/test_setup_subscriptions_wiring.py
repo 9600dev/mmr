@@ -117,6 +117,40 @@ async def test_what_the_broker_did_before_the_connection_is_known_once_it_is_up(
         assert stack.tracker.health['replay_required'] is False and stack.tracker.health['healthy'] is True
 
 
+@pytest.mark.asyncio
+async def test_what_the_broker_says_the_moment_the_first_replay_is_done_is_heard(tmp_path):
+    """The replay reads the broker at one instant; whatever happens after that
+    instant can only arrive through the two live feeds. On a first connection
+    nothing has connected them before (on a reconnect IBAIORx carries the old
+    registrations over to the fresh IB), so they have to be connected BEFORE
+    the replay runs. Connected after it, a fill that lands while the replay is
+    finishing is heard by ib_async and by nobody else - and the broker does
+    not say it twice.
+
+    Here the cover fills 15 at the instant the connect-time replay is
+    acknowledged, before setup_subscriptions has gone one statement further."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        _entry, _stop, cover, _foreign = script_book(stack.gateway)
+        acknowledge, spoken = stack.tracker.mark_replay_complete, []
+
+        def acknowledged_and_then_the_broker_speaks():
+            acknowledged = acknowledge()
+            if acknowledged and not spoken:
+                spoken.append(stack.gateway.execute(cover, 15, '19.02', exec_id='right-after', at=SESSION.at))
+            return acknowledged
+
+        stack.tracker.mark_replay_complete = acknowledged_and_then_the_broker_speaks
+        await stack.connect()
+        control(spoken, 'the connect-time replay was acknowledged, and the cover filled 15 at that instant')
+        await stack.settled()
+
+        row = stack.rows()[(ACCOUNT, COVER)]
+        assert (row['filled'], row['remaining']) == (15, 25)
+        assert ledger(stack, COVER) == [('BUY', 15, 19.02, 'vwap', BBB.conId, 32)]
+        assert [event.metadata.get('execId') for event in stack.fills()][-1] == 'right-after'
+        assert holdings(stack.trader) == {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -25.0}
+
+
 # ---------------------------------------------------------------------------------------------
 # Live: one broker message, one observation, one ledger row.
 # ---------------------------------------------------------------------------------------------

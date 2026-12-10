@@ -179,6 +179,30 @@ async def test_an_open_order_the_tracker_never_heard_of_is_in_the_snapshot(tmp_p
         assert snapshot['orders_complete'] is True
 
 
+@pytest.mark.asyncio
+async def test_a_snapshot_leaves_what_is_known_about_a_working_order_known(tmp_path):
+    """The snapshot re-reads the open orders and hands them to the tracker as
+    what they are: orders that are WORKING. How much of a working order has
+    executed is known - nothing yet, or what its status shows - and so is what
+    remains of it; an exit is sized, and working reductions are counted, from
+    those two numbers. Handed over the way a COMPLETED order is (whose zero is
+    not evidence), the stop below would read "executed quantity unknown,
+    nothing known to remain" after every snapshot."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        _stop, cover, _foreign = script_book(stack.gateway)
+        await stack.connect()
+        stack.gateway.execute(cover, 15, '19.02', exec_id='cover-1', at=SESSION.at)
+        await stack.settled()
+
+        for _ in ('the first snapshot', 'and the one after it'):
+            snapshot = await stack.trader.execution_snapshot()
+            rows = {row['permId']: row for row in snapshot['orders']}
+            assert [(rows[perm_id]['status'], rows[perm_id]['filled'], rows[perm_id]['fillQuantityKnown'],
+                     rows[perm_id]['remaining']) for perm_id in (STOP, COVER)] == [
+                ('PreSubmitted', 0, True, 100), ('Submitted', 15, True, 25.5)]
+            assert snapshot['complete'] is True
+
+
 # =============================================================================================
 # The production stack: completeness
 # =============================================================================================
@@ -385,5 +409,41 @@ async def test_positions_are_not_complete_when_the_socket_is_gone_although_the_a
         assert snapshot['account_confirmed'] is True
         assert (snapshot['positions_complete'], snapshot['orders_complete'], snapshot['complete']) == (
             False, False, False)
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+def test_a_snapshot_is_not_complete_while_the_journal_holds_one_order_as_two_rows(tmp_path):
+    """The last clause of ``complete``: no order row of the answer may be one
+    the tracker cannot tell from another. Here the journal holds ONE order -
+    a finished stop of this account, on this instrument - as two rows, and a
+    restarted tracker flags both (how that comes about, and that nothing in
+    band clears it, is pinned as NEW-WP07-D in
+    tests/test_execution_replay_session.py).
+
+    Every read is answered, the socket is up, the account is managed and the
+    broker's history has been read: with the tracker as it was, the snapshot
+    is complete. With the two rows it may not say so - the executor retires
+    holdings and re-places stops on a complete snapshot, and here 40 sold
+    shares stand under one row and none under its twin."""
+    from test_execution_replay_session import _identities_ambiguous
+    trader = table_trader(tmp_path)
+    broker = trader.client.ib
+    broker.reqPositionsAsync = AsyncMock(return_value=trader.own_positions)
+    broker.reqCompletedOrdersAsync = AsyncMock(return_value=[])
+    broker.reqExecutionsAsync = AsyncMock(return_value=[])
+    broker.trades = lambda: []
+    try:
+        as_it_was = asyncio.run(trader.execution_snapshot())
+        assert as_it_was['complete'] is True, 'control: nothing is wrong with this stack'
+
+        _identities_ambiguous(trader)
+        snapshot = asyncio.run(trader.execution_snapshot())
+        assert sorted((row['account'], row['orderId'], row['permId'], row['filled'], row.get('identityAmbiguous'))
+                      for row in snapshot['orders']) == [(OWN, 17, 0, 0, True), (OWN, 17, 1717, 40, True)]
+        assert (snapshot['orders_complete'], snapshot['positions_complete'], snapshot['account_confirmed'],
+                snapshot['executions_complete']) == (True, True, True, True), 'every read was answered'
+        assert snapshot['complete'] is False
+        assert snapshot['journal_healthy'] is False
     finally:
         trader.order_tracker.close(timeout=1)

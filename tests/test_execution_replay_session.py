@@ -683,6 +683,29 @@ def test_a_fill_finds_an_order_that_has_no_permanent_id_yet_by_client_and_order_
         'Submitted', True, 60), 'journaled as the fill of a working order (exact), not as an orphan (a lower bound)'
 
 
+def test_an_order_without_a_permanent_id_is_not_skipped_because_another_one_had_a_receipt(journal):
+    """Two orders of this session, neither listed with its permanent id yet.
+    The answer holds a receipt for the first (found by client and number); no
+    receipt mentions the second, so it is re-observed by its status - the
+    only way the tracker hears of it at all. Which orders had a receipt is
+    remembered per ORDER: remembered by a permanent id neither of them has,
+    "done with the first" would mean done with both.
+
+    A rule, not an observed sequence: TWS lists an order with its permanent
+    id before it reports an execution of it, so ib_async 3.1 practically
+    never holds two such orders at once."""
+    first = Trade(AAA, order(17, 0, order_type='MKT'), OrderStatus(orderId=17, clientId=7, status='Submitted'))
+    second = Trade(BBB, order(18, 0, action='SELL', owner='vwap', intent='i-18'),
+                   OrderStatus(orderId=18, clientId=7, status='PendingSubmit'))
+    assert replay(journal, session=[first, second], fills=[receipt(AAA, 'r', 17, 1717)]) == 1
+    rows = {(row['clientId'], row['orderId']): row for row in journal.tracker.snapshot()}
+    assert set(rows) == {(7, 17), (7, 18)}
+    assert (rows[7, 17]['filled'], rows[7, 17]['permId'], rows[7, 17]['action']) == (40, 1717, 'BUY')
+    assert (rows[7, 18]['status'], rows[7, 18]['action'], rows[7, 18]['conId'], rows[7, 18]['filled'],
+            rows[7, 18]['orderRef'], rows[7, 18]['clientIntentId']) == ('PendingSubmit', 'SELL', 222, 0, 'vwap', 'i-18')
+    assert [(e.action, e.quantity, e.conid) for e in journal.fills()] == [('BUY', 40, 111)]
+
+
 def test_another_client_s_fill_is_not_booked_to_this_client_s_order_of_the_same_number(journal):
     """Order numbers are per client. This session's order 17 has just been
     placed (no permanent id yet, nothing traded); the answer holds a receipt

@@ -221,8 +221,11 @@ async def test_a_broker_that_could_not_be_read_is_not_reported_as_a_broker_with_
             setattr(stack.trader.client, read, AsyncMock(side_effect=failure))
 
         report = await stack.trader.reconcile_with_broker()
-        about_the_proposal = findings(report, proposal_id)
-        control(len(about_the_proposal) == 1, 'the report says something about the stuck proposal')
-        for finding in about_the_proposal:
+        # Nothing here says what a correct report looks like - one finding for
+        # the proposal, a single "broker unreadable" marker and no finding, or
+        # something else: only what it may not say. (Today it has exactly one
+        # finding for the proposal, the one refused below. Were there none,
+        # this test would pass and its strict marker would say so.)
+        for finding in findings(report, proposal_id):
             assert finding['kind'] != 'approved_no_broker_record'
             assert 'safe to re-evaluate' not in finding['detail']
