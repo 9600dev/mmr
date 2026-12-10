@@ -146,7 +146,7 @@ _ORACLE_EXCLUSIONS = {
     # WP-24 (G98): what Trader._run_order_intent tells a caller when storage
     # fails. Its subject is trading_runtime.py, which is outside the mutation
     # scope, and it says it by sending an order through the whole kernel some
-    # 990 times (about 27 s). The cost is the reason: every mutant of a kernel
+    # 1,000 times (about 27 s). The cost is the reason: every mutant of a kernel
     # function on the order path would pay it, for a file whose statements are
     # about a module that is not mutated.
     'tests/invariants/test_placement_fault_table.py',
