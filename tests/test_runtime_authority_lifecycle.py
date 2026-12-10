@@ -1,0 +1,484 @@
+"""Opening authority must not outlive the operator's instruction (gap register G36).
+
+A strategy may open positions only while its deployment generation is the current
+one, it is RUNNING and it is armed. Three ways for that authority to survive an
+instruction that took it away were executed by no test:
+
+* a reload that fails BEFORE the loader's own pre-validation retire (a weekly bar
+  size, an unparseable one, a missing module, a NaN parameter) - the only thing
+  that retires the previous deployment there is the loader's ``except`` path;
+* a disable that is not persisted - the next start of the service loads the
+  strategy RUNNING again (``supervise()`` restarts a crashed service by itself);
+* a configuration file of which only a prefix is applied.
+
+Real ``StrategyRuntime`` loader, reconcile, enable / disable and persistence over
+temporary files and a temporary DuckDB. No broker, no socket, no child process.
+
+Two regressions are pinned as ``xfail(strict)`` and name their defect: BUG-14 (a
+disable whose persistence write fails is reported as done and undone by a
+restart) and BUG-15 (one malformed entry stops every later entry, including a
+disarm; an emptied file is a silent no-op).
+"""
+import asyncio
+import logging
+import os
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+import yaml
+
+from review.test_review_strategy_contract import _make_runtime, _write_strategy
+from trader.data.duckdb_store import DuckDBConnection
+from trader.messaging.strategy_service_api import StrategyServiceApi
+from trader.objects import Action
+from trader.strategy.callback_worker import CallbackFailure, CallbackResult
+from trader.trading.strategy import Signal, StrategyState
+
+BAR = pd.Timestamp('2026-07-06 00:39:00', tz='UTC')
+
+_SOURCE = '''
+from trader.trading.strategy import Strategy
+
+class V1(Strategy):
+    THRESHOLD = 20
+    def on_prices(self, prices):
+        return None
+
+class BarOnly(Strategy):
+    def on_bar(self, prices, state, index):
+        return None
+'''
+
+
+class Service:
+    """One strategy service's files and database; ``start()`` is a process start."""
+
+    def __init__(self, tmp_path):
+        self.tmp_path = tmp_path
+        self.strategies = tmp_path / 'strategies'
+        self.module = _write_strategy(self.strategies, 'review', _SOURCE)
+        self.config = tmp_path / 'strategy_runtime.yaml'
+        self.database = str(tmp_path / 'runtime.duckdb')
+        self._mtime = 1_700_000_000
+
+    def entry(self, name='review', **changes):
+        entry = dict(name=name, module=str(self.module), class_name='V1', bar_size='1 min',
+                     conids=[], auto_execute=True, params={'THRESHOLD': 5})
+        entry.update(changes)
+        return {key: value for key, value in entry.items() if value is not ...}
+
+    def write(self, entries):
+        self.write_text(yaml.safe_dump({'strategies': entries}))
+
+    def write_text(self, text):
+        self.config.write_text(text)
+        # A modification time that only ever increases, whatever the clock's
+        # resolution: reconcile reloads on a CHANGED mtime.
+        self._mtime += 10
+        os.utime(self.config, (self._mtime, self._mtime))
+
+    def start(self):
+        runtime = _make_runtime(self.tmp_path, self.strategies)
+        runtime.duckdb_path = self.database
+        runtime.trader_client = MagicMock()
+        runtime.trader_client.rpc().get_status.return_value = {'boot_id': 'boot'}
+        runtime.submitted = []
+        runtime.auto_executor = SimpleNamespace(submit_signal=runtime.submitted.append)
+        runtime.event_store = MagicMock()
+        runtime.zmq_messagebus_client = MagicMock()
+        runtime._reconcile_sync()
+        return runtime
+
+
+@pytest.fixture
+def service(tmp_path, monkeypatch):
+    monkeypatch.delenv('MMR_GAUNTLET_ENFORCE', raising=False)
+    return Service(tmp_path)
+
+
+def _armed(service, **entry):
+    """A running, armed deployment of 'review' and the generation it trades under."""
+    service.write([service.entry(**entry)])
+    runtime = service.start()
+    assert runtime.enable_strategy('review') == StrategyState.RUNNING
+    strategy = runtime.get_strategy('review')
+    generation = strategy.ctx.deployment_generation
+    assert strategy.ctx.auto_execute is True and runtime._opening_authorized('review', generation)
+    return runtime, strategy, generation
+
+
+def _a_buy_computed_under(runtime, strategy, generation, conid=1111):
+    """A worker result for a bar that was dispatched under ``generation``."""
+    before = len(runtime.submitted)
+    runtime._callback_result(strategy, CallbackResult(conid, BAR, generation, Signal('x', Action.BUY, 0.6, 0.4)))
+    return runtime.submitted[before:]
+
+
+def _holds_no_authority(runtime, strategy, generation):
+    assert not runtime._opening_authorized('review', generation)
+    assert _a_buy_computed_under(runtime, strategy, generation) == []
+
+
+# ---------------------------------------------------------------------------
+# A reload that fails retires the deployment it was meant to replace.
+# ---------------------------------------------------------------------------
+
+# Each of these raises before the loader has retired the previous deployment:
+# only the loader's except path stands between them and a stale armed strategy.
+BEFORE_THE_PRE_VALIDATION_RETIRE = {
+    'weekly bars': dict(bar_size='1 week'),
+    'monthly bars': dict(bar_size='1 month'),
+    'a bar size that does not parse': dict(bar_size='7 parsecs'),
+    'a module that is gone': dict(module='deleted.py'),
+    'a module outside the strategies directory': dict(module='../elsewhere.py'),
+    'a NaN parameter': dict(params={'THRESHOLD': float('nan')}),
+    'an infinite fixed notional': dict(trade_amount=float('inf')),
+}
+
+# These raise after it: either retire is enough, and the outcome must be the same.
+AFTER_THE_PRE_VALIDATION_RETIRE = {
+    'a class the module does not define': dict(class_name='Missing'),
+    'a class with no live callback': dict(class_name='BarOnly'),
+    'an unknown upper-case parameter': dict(params={'THRESHOLDD': 4}),
+    'a parameter of the wrong type': dict(params={'THRESHOLD': 'many'}),
+}
+
+
+class TestAFailedReloadRetiresThePreviousDeployment:
+    @pytest.mark.parametrize('breakage', sorted(BEFORE_THE_PRE_VALIDATION_RETIRE) + sorted(AFTER_THE_PRE_VALIDATION_RETIRE))
+    def test_the_old_deployment_cannot_open_after_an_edit_that_does_not_load(self, service, breakage):
+        runtime, strategy, generation = _armed(service)
+        changes = {**BEFORE_THE_PRE_VALIDATION_RETIRE, **AFTER_THE_PRE_VALIDATION_RETIRE}[breakage]
+        service.write([service.entry(**changes)])
+
+        runtime._reconcile_sync()
+
+        assert runtime.get_strategy('review') is None, 'nothing was loaded in its place'
+        assert strategy in runtime._retired_strategies, 'kept for its exits'
+        assert strategy.state == StrategyState.DISABLED and strategy.ctx.auto_execute is False
+        assert 'review' not in runtime._deployment_generations
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_source_file_that_no_longer_compiles_retires_the_deployment(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.module.write_text('this is not python')
+        runtime._reconcile_sync()                       # the YAML did not change; the source did
+        assert runtime.get_strategy('review') is None
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_the_failure_is_retried_and_a_repaired_entry_trades_under_a_new_generation(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(bar_size='1 week')])
+        runtime._reconcile_sync()
+        service.write([service.entry()])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is not None and current is not strategy
+        assert current.state == StrategyState.RUNNING, 'the operator last ENABLED it'
+        assert current.ctx.deployment_generation != generation
+        assert runtime._opening_authorized('review', current.ctx.deployment_generation)
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_successful_replacement_revokes_the_generation_it_replaces(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(params={'THRESHOLD': 6})])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.THRESHOLD == 6
+        assert [s.name for s in runtime.strategy_implementations] == ['review'], 'one deployment per name'
+        _holds_no_authority(runtime, strategy, generation)
+        assert _a_buy_computed_under(runtime, current, current.ctx.deployment_generation) != []
+
+    def test_an_unchanged_entry_keeps_its_generation(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry()])                # rewritten, byte for byte the same entry
+        runtime._reconcile_sync()
+        assert runtime.get_strategy('review') is strategy
+        assert strategy.ctx.deployment_generation == generation
+        assert _a_buy_computed_under(runtime, strategy, generation) != []
+
+
+class TestAnInstructionThatTakesAuthorityAway:
+    def test_removal_from_the_file(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.write([])
+        runtime._reconcile_sync()
+        assert runtime.get_strategy('review') is None and strategy in runtime._retired_strategies
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_disarm_in_the_file(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(auto_execute=False)])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current.ctx.auto_execute is False and current.state == StrategyState.RUNNING
+        assert not runtime._opening_authorized('review', current.ctx.deployment_generation)
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_disable(self, service):
+        runtime, strategy, generation = _armed(service)
+        assert runtime.disable_strategy('review') == StrategyState.DISABLED
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_reenable_grants_a_new_generation_and_the_old_one_stays_dead(self, service):
+        runtime, strategy, generation = _armed(service)
+        runtime.disable_strategy('review')
+        assert runtime.enable_strategy('review') == StrategyState.RUNNING
+        renewed = strategy.ctx.deployment_generation
+        assert renewed != generation and runtime._opening_authorized('review', renewed)
+        assert _a_buy_computed_under(runtime, strategy, generation) == [], 'computed before the disable'
+        assert _a_buy_computed_under(runtime, strategy, renewed) != []
+
+    def test_a_worker_failure_of_the_current_deployment(self, service):
+        runtime, strategy, generation = _armed(service)
+        runtime._callback_error(strategy, CallbackFailure(1111, BAR, generation, 'TimeoutError', 'callback hung'))
+        assert strategy.state == StrategyState.ERROR
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_late_failure_of_a_worker_that_was_replaced_by_a_reenable_changes_nothing(self, service):
+        """Disable stops the worker; its last error can still land afterwards. It
+        belongs to the generation that was revoked, not to the one now trading."""
+        runtime, strategy, generation = _armed(service)
+        runtime.disable_strategy('review')
+        runtime.enable_strategy('review')
+        runtime._callback_error(strategy, CallbackFailure(1111, BAR, generation, 'TimeoutError', 'old process'))
+        assert strategy.state == StrategyState.RUNNING
+        assert runtime._opening_authorized('review', strategy.ctx.deployment_generation)
+
+    def test_a_paper_only_flag_on_a_live_service(self, service):
+        runtime, strategy, generation = _armed(service)
+        runtime.paper_trading = False                   # the load-time gate's view: a live account
+        service.write([service.entry(paper_only=True)])
+        runtime._reconcile_sync()
+        assert runtime.get_strategy('review') is None and strategy in runtime._retired_strategies
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_sell_is_still_handed_to_the_executor_after_authority_is_gone(self, service):
+        """Revoking authority is about opens. An exit is never dropped here."""
+        runtime, strategy, generation = _armed(service)
+        runtime.disable_strategy('review')
+        runtime._callback_result(strategy, CallbackResult(1111, BAR, generation, Signal('x', Action.SELL, 0.6, 0.4)))
+        work, = runtime.submitted
+        assert work.action == Action.SELL and work.conid == 1111 and work.state_running is False
+
+
+# ---------------------------------------------------------------------------
+# A disable survives a restart of the service.
+# ---------------------------------------------------------------------------
+
+class TestEnableAndDisableSurviveARestart:
+    def test_a_disabled_strategy_is_loaded_disabled(self, service):
+        runtime, strategy, generation = _armed(service)
+        assert runtime.disable_strategy('review') == StrategyState.DISABLED
+
+        restarted = service.start()
+
+        again = restarted.get_strategy('review')
+        assert again.state == StrategyState.DISABLED and again.ctx.auto_execute is True
+        assert not restarted._opening_authorized('review', again.ctx.deployment_generation)
+        assert not restarted._opening_authorized('review', generation)
+
+    def test_an_enabled_strategy_is_loaded_running_under_a_new_generation(self, service):
+        runtime, strategy, generation = _armed(service)
+
+        restarted = service.start()
+
+        again = restarted.get_strategy('review')
+        assert again.state == StrategyState.RUNNING
+        assert again.ctx.deployment_generation != generation, 'a generation never outlives its process'
+        assert restarted._opening_authorized('review', again.ctx.deployment_generation)
+        assert not restarted._opening_authorized('review', generation)
+
+    def test_the_last_instruction_wins(self, service):
+        runtime, _, _ = _armed(service)
+        runtime.disable_strategy('review')
+        runtime.enable_strategy('review')
+        assert service.start().get_strategy('review').state == StrategyState.RUNNING
+        runtime.disable_strategy('review')
+        assert service.start().get_strategy('review').state == StrategyState.DISABLED
+
+    def test_a_strategy_nobody_enabled_is_loaded_installed_and_cannot_open(self, service):
+        service.write([service.entry()])
+        runtime = service.start()
+        strategy = runtime.get_strategy('review')
+        assert strategy.state == StrategyState.INSTALLED
+        assert not runtime._opening_authorized('review', strategy.ctx.deployment_generation)
+
+    def test_the_instruction_is_remembered_per_strategy(self, service):
+        service.write([service.entry(), service.entry(name='second')])
+        runtime = service.start()
+        runtime.enable_strategy('review')
+        runtime.enable_strategy('second')
+        runtime.disable_strategy('second')
+
+        restarted = service.start()
+
+        assert restarted.get_strategy('review').state == StrategyState.RUNNING
+        assert restarted.get_strategy('second').state == StrategyState.DISABLED
+
+    @pytest.mark.parametrize('edit', ['a parameter edit', 'a source edit', 'a disarm and rearm'])
+    def test_a_disable_is_not_undone_by_a_reload(self, service, edit):
+        runtime, strategy, generation = _armed(service)
+        runtime.disable_strategy('review')
+        if edit == 'a parameter edit':
+            service.write([service.entry(params={'THRESHOLD': 9})])
+        elif edit == 'a source edit':
+            service.module.write_text(_SOURCE + '\n# edited\n')
+        else:
+            service.write([service.entry(auto_execute=False)])
+            runtime._reconcile_sync()
+            service.write([service.entry()])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is not strategy, 'the entry or the source did change'
+        assert current.state == StrategyState.DISABLED
+        assert not runtime._opening_authorized('review', current.ctx.deployment_generation)
+
+    def test_another_database_knows_nothing_of_the_instruction(self, service, tmp_path):
+        runtime, _, _ = _armed(service)
+        runtime.disable_strategy('review')
+        service.database = str(tmp_path / 'another.duckdb')
+        assert service.start().get_strategy('review').state == StrategyState.INSTALLED
+
+    @pytest.mark.xfail(strict=True, reason=(
+        'BUG-14: _persist_enabled swallows a failed write and disable_strategy answers DISABLED; '
+        'the next start loads the strategy RUNNING and authorized to open'))
+    def test_a_disable_that_could_not_be_stored_is_not_reported_as_done(self, service, monkeypatch):
+        """Either the operator is told the disable did not stick, or it sticks."""
+        runtime, strategy, generation = _armed(service)
+        stored = DuckDBConnection.execute_atomic
+
+        def locked(self, fn, *args, **kwargs):
+            raise OSError('database is locked')
+        monkeypatch.setattr(DuckDBConnection, 'execute_atomic', locked)
+        answer = asyncio.run(StrategyServiceApi(runtime).disable_strategy('review'))
+        monkeypatch.setattr(DuckDBConnection, 'execute_atomic', stored)
+
+        restarted = service.start()
+        again = restarted.get_strategy('review')
+        reopened = restarted._opening_authorized('review', again.ctx.deployment_generation)
+        assert not answer.is_success() or not reopened, (
+            f'the RPC answered {answer} and after a restart the strategy is {again.state.name}, '
+            f'authorized to open: {reopened}')
+
+    def test_control_the_same_disable_with_a_working_store_is_reported_and_sticks(self, service):
+        runtime, strategy, generation = _armed(service)
+        answer = asyncio.run(StrategyServiceApi(runtime).disable_strategy('review'))
+        assert answer.is_success() and answer.obj == StrategyState.DISABLED
+        restarted = service.start()
+        again = restarted.get_strategy('review')
+        assert not restarted._opening_authorized('review', again.ctx.deployment_generation)
+
+
+# ---------------------------------------------------------------------------
+# The whole file is applied, or none of it.
+# ---------------------------------------------------------------------------
+
+class TestAConfigurationFileIsAppliedWhole:
+    def test_every_entry_of_a_valid_file_is_loaded(self, service):
+        service.write([service.entry(name='first'), service.entry(name='second', auto_execute=False),
+                       service.entry(name='third', params={'THRESHOLD': 7})])
+        runtime = service.start()
+        loaded = {s.name: s for s in runtime.strategy_implementations}
+        assert sorted(loaded) == ['first', 'second', 'third']
+        assert [loaded[name].ctx.auto_execute for name in ('first', 'second', 'third')] == [True, False, True]
+        assert loaded['third'].THRESHOLD == 7
+
+    def test_an_instruction_in_the_last_entry_lands(self, service):
+        service.write([service.entry(name='first'), service.entry(name='second'), service.entry()])
+        runtime = service.start()
+        runtime.enable_strategy('review')
+        strategy = runtime.get_strategy('review')
+        generation = strategy.ctx.deployment_generation
+        service.write([service.entry(name='first'), service.entry(name='second'), service.entry(auto_execute=False)])
+        runtime._reconcile_sync()
+        assert runtime.get_strategy('review').ctx.auto_execute is False
+        _holds_no_authority(runtime, strategy, generation)
+
+    STRUCTURALLY_BAD = ['not a list', 'an entry that is not a mapping', 'duplicate names', 'an empty name',
+                        'a name that is not a string', 'no bar_size', 'strategies key with no value']
+
+    def _document(self, service, label):
+        good = service.entry(name='second')
+        return {
+            'not a list': {'strategies': {'review': service.entry()}},
+            'an entry that is not a mapping': {'strategies': [good, 'review']},
+            'duplicate names': {'strategies': [good, dict(good)]},
+            'an empty name': {'strategies': [good, service.entry(name='')]},
+            'a name that is not a string': {'strategies': [good, service.entry(name=7)]},
+            'no bar_size': {'strategies': [good, service.entry(name='third', bar_size=...)]},
+            'strategies key with no value': {'strategies': None},
+        }[label]
+
+    @pytest.mark.parametrize('label', STRUCTURALLY_BAD)
+    def test_a_structurally_bad_file_is_refused_whole(self, service, label):
+        runtime, strategy, generation = _armed(service)
+        service.write_text(yaml.safe_dump(self._document(service, label)))
+        with pytest.raises(ValueError):
+            runtime.config_loader(str(service.config))
+        assert runtime.get_strategy('review') is strategy, 'nothing was retired'
+        assert runtime.get_strategy('second') is None, 'nothing was applied'
+        assert runtime._opening_authorized('review', generation)
+
+    @pytest.mark.parametrize('label', STRUCTURALLY_BAD)
+    def test_reconcile_says_so_and_tries_the_same_file_again(self, service, label, caplog):
+        runtime, strategy, generation = _armed(service)
+        applied = runtime._config_mtime
+        service.write_text(yaml.safe_dump(self._document(service, label)))
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+        assert runtime._config_mtime == applied, 'the file was not accepted as applied'
+        assert any('failed to reload strategy config' in record.getMessage() for record in caplog.records)
+        assert runtime.get_strategy('review') is strategy and runtime.get_strategy('second') is None
+
+        service.write([service.entry(auto_execute=False)])       # the operator repairs it
+        runtime._reconcile_sync()
+        assert runtime._config_mtime != applied
+        assert runtime.get_strategy('review').ctx.auto_execute is False
+
+    def test_control_a_file_that_lists_no_strategies_retires_them_all(self, service):
+        runtime, strategy, generation = _armed(service)
+        service.write_text('strategies: []\n')
+        runtime._reconcile_sync()
+        assert runtime.strategy_implementations == []
+        _holds_no_authority(runtime, strategy, generation)
+
+    @pytest.mark.parametrize('missing', ['class_name', 'module'])
+    def test_control_a_disarm_lands_when_the_entry_that_cannot_load_comes_after_it(self, service, missing):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(auto_execute=False), service.entry(name='broken', **{missing: ...})])
+        runtime._reconcile_sync()
+        assert runtime.get_strategy('review').ctx.auto_execute is False
+        _holds_no_authority(runtime, strategy, generation)
+
+    @pytest.mark.xfail(strict=True, reason=(
+        'BUG-15: load_strategy raises for an entry without module / class_name before its try, '
+        'config_loader stops mid-file, and every later entry - here a disarm - is never applied'))
+    @pytest.mark.parametrize('missing', ['class_name', 'module'])
+    def test_a_disarm_lands_when_an_earlier_entry_cannot_load(self, service, missing):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(name='broken', **{missing: ...}), service.entry(auto_execute=False)])
+        for _ in range(3):
+            runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is None or current.ctx.auto_execute is False
+        assert not runtime._opening_authorized('review', generation)
+
+    @pytest.mark.xfail(strict=True, reason=(
+        'BUG-15: a file that is emptied, comment-only or has lost its strategies key is a WARNING '
+        'and a no-op with the mtime advanced; armed strategies stay RUNNING and authorized'))
+    @pytest.mark.parametrize('text', ['', '# every strategy removed\n', 'other: 1\n'])
+    def test_an_emptied_file_is_not_silently_accepted_while_strategies_keep_trading(self, service, text, caplog):
+        """Either nothing it no longer lists can open, or the file is refused out
+        loud and offered again - never accepted as applied with everything armed."""
+        runtime, strategy, generation = _armed(service)
+        applied = runtime._config_mtime
+        service.write_text(text)
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+        still_authorized = runtime._opening_authorized('review', generation)
+        refused_loudly = (runtime._config_mtime == applied
+                          and any(record.levelno >= logging.ERROR for record in caplog.records))
+        assert not still_authorized or refused_loudly

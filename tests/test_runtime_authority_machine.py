@@ -1,0 +1,646 @@
+"""No superseded authority ever opens (gap register G36, property 1 and 5).
+
+    For ALL sequences of deploy, edit, source change, disable, enable, failed
+    reload, worker failure and restart, a BUY computed under a deployment
+    generation that is not the current one for its strategy never produces a
+    proposal - and no strategy the operator's last instruction disarmed,
+    removed, broke or disabled holds opening authority, including after the
+    next restart.
+
+Before this file the suite held five examples of single transitions. Here a
+Hypothesis state machine drives the real ``StrategyRuntime`` (loader, reconcile,
+enable / disable with persistence, tick -> bar -> dispatch, worker callbacks) and
+a real ``AutoExecutor`` (admission queue, decision, authority re-check, proposal)
+over temporary files and one temporary database. Two things are stand-ins: the
+child process a strategy's code runs in (``ChildProcess`` remembers every bar it
+was asked to compute, so a result can be delivered after any number of other
+events), and the broker (the review harness's SDK, for three instruments).
+
+Deliberately NOT generated, because each is a known defect pinned elsewhere as
+``xfail(strict)``: an entry without module / class_name and an emptied file
+(BUG-15), and a failing persistence write (BUG-14).
+"""
+import os
+import shutil
+import tempfile
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pandas as pd
+import pytest
+import yaml
+from hypothesis import HealthCheck, event, settings, strategies as st
+from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
+from ib_async import Contract
+
+import trader.strategy.callback_worker as callback_worker_module
+from review.test_review_market_data_contract import _ticker
+from review.test_review_strategy_contract import FakeResult, _make_runtime, _write_strategy
+from test_intent_support import SnapshotSDK
+from trader.data.duckdb_store import DuckDBConnection
+from trader.objects import Action
+from trader.strategy.auto_executor import AutoExecutor, BarWork, SignalWork
+from trader.strategy.callback_worker import CallbackFailure, CallbackResult, CallbackWorkerError
+from trader.strategy.execution_queue import ManagementWork
+from trader.trading.strategy import Signal, StrategyState
+
+# 10:39 in Sydney on a Monday: inside the ASX regular session for hours.
+BASE = pd.Timestamp('2026-07-06 00:39:00', tz='UTC')
+NAMES = ('alpha', 'beta')
+LISTINGS = {1111: 'WDS', 2222: 'BHP', 3333: 'CSL'}
+BREAKAGES = {
+    # These three fail before the loader has retired the previous deployment ...
+    'weekly bars': dict(bar_size='1 week'),
+    'a bar size that does not parse': dict(bar_size='7 parsecs'),
+    'a NaN parameter': dict(params={'THRESHOLD': float('nan')}),
+    # ... and this one after it, in the child process.
+    'a class the module does not define': dict(class_name='Missing'),
+}
+
+_SOURCE = '''
+from trader.trading.strategy import Strategy
+
+class V1(Strategy):
+    THRESHOLD = 20
+    def on_prices(self, prices):
+        return None
+'''
+
+_EXECUTOR_NOW = [BASE]
+
+
+def _asx(conid):
+    return Contract(conId=conid, symbol=LISTINGS[conid], secType='STK', exchange='ASX', primaryExchange='ASX',
+                    currency='AUD')
+
+
+class BrokerSDK(SnapshotSDK):
+    """The review harness's broker, for three instruments and any owner."""
+
+    def resolve(self, symbol, **kwargs):
+        for conid, ticker in LISTINGS.items():
+            if symbol in (conid, ticker):
+                return [SimpleNamespace(symbol=ticker, exchange='ASX', primaryExchange='ASX', currency='AUD',
+                                        secType='STK', conId=conid)]
+        return []
+
+    def approve(self, pid):
+        self.approve_calls.append(pid)
+        proposal, call = self.proposals[pid], self.propose_calls[-1]
+        conid, owner = proposal.metadata['conid'], proposal.metadata['strategy']
+        quantity = proposal.quantity or self.fill_qty
+        self.broker[conid] = self.broker.get(conid, 0) + (quantity if call['action'] == 'BUY' else -quantity)
+        self.accepted.append(dict(
+            orderId=pid * 10, orderRef=owner, conId=conid, status='Filled', action=call['action'],
+            totalQuantity=quantity, filled=quantity, avgFillPrice=self.avg_cost,
+            clientIntentId=proposal.metadata['client_intent_id']))
+        return FakeResult(ok=True, obj=[pid * 10])
+
+
+class ChildProcess:
+    """Stands in for ``StrategyCallbackWorker``: the process a strategy's code runs in.
+
+    It keeps what the runtime handed it - instrument, bar, the generation the
+    bar was dispatched under and the runtime's own result / error callbacks -
+    so the test decides when, and whether, each computation comes back.
+    """
+    started = []
+
+    def __init__(self, *, source_path, class_name, context, initial_state, on_fatal=None, **_):
+        self.name = context.name
+        self.generation = str(context.deployment_generation)
+        self._ready = dict(effective_params=dict(context.params), effective_config_hash='c' * 64,
+                           state=int(initial_state))
+        # The one thing the real child checks that matters here: the class exists.
+        self._missing = class_name if f'class {class_name}(' not in Path(source_path).read_text() else None
+        self.on_fatal = on_fatal
+        self.inbox = []
+        self.stopped = False
+        self.pid, self.failed = 4242, False
+        type(self).started.append(self)
+
+    def start(self):
+        pass
+
+    def wait_ready(self):
+        if self._missing:
+            raise CallbackWorkerError(f"AttributeError: module has no attribute '{self._missing}'")
+        return dict(self._ready)
+
+    def submit(self, conid, frame, bar_ts, generation, on_result, on_error, max_pending=None):
+        self.inbox.append(SimpleNamespace(worker=self, conid=conid, bar_ts=bar_ts, generation=generation,
+                                          on_result=on_result, on_error=on_error))
+        return True
+
+    def stop(self):
+        self.stopped = True
+
+
+class _TraderRpc:
+    def get_status(self):
+        return {'boot_id': 'boot'}
+
+    def resolve_symbol(self, conid):
+        return [_asx(conid)] if conid in LISTINGS else []
+
+    def publish_contract(self, contract, delayed=False):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _environment(monkeypatch):
+    monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
+    monkeypatch.delenv('MMR_GAUNTLET_ENFORCE', raising=False)
+    monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '0')
+    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self: _EXECUTOR_NOW[0].to_pydatetime())
+    monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', ChildProcess)
+
+
+class Stack:
+    """The files, database and broker of one strategy service."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory)
+        self.strategies = self.directory / 'strategies'
+        self.modules = {name: _write_strategy(self.strategies, name, _SOURCE) for name in NAMES}
+        self.config = self.directory / 'strategy_runtime.yaml'
+        self.database = str(self.directory / 'trading.duckdb')
+        self.sdk = BrokerSDK()
+        self.entries = {}
+        self._mtime = 1_700_000_000
+        self.minute = 0
+        self.volume = dict.fromkeys(LISTINGS, 1000)
+        self.executor = None
+        ChildProcess.started = []
+        self.write()
+        self.start()
+
+    # -- what the operator does ---------------------------------------------
+
+    def entry(self, name, armed=True, threshold=5, **changes):
+        entry = dict(name=name, module=str(self.modules[name]), class_name='V1', bar_size='1 min',
+                     conids=sorted(LISTINGS), auto_execute=armed, historical_days_prior=0,
+                     params={'THRESHOLD': threshold})
+        entry.update(changes)
+        return entry
+
+    def write(self):
+        self.config.write_text(yaml.safe_dump({'strategies': list(self.entries.values())}))
+        self._mtime += 10
+        os.utime(self.config, (self._mtime, self._mtime))
+
+    def apply(self):
+        self.write()
+        self.runtime._reconcile_sync()
+
+    # -- the service process -------------------------------------------------
+
+    def start(self):
+        """A process start. What the previous process had in flight is gone."""
+        for worker in ChildProcess.started:
+            worker.inbox.clear()
+            worker.stopped = True
+        if self.executor is not None:
+            self.executor.intents.journal.close()
+        runtime = _make_runtime(self.directory, self.strategies)
+        runtime.duckdb_path = self.database
+        runtime.history_duckdb_path = str(self.directory / 'history.duckdb')
+        runtime._isolate_callbacks = True
+        runtime._hist_bars, runtime._last_dispatched_bar = {}, {}
+        runtime._oos_bars, runtime._oos_logged, runtime._oos_last = {}, set(), {}
+        runtime._tick_retention_days = 2
+        runtime.event_store = MagicMock()
+        runtime.zmq_messagebus_client = MagicMock()
+        runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: _TraderRpc())
+        executor = AutoExecutor(self.database, paper_trading=True, sdk_factory=lambda: self.sdk,
+                                authority_check=runtime._opening_authorized, cooldown_seconds=0)
+        executor.start = lambda: None                    # this thread is the executor's worker
+        runtime.auto_executor = executor
+        self.runtime, self.executor = runtime, executor
+        runtime._reconcile_sync()
+
+    def close(self):
+        if self.executor is not None:
+            self.executor.intents.journal.close()
+        DuckDBConnection._instances.clear()
+        shutil.rmtree(self.directory, ignore_errors=True)
+
+    # -- the market and the strategy's code ----------------------------------
+
+    def bar(self, conid):
+        """One more minute of trading in ``conid``: the tick that completes its
+        previous bar, which the runtime dispatches to every running subscriber."""
+        self.minute += 1
+        self.volume[conid] += 7
+        when = BASE + pd.Timedelta(minutes=self.minute, seconds=10)
+        self.runtime.on_ticker_next(_ticker(_asx(conid), when, 100.0, self.volume[conid]))
+
+    def in_flight(self):
+        return [item for worker in ChildProcess.started for item in worker.inbox]
+
+    def worker(self, name):
+        return getattr(self.runtime, '_callback_workers', {}).get(name)
+
+    def deliver(self, item, action=Action.BUY, quantity=10):
+        """The child returns its signal for ``item``; the executor then runs."""
+        item.worker.inbox.remove(item)
+        _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
+        before = len(self.sdk.propose_calls)
+        item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
+                                      Signal('what-the-strategy-calls-itself', action, 0.6, 0.4, quantity=quantity)))
+        self.run_executor()
+        return self.sdk.propose_calls[before:]
+
+    def run_executor(self):
+        """What the executor's worker thread does, until its queue is empty."""
+        import queue
+        while True:
+            try:
+                work = self.executor._queue.get(timeout=0)
+            except queue.Empty:
+                return
+            if isinstance(work, SignalWork):
+                self.executor._reconcile_once()
+                self.executor._process_signal(work)
+            elif isinstance(work, BarWork):
+                self.executor._process_bar(work)
+            elif isinstance(work, ManagementWork):
+                self.executor._management_queued = False
+                self.executor.manage_positions()
+
+    # -- reading the outcome ---------------------------------------------------
+
+    def authorized(self, name, generation):
+        return self.runtime._opening_authorized(name, generation)
+
+    def current_generation(self, name):
+        return getattr(self.runtime, '_deployment_generations', {}).get(name)
+
+    def flat(self, name, conid):
+        return (self.executor.state.open_position(name, conid) is None
+                and not self.executor.intents.all(strategy=name, conid=conid, active=True))
+
+
+@pytest.fixture
+def stack(tmp_path):
+    built = Stack(tmp_path)
+    yield built
+    built.close()
+
+
+def _armed_and_running(stack, name='alpha'):
+    stack.entries[name] = stack.entry(name)
+    stack.apply()
+    assert stack.runtime.enable_strategy(name) == StrategyState.RUNNING
+    return stack.runtime.get_strategy(name)
+
+
+def _dispatch_one_bar(stack, conid=2222):
+    stack.bar(conid)
+    stack.bar(conid)
+    item, = stack.in_flight()
+    return item
+
+
+# ---------------------------------------------------------------------------
+# The sequences worth reading one at a time.
+# ---------------------------------------------------------------------------
+
+class TestABuyAndTheGenerationItWasComputedUnder:
+    def test_under_the_current_generation_it_becomes_one_proposal_for_its_own_instrument(self, stack):
+        strategy = _armed_and_running(stack)
+        item = _dispatch_one_bar(stack, conid=2222)
+        assert item.generation == strategy.ctx.deployment_generation
+        assert (item.conid, item.bar_ts) == (2222, BASE + pd.Timedelta(minutes=1))
+
+        proposals = stack.deliver(item, quantity=7)
+
+        call, = proposals
+        assert (call['symbol'], call['action'], call['quantity']) == ('BHP', 'BUY', 7)
+        assert call['metadata']['strategy'] == 'alpha' and call['metadata']['conid'] == 2222
+        assert stack.executor.state.open_position('alpha', 2222)['quantity'] == 7
+        assert stack.sdk.broker == {2222: 7}
+
+    BETWEEN_DISPATCH_AND_RESULT = [
+        'a disable', 'a disable and an enable', 'a disarm in the file', 'a parameter edit', 'a source edit',
+        'removal from the file', 'an edit that does not load', 'a worker failure', 'a restart of the service']
+
+    @pytest.mark.parametrize('event', BETWEEN_DISPATCH_AND_RESULT)
+    def test_after_its_generation_was_superseded_it_becomes_nothing(self, stack, event):
+        strategy = _armed_and_running(stack)
+        item = _dispatch_one_bar(stack)
+        generation = item.generation
+        on_result, worker = item.on_result, item.worker
+
+        if event == 'a disable':
+            stack.runtime.disable_strategy('alpha')
+        elif event == 'a disable and an enable':
+            stack.runtime.disable_strategy('alpha')
+            assert stack.runtime.enable_strategy('alpha') == StrategyState.RUNNING
+            assert stack.authorized('alpha', stack.current_generation('alpha'))
+        elif event == 'a disarm in the file':
+            stack.entries['alpha'] = stack.entry('alpha', armed=False)
+            stack.apply()
+        elif event == 'a parameter edit':
+            stack.entries['alpha'] = stack.entry('alpha', threshold=6)
+            stack.apply()
+            assert stack.authorized('alpha', stack.current_generation('alpha'))
+        elif event == 'a source edit':
+            stack.modules['alpha'].write_text(_SOURCE + '\n# edited\n')
+            stack.runtime._reconcile_sync()
+            assert stack.authorized('alpha', stack.current_generation('alpha'))
+        elif event == 'removal from the file':
+            del stack.entries['alpha']
+            stack.apply()
+        elif event == 'an edit that does not load':
+            stack.entries['alpha'] = stack.entry('alpha', bar_size='1 week')
+            stack.apply()
+        elif event == 'a worker failure':
+            worker.on_fatal(CallbackFailure(None, None, worker.generation, 'CallbackWorkerError',
+                                            'strategy process exited while idle'))
+            assert strategy.state == StrategyState.ERROR
+        else:
+            stack.start()
+            assert stack.authorized('alpha', stack.current_generation('alpha'))
+            # The old process is gone; hand its last result to the runtime that
+            # replaced it, as a result for the strategy now deployed under the name.
+            successor = stack.runtime.get_strategy('alpha')
+            on_result = lambda result: stack.runtime._callback_result(successor, result)   # noqa: E731
+
+        assert not stack.authorized('alpha', generation)
+        before = len(stack.sdk.propose_calls)
+        _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
+        on_result(CallbackResult(item.conid, item.bar_ts, generation, Signal('x', Action.BUY, 0.6, 0.4, quantity=10)))
+        stack.run_executor()
+
+        assert stack.sdk.propose_calls[before:] == []
+        assert stack.sdk.approve_calls == [] and stack.sdk.broker == {}
+        assert stack.executor.intents.all() == []
+
+    def test_a_buy_already_queued_at_the_executor_is_refused_when_authority_goes(self, stack):
+        """The runtime let it through (the generation was current); the executor
+        asks again when it reaches the head of its queue."""
+        _armed_and_running(stack)
+        item = _dispatch_one_bar(stack)
+        item.worker.inbox.remove(item)
+        _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
+        item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
+                                      Signal('x', Action.BUY, 0.6, 0.4, quantity=10)))
+        stack.runtime.disable_strategy('alpha')          # between admission and execution
+        stack.run_executor()
+        assert stack.sdk.propose_calls == []
+        decisions = stack.executor.state.db.execute(
+            'SELECT action, decision, reason FROM auto_exec_bar_log', fetch='all')
+        assert decisions == [('BUY', 'refused', 'deployment authority revoked')]
+
+    def test_a_bar_is_only_computed_for_strategies_that_are_running(self, stack):
+        stack.entries['alpha'] = stack.entry('alpha')
+        stack.entries['beta'] = stack.entry('beta')
+        stack.apply()
+        stack.runtime.enable_strategy('alpha')           # beta stays INSTALLED
+        item = _dispatch_one_bar(stack, conid=1111)
+        assert item.worker.name == 'alpha'
+
+    def test_a_late_failure_of_a_replaced_worker_does_not_touch_its_successor(self, stack):
+        strategy = _armed_and_running(stack)
+        first = stack.worker('alpha')
+        stack.runtime.disable_strategy('alpha')
+        stack.runtime.enable_strategy('alpha')
+        assert stack.worker('alpha') is not first and first.stopped
+        first.on_fatal(CallbackFailure(None, None, first.generation, 'CallbackWorkerError', 'old process exited'))
+        assert strategy.state == StrategyState.RUNNING
+        assert stack.authorized('alpha', stack.current_generation('alpha'))
+
+
+# ---------------------------------------------------------------------------
+# For ALL sequences.
+# ---------------------------------------------------------------------------
+
+class DeploymentAuthority(RuleBasedStateMachine):
+    """The operator's instructions on one side, the real service on the other.
+
+    ``self.operator[name]`` is what the operator last asked for: the entry in
+    the file and whether it can run (``sound``: yes; ``unloadable``: the service
+    itself refuses it; ``unrunnable``: only the child process can tell, when it
+    is started), the last enable / disable, and whether the strategy's worker
+    has failed since. From that alone the model says whether the strategy MAY
+    open. After every step the service must agree, for every generation the
+    strategy was ever granted.
+
+    One consequence the model has to carry, because it is how the service
+    behaves: a DISABLED strategy gets no child process, so an entry only the
+    child can refuse loads while the strategy is disabled, and is refused the
+    moment somebody enables it.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.stack = Stack(tempfile.mkdtemp(prefix='wp13-authority-'))
+        self.operator = {name: dict(entry=None, kind='sound', enabled=None, failed=False) for name in NAMES}
+        self.granted = {name: set() for name in NAMES}
+        self._observe()
+
+    def teardown(self):
+        self.stack.close()
+
+    # -- the model -------------------------------------------------------------
+
+    def _loaded(self, name):
+        intent = self.operator[name]
+        if intent['entry'] is None or intent['kind'] == 'unloadable':
+            return False
+        return intent['kind'] == 'sound' or intent['enabled'] is False
+
+    def _named(self, kind=None):
+        return [name for name in NAMES if self._loaded(name) and kind in (None, self.operator[name]['kind'])]
+
+    def _may_open(self, name):
+        intent = self.operator[name]
+        return bool(self._loaded(name) and intent['kind'] == 'sound' and intent['entry']['auto_execute']
+                    and intent['enabled'] is True and not intent['failed'])
+
+    def _observe(self):
+        for name in NAMES:
+            generation = self.stack.current_generation(name)
+            if generation:
+                self.granted[name].add(generation)
+        for item in self.stack.in_flight():
+            self.granted[item.worker.name].add(item.generation)
+
+    def _replace_entry(self, name, entry, kind):
+        intent = self.operator[name]
+        changed = entry != intent['entry']
+        intent['entry'] = self.stack.entries[name] = entry
+        intent['kind'] = kind
+        self.stack.apply()
+        if changed and self._loaded(name):
+            intent['failed'] = False                     # a new deployment, a new worker
+
+    # -- what the operator does -------------------------------------------------
+
+    @initialize(beta_armed=st.booleans(), beta_enabled=st.booleans())
+    def a_service_that_is_already_trading(self, beta_armed, beta_enabled):
+        """Start from the state worth attacking: alpha deployed, armed, enabled,
+        with bars already handed to its worker."""
+        self._replace_entry('alpha', self.stack.entry('alpha'), 'sound')
+        self._replace_entry('beta', self.stack.entry('beta', armed=beta_armed), 'sound')
+        assert self.stack.runtime.enable_strategy('alpha') == StrategyState.RUNNING
+        self.operator['alpha'].update(enabled=True)
+        if beta_enabled:
+            assert self.stack.runtime.enable_strategy('beta') == StrategyState.RUNNING
+            self.operator['beta'].update(enabled=True)
+        for _ in range(2):
+            for conid in sorted(LISTINGS):
+                self.stack.bar(conid)
+
+    # Hypothesis enables a random subset of a machine's rules for each example,
+    # and a subset without "the market trades" or "a computation comes back"
+    # tests nothing. So there is ONE rule and the event is drawn inside it,
+    # weighted towards the ones that put a BUY in front of the executor.
+    EVENTS = (['a computation comes back'] * 6 + ['the market trades'] * 4 + ['enable'] * 3
+              + ['deploy or edit'] * 2 + ['disable'] * 2
+              + ['edit the source', 'edit into something that cannot run', 'remove from the file',
+                 'restart the service', 'the worker fails', 'a replaced worker reports a failure late'])
+
+    @rule(what=st.sampled_from(EVENTS), data=st.data())
+    def something_happens(self, what, data):
+        getattr(self, what.replace(' ', '_'))(data)
+
+    def deploy_or_edit(self, data):
+        name = data.draw(st.sampled_from(NAMES))
+        armed, threshold = data.draw(st.booleans()), data.draw(st.integers(min_value=1, max_value=3))
+        self._replace_entry(name, self.stack.entry(name, armed=armed, threshold=threshold), 'sound')
+
+    def edit_into_something_that_cannot_run(self, data):
+        name, breakage = data.draw(st.sampled_from(NAMES)), data.draw(st.sampled_from(sorted(BREAKAGES)))
+        kind = 'unrunnable' if 'class_name' in BREAKAGES[breakage] else 'unloadable'
+        self._replace_entry(name, self.stack.entry(name, **BREAKAGES[breakage]), kind)
+
+    def remove_from_the_file(self, data):
+        name = data.draw(st.sampled_from(NAMES))
+        intent = self.operator[name]
+        intent['entry'], intent['kind'] = None, 'sound'
+        self.stack.entries.pop(name, None)
+        self.stack.apply()
+
+    def edit_the_source(self, data):
+        if not self._named():
+            return
+        name = data.draw(st.sampled_from(self._named()))
+        module = self.stack.modules[name]
+        module.write_text(module.read_text() + '\n# edited\n')
+        self.stack.runtime._reconcile_sync()
+        self.operator[name]['failed'] = False            # a new deployment, a new worker
+
+    def enable(self, data):
+        if not self._named():
+            return
+        name = data.draw(st.sampled_from(self._named()))
+        if self.operator[name]['kind'] == 'unrunnable':
+            # Loaded only because it is disabled; its child cannot start. Nothing
+            # is persisted: the instruction that stuck is still the disable.
+            assert self.stack.runtime.enable_strategy(name) == StrategyState.ERROR
+            return
+        assert self.stack.runtime.enable_strategy(name) == StrategyState.RUNNING
+        self.operator[name].update(enabled=True, failed=False)
+
+    def disable(self, data):
+        if not self._named():
+            return
+        name = data.draw(st.sampled_from(self._named()))
+        assert self.stack.runtime.disable_strategy(name) == StrategyState.DISABLED
+        self.operator[name]['enabled'] = False
+
+    def restart_the_service(self, data):
+        self.stack.start()
+        for name in NAMES:
+            self.operator[name]['failed'] = False
+
+    # -- what happens to it -----------------------------------------------------
+
+    def the_worker_fails(self, data):
+        running = [name for name in NAMES if self.stack.worker(name) is not None
+                   and not self.stack.worker(name).stopped]
+        if not running:
+            return
+        name = data.draw(st.sampled_from(running))
+        worker = self.stack.worker(name)
+        worker.on_fatal(CallbackFailure(None, None, worker.generation, 'CallbackWorkerError',
+                                        'strategy process exited while idle'))
+        self.operator[name]['failed'] = True
+
+    def _deployments(self):
+        return {name: (self.stack.current_generation(name),
+                       getattr(self.stack.runtime.get_strategy(name), 'state', None)) for name in NAMES}
+
+    def a_replaced_worker_reports_a_failure_late(self, data):
+        replaced = [worker for worker in ChildProcess.started
+                    if worker.stopped and worker.on_fatal and worker is not self.stack.worker(worker.name)]
+        if not replaced:
+            return
+        worker = data.draw(st.sampled_from(replaced))
+        before = self._deployments()
+        worker.on_fatal(CallbackFailure(None, None, worker.generation, 'CallbackWorkerError', 'old process exited'))
+        assert self._deployments() == before, 'a failure of a worker already replaced changed the current deployment'
+
+    def the_market_trades(self, data):
+        """One more minute in some instruments: every running subscriber is
+        handed the bar that minute completes."""
+        for conid in data.draw(st.lists(st.sampled_from(sorted(LISTINGS)), min_size=1, max_size=3, unique=True)):
+            self.stack.bar(conid)
+
+    def a_computation_comes_back(self, data):
+        items = self.stack.in_flight()
+        if not items:
+            return self.the_market_trades(data)
+        item = items[data.draw(st.integers(min_value=0, max_value=len(items) - 1))]
+        sell = data.draw(st.sampled_from([False, False, False, True]))
+        name, conid = item.worker.name, item.conid
+        current = self.stack.current_generation(name)
+        may_open = self._may_open(name) and item.generation == current
+        flat = self.stack.flat(name, conid)
+
+        proposals = self.stack.deliver(item, action=Action.SELL if sell else Action.BUY)
+
+        buys = [call for call in proposals if call['action'] == 'BUY']
+        if sell:
+            assert buys == [], 'a SELL signal opened a position'
+            return
+        if not may_open:
+            event('a BUY without authority came back' if item.generation == current
+                  else 'a BUY of a superseded generation came back')
+            assert proposals == [], (
+                f'a BUY computed for {name} under generation {item.generation[:8]} became a proposal although '
+                f'the current generation is {str(current)[:8]} and the operator asked for {self.operator[name]}')
+            return
+        assert all(call['metadata']['strategy'] == name and call['metadata']['conid'] == conid
+                   and call['symbol'] == LISTINGS[conid] for call in proposals), 'opened under another identity'
+        if flat:
+            event('an authorized BUY opened a position')
+            assert len(buys) == 1, f'an authorized BUY for a flat {name}/{conid} did not open: {proposals}'
+
+    # -- after every step ---------------------------------------------------------
+
+    @invariant()
+    def the_service_agrees_with_the_operator(self):
+        self._observe()
+        for name in NAMES:
+            current = self.stack.current_generation(name)
+            stale = self.granted[name] - {current}
+            assert not any(self.stack.authorized(name, generation) for generation in stale), (
+                f'{name}: a generation that is no longer current is still authorized')
+            if self._may_open(name):
+                assert current and self.stack.authorized(name, current), (
+                    f'{name}: the operator deployed, armed and enabled it, yet it cannot open '
+                    f'({self.operator[name]}; state {getattr(self.stack.runtime.get_strategy(name), "state", None)})')
+            else:
+                assert not (current and self.stack.authorized(name, current)), (
+                    f'{name} holds opening authority against the operator\'s last instruction {self.operator[name]}')
+            strategy = self.stack.runtime.get_strategy(name)
+            assert (strategy is not None) == self._loaded(name), f'{name}: loaded={strategy is not None}'
+
+
+TestForAllSequences = DeploymentAuthority.TestCase
+TestForAllSequences.settings = settings(
+    max_examples=30, stateful_step_count=30, deadline=None, suppress_health_check=list(HealthCheck))

@@ -1,0 +1,350 @@
+"""'No hash, no live' at every entry point of the strategy runtime (gap register G37).
+
+Under ``MMR_GAUNTLET_ENFORCE=1`` an ``auto_execute`` strategy may hold opening
+authority only if the exact (source SHA-256, class) has a PASS in the gauntlet
+store. The LOAD-time check was tested. These were not:
+
+* ``enable_strategy`` re-checks the gauntlet for the source that is on disk NOW.
+  Removing that branch, making the refusal a no-op, or letting a strategy with
+  no source path through passed 1,000-1,355 tests;
+* the fail-closed branches: a store that raises, a source that cannot be hashed
+  and a missing store path all refuse to arm;
+* ``StrategyServiceApi.enable_strategy`` reports a refused enable as a failure.
+
+The matrix below is exhaustive over the three entry points (load, reload,
+enable) and seven states of the gauntlet evidence. Real ``StrategyRuntime``, real
+``GauntletStore`` over a temporary DuckDB, real hashing of a real source file.
+
+``xfail(strict)`` regressions name BUG-48: a PASS recorded after a disarmed load
+never re-arms without a restart, and every spelling of the switch other than the
+exact string ``1`` leaves enforcement off while the log says it is unset.
+"""
+import asyncio
+import logging
+
+import pytest
+
+import trader.data.backtest_store as backtest_store
+import trader.strategy.callback_worker as callback_worker_module
+from review.test_review_strategy_contract import _make_runtime, _write_strategy
+from trader.data.backtest_store import compute_strategy_hash
+from trader.data.gauntlet_store import GauntletRecord, GauntletStore
+from trader.messaging.strategy_service_api import StrategyServiceApi
+from trader.strategy.callback_worker import CallbackWorkerError
+from trader.trading.strategy import StrategyState
+
+_SOURCE = '''
+from trader.trading.strategy import Strategy
+
+class V1(Strategy):
+    THRESHOLD = 20
+    def on_prices(self, prices):
+        return None
+
+class Sibling(Strategy):
+    def on_prices(self, prices):
+        return None
+'''
+
+
+class Deployment:
+    """One auto_execute strategy, its source file and the gauntlet store beside it."""
+    NAME = 'armed'
+
+    def __init__(self, tmp_path, monkeypatch):
+        self.monkeypatch = monkeypatch
+        self.strategies = tmp_path / 'strategies'
+        self.module = _write_strategy(self.strategies, 'armed', _SOURCE)
+        self.runtime = _make_runtime(tmp_path, self.strategies)
+        self.runtime.duckdb_path = str(tmp_path / 'runtime.duckdb')
+        self.arguments = dict(name=self.NAME, bar_size_str='1 min', conids=[], universe=None,
+                              historical_days_prior=0, module=str(self.module), class_name='V1',
+                              description='', auto_execute=True, params={'THRESHOLD': 5})
+
+    def enforce(self, value='1'):
+        self.monkeypatch.setenv('MMR_GAUNTLET_ENFORCE', value)
+
+    def record(self, verdict='PASS', class_name='V1'):
+        GauntletStore(self.runtime.duckdb_path).record(GauntletRecord(
+            strategy_name=self.NAME, module_path=str(self.module), class_name=class_name,
+            code_hash=compute_strategy_hash(str(self.module)), verdict=verdict))
+
+    def edit_source(self):
+        self.module.write_text(self.module.read_text() + '\n# edited after the gauntlet ran\n')
+
+    def load(self, **changes):
+        self.runtime.load_strategy(**{**self.arguments, **changes})
+        return self.strategy
+
+    @property
+    def strategy(self):
+        return self.runtime.get_strategy(self.NAME)
+
+    def enable(self):
+        return self.runtime.enable_strategy(self.NAME)
+
+    def may_open(self):
+        strategy = self.strategy
+        return bool(strategy is not None and self.runtime._opening_authorized(
+            self.NAME, strategy.ctx.deployment_generation))
+
+    # -- the gauntlet evidence a check can meet -----------------------------
+
+    def establish(self, evidence):
+        if evidence == 'a PASS for this exact source and class':
+            self.record()
+        elif evidence == 'no record at all':
+            pass
+        elif evidence == 'a FAIL for this exact source and class':
+            self.record(verdict='FAIL')
+        elif evidence == 'a PASS for a sibling class in the same file':
+            self.record(class_name='Sibling')
+        elif evidence == 'a PASS for the source as it was before an edit':
+            self.record()
+            self.edit_source()
+        elif evidence == 'a store that cannot be read':
+            def unreadable(store, code_hash, class_name=None):
+                raise OSError('gauntlet store is locked')
+            self.monkeypatch.setattr(GauntletStore, 'has_pass', unreadable)
+        elif evidence == 'a source that cannot be hashed':
+            self.monkeypatch.setattr(backtest_store, 'compute_strategy_hash', lambda path: '')
+        else:                                                       # pragma: no cover
+            raise AssertionError(evidence)
+
+
+EVIDENCE = {
+    'a PASS for this exact source and class': True,
+    'no record at all': False,
+    'a FAIL for this exact source and class': False,
+    'a PASS for a sibling class in the same file': False,
+    'a PASS for the source as it was before an edit': False,
+    'a store that cannot be read': False,
+    'a source that cannot be hashed': False,
+}
+ENTRY_POINTS = ['load', 'reload', 'enable']
+
+
+@pytest.fixture
+def deployment(tmp_path, monkeypatch):
+    monkeypatch.delenv('MMR_GAUNTLET_ENFORCE', raising=False)
+    return Deployment(tmp_path, monkeypatch)
+
+
+def _through(deployment, entry_point, evidence):
+    """Bring the strategy to ``entry_point`` with ``evidence`` in force under
+    enforcement, then ask for it to be enabled."""
+    if entry_point == 'load':
+        deployment.enforce()
+        deployment.establish(evidence)
+        deployment.load()
+    elif entry_point == 'reload':
+        deployment.load()                                # loaded and armed before enforcement was on
+        assert deployment.enable() == StrategyState.RUNNING and deployment.may_open()
+        deployment.enforce()
+        deployment.establish(evidence)
+        deployment.load(params={'THRESHOLD': 6})         # an edited entry: a new deployment
+    else:
+        deployment.load()
+        assert deployment.strategy.ctx.auto_execute is True
+        deployment.enforce()
+        deployment.establish(evidence)
+    return deployment.enable()
+
+
+class TestNoPassNoArmingAtEveryEntryPoint:
+    @pytest.mark.parametrize('entry_point', ENTRY_POINTS)
+    @pytest.mark.parametrize('evidence', sorted(EVIDENCE))
+    def test_opening_authority_needs_a_pass_for_the_exact_source_and_class(self, deployment, entry_point, evidence):
+        state = _through(deployment, entry_point, evidence)
+        assert deployment.may_open() is EVIDENCE[evidence], (entry_point, evidence, state)
+        if EVIDENCE[evidence]:
+            assert state == StrategyState.RUNNING and deployment.strategy.ctx.auto_execute is True
+
+    @pytest.mark.parametrize('evidence', sorted(name for name, armed in EVIDENCE.items() if not armed))
+    def test_a_refused_enable_answers_error(self, deployment, evidence):
+        assert _through(deployment, 'enable', evidence) == StrategyState.ERROR
+
+    @pytest.mark.parametrize('entry_point', ['load', 'reload'])
+    @pytest.mark.parametrize('evidence', sorted(name for name, armed in EVIDENCE.items() if not armed))
+    def test_a_refused_load_keeps_the_strategy_but_disarmed(self, deployment, entry_point, evidence):
+        """Loaded, so the executor can still close what it holds; never armed."""
+        state = _through(deployment, entry_point, evidence)
+        assert deployment.strategy is not None and deployment.strategy.ctx.auto_execute is False
+        assert state == StrategyState.RUNNING
+
+    def test_no_store_path_refuses_to_arm(self, deployment):
+        deployment.enforce()
+        deployment.record()
+        assert deployment.runtime._gauntlet_allows_arming(deployment.NAME, str(deployment.module), 'V1') is True
+        stored = deployment.runtime.duckdb_path
+        deployment.runtime.duckdb_path = ''
+        try:
+            allowed = deployment.runtime._gauntlet_allows_arming(deployment.NAME, str(deployment.module), 'V1')
+        finally:
+            deployment.runtime.duckdb_path = stored
+        assert allowed is False
+
+    def test_a_source_file_that_is_gone_refuses_to_arm(self, deployment, tmp_path):
+        deployment.enforce()
+        deployment.record()
+        assert deployment.runtime._gauntlet_allows_arming(
+            deployment.NAME, str(tmp_path / 'strategies' / 'deleted.py'), 'V1') is False
+
+
+class TestEnableRechecksTheSourceThatIsOnDiskNow:
+    def test_an_edit_after_the_pass_takes_the_authority_the_strategy_had(self, deployment):
+        deployment.enforce()
+        deployment.record()
+        deployment.load()
+        assert deployment.enable() == StrategyState.RUNNING
+        generation = deployment.strategy.ctx.deployment_generation
+        assert deployment.runtime._opening_authorized(deployment.NAME, generation)
+
+        deployment.edit_source()                         # reconcile has not run yet
+        assert deployment.enable() == StrategyState.ERROR
+
+        assert not deployment.runtime._opening_authorized(deployment.NAME, generation)
+        assert not deployment.may_open()
+        assert deployment.NAME not in deployment.runtime._deployment_generations
+
+    def test_a_strategy_with_no_source_path_cannot_be_enabled_armed(self, deployment):
+        deployment.enforce()
+        deployment.record()
+        deployment.load()
+        deployment.strategy._source_path = ''
+        assert deployment.enable() == StrategyState.ERROR
+        assert not deployment.may_open()
+
+    def test_the_gate_is_about_arming_only(self, deployment):
+        """A strategy that is not auto_execute needs no PASS to run - and cannot open."""
+        deployment.enforce()
+        deployment.load(auto_execute=False)
+        assert deployment.enable() == StrategyState.RUNNING
+        assert not deployment.may_open()
+
+    def test_without_enforcement_the_strategy_arms_and_the_log_says_why(self, deployment, caplog):
+        with caplog.at_level(logging.WARNING):
+            deployment.load()
+            assert deployment.enable() == StrategyState.RUNNING
+        assert deployment.may_open()
+        assert 'has no gauntlet PASS' in caplog.text and 'arming anyway' in caplog.text
+
+    def test_an_unknown_strategy_is_an_error(self, deployment):
+        assert deployment.runtime.enable_strategy('nobody') == StrategyState.ERROR
+
+
+class TestTheRpcReportsARefusedEnable:
+    def test_a_refused_enable_is_a_failure(self, deployment):
+        deployment.load()
+        deployment.enforce()                             # no PASS was ever recorded
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        assert not answer.is_success()
+        assert 'could not be enabled' in str(answer.error)
+        assert not deployment.may_open()
+
+    def test_an_allowed_enable_is_a_success_carrying_the_state(self, deployment):
+        deployment.enforce()
+        deployment.record()
+        deployment.load()
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy(deployment.NAME))
+        assert answer.is_success() and answer.obj == StrategyState.RUNNING
+        assert deployment.may_open()
+
+    def test_an_unknown_strategy_is_a_failure(self, deployment):
+        answer = asyncio.run(StrategyServiceApi(deployment.runtime).enable_strategy('nobody'))
+        assert not answer.is_success()
+
+
+class _Worker:
+    """Stands in for the child process. ``refuse`` makes its start fail."""
+    refuse = False
+
+    def __init__(self, *, context, initial_state, **_):
+        self._context, self._state = context, int(initial_state)
+        self.pid, self.failed, self.stopped = 4242, False, False
+
+    def start(self):
+        pass
+
+    def wait_ready(self):
+        if type(self).refuse:
+            raise CallbackWorkerError('ImportError: strategy source no longer imports')
+        return dict(effective_params=dict(self._context.params), effective_config_hash='c' * 64,
+                    state=self._state)
+
+    def stop(self):
+        self.stopped = True
+
+
+class TestAWorkerThatCannotStartAtEnable:
+    def test_the_strategy_is_left_in_error_with_no_authority(self, deployment, monkeypatch):
+        monkeypatch.setattr(_Worker, 'refuse', False)
+        monkeypatch.setattr(callback_worker_module, 'StrategyCallbackWorker', _Worker)
+        deployment.runtime._isolate_callbacks = True
+        deployment.load()
+        assert deployment.enable() == StrategyState.RUNNING and deployment.may_open()
+        deployment.runtime.disable_strategy(deployment.NAME)
+
+        monkeypatch.setattr(_Worker, 'refuse', True)
+        assert deployment.enable() == StrategyState.ERROR
+
+        assert deployment.strategy.state == StrategyState.ERROR
+        assert not deployment.may_open()
+        assert deployment.NAME not in deployment.runtime._callback_workers
+
+
+# ---------------------------------------------------------------------------
+# BUG-48
+# ---------------------------------------------------------------------------
+
+class TestBug48:
+    @pytest.mark.xfail(strict=True, reason=(
+        'BUG-48: under enforcement a PASS recorded after a disarmed load never re-arms - the '
+        'unchanged-fingerprint early return precedes the gauntlet check and enable consults it '
+        'only when auto_execute is already True'))
+    def test_a_pass_recorded_after_a_disarmed_load_arms_the_strategy(self, deployment):
+        deployment.enforce()
+        deployment.load()
+        assert deployment.strategy.ctx.auto_execute is False, 'correctly disarmed: no PASS yet'
+        deployment.record()
+        assert deployment.runtime._gauntlet_allows_arming(deployment.NAME, str(deployment.module), 'V1')
+
+        deployment.load()                                # what `mmr strategies reload` does
+        assert deployment.enable() == StrategyState.RUNNING
+
+        assert deployment.may_open()
+
+    OTHER_SPELLINGS = ['true', 'TRUE', 'yes', 'on', '1 ', ' 1', 'enforce']
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "BUG-48: MMR_GAUNTLET_ENFORCE enforces only for the exact string '1'; any other spelling "
+        'arms a strategy that has no PASS'))
+    @pytest.mark.parametrize('value', OTHER_SPELLINGS)
+    def test_a_switch_that_is_set_is_never_read_as_off(self, deployment, value):
+        """Enforce, or refuse to load: a set switch must not arm a strategy with no PASS."""
+        deployment.enforce(value)
+        deployment.load()
+        assert deployment.strategy is None or deployment.strategy.ctx.auto_execute is False
+
+    @pytest.mark.xfail(strict=True, reason=(
+        "BUG-48: with MMR_GAUNTLET_ENFORCE set to anything but '1' the log says the strategy is "
+        "armed because the switch is 'unset'"))
+    @pytest.mark.parametrize('value', OTHER_SPELLINGS)
+    def test_the_log_does_not_call_a_set_switch_unset(self, deployment, value, caplog):
+        deployment.enforce(value)
+        with caplog.at_level(logging.WARNING):
+            deployment.load()
+        assert 'MMR_GAUNTLET_ENFORCE unset' not in caplog.text
+
+    @pytest.mark.parametrize('value', ['', '0'])
+    def test_control_an_unset_or_zero_switch_is_off(self, deployment, value):
+        deployment.enforce(value)
+        deployment.load()
+        assert deployment.strategy.ctx.auto_execute is True
+
+    def test_control_the_exact_string_one_enforces(self, deployment, caplog):
+        deployment.enforce('1')
+        with caplog.at_level(logging.ERROR):
+            deployment.load()
+        assert deployment.strategy.ctx.auto_execute is False
+        assert 'refusing to arm' in caplog.text
