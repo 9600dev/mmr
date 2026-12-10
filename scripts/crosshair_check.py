@@ -241,6 +241,14 @@ TARGETS = [
     # (sections 8b and 9) and tests/invariants/test_service_identity.py.
     ("trader.trading.service_identity.resolve_identity", 10),
     "trader.trading.supervision_policy.restart_decision",
+    # WP-25. is_lock_contention takes the error TEXT so that the symbolic pass
+    # has something to vary (CrossHair only builds BaseException() with no
+    # message); with one of the two words dropped it reports 'conflict' /
+    # 'lock' as the counterexample inside the default budget. backoff_delays
+    # loops over a symbolic attempt count, so it is capped like the others of
+    # that shape; every wrong schedule tried is found inside 10 s.
+    "trader.data.lock_retry.is_lock_contention",
+    ("trader.data.lock_retry.backoff_delays", 10),
 ]
 
 

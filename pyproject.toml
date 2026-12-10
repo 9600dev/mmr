@@ -377,6 +377,20 @@ only_mutate = [
     # restored one, or restarts the outage clock on a repeated message either
     # silences the one alert there is or raises it on a hiccup.
     "trader/trading/ib_farms.py",
+    # WP-25 (storage layer and maintenance tooling). lock_retry: the two pure
+    # decisions of the DuckDB lock retry every store call goes through - which
+    # open failure is another process's lock, and how long to wait for it; a
+    # wrong answer drops a sweep's rows or sleeps 55-110 s on a permanent
+    # error. db_backup: what a recovery point is, when `latest` moves, and the
+    # restore that must never publish a database without its reconciliation
+    # marker. db_compact: the rebuild that replaces the trading database; a
+    # write landing in the replaced file is lost though it was acknowledged.
+    # execution_journal: the SQLite sidecar both services share - WAL, FULL
+    # sync, the 5 s busy wait, BEGIN IMMEDIATE.
+    "trader/data/lock_retry.py",
+    "trader/data/db_backup.py",
+    "trader/data/db_compact.py",
+    "trader/data/execution_journal.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -770,4 +784,26 @@ pytest_add_cli_args_test_selection = [
     # (No square brackets in these comments: the wiring test reads this list
     # up to the first closing one.)
     "tests/invariants/test_unreadable_order_history.py",
+    # WP-25: the oracle of the four storage modules added to the scope above.
+    # The two spec files, the deterministic characterization of the retry
+    # loop, the journal's settings, restore at every crash point, the backup
+    # handler / offline tool, compaction beside real writers - and the two
+    # pre-existing files of db_backup and db_compact, which were in no oracle
+    # because their modules were in no scope. NOT listed, deliberately:
+    # test_docker_volume_and_backup_scripts.py and test_refusal_commands_parse.py
+    # read files mutmut does not copy into mutants/ (docker.sh, the compose
+    # file, config_defaults/); test_research_store_location.py reads the CLI's
+    # source, which is in no mutation scope; test_order_path_read_during_backup.py
+    # drives the AutoExecutor behind a real second process and would add
+    # seconds to every auto_executor mutant it covers.
+    "tests/invariants/test_lock_retry.py",
+    "tests/invariants/test_sidecar_two_connections.py",
+    "tests/test_duckdb_retry_deterministic.py",
+    "tests/test_execution_journal_pragmas.py",
+    "tests/test_restore_crash_points.py",
+    "tests/test_restore_target_sidecars.py",
+    "tests/test_backup_handler_exit_codes.py",
+    "tests/test_compaction_concurrent_writer.py",
+    "tests/test_db_backup.py",
+    "tests/test_db_compact.py",
 ]
