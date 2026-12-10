@@ -391,6 +391,13 @@ only_mutate = [
     "trader/data/db_backup.py",
     "trader/data/db_compact.py",
     "trader/data/execution_journal.py",
+    # The instrument catalogue (WP-27, 2026-12): which stored row answers a
+    # symbol or a conId decides what every later order is for. Universe
+    # precedence, the int/text distinction, the exchange and type filters,
+    # TICKER.EXCHANGE, the resolver's memory and every writer live here, and
+    # no mutation run had measured any of it: "portfolio first" could be
+    # removed and the whole universe order reversed with the suite green.
+    "trader/data/universe.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -820,4 +827,21 @@ pytest_add_cli_args_test_selection = [
     "tests/test_executor_partial_broker_holding.py",
     "tests/test_proposal_number_identity.py",
     "tests/test_snapshot_pair_skew.py",
+    # Contract identity (WP-27): the catalogue's writers, the accessor and the
+    # resolver through the real SDK / service / DuckDB stack with IB scripted
+    # (tests/catalogue_harness.py is their shared helper, copied with tests/).
+    "tests/test_universe_cli_handlers.py",
+    "tests/test_catalogue_row_identity.py",
+    "tests/test_forex_pair_resolution.py",
+    "tests/test_forex_quote_pair.py",
+    "tests/test_listing_selection_seeds.py",
+    "tests/test_numeric_guard_dispatch.py",
+    "tests/test_migrate_symbols_listing.py",
+    "tests/invariants/test_venue_collapse.py",
+    "tests/invariants/test_universe_row_precedence.py",
+    "tests/invariants/test_catalogue_resolution_machine.py",
+    # The two existing files that test trader/data/universe.py, so the
+    # catalogue's mutants face them too (the pinned cache behaviour).
+    "tests/test_universe_resolver.py",
+    "tests/test_universe_cache_misses.py",
 ]
