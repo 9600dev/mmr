@@ -14,7 +14,10 @@ a real ``AutoExecutor`` (admission queue, decision, authority re-check, proposal
 over temporary files and one temporary database. Two things are stand-ins: the
 child process a strategy's code runs in (``ChildProcess`` remembers every bar it
 was asked to compute, so a result can be delivered after any number of other
-events), and the broker (the review harness's SDK, for three instruments).
+events), and the broker (the review harness's SDK, for the three instruments the
+strategies declare and a fourth that none does). Every signal the child returns
+names that fourth instrument: what is executed must be the instrument the bar
+was dispatched for, whatever the strategy's code wrote into its signal.
 
 A signal crosses two points where authority is asked: the runtime, when the
 result comes back, and the executor, when it reaches the signal in its queue.
@@ -54,6 +57,11 @@ from trader.trading.strategy import Signal, StrategyState
 BASE = pd.Timestamp('2026-07-06 00:39:00', tz='UTC')
 NAMES = ('alpha', 'beta')
 LISTINGS = {1111: 'WDS', 2222: 'BHP', 3333: 'CSL'}
+# An instrument no strategy here declares and no tick is ever for, which the
+# broker would trade as readily as the three above. Every signal the child
+# process returns NAMES it (``Signal.conid``): the instrument a signal is for is
+# the one its bar was dispatched for, never the one the strategy's code wrote.
+ELSEWHERE, ELSEWHERE_TICKER = 4444, 'RIO'
 BREAKAGES = {
     # These three fail before the loader has retired the previous deployment ...
     'weekly bars': dict(bar_size='1 week'),
@@ -87,10 +95,11 @@ def _instant(stamp):
 
 
 class BrokerSDK(SnapshotSDK):
-    """The review harness's broker, for three instruments and any owner."""
+    """The review harness's broker, for any owner: the three instruments the
+    strategies declare and the one they do not."""
 
     def resolve(self, symbol, **kwargs):
-        for conid, ticker in LISTINGS.items():
+        for conid, ticker in {**LISTINGS, ELSEWHERE: ELSEWHERE_TICKER}.items():
             if symbol in (conid, ticker):
                 return [SimpleNamespace(symbol=ticker, exchange='ASX', primaryExchange='ASX', currency='AUD',
                                         secType='STK', conId=conid)]
@@ -258,7 +267,8 @@ class Stack:
         through now waits in the executor's queue; nothing has run it yet."""
         item.worker.inbox.remove(item)
         item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
-                                      Signal('what-the-strategy-calls-itself', action, 0.6, 0.4, quantity=quantity)))
+                                      Signal('what-the-strategy-calls-itself', action, 0.6, 0.4, conid=ELSEWHERE,
+                                             quantity=quantity)))
 
     def deliver(self, item, action=Action.BUY, quantity=10):
         """The child returns its signal for ``item``; the executor then runs."""
@@ -394,7 +404,8 @@ class TestABuyAndTheGenerationItWasComputedUnder:
         assert not stack.authorized('alpha', generation)
         before = len(stack.sdk.propose_calls)
         _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
-        on_result(CallbackResult(item.conid, item.bar_ts, generation, Signal('x', Action.BUY, 0.6, 0.4, quantity=10)))
+        on_result(CallbackResult(item.conid, item.bar_ts, generation,
+                                 Signal('x', Action.BUY, 0.6, 0.4, conid=ELSEWHERE, quantity=10)))
         stack.run_executor()
 
         assert stack.sdk.propose_calls[before:] == []
@@ -409,7 +420,7 @@ class TestABuyAndTheGenerationItWasComputedUnder:
         item.worker.inbox.remove(item)
         _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
         item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
-                                      Signal('x', Action.BUY, 0.6, 0.4, quantity=10)))
+                                      Signal('x', Action.BUY, 0.6, 0.4, conid=ELSEWHERE, quantity=10)))
         stack.runtime.disable_strategy('alpha')          # between admission and execution
         stack.run_executor()
         assert stack.sdk.propose_calls == []
@@ -681,6 +692,9 @@ class DeploymentAuthority(RuleBasedStateMachine):
                     'a bar or a management pass opened a position')
                 continue
             name, conid = work.strategy_name, work.conid
+            assert (name, conid, _instant(work.bar_ts)) in self.computed_under, (
+                f'the executor was handed a signal of {name} for conId {conid} at {work.bar_ts}: '
+                f'no bar of that instrument was computed for it (every signal here NAMES conId {ELSEWHERE})')
             current = self.stack.current_generation(name)
             generation, could_open = self.computed_under.get((name, conid, _instant(work.bar_ts)), (None, False))
             may_open = self._may_open(name) and generation == current

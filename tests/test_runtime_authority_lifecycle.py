@@ -109,11 +109,21 @@ def _armed(service, **entry):
     return runtime, strategy, generation
 
 
+# What the strategy's own code writes into ``Signal.conid``: an instrument the
+# deployment never declared. Every worker result below NAMES it; the instrument
+# a result is for is the one its bar was dispatched for, and nothing else.
+ELSEWHERE = 999999
+
+
 def _a_buy_computed_under(runtime, strategy, generation, conid=1111):
-    """A worker result for a bar that was dispatched under ``generation``."""
+    """A worker result for a bar of ``conid`` that was dispatched under
+    ``generation``. Whatever is handed over is for that instrument."""
     before = len(runtime.submitted)
-    runtime._callback_result(strategy, CallbackResult(conid, BAR, generation, Signal('x', Action.BUY, 0.6, 0.4)))
-    return runtime.submitted[before:]
+    runtime._callback_result(strategy, CallbackResult(conid, BAR, generation,
+                                                      Signal('x', Action.BUY, 0.6, 0.4, conid=ELSEWHERE)))
+    handed = runtime.submitted[before:]
+    assert [work.conid for work in handed] == [conid] * len(handed), 'handed over for the instrument the signal named'
+    return handed
 
 
 def _holds_no_authority(runtime, strategy, generation):
@@ -259,9 +269,50 @@ class TestAnInstructionThatTakesAuthorityAway:
         """Revoking authority is about opens. An exit is never dropped here."""
         runtime, strategy, generation = _armed(service)
         runtime.disable_strategy('review')
-        runtime._callback_result(strategy, CallbackResult(1111, BAR, generation, Signal('x', Action.SELL, 0.6, 0.4)))
+        runtime._callback_result(strategy, CallbackResult(1111, BAR, generation,
+                                                          Signal('x', Action.SELL, 0.6, 0.4, conid=ELSEWHERE)))
         work, = runtime.submitted
         assert work.action == Action.SELL and work.conid == 1111 and work.state_running is False
+
+
+class TestAWorkerResultUnderTheCurrentGeneration:
+    """What the runtime does with a result it has no generation reason to drop."""
+
+    @pytest.mark.parametrize('action', [Action.BUY, Action.SELL])
+    def test_it_is_handed_over_for_the_instrument_its_bar_was_dispatched_for(self, service, action):
+        """The signal names an instrument of its own. A strategy that could choose
+        the instrument by writing it into its signal would trade one it never
+        declared - and nothing downstream checks, unless a manifest says so."""
+        runtime, strategy, generation = _armed(service)
+        runtime._callback_result(strategy, CallbackResult(2222, BAR, generation,
+                                                          Signal('x', action, 0.6, 0.4, conid=ELSEWHERE)))
+        work, = runtime.submitted
+        assert (work.conid, work.action, work.strategy_name) == (2222, action, 'review')
+        published = runtime.zmq_messagebus_client.write.call_args.args[1]
+        assert (published.conid, published.source_name) == (2222, 'review'), 'what the signal topic is told'
+
+    @pytest.mark.parametrize('state', [StrategyState.WAITING_HISTORICAL_DATA, StrategyState.INSTALLED,
+                                       StrategyState.ERROR])
+    def test_a_buy_is_dropped_while_its_strategy_is_not_running(self, service, state):
+        """The generation is still the current one - nothing revoked it - so the
+        strategy's state is the only reason the runtime has. A strategy waiting
+        for its history still receives bars and may answer BUY."""
+        runtime, strategy, generation = _armed(service)
+        strategy.state = state
+        assert runtime._deployment_generations['review'] == generation
+        assert _a_buy_computed_under(runtime, strategy, generation) == []
+        strategy.state = StrategyState.RUNNING
+        assert _a_buy_computed_under(runtime, strategy, generation) != []
+
+    @pytest.mark.parametrize('state', [StrategyState.WAITING_HISTORICAL_DATA, StrategyState.INSTALLED,
+                                       StrategyState.ERROR])
+    def test_a_sell_is_handed_over_whatever_its_strategys_state(self, service, state):
+        runtime, strategy, generation = _armed(service)
+        strategy.state = state
+        runtime._callback_result(strategy, CallbackResult(1111, BAR, generation,
+                                                          Signal('x', Action.SELL, 0.6, 0.4, conid=ELSEWHERE)))
+        work, = runtime.submitted
+        assert (work.action, work.conid, work.state_running) == (Action.SELL, 1111, False)
 
 
 # ---------------------------------------------------------------------------
