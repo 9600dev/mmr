@@ -51,6 +51,13 @@ A KNOWN DEFECT, PINNED
     No broker reports such a position, so properties 1-4 quantify over
     positions that are zero or at least a billionth of a share; the corner is
     stated separately at the end as an expected failure.
+
+A SECOND KNOWN DEFECT, PINNED
+    Properties 1-4 quantify over targets that are Python numbers. A target
+    that is a numpy signed integer at its type's minimum (the RPC delivers a
+    numpy scalar as it was sent) is not seen as a grow, and is planned as a
+    BUY from flat or through zero from a short. Stated at the end as an
+    expected failure of property 1 (WP03-F2).
 """
 
 import asyncio
@@ -59,6 +66,7 @@ import pathlib
 import tempfile
 from decimal import Decimal
 
+import numpy as np
 import pytest
 from hypothesis import HealthCheck, event, example, given, settings, strategies as st
 from ib_async import Order, OrderStatus, Position, Trade
@@ -328,6 +336,11 @@ def _protected(held, book):
 @example(case=(-100.0, 50.0, -1000.0, []))
 @example(case=(0.0, 60.0, 5_000_000.0, []))
 @example(case=(100.0, 60.0, 0.0, [('SELL', 'ours', 'this', 'PendingCancel', 100)]))
+# What an exit of ours usually IS at the broker: a protective stop rests as
+# PreSubmitted, and an exit sent a moment ago is PendingSubmit. Pinned, because
+# drawn at random they were met on about two runs in three.
+@example(case=(100.0, 60.0, 0.0, [('SELL', 'ours', 'this', 'PreSubmitted', 100)]))
+@example(case=(-100.0, -60.0, 0.0, [('BUY', 'ours', 'this', 'PendingSubmit', 100)]))
 def test_a_server_resize_sends_at_most_one_order_that_reduces_our_position(case):
     """PROPERTY 3."""
     held, target, theirs, book = case
@@ -392,3 +405,47 @@ def test_a_target_through_zero_is_not_a_trim_however_small_the_numbers(held, tar
     plan = resize_plan(held, target)
     assert not math.isnan(plan.quantity)
     assert plan.quantity <= abs(held), 'a resize traded more than the position'
+
+
+# ---------------------------------------------------------------------------
+# A second known defect: a target that is a numpy integer at its minimum
+# ---------------------------------------------------------------------------
+#
+# Properties 1-4 draw the target as a Python float or int, which is what the
+# SDK and the CLI send. The RPC does not insist on one: it delivers a numpy
+# scalar as the client sent it. For a numpy SIGNED INTEGER AT ITS TYPE'S
+# MINIMUM the decision's "is the target larger than the position" is
+# ``abs(target) > abs(held)``, and the abs() of that minimum is the minimum
+# again - a negative number, larger than nothing. So a target of int8 -128
+# (int16 -32768, int32 -2**31, int64 -2**63) is never a grow:
+#
+#     flat,       target int8  -128   ->  BUY    128   an opening, ungated
+#     short 100,  target int16 -32768 ->  BUY 32,668   through zero, ungated
+#
+# The position in these cases is what the server reads from the broker (a
+# Python float); only the target is the caller's. Stated here as the property
+# it violates, as an expected failure, so that the fix makes it pass and the
+# marker expire.
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'WP03-F2 (not in the defect register; found 2026-12-10 while a contract clause was being '
+    "repaired): the abs() of a numpy signed integer at its type's minimum is that minimum again, "
+    'so the grow guard does not see such a target and it is planned as a trim - a BUY from flat, '
+    'or a BUY through zero from a short. Reachable by a raw RPC client (a numpy scalar survives '
+    'the wire); the SDK and the CLI send Python numbers.'))
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy says "overflow" and carries on
+@pytest.mark.parametrize(('held', 'target'), [
+    (0.0, np.int8(-128)),
+    (0.0, np.int16(-32768)),
+    (0.0, np.int64(-2 ** 63)),
+    (-100.0, np.int16(-32768)),
+    (-63.0, np.int8(-128)),
+])
+def test_whatever_a_resize_trades_reduces_the_position_whatever_kind_of_number_the_target_is(held, target):
+    """PROPERTY 1, for a target that is a numpy integer at its minimum."""
+    plan = resize_plan(held, target)
+    if not plan.action and plan.quantity == 0.0:
+        return                                           # nothing sent: what must happen
+    assert held != 0, 'a trim of a flat position is an opening'
+    assert plan.action == ('SELL' if held > 0 else 'BUY'), 'the trim is on the side that adds'
+    assert 0 < plan.quantity <= abs(held), 'the trim is larger than the position: it crosses zero'
