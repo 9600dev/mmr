@@ -15,7 +15,10 @@ before this file: retiring the holding and cancelling its stop whenever
 the 82 executor files (register correction 12; X06 extra 1). The table below
 is exhaustive over the boundary: flat, one share, one short of the lot, the
 lot, more than the lot - for two instruments with different lots, prices,
-venues and currencies, and for two strategies sharing one instrument.
+venues and currencies, and for two strategies sharing one instrument. The
+flat side has a condition of its own, stated by its own control: a flat read
+is believed only once the strategy's opening fill is older than the
+position-report grace.
 
 A real ``AutoExecutor`` on a real DuckDB + SQLite sidecar; the broker is the
 ``AccountBroker`` fake. An external sale is something that happened long after
@@ -139,18 +142,59 @@ def test_control_a_flat_account_retires_the_holding_and_cancels_its_stop(book, i
     assert not [sent for sent in broker.sent if sent['kind'] == 'order' and sent['action'] == 'SELL']
 
 
+@pytest.mark.parametrize('instrument', [WDS, AMD], ids=['WDS', 'AMD'])
+def test_control_a_flat_read_inside_the_position_report_grace_retires_nothing(book, monkeypatch, instrument):
+    """Flat has a condition of its own: it has to be believable. The broker
+    reports an execution before the position it creates, so for a while after
+    the strategy's own opening fill a complete position read may not list the
+    instrument (live, ASX, 2026-12-09: bought, absent from a read 0.38 s
+    later). Stripping the attribution on that read leaves shares that ARE
+    there with no stop, no exit and no owner, and the next BUY doubles them.
+
+    The same flat read as the control above, with the same hour-old fill; the
+    only difference is that the grace is a day instead of a minute (stated
+    through the executor's own setting, not left to the test's clock)."""
+    conid = instrument.conId
+    executor, broker, clock = book(('alpha', conid))
+    before = _stops(broker, 'alpha', conid)
+    monkeypatch.setenv('MMR_POSITION_REPORT_GRACE_S', '86400')
+    _external(broker, executor, conid, 0.0)
+    executor.manage_positions()
+    holding = executor.state.open_position('alpha', conid)
+    assert holding is not None and holding['quantity'] == LOT[conid], 'attribution was stripped on a flat read'
+    assert _stops(broker, 'alpha', conid) == before, 'its stop was cancelled'
+    assert not [sent for sent in broker.sent if sent['kind'] == 'cancel']
+
+    broker.broker[conid] = LOT[conid]            # the position report catches up
+    executor.manage_positions()
+    assert executor.state.open_position('alpha', conid)['quantity'] == LOT[conid]
+    assert _stops(broker, 'alpha', conid) == before
+    executor._process_signal(signal('alpha', conid, Action.SELL, clock.next_bar()))
+    assert [(sent['quantity'], sent['held_before']) for sent in broker.sent
+            if sent['kind'] == 'order' and sent['action'] == 'SELL'] == [(LOT[conid], LOT[conid])]
+    assert broker.broker[conid] == 0 and _stops(broker, 'alpha', conid) == []
+
+
 def test_two_strategies_sharing_an_instrument_both_keep_holdings_the_account_holds_part_of(book):
     """The account holds 100 WDS; alpha and beta are each attributed 140, and
-    alpha also holds its full AMD lot. Neither WDS holding is stripped, each
-    is protected for no more than the account holds, and AMD is untouched."""
+    alpha also holds its full AMD lot. Neither WDS holding is stripped, no
+    stop is larger than the account holds, the 100 shares that are there are
+    covered, and AMD is untouched.
+
+    Each strategy asks for a stop on the same 100 shares. This fake accepts
+    both; the real trader's reduction coordination lets one stand and defers
+    the other. What is asserted is true of either."""
     executor, broker, _clock = book(('alpha', WDS.conId), ('beta', WDS.conId), ('alpha', AMD.conId))
     amd_before = _stops(broker, 'alpha', AMD.conId)
     _external(broker, executor, WDS.conId, 100.0)
     executor.manage_positions()
+    covered = []
     for strategy in ('alpha', 'beta'):
-        assert executor.state.open_position(strategy, WDS.conId)['quantity'] == 140
-        (_order_id, covered), = _stops(broker, strategy, WDS.conId)
-        assert covered == 100
+        holding = executor.state.open_position(strategy, WDS.conId)
+        assert holding is not None and holding['quantity'] == 140, f'{strategy}: attribution was stripped'
+        covered += [quantity for _order_id, quantity in _stops(broker, strategy, WDS.conId)]
+    assert covered and max(covered) <= 100, f'a stop larger than the 100 shares the account holds: {covered}'
+    assert sum(covered) >= 100, f'shares that are there are left without a stop: {covered}'
     assert executor.state.open_position('alpha', AMD.conId)['quantity'] == 30
     assert _stops(broker, 'alpha', AMD.conId) == amd_before
     assert executor.status_metrics()['managed_positions'] == 3
