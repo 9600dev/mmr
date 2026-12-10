@@ -28,19 +28,30 @@ process before it knows where its configuration lives. So ``Signal`` - whose
 module pulls in the data stores - is imported where it is used, never at module
 level.
 
-Contracts. The numeric admission (``is_finite_number``, ``first_non_finite``)
-carries ``deal`` contracts and is checked symbolically: CrossHair finds the
-counterexample when a NaN, an infinity or a bool is let through, or when one of
-the three numbers is skipped. The two whole-payload functions carry none, on
-purpose: a symbolic checker cannot construct a payload that passes the shape
-check, so it would report "clean" for a decoder that validated nothing (tried,
-with two wrong decoders). They are pinned by the properties in
+The numeric admission exists in two forms, on purpose. The PLAIN functions
+(``_is_finite_number``, ``_first_non_finite``) are what ``signal_from_wire``
+runs, on a supervisor thread per strategy. The CONTRACTED functions of the same
+names without the underscore call them and carry the ``deal`` contracts. Those
+are what CrossHair executes symbolically - it finds the counterexample when a
+NaN, an infinity or a bool is let through, or when one of the three numbers is
+skipped - and what the tests call. They are not on the path of a live signal:
+``deal.raises`` compares exception types exactly, so there a number whose
+conversion fails with anything but ``OverflowError`` would be refused with a
+``deal.RaisesContractError`` in place of its own exception (JSON cannot carry
+such a number, but the function takes whatever it is handed), and every
+contract evaluation switches ``deal``'s process-wide state off and on again
+while other threads of the service evaluate theirs.
+
+The two whole-payload functions carry no contract, on purpose: a symbolic
+checker cannot construct a payload that passes the shape check, so it would
+report "clean" for a decoder that validated nothing (tried, with two wrong
+decoders). They are pinned by the properties in
 ``tests/invariants/test_signal_codec.py`` and by mutation testing instead.
 
 The contracts use ``deal.ensure`` and ``deal.raises`` only. ``deal.has`` /
 ``deal.pure`` are deliberately absent: at run time they replace the process-wide
 ``socket.socket``, ``sys.stdout`` and ``sys.stderr`` for the duration of the
-call, and ``signal_from_wire`` runs on a supervisor thread per strategy.
+call.
 """
 from __future__ import annotations
 
@@ -74,6 +85,27 @@ def _first_unusable(probability: object, risk: object, quantity: object) -> Opti
                  if not _real_and_finite(value)), None)
 
 
+# ---------------------------------------------------------------------------
+# The plain forms: what the parent runs on a decoded response.
+# ---------------------------------------------------------------------------
+
+def _is_finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    return math.isfinite(value)
+
+
+def _first_non_finite(probability: object, risk: object, quantity: object) -> Optional[str]:
+    for key, value in zip(NUMERIC_FIELDS, (probability, risk, quantity)):
+        if not _is_finite_number(value):
+            return key
+    return None
+
+
+# ---------------------------------------------------------------------------
+# The contracted forms: the same decisions, with what they must answer.
+# ---------------------------------------------------------------------------
+
 @deal.raises(OverflowError)
 @deal.ensure(lambda value, result: result == _real_and_finite(value),
              message='True exactly for an int or float that is not a bool, not NaN and not infinite')
@@ -86,9 +118,7 @@ def is_finite_number(value: object) -> bool:
     whole number too large to be a float cannot be judged and raises
     ``OverflowError``, which refuses it all the same.
     """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return False
-    return math.isfinite(value)
+    return _is_finite_number(value)
 
 
 @deal.raises(OverflowError)
@@ -103,10 +133,7 @@ def first_non_finite(probability: object, risk: object, quantity: object) -> Opt
     """The name of the first of a signal's three numbers that is not a real,
     finite number - in the order probability, risk, quantity - or ``None`` when
     all three are."""
-    for key, value in zip(NUMERIC_FIELDS, (probability, risk, quantity)):
-        if not is_finite_number(value):
-            return key
-    return None
+    return _first_non_finite(probability, risk, quantity)
 
 
 def signal_to_wire(signal: Any) -> Optional[Dict[str, Any]]:
@@ -151,7 +178,7 @@ def signal_from_wire(values: Any) -> Optional[Signal]:
         values['close_by_time'] = dt.time.fromisoformat(values['close_by_time'])
     if not isinstance(values['source_name'], str) or not isinstance(values['metadata'], dict):
         raise ValueError('signal source_name and metadata must be a string and a mapping')
-    refused = first_non_finite(values['probability'], values['risk'], values['quantity'])
+    refused = _first_non_finite(values['probability'], values['risk'], values['quantity'])
     if refused is not None:
         raise ValueError(f'signal {refused} must be finite numeric data')
     return Signal(**values)
