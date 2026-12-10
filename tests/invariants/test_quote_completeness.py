@@ -31,10 +31,15 @@ import math
 import pytest
 
 from snapshot_path_harness import Wire, now, run_virtual, stock
-from trader.listeners import ibreactive
 
 AAPL = stock(265598, 'AAPL')
 MSFT = stock(272093, 'MSFT')
+
+# The documented waits (CLAUDE.md, "Snapshot completion is two-stage"; a request that hears nothing is given
+# up on after 15 s). Written out, not read from the module: this file says how long the missing side is given,
+# it does not agree with whatever the module says today.
+PARTIAL_WAIT = 4.0      # for the bid, the ask and the last
+HARD_WAIT = 15.0        # before a request that has heard nothing is given up on
 
 PRICES = dict(bid=348.43, ask=348.55, last=348.56)
 # How IBKR says each thing, and how it then reads on the Ticker.
@@ -116,10 +121,10 @@ def test_a_live_stream_answers_at_once_exactly_when_ibkr_has_spoken_for_bid_ask_
             f'IBKR has spoken for all three ({combination}): the quote must be answered at once, '
             f'with nothing asked - it took {waited}s and sent {sent}')
     else:
-        assert waited >= ibreactive.PARTIAL_WAIT, (
+        assert waited >= PARTIAL_WAIT, (
             f'a side is still unset ({combination}): the half-populated Ticker was handed back after '
-            f'{waited}s, before the missing side had its {ibreactive.PARTIAL_WAIT}s to arrive')
-        assert waited < ibreactive.HARD_WAIT, 'the stream had data: it is returned, not timed out'
+            f'{waited}s, before the missing side had its {PARTIAL_WAIT}s to arrive')
+        assert waited < HARD_WAIT, 'the stream had data: it is returned, not timed out'
 
 
 def test_a_live_stream_that_holds_a_bid_an_ask_and_a_last_and_nothing_else_answers_at_once():
@@ -162,10 +167,10 @@ def test_a_one_time_snapshot_returns_without_waiting_out_the_partial_wait_exactl
     ticker, waited = run_virtual(main)
     assert ticker.contract.conId == MSFT.conId and _reads_as(ticker, combination)
     if _spoken(combination):
-        assert delivered_at <= waited < ibreactive.PARTIAL_WAIT, (
+        assert delivered_at <= waited < PARTIAL_WAIT, (
             f'IBKR has spoken for all three ({combination}) one second in: the request still waited {waited}s')
     else:
-        assert ibreactive.PARTIAL_WAIT <= waited < ibreactive.HARD_WAIT, (
+        assert PARTIAL_WAIT <= waited < HARD_WAIT, (
             f'a side never arrived ({combination}): the request returned after {waited}s instead of '
             f'giving it the partial wait')
 
@@ -191,4 +196,4 @@ def test_a_snapshot_waits_for_whichever_of_the_three_comes_last(late):
     still_waiting, ticker, waited = run_virtual(main)
     assert still_waiting, f'two of three were taken for a quote: the request did not wait for the {late}'
     assert getattr(ticker, late) == PRICES[late]
-    assert 1.5 <= waited < ibreactive.PARTIAL_WAIT
+    assert 1.5 <= waited < PARTIAL_WAIT
