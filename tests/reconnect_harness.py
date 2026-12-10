@@ -787,6 +787,11 @@ class LinkWorld(Wire):
         from trader.trading.trading_runtime import Trader
 
         super().__init__(monkeypatch, account=account)
+        # Trader.__init__ reads two settings from the environment. A developer's
+        # shell must not decide after how many unanswered requests a link is
+        # closed, nor hand this trader an approver key.
+        monkeypatch.delenv(Trader.LINK_RECONNECT_ENV, raising=False)
+        monkeypatch.delenv('MMR_APPROVER_KEY', raising=False)
         trader = Trader(
             ib_server_address='127.0.0.1', ib_server_port=4002, trading_runtime_ib_client_id=client_id,
             ib_account=account, duckdb_path=str(tmp_path / 'mmr.duckdb'), universe_library='Universes',
@@ -871,12 +876,21 @@ class LinkWorld(Wire):
     def set_up(self) -> bool:
         """Is the CURRENT connection one the trader finished subscribing on?
         Each item is something setup_subscriptions leaves behind, read where
-        an outsider can see it: the wire and the live IB object's events."""
+        an outsider can see it: the wire and the live IB object's events.
+
+        The open-orders request is the last thing setup waits on, so "it was
+        sent" is not "setup finished": a setup that stopped there - its
+        failure swallowed, nothing retrying - has sent every request and left
+        no heartbeat and no open orders in the book. The newest one must have
+        been ANSWERED. (What setup does after that answer, the heartbeat, can
+        only be seen by letting time pass: ``probes``.)"""
         trader, ib = self.trader, self.trader.client.ib
         if not ib.isConnected() or not self.gateway.sessions or not self.gateway.session.open:
             return False
-        asked = self.gateway.session.names()
+        session = self.gateway.session
+        asked = session.names()
         return (all(name in asked for name in SETUP_REQUESTS)
+                and session.outcomes_of('allOpenOrders')[-1] == 'answered'
                 and getattr(trader, '_positions_synced_ib', None) is ib
                 and self.handlers(ib.orderStatusEvent, trader.order_tracker.on_trade) == 1
                 and self.handlers(ib.execDetailsEvent, trader.order_tracker.on_execution) == 1
