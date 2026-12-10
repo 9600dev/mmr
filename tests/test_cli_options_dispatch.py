@@ -1,0 +1,189 @@
+"""`mmr options buy|sell`: from the command line to the order the server receives.
+
+``mmr_cli._handle_options`` had no executed statement in its buy and sell
+branches: the suite passed with the two commands swapped, with the strike
+moved, the right forced to a put, the quantity multiplied by ten, the limit
+dropped and the unresolved expiry text handed on.
+
+Two layers are driven, both through the real ``mmr_cli.dispatch``:
+
+  * a recording SDK - which method is called, with which arguments;
+  * the real ``MMR`` over a recording trader_service - what is asked of IB and
+    which order reaches the server, end to end.
+
+Strict xfails assert the CORRECT behaviour for BUG-72 (a text that is not a
+date reaches IB as an expiry, and the first of several contracts is ordered).
+"""
+import json
+from unittest.mock import MagicMock
+
+import pytest
+
+from non_stock_harness import OptionDesk, definition, sdk_over
+from trader import mmr_cli
+from trader.common.reactivex import SuccessFail
+
+
+@pytest.fixture(autouse=True)
+def _cli_state(monkeypatch):
+    """dispatch() writes two module globals; put them back after each test."""
+    monkeypatch.setattr(mmr_cli, '_json_mode', False)
+    monkeypatch.setattr(mmr_cli, '_exit_code', 0)
+    monkeypatch.delenv('MMR_ROLE', raising=False)
+
+
+def _recording_sdk(expirations=None):
+    sdk = MagicMock()
+    sdk.buy_option.return_value = SuccessFail.success()
+    sdk.sell_option.return_value = SuccessFail.success()
+    sdk.options_expirations.return_value = list(expirations or [])
+    sdk.check_ib_upstream.return_value = None
+    return sdk
+
+
+def _run(sdk, *words):
+    args = mmr_cli.build_parser().parse_args(['--json', *words])
+    assert mmr_cli.dispatch(sdk, args) is True
+    return args
+
+
+def _printed(capsys):
+    lines = [line for line in capsys.readouterr().out.strip().splitlines() if line.strip()]
+    return json.loads(lines[-1]) if lines else None
+
+
+def _option_row(con_id=999, symbol='AAPL'):
+    return definition(conId=con_id, symbol=symbol, secType='OPT', exchange='SMART', currency='USD',
+                      multiplier='100')
+
+
+# --------------------------------------------------------------------------
+# Which SDK method, with which arguments
+# --------------------------------------------------------------------------
+
+CASES = [
+    # words after `options <side> <symbol>`,                              expiry,     strike, right, qty, limit, market
+    (['-e', '2026-03-20', '-s', '250', '-r', 'P', '-q', '3', '--limit', '2.5'], '2026-03-20', 250.0, 'P', 3.0, 2.5, False),
+    (['-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '5', '--market'], '2026-03-20', 250.0, 'C', 5.0, None, True),
+    (['-e', '2027-01-15', '-s', '7.5', '-r', 'C', '-q', '12', '--limit', '0.05'], '2027-01-15', 7.5, 'C', 12.0, 0.05, False),
+    (['-e', '2027-01-15', '-s', '5125', '-r', 'P', '-q', '1', '--market'], '2027-01-15', 5125.0, 'P', 1.0, None, True),
+]
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+def test_the_side_typed_is_the_sdk_method_called_with_what_was_typed(
+        side, words, expiry, strike, right, quantity, limit, market):
+    sdk = _recording_sdk()
+    _run(sdk, 'options', side, 'aapl', *words)
+    called, other = (sdk.buy_option, sdk.sell_option) if side == 'buy' else (sdk.sell_option, sdk.buy_option)
+    called.assert_called_once_with('AAPL', expiry, strike, right, quantity, limit_price=limit, market=market)
+    other.assert_not_called()
+
+
+def test_opt_is_the_same_command():
+    sdk = _recording_sdk()
+    _run(sdk, 'opt', 'sell', 'SPY', '-e', '2026-06-19', '-s', '520.5', '-r', 'P', '-q', '2', '--limit', '3.5')
+    sdk.sell_option.assert_called_once_with('SPY', '2026-06-19', 520.5, 'P', 2.0, limit_price=3.5, market=False)
+    sdk.buy_option.assert_not_called()
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_relative_expiry_is_resolved_to_a_listed_date_before_the_order(side):
+    """`-e 3m` is not an expiry. With one date listed the answer does not
+    depend on today's date: that date is the closest to any target."""
+    sdk = _recording_sdk(expirations=['2027-01-15'])
+    _run(sdk, 'options', side, 'AAPL', '-e', '3m', '-s', '250', '-r', 'C', '-q', '1', '--market')
+    method = sdk.buy_option if side == 'buy' else sdk.sell_option
+    method.assert_called_once_with('AAPL', '2027-01-15', 250.0, 'C', 1.0, limit_price=None, market=True)
+    sdk.options_expirations.assert_called_once_with('AAPL')
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_relative_expiry_with_nothing_listed_places_no_order(side):
+    sdk = _recording_sdk(expirations=[])
+    _run(sdk, 'options', side, 'AAPL', '-e', '90d', '-s', '250', '-r', 'C', '-q', '1', '--market')
+    sdk.buy_option.assert_not_called()
+    sdk.sell_option.assert_not_called()
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_no_price_instruction_places_no_order(side):
+    sdk = _recording_sdk()
+    _run(sdk, 'options', side, 'AAPL', '-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '1')
+    sdk.buy_option.assert_not_called()
+    sdk.sell_option.assert_not_called()
+    sdk.options_expirations.assert_not_called()
+
+
+# --------------------------------------------------------------------------
+# End to end: the real SDK under the command
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+@pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
+def test_the_order_that_reaches_the_server_is_the_one_typed(
+        side, action, words, expiry, strike, right, quantity, limit, market, capsys):
+    desk = OptionDesk([_option_row(con_id=4242)])
+    _run(sdk_over(desk), 'options', side, 'aapl', *words)
+
+    question, = desk.asked
+    assert (question.symbol, question.secType) == ('AAPL', 'OPT')
+    assert (question.lastTradeDateOrContractMonth, question.strike, question.right) == (
+        expiry.replace('-', ''), strike, right)
+
+    order, = desk.orders
+    assert order['action'] == action
+    assert (order['quantity'], order['equity_amount']) == (quantity, None)
+    assert (order['limit_price'], order['market_order']) == (limit, market)
+    assert order['contract'].conId == 4242
+    assert (order['contract'].strike, order['contract'].right) == (strike, right)
+
+    said = _printed(capsys)
+    assert said['success'] is True
+    assert said['action'] == action
+    assert said['symbol'] == f'AAPL {expiry} {strike}{right}'
+
+
+def test_a_refused_order_is_reported_as_refused(capsys):
+    desk = OptionDesk([_option_row()], reply=SuccessFail.fail(error='risk gate rejected: position concentration too high'))
+    _run(sdk_over(desk), 'options', 'buy', 'AAPL', '-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '50', '--market')
+    said = _printed(capsys)
+    assert said['success'] is False
+    assert said['action'] == 'BUY'
+    assert 'position concentration too high' in said['error']
+
+
+def test_an_option_that_ib_does_not_know_places_no_order(capsys):
+    desk = OptionDesk([])
+    _run(sdk_over(desk), 'options', 'sell', 'AAPL', '-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '1', '--market')
+    assert desk.orders == []
+    said = _printed(capsys)
+    assert said['success'] is False and 'Could not resolve option contract' in said['message']
+
+
+# --------------------------------------------------------------------------
+# BUG-72
+# --------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason='BUG-72: a text that is not a date is passed to IB as an expiry '
+                                       '(a contract month is answered with every expiry of the month)')
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+@pytest.mark.parametrize('text', ['2026-03', '202603', 'foobar', '2026-13-45'])
+def test_an_expiry_that_is_not_a_date_places_no_order(side, text):
+    desk = OptionDesk([_option_row()])
+    _run(sdk_over(desk), 'options', side, 'AAPL', '-e', text, '-s', '250', '-r', 'C', '-q', '1', '--market')
+    assert desk.orders == []
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-72: option resolution orders the first of several contracts IB '
+                                       'returns instead of refusing the request')
+@pytest.mark.parametrize('ib_order', [(111, 222), (222, 111)])
+def test_a_contract_month_answered_with_two_expiries_places_no_order(ib_order, capsys):
+    """`-e 2026-03`: IB answers a contract month with every expiry in it. The
+    order must not go to whichever one IB happened to list first, and the
+    operator must not be told `success` for an expiry that was never named."""
+    desk = OptionDesk([_option_row(con_id=con_id) for con_id in ib_order])
+    _run(sdk_over(desk), 'options', 'buy', 'aapl', '-e', '2026-03', '-s', '250', '-r', 'C', '-q', '1', '--market')
+    assert desk.orders == []
+    assert _printed(capsys)['success'] is False
