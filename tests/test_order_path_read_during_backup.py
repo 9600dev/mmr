@@ -20,6 +20,12 @@ measured without a clock: `time.sleep` on the reading thread is replaced, the
 holder lets go at a chosen wait, and what is asserted is the exact sequence of
 waits the reader asked for.
 
+What "waits for nothing" means here, so that it is not read as more: no
+`time.sleep` and no wait with a time on it on a `threading.Condition` - which
+covers a timed wait on an Event, a Queue, a Semaphore or a Future - by the
+thread under test. A delay written as a timed `Lock.acquire`, a `select`, a
+socket timeout or a loop that spins is seen by none of these tests.
+
 Two kinds of statement:
   * what must stay true: a read behind a held file succeeds as soon as the
     file is free; a holder holds the file for its copy / its insert and
@@ -124,14 +130,18 @@ class Holder:
 
 class Waits:
     """Replaces the wait on the reading thread: records what was asked for,
-    waits for nothing, and lets the holder go at the chosen wait."""
+    waits for nothing, and lets the holder go at the chosen wait.
+
+    `asked` are the sleeps; `timed_waits` every other wait with a time on it
+    that this thread made on a `threading.Condition` - which is what a timed
+    wait on an Event, a Queue, a Semaphore or a Future is underneath."""
 
     def __init__(self, monkeypatch, holder=None, release_at=None):
         self.thread = threading.current_thread()
-        self.asked, self.opens, self.timed_event_waits = [], [], []
+        self.asked, self.opens, self.timed_waits = [], [], []
         self._releasing = False
-        real_sleep, real_uniform, real_connect, real_event_wait = (
-            time.sleep, random.uniform, duckdb.connect, threading.Event.wait)
+        real_sleep, real_uniform, real_connect, real_condition_wait = (
+            time.sleep, random.uniform, duckdb.connect, threading.Condition.wait)
 
         def mine():
             return threading.current_thread() is self.thread and not self._releasing
@@ -152,15 +162,15 @@ class Waits:
                 self.opens.append(args[0] if args else None)
             return real_connect(*args, **kwargs)
 
-        def event_wait(event, timeout=None):
+        def condition_wait(condition, timeout=None):
             if mine() and timeout:
-                self.timed_event_waits.append(timeout)
-            return real_event_wait(event, timeout)
+                self.timed_waits.append(timeout)
+            return real_condition_wait(condition, timeout)
 
         monkeypatch.setattr(time, 'sleep', sleep)
         monkeypatch.setattr(random, 'uniform', lambda low, high: low if mine() else real_uniform(low, high))
         monkeypatch.setattr(duckdb, 'connect', connect)
-        monkeypatch.setattr(threading.Event, 'wait', event_wait)
+        monkeypatch.setattr(threading.Condition, 'wait', condition_wait)
 
 
 @pytest.fixture
@@ -238,13 +248,13 @@ def test_today_with_a_turnover_cap_one_evaluation_reads_three_times(trading_data
 class Statements:
     """`duckdb.connect` for the code under test, recording every statement and
     whether any connection of this thread has the trading file at each wait.
-    A wait is a sleep or a timed wait on an Event: a hold written either way
-    is the same hold."""
+    A wait is a sleep or a timed wait on a Condition (so on an Event, a Queue,
+    a Semaphore, a Future): a hold written any of those ways is the same hold."""
 
     def __init__(self, monkeypatch):
         self.thread = threading.current_thread()
         self.log, self.holding = [], 0
-        real_connect, real_sleep, real_event_wait = duckdb.connect, time.sleep, threading.Event.wait
+        real_connect, real_sleep, real_condition_wait = duckdb.connect, time.sleep, threading.Condition.wait
         outer = self
 
         class Recorded:
@@ -281,14 +291,14 @@ class Statements:
                 return real_sleep(seconds)
             self.log.append(('wait', seconds, 'HOLDING' if self.holding else 'not holding'))
 
-        def event_wait(event, timeout=None):
+        def condition_wait(condition, timeout=None):
             if threading.current_thread() is self.thread and timeout:
                 self.log.append(('wait', timeout, 'HOLDING' if self.holding else 'not holding'))
-            return real_event_wait(event, timeout)
+            return real_condition_wait(condition, timeout)
 
         monkeypatch.setattr(duckdb, 'connect', connect)
         monkeypatch.setattr(time, 'sleep', sleep)
-        monkeypatch.setattr(threading.Event, 'wait', event_wait)
+        monkeypatch.setattr(threading.Condition, 'wait', condition_wait)
 
     def waits(self):
         return [entry for entry in self.log if isinstance(entry, tuple)]
@@ -422,7 +432,7 @@ def test_an_exit_with_the_file_free_waits_for_nothing(holding, monkeypatch):
 
     assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
     assert executor.state.open_position(OWNER, CONID) is None
-    assert waits.asked == [] and waits.timed_event_waits == [] and emergency == []
+    assert waits.asked == [] and waits.timed_waits == [] and emergency == []
 
 
 @pytest.mark.parametrize('held_for', [1, 3, 8])
@@ -438,7 +448,7 @@ def test_an_exit_behind_a_held_file_goes_out_when_the_file_is_free_having_waited
         waits = Waits(monkeypatch, holder, release_at=held_for)
 
         def approve(proposal_id, **kwargs):
-            waited_before_the_order.append((list(waits.asked), list(waits.timed_event_waits)))
+            waited_before_the_order.append((list(waits.asked), list(waits.timed_waits)))
             return real_approve(proposal_id, **kwargs)
 
         monkeypatch.setattr(sdk, 'approve', approve)
@@ -448,7 +458,7 @@ def test_an_exit_behind_a_held_file_goes_out_when_the_file_is_free_having_waited
 
     assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL'], 'the exit never reached the broker'
     assert waited_before_the_order == [(STORE_SCHEDULE[:held_for], [])]
-    assert waits.asked == STORE_SCHEDULE[:held_for] and waits.timed_event_waits == []
+    assert waits.asked == STORE_SCHEDULE[:held_for] and waits.timed_waits == []
     assert executor.state.open_position(OWNER, CONID) is None and emergency == []
 
 
@@ -467,7 +477,7 @@ def test_today_an_exit_behind_a_file_that_stays_held_waits_two_whole_budgets_bef
         holder.release()
 
     assert waits.asked == STORE_SCHEDULE * 2 and sum(waits.asked) == pytest.approx(110.3)
-    assert len(waits.opens) == 64 and waits.timed_event_waits == []
+    assert len(waits.opens) == 64 and waits.timed_waits == []
     assert [(call['con_id'], call['quantity'], call['strategy_name']) for call in emergency] == [(CONID, 140, OWNER)]
     assert [call['action'] for call in sdk.propose_calls] == ['BUY'], 'no durable SELL can have been journaled'
 

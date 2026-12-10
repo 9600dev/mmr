@@ -166,6 +166,33 @@ def test_a_callback_that_raises_leaves_nothing_of_what_it_wrote_and_its_error_is
     assert harness.db.execute('SELECT x FROM t ORDER BY x', fetch='all') == [(1,)]
 
 
+@pytest.mark.parametrize('collisions', [0, 2])
+def test_a_callback_that_meets_a_held_file_of_its_own_is_not_run_again(harness, collisions):
+    """What is waited for is the OPEN. A callback can fail with the very same
+    words - it attached a second database that another process holds, say -
+    and that error is the caller's: the callback's writes are undone, nothing
+    more is waited for, and the callback is not run a second time. Run twice,
+    a write that is not idempotent (a claim, an appended event) is made twice."""
+    harness.read()
+    harness.db.execute('CREATE TABLE t (x INTEGER)')
+    error = duckdb.IOException(HELD)
+    ran = []
+
+    def write_then_meet_a_held_file(conn):
+        ran.append(harness.attempts)
+        conn.execute('INSERT INTO t VALUES (2)')
+        raise error
+
+    harness.failures = held(collisions)
+    with pytest.raises(duckdb.IOException) as raised:
+        harness.db.execute_atomic(write_then_meet_a_held_file)
+
+    assert raised.value is error
+    assert len(ran) == 1, f'the callback was run {len(ran)} times'
+    assert harness.sleeps == BASE_SCHEDULE[:collisions], 'the callback\'s own error was waited on'
+    assert harness.db.execute('SELECT x FROM t', fetch='all') == []
+
+
 # ── only a lock collision is retried ─────────────────────────────────────────
 
 @pytest.mark.parametrize('message', [
