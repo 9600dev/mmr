@@ -106,6 +106,7 @@ import json
 import os
 import shutil
 import tempfile
+import time as _real_time
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Optional
 
@@ -200,6 +201,8 @@ class World:
     CALL_LIMIT = 300.0          # virtual seconds a caller request may take before it is hung
     BOOT_LIMIT = 300.0          # virtual seconds the connect handler may take to return
     THREAD_PATIENCE = 120.0     # REAL seconds the tracker's threads are given to drain
+    FLUSH_HEAD_START = 0.005    # REAL seconds: how long production's flush sleeps between two looks at them ...
+    FLUSH_LOOK = 0.0002         # ... and how often the world looks while it gives them that long (``flush``)
     AUDIT_PATIENCE = 120.0      # executioner._audit_timeout (see the module docstring)
     MIDNIGHT_MARGIN = 5.0       # REAL seconds before a change of date in which no world boots
 
@@ -412,15 +415,37 @@ class World:
 
     def flush(self, patience: Optional[float] = None) -> None:
         """Wait for the lifecycle tracker's threads to finish what the last events queued:
-        the journal rows, and the audit rows delivered to the event store."""
+        the journal rows, and the audit rows delivered to the event store.
+
+        The wait is production's own ``flush``, asked once, and it alone says whether the
+        threads have finished. It looks at them, and if they are still at work it sleeps
+        5 ms of REAL time before it looks again, however little they had left: a step that
+        queued anything cost those 5 ms, twice over for an order that was placed and then
+        ended (two fifths of a caller step, measured). So the threads are given a head
+        start first: for at most the 5 ms production would have slept anyway, the world
+        looks every fifth of a millisecond at the two things production's flush looks at,
+        and hands over as soon as both are done. What is waited FOR is unchanged, and so is
+        who decides; only how soon a finished thread is noticed."""
         trader = self.trader
         if trader is None:
             return
         patience = self.THREAD_PATIENCE if patience is None else patience
+        self._head_start(trader.order_tracker)
         if not trader.order_tracker.flush(timeout=patience):
             raise TrackerStalled(
                 f'the lifecycle tracker had not drained after {patience:g}s of real time '
                 f'(health: {trader.order_tracker.health})')
+
+    def _head_start(self, tracker) -> None:
+        """Up to ``FLUSH_HEAD_START`` real seconds for the tracker's threads to finish, looked
+        at every ``FLUSH_LOOK``. It decides nothing: production's flush is asked next, whatever
+        this saw (``flush``). The two things looked at are the two production's flush looks
+        at: observations not yet journaled, and journaled rows not yet delivered."""
+        deadline = _real_time.perf_counter() + self.FLUSH_HEAD_START
+        while tracker.health['pending'] or tracker._pending_outbox():
+            if _real_time.perf_counter() >= deadline:
+                return
+            _real_time.sleep(self.FLUSH_LOOK)
 
     def settle(self) -> None:
         """Everything that is due at this instant happens. No time passes."""

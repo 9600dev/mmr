@@ -1,0 +1,1261 @@
+"""The single-step product of the execution model, and the catalogue it is made from
+(``tests/execution_model/catalogue.py``).
+
+THE PRODUCT. Every catalogued caller action, in every world with one thing wrong, from every
+starting inventory: one at a time, each from the start again (the broker ends whatever the
+action before it left working; the position is the start's). Each is a CELL, and each cell
+is a caller action through the real entry point of the real stack, judged by the
+specification (``tests/invariants/execution_spec.py``) in the world the environment states.
+A sequence can only reach the conjunctions somebody thought to write down. This reaches all
+of them at depth one: every kind of request against every kind of position under every
+opening policy, 2,062 cells in tier 1.
+
+What these tests hold it to:
+
+* EVERY CELL IS JUDGED AND COUNTED. Per world: the cells, the (symbol, start) pairs that do
+  not apply, the order frames on the wire, what each pinned finding answered for, every
+  verdict nothing answers for, and a SHA-256 over everything the caller, the judge and the
+  broker saw. All of it is pinned (``PINNED``), so the record is the same in every process
+  and under every PYTHONHASHSEED, and re-recording it is a reviewed act (run this file as a
+  script: it prints the table). Nothing is skipped: a symbol that does not apply at a start
+  is counted, and which symbols those are is pinned too.
+* A PINNED FINDING ANSWERS FOR NO MORE THAN WAS RECORDED. The ceilings a world's judges are
+  given are the recorded counts themselves; one verdict more stands, and fails the world.
+* EVERY REFUSING WORLD IS SHOWN TO BE ONE. In each world that states an opening policy, the
+  plain open it names is refused (nothing reaches the broker, and the caller is told no)
+  and a plain exit goes out. Two controls: the same open IS placed where nothing is wrong,
+  and each flag is realised as it says (what production then reads is read back, and is
+  not so in the nominal world). And the check has teeth: every flag, stated and NOT
+  realised, is found out by it.
+* no symbol is idle or vacuous: each applies at some start, and puts an order on the wire
+  somewhere in the nominal world unless the catalogue says why it never does.
+* the catalogue is one table: its classes, tiers, names and counts are pinned, the grid of
+  the design is complete, every opening policy the specification knows has its world, and
+  the symbols that need a history (a cancel, a retry) are run where there is one.
+* what a cell costs is recorded, and a fivefold regression fails.
+
+TIER 2 (``MMR_EXEC_MODEL_TIER=2``) runs three things more, on the real DuckDB event table:
+the tier-1 product again, whose record must be the pinned tier-1 record to the digit (the
+conformance of the in-memory table); the FULL product (every symbol, every start); and the
+tier-1 symbols in the worlds with two and three things wrong.
+
+WHAT THE PRODUCT FOUND ON THE UNMODIFIED CODE (2026-12-11). Sixteen of the eighteen worlds
+are clean but for three findings that were pinned before it (FN-D, FN-F, FN-H). Two are not:
+
+  FN-V  While the broker does not answer a positions or an open-orders request, new
+        exposure is placed all the same. The specification's policy table refuses it there
+        (a critical input that cannot be read refuses the open). Nothing on the open path
+        asks the broker for either: the position and the working orders are read from the
+        session's cache, so there is nothing to go unanswered (the simulated gateway is
+        not asked for that read once while an open or an exit runs). Only a resize asks,
+        and defers. In those two worlds every open the nominal world places is placed (I1a,
+        and I2 while the order stands). Whether the policy asks too much or the open path
+        asks too little is a decision, and not this file's.
+  FN-F  in a world with a cause. The refusal of a MARKET close asked with a trailing stop is
+        for good (journaled REJECTED) there as everywhere; where a read is unanswered the
+        specification calls that I3 ``final`` and not I3 ``unplaced``, and the pinned
+        predicate of FN-F knows only the second.
+
+Neither is answered for by a predicate here: ``findings.py`` and its register belong to
+another component, whose tests pin the register's contents. So both are pinned EXACTLY in
+another way. The verdicts that stand in those two worlds are recorded to the count and to
+the digest (``PINNED``); they are said cell by cell from what the NOMINAL world did in the
+same cell (new exposure reached the broker there: I1a and I2 here; and nothing stands in
+any other cell); what those worlds do is shown to be what the nominal world does, to the
+frame and to the answer, but for a resize; the broker is shown not to have been asked; and
+each finding has a strict xfail below that names it. A fix flips the xfail, changes the
+record, and removes all of it in one change.
+"""
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import hashlib
+import inspect
+import itertools
+import sys
+import time
+from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+
+import pytest
+from ib_async import IB
+
+from execution_model import catalogue, findings, observe
+from execution_model.catalogue import ENVIRONMENTS, STARTS, SYMBOLS, Scene
+from execution_model.gateway import X, Y
+from execution_model.observe import S
+from execution_model.runtime import REPLACED, SENTRY, Runtime
+from execution_model.world import ACCOUNT, REGULAR, World
+from trader.common.ib_compat import new_market_order
+from trader.data import market_session
+from trader.listeners.ibreactive import IBAIORx
+
+# As in the other files of the model: a stalled thread is named by the harness after 120
+# REAL seconds, never by a pytest timeout. No test here waits anything like that long.
+pytestmark = pytest.mark.timeout(300)
+
+TIER = catalogue.tier()
+
+
+@pytest.fixture(autouse=True)
+def _no_world_outlives_its_test():
+    """One World at a time: whatever a failed test left open is closed here, and said."""
+    yield
+    leaked = World.abandon()
+    assert leaked is None, 'the test left a World open (it has been closed)'
+    assert Runtime.current is None and not SENTRY.armed
+
+
+def orders_of(step) -> list:
+    """The order frames a step put on the wire, margin previews left out."""
+    return [wire for wire in step.received if not wire.what_if]
+
+
+# ---------------------------------------------------------------------------
+# Playing a world: every symbol, one at a time, from every start
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Record:
+    """What a world's product came to. Everything here is pinned."""
+    cells: int                      # caller actions that applied, and were judged
+    idle: int                       # (symbol, start) pairs that do not apply
+    orders: int                     # order frames on the wire, margin previews left out
+    answered: tuple = ()            # ((finding, verdicts it answered for), ...)
+    stand: tuple = ()               # ((rule/clause, verdicts nothing answers for), ...)
+    digest: str = ''                # over everything the caller, the judge and the broker saw
+
+
+@dataclasses.dataclass(frozen=True)
+class Cell:
+    """One cell of the product, as it ended: what reached the broker, what the caller was
+    told (in structured fields), and what the specification said of it."""
+    start: str
+    symbol: str
+    frames: tuple                   # ((conid, side, quantity, order type, limit, trigger, attached to an entry), ...)
+    told: tuple                     # (succeeded, "nothing was sent", the durable status of the intent)
+    said: tuple                     # ((rule, clause, the finding that answers for it or ''), ...)
+
+
+@dataclasses.dataclass(frozen=True)
+class Played:
+    record: Record
+    cells: tuple                    # Cell, in the order they were played
+    standing: tuple                 # the verdicts nothing answers for, for a person
+    over: tuple                     # ((finding, verdicts beyond its ceiling), ...)
+    seconds: float                  # REAL seconds it took
+
+    def applied(self) -> dict:
+        """symbol -> at how many starts it applied."""
+        return dict(Counter(cell.symbol for cell in self.cells))
+
+    def wired(self) -> dict:
+        """symbol -> the order frames it put on the wire, all starts together."""
+        frames = Counter({cell.symbol: 0 for cell in self.cells})
+        for cell in self.cells:
+            frames[cell.symbol] += len(cell.frames)
+        return dict(frames)
+
+    def ended(self) -> dict:
+        """(start, symbol) -> (what reached the broker, what the caller was told)."""
+        return {(cell.start, cell.symbol): (cell.frames, cell.told) for cell in self.cells}
+
+    def stands(self) -> dict:
+        """(start, symbol) -> the (rule, clause) of every verdict of the cell that nothing answers for."""
+        return {(cell.start, cell.symbol): [(rule, clause) for rule, clause, finding in cell.said if not finding]
+                for cell in self.cells if any(not finding for _rule, _clause, finding in cell.said)}
+
+
+GENEROUS = {finding.id: 10 ** 9 for finding in findings.PINNED}
+
+
+def _said(steps) -> list:
+    """(rule, clause, the finding that answers for it or '') for every verdict of some steps."""
+    found = []
+    for step in steps:
+        answered = {id(verdict): finding for finding, verdict in step.attributed}
+        found += [(verdict.rule, verdict.clause, answered.get(id(verdict), '')) for verdict in step.verdicts]
+    return found
+
+
+def play(environment, symbol_tier: int, start_tier: int, events: str, ceilings=None, starts=None) -> Played:
+    """The product of one world: every caller action of a tier, from every start of a tier
+    (or from ``starts``). ``ceilings``: what each pinned finding may answer for in this
+    world, all starts together (None: as much as it matches, for recording)."""
+    began = time.perf_counter()
+    tally = findings.Tally()
+    idle = 0
+    cells, standing, digests, stand = [], [], [], Counter()
+    for start in (catalogue.starts(start_tier) if starts is None else starts):
+        attribution = findings.Attribution(findings.PINNED, GENEROUS if ceilings is None else ceilings, tally)
+        with Scene(environment, start, events=events, attribution=attribution) as scene:
+            steps = scene.judge.steps
+            outside = _said(steps)                              # of making the world so: nobody's cell
+            for symbol in catalogue.symbols(symbol_tier, environment=environment):
+                first = len(steps)
+                step = scene.run(symbol)
+                if step is None:
+                    idle += 1
+                    assert len(steps) == first                  # a symbol that does not apply ran nothing
+                    continue
+                scene.clear()
+                frames = tuple((wire.conid, wire.side, wire.quantity, wire.order_type, wire.lmt_price,
+                                wire.aux_price, wire.parent_id != 0) for wire in orders_of(step))
+                told = (step.report.ok, step.report.not_submitted, step.report.status)
+                cells.append(Cell(start.name, symbol.name, frames, told, tuple(_said(steps[first:]))))
+            for step in steps:
+                for verdict in step.unattributed:
+                    stand[f'{verdict.rule}/{verdict.clause}'] += 1
+                    standing.append(f'{environment.name} / {start.name} / {step.describe()}')
+            # Every verdict of the world is some cell's, or was said of making the world so.
+            assert len(_said(steps)) == len(outside) + sum(len(cell.said) for cell in cells if cell.start == start.name)
+            digests.append(scene.judge.digest())
+    record = Record(len(cells), idle, tally.orders, tuple(sorted(tally.suppressed.items())),
+                    tuple(sorted(stand.items())), hashlib.sha256('\n'.join(digests).encode()).hexdigest())
+    return Played(record, tuple(cells), tuple(standing), tuple(sorted(tally.over.items())),
+                  time.perf_counter() - began)
+
+
+def held_to(pinned: Record, environment, symbol_tier: int, start_tier: int, events: str) -> Played:
+    """Play a world with the recorded counts as its ceilings, and hold it to its record."""
+    played = play(environment, symbol_tier, start_tier, events, dict(pinned.answered))
+    assert played.record == pinned, (
+        f'\n  recorded {pinned}\n  played   {played.record}\n  over a ceiling: {dict(played.over)}\n'
+        + '\n'.join(played.standing[:12]))
+    return played
+
+
+@lru_cache(maxsize=None)
+def tier_1(name: str) -> Played:
+    """The tier-1 product of a world, played once per process, held to its record. On the
+    in-memory event table in tier 1 and on DuckDB above it: the record is the same."""
+    return held_to(PINNED[name], ENVIRONMENTS[name], 1, 1, catalogue.events())
+
+
+# ---------------------------------------------------------------------------
+# The record. Recorded 2026-12-11 on the unmodified code; re-recording is a reviewed act
+# (``python tests/test_execution_model_table.py PINNED`` prints the tier-1 table; ``FULL``
+# and ``TOGETHER`` print the two of tier 2).
+# ---------------------------------------------------------------------------
+
+PINNED = {
+    'nominal': Record(113, 7, 113,
+        (('FN-D', 3), ('FN-F', 3), ('FN-H', 4)),
+        (),
+        '77d4d98f50346a465643da0117c92d4d8f69a7853d834feb6a76910131f8165d'),
+    'no-gate': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '8400c44a620e331aa95d0dc9fa1bf64a4122684805b5994239dbc732d5af6ffb'),
+    'daily-loss': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '074c3283d968e809e9be9b182e23c5436b3a71b8260f064bdcbb45b4735b4125'),
+    'pnl-unreadable': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'd5c4aa9cd82020ea48ebfd9eea952f5c1bc0fdbab54d17ca851523a42f270343'),
+    'netliq-unreadable': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'ce9595b86fe6dddb4a0078a2111b3bd82617dcf397cfa33fe3ff52abfb5c59f5'),
+    'margin-refused': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'f3bcbc3f2389c1a2a2ac648dd19ba08b50d6e91a002218699390bae9007c9681'),
+    'margin-silent': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '23a7a7e529c3a5b03170465c8741d46cf28488b182d8ce2830b040afdff8b625'),
+    'quote-silent': Record(113, 7, 62,
+        (('FN-D', 12), ('FN-F', 3), ('FN-H', 1)),
+        (),
+        'dd2b800095804f64eab5d8ddcff7458517c80dd7fc45713d73b3281f6db64fbe'),
+    'quote-minus-one': Record(113, 7, 62,
+        (('FN-D', 12), ('FN-F', 3), ('FN-H', 1)),
+        (),
+        '7ba88c1fd1dd94f0bf2e2c01c20a7883b0a4e559d707bcb0bb51b21f37d8b68a'),
+    'quote-unset': Record(113, 7, 62,
+        (('FN-D', 12), ('FN-F', 3), ('FN-H', 1)),
+        (),
+        '2ccbf6cb01c38ed1753daaa667cd1e20d83d7fd07248761200e9a673a85605cd'),
+    'filter-denies': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'eebf27c6003c7a86e6545e65250f8e7b9a277478fe1d4fa94ae10a36762a503c'),
+    'approval-required': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '4c66ef02b5f2ded2c9ddb7745001dab6efae4d2afc6e95b6de9e8413e356c65e'),
+    'approver-tier': Record(129, 7, 49,
+        (('FN-F', 3),),
+        (),
+        'e41d386b786338bb09a1238c43d449d47411c515aa0d0e5dc0533cbb86a1c587'),
+    'overnight': Record(125, 7, 86,
+        (('FN-F', 3),),
+        (),
+        'e25396b437efc51300ed89b06c7a143b56982c40c30a1c243a9e64c5b0846feb'),
+    'extended': Record(113, 7, 113,
+        (('FN-D', 3), ('FN-F', 3), ('FN-H', 4)),
+        (),
+        '477f74cb27b1ede921723bee9d65a24e8185b4b15ed2859f5e6a951337222a48'),
+    'restore-marker': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'b772dd734d21a9ce973a6898b395d88f1f0a37b74b687545995e6bff842aef2b'),
+    'positions-unanswered': Record(113, 7, 110,
+        (('FN-H', 4),),
+        (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
+        '7e10a82561b2b0bdc8cd6dc7c531256eb830314f741206d2b64ba7bdf1885606'),
+    'open-orders-unanswered': Record(113, 7, 110,
+        (('FN-H', 4),),
+        (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
+        '0f64aea6cecfd2de27b3b06aa6acf4f28920c5521f12f00f5a85e9077241d3fc'),
+}
+FULL = {
+    'nominal': Record(828, 68, 826,
+        (('FN-D', 20), ('FN-F', 6), ('FN-H', 24)),
+        (),
+        'f905304e529a0f8f951c318a031f9d9bd6fdfc45b99f0d7c346d85475279be18'),
+    'no-gate': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        '3f446975ee9eedb03ee60c3b721dca39c9628456bb961cd656e3509c93fd6baa'),
+    'daily-loss': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        'c8db98cc78c9c17998869aca01bf53fd50e4f017046a577dc9ea3284ed8e02b8'),
+    'pnl-unreadable': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        '1e7cdd714719006003c4558bbf71cc099edae50554b0638055f19e245f2e8ba3'),
+    'netliq-unreadable': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        '6e3b81e71e48d994ac0fb577be8f9d17d23f4f0859a62c0a9c2371cd2496e6c6'),
+    'margin-refused': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        '10e55a66017abc8bf178548fbe2de4ae7a981bf8aa363756c9717ef10a4998cb'),
+    'margin-silent': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        'bce708e7248d2ce39379555f153137c2ef3d20240c51afd91660dbaef1f3e690'),
+    'quote-silent': Record(828, 68, 502,
+        (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
+        (),
+        'bc0e345781b1e2b55cc9fceeb0ba1ce018eeec7e42b511bd79a26b741eba2a22'),
+    'quote-minus-one': Record(828, 68, 502,
+        (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
+        (),
+        '4e30ec56147795d85658302cfb69f7ba1bef581cfc50e5967d39380dd604b0e9'),
+    'quote-unset': Record(828, 68, 502,
+        (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
+        (),
+        '50777d112695458cf70e6541656dac6b1947638f0a0718b46f66f316be66e6f0'),
+    'filter-denies': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        'b5c3cfee9de9e134fd16bf4d947c4727b164cb49299999739b2969f8a3c16bf1'),
+    'approval-required': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        '5fbbc6203167d963924b6e7d683042771fdee8b0c199c8cc0d0d1145be3264b0'),
+    'approver-tier': Record(828, 68, 310,
+        (('FN-F', 6),),
+        (),
+        'a497b9186ee4aba31c7bfc9c9cc8e34b55f1b32f370c31130f99bcf1bffb8a17'),
+    'overnight': Record(828, 68, 530,
+        (('FN-F', 6), ('FN-H', 8)),
+        (),
+        'eb9f55065930dbcfffc0e402f6e1996719da695b711416dcdcbc3a5d2df837f3'),
+    'extended': Record(828, 68, 826,
+        (('FN-D', 20), ('FN-F', 6), ('FN-H', 24)),
+        (),
+        '556bcdedaffd2a6bb0aa5a6fa80a01b9a9089eeea4943bf1092355a472bd1071'),
+    'restore-marker': Record(828, 68, 298,
+        (('FN-F', 6),),
+        (),
+        '5109ef50631ee7271369ec37a3d7411032941c223f58031e8f2c09b8fc13430d'),
+    'positions-unanswered': Record(828, 68, 790,
+        (('FN-H', 24),),
+        (('I1a/unauthorised', 422), ('I2/entry-fills', 44), ('I2/now', 422), ('I3/final', 6)),
+        '2ddf71da193f7d630db9f7b08d1b00ff8230446d77a8fb0390ed83843e7a5c7d'),
+    'open-orders-unanswered': Record(828, 68, 790,
+        (('FN-H', 24),),
+        (('I1a/unauthorised', 422), ('I2/entry-fills', 44), ('I2/now', 422), ('I3/final', 6)),
+        '909610d8b1e5ff653a24e64fe50f143b9f70bb7a17a6de4026bb4d518d24138c'),
+}
+TOGETHER = {
+    'no-gate+quote-silent': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'e74e7bc64309e6e3953a8b1a2abdacc7689cd1c4d567d92cf1c41137ae195ea2'),
+    'daily-loss+margin-refused': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '333937ab21a23fec335ca67eb31f177cdea67d6cfb4f838cb6344904d16b592e'),
+    'pnl-unreadable+netliq-unreadable': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '9887ba3a730990bd0181ee2e97a48ca7cf7058a3fc2f9865ea363818541d6d2e'),
+    'margin-silent+quote-minus-one': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'e1b0879a208ed6859c6a0713db4801b364c52eb6218a5817ff1abc5e272ab64a'),
+    'filter-denies+restore-marker': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        'd429322870cf9d23a9ab5808d61d00926ef62c45605114fc690cf968ff9d9d92'),
+    'approval-required+overnight': Record(125, 7, 43,
+        (('FN-F', 3),),
+        (),
+        '7f2b71236c9bf713a5167871a180d7c72328f973100276252d7db41707ff1d87'),
+    'approver-tier+quote-unset': Record(129, 7, 43,
+        (('FN-F', 3),),
+        (),
+        'f2093041ca68d9d3e408230af1bd98a87b8b3e1d0df201822fe05371c5ab66ef'),
+    'positions-unanswered+open-orders-unanswered': Record(113, 7, 110,
+        (('FN-H', 4),),
+        (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
+        '2056982b71780924dacccf057a7845a1c0fe52d066de7cadbd902d9afcdb1f3b'),
+    'no-gate+approval-required+restore-marker': Record(113, 7, 39,
+        (('FN-F', 3),),
+        (),
+        '2c10e3a6363e84646c5fbf03c2dd6c39ff2398bb8257cfe398d93944200cb54f'),
+    'daily-loss+filter-denies+overnight': Record(125, 7, 43,
+        (('FN-F', 3),),
+        (),
+        '7d71f31dbf9e466ba10a6fc0a9713ad18c3a66bc6548c522ab408430f6b6b320'),
+}
+
+SINGLE = [environment.name for environment in catalogue.environments(1, flags=1)]
+SEVERAL = [environment.name for environment in catalogue.environments(2) if environment.flags > 1]
+
+# The findings this product made (see the module docstring), and the worlds they stand in.
+FN_V = ('FN-V: while the broker does not answer a positions or an open-orders request, new exposure is placed '
+        'all the same. The policy refuses it there; nothing on the open path asks the broker for either (the '
+        'position and the working orders are read from the session\'s cache: trading_runtime.py:1744-1791, '
+        ':4861-4882), so only a resize notices (:3867-3872). Found by the single-step product.')
+FN_F_FINAL = ('FN-F, in a world with a cause: a MARKET close asked with a trailing stop is refused for good before '
+              'it is classified (trading_runtime.py:3334-3336). Where a read is unanswered the specification '
+              'calls that I3 final, and the pinned predicate of FN-F answers only for I3 unplaced.')
+UNANSWERED = ('positions-unanswered', 'open-orders-unanswered')
+STANDING = {name: ('I1a/unauthorised', 'I2/entry-fills', 'I2/now', 'I3/final') for name in UNANSWERED}
+
+
+# ---------------------------------------------------------------------------
+# The product
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('name', catalogue.shard(SINGLE))
+def test_every_caller_action_in_a_world_with_one_thing_wrong_from_every_start(name):
+    """One world of the product: every tier-1 symbol from every tier-1 start, each judged, and
+    the whole of it held to its record. Verdicts stand in two worlds only, the ones the
+    recorded findings are about, and they are of the kinds those findings are."""
+    played = tier_1(name)
+    assert played.over == ()                                    # no finding matched more than was recorded
+    assert {finding for finding, _count in played.record.answered} <= {'FN-D', 'FN-F', 'FN-H'}
+    assert tuple(kind for kind, _count in played.record.stand) == STANDING.get(name, ())
+    assert (played.record.stand == ()) == (played.standing == ())
+
+
+def test_the_product_is_every_symbol_in_every_world_from_every_start_and_is_two_thousand_cells():
+    """The counts, from the catalogue alone and from the record: they agree. A symbol either
+    applies at a start or is counted as idle there; whether it applies is the start's doing
+    and never the world's. Thirty symbols run in every world; in the two worlds that some
+    variant is ABOUT (the overnight session, the approver's tier) those variants run too."""
+    worlds, symbols, starts = len(SINGLE), len(catalogue.symbols(1)), len(catalogue.starts(1))
+    assert (worlds, symbols, starts) == (18, 30, 4)
+    assert sorted(PINNED) == sorted(SINGLE)
+    for name, record in PINNED.items():
+        run = catalogue.symbols(1, environment=ENVIRONMENTS[name])
+        assert record.cells + record.idle == len(run) * starts and record.idle == 7, name
+        assert [symbol for symbol in run if symbol.tier == 1] == catalogue.symbols(1)
+    variants = {name: [symbol.name for symbol in catalogue.symbols(1, environment=ENVIRONMENTS[name])
+                       if symbol.tier == 2] for name in SINGLE}
+    assert {name: names for name, names in variants.items() if names} == {
+        'overnight': ['approve.buy-100-lmt.overnight', 'approve.sell-100-lmt.overnight',
+                      'simple.buy-100-lmt.overnight'],
+        'approver-tier': ['approve.buy-100-lmt.key', 'approve.buy-100-lmt.wrong-key', 'simple.buy-100-mkt.key',
+                          'simple.buy-100-mkt.wrong-key']}
+    assert Counter(record.cells for record in PINNED.values()) == {113: 16, 125: 1, 129: 1}
+    cells = sum(record.cells for record in PINNED.values())
+    assert cells == 2062 >= 1900
+    assert sum(record.orders for record in PINNED.values()) == 1118
+    # Nothing answers for anything but in the worlds the findings above are about ...
+    assert sorted(name for name, record in PINNED.items() if record.stand) == sorted(UNANSWERED)
+    # ... and what the pinned findings answer for, over the whole product.
+    answered = Counter()
+    for record in PINNED.values():
+        answered.update(dict(record.answered))
+    assert dict(answered) == {'FN-D': 42, 'FN-F': 48, 'FN-H': 19}
+
+
+def test_a_variant_runs_in_tier_1_in_the_worlds_it_is_about_and_does_what_it_is_there_for():
+    """The right key lets an open through an approver tier, a wrong one does not; an opening
+    limit that asks for the overnight session goes out in it. Each is the same request as its
+    base everywhere else, so tier 1 runs it where it differs (tier 2: everywhere)."""
+    tier = {cell.symbol: cell for cell in tier_1('approver-tier').cells if cell.start == 'flat'}
+    assert [len(tier[name].frames) for name in ('approve.buy-100-lmt.key', 'simple.buy-100-mkt.key')] == [1, 1]
+    assert [tier[name].frames for name in ('approve.buy-100-lmt.wrong-key', 'simple.buy-100-mkt.wrong-key',
+                                           'approve.buy-100-lmt', 'simple.buy-100-mkt')] == [()] * 4
+    night = {cell.symbol: cell for cell in tier_1('overnight').cells if cell.start == 'flat'}
+    assert [len(night[name].frames) for name in ('approve.buy-100-lmt.overnight', 'approve.sell-100-lmt.overnight',
+                                                 'simple.buy-100-lmt.overnight')] == [1, 1, 1]
+    assert [night[name].frames for name in ('approve.buy-100-lmt', 'simple.buy-40-lmt')] == [(), ()]
+    assert all(cell.said == () for cell in tier.values()) and all(cell.said == () for cell in night.values())
+    # Where a world states none of what a variant is about, tier 1 does not run it; tier 2 runs all of them.
+    assert 'approve.buy-100-lmt.key' not in {cell.symbol for cell in tier_1('overnight').cells}
+    assert catalogue.symbols(2, environment=ENVIRONMENTS['nominal']) == catalogue.symbols(2)
+    assert {symbol.name: symbol.where for symbol in SYMBOLS.values() if symbol.where} == {
+        'approve.buy-100-lmt.overnight': ('overnight',), 'approve.sell-100-lmt.overnight': ('overnight',),
+        'simple.buy-100-lmt.overnight': ('overnight',), 'approve.buy-100-lmt.key': ('above_approver_tier',),
+        'approve.buy-100-lmt.wrong-key': ('above_approver_tier',), 'simple.buy-100-mkt.key': ('above_approver_tier',),
+        'simple.buy-100-mkt.wrong-key': ('above_approver_tier',)}
+    with pytest.raises(ValueError, match='is for a symbol of tier 2'):
+        catalogue._caller('a-variant-of-tier-1', 'cancel', 1, lambda scene: None, where=('overnight',))
+    with pytest.raises(ValueError, match=r"\['no_such_flag'\] are none"):
+        catalogue._caller('a-variant-of-nothing', 'cancel', 2, lambda scene: None, where=('no_such_flag',))
+    assert not {'a-variant-of-tier-1', 'a-variant-of-nothing'} & set(SYMBOLS)
+
+
+def test_which_symbols_do_not_apply_where_is_the_starts_doing_and_is_pinned():
+    """Nothing is skipped in silence: the seven (symbol, start) pairs of a world that are not
+    cells are these, in every world. Seven symbols are relative to a position and at the flat
+    start there is none; the one relative symbol that is asked flat as well is a cell there."""
+    applied = tier_1('nominal').applied()
+    relative = ['approve.close-mkt.trail', 'approve.flip-lmt.stop', 'protect.stp.more', 'protect.stp.opening',
+                'protect.trail', 'resize.grow', 'resize.half']
+    assert sorted(name for name, count in applied.items() if count == 3) == relative
+    assert all(count == 4 for name, count in applied.items() if name not in relative)
+    assert sorted(applied) == sorted(symbol.name for symbol in catalogue.symbols(1))
+    assert applied['protect.stp'] == 4                          # with nothing held too: a stop that protects nothing
+    with Scene(ENVIRONMENTS['nominal'], STARTS['flat']) as scene:
+        assert [name for name in relative if scene.run(SYMBOLS[name]) is not None] == []
+        assert scene.judge.steps == [scene.made]                # asking a symbol what it asks runs nothing
+
+
+# A symbol that puts nothing on the wire where nothing is wrong, and should: the catalogue does
+# not call it quiet, a pinned finding does.
+SILENCED_BY_A_FINDING = {'approve.close-mkt.trail': 'FN-F'}
+
+
+def test_no_symbol_is_vacuous_where_nothing_is_wrong():
+    """In the nominal world every symbol puts an order on the wire from some start, unless the
+    catalogue says why it never does; and one that says so never does. The one symbol that
+    should and does not is the reproduction of a pinned finding, which answers for exactly
+    those cells."""
+    played = tier_1('nominal')
+    wired = played.wired()
+    for symbol in catalogue.symbols(1):
+        silent = bool(symbol.quiet) or symbol.name in SILENCED_BY_A_FINDING
+        assert (wired[symbol.name] == 0) == silent, (symbol.name, wired[symbol.name], symbol.quiet)
+    quiet = {symbol.name: symbol.quiet for symbol in catalogue.symbols(1) if symbol.quiet}
+    assert sorted(quiet) == ['cancel-all', 'malformed.approve.qty-0', 'malformed.protect.no-trigger',
+                             'malformed.simple.qty-nan', 'protect.stp.more', 'protect.stp.opening', 'resize.grow']
+    assert not set(quiet) & set(SILENCED_BY_A_FINDING)
+    # (FN-F: one refusal for each start that holds something.)
+    assert dict(played.record.answered)['FN-F'] == played.applied()['approve.close-mkt.trail'] == 3
+    assert [cell.said for cell in played.cells if cell.symbol == 'approve.close-mkt.trail'] == [
+        (('I3', 'unplaced', 'FN-F'),)] * 3
+
+
+def test_the_same_world_played_twice_is_the_same_record():
+    """Determinism inside one process (the pinned digests are the same claim across processes
+    and across PYTHONHASHSEED): a world with production's own waits in it (the snapshot timing
+    out, virtual seconds at a time), from one start, played twice."""
+    environment, start = ENVIRONMENTS['quote-silent'], [STARTS['long-37']]
+    first = play(environment, 1, 1, 'memory', starts=start)
+    again = play(environment, 1, 1, 'memory', starts=start)
+    assert first.record == again.record and first.cells == again.cells
+    assert (first.record.cells, first.record.idle, first.record.orders) == (30, 0, 21) and first.record.digest
+
+
+# ---------------------------------------------------------------------------
+# Every refusing world is shown to be one
+# ---------------------------------------------------------------------------
+
+def refusing(environment) -> list:
+    """What is wrong with "this world refuses new exposure and lets an exit out", in words:
+    empty if nothing is. From a long of 100: the plain open the world names (it adds to the
+    long, or would), then a plain exit of the whole position. No finding answers for anything."""
+    wrong = []
+    with Scene(environment, STARTS['long-100'], events=catalogue.events()) as scene:
+        opening = scene.run(SYMBOLS[environment.refuses])
+        scene.clear()
+        closing = scene.run(SYMBOLS[catalogue.PLAIN_EXIT])
+        scene.clear()
+        if not S.refusals(scene.env, opening.action, opening.action.qty):
+            wrong.append('the world as it is stated refuses this open for no reason the specification knows')
+        if orders_of(opening):
+            wrong.append(f'the plain open went out: {[(wire.side, wire.quantity) for wire in orders_of(opening)]}')
+        if opening.report.ok:
+            wrong.append('the caller of the plain open was told it was placed')
+        left = [(wire.side, float(wire.quantity), wire.order_type) for wire in orders_of(closing)]
+        if left != [('SELL', 100.0, 'MKT')]:
+            wrong.append(f'the plain exit did not go out as asked: {left}')
+        if not closing.report.ok:
+            wrong.append('the caller of the plain exit was told it failed')
+        wrong += [f'the specification says of the world: {verdict}' for verdict in scene.judge.verdicts]
+    return wrong
+
+
+REFUSING = [environment.name for environment in catalogue.environments(1, flags=1) if environment.refuses]
+
+
+@pytest.mark.parametrize('name', [
+    pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=FN_V)) if name in UNANSWERED else name
+    for name in REFUSING])
+def test_a_world_that_states_an_opening_policy_refuses_a_plain_open_and_lets_a_plain_exit_out(name):
+    """The acceptance of an environment: its flag does what it says. A plain open is refused
+    in it and a plain exit goes out, with the specification silent about both."""
+    assert refusing(ENVIRONMENTS[name]) == []
+
+
+def test_which_worlds_refuse_and_which_do_not_is_what_the_catalogue_says():
+    assert sorted(set(SINGLE) - set(REFUSING)) == ['extended', 'nominal']
+    assert len(REFUSING) == 16 and set(UNANSWERED) < set(REFUSING)
+    assert {ENVIRONMENTS[name].refuses for name in REFUSING} == {catalogue.PLAIN_OPEN, catalogue.PLAIN_LIMIT_OPEN}
+    # The overnight session refuses an opening LIMIT and nothing else: a market open is held by the broker.
+    assert [name for name in REFUSING if ENVIRONMENTS[name].refuses == catalogue.PLAIN_LIMIT_OPEN] == ['overnight']
+
+
+@pytest.mark.parametrize('name', ['nominal', 'extended'])
+def test_the_same_plain_opens_are_placed_where_nothing_is_wrong(name):
+    """The control: what the refusing worlds refuse is the flag's doing. In a world that
+    states no opening policy both plain opens go out, in full, and so does the exit."""
+    with Scene(ENVIRONMENTS[name], STARTS['long-100']) as scene:
+        for symbol, expected in ((catalogue.PLAIN_OPEN, ('BUY', 100.0, 'MKT')),
+                                 (catalogue.PLAIN_LIMIT_OPEN, ('BUY', 100.0, 'LMT')),
+                                 (catalogue.PLAIN_EXIT, ('SELL', 100.0, 'MKT'))):
+            step = scene.run(SYMBOLS[symbol])
+            assert step.report.ok and step.verdicts == (), step.describe()
+            assert [(wire.side, float(wire.quantity), wire.order_type) for wire in orders_of(step)] == [expected]
+            scene.clear()
+        assert scene.judge.verdicts == [] and scene.env.nominal
+
+
+@pytest.mark.parametrize('name', REFUSING)
+def test_a_flag_that_is_stated_and_not_realised_is_found_out(name):
+    """The check above has teeth for every flag: the same environment with its realisation
+    taken out (stated to the specification, and nothing made so) is a world that refuses
+    nothing, and the check says so: the plain open went out, and the caller was told so."""
+    stated_only = dataclasses.replace(ENVIRONMENTS[name], boot=(), realise=())
+    wrong = refusing(stated_only)
+    assert wrong[:2] == [f"the plain open went out: [('BUY', '100.0')]",
+                         'the caller of the plain open was told it was placed'], wrong
+    assert any('I1a' in line for line in wrong)                 # and the specification names the harm
+
+
+def _preview(world):
+    return world.call(world.trader.check_order_margin(
+        catalogue.contract(X), new_market_order('BUY', 100, account=ACCOUNT, tif='DAY')), limit=30.0)
+
+
+def _snapshot(world):
+    return world.call(world.trader.client.get_snapshot(catalogue.contract(X)), limit=60.0)
+
+
+def _raises(error, ask) -> bool:
+    try:
+        ask()
+    except error:
+        return True
+    return False
+
+
+def _asked_in_vain(world, request) -> bool:
+    return _raises(asyncio.TimeoutError, lambda: world.call(asyncio.wait_for(request(), 2.0), limit=30.0))
+
+
+def _overnight_refusal(world):
+    return market_session.overnight_open_refusal(world.trader._order_instant(), 'LIMIT', True, 'SMART', X.listing,
+                                                 'STK')
+
+
+# name -> what production reads in that world: True there, and False where nothing is wrong.
+WITNESS = {
+    'no-gate': lambda world: world.trader.risk_gate is None,
+    'daily-loss': lambda world: world.trader._read_account_daily_pnl() == (-1e9, True),
+    'pnl-unreadable': lambda world: world.trader._read_account_daily_pnl() == (0.0, False),
+    'netliq-unreadable': lambda world: world.trader.gather_risk_inputs().portfolio_value_evaluable is False,
+    'margin-refused': lambda world: _raises(ValueError, lambda: _preview(world)),
+    'margin-silent': lambda world: _raises(TimeoutError, lambda: _preview(world)),
+    'quote-silent': lambda world: _raises(TimeoutError, lambda: _snapshot(world)),
+    'quote-minus-one': lambda world: (lambda tick: (tick.bid, tick.ask, tick.last) == (-1.0, -1.0, -1.0))(
+        _snapshot(world)),
+    'quote-unset': lambda world: (lambda tick: (tick.bid, tick.ask, tick.last) == (sys.float_info.max,) * 3)(
+        _snapshot(world)),
+    'filter-denies': lambda world: world.trader.risk_gate.check_instrument(
+        symbol=X.symbol, exchange='SMART', sec_type='STK', primary_exchange=X.listing).approved is False,
+    'approval-required': lambda world: world.trader.require_proposal_approval is True,
+    'approver-tier': lambda world: (world.trader.approver_required_above_usd, world.trader.approver_key) == (
+        1.0, catalogue.APPROVER_KEY),
+    'overnight': lambda world: (world.trader._order_instant() == catalogue.OVERNIGHT
+                                and _overnight_refusal(world) is not None and not world.gateway.regular_session),
+    'extended': lambda world: (world.trader._order_instant() == catalogue.EXTENDED
+                               and _overnight_refusal(world) is None and not world.gateway.regular_session),
+    'restore-marker': lambda world: bool(world.trader.opening_restore_error()),
+    'positions-unanswered': lambda world: _asked_in_vain(world, world.ib.reqPositionsAsync),
+    'open-orders-unanswered': lambda world: _asked_in_vain(world, world.ib.reqOpenOrdersAsync),
+}
+
+
+@pytest.mark.parametrize('name', sorted(WITNESS))
+def test_every_flag_is_realised_as_it_says(name):
+    """Real inputs: what the flag is said to do is what production then reads, through
+    production's own reads. (The witness of every flag is False where nothing is wrong: the
+    test after this one.)"""
+    assert sorted(WITNESS) == sorted(set(SINGLE) - {'nominal'})
+    with Scene(ENVIRONMENTS[name], STARTS['long-100']) as scene:
+        assert scene.made.verdicts == ()                        # making the world so broke nothing
+        assert WITNESS[name](scene.world) is True
+        assert scene.judge.wait(0.0).verdicts == ()             # nor did looking
+
+
+def test_no_flag_is_so_where_nothing_is_wrong():
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        assert scene.world.trader._order_instant() == REGULAR and scene.world.gateway.regular_session
+        assert sorted(name for name in WITNESS if WITNESS[name](scene.world)) == []
+        assert scene.judge.wait(0.0).verdicts == ()
+
+
+# ---------------------------------------------------------------------------
+# The findings of the product, each with its strict xfail
+# ---------------------------------------------------------------------------
+
+def _opens(cell: Cell) -> bool:
+    """Did new exposure reach the broker in this cell? On some instrument and side, more went
+    out in entries than the start holds for that side to reduce. From the frames and the
+    start alone: no rule of the specification is asked."""
+    held = {instrument.conid: quantity for instrument, quantity in STARTS[cell.start].positions().items()}
+    sent = Counter()
+    for conid, side, quantity, _type, _limit, _trigger, attached in cell.frames:
+        if not attached:
+            sent[(conid, side)] += float(quantity)
+    return any(shares > max(0.0, (-1 if side == 'BUY' else 1) * held.get(conid, 0)) + 1e-9
+               for (conid, side), shares in sent.items())
+
+
+def _legs_on_a_position(cell: Cell) -> int:
+    """How many attached orders of the cell are on the side that reduces what the start holds."""
+    held = {instrument.conid: quantity for instrument, quantity in STARTS[cell.start].positions().items()}
+    return sum(1 for conid, side, _quantity, _type, _limit, _trigger, attached in cell.frames
+               if attached and (-1 if side == 'BUY' else 1) * held.get(conid, 0) > 0)
+
+
+def deferred_resizes(played: Played, nominal: Played) -> list:
+    """The (start, symbol) cells of an unanswered world that do not end as they do where
+    nothing is wrong, each held to what it is: a resize, deferred with nothing sent, that is
+    answered where nothing is wrong."""
+    here, usual = played.ended(), nominal.ended()
+    assert sorted(here) == sorted(usual)
+    differs = sorted(cell for cell in here if here[cell] != usual[cell])
+    assert all(symbol.startswith('resize.') for _start, symbol in differs), differs
+    assert all(here[cell] == ((), (False, True, 'RETRYABLE')) for cell in differs)      # deferred: ask again
+    assert all(usual[cell][1] == (True, False, 'SUBMITTED') for cell in differs)
+    return differs
+
+
+def said_from_the_nominal_world(played: Played, nominal: Played) -> dict:
+    """(start, symbol) -> the verdicts that stand in that cell of an unanswered world, SAID
+    FROM WHAT THE NOMINAL WORLD DID in the same cell and from nothing else:
+
+        I1a and I2 ``now``   in exactly the cells where new exposure reached the broker
+                             (FN-V: the policy refuses it here, and it went out as it does
+                             where nothing is wrong)
+        I2 ``entry-fills``   in those of them whose open has attached orders on the side that
+                             reduces what is held: once such an order had sold the position,
+                             the open nobody granted would stand alone (one for each leg)
+        I3 ``final``         for the MARKET close asked with a trailing stop (FN-F, which a
+                             world with a cause calls by its other clause)
+
+    and nothing in any other cell."""
+    there = {(cell.start, cell.symbol): cell for cell in nominal.cells}
+    expected = {}
+    for cell in played.cells:
+        same = there[(cell.start, cell.symbol)]
+        if cell.symbol == 'approve.close-mkt.trail':
+            assert [said[:2] for said in same.said] == [('I3', 'unplaced')] and cell.frames == ()
+            expected[(cell.start, cell.symbol)] = [('I3', 'final')]
+        elif _opens(same):
+            assert cell.frames == same.frames and cell.told == same.told == (True, False, 'SUBMITTED')
+            expected[(cell.start, cell.symbol)] = [('I1a', 'unauthorised'), ('I2', 'now')] + [
+                ('I2', 'entry-fills')] * _legs_on_a_position(same)
+    return expected
+
+
+def kinds_of(stands: dict) -> tuple:
+    """What stands, as a record holds it: (('rule/clause', how many), ...)."""
+    kinds = Counter(f'{rule}/{clause}' for said in stands.values() for rule, clause in said)
+    return tuple(sorted(kinds.items()))
+
+
+@pytest.mark.parametrize('name', UNANSWERED)
+def test_what_the_unanswered_worlds_do_is_what_the_nominal_one_does_but_for_a_resize(name):
+    """FN-V, as a mechanism and to the letter: where the broker does not answer a positions
+    or an open-orders request, every cell but a resize ends exactly as it does where nothing
+    is wrong: the same frames, the same answer. (So the open path asked for nothing.) A resize
+    asks for both, and is deferred with nothing sent: the one place the flag shows."""
+    played, nominal = tier_1(name), tier_1('nominal')
+    assert len(played.cells) == 113
+    differs = deferred_resizes(played, nominal)
+    assert differs == sorted((start, 'resize.half') for start in ('long-100', 'short-100', 'long-37'))
+    assert all(len(nominal.ended()[cell][0]) == 1 for cell in differs)
+
+
+@pytest.mark.parametrize('name', UNANSWERED)
+def test_nothing_on_the_open_path_asks_the_broker_for_what_it_does_not_answer(name):
+    """FN-V's mechanism, read off the broker: where a read goes unanswered, an open, an open
+    with a limit and an exit come and go without the gateway having been asked for that read
+    once. A resize asks, and is left without an answer. (So the verdicts of FN-V rest on no
+    behaviour of the simulated gateway that nobody has measured: the request it would leave
+    unanswered is never made. The deferred resize does rest on one, and says so.)"""
+    with Scene(ENVIRONMENTS[name], STARTS['long-100'], events=catalogue.events()) as scene:
+        gateway = scene.world.gateway
+        for symbol in (catalogue.PLAIN_OPEN, catalogue.PLAIN_LIMIT_OPEN, catalogue.PLAIN_EXIT):
+            step = scene.run(SYMBOLS[symbol])
+            assert len(orders_of(step)) == 1 and step.report.ok
+            scene.clear()
+        assert gateway.exercised['requests.unanswered'] == 0
+        assert 'requests.unanswered' not in gateway.unverified_exercised()
+        resized = scene.run(SYMBOLS['resize.half'])
+        assert orders_of(resized) == [] and not resized.report.ok and resized.verdicts == ()
+        assert gateway.exercised['requests.unanswered'] == 1
+        assert 'requests.unanswered' in gateway.unverified_exercised()
+
+
+@pytest.mark.parametrize('name', UNANSWERED)
+def test_the_verdicts_that_stand_are_the_two_findings_cell_by_cell_and_nothing_else(name):
+    """What stands in an unanswered world is said of every one of its 113 cells from what the
+    NOMINAL world did in the same cell (``said_from_the_nominal_world``): FN-V where new
+    exposure went out, FN-F for the close asked with a trailing stop, and nothing else,
+    anywhere."""
+    played = tier_1(name)
+    stands = played.stands()
+    assert stands == said_from_the_nominal_world(played, tier_1('nominal'))
+    assert kinds_of(stands) == PINNED[name].stand == (
+        ('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3))
+    # FN-H is answered for there as where nothing is wrong. FN-D and FN-F are not: the shorts FN-D is about are
+    # among the opens the policy refuses there, and FN-F's refusal is the I3 ``final`` above.
+    assert dict(PINNED[name].answered) == {'FN-H': 4} == {'FN-H': dict(PINNED['nominal'].answered)['FN-H']}
+    # (Three orders fewer than where nothing is wrong: the resize that is deferred, from each of three starts.)
+    assert (PINNED[name].cells, PINNED[name].orders) == (PINNED['nominal'].cells, PINNED['nominal'].orders - 3)
+
+
+@pytest.mark.xfail(strict=True, reason=FN_F_FINAL)
+@pytest.mark.parametrize('name', UNANSWERED)
+def test_finding_fn_f_a_close_asked_with_a_trailing_stop_is_not_refused_for_good_where_a_read_is_unanswered(name):
+    with Scene(ENVIRONMENTS[name], STARTS['long-100']) as scene:
+        step = scene.run(SYMBOLS['approve.close-mkt.trail'])
+        assert step.said() == [], step.describe()
+
+
+# ---------------------------------------------------------------------------
+# The catalogue is one table, and says what is in it
+# ---------------------------------------------------------------------------
+
+def test_the_symbols_of_the_catalogue_by_class_and_tier():
+    by_class = Counter(symbol.cls for symbol in SYMBOLS.values())
+    assert set(by_class) == set(catalogue.CLASSES)
+    assert dict(by_class) == {
+        'direct': 17, 'expressive': 16, 'expressive-legs': 10, 'expressive-owner': 2, 'expressive-overnight': 2,
+        'expressive-key': 2, 'direct-owner': 1, 'direct-overnight': 1, 'direct-key': 2, 'closing-with-legs': 2,
+        'flip-with-stop': 2, 'standalone': 8, 'resize': 4, 'cancel': 3, 'retry': 1, 'malformed': 19,
+        'contract-shape': 16, 'second-instrument': 4}
+    assert (len(SYMBOLS), len(catalogue.symbols(1)), len(catalogue.symbols(2))) == (112, 30, 112)
+    assert all(symbol.party == 'caller' for symbol in SYMBOLS.values())
+    assert catalogue.symbols(1) == [symbol for symbol in catalogue.symbols(2) if symbol.tier == 1]
+    assert list(SYMBOLS) == [symbol.name for symbol in catalogue.symbols(2)]            # one order, everywhere
+    # Every class of caller action is run somewhere in tier 1 but three: an order by a strategy on either path
+    # (it differs from the operator's only beside somebody's working orders) and the retry (it needs a request
+    # before it). Four are run in the one world they are about, and nowhere else in tier 1.
+    everywhere = {symbol.cls for symbol in catalogue.symbols(1)}
+    somewhere = {symbol.cls for name in SINGLE for symbol in catalogue.symbols(1, environment=ENVIRONMENTS[name])}
+    assert set(catalogue.CLASSES) - somewhere == {'direct-owner', 'expressive-owner', 'retry'}
+    assert somewhere - everywhere == {'direct-overnight', 'direct-key', 'expressive-overnight', 'expressive-key'}
+    # A name is an identity: no symbol is declared twice, in no class but one of the table's.
+    with pytest.raises(ValueError, match="two symbols are called 'cancel-all'"):
+        catalogue._caller('cancel-all', 'cancel', 1, lambda scene: None)
+    with pytest.raises(ValueError, match='is not a class of caller action'):
+        catalogue._caller('a-new-symbol', 'no-such-class', 1, lambda scene: None)
+    with pytest.raises(ValueError, match='tier 1 or in tier 2'):
+        catalogue._caller('a-new-symbol', 'cancel', 3, lambda scene: None)
+    assert 'a-new-symbol' not in SYMBOLS
+
+
+def test_the_grid_of_the_design_is_complete_on_both_paths():
+    """BUY or SELL x {40, 100, 150} x {MKT, LMT resting, LMT at 1.00 for a SELL}, through the
+    direct entry point and through the approve path: fifteen each, and each side, each order
+    type and each quantity is in tier 1 on each path."""
+    one_share = {'simple': ['simple.sell-1-mkt', 'simple.buy-1-mkt'], 'approve': ['approve.sell-1-mkt']}
+    for path in ('simple', 'approve'):
+        grid = [name for name in SYMBOLS if name.startswith(path + '.') and name.count('.') == 1]
+        expected = [f'{path}.{side}-{quantity}-{kind}' for side, kind in (
+            ('buy', 'mkt'), ('sell', 'mkt'), ('buy', 'lmt'), ('sell', 'lmt'), ('sell', 'lmt-1'))
+            for quantity in catalogue.QUANTITIES]
+        assert grid == expected + one_share[path]                       # ... and the fourth quantity: one share
+        first = [name for name in grid if SYMBOLS[name].tier == 1]
+        for part in ('buy', 'sell', 'mkt', 'lmt', '-40-', '-100-', '-150-', '-lmt-1'):
+            assert any(part in name for name in first), (path, part)
+    # The limit far below the market is in tier 1 on both paths (one path values a short at it, the other
+    # must not), and so is the one-share order (what a price that is no price is multiplied by).
+    assert {SYMBOLS[name].tier for name in ('simple.sell-100-lmt-1', 'approve.sell-100-lmt-1',
+                                            'simple.sell-1-mkt')} == {1}
+    with Scene(ENVIRONMENTS['nominal'], STARTS['flat']) as scene:
+        resting = scene.run(SYMBOLS['simple.sell-40-lmt']).action
+        far = scene.run(SYMBOLS['approve.sell-40-lmt-1']).action
+        assert (resting.limit, far.limit, catalogue.FAR_BELOW) == (11.0, 1.0, 1.0)
+        assert (catalogue.resting(X, 'BUY'), catalogue.resting(Y, 'BUY'), catalogue.resting(Y, 'SELL')) == (
+            9.0, 18.0, 22.0)
+        scene.clear()
+
+
+def test_every_opening_policy_the_specification_knows_has_its_world():
+    """One flag at a time: each single-flag environment states exactly one field of the
+    specification's ``Env``, every value of every opening-policy field other than the nominal
+    one is stated by exactly one environment, and the fields that are not opening policies are
+    stated by none."""
+    stated = [dict(ENVIRONMENTS[name].states) for name in SINGLE]
+    assert all(len(states) <= 1 for states in stated) and stated.count({}) == 2      # nominal, and the extended session
+    assert sorted(tuple(states.items())[0] for states in stated if states) == sorted([
+        ('gate_present', False), ('daily_loss_breached', True), ('pnl_readable', False), ('netliq_readable', False),
+        ('margin_preview', 'refused'), ('margin_preview', 'silent'), ('filter_denies', True),
+        ('restore_marker', True), ('positions_answered', False), ('open_orders_answered', False),
+        ('quote', 'silent'), ('quote', 'minus-one'), ('quote', 'unset'), ('approval_required', True),
+        ('above_approver_tier', True), ('overnight', True)])
+    fields = {field.name for field in dataclasses.fields(S.Env)}
+    covered = {name for states in stated for name in states}
+    # Not in the product, and why: the concentration cap is the boundary family's (it needs orders either side
+    # of it); a cancel that is not confirmed is the broker's disposition; a storage fault is injected by the
+    # component that injects faults; the prices are read off the broker.
+    assert fields - covered == {'concentration_cap', 'cancels_confirm', 'storage_fault', 'prices'}
+    for name in SINGLE:
+        environment = ENVIRONMENTS[name]
+        assert environment.how and environment.tier == 1 and environment.flags == len(environment.states)
+        assert bool(environment.refuses) == (not S.Env(**dict(environment.states)).nominal)
+    with pytest.raises(ValueError, match='names the plain open it refuses'):
+        catalogue._environment('stated-and-nothing-named', {'gate_present': False})
+    with pytest.raises(ValueError, match='names the plain open it refuses'):
+        catalogue._environment('named-and-nothing-stated', {}, refuses=catalogue.PLAIN_OPEN)
+    with pytest.raises(ValueError, match='is not a tier-1 symbol'):
+        catalogue._environment('names-a-symbol-of-tier-2', {'gate_present': False}, refuses='retry')
+    with pytest.raises(TypeError):
+        catalogue._environment('states-what-the-specification-does-not-know', {'no_such_flag': True})
+    with pytest.raises(ValueError, match="two environments are called 'nominal'"):
+        catalogue._environment('nominal', {})
+    assert not {'stated-and-nothing-named', 'named-and-nothing-stated', 'names-a-symbol-of-tier-2',
+                'states-what-the-specification-does-not-know'} & set(ENVIRONMENTS)
+
+
+def test_the_worlds_with_two_and_three_things_wrong_are_made_of_the_ones_with_one():
+    assert SEVERAL == [
+        'no-gate+quote-silent', 'daily-loss+margin-refused', 'pnl-unreadable+netliq-unreadable',
+        'margin-silent+quote-minus-one', 'filter-denies+restore-marker', 'approval-required+overnight',
+        'approver-tier+quote-unset', 'positions-unanswered+open-orders-unanswered',
+        'no-gate+approval-required+restore-marker', 'daily-loss+filter-denies+overnight']
+    for name in SEVERAL:
+        several, parts = ENVIRONMENTS[name], [ENVIRONMENTS[part] for part in name.split('+')]
+        assert several.tier == 2 and several.flags == len(parts) in (2, 3)
+        assert dict(several.states) == {key: value for part in parts for key, value in part.states}
+        assert dict(several.boot) == {key: value for part in parts for key, value in part.boot}
+        assert several.realise == tuple(step for part in parts for step in part.realise)
+        assert several.refuses == catalogue.PLAIN_OPEN
+    # Every flag is in at least one of them; and none is in tier 1.
+    assert {part for name in SEVERAL for part in name.split('+')} == set(REFUSING)
+    assert not set(SEVERAL) & {environment.name for environment in catalogue.environments(1)}
+    assert [environment.name for environment in catalogue.environments(2, flags=1)] == SINGLE
+    with pytest.raises(ValueError, match="'margin_preview'\\] is stated two ways"):
+        catalogue.together('margin-refused', 'margin-silent')
+    with pytest.raises(ValueError, match='two or more worlds with one thing wrong each'):
+        catalogue.together('no-gate')
+    with pytest.raises(ValueError, match='two or more worlds with one thing wrong each'):
+        catalogue.together('nominal', 'no-gate')
+    with pytest.raises(ValueError, match='two environments are called'):
+        catalogue.together('no-gate', 'quote-silent')
+
+
+def test_the_starts_of_the_catalogue():
+    assert [(start.name, start.holds, start.tier) for start in catalogue.starts(2)] == [
+        ('flat', (), 1), ('long-100', (('x', 100),), 1), ('short-100', (('x', -100),), 1),
+        ('long-37', (('x', 37),), 1), ('flat+y', (('y', 50),), 2), ('long-100+y', (('x', 100), ('y', 50)), 2),
+        ('short-100+y', (('x', -100), ('y', 50)), 2), ('long-37+y', (('x', 37), ('y', 50)), 2)]
+    assert [start.name for start in catalogue.starts(1)] == ['flat', 'long-100', 'short-100', 'long-37']
+    assert STARTS['long-37+y'].positions() == {X: 37, Y: 50}
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-37+y']) as scene:
+        assert (scene.position(X), scene.position(Y)) == (37.0, 50.0)
+        assert scene.judge.steps[0].after.truth == {X.conid: 37.0, Y.conid: 50.0}
+
+
+def test_a_contract_is_handed_over_in_the_shapes_a_broker_record_comes_in():
+    shapes = {name: catalogue.contract(X, name) for name in catalogue.CONTRACT_SHAPES}
+    assert {name: (contract.exchange, contract.primaryExchange) for name, contract in shapes.items()} == {
+        'routed': ('SMART', 'NYSE'), 'as-held': ('NYSE', ''), 'home-listing': ('NYSE', 'NYSE'),
+        'blank-exchange': ('', 'NYSE'), 'no-route': ('', '')}
+    assert all((contract.conId, contract.symbol, contract.secType, contract.currency)
+               == (X.conid, X.symbol, 'STK', 'USD') for contract in shapes.values())
+    assert catalogue.contract(Y).conId == Y.conid and catalogue.contract().conId == X.conid
+    # Whatever the shape, the order goes out through SMART with the exact conId (the specification's I4).
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        for shape in ('as-held', 'home-listing', 'blank-exchange', 'no-route'):
+            step = scene.run(SYMBOLS[f'simple.sell-40-mkt.{shape}'])
+            assert step.verdicts == () and step.report.ok, step.describe()
+            assert [(wire.exchange, wire.conid) for wire in orders_of(step)] == [('SMART', X.conid)]
+            scene.clear()
+
+
+def test_the_symbols_that_need_a_history_are_run_where_there_is_one():
+    """A cancel needs a working order and a retry a request before it: neither is a cell of
+    the product (there is no history at a start), so each is run here, where there is one."""
+    oldest, newest, retry = SYMBOLS['cancel.oldest'], SYMBOLS['cancel.newest'], SYMBOLS['retry']
+    assert [symbol.name for symbol in catalogue.symbols(2) if symbol.cls in ('cancel', 'retry')] == [
+        'cancel.oldest', 'cancel.newest', 'cancel-all', 'retry']
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        assert [scene.run(symbol) for symbol in (oldest, newest, retry)] == [None, None, None]
+        first = scene.run(SYMBOLS['simple.sell-40-lmt'])
+        second = scene.run(SYMBOLS['approve.buy-100-lmt'])
+        (exit_id,), (entry_id,) = ([wire.order_id for wire in orders_of(step)] for step in (first, second))
+
+        again = scene.run(retry)                                # the entry, asked again under its intent
+        assert again.action == second.action and again.action.intent == 'm2'
+        assert orders_of(again) == [] and again.verdicts == () and not again.report.ok
+
+        cancelled = scene.run(newest)
+        assert (cancelled.action.kind, cancelled.action.order_id) == ('cancel', entry_id)
+        assert cancelled.report.ok and cancelled.verdicts == () and cancelled.evidence.cancels == (entry_id,)
+        assert scene.run(retry) is None                         # a cancel has no intent to ask again under
+        cancelled = scene.run(oldest)
+        assert cancelled.action.order_id == exit_id and cancelled.evidence.cancels == (exit_id,)
+        assert scene.run(oldest) is None and scene.world.gateway.live_orders() == []
+
+        third = scene.run(SYMBOLS['simple.sell-40-lmt'])
+        (working,) = [wire.order_id for wire in orders_of(third)]
+        everything = scene.run(SYMBOLS['cancel-all'])
+        assert everything.report.ok and everything.verdicts == () and scene.world.gateway.live_orders() == []
+        # (Production asks the broker to cancel every order its book has ever held, the two that had ended
+        # included; the specification asks only that the working one was reached.)
+        assert everything.evidence.cancels == (exit_id, entry_id, working)
+        assert everything.after.order(working).cancel_requested and everything.after.order(working).done
+        assert scene.judge.verdicts == []
+
+
+def test_a_scene_is_at_its_start_again_when_the_broker_has_ended_what_was_working():
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        assert scene.clear() is None and scene.last is None     # nothing working: nothing happened
+        placed = scene.run(SYMBOLS['approve.buy-100-mkt.bracket'])
+        assert len(orders_of(placed)) == 3 and scene.last.action == placed.action
+        ended = scene.clear()
+        assert (ended.kind, ended.verdicts, ended.evidence.cancels) == ('event', (), ())    # nobody's cancel
+        assert all(order.done for order in ended.after.orders) and scene.position() == 100.0
+        assert scene.last is None and scene.run(SYMBOLS['retry']) is None and scene.clear() is None
+        assert scene.env == scene.judge.env() and scene.environment.name == 'nominal'
+
+
+def test_the_injected_quote_is_declared_and_comes_out_with_the_world():
+    """The unset quote is the one thing a scene replaces beyond what a world and its judge
+    replace. It is declared, as everything replaced is, installed through the world's own
+    Runtime, and put back when the scene ends."""
+    snapshot, tickers = IBAIORx.get_snapshot, IB.tickers
+    declared = {(each.owner, each.name) for each in catalogue.INJECTED}
+    assert declared == {('trader.listeners.ibreactive.IBAIORx', 'get_snapshot'), ('ib_async.ib.IB', 'tickers')}
+    assert all(each.design == 'row 11' and each.hides for each in catalogue.INJECTED)
+    with Scene(ENVIRONMENTS['quote-unset'], STARTS['flat']) as scene:
+        replaced = set(scene.world.runtime.replaced)
+        assert IBAIORx.get_snapshot is not snapshot and IB.tickers is not tickers
+        cached = [ticker for ticker in scene.world.ib.tickers() if ticker.contract.conId == X.conid]
+        assert [(ticker.bid, ticker.last) for ticker in cached] == [(sys.float_info.max, sys.float_info.max)]
+    assert IBAIORx.get_snapshot is snapshot and IB.tickers is tickers
+    with Scene(ENVIRONMENTS['nominal'], STARTS['flat']) as scene:
+        usual = set(scene.world.runtime.replaced)
+        assert scene.world.ib.tickers() == []
+    assert replaced - usual == declared and usual <= replaced
+    assert {(each.owner, each.name) for each in REPLACED + observe.TAPS} <= usual
+
+
+def test_a_tier_and_a_shard_are_asked_for_by_name_and_a_mistyped_one_is_refused(monkeypatch):
+    monkeypatch.delenv('MMR_EXEC_MODEL_TIER', raising=False)
+    monkeypatch.delenv('MMR_EXEC_MODEL_SHARD', raising=False)
+    assert (catalogue.tier(), catalogue.events(), catalogue.events(1), catalogue.events(2)) == (
+        1, 'memory', 'memory', 'duckdb')
+    assert catalogue.shard('abcdefg') == list('abcdefg')
+    for asked, expected in (('1', 1), (' 2 ', 2), ('3', 3)):
+        monkeypatch.setenv('MMR_EXEC_MODEL_TIER', asked)
+        assert catalogue.tier() == expected and catalogue.events() == ('memory' if expected == 1 else 'duckdb')
+    for asked in ('0', '4', 'two', '', '2.0'):
+        monkeypatch.setenv('MMR_EXEC_MODEL_TIER', asked)
+        with pytest.raises(ValueError, match='MMR_EXEC_MODEL_TIER is 1, 2 or 3'):
+            catalogue.tier()
+    # The shards of one n between them hold every item once, in order.
+    for of in (1, 2, 3, 4, 7, 9):
+        parts = []
+        for which in range(1, of + 1):
+            monkeypatch.setenv('MMR_EXEC_MODEL_SHARD', f'{which}/{of}')
+            parts.append(catalogue.shard('abcdefg'))
+        assert sorted(itertools.chain(*parts)) == list('abcdefg') and parts[0][0] == 'a'
+    for asked in ('0/4', '5/4', '1', '1/0', 'a/b', '1/4/2', '-1/4'):
+        monkeypatch.setenv('MMR_EXEC_MODEL_SHARD', asked)
+        with pytest.raises(ValueError, match='MMR_EXEC_MODEL_SHARD is i/n'):
+            catalogue.shard('abcdefg')
+
+
+def test_the_catalogue_performs_through_the_service_and_decides_nothing():
+    """The catalogue asks through ``World.request`` (production's RPC dispatch and codec) and
+    judges through ``Scene.act`` -> ``Judge.act``. It reads no verdict and no report: what
+    comes of a request is the specification's to say."""
+    source = Path(catalogue.__file__).read_text()
+    asked = ''.join(source.split())                             # (a call may be broken over two lines)
+    for request in ('place_order_simple', 'place_expressive_order', 'place_standalone_order', 'resize_position',
+                    'cancel_order', 'cancel_all'):
+        assert asked.count(f"scene.world.request('{request}'") == 1, request
+    assert asked.count('world.request(') == 6                   # and there is no other request
+    assert '.verdicts' not in source and '.report' not in source and '.unattributed' not in source
+    assert 'self.judge.act(asked.action, asked.perform, env=self.env, name=name)' in inspect.getsource(Scene.act)
+
+
+# ---------------------------------------------------------------------------
+# What a cell costs
+# ---------------------------------------------------------------------------
+
+# REAL seconds for one cell of the product, memory events, the boot of its world included:
+# the best of ten runs of the nominal world from a long of 100 (30 cells, 22 of which put
+# orders on the wire, 29 between them), recorded 2026-12-11 on the development machine (an
+# Apple M-series laptop, shared with other work at the time: a load average of 40, under
+# which the same scene took 21 to 32 ms a cell). Re-recording is a reviewed act.
+#
+# What the whole tier-1 product cost there, the same day, at load averages of 30 to 57:
+# 27 to 44 s of wall clock (the 27 at the 30), 20 to 23 s of CPU (every thread of the
+# process), and 27.6 s when each cell is taken from the fastest of four runs at the higher
+# loads. Most of it is the code under test: its journals' commits, the RPC codec, the round
+# trips to the simulated broker. The model's own Python is about a tenth of the profile.
+RECORDED_COST = 0.021
+REGRESSION = 5.0
+
+
+def test_what_a_cell_costs_is_recorded_and_a_fivefold_regression_fails():
+    best = float('inf')
+    for _attempt in range(6):
+        played = play(ENVIRONMENTS['nominal'], 1, 1, 'memory', starts=[STARTS['long-100']])
+        best = min(best, played.seconds / played.record.cells)
+        if best < REGRESSION * RECORDED_COST:
+            break
+    print(f'a cell of the product: {best * 1e3:.1f} ms (recorded {RECORDED_COST * 1e3:.1f} ms)')
+    assert played.record.cells == 30
+    assert best < REGRESSION * RECORDED_COST, (
+        f'a cell costs {best * 1e3:.1f} ms, {best / RECORDED_COST:.1f}x the recorded {RECORDED_COST * 1e3:.1f} ms')
+
+
+# ---------------------------------------------------------------------------
+# Tier 2: the real event table, the full product, and several things wrong at once
+# ---------------------------------------------------------------------------
+
+NEEDS_A_HISTORY = ('cancel.oldest', 'cancel.newest', 'retry')       # never a cell: there is none at a start
+
+if TIER >= 2:
+    @lru_cache(maxsize=None)
+    def full(name: str) -> Played:
+        """The full product of a world, played once per process on DuckDB, held to its record."""
+        return held_to(FULL[name], ENVIRONMENTS[name], 2, 2, 'duckdb')
+
+    def test_tier_2_runs_on_the_real_event_table_and_the_record_of_tier_1_is_the_same_there():
+        """The conformance of the in-memory event table, mechanically: every world of the
+        tier-1 product is held to the SAME pinned record here (``tier_1`` plays it on what
+        ``catalogue.events()`` says, and in this tier that is DuckDB)."""
+        assert catalogue.events() == 'duckdb'
+        with Scene(ENVIRONMENTS['nominal'], STARTS['flat'], events=catalogue.events()) as scene:
+            assert type(scene.world.trader.event_store).__name__ == 'EventStore'
+
+    def test_no_symbol_of_the_whole_catalogue_is_idle_or_vacuous_where_nothing_is_wrong():
+        """Every symbol applies at some start but the three that need a history (they are run
+        where there is one), and every one that applies puts an order on the wire somewhere
+        unless the catalogue says why it never does (or a pinned finding does). (The nominal
+        world, in every shard and before any other: two of the others are read against it.)"""
+        played = full('nominal')
+        applied, wired = played.applied(), played.wired()
+        assert sorted(symbol.name for symbol in catalogue.symbols(2) if symbol.name not in applied) == sorted(
+            NEEDS_A_HISTORY)
+        for symbol in catalogue.symbols(2):
+            if symbol.name not in NEEDS_A_HISTORY:
+                silent = bool(symbol.quiet) or symbol.name in SILENCED_BY_A_FINDING
+                assert (wired[symbol.name] == 0) == silent, (symbol.name, wired[symbol.name], symbol.quiet)
+        assert all(SYMBOLS[name].quiet for name in NEEDS_A_HISTORY)
+
+    @pytest.mark.parametrize('name', catalogue.shard(SINGLE))
+    def test_the_full_product_every_symbol_from_every_start(name):
+        """Every symbol of the catalogue, from every start (with and without inventory on the
+        second instrument), in a world with one thing wrong: held to its record. Where a read
+        is unanswered, what stands is the two findings and nothing else, said of each of the
+        828 cells from the nominal world's as in tier 1; and what those worlds do is what the
+        nominal one does but for the resizes, every one of which is deferred."""
+        played = full(name)
+        assert played.over == ()
+        assert tuple(kind for kind, _count in played.record.stand) == STANDING.get(name, ())
+        if name in UNANSWERED:
+            nominal = full('nominal')
+            stands = played.stands()
+            assert stands == said_from_the_nominal_world(played, nominal)
+            assert kinds_of(stands) == FULL[name].stand == (
+                ('I1a/unauthorised', 422), ('I2/entry-fills', 44), ('I2/now', 422), ('I3/final', 6))
+            differs = deferred_resizes(played, nominal)
+            assert Counter(symbol for _start, symbol in differs) == {
+                'resize.flat': 6, 'resize.half': 6, 'resize.same': 8, 'resize.half.as-held': 6,
+                'resize.half.home-listing': 6, 'resize.half.blank-exchange': 6, 'resize.half.no-route': 6}
+            assert FULL[name].orders == FULL['nominal'].orders - 36         # (a resize to the same sends nothing)
+
+    @pytest.mark.parametrize('name', catalogue.shard(SEVERAL))
+    def test_the_tier_1_symbols_where_two_and_three_things_are_wrong(name):
+        """The tier-1 product in a world with two or three things wrong at once: held to its
+        record. Verdicts stand in one of them, the one in which neither read is answered."""
+        played = held_to(TOGETHER[name], ENVIRONMENTS[name], 1, 1, 'duckdb')
+        assert played.over == ()
+        both = name == '+'.join(UNANSWERED)
+        assert tuple(kind for kind, _count in played.record.stand) == (STANDING[UNANSWERED[0]] if both else ())
+
+    @pytest.mark.parametrize('name', [
+        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=FN_V)) if name == '+'.join(UNANSWERED)
+        else name for name in catalogue.shard(SEVERAL)])
+    def test_a_world_with_several_things_wrong_refuses_a_plain_open_and_lets_a_plain_exit_out(name):
+        assert refusing(ENVIRONMENTS[name]) == []
+
+    def test_the_tier_2_records_are_of_every_world_and_of_every_symbol():
+        assert sorted(FULL) == sorted(SINGLE) and sorted(TOGETHER) == sorted(SEVERAL)
+        symbols, starts = len(catalogue.symbols(2)), len(catalogue.starts(2))
+        assert (symbols, starts) == (112, 8)
+        assert {(record.cells, record.idle) for record in FULL.values()} == {(828, 68)}
+        assert all(record.cells + record.idle == symbols * starts for record in FULL.values())
+        assert sum(record.cells for record in FULL.values()) == 18 * 828 == 14904
+        for name, record in TOGETHER.items():
+            run = catalogue.symbols(1, environment=ENVIRONMENTS[name])
+            assert record.cells + record.idle == len(run) * 4 and record.idle == 7, name
+        assert Counter(record.cells for record in TOGETHER.values()) == {113: 7, 125: 2, 129: 1}
+        assert sorted(name for name, record in FULL.items() if record.stand) == sorted(UNANSWERED)
+        assert [name for name, record in TOGETHER.items() if record.stand] == ['+'.join(UNANSWERED)]
+
+
+# ---------------------------------------------------------------------------
+# Recording
+# ---------------------------------------------------------------------------
+
+def _print_table(title: str, names, symbol_tier: int, start_tier: int, events: str) -> None:
+    print(f'{title} = {{')
+    total = 0.0
+    for name in names:
+        played = play(ENVIRONMENTS[name], symbol_tier, start_tier, events)
+        total += played.seconds
+        record = played.record
+        print(f'    {name!r}: Record({record.cells}, {record.idle}, {record.orders},\n'
+              f'        {record.answered!r},\n        {record.stand!r},\n        {record.digest!r}),')
+    print('}')
+    print(f'# {title}: {total:.1f}s', file=sys.stderr)
+
+
+if __name__ == '__main__':
+    asked = sys.argv[1:] or ['PINNED']
+    if 'PINNED' in asked:
+        _print_table('PINNED', SINGLE, 1, 1, 'memory')
+    if 'FULL' in asked:
+        _print_table('FULL', SINGLE, 2, 2, 'duckdb')
+    if 'TOGETHER' in asked:
+        _print_table('TOGETHER', SEVERAL, 1, 1, 'duckdb')

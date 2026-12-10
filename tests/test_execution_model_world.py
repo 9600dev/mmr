@@ -3625,3 +3625,101 @@ def test_the_cost_check_itself_fails_at_five_times_and_not_below():
         regressions({'boot and close, memory events': 0.01})
     assert _best(iter([0.9, 0.8, 0.1, 0.05]).__next__, budget=0.2) == 0.1          # stops at the first inside
     assert _best(iter([0.9, 0.8, 0.7]).__next__, budget=0.2, attempts=3) == 0.7    # or reports the best it saw
+
+
+# ---------------------------------------------------------------------------
+# The head start a flush gives the tracker's threads
+# ---------------------------------------------------------------------------
+
+def test_the_head_start_is_the_five_milliseconds_production_sleeps_and_looks_at_what_production_looks_at():
+    """``World.flush`` gives the tracker's threads a head start before it asks production's
+    flush: for as long as production's flush sleeps between two looks, looking at the two
+    things production's flush looks at. Both are read off production's own source, so a
+    change there fails here and not as a slower suite."""
+    source = inspect.getsource(OrderLifecycleTracker.flush)
+    assert 'time.sleep(.005)' in source and World.FLUSH_HEAD_START == 0.005
+    assert 'self._queue.unfinished_tasks == 0 and not self._pending_outbox()' in source
+    assert "'pending': self._queue.unfinished_tasks" in inspect.getsource(OrderLifecycleTracker)
+    looked = inspect.getsource(World._head_start)
+    assert "tracker.health['pending'] or tracker._pending_outbox()" in looked
+    assert 0 < World.FLUSH_LOOK < World.FLUSH_HEAD_START / 10
+
+
+def test_a_head_start_decides_nothing_and_production_s_flush_is_still_asked_once(world):
+    """Whatever the head start saw, production's flush is asked, once, with the world's
+    patience, and it alone says whether the tracker has drained. A head start that sees
+    work which never ends gives up after its five milliseconds of real time and hands over."""
+    tracker, driver = world.trader.order_tracker, threading.current_thread()
+    asked, looks = [], []
+
+    def recorded(timeout=5.0):
+        asked.append(timeout)
+        return OrderLifecycleTracker.flush(tracker, timeout)
+
+    def pending():
+        if threading.current_thread() is not driver:        # the tracker's own delivery thread asks this too
+            return OrderLifecycleTracker._pending_outbox(tracker)
+        looks.append(time.perf_counter())
+        return True
+    tracker.flush = recorded
+    try:
+        world.flush()                                       # nothing is pending: one look, and the flush
+        assert asked == [World.THREAD_PATIENCE]
+        # Work that never ends: the head start runs out, and production's flush is asked all the same.
+        tracker._pending_outbox = pending
+        try:
+            began = time.perf_counter()
+            with pytest.raises(TrackerStalled, match='after 0.02s'):
+                world.flush(0.02)
+            assert asked == [World.THREAD_PATIENCE, 0.02]
+            # Both waits were waited out, in real time: the head start's, then production's own.
+            assert time.perf_counter() - began >= World.FLUSH_HEAD_START + 0.02
+            assert len(looks) >= 2                          # the head start looked, and so did production's flush
+        finally:
+            del tracker._pending_outbox
+        world.flush()
+        assert asked == [World.THREAD_PATIENCE, 0.02, World.THREAD_PATIENCE]
+    finally:
+        del tracker.flush
+
+
+def test_a_flush_after_a_head_start_that_saw_the_work_end_does_not_sleep(world, monkeypatch):
+    """What the head start is for: when the tracker's threads finish inside it, production's
+    flush finds nothing pending at its first look and does not sleep its five milliseconds.
+    (The work is made to end on the third look, so that the head start is seen to wait.)"""
+    from trader.trading import order_lifecycle
+    tracker, driver, slept, looks = world.trader.order_tracker, threading.current_thread(), [], []
+
+    class Counting:
+        """``order_lifecycle``'s clock, with the sleeps of the driver thread counted."""
+        def __getattr__(self, name):
+            return getattr(time, name)
+
+        def sleep(self, seconds):
+            if threading.current_thread() is driver:
+                slept.append(seconds)
+            time.sleep(seconds)
+
+    def pending():
+        if threading.current_thread() is not driver:        # the tracker's own delivery thread asks this too
+            return OrderLifecycleTracker._pending_outbox(tracker)
+        looks.append(len(looks))
+        return len(looks) < 3
+    monkeypatch.setattr(order_lifecycle, 'time', Counting())
+    # (A head start long enough that a busy machine cannot make it run out between two looks.)
+    monkeypatch.setattr(World, 'FLUSH_HEAD_START', 30.0)
+    tracker._pending_outbox = pending
+    try:
+        world.flush()
+    finally:
+        del tracker._pending_outbox
+    assert looks == [0, 1, 2, 3] and slept == []            # three looks by the head start, one by production's flush
+    # Without a head start the same flush sleeps: production looks, finds work, and waits its five milliseconds.
+    monkeypatch.setattr(World, 'FLUSH_HEAD_START', 0.0)
+    del looks[:]
+    tracker._pending_outbox = pending
+    try:
+        world.flush()
+    finally:
+        del tracker._pending_outbox
+    assert slept == [.005] and looks == [0, 1, 2]           # one look by the head start, then production's two

@@ -52,6 +52,19 @@ which imports nothing of the code it judges and is never handed one of its objec
 
 Their tests are ``tests/test_execution_model_judge.py``.
 
+WHAT IS DONE TO A WORLD, defined once and by name:
+
+    catalogue.py   the ONE catalogue: the caller actions of the alphabet (each through the
+                   entry point a real caller uses), the environments (the nominal world and
+                   one thing wrong at a time, each realised with real inputs), the starting
+                   inventories, and a Scene that runs a symbol in a world and has it judged;
+                   and what the chokepoint table is made of
+
+Its tests are ``tests/test_execution_model_table.py`` (the single-step product: every
+caller action in every world from every start) and
+``tests/invariants/test_execution_chokepoint_table.py`` (every token that can be handed to
+the real placement chokepoint, against the rule restated in the specification).
+
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
 """

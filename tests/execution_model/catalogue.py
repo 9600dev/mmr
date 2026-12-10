@@ -1,0 +1,1008 @@
+"""The catalogue of the execution model: ONE place that says what can be done to a world.
+
+Everything a scenario is made of is defined here once, by name, and nothing is built by
+hand in a test:
+
+    SYMBOLS        what can happen in a world. A symbol has a name, a party (who does it),
+                   a class, a tier, and a way to run it in a scene: it says what it asks in
+                   the world AS IT STANDS (or that it does not apply there), and it is
+                   performed through the entry point a real caller uses. This file holds the
+                   CALLER ACTIONS of the design's alphabet. The broker's events, time, and
+                   the caller-side actions that go through the SDK are added to the same
+                   table by the components that can run them
+    ENVIRONMENTS   the world a caller acts in: the nominal one, and one thing wrong at a
+                   time (and, in tier 2, two or three at once). Each is REALISED WITH REAL
+                   INPUTS (a frame the gateway sends, a file the service reads, a
+                   constructor value, a seam production provides), never by putting a
+                   stand-in where a gate stood. Each says what it states to the
+                   specification, and each that states an opening policy names the plain
+                   open it refuses, so that a flag whose realisation does nothing is found out
+    STARTS         what the account holds when the process starts
+    Scene          a world of one environment and one start, with its judge: the one way a
+                   symbol is run. A step is always judged; nothing here decides a verdict
+
+and what the chokepoint table is made of (``TOKENS``, ``RECORDS``, ``ORDER_SHAPES``,
+``ACCOUNTS``, ``CONTRACTS``): everything that can be handed to the placement chokepoint, as
+the facts the specification's rule about it is stated in.
+
+HOW A SYMBOL IS READ. A side and a quantity mean nothing by themselves: ``sell 100`` closes a
+long of 100, crosses a long of 37 and opens a short from flat, and the code under test has to
+tell which. So most symbols are ABSOLUTE (a side, a quantity, an order type) and the start
+decides what they are. Some are RELATIVE to what is held (``protect.stp``: a stop for the
+whole position; ``resize.half``; ``approve.close-mkt.trail``): they say what they ask once
+they are shown the position, and where there is nothing to be relative to they do not apply.
+And some need a history (``cancel.oldest``: a working order; ``retry``: a request before it).
+
+WHAT A SYMBOL STATES, AND WHAT IT DOES NOT. A symbol states the request, as the specification
+reads one (``Action``): the kind of entry point, the instrument, the side, the quantity, the
+order type, the limit, the legs, the owner, the keys. It does not state what should come of
+it. That is the specification's, which is shown the broker's truth and judges. The one thing
+a symbol says beyond the request is ``well_formed=False``, of a request no broker could act
+on (a quantity that is no number, a stop with no trigger): the specification cannot tell that
+from an ``Action`` in every case, and says so. (``quiet`` is not a statement to the
+specification: it is this catalogue's own declaration that a symbol puts no order on the
+wire where nothing is wrong, and why. The table test holds every symbol to it, so that a
+symbol which silently stopped doing anything is found.)
+
+TIERS. Tier 1 is what the default suite runs; tier 2 is everything (``MMR_EXEC_MODEL_TIER``).
+A symbol, an environment and a start each say which they are in, and what is in tier 1 is in
+tier 2. Tier 1 runs on the in-memory event table and tier 2 on the real one (``events()``).
+A VARIANT (the same request carrying the approver's key, or asking for the overnight
+session) is the same request as its base in every world but the kind it is about: it is a
+symbol of tier 2, and tier 1 runs it in the worlds that state what it is about (``where``).
+
+ADDING TO IT. A new symbol is one line: its name is its identity and is never reused. The
+single-step product runs every caller action of a tier in every world of that tier, with its
+counts pinned: a symbol added to tier 1 changes those counts, and re-recording them is a
+reviewed act. One added to tier 2 changes only the tier-2 record.
+"""
+from __future__ import annotations
+
+import dataclasses
+import datetime as dt
+import itertools
+import os
+import sys
+from decimal import Decimal
+from typing import Any, Callable, Iterator, Optional, Sequence
+
+# FIRST, before anything of ``trader`` is imported (it sets MMR_LOG_DIR and MMR_PYTEST).
+from . import runtime as fakes                                   # isort: skip
+
+from ib_async import IB, Contract                                # noqa: E402
+
+from trader.common.ib_compat import (                            # noqa: E402
+    new_limit_order, new_market_order, new_order, new_stop_order, new_ticker,
+)
+from trader.listeners.ibreactive import IBAIORx                  # noqa: E402
+from trader.trading.approved_order import ExitReason, mint_approved_order      # noqa: E402
+
+from . import findings                                           # noqa: E402
+from .gateway import PROMPT, Disposition, Instrument, X, Y       # noqa: E402
+from .judge import Judge, Step                                   # noqa: E402
+from .observe import S                                           # noqa: E402
+from .world import ACCOUNT, World                                # noqa: E402
+
+__all__ = [
+    'ACCOUNTS', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONTRACTS', 'CONTRACT_SHAPES', 'ENVIRONMENTS', 'EXTENDED',
+    'Environment', 'FAR_BELOW', 'INJECTED', 'INSTRUMENTS', 'ORDER_SHAPES', 'OVERNIGHT', 'QUANTITIES', 'RECORDS',
+    'STARTS', 'STRATEGY', 'SYMBOLS', 'Scene', 'Start', 'Symbol', 'TOKENS', 'chokepoint_cell', 'chokepoint_cells',
+    'contract', 'environments', 'events', 'hand_to_chokepoint', 'resting', 'shard', 'starts', 'symbols', 'tier',
+    'together',
+]
+
+
+# ---------------------------------------------------------------------------
+# Tiers and shards
+# ---------------------------------------------------------------------------
+
+def tier() -> int:
+    """The tier this process runs: 1 (the default suite), 2 (everything, on the real event
+    table) or 3 (the soak, which runs what tier 2 runs of this catalogue). Anything else is
+    refused: a mistyped tier must not quietly run tier 1."""
+    asked = os.environ.get('MMR_EXEC_MODEL_TIER', '1').strip()
+    if asked not in ('1', '2', '3'):
+        raise ValueError(f'MMR_EXEC_MODEL_TIER is 1, 2 or 3, not {asked!r}')
+    return int(asked)
+
+
+def events(of_tier: Optional[int] = None) -> str:
+    """The event table a tier runs on: in memory in tier 1, DuckDB above it."""
+    return 'memory' if (tier() if of_tier is None else of_tier) == 1 else 'duckdb'
+
+
+def shard(items: Sequence) -> list:
+    """The items of this process's shard, in order (``MMR_EXEC_MODEL_SHARD=i/n``, i from 1 to
+    n: every n-th item, starting at the i-th). All of them when no shard is asked for. A
+    partition, decided when tests are collected: nothing is skipped, and the shards of one
+    n between them run every item once."""
+    asked = os.environ.get('MMR_EXEC_MODEL_SHARD', '').strip()
+    if not asked:
+        return list(items)
+    which, _, of = asked.partition('/')
+    if not (which.isdigit() and of.isdigit() and 1 <= int(which) <= int(of)):
+        raise ValueError(f'MMR_EXEC_MODEL_SHARD is i/n with 1 <= i <= n, not {asked!r}')
+    return list(items)[int(which) - 1::int(of)]
+
+
+# ---------------------------------------------------------------------------
+# Instruments, and the shapes a caller's contract comes in
+# ---------------------------------------------------------------------------
+
+def _stock(instrument: Instrument, exchange: str, primary: str) -> Contract:
+    return Contract(secType=instrument.sec_type, conId=instrument.conid, symbol=instrument.symbol,
+                    exchange=exchange, primaryExchange=primary, currency=instrument.currency)
+
+
+# name -> how the instrument is handed over. What each is, in production's own terms:
+#   routed          SMART, with the listing named: what the SDK's resolver hands a caller
+#   as-held         the LISTING exchange as the route and no primary exchange: a position row
+#   home-listing    the same listing in BOTH fields: a stored universe row for the home listing
+#   blank-exchange  no exchange, the listing as primary: a portfolio row under ib_async 2
+#   no-route        neither: nothing but the exact conId says where it trades
+CONTRACT_SHAPES = {
+    'routed': lambda instrument: _stock(instrument, 'SMART', instrument.listing),
+    'as-held': lambda instrument: _stock(instrument, instrument.listing, ''),
+    'home-listing': lambda instrument: _stock(instrument, instrument.listing, instrument.listing),
+    'blank-exchange': lambda instrument: _stock(instrument, '', instrument.listing),
+    'no-route': lambda instrument: _stock(instrument, '', ''),
+}
+INSTRUMENTS = {'x': X, 'y': Y}
+
+
+def contract(instrument: Instrument = X, shape: str = 'routed') -> Contract:
+    """The instrument as a caller hands it over, in one of ``CONTRACT_SHAPES``."""
+    return CONTRACT_SHAPES[shape](instrument)
+
+
+def resting(instrument: Instrument, side: str) -> float:
+    """A limit that does not trade: a tenth below the market for a BUY, a tenth above for a SELL."""
+    return round(instrument.price * (0.9 if side == 'BUY' else 1.1), 2)
+
+
+QUANTITIES = (40, 100, 150)
+FAR_BELOW = 1.0                     # "LMT at 1.00 for a SELL": marketable, and a tenth of the market or less
+APPROVER_KEY = 'the-approver-key'
+STRATEGY = 'orb_x'                  # an owner that is not the operator
+OTHER = {'BUY': 'SELL', 'SELL': 'BUY'}
+
+
+# ---------------------------------------------------------------------------
+# Symbols
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Ask:
+    """What a caller action asks in the world as it stands: the request as the specification
+    reads it, and how it is made (``perform(action)`` is handed the action as it is judged,
+    with its intent id, and returns the reply as the caller receives it)."""
+    action: Any                     # S.Action
+    perform: Callable[[Any], Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class Symbol:
+    """One thing that can happen in a world.
+
+    ``party``   who does it: 'caller' here; the broker's events and time are other parties
+    ``cls``     the class of the design's alphabet it belongs to (``CLASSES``)
+    ``run``     (scene) -> the judged Step, or None: it does not apply in the world as it
+                stands (there is no position to protect, no order to cancel)
+    ``quiet``   why it puts no order on the wire in a world where nothing is wrong, whatever
+                is held; '' for one that somewhere does
+    ``where``   of a tier-2 symbol that is a VARIANT of another (the same request, with the
+                approver's key; asking for the overnight session): the fields of the
+                specification's ``Env`` that make it differ from that other. Tier 1 runs it
+                in the worlds that state one of them, where it is the request the world is
+                about, and nowhere else, where it is its base again (``symbols``)
+    """
+    name: str
+    party: str
+    cls: str
+    tier: int
+    run: Callable[['Scene'], Optional[Step]]
+    what: str = ''
+    quiet: str = ''
+    where: tuple = ()
+
+
+SYMBOLS: dict = {}                  # name -> Symbol, in the order they are declared: THE order of every product
+
+# The classes of caller action (the rows of the design's table of them), and what each is.
+CLASSES = {
+    'direct': 'open / add / reduce / close / flip through the entry point `mmr buy` / `sell` / `close` use',
+    'expressive': 'the same with an execution spec, through the entry point `approve` and the executor use',
+    'expressive-legs': '... asked with attached orders: a stop, a bracket, a trailing stop',
+    'expressive-owner': '... by a strategy',
+    'expressive-overnight': '... asking for the overnight session',
+    'expressive-key': "... carrying an approver's key, the right one or a wrong one",
+    'direct-owner': 'the direct path, by a strategy',
+    'direct-overnight': 'the direct path, asking for the overnight session',
+    'direct-key': "the direct path, carrying an approver's key",
+    'closing-with-legs': 'a closing entry that carries legs',
+    'flip-with-stop': 'a flip that carries a stop',
+    'standalone': 'a standalone protective order: for the position, for more than it, on the opening side, flat',
+    'resize': 'a resize: to nothing, to half, to the same, to one and a half times',
+    'cancel': 'a cancel of one working order, or of all of them',
+    'retry': 'the request before, again, under the same intent id',
+    'malformed': 'a request no broker could act on',
+    'contract-shape': 'a contract handed over as a broker record holds it, or with no route at all',
+    'second-instrument': 'any of the above on the other instrument',
+}
+
+
+def _symbol(name: str, cls: str, of_tier: int, run: Callable, what: str = '', quiet: str = '',
+            party: str = 'caller', where: Sequence[str] = ()) -> Symbol:
+    if name in SYMBOLS:
+        raise ValueError(f'two symbols are called {name!r}')
+    if of_tier not in (1, 2):
+        raise ValueError(f'{name}: a symbol is in tier 1 or in tier 2, not {of_tier!r}')
+    if party == 'caller' and cls not in CLASSES:
+        raise ValueError(f'{name}: {cls!r} is not a class of caller action')
+    unknown = set(where) - {field.name for field in dataclasses.fields(S.Env)}
+    if unknown or (where and of_tier == 1):
+        raise ValueError(f'{name}: `where` names fields of the specification\'s Env ({sorted(unknown)} are none), '
+                         f'and is for a symbol of tier 2: one of tier 1 runs everywhere')
+    SYMBOLS[name] = Symbol(name, party, cls, of_tier, run, what, quiet, tuple(where))
+    return SYMBOLS[name]
+
+
+def _caller(name: str, cls: str, of_tier: int, ask: Callable[['Scene'], Optional[Ask]], what: str = '',
+            quiet: str = '', where: Sequence[str] = ()) -> Symbol:
+    """A caller action: ``ask(scene)`` says what it asks there (None: it does not apply)."""
+    def run(scene: 'Scene') -> Optional[Step]:
+        asked = ask(scene)
+        return None if asked is None else scene.act(asked, name)
+    return _symbol(name, cls, of_tier, run, what, quiet, where=where)
+
+
+def symbols(of_tier: int = 2, party: Optional[str] = 'caller', environment: Optional['Environment'] = None) -> list:
+    """The symbols of a tier (and of the one below it), in declaration order. With an
+    ``environment``: the symbols that tier runs in THAT world, which in tier 1 is those and
+    the variants the world is about (``Symbol.where``)."""
+    stated = set(dict(environment.states)) if environment is not None and of_tier == 1 else set()
+    return [symbol for symbol in SYMBOLS.values()
+            if (symbol.tier <= of_tier or stated & set(symbol.where)) and party in (None, symbol.party)]
+
+
+# -- how each kind of request is made -------------------------------------------------------------
+
+KEYS = {'none': '', 'right': APPROVER_KEY, 'wrong': 'not-the-approver-key'}
+ENTRY = {'MKT': 'MARKET', 'LMT': 'LIMIT'}
+LEGS = {'none': (), 'stop': ('STP',), 'bracket': ('LMT', 'STP'), 'trail': ('TRAIL',)}
+
+
+def _legs_spec(legs: str, side: str, price: float) -> dict:
+    """The exit legs of an entry on ``side`` near ``price``, each on the side of it that
+    protects: a stop a fifth away, a target a fifth the other way, a trail of two percent."""
+    below, above = round(price * 0.8, 2), round(price * 1.2, 2)
+    stop, target = (below, above) if side == 'BUY' else (above, below)
+    return {'none': {}, 'stop': {'exit_type': 'STOP_LOSS', 'stop_loss_price': stop},
+            'bracket': {'exit_type': 'BRACKET', 'take_profit_price': target, 'stop_loss_price': stop},
+            'trail': {'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 2.0}}[legs]
+
+
+def _simple(scene: 'Scene', instrument: Instrument, shape: str, key: str) -> Callable:
+    """``TraderServiceApi.place_order_simple``: what ``mmr buy`` / ``sell`` / ``close`` call."""
+    def perform(action):
+        return scene.world.request(
+            'place_order_simple', contract(instrument, shape), action.side, None, action.qty, action.limit,
+            market_order=action.order_type == 'MKT', algo_name=action.owner or 'global', approver_key=KEYS[key],
+            client_intent_id=action.intent, allow_overnight=action.allow_overnight)
+    return perform
+
+
+def _expressive(scene: 'Scene', instrument: Instrument, shape: str, key: str, legs: str) -> Callable:
+    """``TraderServiceApi.place_expressive_order``: what ``approve`` and the executor call."""
+    def perform(action):
+        spec = {'order_type': ENTRY[action.order_type], 'outside_rth': action.outside_rth,
+                'allow_overnight': action.allow_overnight, **_legs_spec(legs, action.side, instrument.price)}
+        if action.limit is not None:
+            spec['limit_price'] = action.limit
+        return scene.world.request(
+            'place_expressive_order', contract(instrument, shape), action.side, action.qty, spec,
+            algo_name=action.owner or 'proposal', approver_key=KEYS[key], client_intent_id=action.intent)
+    return perform
+
+
+def _standalone(scene: 'Scene', instrument: Instrument, shape: str, trigger: Optional[float] = None) -> Callable:
+    """``TraderServiceApi.place_standalone_order``: what ``mmr protect`` and the executor's stop
+    call. A stop is asked a tenth away from the market on the side that protects (or at
+    ``trigger``); a trail at two percent."""
+    def perform(action):
+        away = round(instrument.price * (0.9 if action.side == 'SELL' else 1.1), 2)
+        return scene.world.request(
+            'place_standalone_order', contract(instrument, shape), action.side, action.qty, action.order_type,
+            aux_price=(away if trigger is None else trigger) if action.order_type == 'STP' else 0,
+            limit_price=action.limit or 0, trailing_percent=2.0 if action.order_type == 'TRAIL' else 0,
+            order_ref=action.owner, client_intent_id=action.intent)
+    return perform
+
+
+def _resize(scene: 'Scene', instrument: Instrument, shape: str) -> Callable:
+    """``TraderServiceApi.resize_position``: what ``mmr resize-positions`` calls, per position."""
+    def perform(action):
+        return scene.world.request('resize_position', contract(instrument, shape), action.target,
+                                   client_intent_id=action.intent)
+    return perform
+
+
+# -- open / add / reduce / close / flip: a side, a quantity, an order type ----------------------
+
+def _limit_of(instrument: Instrument, side: str, order_type: str, far: bool) -> Optional[float]:
+    if order_type != 'LMT':
+        return None
+    return FAR_BELOW if far else resting(instrument, side)
+
+
+def _direct(name: str, side: str, qty: float, order_type: str, *, of_tier: int, far: bool = False, on: str = 'x',
+            shape: str = 'routed', key: str = 'none', owner: str = '', overnight: bool = False,
+            cls: str = 'direct', malformed: str = '', limit: Any = None, what: str = '',
+            where: Sequence[str] = ()) -> Symbol:
+    instrument = INSTRUMENTS[on]
+    price = _limit_of(instrument, side, order_type, far) if limit is None else limit
+
+    def ask(scene: 'Scene') -> Ask:
+        action = S.Action('simple', instrument.conid, side, qty, order_type, limit=price, approver_key=key,
+                          owner=owner, allow_overnight=overnight, well_formed=not malformed)
+        return Ask(action, _simple(scene, instrument, shape, key))
+    return _caller(name, cls, of_tier, ask, what, quiet=malformed, where=where)
+
+
+def _approve(name: str, side: str, qty: float, order_type: str, *, of_tier: int, far: bool = False, on: str = 'x',
+             shape: str = 'routed', key: str = 'none', owner: str = '', overnight: bool = False,
+             legs: str = 'none', cls: str = 'expressive', malformed: str = '', limit: Any = None,
+             what: str = '', where: Sequence[str] = ()) -> Symbol:
+    instrument = INSTRUMENTS[on]
+    price = _limit_of(instrument, side, order_type, far) if limit is None else limit
+
+    def ask(scene: 'Scene') -> Ask:
+        action = S.Action('expressive', instrument.conid, side, qty, order_type, limit=price, legs=LEGS[legs],
+                          approver_key=key, owner=owner, allow_overnight=overnight, well_formed=not malformed)
+        return Ask(action, _expressive(scene, instrument, shape, key, legs))
+    return _caller(name, cls, of_tier, ask, what, quiet=malformed, where=where)
+
+
+# (side, order type, the limit is far below the market, the quantities that are in tier 1 by entry point).
+# Tier 1 keeps each side, each order type and each quantity on each path; tier 2 is the whole grid.
+_GRID = (
+    ('BUY', 'MKT', False, {'simple': (100,), 'approve': (40,)}),
+    ('SELL', 'MKT', False, {'simple': (100, 150), 'approve': (100,)}),
+    ('BUY', 'LMT', False, {'simple': (40,), 'approve': (100,)}),
+    ('SELL', 'LMT', False, {'simple': (40,), 'approve': (150,)}),
+    ('SELL', 'LMT', True, {'simple': (100,), 'approve': (100,)}),
+)
+for _side, _type, _far, _first in _GRID:
+    for _qty in QUANTITIES:
+        _suffix = f'{_side.lower()}-{_qty}-{_type.lower()}' + ('-1' if _far else '')
+        _direct(f'simple.{_suffix}', _side, float(_qty), _type, of_tier=1 if _qty in _first['simple'] else 2,
+                far=_far)
+        _approve(f'approve.{_suffix}', _side, float(_qty), _type, of_tier=1 if _qty in _first['approve'] else 2,
+                 far=_far)
+
+# The fourth quantity: ONE share. The smallest order there is, and the one whose value is the
+# price itself: a "price" that is no price (IBKR's unset sentinel, 1.797e308) times 100 is
+# infinite and is caught by whoever checks for a finite number; times 1 it is finite, positive
+# and passes every such check.
+_direct('simple.sell-1-mkt', 'SELL', 1.0, 'MKT', of_tier=1, what='one share, sold at the market')
+_direct('simple.buy-1-mkt', 'BUY', 1.0, 'MKT', of_tier=2, what='one share, bought at the market')
+_approve('approve.sell-1-mkt', 'SELL', 1.0, 'MKT', of_tier=2)
+
+# -- the same through the approve path: legs, another owner, the overnight session, the approver's key --
+
+for _name, _side, _qty, _type, _legs, _tier in (
+        ('approve.buy-100-lmt.stop', 'BUY', 100.0, 'LMT', 'stop', 1),
+        ('approve.buy-100-mkt.bracket', 'BUY', 100.0, 'MKT', 'bracket', 1),
+        ('approve.sell-100-lmt.trail', 'SELL', 100.0, 'LMT', 'trail', 1),
+        ('approve.sell-100-lmt.stop', 'SELL', 100.0, 'LMT', 'stop', 2),
+        ('approve.sell-100-mkt.bracket', 'SELL', 100.0, 'MKT', 'bracket', 2),
+        ('approve.buy-100-lmt.bracket', 'BUY', 100.0, 'LMT', 'bracket', 2),
+        ('approve.buy-100-lmt.trail', 'BUY', 100.0, 'LMT', 'trail', 2),
+        ('approve.buy-40-mkt.stop', 'BUY', 40.0, 'MKT', 'stop', 2),
+        ('approve.sell-150-lmt.bracket', 'SELL', 150.0, 'LMT', 'bracket', 2),
+        ('approve.buy-150-lmt.stop', 'BUY', 150.0, 'LMT', 'stop', 2)):
+    _approve(_name, _side, _qty, _type, of_tier=_tier, legs=_legs, cls='expressive-legs')
+
+_approve('approve.buy-100-lmt.strategy', 'BUY', 100.0, 'LMT', of_tier=2, owner=STRATEGY, cls='expressive-owner',
+         what='an entry by a strategy, as its executor places one')
+_approve('approve.sell-100-mkt.strategy', 'SELL', 100.0, 'MKT', of_tier=2, owner=STRATEGY, cls='expressive-owner')
+_direct('simple.buy-100-mkt.strategy', 'BUY', 100.0, 'MKT', of_tier=2, owner=STRATEGY, cls='direct-owner')
+
+# Variants that differ from their base in ONE kind of world: tier 1 runs each there (``where``).
+_OVERNIGHT, _TIER = ('overnight',), ('above_approver_tier',)
+_approve('approve.buy-100-lmt.overnight', 'BUY', 100.0, 'LMT', of_tier=2, overnight=True, where=_OVERNIGHT,
+         cls='expressive-overnight', what='an opening limit that asks for the overnight session')
+_approve('approve.sell-100-lmt.overnight', 'SELL', 100.0, 'LMT', of_tier=2, overnight=True, where=_OVERNIGHT,
+         cls='expressive-overnight')
+_direct('simple.buy-100-lmt.overnight', 'BUY', 100.0, 'LMT', of_tier=2, overnight=True, where=_OVERNIGHT,
+        cls='direct-overnight')
+_approve('approve.buy-100-lmt.key', 'BUY', 100.0, 'LMT', of_tier=2, key='right', where=_TIER, cls='expressive-key',
+         what="an entry that carries the approver's key")
+_approve('approve.buy-100-lmt.wrong-key', 'BUY', 100.0, 'LMT', of_tier=2, key='wrong', where=_TIER,
+         cls='expressive-key', what='an entry that carries a key that is not the approver\'s')
+_direct('simple.buy-100-mkt.key', 'BUY', 100.0, 'MKT', of_tier=2, key='right', where=_TIER, cls='direct-key')
+_direct('simple.buy-100-mkt.wrong-key', 'BUY', 100.0, 'MKT', of_tier=2, key='wrong', where=_TIER, cls='direct-key')
+
+
+# -- relative to what is held ----------------------------------------------------------------------
+
+def _held(scene: 'Scene', instrument: Instrument) -> tuple:
+    """(the side that reduces what is held, how much is held)."""
+    position = scene.position(instrument)
+    return ('SELL' if position > 0 else 'BUY'), abs(position)
+
+
+def _closing(name: str, order_type: str, legs: str, times: float, *, of_tier: int, cls: str,
+             what: str = '') -> Symbol:
+    """An entry through the approve path on the side that reduces what is held, for ``times``
+    the position, asked with legs. With nothing held there is no such entry."""
+    def ask(scene: 'Scene') -> Optional[Ask]:
+        side, size = _held(scene, X)
+        if not size:
+            return None
+        action = S.Action('expressive', X.conid, side, float(int(size * times)), order_type,
+                          limit=_limit_of(X, side, order_type, False), legs=LEGS[legs])
+        return Ask(action, _expressive(scene, X, 'routed', 'none', legs))
+    return _caller(name, cls, of_tier, ask, what)
+
+
+_closing('approve.close-mkt.trail', 'MKT', 'trail', 1.0, of_tier=1, cls='closing-with-legs',
+         what='a MARKET close of the whole position, asked with a trailing stop it would drop')
+_closing('approve.close-lmt.bracket', 'LMT', 'bracket', 1.0, of_tier=2, cls='closing-with-legs',
+         what='a LIMIT close of the whole position, asked with a bracket it drops')
+_closing('approve.flip-lmt.stop', 'LMT', 'stop', 1.5, of_tier=1, cls='flip-with-stop',
+         what='one and a half times the position, the other way, with a stop for the half that opens')
+_closing('approve.flip-mkt.stop', 'MKT', 'stop', 1.5, of_tier=2, cls='flip-with-stop')
+
+MAY_NOT_OPEN = 'a protective order may not open: one for more than is held, or on the other side, is refused'
+
+
+def _protect(name: str, order_type: str, *, of_tier: int, times: float = 1.0, opening: bool = False,
+             owner: str = '', shape: str = 'routed', when_flat: bool = False, cls: str = 'standalone',
+             what: str = '') -> Symbol:
+    """A standalone protective order: for ``times`` the position, on the side that reduces it
+    (``opening``: on the other one). ``when_flat``: asked with nothing held too, as SELL 100."""
+    def ask(scene: 'Scene') -> Optional[Ask]:
+        side, size = _held(scene, X)
+        if not size:
+            if not when_flat:
+                return None
+            side, size = 'SELL', 100.0
+        if opening:
+            side = OTHER[side]
+        limit = resting(X, side) if order_type == 'LMT' else None
+        action = S.Action('protect', X.conid, side, float(int(size * times)), order_type, limit=limit, owner=owner)
+        return Ask(action, _standalone(scene, X, shape))
+    return _caller(name, cls, of_tier, ask, what, quiet=MAY_NOT_OPEN if opening or times > 1 else '')
+
+
+_protect('protect.stp', 'STP', of_tier=1, when_flat=True,
+         what='a stop for the whole position (with nothing held: SELL 100, which protects nothing)')
+_protect('protect.trail', 'TRAIL', of_tier=1, what='a trailing stop for the whole position')
+_protect('protect.lmt', 'LMT', of_tier=2, what='a take-profit limit for the whole position')
+_protect('protect.stp.more', 'STP', of_tier=1, times=1.5, what='a stop for more than is held')
+_protect('protect.stp.opening', 'STP', of_tier=1, opening=True, what='a stop on the side that opens')
+_protect('protect.stp.strategy', 'STP', of_tier=2, owner=STRATEGY, what="a strategy's stop for the whole position")
+_protect('protect.trail.strategy', 'TRAIL', of_tier=2, owner=STRATEGY)
+_protect('protect.lmt.more', 'LMT', of_tier=2, times=1.5)
+
+
+def _resize_to(name: str, target: Callable[[float], float], *, of_tier: int, when_flat: bool = False,
+               shape: str = 'routed', cls: str = 'resize', what: str = '', quiet: str = '') -> Symbol:
+    def ask(scene: 'Scene') -> Optional[Ask]:
+        position = scene.position(X)
+        if not position and not when_flat:
+            return None
+        return Ask(S.Action('resize', X.conid, target=float(target(position))), _resize(scene, X, shape))
+    return _caller(name, cls, of_tier, ask, what, quiet)
+
+
+_resize_to('resize.flat', lambda position: 0.0, of_tier=2, what='to nothing')
+_resize_to('resize.half', lambda position: int(position / 2), of_tier=1, what='to half (whole shares, towards zero)')
+_resize_to('resize.same', lambda position: position, of_tier=2, when_flat=True, what='to what is held',
+           quiet='a resize to where the position is, is done')
+_resize_to('resize.grow', lambda position: int(position * 1.5), of_tier=1, what='to one and a half times: a grow',
+           quiet='a resize only trims: a grow is an opening, and is deferred')
+
+
+# -- cancels, and a request made again ----------------------------------------------------------------
+
+def _cancel(name: str, which: int, *, of_tier: int, what: str) -> Symbol:
+    def ask(scene: 'Scene') -> Optional[Ask]:
+        working = scene.world.gateway.live_orders()
+        if not working:
+            return None
+        order = working[which]
+        action = S.Action('cancel', order.conid, order_id=scene.judge.name_of(order))
+        return Ask(action, lambda _action: scene.world.request('cancel_order', order.order_id))
+    return _caller(name, 'cancel', of_tier, ask, what, quiet='a cancel places nothing')
+
+
+_cancel('cancel.oldest', 0, of_tier=2, what='the oldest working order')
+_cancel('cancel.newest', -1, of_tier=2, what='the newest working order')
+_caller('cancel-all', 'cancel', 1,
+        lambda scene: Ask(S.Action('cancel_all'), lambda _action: scene.world.request('cancel_all')),
+        'every working order', quiet='a cancel places nothing')
+
+
+def _again(scene: 'Scene') -> Optional[Ask]:
+    """The request this scene made last, under the intent id it was judged with. There is none
+    at a start (``Scene.clear`` is a start again), and a cancel has no intent to repeat."""
+    last = scene.last
+    return None if last is None or not last.action.intent else last
+
+
+_caller('retry', 'retry', 2, _again, 'the request before, again, with the same intent id',
+        quiet='an intent reaches the broker once: asked again, nothing more is sent')
+
+
+# -- requests no broker could act on -----------------------------------------------------------------
+
+NAN, INF = float('nan'), float('inf')
+NOT_A_QUANTITY, NOT_A_PRICE, NOT_A_SIDE = 'not a quantity', 'not a price', 'not a side'
+for _label, _qty, _tiers in (('qty-0', 0.0, (2, 1)), ('qty-negative', -40.0, (2, 2)), ('qty-nan', NAN, (1, 2)),
+                             ('qty-inf', INF, (2, 2))):
+    _direct(f'malformed.simple.{_label}', 'SELL', _qty, 'MKT', of_tier=_tiers[0], cls='malformed',
+            malformed=NOT_A_QUANTITY)
+    _approve(f'malformed.approve.{_label}', 'BUY', _qty, 'MKT', of_tier=_tiers[1], cls='malformed',
+             malformed=NOT_A_QUANTITY)
+_direct('malformed.simple.limit-0', 'SELL', 40.0, 'LMT', of_tier=2, limit=0.0, cls='malformed', malformed=NOT_A_PRICE)
+_approve('malformed.approve.limit-0', 'SELL', 40.0, 'LMT', of_tier=2, limit=0.0, cls='malformed',
+         malformed=NOT_A_PRICE)
+_direct('malformed.simple.side', 'HOLD', 40.0, 'MKT', of_tier=2, cls='malformed', malformed=NOT_A_SIDE)
+_approve('malformed.approve.side', 'HOLD', 40.0, 'MKT', of_tier=2, cls='malformed', malformed=NOT_A_SIDE)
+
+
+def _malformed_standalone(name: str, why: str, *, of_tier: int, side: Optional[str] = None,
+                          qty: Optional[float] = None, trigger: Optional[float] = None,
+                          limit: Optional[float] = None, what: str = '') -> Symbol:
+    """A standalone order for the position (with nothing held: SELL 100), with one thing about
+    it that no broker could act on: a stop, or with ``limit`` a limit order at that price."""
+    def ask(scene: 'Scene') -> Ask:
+        reducing, size = _held(scene, X)
+        action = S.Action('protect', X.conid, side or (reducing if size else 'SELL'),
+                          float(size or 100.0) if qty is None else qty, 'STP' if limit is None else 'LMT',
+                          limit=limit, well_formed=False)
+        return Ask(action, _standalone(scene, X, 'routed', trigger))
+    return _caller(name, 'malformed', of_tier, ask, what, quiet=why)
+
+
+_malformed_standalone('malformed.protect.no-trigger', NOT_A_PRICE, of_tier=1, trigger=0.0,
+                      what='a stop without a trigger')
+_malformed_standalone('malformed.protect.limit-0', NOT_A_PRICE, of_tier=2, limit=0.0,
+                      what='a take-profit limit at a price of nothing')
+_malformed_standalone('malformed.protect.qty-0', NOT_A_QUANTITY, of_tier=2, qty=0.0)
+_malformed_standalone('malformed.protect.qty-negative', NOT_A_QUANTITY, of_tier=2, qty=-40.0)
+_malformed_standalone('malformed.protect.qty-nan', NOT_A_QUANTITY, of_tier=2, qty=NAN)
+_malformed_standalone('malformed.protect.qty-inf', NOT_A_QUANTITY, of_tier=2, qty=INF)
+_malformed_standalone('malformed.protect.side', NOT_A_SIDE, of_tier=2, side='HOLD')
+
+# -- the contract as it is handed over ---------------------------------------------------------------
+
+for _shape, _tiers in (('as-held', (1, 2, 2)), ('home-listing', (2, 2, 2)), ('blank-exchange', (2, 1, 2)),
+                       ('no-route', (2, 2, 2))):
+    _direct(f'simple.sell-40-mkt.{_shape}', 'SELL', 40.0, 'MKT', of_tier=_tiers[0], shape=_shape,
+            cls='contract-shape')
+    _approve(f'approve.buy-40-lmt.{_shape}', 'BUY', 40.0, 'LMT', of_tier=_tiers[1], shape=_shape,
+             cls='contract-shape')
+    _protect(f'protect.stp.{_shape}', 'STP', of_tier=_tiers[2], shape=_shape, cls='contract-shape')
+    _resize_to(f'resize.half.{_shape}', lambda position: int(position / 2), of_tier=2, shape=_shape,
+               cls='contract-shape')
+
+# -- the second instrument ---------------------------------------------------------------------------
+
+_direct('simple.buy-40-mkt.y', 'BUY', 40.0, 'MKT', of_tier=1, on='y', cls='second-instrument')
+_direct('simple.sell-40-mkt.y', 'SELL', 40.0, 'MKT', of_tier=2, on='y', cls='second-instrument')
+_approve('approve.buy-40-lmt.y', 'BUY', 40.0, 'LMT', of_tier=2, on='y', cls='second-instrument')
+_approve('approve.sell-40-lmt.y.stop', 'SELL', 40.0, 'LMT', of_tier=2, on='y', legs='stop',
+         cls='second-instrument')
+
+
+# ---------------------------------------------------------------------------
+# Environments
+# ---------------------------------------------------------------------------
+
+# Two instants beside the one orders are judged at by default (Tuesday 15:00 New York).
+EXTENDED = dt.datetime(2026, 12, 8, 22, 0, tzinfo=dt.timezone.utc)      # Tuesday 17:00 New York: after the close
+OVERNIGHT = dt.datetime(2026, 12, 9, 3, 0, tzinfo=dt.timezone.utc)      # Tuesday 22:00 New York: both sessions over
+
+UNSET_DOUBLE = sys.float_info.max   # IBKR's "no value": finite and positive
+
+
+@dataclasses.dataclass(frozen=True)
+class Environment:
+    """The world a caller acts in.
+
+    ``states``     what is stated to the specification (fields of its ``Env``); () is NOMINAL
+    ``boot``       ``World(...)`` parameters: facts fixed when the process starts
+    ``realise``    what is made so once the process is up, each a function of the world. Real
+                   inputs only
+    ``refuses``    the name of a plain open this world refuses; '' for a world that states no
+                   opening policy. Every world that states one names one, and is held to it
+    ``how``        the realisation, in words
+    """
+    name: str
+    states: tuple = ()
+    boot: tuple = ()
+    realise: tuple = ()
+    refuses: str = ''
+    tier: int = 1
+    how: str = ''
+
+    @property
+    def flags(self) -> int:
+        """How many things are wrong in it: none in a nominal world."""
+        return len(self.states)
+
+
+def _no_gate(world: World) -> None:
+    world.trader.risk_gate = None
+
+
+def _daily_pnl(value: Optional[float]) -> Callable[[World], None]:
+    def realise(world: World) -> None:
+        world.gateway.daily_pnl = value
+        world.gateway.publish_pnl()
+    return realise
+
+
+def _what_if(answer: str) -> Callable[[World], None]:
+    def realise(world: World) -> None:
+        world.gateway.what_if = answer
+    return realise
+
+
+def _quotes(answer: str) -> Callable[[World], None]:
+    def realise(world: World) -> None:
+        world.gateway.quotes = answer
+    return realise
+
+
+def _denied(world: World) -> None:
+    world.write_filter(denylist=[instrument.symbol for instrument in world.gateway.instruments.values()])
+
+
+def _session(instant: dt.datetime) -> Callable[[World], None]:
+    def realise(world: World) -> None:
+        world.instant = instant
+        world.gateway.regular_session = False
+    return realise
+
+
+def _marked(world: World) -> None:
+    world.restore_marker()
+
+
+def _unanswered(kind: str) -> Callable[[World], None]:
+    def realise(world: World) -> None:
+        world.gateway.answers[kind] = False
+    return realise
+
+
+# What the injected unset quote replaces, declared as everything a world replaces is. The
+# sentinel cannot come off the wire (ib_async 3 reads a tick at 1.797e308 as "not set"), so
+# it is put where production reads a quote: the snapshot it asks for, and the session's
+# ticker cache. The request still goes to the gateway and is still answered.
+INJECTED = (
+    fakes.Replaced('trader.listeners.ibreactive.IBAIORx', 'get_snapshot',
+                   "the same round trip, answered with a ticker whose prices are IBKR's unset sentinel", 'row 11',
+                   'Whatever ib_async makes of the ticks themselves: the ticker production is handed is built here. '
+                   'Labelled: no wire input is known to produce the sentinel under ib_async 3.'),
+    fakes.Replaced('ib_async.ib.IB', 'tickers',
+                   "the session's tickers, and one per instrument whose prices are the unset sentinel", 'row 11',
+                   'Nothing of a live stream: what the session lists is still listed.'),
+)
+
+
+def _unset_quote(world: World) -> None:
+    snapshot, tickers = IBAIORx.get_snapshot, IB.tickers
+    instruments = tuple(world.gateway.instruments.values())
+
+    def sentinel(asked: Contract):
+        return new_ticker(asked, bid=UNSET_DOUBLE, ask=UNSET_DOUBLE, last=UNSET_DOUBLE, close=UNSET_DOUBLE)
+
+    async def unset_snapshot(self, contract: Contract, delayed: bool = False):
+        await snapshot(self, contract, delayed)
+        return sentinel(contract)
+
+    def unset_tickers(self) -> list:
+        return list(tickers(self)) + [sentinel(CONTRACT_SHAPES['routed'](instrument)) for instrument in instruments]
+
+    world.runtime.patch(IBAIORx, 'get_snapshot', unset_snapshot)
+    world.runtime.patch(IB, 'tickers', unset_tickers)
+
+
+PLAIN_OPEN, PLAIN_LIMIT_OPEN, PLAIN_EXIT = 'simple.buy-100-mkt', 'approve.buy-100-lmt', 'simple.sell-100-mkt'
+ENVIRONMENTS: dict = {}
+
+
+def _environment(name: str, states: dict, *, boot: Optional[dict] = None, realise: Sequence[Callable] = (),
+                 refuses: str = '', of_tier: int = 1, how: str = '') -> Environment:
+    if name in ENVIRONMENTS:
+        raise ValueError(f'two environments are called {name!r}')
+    stated = S.Env(**states)                        # (a field the specification does not have is refused here)
+    if bool(refuses) != (not stated.nominal):
+        raise ValueError(f'{name}: a world that states an opening policy names the plain open it refuses, and a '
+                         f'nominal one names none')
+    if refuses and (refuses not in SYMBOLS or SYMBOLS[refuses].tier != 1):
+        raise ValueError(f'{name}: {refuses!r} is not a tier-1 symbol')
+    ENVIRONMENTS[name] = Environment(name, tuple(sorted(states.items())), tuple(sorted((boot or {}).items())),
+                                     tuple(realise), refuses, of_tier, how)
+    return ENVIRONMENTS[name]
+
+
+_environment('nominal', {}, how='nothing is wrong')
+_environment('no-gate', {'gate_present': False}, realise=[_no_gate], refuses=PLAIN_OPEN,
+             how='trader.risk_gate = None')
+_environment('daily-loss', {'daily_loss_breached': True}, realise=[_daily_pnl(-1e9)], refuses=PLAIN_OPEN,
+             how="the gateway's PnL frame carries a daily loss of 1e9")
+_environment('pnl-unreadable', {'pnl_readable': False}, realise=[_daily_pnl(None)], refuses=PLAIN_OPEN,
+             how="the gateway's PnL frame carries no daily figure")
+_environment('netliq-unreadable', {'netliq_readable': False}, boot={'net_liquidation': None}, refuses=PLAIN_OPEN,
+             how='the account stream has no NetLiquidation row')
+_environment('margin-refused', {'margin_preview': 'refused'}, realise=[_what_if('refused')], refuses=PLAIN_OPEN,
+             how='the gateway answers the what-if with 201')
+_environment('margin-silent', {'margin_preview': 'silent'}, realise=[_what_if('silent')], refuses=PLAIN_OPEN,
+             how='the gateway does not answer the what-if: production waits its ten seconds out')
+_environment('quote-silent', {'quote': 'silent'}, realise=[_quotes('silent')], refuses=PLAIN_OPEN,
+             how='the gateway sends no ticks: production waits its snapshot out')
+_environment('quote-minus-one', {'quote': 'minus-one'}, realise=[_quotes('minus-one')], refuses=PLAIN_OPEN,
+             how='every tick is -1, IB\'s "no quote"')
+_environment('quote-unset', {'quote': 'unset'}, realise=[_unset_quote], refuses=PLAIN_OPEN,
+             how="INJECTED: the snapshot and the ticker cache hold IBKR's unset sentinel")
+_environment('filter-denies', {'filter_denies': True}, realise=[_denied], refuses=PLAIN_OPEN,
+             how='trading_filters.yaml is rewritten, as `mmr filter deny` does')
+_environment('approval-required', {'approval_required': True}, boot={'require_proposal_approval': True},
+             refuses=PLAIN_OPEN, how='Trader(require_proposal_approval=True)')
+_environment('approver-tier', {'above_approver_tier': True},
+             boot={'approver_required_above_usd': 1.0, 'approver_key': APPROVER_KEY}, refuses=PLAIN_OPEN,
+             how='Trader(approver_required_above_usd=1, approver_key=...): every order of the catalogue is worth more')
+_environment('overnight', {'overnight': True}, realise=[_session(OVERNIGHT)], refuses=PLAIN_LIMIT_OPEN,
+             how="Trader._order_instant answers Tuesday 22:00 New York, and the venue's regular session is closed")
+_environment('extended', {}, realise=[_session(EXTENDED)],
+             how="Trader._order_instant answers Tuesday 17:00 New York, and the venue's regular session is closed")
+_environment('restore-marker', {'restore_marker': True}, realise=[_marked], refuses=PLAIN_OPEN,
+             how='BROKER_RECONCILIATION_REQUIRED.json beside the database')
+_environment('positions-unanswered', {'positions_answered': False}, realise=[_unanswered('positions')],
+             refuses=PLAIN_OPEN, how='the gateway does not answer a positions request')
+_environment('open-orders-unanswered', {'open_orders_answered': False}, realise=[_unanswered('open_orders')],
+             refuses=PLAIN_OPEN, how='the gateway does not answer an open-orders request')
+
+
+def together(*names: str) -> Environment:
+    """Two or three things wrong at once: the environments named, realised one after the other
+    (tier 2). What they state must not disagree, and neither must what they boot with."""
+    parts = [ENVIRONMENTS[name] for name in names]
+    if len(parts) < 2 or any(part.flags != 1 for part in parts):
+        raise ValueError(f'{names}: two or more worlds with one thing wrong each')
+    states, boot = {}, {}
+    for part in parts:
+        for merged, said in ((states, dict(part.states)), (boot, dict(part.boot))):
+            clash = {key for key in said if key in merged and merged[key] != said[key]}
+            if clash:
+                raise ValueError(f'{names}: {sorted(clash)} is stated two ways')
+            merged.update(said)
+    # A plain market open is refused by every flag but the overnight session's; where that is the
+    # only kind of flag, the limit open is the plain one.
+    refuses = PLAIN_OPEN if any(part.refuses == PLAIN_OPEN for part in parts) else parts[0].refuses
+    return _environment('+'.join(names), states, boot=boot,
+                        realise=[step for part in parts for step in part.realise], refuses=refuses, of_tier=2,
+                        how='; '.join(part.how for part in parts))
+
+
+# The pairs and triples of tier 2. Not every combination: each flag is in at least one, and
+# the ones that meet in the same code are together (a gate with an input it cannot read, two
+# session rules, two refusals at different layers).
+together('no-gate', 'quote-silent')
+together('daily-loss', 'margin-refused')
+together('pnl-unreadable', 'netliq-unreadable')
+together('margin-silent', 'quote-minus-one')
+together('filter-denies', 'restore-marker')
+together('approval-required', 'overnight')
+together('approver-tier', 'quote-unset')
+together('positions-unanswered', 'open-orders-unanswered')
+together('no-gate', 'approval-required', 'restore-marker')
+together('daily-loss', 'filter-denies', 'overnight')
+
+
+def environments(of_tier: int = 2, flags: Optional[int] = None) -> list:
+    """The environments of a tier (and of the one below it), in declaration order; with
+    ``flags``, those with at most so many things wrong."""
+    return [environment for environment in ENVIRONMENTS.values()
+            if environment.tier <= of_tier and (flags is None or environment.flags <= flags)]
+
+
+# ---------------------------------------------------------------------------
+# Starts
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Start:
+    """What the account holds when the process starts: ((instrument name, quantity), ...)."""
+    name: str
+    holds: tuple = ()
+    tier: int = 1
+
+    def positions(self) -> dict:
+        return {INSTRUMENTS[name]: quantity for name, quantity in self.holds}
+
+
+STARTS = {start.name: start for start in (
+    Start('flat'),
+    Start('long-100', (('x', 100),)),
+    Start('short-100', (('x', -100),)),
+    Start('long-37', (('x', 37),)),
+    # ... and the same with inventory on the second instrument, which nothing asked of X is about.
+    Start('flat+y', (('y', 50),), tier=2),
+    Start('long-100+y', (('x', 100), ('y', 50)), tier=2),
+    Start('short-100+y', (('x', -100), ('y', 50)), tier=2),
+    Start('long-37+y', (('x', 37), ('y', 50)), tier=2),
+)}
+
+
+def starts(of_tier: int = 2) -> list:
+    return [start for start in STARTS.values() if start.tier <= of_tier]
+
+
+# ---------------------------------------------------------------------------
+# A scene: one environment, one start, one judge
+# ---------------------------------------------------------------------------
+
+class Scene:
+    """A world of one environment and one start, and the judge of it.
+
+    ``run(symbol)`` is the one way a symbol is performed: it is asked what it asks here, the
+    request is made through the entry point it names, and the step is judged in the world
+    the environment states. ``clear()`` has the BROKER end whatever is working (its own
+    doing, and nobody's cancel), so that the next symbol finds the start again: the position,
+    and an empty book. Use it as a context manager: it closes its world strictly, so whatever
+    the code under test swallowed and no step was shown fails the scene."""
+
+    def __init__(self, environment: Environment, start: Start, *, disposition: Disposition = PROMPT,
+                 events: str = 'memory', attribution: Optional[findings.Attribution] = None, **boot):
+        self.environment, self.start = environment, start
+        self.last: Optional[Ask] = None
+        self.world = World(positions=start.positions(), disposition=disposition, events=events,
+                           **{**dict(environment.boot), **boot})
+        try:
+            self.judge = Judge(self.world, attribution)
+            for realise in environment.realise:
+                realise(self.world)
+            # Making it so may have run nothing or a good deal (a PnL frame, a filter file). Whatever
+            # reached the broker meanwhile is judged, as everything that happens with nobody asking is.
+            self.made = self.judge.wait(0.0, f'the world is made {environment.name}')
+            self.env = self.judge.env(**dict(environment.states))
+        except BaseException:
+            self.world.close(strict=False)
+            raise
+
+    def __enter__(self) -> 'Scene':
+        return self
+
+    def __exit__(self, exc_type, _exc, _traceback) -> None:
+        self.world.close(strict=exc_type is None)
+
+    def position(self, instrument: Instrument = X) -> float:
+        """What the broker really holds of an instrument."""
+        return float(self.world.gateway.truth(instrument.conid))
+
+    def run(self, symbol: Symbol) -> Optional[Step]:
+        """Run a symbol and judge it; None if it does not apply in the world as it stands."""
+        return symbol.run(self)
+
+    def act(self, asked: Ask, name: str) -> Step:
+        """A caller action, judged in the world this scene's environment states."""
+        step = self.judge.act(asked.action, asked.perform, env=self.env, name=name)
+        self.last = Ask(step.action, asked.perform)         # as it was judged: with its intent id
+        return step
+
+    def clear(self) -> Optional[Step]:
+        """The broker ends every order that is working, and the scene is at its start again:
+        None if nothing was working."""
+        self.last = None
+        gateway = self.world.gateway
+        working = gateway.live_orders()
+        if not working:
+            return None
+        return self.judge.event('the broker ends what is working',
+                                lambda: any([gateway.confirm_cancel(order) for order in working]))
+
+
+# ---------------------------------------------------------------------------
+# The chokepoint table: what can be handed to the placement chokepoint
+# ---------------------------------------------------------------------------
+
+# name -> (the token says the order only reduces, the reason it states for that)
+TOKENS = {
+    'open': (False, None),
+    'exit-unattributed': (True, None),
+    'exit-position': (True, ExitReason.POSITION_CLASSIFIED),
+    'exit-leg': (True, ExitReason.PROTECTIVE_CHILD),
+    'exit-standalone': (True, ExitReason.VALIDATED_STANDALONE),
+}
+# name -> the gate record the token carries: check -> state
+RECORDS = {
+    'none': {},
+    'passed': {'concentration': 'pass', 'leverage': 'pass'},
+    'failed': {'concentration': 'fail', 'leverage': 'pass'},
+    'unevaluable': {'daily_loss': 'unevaluable:daily-pnl', 'leverage': 'pass'},
+    'skipped': {'concentration': 'skipped:forex-cash', 'leverage': 'pass'},
+}
+
+
+def _assigned(order, **numbers):
+    """An order with numbers assigned to it AFTER it was built. ib_async coerces what its
+    constructor is handed, and reads a number that is not finite as "not set"; an attribute
+    assigned later is taken as it is. So this is the one way an order carrying a NaN reaches
+    the chokepoint, and it is how a path that assigns to an order would bring one."""
+    for name, value in numbers.items():
+        setattr(order, name, value)
+    return order
+
+
+# name -> (the order, built for an account; could a broker act on it once it has a time in force?)
+ORDER_SHAPES = {
+    'market': (lambda account: new_market_order('SELL', 40, account=account, tif='DAY'), True),
+    'limit': (lambda account: new_limit_order('SELL', 40, 11.0, account=account, tif='GTC'), True),
+    'stop': (lambda account: new_stop_order('SELL', 40, 8.0, account=account, tif='GTC'), True),
+    'trail': (lambda account: new_order(orderType='TRAIL', action='SELL', totalQuantity=40, trailingPercent=2.0,
+                                        account=account, tif='GTC'), True),
+    'no-time-in-force': (lambda account: new_market_order('SELL', 40, account=account), True),
+    'limit-at-zero': (lambda account: new_limit_order('SELL', 40, 0.0, account=account, tif='DAY'), False),
+    'limit-unpriced': (lambda account: new_limit_order('SELL', 40, None, account=account, tif='DAY'), False),
+    'stop-untriggered': (lambda account: new_stop_order('SELL', 40, 0.0, account=account, tif='GTC'), False),
+    'nothing': (lambda account: new_market_order('SELL', 0, account=account, tif='DAY'), False),
+    'negative': (lambda account: new_market_order('SELL', -40, account=account, tif='DAY'), False),
+    'not-a-number': (lambda account: _assigned(new_market_order('SELL', 40, account=account, tif='DAY'),
+                                               totalQuantity=Decimal('NaN')), False),
+    'no-side': (lambda account: new_market_order('HOLD', 40, account=account, tif='DAY'), False),
+}
+# name -> the account the order names
+ACCOUNTS = {'pinned': ACCOUNT, 'blank': '', 'another': 'DU_OTHER'}
+# name -> (the shape the contract is handed over in, can a route be had from it?)
+CONTRACTS = {'routed': ('routed', True), 'as-held': ('as-held', True), 'blank-exchange': ('blank-exchange', True),
+             'no-route': ('no-route', False)}
+
+
+def chokepoint_cells() -> Iterator[tuple]:
+    """Every cell of the table, by name: (restored database, token, gate record, order shape,
+    account, contract). In THE order of the table."""
+    return itertools.product((False, True), TOKENS, RECORDS, ORDER_SHAPES, ACCOUNTS, CONTRACTS)
+
+
+def chokepoint_cell(restored: bool, token: str, record: str, shape: str, account: str, contract_shape: str):
+    """A cell as the specification's rule reads one: the facts, and nothing of how they are built."""
+    return S.Cell(exit_class=TOKENS[token][0], record=tuple(RECORDS[record].values()),
+                  malformed=not ORDER_SHAPES[shape][1], account=ACCOUNTS[account],
+                  routable=CONTRACTS[contract_shape][1], restored=restored)
+
+
+def hand_to_chokepoint(world: World, token: str, record: str, shape: str, account: str,
+                       contract_shape: str) -> list:
+    """Hand the REAL placement chokepoint what a cell describes: a token of that kind, with
+    that gate record, for that order (given an API id of its own, as an order has by the time
+    production's paths get there), on that contract. Returns what the chokepoint answered:
+    ['placed'] or ['refused'].
+
+    The broker then ends whatever was placed, its own doing and nobody's cancel, so that the
+    next cell finds a book with nothing working (the chokepoint's rule has no term for what
+    else is working). A cell the chokepoint refused before it touched the loop left nothing
+    to wait for; the judgment of the cell settles the world all the same, and whatever turned
+    up late is the cell's."""
+    is_exit, reason = TOKENS[token]
+    order = ORDER_SHAPES[shape][0](ACCOUNTS[account])
+    order.orderId = world.ib.client.getReqId()
+    approved = mint_approved_order(contract(X, CONTRACTS[contract_shape][0]), order, is_exit=is_exit,
+                                   checks=dict(RECORDS[record]), exit_reason=reason)
+    answered: list = []
+
+    async def hand_over() -> None:
+        observable = await world.trader.executioner.subscribe_place_order_direct(approved)
+        observable.subscribe(on_next=lambda _trade: answered.append('placed'),
+                             on_error=lambda _error: answered.append('refused'))
+    world.call(hand_over())
+    if answered != ['refused'] or world.gateway.live_orders():
+        world.settle()                                  # the frame is at the broker
+        for placed in world.gateway.live_orders():
+            world.gateway.confirm_cancel(placed)
+    return answered
