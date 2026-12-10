@@ -1557,6 +1557,16 @@ class StrategyRuntime():
             bar_size = None
         # The mapping itself is pure and lives in signal_handoff: every field
         # the executor's gates read is decided there, and nowhere else.
+        #
+        # It takes the state as a VALUE, so ``strategy.state`` is read here,
+        # before the mapping reads the signal. The inline code this replaced
+        # read it later - after the strategy's name, the signal's action, the
+        # session conversion, the three numbers and the two arming flags. What
+        # is handed over is the same. What differs is which failure is reported
+        # when reading the state raises AND one of those does too: the state's,
+        # where it used to be the other's. ``Strategy.state`` is a plain
+        # attribute, assigned in ``Strategy.__init__`` and by this runtime, so
+        # for a strategy the runtime holds the read cannot raise.
         work = build_signal_work(signal, ctx, strategy.state, conId, last_bar,
                                  name=strategy.name, bar_size=bar_size)
         self.auto_executor.submit_signal(work)
