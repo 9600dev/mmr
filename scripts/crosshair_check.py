@@ -208,12 +208,18 @@ TARGETS = [
     "trader.trading.gate_decision.turnover_check",
     # WP-14. What this run covers is narrow, and worth knowing: the parameters
     # are unannotated and the body tests `action not in {'BUY', 'SELL'}`, a
-    # set, which CrossHair cannot solve a symbolic string through. It explores
-    # the refusals (and would report an undeclared exception type); it never
-    # reaches the ACCEPTING path. That path is covered exhaustively instead
+    # set, which CrossHair cannot solve a symbolic string through. Measured by
+    # running it on deliberately wrong contracts: it explores the REFUSALS and
+    # reports an exception type that is not declared (ValueError taken out of
+    # deal.raises: a counterexample within a second). It reaches neither the
+    # accepting path nor the unscoped one, and it does not evaluate deal.reason:
+    # a quantity clause no scope can satisfy, an unscoped-form clause turned
+    # upside down and a refusal clause that justifies the wrong scopes are all
+    # reported clean. Those are covered by tests instead
     # (tests/test_reservation_write_failure.py: a 47,520-point grid against an
-    # independent statement of the rule, and every clause of the contract
-    # against the wrong result it names).
+    # independent statement of the rule, every clause of the contract against
+    # the wrong result it names, the refusal clause in both directions, and the
+    # contracted function against its own body over 8,232 scopes).
     ("trader.data.server_order_journal._reservation_metadata", 10),
 ]
 
