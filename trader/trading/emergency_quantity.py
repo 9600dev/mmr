@@ -1,0 +1,194 @@
+"""How much an emergency reduction may sell - pure, so it can be verified.
+
+When the executor's own journal cannot carry an exit (a storage fault, a read
+that fails mid-close) the exit still goes out, through the trader's
+journal-independent reduce-only endpoint. Nothing durable can be consulted at
+that moment, so its size is worked out from what is in memory:
+
+1. ``emergency_inventory`` - what the holding owns RIGHT NOW: the last
+   published quantity, plus opening fills and minus reducing fills the broker
+   shows beyond the published checkpoints. It refuses - sizes nothing - when
+   any of that cannot be trusted: a reducing order whose ownership is unproven,
+   an order with no broker evidence yet, an ambiguous broker identity, an
+   unreadable fill, an opening fill the captured exit authority never covered,
+   or fills that may have taken the holding through flat.
+2. ``emergency_reduction_quantity`` - that inventory clamped to the live broker
+   position. More than the broker holds opens a short; more than is owned
+   sells shares held by hand in the same instrument.
+
+WHY THIS MODULE EXISTS
+    The arithmetic was sixty lines inside ``AutoExecutor._retry_emergency_exits``
+    (758 mutants, 133 surviving). Every test of the clamp had the broker flat
+    or absent, so a clamp applied only THEN - asking for 140 shares against 60
+    at the broker - passed all of them. The branch that lets an emergency exit
+    past a durable close the trader merely deferred was executed by no test.
+
+The two steps stay separate because the executor reads the broker position
+only after step 1 has not refused; nothing here does I/O.
+
+The contracts are ``deal.ensure`` / ``deal.raises`` only, on purpose:
+``deal.has()`` / ``deal.pure`` swap ``sys.stdout``, ``sys.stderr`` and
+``socket.socket`` process-wide for the duration of every call, and these
+functions run on the executor's worker thread beside the strategy runtime's
+event loop.
+"""
+
+import functools
+import math
+from typing import NamedTuple, Optional, Tuple
+
+import deal
+
+from trader.trading.order_math import reducible_quantity
+
+# Why nothing may be sized. The executor raises these as AutoExecutionError,
+# word for word what it always logged.
+UNPROVEN_REDUCTION = 'reducing order ownership requires reconciliation'
+UNRESOLVED_EXECUTION = 'unresolved broker execution; emergency exit remains pending'
+AMBIGUOUS_IDENTITY = 'ambiguous broker identity; ownership requires reconciliation'
+UNREADABLE_FILLS = 'unreadable emergency fill quantities'
+OUTSIDE_AUTHORITY = 'opening fill outside captured explicit exit authority'
+CROSSED_FLAT = 'ownership may have crossed flat; refresh its epoch before emergency reduction'
+REFUSALS = (UNPROVEN_REDUCTION, UNRESOLVED_EXECUTION, AMBIGUOUS_IDENTITY, UNREADABLE_FILLS,
+            OUTSIDE_AUTHORITY, CROSSED_FLAT)
+
+
+class IntentObservation(NamedTuple):
+    """What memory holds about ONE intent of the holding's (strategy, instrument).
+
+    ``opening``               an OPEN intent; every other kind reduces the holding.
+    ``unsubmitted_close``     a close request with no physical submission behind it.
+    ``ownership_proven``      (reducing) bound to an ownership epoch and not marked unresolved.
+    ``current_holding``       (reducing) that epoch is the holding being reduced.
+    ``terminal``              the intent's own status is final.
+    ``unsent_waiting_close``  a close that is WAITING with no proposal and no order ids:
+                              the trader deferred it, nothing of it is at the broker.
+    ``fills``                 the ``filled`` cell of every broker row matched to the intent,
+                              as reported (empty when no row matched).
+    ``ambiguous``             one of those rows carries an ambiguous broker identity.
+    ``checkpoint``            how much of the intent's fills the published quantity already includes.
+    ``covered``               (opening) the captured explicit exit authority accepts this opening.
+    ``entry``                 (opening) its entry bar, as canonical text.
+    """
+    opening: bool
+    unsubmitted_close: bool
+    ownership_proven: bool
+    current_holding: bool
+    terminal: bool
+    unsent_waiting_close: bool
+    fills: Tuple[float, ...]
+    ambiguous: bool
+    checkpoint: float
+    covered: bool
+    entry: Optional[str]
+
+
+class EmergencySizing(NamedTuple):
+    """``quantity`` is what the holding owns now; it is 0.0 whenever ``refusal``
+    says why nothing may be sized or ``superseded`` says the request is obsolete
+    (a later entry owns the holding period)."""
+    quantity: float
+    refusal: Optional[str]
+    superseded: bool
+
+
+@deal.raises(TypeError, ValueError, OverflowError)  # a `filled` cell that is not a number at all
+@deal.ensure(
+    lambda _: _.result.refusal is None or _.result.refusal in REFUSALS)
+@deal.ensure(
+    lambda _: bool((_.result.refusal is None and not _.result.superseded) or _.result.quantity == 0.0),
+    message='a refused or superseded request sizes nothing')
+@deal.ensure(
+    lambda _: not (_.result.refusal is not None and _.result.superseded),
+    message='a request is refused or superseded, never both')
+@deal.ensure(
+    # Published plus every opening fill beyond its checkpoint, added in the
+    # order the sizing adds them (so the comparison is exact in floating point).
+    lambda _: bool(
+        _.result.refusal is not None or _.result.superseded or math.isnan(_.result.quantity)
+        or _.result.quantity <= functools.reduce(
+            lambda bound, seen: (bound + max(0.0, sum([float(value) for value in seen.fills]) - seen.checkpoint)
+                                 if seen.opening and seen.fills else bound),
+            _.observations, _.owned_quantity)),
+    message='the holding never owns more than was published plus the opening fills seen since')
+@deal.ensure(
+    lambda _: bool(
+        _.result.refusal is not None or _.result.superseded
+        or all(seen.opening or seen.unsubmitted_close or seen.ownership_proven for seen in _.observations)),
+    message='nothing is sized while a reducing order\'s ownership is unproven')
+def emergency_inventory(
+    owned_quantity: float,
+    observations: Tuple[IntentObservation, ...],
+    scoped: bool,
+    expected_entry: Optional[str],
+) -> EmergencySizing:
+    """What the holding owns now, from the published quantity and unseen fills.
+
+    ``owned_quantity``  the last published attributed quantity.
+    ``observations``    one per intent of the (strategy, instrument), in journal order.
+    ``scoped``          the exit request captured an explicit authority (a strategy SELL).
+    ``expected_entry``  the entry bar the request is bound to (a timer), or None.
+
+    Each intent contributes the fills beyond its checkpoint: an opening adds
+    them, a reducing order of the CURRENT holding subtracts them. Reducing
+    orders of an older holding and close requests that were never submitted
+    contribute nothing.
+    """
+    quantity = owned_quantity
+    opening_delta = 0.0
+    reducing_delta = 0.0
+    for observation in observations:
+        if not observation.opening:
+            if observation.unsubmitted_close:
+                continue
+            if not observation.ownership_proven:
+                return EmergencySizing(0.0, UNPROVEN_REDUCTION, False)
+            if not observation.current_holding:
+                continue  # an old holding's receipt is not a current inventory delta
+        if not observation.fills and not observation.terminal:
+            if observation.unsent_waiting_close:
+                continue  # close claim exists, but no submission has begun
+            return EmergencySizing(0.0, UNRESOLVED_EXECUTION, False)
+        if not observation.fills:
+            continue
+        if observation.ambiguous:
+            return EmergencySizing(0.0, AMBIGUOUS_IDENTITY, False)
+        fills = [float(value) for value in observation.fills]
+        if not all(math.isfinite(value) and value >= 0 for value in fills):
+            return EmergencySizing(0.0, UNREADABLE_FILLS, False)
+        delta = max(0.0, sum(fills) - observation.checkpoint)
+        if delta > 0 and observation.opening and scoped and not observation.covered:
+            return EmergencySizing(0.0, OUTSIDE_AUTHORITY, False)
+        if (delta > 0 and observation.opening and not observation.covered and expected_entry is not None
+                and observation.entry is not None and observation.entry > expected_entry):
+            # Storage may still expose the old entry while a fresh broker
+            # receipt proves a later BUY now owns the holding period. Do not
+            # execute its old timer.
+            return EmergencySizing(0.0, None, True)
+        if observation.opening:
+            opening_delta += delta
+        else:
+            reducing_delta += delta
+        quantity += delta if observation.opening else -delta
+    if opening_delta > 0 and reducing_delta >= owned_quantity:
+        return EmergencySizing(0.0, CROSSED_FLAT, False)
+    return EmergencySizing(quantity, None, False)
+
+
+@deal.ensure(
+    lambda _: _.result >= 0.0,
+    message='an emergency reduction is never negative')
+@deal.ensure(
+    lambda _: bool(_.result == 0.0 or (math.isfinite(_.broker_quantity) and 0 < _.result <= _.broker_quantity)),
+    message='the emergency reduction would OVERSELL the live broker position')
+@deal.ensure(
+    lambda _: bool(_.result == 0.0 or (math.isfinite(_.owned_now) and _.result <= _.owned_now)),
+    message='the emergency reduction exceeds what the holding owns')
+def emergency_reduction_quantity(owned_now: float, broker_quantity: float) -> float:
+    """How much of ``owned_now`` may be sold against a broker position of
+    ``broker_quantity``. 0.0 means "none, or not knowable": nothing is sent.
+
+    The clamp is ``order_math.reducible_quantity`` - a negative, NaN or
+    infinite number on either side is 0.0, never a guess.
+    """
+    return reducible_quantity(max(0.0, owned_now), broker_quantity)

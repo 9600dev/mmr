@@ -68,6 +68,7 @@ from trader.strategy.execution_intents import IntentStore, TERMINAL, merge_exit_
 # re-exported here because callers and tests import it from this module.
 from trader.strategy.execution_queue import ExecutionWorkQueue, ManagementWork, OperatorWork
 from trader.objects import Action
+from trader.trading.emergency_quantity import IntentObservation, emergency_inventory, emergency_reduction_quantity
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.order_reference import split_order_reference
@@ -2893,66 +2894,48 @@ class AutoExecutor:
                         with self._view_lock:
                             self._emergency_exits.pop((strategy, conid), None)
                     continue
-                quantity = float(owned['quantity'])
+                # The size is decided by the pure, contracted
+                # trader.trading.emergency_quantity from what memory holds
+                # about each intent of this key; here those facts are read.
                 checkpoints = owned.get('fill_checkpoints', {})
-                superseded = False
-                opening_delta = 0.0
-                reducing_delta = 0.0
+                observations = []
                 for intent in self.intents.cached():
                     if (intent['strategy'], intent['conid']) != (strategy, conid):
                         continue
-                    if intent['kind'] != 'OPEN':
-                        if self._unsubmitted_close(intent):
-                            continue
-                        if (intent['payload'].get('attribution_unresolved')
-                                or intent['payload'].get('ownership_epoch') is None):
-                            raise AutoExecutionError('reducing order ownership requires reconciliation')
-                        if intent['payload']['ownership_epoch'] != owned.get('ownership_epoch'):
-                            continue  # an old holding's receipt is not a current inventory delta
+                    record = intent['payload']
+                    opening = intent['kind'] == 'OPEN'
                     matched = [row for row in rows if belongs(row, self._broker_intent_id(intent),
-                                                              intent['payload'].get('order_ids', []))]
-                    if not matched and intent['status'] not in TERMINAL:
-                        if (intent['kind'] == 'CLOSE' and intent['status'] == 'WAITING'
-                                and not intent['payload'].get('proposal_id')
-                                and not intent['payload'].get('order_ids')):
-                            continue  # close claim exists, but no submission has begun
-                        raise AutoExecutionError('unresolved broker execution; emergency exit remains pending')
-                    if not matched:
-                        continue
-                    if any(row.get('identityAmbiguous', False) for row in matched):
-                        raise AutoExecutionError('ambiguous broker identity; ownership requires reconciliation')
-                    fills = [float(row['filled']) for row in matched]
-                    if not all(math.isfinite(value) and value >= 0 for value in fills):
-                        raise AutoExecutionError('unreadable emergency fill quantities')
-                    delta = max(0.0, sum(fills) - checkpoints.get(intent['intent_id'], 0.0))
-                    covered = (intent['kind'] == 'OPEN' and scope is not None
-                               and self._scope_accepts_opening(scope, intent))
-                    if delta > 0 and intent['kind'] == 'OPEN' and scope is not None and not covered:
-                        raise AutoExecutionError('opening fill outside captured explicit exit authority')
-                    expected_entry = emergency.get('request_entry_bar_ts') or emergency.get('policy_entry_bar_ts')
-                    if (delta > 0 and intent['kind'] == 'OPEN' and not covered and expected_entry is not None
-                            and self._entry_text(intent['payload']['bar_ts']) > expected_entry):
-                        # Storage may still expose the old entry while a
-                        # fresh broker receipt proves a later BUY now owns
-                        # the holding period. Do not execute its old timer.
-                        superseded = True
-                        break
-                    if intent['kind'] == 'OPEN':
-                        opening_delta += delta
-                    else:
-                        reducing_delta += delta
-                    quantity += delta if intent['kind'] == 'OPEN' else -delta
-                if superseded:
+                                                              record.get('order_ids', []))]
+                    observations.append(IntentObservation(
+                        opening=opening,
+                        unsubmitted_close=bool(self._unsubmitted_close(intent)),
+                        ownership_proven=not (record.get('attribution_unresolved')
+                                              or record.get('ownership_epoch') is None),
+                        current_holding=record.get('ownership_epoch') == owned.get('ownership_epoch'),
+                        terminal=intent['status'] in TERMINAL,
+                        unsent_waiting_close=(intent['kind'] == 'CLOSE' and intent['status'] == 'WAITING'
+                                              and not record.get('proposal_id')
+                                              and not record.get('order_ids')),
+                        fills=tuple(row.get('filled') for row in matched),
+                        ambiguous=any(row.get('identityAmbiguous', False) for row in matched),
+                        checkpoint=checkpoints.get(intent['intent_id'], 0.0),
+                        covered=bool(opening and matched and scope is not None
+                                     and self._scope_accepts_opening(scope, intent)),
+                        entry=self._entry_text(record['bar_ts']) if opening and matched else None))
+                sizing = emergency_inventory(
+                    float(owned['quantity']), tuple(observations), scope is not None,
+                    emergency.get('request_entry_bar_ts') or emergency.get('policy_entry_bar_ts'))
+                if sizing.refusal is not None:
+                    raise AutoExecutionError(sizing.refusal)
+                if sizing.superseded:
                     if not emergency['attempted']:
                         with self._view_lock:
                             self._emergency_exits.pop((strategy, conid), None)
                     continue
-                if opening_delta > 0 and reducing_delta >= float(owned['quantity']):
-                    raise AutoExecutionError('ownership may have crossed flat; refresh its epoch before emergency reduction')
                 broker, complete = self._position_snapshot()
                 if not complete:
                     continue
-                quantity = reducible_quantity(max(0.0, quantity), broker.get(conid, 0.0))
+                quantity = emergency_reduction_quantity(sizing.quantity, broker.get(conid, 0.0))
                 if quantity <= 0:
                     continue
                 epoch = owned.get('ownership_epoch')
