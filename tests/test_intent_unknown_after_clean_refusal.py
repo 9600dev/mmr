@@ -24,7 +24,8 @@ gate (the ``native_submit_owner`` fixture of ``tests/test_auto_executor.py``);
 the reply is lost at the one place a reply can be lost, the RPC seam.
 
 Plain tests: what must stay true when this is fixed - an open that DID reach
-the broker is not sent again after its reply was lost, and without the phantom
+the broker is not sent again after its reply was lost, whether the loss reaches
+the executor as a failed result or as an exception, and without the phantom
 add the stack is sold at once. Strict xfails naming BUG-85: the three ways the
 defect shows.
 """
@@ -147,6 +148,35 @@ def test_an_open_that_did_reach_the_broker_is_not_sent_again_after_its_reply_was
     clock['now'] += pd.Timedelta(minutes=5)
     ctx.manager._process_signal(ctx.work(quantity=4, bar_ts=TS + pd.Timedelta(minutes=5)))
     assert _buys(ctx) == [4.0], 'a second opening order followed a lost reply for one that is at the broker'
+
+
+def test_an_approve_that_raises_once_the_trader_has_the_order_is_not_followed_by_a_second_open(
+        native_submit_owner, monkeypatch, clock):
+    """The same lost reply, arriving as an exception instead of a failed result.
+
+    The SDK turns a lost reply into a failed result and does not raise, so the
+    tests around this one never reach the executor's own guard for an approve
+    that does: "the absence of a reply is never proof that the broker did
+    nothing". Filing such an open REJECTED frees the instrument, and the next
+    signal buys again beside an order that is at the broker."""
+    ctx = native_submit_owner
+    approve = ctx.sdk.approve
+
+    def raises_once_the_order_is_out(proposal_id, **kwargs):
+        reply = approve(proposal_id, **kwargs)
+        _need(reply.is_success(), f'the trader did not place the order: {reply.error}')
+        raise ConnectionError('the connection closed while the reply was being read')
+
+    monkeypatch.setattr(ctx.sdk, 'approve', raises_once_the_order_is_out)
+    ctx.manager._process_signal(ctx.work(quantity=4))
+    monkeypatch.setattr(ctx.sdk, 'approve', approve)
+    assert _buys(ctx) == [4.0]
+
+    for _ in range(4):
+        ctx.manager.manage_positions()
+    clock['now'] += pd.Timedelta(minutes=5)
+    ctx.manager._process_signal(ctx.work(quantity=4, bar_ts=TS + pd.Timedelta(minutes=5)))
+    assert _buys(ctx) == [4.0], 'a second opening order followed an approve that raised for one that is at the broker'
 
 
 def test_without_a_phantom_add_the_stack_is_sold_at_once(native_submit_owner, clock):
