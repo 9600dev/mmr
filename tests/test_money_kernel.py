@@ -23,8 +23,16 @@ were lifted out of ``trading_runtime.py`` unchanged. Three kinds of test here:
     and, because the type hints say ``float`` and callers hand in more than
     floats, NO postcondition fires on any value a function returns, whatever
     kind of number it was given: an integer no double represents, a Decimal,
-    a numpy scalar. A postcondition that is false for some input is a new
-    exception on the order path where the inline code returned a number.
+    a numpy scalar of any width (a fixed-width integer WRAPS; that is where
+    the last two false clauses were, 2026-12-10). A postcondition that is
+    false for some input is a new exception on the order path where the
+    inline code returned a number - so each of these properties also holds
+    the function to the transcription of the inline code, value for value
+    and exception for exception.
+
+    Where a contract is silent it is silent about the KIND of number only:
+    the same wrong plan with Python's own numbers is refused, and that is
+    tested here too (``deal.introspection`` hands each clause a result).
 """
 
 import asyncio
@@ -269,6 +277,237 @@ def test_resize_plan_is_the_inline_code_whatever_kind_of_whole_number_it_is_give
                 else 'UNCHANGED' if plan.verdict == 'UNCHANGED' else plan.reason)
 
     assert _same(_outcome(lambda: _resize_inline(held, target)), _outcome(now))
+
+
+# --- a number whose arithmetic is not Python's own ---------------------------
+#
+# The third corner the module states. A numpy fixed-width integer wraps: a
+# product can come back with the other sign, and the abs() of a signed type's
+# minimum is that minimum again, a negative number. A 32-bit float rounds the
+# trim to seven digits, up as well as down. What comes back is what the inline
+# arithmetic returned, and the contract says nothing about it rather than
+# raise: two of its clauses did raise, on values the inline code had returned,
+# until a review found them - one of them on the order path, for a flat
+# position and a numpy target.
+#
+# Three of the plans below are a DEFECT of that arithmetic, older than the
+# extraction, which a behaviour-preserving extraction keeps (WP03-F2): a BUY
+# from flat and a BUY through zero from a short, for a target that is a numpy
+# signed integer at its type's minimum. They are pinned as expected failures
+# of the property they violate in tests/invariants/test_resize_plan.py and
+# tests/test_resize_server.py. This table says what IS returned; when that
+# defect is fixed these rows change with it, as the frozen transcription does.
+
+def _same_number(a, b):
+    """Equal, for numbers of any kind: NaN equals NaN, and a value equals only
+    a value of its own type (the numpy int16 500 is not the int 500: it is
+    what a 16-bit subtraction produced)."""
+    if isinstance(a, tuple) and isinstance(b, tuple):
+        return len(a) == len(b) and all(_same_number(x, y) for x, y in zip(a, b))
+    try:
+        if a != a and b != b:
+            return True
+    except Exception:
+        pass
+    try:
+        return type(a) is type(b) and bool(a == b)
+    except Exception:
+        return repr(a) == repr(b)
+
+
+def _resize_now(held, target):
+    """``resize_plan``'s answer in the terms of the inline code it replaced."""
+    plan = resize_plan(held, target)
+    return ((plan.action, plan.quantity) if plan.verdict == 'TRIM'
+            else 'UNCHANGED' if plan.verdict == 'UNCHANGED' else plan.reason)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@pytest.mark.parametrize(('held', 'target', 'expected'), [
+    # a product that wraps: the target through zero is not seen (a numpy
+    # integer as the POSITION - the order path never hands one in)
+    (np.int16(300), -200, ('SELL', np.int16(500))),
+    (536, np.int16(-200), ('SELL', np.int16(736))),
+    (np.int64(2 ** 62), -751, ('SELL', np.int64(2 ** 62 + 751))),
+    # the abs() of a signed minimum is negative, "not larger" than anything
+    # (a numpy integer as the TARGET - the caller's, over the RPC): WP03-F2
+    (0.0, np.int8(-128), ('BUY', np.float64(128.0))),                  # a BUY from FLAT
+    (-0.0, np.int16(-32768), ('BUY', np.float64(32768.0))),
+    (0.0, np.int64(-2 ** 63), ('BUY', np.float64(2.0 ** 63))),
+    (-100.0, np.int16(-32768), ('BUY', np.float64(32668.0))),          # through zero from a short
+    (-63.0, np.int8(-128), ('BUY', np.float64(65.0))),
+    (-100.0, np.int8(-128), ('BUY', np.float64(28.0))),                # asked to grow a short, it buys
+    # ... flat with no position row at all is the int 0: a "trim" of -128,
+    # which the placement chokepoint then refuses as malformed
+    (0, np.int8(-128), ('BUY', np.int8(-128))),
+    # a 32-bit float: the trim is a 32-bit number
+    (100.0, np.float32(60.1), ('SELL', np.float32(39.9))),
+    (16777219.0, np.float32(0.0), ('SELL', np.float32(16777220.0))),   # one share more than is held
+    # ... and what is NOT in the corner although the number is numpy's: any
+    # other target beside a float position is computed in doubles
+    (100.0, np.int8(60), ('SELL', np.float64(40.0))),
+    (-100.0, np.int16(-60), ('BUY', np.float64(40.0))),
+    (100.0, np.uint8(60), ('SELL', np.float64(40.0))),
+    (100.0, np.int8(-128), GROWTH),
+    (100.0, np.int16(300), GROWTH),
+    (-100.0, np.int8(100), GROWTH),
+    (-100.0, np.int16(-300), GROWTH),
+    (0.0, np.int16(5), GROWTH),
+    (0.0, np.int8(-127), GROWTH),                                      # one above the minimum: a grow
+    (0, np.uint64(2 ** 63), GROWTH),
+    (100.0, np.int64(100), 'UNCHANGED'),
+])
+def test_resize_plan_with_a_number_whose_arithmetic_is_not_pythons_own(held, target, expected):
+    assert _same_number(_resize_now(held, target), expected)
+    assert _same_number(_resize_inline(held, target), expected)
+
+
+@pytest.mark.parametrize(('held', 'target', 'own'), [
+    (100.0, 60.0, True), (100, 60.0, True), (100.0, 60, True), (100, 60, True), (0, 0, True),
+    (True, 0.5, True), (0.5, False, True),                              # a bool is an int
+    (10 ** 400, 5, True), (100.0, 2 ** 53 + 1, True),                   # of any size
+    (np.float64(100.0), 60.0, True), (100.0, np.float64(60.0), True),   # a numpy float64 IS a float
+    (np.float64(100.0), np.float64(60.0), True),
+    # numpy's fixed-width integers and narrower floats, on either side
+    (np.int16(300), -200, False), (536, np.int16(-200), False), (0.0, np.int8(-128), False),
+    (np.int64(7), 5.0, False), (100.0, np.uint8(60), False), (np.int8(100), np.int8(60), False),
+    (np.float32(100.0), 60.0, False), (100.0, np.float32(60.0), False), (100.0, np.float16(2.5), False),
+    (np.float64(100.0), np.int16(60), False),
+    # decimals, rationals, and what is not a number at all
+    (Decimal('100'), 60.0, False), (100.0, Decimal('60'), False), (Fraction(100), 60, False),
+    (100, Fraction(60), False), (100.0, None, False), (None, 60.0, False), (None, None, False),
+    ('100', 60.0, False), (100.0, '60', False),
+])
+def test_the_resize_contract_judges_only_numbers_that_are_pythons_own(held, target, own):
+    assert resize_rule._pythons_own_numbers(held, target) is own
+
+
+def _clauses_that_refuse(function, arguments, result):
+    """The messages of the postconditions of ``function`` that refuse
+    ``result`` as its answer for ``arguments``."""
+    refused = []
+    for contract in deal.introspection.get_contracts(function):
+        try:
+            contract.validate(*arguments, result=result)
+        except deal.PostContractError:
+            refused.append(contract.message)
+    return sorted(refused)
+
+
+FROM_FLAT = 'the trim is on the side that ADDS to the position'
+TOO_MUCH = 'a resize would trade more than the position: it crosses zero'
+GROWS = 'a resize grows the position or takes it through zero'
+
+
+@pytest.mark.parametrize(('held', 'target', 'plan', 'refused_by'), [
+    # the three harms, for numbers that are Python's own: each is refused,
+    # and by the clause that names it
+    (100.0, -50.0, ResizePlan('TRIM', 'SELL', 150.0, ''), [GROWS, TOO_MUCH]),          # through zero
+    (-100.0, 50.0, ResizePlan('TRIM', 'BUY', 150.0, ''), [GROWS, TOO_MUCH]),
+    (100.0, 150.0, ResizePlan('TRIM', 'SELL', 50.0, ''), [GROWS]),                     # a grow that sells
+    (0.0, 5.0, ResizePlan('TRIM', 'BUY', 5.0, ''), [GROWS, TOO_MUCH, FROM_FLAT]),      # an opening from flat
+    (0, 5, ResizePlan('TRIM', 'BUY', 5, ''), [GROWS, TOO_MUCH, FROM_FLAT]),
+    (100.0, 60.0, ResizePlan('TRIM', 'BUY', 40.0, ''), [FROM_FLAT]),                   # the side that adds
+    (-100.0, -60.0, ResizePlan('TRIM', 'SELL', 40.0, ''), [FROM_FLAT]),
+    (100.0, 60.0, ResizePlan('TRIM', 'SELL', 140.0, ''), [TOO_MUCH]),                  # more than is held
+    # ... the very plans of the third corner, with the same numbers as
+    # Python's own (which the function then never returns): all refused
+    (300, -200, ResizePlan('TRIM', 'SELL', 500, ''), [GROWS, TOO_MUCH]),
+    (0.0, -128.0, ResizePlan('TRIM', 'BUY', 128.0, ''), [GROWS, TOO_MUCH, FROM_FLAT]),
+    (0.0, -128, ResizePlan('TRIM', 'BUY', 128.0, ''), [GROWS, TOO_MUCH, FROM_FLAT]),
+    (-100.0, -32768.0, ResizePlan('TRIM', 'BUY', 32668.0, ''), [GROWS, TOO_MUCH]),
+    (-63.0, -128, ResizePlan('TRIM', 'BUY', 65.0, ''), [GROWS, TOO_MUCH]),
+    (-100.0, -128.0, ResizePlan('TRIM', 'BUY', 28.0, ''), [GROWS]),
+    # ... and a numpy float64 computes as a Python float does, and is judged
+    (np.float64(0.0), np.float64(-128.0), ResizePlan('TRIM', 'BUY', np.float64(128.0), ''),
+     [GROWS, TOO_MUCH, FROM_FLAT]),
+    (100.0, np.float64(-50.0), ResizePlan('TRIM', 'SELL', np.float64(150.0), ''), [GROWS, TOO_MUCH]),
+    # what is right is not refused
+    (100.0, 60.0, ResizePlan('TRIM', 'SELL', 40.0, ''), []),
+    (-100.0, 0.0, ResizePlan('TRIM', 'BUY', 100.0, ''), []),
+    (100.0, 150.0, ResizePlan('DEFERRED', '', 0.0, GROWTH), []),
+])
+def test_the_resize_contract_refuses_a_plan_that_adds_to_the_position_or_crosses_zero(
+        held, target, plan, refused_by):
+    assert _clauses_that_refuse(resize_plan, (held, target), plan) == sorted(refused_by)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')
+@pytest.mark.parametrize(('held', 'target'), [
+    (np.int16(300), -200), (536, np.int16(-200)), (np.int64(2 ** 62), -751),
+    (0.0, np.int8(-128)), (0, np.int8(-128)), (0.0, np.int64(-2 ** 63)),
+    (-100.0, np.int16(-32768)), (-63.0, np.int8(-128)), (16777219.0, np.float32(0.0)),
+])
+def test_the_resize_contract_says_nothing_about_what_comes_back_in_the_third_corner(held, target):
+    """The same plans, as the function returns them for numbers that are not
+    Python's own: no clause objects. (Each is refused above when the numbers
+    are Python's own, so this silence is about the kind of number and nothing
+    else.)"""
+    plan = resize_plan(held, target)
+    assert plan.verdict == 'TRIM'
+    assert _clauses_that_refuse(resize_plan, (held, target), plan) == []
+
+
+_NUMPY_INTEGERS = (np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64)
+_NUMPY_FLOATS = {np.float16: 16, np.float32: 32, np.float64: 64}
+
+
+@st.composite
+def _numpy_scalar(draw):
+    """A numpy scalar of any width: at the ends of its range, near zero, and
+    anywhere in between."""
+    kind = draw(st.sampled_from([*_NUMPY_INTEGERS, *_NUMPY_FLOATS]))
+    if kind in _NUMPY_FLOATS:
+        return kind(draw(st.floats(allow_nan=True, allow_infinity=True, width=_NUMPY_FLOATS[kind])))
+    low, high = int(np.iinfo(kind).min), int(np.iinfo(kind).max)
+    return kind(draw(st.one_of(
+        st.sampled_from([low, low + 1, high, high - 1, 0, 1, high // 2 + 1]),
+        st.integers(min_value=max(low, -1000), max_value=min(high, 1000)),
+        st.integers(min_value=low, max_value=high))))
+
+
+# What ``Trader._resize_position`` hands in as the position: a sum of Python
+# floats, or the int 0 when the account has no row for the instrument.
+_position_at_the_call_site = st.one_of(
+    st.sampled_from([0, 0.0, -0.0, 100.0, -100.0, 63.0, -63.0, 64.0, -64.0, 127.0, -128.0, 32767.0,
+                     -32768.0, 2.0 ** 31, -2.0 ** 31, 2.0 ** 62, -2.0 ** 63, 1e-9, -1e-9, 16777219.0]),
+    st.integers(min_value=-10 ** 6, max_value=10 ** 6).map(float),
+    st.floats(min_value=-1e6, max_value=1e6),
+)
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=5000, deadline=None)
+@given(held=_position_at_the_call_site, target=_numpy_scalar())
+@example(held=0.0, target=np.int8(-128))
+@example(held=0, target=np.int8(-128))
+@example(held=-100.0, target=np.int16(-32768))
+@example(held=0.0, target=np.int64(-2 ** 63))
+@example(held=100.0, target=np.float32(60.1))
+@example(held=100.0, target=np.uint64(2 ** 64 - 1))
+def test_resize_plan_is_the_inline_code_for_any_numpy_target_beside_a_position_the_call_site_reads(held, target):
+    """What the order path can reach: the position is the server's own read,
+    the target is whatever number the client sent. The same plan or the same
+    exception as the inline code - never a contract error in between."""
+    assert _postcondition_that_fired(lambda: resize_plan(held, target)) is None
+    assert _same_number(_outcome(lambda: _resize_inline(held, target)),
+                        _outcome(lambda: _resize_now(held, target)))
+
+
+@pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
+@settings(max_examples=5000, deadline=None)
+@given(held=st.one_of(_numpy_scalar(), _position_at_the_call_site),
+       target=st.one_of(_numpy_scalar(), _position_at_the_call_site, st.integers(-1000, 1000)))
+@example(held=np.int16(300), target=-200)
+@example(held=536, target=np.int16(-200))
+@example(held=np.int64(2 ** 62), target=-751)
+@example(held=np.int8(-128), target=np.int8(-128))
+@example(held=np.uint8(200), target=np.int8(-128))
+def test_resize_plan_is_the_inline_code_for_numpy_numbers_on_either_side(held, target):
+    """... and what it cannot reach: a numpy number as the position too."""
+    assert _postcondition_that_fired(lambda: resize_plan(held, target)) is None
+    assert _same_number(_outcome(lambda: _resize_inline(held, target)),
+                        _outcome(lambda: _resize_now(held, target)))
 
 
 # ===========================================================================
@@ -1081,6 +1320,13 @@ def test_the_contracts_hold_on_generated_inputs(function):
 # So: for arguments of every kind, a function either returns - and then no
 # postcondition objects - or the arithmetic itself refuses the argument with
 # the exception it always raised. It never ends in a contract error.
+#
+# "With the exception it always raised" is checked, not assumed: each property
+# below also runs the transcription of the inline code on the same arguments
+# and demands the same value or the same exception type. (Until a second
+# review these properties took every exception that was not a contract error
+# for the arithmetic's own. A postcondition that itself RAISED - rather than
+# answered False - would have passed as that.)
 
 _any_kind_of_number = st.one_of(
     st.floats(allow_nan=True, allow_infinity=True, allow_subnormal=True),
@@ -1093,8 +1339,17 @@ _any_kind_of_number = st.one_of(
         Decimal('10.5'), Decimal('0.1'), Decimal(2 ** 53 + 1), Decimal('NaN'), Decimal('-3'),
         Fraction(1, 3), Fraction(2 ** 53 + 1), Fraction(-7, 2),
         np.float64(10.1), np.float64(2.0 ** 53), np.float32(1.4), np.int64(7),
+        # numpy integers of a fixed width, where arithmetic WRAPS: a product
+        # that does not fit comes back with any sign, and the abs() of a
+        # signed type's minimum is that minimum again. (This pool held
+        # np.int64(7) and nothing that wraps until a review, 2026-12-10, and
+        # two clauses of resize_plan fired on such numbers unseen.)
+        np.int8(100), np.int8(-128), np.int8(127), np.int16(300), np.int16(-200), np.int16(-32768),
+        np.int32(2 ** 30), np.int32(-2 ** 31), np.int64(2 ** 62), np.int64(-2 ** 63), np.int64(2 ** 63 - 1),
+        np.uint8(200), np.uint16(65535), np.uint64(2 ** 63), np.float16(2.5), np.float32(16777217.0),
         None, '10', 'ten',
     ]),
+    _numpy_scalar(),
 )
 # Two numbers that are nearly the same, in different clothes: where a
 # comparison and a subtraction can disagree.
@@ -1120,8 +1375,16 @@ def _postcondition_that_fired(call):
     except deal.PostContractError as ex:
         return str(ex).split(' (where')[0]
     except Exception:
-        return None             # the arithmetic refused the argument, as it did inline
-    return None
+        return None             # not a contract error; whether it is the arithmetic's own is the
+    return None                 # question _is_the_inline_code answers
+
+
+def _is_the_inline_code(now, then):
+    """``now`` - a function as its call site runs it - did what ``then`` - the
+    transcription of the inline code it replaced - did: the same value (of the
+    same type), or an exception of the same type. A postcondition that fires,
+    and one that itself raises, are both a difference."""
+    return _same_number(_outcome(then), _outcome(now))
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -1131,8 +1394,16 @@ def _postcondition_that_fired(call):
 @example(pair=(10 ** 30, 8702.0))
 @example(pair=(-9007199254740993, -9007199254740992.0))
 @example(pair=(1e-170, -1e-170))
+@example(pair=(np.int16(300), -200))                       # a product that wraps
+@example(pair=(536, np.int16(-200)))
+@example(pair=(np.int64(2 ** 62), -751))
+@example(pair=(0.0, np.int8(-128)))                        # the abs() of a signed minimum
+@example(pair=(0, np.int8(-128)))
+@example(pair=(-100.0, np.int16(-32768)))
+@example(pair=(np.uint16(0), np.int16(-32768)))
 def test_no_postcondition_of_resize_plan_fires_on_what_it_returns(pair):
     assert _postcondition_that_fired(lambda: resize_plan(*pair)) is None
+    assert _is_the_inline_code(lambda: _resize_now(*pair), lambda: _resize_inline(*pair))
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -1146,6 +1417,12 @@ def test_no_postcondition_of_resize_plan_fires_on_what_it_returns(pair):
 def test_no_postcondition_of_local_amount_fires_on_what_it_returns(amount, rate):
     assert _postcondition_that_fired(lambda: local_amount(amount, rate)) is None
     assert _postcondition_that_fired(lambda: shares_for_base_amount(amount, 10.10, rate, 1.0)) is None
+
+    def now():
+        local = local_amount(amount, rate)
+        return NO_RATE if local is None else local
+
+    assert _is_the_inline_code(now, lambda: _amount_inline(amount, rate))
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -1162,6 +1439,14 @@ def test_no_postcondition_of_opening_valuation_fires_on_what_it_returns(
         action, order_type, limit, live, quantity, multiplier):
     assert _postcondition_that_fired(lambda: opening_valuation(
         action, order_type, limit, live, quantity, multiplier)) is None
+
+    def now():                                  # as Trader._place_expressive_order runs it
+        needs = opening_needs_live_price(action, order_type, limit)
+        return opening_valuation(action, order_type, limit, live if needs else None,
+                                 quantity, multiplier), needs
+
+    assert _is_the_inline_code(
+        now, lambda: _opening_inline(action, order_type, limit, live, quantity, multiplier))
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -1180,6 +1465,10 @@ def test_no_postcondition_of_tier_valuation_fires_on_what_it_returns(
     assert _postcondition_that_fired(lambda: tier_valuation(
         bid, ask, last, close, action, order_type, limit, quantity, multiplier,
         anchor=anchor, limit_pushes_up=pushes)) is None
+    tick = SimpleNamespace(bid=bid, ask=ask, last=last, close=close)
+    order = (tick, action, order_type, limit, quantity, multiplier, anchor, pushes)
+    assert _is_the_inline_code(lambda: tuple(_tier_as_the_call_site_runs_it(*order)),
+                               lambda: tuple(_tier_inline(*order)))
 
 
 @pytest.mark.filterwarnings('ignore::RuntimeWarning')      # numpy scalars overflow, by design
@@ -1196,6 +1485,13 @@ def test_no_postcondition_of_aggregate_exposure_fires_on_what_it_returns(
         held, action, quantity, pending, order_value):
     assert _postcondition_that_fired(lambda: aggregate_exposure(
         held, action, quantity, pending, order_value)) is None
+
+    def now():                                  # as Trader.aggregate_position_value runs it
+        working = pending if exposure_readable(held, quantity) else 0.0
+        return aggregate_exposure(held, action, quantity, working, order_value)
+
+    assert _is_the_inline_code(
+        now, lambda: _aggregate_inline(held, action, quantity, lambda: pending, order_value))
 
 
 # ===========================================================================
