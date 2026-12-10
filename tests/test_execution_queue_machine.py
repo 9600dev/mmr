@@ -250,6 +250,23 @@ def test_an_exit_supersedes_entries_for_its_instrument_only_and_never_bars():
     assert q.qsize() == 0
 
 
+def test_work_arriving_behind_a_queued_exit_of_its_instrument_is_refused_and_told_why():
+    """The other half of "a flatten request is never followed by the entry it superseded": an
+    entry that arrives AFTER the exit was queued is not queued behind it, and neither is a bar
+    of that instrument; the caller is told which, so that it is not reported as a full queue.
+    Admitting it passed every example test and was caught only by the machine above - a
+    sample, not a pin (2026-12-10 review)."""
+    q = ExecutionWorkQueue()
+    flatten = _work(KEYS[0], Action.SELL, 'flatten')
+    assert q.put(flatten)
+    for late in (_work(KEYS[0], Action.BUY, 'entry'), _work(KEYS[0], None, 'bar')):
+        assert q.admit(late) == 'exit pending for orb/1111; opening work is not admitted behind it'
+    elsewhere = _work(KEYS[1], Action.BUY, 'another instrument')
+    assert q.admit(elsewhere) is None
+    assert q.metrics()['rejected_queue_items'] == 2 and q.metrics()['coalesced_queue_items'] == 0
+    assert [q.get(), q.get()] == [flatten, elsewhere] and q.qsize() == 0
+
+
 def test_work_that_names_no_owner_is_ordinary_work_and_no_exit_supersedes_it():
     """Anything that is not an exit, an operator act, management or the stop sentinel is
     queued as opening work, whatever it is; an exit arriving later leaves it alone."""

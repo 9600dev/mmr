@@ -285,11 +285,17 @@ def _terminal_close(store, **payload):
     return intent
 
 
-def test_an_exit_request_is_not_consumed_once_its_authority_has_grown(store):
+@pytest.mark.parametrize('seen', [SCOPE, None], ids=['the-worker-saw-an-explicit-request', 'the-worker-saw-a-timer'])
+def test_an_exit_request_is_not_consumed_once_its_authority_has_grown(store, seen):
     """The worker read the request, decided it was fulfilled, and meanwhile a fresh SELL
     added an entry that was still filling. Consuming the request on the stale read would
-    leave those shares with nobody asking for them to be sold."""
-    intent = _terminal_close(store, explicit_exit_scope=copy.deepcopy(SCOPE))
+    leave those shares with nobody asking for them to be sold.
+
+    Also when what the worker read carried NO captured authority (a timer's request): the
+    explicit SELL that arrived since is exactly the authority it has not seen. Skipping the
+    comparison in that case passed every direct test and was caught only by the store's
+    state machine - a sample, not a pin (2026-12-10 review)."""
+    intent = _terminal_close(store, explicit_exit_scope=copy.deepcopy(seen))
     worker_copy = copy.deepcopy(store.get(intent['intent_id']))
     store.retain_exit_scope(store.get(intent['intent_id']), copy.deepcopy(GROWN))
 
@@ -297,8 +303,8 @@ def test_an_exit_request_is_not_consumed_once_its_authority_has_grown(store):
 
     committed = _stored(store, intent['intent_id'])
     assert committed['payload']['exit_request_active'] is True
-    assert committed['payload']['explicit_exit_scope'] == merge_exit_scopes(SCOPE, GROWN)
-    assert worker_copy['payload']['explicit_exit_scope'] == SCOPE, 'a refused swap does not refresh the copy'
+    assert committed['payload']['explicit_exit_scope'] == merge_exit_scopes(seen, GROWN)
+    assert worker_copy['payload']['explicit_exit_scope'] == seen, 'a refused swap does not refresh the copy'
 
 
 def test_an_exit_request_is_not_consumed_once_a_newer_request_has_been_retained(store):
