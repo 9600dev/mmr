@@ -8,7 +8,9 @@ specification, which imports nothing from the code it judges, says what the
 broker may be sent and what a caller must never be denied.
 
 This package is the HARNESS half and may change as often as the code under
-test does. What is here so far is the layer BELOW the socket:
+test does. What is here so far, from the socket up.
+
+BELOW the socket:
 
     vloop.py       the virtual-time event loop (deadline order, ties in scheduling
                    order, threads never lose to virtual time, every way of being
@@ -23,6 +25,18 @@ test does. What is here so far is the layer BELOW the socket:
 None of these imports ``trader``. Their own tests are
 ``tests/test_execution_model_loop.py`` and ``tests/test_execution_model_gateway.py``
 (a bare, real ``ib_async.IB`` against the gateway).
+
+ABOVE the socket:
+
+    runtime.py     everything a World replaces of the production process, declared
+                   as data and installed by one context manager; the sentry that
+                   keeps a World off the operator's files, the network and other
+                   processes; the inventory of every clock the order path reads
+    world.py       World: the production trader_service booted by its own
+                   ``Trader.connect()`` on the gateway, restarted by its own
+                   ``Trader.shutdown()``, on files of its own
+
+Their tests are ``tests/test_execution_model_world.py``.
 
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.

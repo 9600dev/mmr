@@ -644,12 +644,23 @@ class VirtualLoop(asyncio.SelectorEventLoop):
 
     # -- the end ------------------------------------------------------------------------------
 
+    def cancel_pending(self) -> list:
+        """Cancel every task that has not finished, in the order they were created, and
+        return them. The cancellations unwind when the loop next runs (``settle()``).
+
+        For whoever has to end what a piece of code left running on this loop without
+        ending the loop: a process that "dies" inside a world that goes on. Timers are not
+        tasks and are left alone (a simulated broker keeps its own)."""
+        tasks = _in_creation_order(asyncio.all_tasks(self))
+        for task in tasks:
+            task.cancel()
+        return tasks
+
     def finish(self) -> None:
         """Cancel what is pending, finalise open async generators, join the default executor, close."""
         if self.is_closed():
             return
-        for task in _in_creation_order(asyncio.all_tasks(self)):
-            task.cancel()
+        self.cancel_pending()
         with contextlib.suppress(LoopError):
             self.settle()
         with contextlib.suppress(LoopError), self._vunbounded():
