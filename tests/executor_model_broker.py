@@ -21,9 +21,10 @@ THE MODEL IS THE JUDGE, NOT A SAFETY NET
     account position per instrument, every order with its fills, and - from
     those fills - how many shares each strategy really owns. It records a
     ``violation`` at the instant the executor ASKS for something harmful
-    (a SELL for more than the strategy owns, a second executable close, a close
-    sent beside a working own stop, a stop placed beside a working close, a
-    close nothing asked for). Where the real trader would stop the request
+    (a second entry beside one that can still execute or beside shares already
+    owned, a SELL for more than the strategy owns, a second executable close, a
+    close sent beside a working own stop, a stop placed beside a working close,
+    a close nothing asked for). Where the real trader would stop the request
     (reduce-only clamps, same-owner displacement) the model does not hide it:
     the request itself is the finding.
 
@@ -181,6 +182,8 @@ class ModelBroker:
         self.violations: list[str] = []
         self.exit_requests: dict[tuple[str, int], float] = {}   # when an exit was last validly asked for
         self.entry_placed: dict[tuple[str, int], float] = {}    # when an entry order was last placed
+        self.lots: dict[tuple[str, int], int] = {}              # entry orders with fills in what is owned now
+        self.adds_allowed: dict[tuple[str, int], int] = {}      # pyramid adds the last BUY signal allowed
         self.propose_calls: list[dict] = []
         self.approve_calls: list[tuple] = []
         self.protective_calls: list[dict] = []
@@ -253,7 +256,10 @@ class ModelBroker:
         else:
             self.positions[conid] = before + sign * amount
             if self.fact(row)['kind'] != 'foreign':
-                self.owned[(owner, conid)] = max(0.0, self.owned_by(owner, conid) + sign * amount)
+                if row['action'] == 'BUY' and previous == 0:        # this entry order's first fill
+                    self.lots[(owner, conid)] = 1 + (self.lots.get((owner, conid), 0)
+                                                     if self.owned_by(owner, conid) > EPSILON else 0)
+                self._own(owner, conid, self.owned_by(owner, conid) + sign * amount)
         if row['action'] == 'BUY' and self.report_lag:
             # The execution is reported; the position it creates is not yet.
             self.stale_reports.setdefault(conid, before)
@@ -287,7 +293,7 @@ class ModelBroker:
         self.positions[conid] = 0.0
         for key in list(self.owned):
             if key[1] == conid:
-                self.owned[key] = 0.0
+                self._own(*key, 0.0)
         self.deliver_position_report(conid)
 
     def external_sell(self, conid, quantity):
@@ -300,7 +306,7 @@ class ModelBroker:
         for key in sorted(self.owned):
             if key[1] == conid and amount > 0:
                 taken = min(amount, self.owned[key])
-                self.owned[key] -= taken
+                self._own(*key, self.owned[key] - taken)
                 amount -= taken
         self.deliver_position_report(conid)
 
@@ -450,6 +456,7 @@ class ModelBroker:
                     f'them (or cancel them explicitly) before this close'))
             self._judge_sell(owner, instrument.conid, float(quantity), 'close')
         else:
+            self._judge_buy(owner, instrument.conid)
             self.entry_placed[key] = self.clock.now
         row = self._place(owner, intent_id, instrument.conid, action, 'MKT', quantity,
                           kind='open' if action == 'BUY' else 'close')
@@ -601,6 +608,25 @@ class ModelBroker:
 
     def _violation(self, text):
         self.violations.append(text)
+
+    def _own(self, owner, conid, quantity):
+        self.owned[(owner, int(conid))] = max(0.0, quantity)
+        if self.owned[(owner, int(conid))] <= EPSILON:
+            self.lots[(owner, int(conid))] = 0
+
+    def _judge_buy(self, owner, conid):
+        """Is this entry one the executor may ask for? Never beside another entry of the key
+        that can still execute, and beside shares the strategy already owns only as a pyramid
+        add its signal allowed."""
+        key = (owner, int(conid))
+        entering = self.working(owner=owner, conid=conid, action='BUY')
+        if entering:
+            self._violation(f'M0 {owner}/{conid}: a second entry was sent while entry order(s) '
+                            f"{[row['orderId'] for row in entering]} can still execute")
+        if self.owned_by(owner, conid) > EPSILON and self.lots.get(key, 0) > self.adds_allowed.get(key, 0):
+            self._violation(f'M0 {owner}/{conid}: an entry was sent while the strategy already owns '
+                            f'{self.owned_by(owner, conid):g} in {self.lots.get(key, 0)} lot(s) and its signal '
+                            f'allows {self.adds_allowed.get(key, 0)} add(s)')
 
     def note_exit_request(self, owner, conid):
         """An exit was validly asked for now: a SELL signal, an operator close, a due time exit."""
@@ -776,6 +802,7 @@ class ExecutorHarness:
         return SignalWork(**values)
 
     def buy(self, strategy, conid, quantity, **fields):
+        self.broker.adds_allowed[(strategy, int(conid))] = int(fields.get('pyramid_max_adds', 0) or 0)
         self.executor.submit_signal(self.work(strategy, conid, Action.BUY, quantity=quantity, **fields))
         self.drain()
 
