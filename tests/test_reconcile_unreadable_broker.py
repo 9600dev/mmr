@@ -128,6 +128,33 @@ async def test_a_short_position_is_protected_by_a_buy_stop_and_reported_when_it_
 
 
 @pytest.mark.asyncio
+async def test_a_market_order_to_close_is_not_protection(tmp_path):
+    """Long 100 AAA; the only order on its exit side is a MARKET sell that IB
+    is holding for the open (what a close sent outside the regular session
+    leaves behind). The report counts stops, trailing stops and limits as
+    protection: until that order trades nothing bounds the loss, so the
+    position is reported - and stops being reported once a stop is working."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        gateway.hold_position(ACCOUNT, AAA, 100, '10.5')
+        gateway.orders.append(broker_order(AAA, order_id=33, perm_id=3333, account=ACCOUNT, action='SELL',
+                                           quantity=100, order_type='MKT', owner='close', intent='i-close',
+                                           status='PreSubmitted'))
+        await stack.connect()
+
+        report = await stack.trader.reconcile_with_broker()
+        assert report['ib_open_orders'] == 1, 'control: the held market order was read'
+        finding, = findings(report, symbol='AAA')
+        assert (finding['kind'], finding['severity']) == ('unprotected_position', 'warning')
+
+        gateway.orders.append(broker_order(AAA, order_id=31, perm_id=3131, account=ACCOUNT, action='SELL',
+                                           quantity=100, order_type='STP', owner='orb', intent='i-stop',
+                                           status='PreSubmitted', auxPrice=9.5))
+        again = await stack.trader.reconcile_with_broker()
+        assert again['ib_open_orders'] == 2 and findings(again, symbol='AAA') == []
+
+
+@pytest.mark.asyncio
 async def test_positions_of_the_other_account_are_not_reconciled(tmp_path):
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         stack.gateway.hold_position(MASTER, AAA, 5000, 10)
@@ -161,9 +188,16 @@ async def test_another_account_s_stop_does_not_protect_this_account_s_position(t
 # ---------------------------------------------------------------------------------------------
 # BUG-47
 # ---------------------------------------------------------------------------------------------
+def nothing_at_the_broker(_gateway):
+    return None
+
+
 UNREADABLE = {
-    'open orders unreadable, order working': ('get_open_orders', working_buy, ('AAA', 'BUY', 100, 10)),
-    'executions unreadable, order filled': ('get_executions', filled_short_sale, ('BBB', 'SELL', '40.5', 20)),
+    'open orders unreadable, order working': (['get_open_orders'], working_buy, ('AAA', 'BUY', 100, 10)),
+    'executions unreadable, order filled': (['get_executions'], filled_short_sale, ('BBB', 'SELL', '40.5', 20)),
+    # The broker really has nothing for the proposal - which MMR cannot know: it read neither list.
+    'neither readable, nothing at the broker': (['get_open_orders', 'get_executions'], nothing_at_the_broker,
+                                                ('AAA', 'BUY', 100, 10)),
 }
 
 
@@ -173,15 +207,18 @@ UNREADABLE = {
     'reports "no matching IB order/fill found - safe to re-evaluate" for an order it could not look for'))
 @pytest.mark.parametrize('case', list(UNREADABLE))
 async def test_a_broker_that_could_not_be_read_is_not_reported_as_a_broker_with_nothing(tmp_path, case):
-    """The order IS at the broker (working, or filled). The read that would
-    show it times out. The report may say it does not know; it may not tell
-    the operator - or a loop - that the proposal can be approved again."""
-    read, at_the_broker, proposal = UNREADABLE[case]
+    """The read that would show the proposal's order - working, filled, or
+    absent - fails. The report may say it does not know; it may not tell the
+    operator - or a loop - that the proposal can be approved again. (With the
+    reads working the first two cases are critical findings and the third is
+    the legitimate "safe to re-evaluate": the tests above.)"""
+    reads, at_the_broker, proposal = UNREADABLE[case]
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         at_the_broker(stack.gateway)
         await stack.connect()
         proposal_id = approved(stack.trader, *proposal)
-        setattr(stack.trader.client, read, AsyncMock(side_effect=asyncio.TimeoutError(f'{read} timed out')))
+        for read, failure in zip(reads, (asyncio.TimeoutError('timed out'), ConnectionError('socket down'))):
+            setattr(stack.trader.client, read, AsyncMock(side_effect=failure))
 
         report = await stack.trader.reconcile_with_broker()
         about_the_proposal = findings(report, proposal_id)
@@ -189,19 +226,3 @@ async def test_a_broker_that_could_not_be_read_is_not_reported_as_a_broker_with_
         for finding in about_the_proposal:
             assert finding['kind'] != 'approved_no_broker_record'
             assert 'safe to re-evaluate' not in finding['detail']
-
-
-@pytest.mark.asyncio
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-47: the report carries no marker for a failed broker read - with both reads failing it is '
-    'identical to the report of a broker that was read and had nothing'))
-async def test_the_report_of_an_unreadable_broker_differs_from_the_report_of_an_empty_one(tmp_path):
-    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
-        await stack.connect()
-        approved(stack.trader, 'AAA', 'BUY', 100, 10)
-        read_and_empty = await stack.trader.reconcile_with_broker()
-
-        stack.trader.client.get_open_orders = AsyncMock(side_effect=asyncio.TimeoutError('openOrders timed out'))
-        stack.trader.client.get_executions = AsyncMock(side_effect=ConnectionError('socket down'))
-        unreadable = await stack.trader.reconcile_with_broker()
-        assert unreadable != read_and_empty
