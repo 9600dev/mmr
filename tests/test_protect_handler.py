@@ -75,6 +75,14 @@ class Command:
         printed = self.capsys.readouterr().out.strip()
         return json.loads(printed.splitlines()[-1])
 
+    def protect_as_text(self, *argv):
+        """Run `mmr protect <argv>` as an operator at a terminal does; return what was printed,
+        on one line (the console wraps)."""
+        arguments = cli.build_parser().parse_args(['protect', *argv])
+        self.capsys.readouterr()
+        cli._handle_protect(self.sdk, arguments)
+        return ' '.join(self.capsys.readouterr().out.split())
+
     def at_the_broker(self):
         return [(s.symbol, s.order_type, s.action, s.quantity, s.limit_price, s.aux_price, s.trailing_percent,
                  s.tif, s.con_id) for s in self.broker.working()]
@@ -160,7 +168,18 @@ def test_the_broker_holds_the_protection_that_was_asked_for(command, argv, expec
     # (two positions sharing a ticker are register gap G54 / BUG-33).
     (handed,) = command.sdk_calls
     assert handed['con_id'] == expected[-1] and handed['symbol'] == expected[0]
+    assert handed['currency'] == 'USD'              # the position's own, when the operator names none
     assert cli._exit_code == 0
+
+
+def test_a_currency_the_operator_names_is_the_one_handed_on(command):
+    """`--currency` is the operator's statement of which listing is meant. The handler hands
+    it on as given, beside the conId of the position row it read - it does not overwrite it
+    with the position's. (What the SDK then does with a hint that contradicts the listing is
+    its own decision: WP-10.)"""
+    command.protect('AUDIT', '--stop', '8.25', '--currency', 'AUD')
+    (handed,) = command.sdk_calls
+    assert handed['currency'] == 'AUD' and handed['con_id'] == audit().conId
 
 
 def test_protecting_a_short_with_the_default_side_is_refused_by_the_server(command):
@@ -188,6 +207,50 @@ def test_part_of_the_position_can_be_protected(command):
     assert command.at_the_broker() == [('AUDIT', 'STP', 'SELL', 40.0, None, 8.25, None, 'GTC', 100)]
 
 
+@pytest.mark.parametrize('argv, expected', [
+    (['AUDIT', '--stop', '8.25', '--quantity', '100'], ('AUDIT', 'STP', 'SELL', 100.0, None, 8.25, None, 'GTC', 100)),
+    (['AUDIT', '--take-profit', '12.5', '--quantity', '100.0'],
+     ('AUDIT', 'LMT', 'SELL', 100.0, 12.5, None, None, 'GTC', 100)),
+    (['AUDIT', '--trail', '5.5', '--quantity', '100'], ('AUDIT', 'TRAIL', 'SELL', 100.0, None, None, 5.5, 'GTC', 100)),
+    (['AUDIT', '--stop', '8.25', '--quantity', '99.5'], ('AUDIT', 'STP', 'SELL', 99.5, None, 8.25, None, 'GTC', 100)),
+    (['OTHER', '--action', 'BUY', '--stop', '25', '--quantity', '40'],
+     ('OTHER', 'STP', 'BUY', 40.0, None, 25.0, None, 'GTC', 200)),
+    (['OTHER', '--action', 'BUY', '--take-profit', '15', '--quantity', '39.5'],
+     ('OTHER', 'LMT', 'BUY', 39.5, 15.0, None, None, 'GTC', 200)),
+], ids=['long-whole', 'long-whole-take-profit', 'long-whole-trail', 'long-half-a-share-less',
+        'short-whole', 'short-half-a-share-less'])
+def test_the_whole_position_given_as_a_quantity_is_not_more_than_the_position(command, argv, expected):
+    """`--quantity 100` on 100 shares says what leaving `--quantity` out says. The check
+    above is "MORE than the position": at the position's own size - of a long or of a short,
+    whose size is negative - the order is placed, for exactly that many shares. (The cases
+    of the whole position before this one pass no `--quantity`, which skips the check, so
+    it could refuse the position's own size with every test green.)"""
+    reply = command.protect(*argv)
+    assert reply['success'] is True, reply
+    assert command.at_the_broker() == [expected]
+    assert cli._exit_code == 0
+
+
+def test_more_than_a_short_position_is_refused_before_the_server_is_asked(command):
+    """The short of 40: its size is -40, and what may not be exceeded is 40 shares."""
+    for quantity in ('60', '41', '40.5'):
+        reply = command.protect('OTHER', '--action', 'BUY', '--stop', '25', '--quantity', quantity)
+        assert reply['success'] is False and 'exceeds position size 40' in reply['message']
+    assert command.rpc_calls == [] and command.broker.sent == []
+
+
+def test_a_trailing_percentage_is_not_a_price_to_compare_with_the_market(command):
+    """`--trail 25` on a stock marked 10.00 is a stop 25% under the high, wherever the market
+    is: it is placed. Read as a stop PRICE of 25 it would be "above the market" and refused."""
+    reply = command.protect('AUDIT', '--trail', '25')
+    assert reply['success'] is True, reply
+    assert command.at_the_broker() == [('AUDIT', 'TRAIL', 'SELL', 100.0, None, None, 25.0, 'GTC', 100)]
+    # and for the short, where 15 would be "below the market" of 20.00 for a BUY stop
+    reply = command.protect('OTHER', '--action', 'BUY', '--trail', '15')
+    assert reply['success'] is True, reply
+    assert ('OTHER', 'TRAIL', 'BUY', 40.0, None, None, 15.0, 'GTC', 200) in command.at_the_broker()
+
+
 def test_exactly_one_kind_of_protection_per_command(command):
     for argv in (['AUDIT'], ['AUDIT', '--stop', '8', '--trail', '5'],
                  ['AUDIT', '--stop', '8', '--take-profit', '12', '--trail', '5']):
@@ -200,6 +263,60 @@ def test_a_symbol_that_is_not_held_is_not_protected(command):
     reply = command.protect('NOSUCH', '--stop', '8.25')
     assert reply['success'] is False and 'no open position found' in reply['message']
     assert command.rpc_calls == []
+
+
+def test_a_symbol_that_is_not_held_is_not_protected_when_a_quantity_is_given_either(command):
+    """With `--quantity` there is a size to place although nothing is held. It still is not
+    placed: there is no mark to judge a stop against, and with `--force` (or a trailing stop,
+    which needs no mark) no position to name a contract by. A refusal each time - not an
+    order, and not a traceback from a handler that only set its variables for a held symbol."""
+    for argv in (['NOSUCH', '--stop', '8.25', '--quantity', '10'],
+                 ['NOSUCH', '--stop', '8.25', '--quantity', '10', '--force'],
+                 ['NOSUCH', '--trail', '5.5', '--quantity', '10']):
+        reply = command.protect(*argv)
+        assert reply['success'] is False, argv
+    assert command.broker.sent == [] and command.broker.cancels == []
+    assert cli._exit_code == 1
+
+
+def test_with_nothing_held_at_all_protect_says_so(command):
+    """An empty book - the first command on a new account - is "no open position", not a crash."""
+    command.sdk._client.rpc.return_value.get_portfolio_summary.side_effect = lambda: []
+    reply = command.protect('AUDIT', '--stop', '8.25')
+    assert reply['success'] is False and 'no open position found' in reply['message']
+    assert command.rpc_calls == [] and command.broker.sent == []
+
+
+# ---------------------------------------------------------------------------
+# at a terminal: what the operator reads
+# ---------------------------------------------------------------------------
+
+def test_without_json_a_placed_order_reads_as_placed_and_a_refused_one_as_failed(tmp_path, capsys, monkeypatch):
+    """Every other test here reads the `--json` document. An operator at a terminal reads a
+    sentence, and the sentence has to be about what happened: the order that was placed, with
+    its id and what it replaced - or that it was NOT placed, and why, with a non-zero exit."""
+    monkeypatch.setattr(cli, '_json_mode', False)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    stack = staged_stack(tmp_path, held=100, other_held=-40)
+    try:
+        command = Command(stack, capsys, {'AUDIT': 10.0, 'OTHER': 20.0})
+        placed = command.protect_as_text('AUDIT', '--stop', '8.25')
+        (stop,) = stack.broker.working()
+        assert 'placed' in placed and 'Failed' not in placed
+        assert 'stop @ 8.25 for 100 AUDIT' in placed and f'order {stop.order_id}' in placed
+        assert cli._exit_code == 0
+
+        replaced = command.protect_as_text('AUDIT', '--trail', '5.5')
+        assert 'placed' in replaced and f'(order {stop.order_id})' in replaced       # the stop it replaced
+        assert cli._exit_code == 0
+
+        refused = command.protect_as_text('OTHER', '--stop', '15')                    # SELL adds to the short
+        assert 'Failed to place protective order' in refused and 'placed:' not in refused
+        assert 'protective/exit-class only' in refused
+        assert cli._exit_code == 1
+        assert [s.symbol for s in stack.broker.working()] == ['AUDIT']
+    finally:
+        stack.close()
 
 
 # ---------------------------------------------------------------------------
