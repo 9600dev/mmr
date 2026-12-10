@@ -121,7 +121,12 @@ _DEFAULT = st.one_of(st.just(0.0), st.just(float('nan')), st.just(UNSET_DOUBLE),
 
 
 def _same(a, b):
-    """Float equality in which NaN equals NaN and 0.0 is told from -0.0."""
+    """Float equality in which NaN equals NaN.
+
+    It also tells 0.0 from -0.0, and the property that uses it does NOT ask
+    for that: it accepts ``answer == means`` beside it, on purpose. Nothing
+    in MMR reads the sign of a zero, so a reader that answered 0.0 for -0.0
+    would be wrong about nothing a decision uses."""
     if isinstance(a, float) and isinstance(b, float):
         return (math.isnan(a) and math.isnan(b)) or (a == b and math.copysign(1.0, a) == math.copysign(1.0, b))
     return False
