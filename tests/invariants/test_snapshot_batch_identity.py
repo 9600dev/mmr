@@ -82,6 +82,12 @@ IN_PART = {
 }
 OUTCOMES = ('complete', 'in two packets', 'partial', 'refused', 'silent', 'streamed',
             'no last trade', 'no previous close')
+
+
+class Streamed(tuple):
+    """An outcome: the instrument has a live stream - a strategy's feed - that
+    holds exactly these fields when the batch is asked for, and does not tick
+    again. (``'streamed'`` is the same with every field.)"""
 _TIMES = st.integers(min_value=1, max_value=14).map(lambda k: round(0.07 + 0.23 * k, 2))      # all inside 3.3 s
 MEMBERS = st.lists(st.tuples(st.sampled_from(NAMES), st.sampled_from(OUTCOMES), _TIMES, _TIMES),
                    min_size=1, max_size=6, unique_by=lambda member: member[0])
@@ -118,12 +124,14 @@ async def _ask(wire: Wire, members, delayed: bool):
     for name, outcome, _, _ in members:
         if outcome == 'streamed':               # a strategy already streams it: fully quoted, before the batch
             wire.quote(wire.open_stream(BOOK[name]), **truth(BOOK[name]))
+        elif isinstance(outcome, Streamed):     # ... or streams it with only part of a quote
+            wire.quote(wire.open_stream(BOOK[name]), **{k: truth(BOOK[name])[k] for k in outcome})
     mark = wire.mark()
     pending = asyncio.ensure_future(api.get_snapshots_batch([BOOK[name] for name, *_ in members], delayed))
     await asyncio.sleep(0.01)                   # every member's request goes out
     for name, outcome, first, second in members:
         contract, quote = BOOK[name], truth(BOOK[name])
-        if outcome in ('streamed', 'silent'):
+        if outcome in ('streamed', 'silent') or isinstance(outcome, Streamed):
             continue
         req_id = wire.request_id(contract.conId, mark)
         if outcome == 'complete':
@@ -231,6 +239,53 @@ def test_a_row_holds_what_ibkr_delivered_and_nothing_in_place_of_what_it_did_not
             assert _same(row[field], quote[field] if field in delivered else math.nan), (
                 f'{name} ({contract.conId}) {field}: the row says {row[field]}; IBKR '
                 + (f'sent {quote[field]}' if field in delivered else f'sent nothing for it, only {delivered}'))
+
+
+# ... and the same when what holds part of a quote is the instrument's own live stream, quiet since.
+STREAMS_IN_PART = st.lists(st.tuples(st.sampled_from(NAMES), st.one_of(_ANY_FIELDS, _ANY_FIELDS.map(Streamed)),
+                                     _TIMES, _TIMES),
+                           min_size=1, max_size=4, unique_by=lambda member: member[0])
+A_PRICE = {'bid', 'ask', 'last', 'close'}       # what a quiet stream has to hold to be an answer at all
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(members=STREAMS_IN_PART, delayed=st.booleans())
+# A strategy's stream after hours - a last and a previous close, no book - beside a request answered with a book
+# and no trade; a stream with a book and no trade yet beside its namesake; a stream that holds no price at all.
+@example(members=[('AAPL', Streamed(('last', 'close')), 0.3, 0.3), ('MSFT', ('bid', 'ask', 'close'), 0.53, 0.3)],
+         delayed=False)
+@example(members=[('BHP', Streamed(('bid', 'ask', 'close', 'volume')), 0.3, 0.3), ('BHP.US', ('last', 'close'), 0.3, 0.3)],
+         delayed=False)
+@example(members=[('7203', Streamed(('open', 'volume')), 0.3, 0.3), ('SHEL', Streamed(('close',)), 0.3, 0.3)],
+         delayed=True)
+def test_a_row_for_an_instrument_whose_stream_holds_part_of_a_quote_holds_that_part_and_no_more(members, delayed):
+    """A published instrument after hours, or before its open: its stream
+    holds a last and no book, or a book and no trade, and does not tick again
+    while the batch waits. The quote request sends nothing for it - ib_async
+    answers with the stream - so the row is made from what the stream holds:
+    exactly that, for every subset of the eight fields, beside members that
+    are answered in part on requests of their own.
+
+    The one member that may have no row is a stream that holds no bid, ask,
+    last or previous close: it has nothing to quote."""
+    async def main():
+        return await _ask(Wire(), members, delayed)
+
+    rows = run_virtual(main)
+    by_conid = {row['conId']: row for row in rows}
+    assert len(by_conid) == len(rows), f'an instrument has two rows: {[row["conId"] for row in rows]}'
+    for name, held, _, _ in members:
+        contract = BOOK[name]
+        row, quote = by_conid.get(contract.conId), truth(contract)
+        if row is None:
+            assert isinstance(held, Streamed) and not A_PRICE & set(held), (
+                f'{name} ({contract.conId}) has no row, and '
+                + (f'its stream holds {tuple(held)}' if isinstance(held, Streamed) else f'was answered with {held}'))
+            continue
+        for field in FIELDS:
+            assert _same(row[field], quote[field] if field in held else math.nan), (
+                f'{name} ({contract.conId}) {field}: the row says {row[field]}; '
+                + (f'IBKR sent {quote[field]}' if field in held else f'nothing was delivered for it, only {tuple(held)}'))
 
 
 @settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
