@@ -812,8 +812,10 @@ pytest_add_cli_args_test_selection = [
     # holding the broker holds PART of is kept (_reconcile_once), the lookup
     # of a stuck open's proposals by intent id (_resolve_unsubmitted_open) and
     # the FILLED skip (_reconcile_intents). The restart state machines and the
-    # two-service scenarios are deliberately not here: they cover most of the
-    # executor and would be re-run for every surviving mutant.
+    # files in which every test starts both services are deliberately not
+    # here: they cover most of the executor and would be re-run for every
+    # surviving mutant. (One test of test_proposal_number_identity.py does
+    # start both services; it is the only one in these four files.)
     "tests/invariants/test_stale_checkpoint_release.py",
     "tests/test_executor_partial_broker_holding.py",
     "tests/test_proposal_number_identity.py",
