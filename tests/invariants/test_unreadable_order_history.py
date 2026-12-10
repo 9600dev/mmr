@@ -168,6 +168,16 @@ def _gate_cases(draw):
 # the profile's suppressions fails Hypothesis's differing_executors check in the
 # second one (_mutmut_hyp.py). This file is part of the mutation oracle.
 # ---------------------------------------------------------------------------
+#
+# What is meant to outlive a redesign, and what is not. The two properties of
+# this section hand ``RiskGate.evaluate`` a store, and their guard against
+# vacuity (``readable.reads >= 1``) says that the history is read INSIDE the
+# gate. That is today's mechanism, not the harm. A gate that is handed its
+# history as an input, read off the event loop by its caller, makes those two
+# lines false: the properties are then restated over that input, which is a
+# revision of this file by its four-point protocol. The statements through the
+# real Trader further down name no mechanism - no opening order at the broker,
+# an exit still placed - and are the part a redesign has to keep.
 
 @_SETTINGS
 @given(case=_gate_cases(), how=st.sampled_from(sorted(_FAILURES)))
@@ -260,6 +270,21 @@ class _TraderHistory:
         return self.inner.query_since(since, event_type)
 
 
+class _TraderHistoryFailing(_TraderHistory):
+    """The same store, whose failing reads fail the way ``how`` names (the
+    class above always fails as a lock held by another process)."""
+
+    def __init__(self, inner, first_failing, how):
+        super().__init__(inner, first_failing)
+        self.how = how
+
+    def query_since(self, since, event_type=None):
+        try:
+            return super().query_since(since, event_type)
+        except duckdb.IOException:
+            raise _FAILURES[self.how]() from None
+
+
 def _trader(tmp_path, unreadable):
     """The review harness's coordinated Trader (real journal, lifecycle tracker,
     executioner and gate; a broker that acknowledges and never fills) over a
@@ -330,6 +355,37 @@ class TestNoOpeningOrderReachesTheBrokerOnAnUnreadableHistory:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @pytest.mark.parametrize('how', sorted(_FAILURES))
+    async def test_the_open_is_not_placed_however_the_read_fails(self, tmp_path, how, unreadable, path):
+        """Every failure of the list at the top, where an order path would handle it.
+
+        The gate is synchronous, so a deadline for its history read - the cure
+        for the read that stalls the loop - lands where an order path CALLS the
+        gate, and a read that gave up arrives there as a ``TimeoutError``.
+        Answering that with an approval at the two call sites leaves every
+        statement about the gate above true, and the test above too (it fails
+        the read as a held lock): it has to fail here. One opening order; the
+        kinds of opening order are the test above.
+
+        A read that raises nothing and simply has not answered when a deadline
+        expires needs a clock: that case is
+        ``tests/test_no_storage_on_event_loop.py`` (an opening order is never
+        at the broker before its order history has answered).
+        """
+        trader = _trader(tmp_path, unreadable)
+        trader.history = _TraderHistoryFailing(trader.event_store, trader.history.first_failing, how)
+        trader.risk_gate = RiskGate(trader.risk_gate.limits, trader.history)
+        try:
+            refused = await _open(trader, path, 'open-on-a-history-read-that-failed')
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == [], f'an opening order reached the broker ({how}): {_sent(trader)}'
+            assert not refused.is_success()
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
     @pytest.mark.parametrize('contract, quantity', _OPENS)
     async def test_the_same_open_is_placed_when_the_history_can_be_read(self, tmp_path, contract, quantity, path):
         """The control: nothing else about this order, book or account refuses it."""
@@ -386,6 +442,14 @@ class TestWhatTheRefusalSays:
         assert not result.approved
         assert any(str(state).startswith('unevaluable:') for state in result.checks.values()), result.checks
 
+    # The two cases below will not flip together. Once the gate answers an
+    # unreadable history itself, the approve path's refusal can say that
+    # nothing was sent. The direct path's cannot yet, whatever the gate does:
+    # Trader.place_order_simple turns a failed result into rx.throw and the RPC
+    # handler builds a new SuccessFail from the exception, without the flag
+    # (correction 9 of the wave-2 gap register; the mechanism behind the
+    # register's BUG-30). Measured with the exception arm made to set
+    # not_submitted: the approve-path case passed, the direct-path case did not.
     @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
         'decision needed: 20 - the refusal of an open on an unreadable history reaches the caller through '
         'the exception arm of the intent wrapper, which never states that nothing was sent: '
