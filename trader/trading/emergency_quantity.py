@@ -188,8 +188,12 @@ class EmergencySizing(NamedTuple):
 @deal.ensure(
     # Published plus every opening fill beyond its checkpoint, added in the
     # order the sizing adds them (so the comparison is exact in floating point).
+    # Guarded by type: a holding that is not a number at all comes back as it
+    # went in when no receipt touches it, and this clause must not be what
+    # raises (the executor converts with float() before it calls).
     lambda _: bool(
-        _.result.refusal is not None or _.result.superseded or math.isnan(_.result.quantity)
+        _.result.refusal is not None or _.result.superseded
+        or not isinstance(_.result.quantity, (int, float)) or math.isnan(_.result.quantity)
         or _.result.quantity <= functools.reduce(
             lambda bound, seen: (bound + max(0.0, sum([float(value) for value in seen.fills]) - seen.checkpoint)
                                  if seen.opening and seen.fills else bound),
