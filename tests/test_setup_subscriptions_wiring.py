@@ -295,9 +295,15 @@ async def test_an_empty_position_list_is_flat_only_once_this_connection_has_read
     connection ib_async's own startup fetch of positions times out, so its
     list is empty because it was never loaded. Neither "empty" may be believed
     (a SELL would then be an opening short): until MMR's own read completes on
-    the new connection the last known holdings answer. Once the read
-    completes, the broker's answer stands - an account that is now flat reads
-    flat, however stale the cache."""
+    the new connection the last known holdings answer.
+
+    Nor is "nothing listed for THIS account" an answer while that read is
+    still arriving. The login manages two accounts and TWS answers for both,
+    one row at a time; when the master account's rows come first, ib_async's
+    list is no longer empty and still holds no word about ours.
+
+    Once the read completes, the broker's answer stands - an account that is
+    now flat reads flat, however stale the cache."""
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         gateway, trader = stack.gateway, stack.trader
         script_book(gateway)
@@ -323,11 +329,54 @@ async def test_an_empty_position_list_is_flat_only_once_this_connection_has_read
         assert fresh.positions() == [], 'ib_async has not been told anything on this connection'
         assert holdings(trader) == before, 'not loaded yet is not flat'
 
+        gateway.position_rows(MASTER)                 # the answer begins: the master account's rows, no end yet
+        assert [(p.account, p.contract.symbol) for p in fresh.positions()] == [(MASTER, 'AAA')]
+        assert holdings(trader) == before, 'another account\'s rows are not evidence that this one is flat'
+
         gateway.release('positions')
         await reconnecting
         expected = {} if after_the_outage == 'flat' else {(ACCOUNT, 'BBB'): -40.0}
         assert holdings(trader) == expected, 'the broker has answered on this connection'
         assert {p.account for p in fresh.positions()} >= {MASTER}, 'the master account is still reported by IB'
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP07-F: the positions-synced marker guards the EMPTY list only - while this connection\'s positions read '
+    'is still arriving, the rows of the pinned account delivered so far are returned as its whole holdings'))
+async def test_the_rows_delivered_so_far_are_not_this_account_s_holdings(tmp_path, monkeypatch):
+    """The same reconnect with nothing closed at the broker: the account is
+    still long 100 AAA and short 40 BBB. The answer to the new connection's
+    read has begun - the AAA row is in; the BBB row and the end of the answer
+    are not. The short is still there. Taken for the whole account, the one
+    row says it is gone: the BUY that covers it is then an opening order, and
+    is gated - or refused - as one. Until the read has completed the last
+    known holdings answer, as they do for a list that is still empty."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        first = await stack.connect()
+        before = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        control(holdings(trader) == before, 'both positions are known before the outage')
+
+        gateway.drop()
+        shorten_startup_sync(monkeypatch, 1.0)
+        asked = gateway.count('positions')
+        gateway.hold('positions')
+        reconnecting = asyncio.create_task(stack.connect())
+        try:
+            await gateway.received('positions', count=asked + 2)
+            control(stack.ib is not first and stack.ib.positions() == [], 'a new connection that has been told nothing')
+            control(holdings(trader) == before, 'while the list is empty the last known holdings answer')
+
+            gateway.position_rows(ACCOUNT, first=1)
+            control([(p.account, p.contract.symbol) for p in stack.ib.positions()] == [(ACCOUNT, 'AAA')],
+                    'one row of this account has arrived; the answer has not ended')
+            assert holdings(trader) == before
+        finally:
+            gateway.release('positions')
+            await reconnecting
+        control(holdings(trader) == before, 'the completed read says the same')
 
 
 # ---------------------------------------------------------------------------------------------

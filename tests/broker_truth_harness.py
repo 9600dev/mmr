@@ -385,6 +385,18 @@ class ScriptedGateway:
     def hold_position(self, account: str, contract: Contract, size, cost) -> None:
         self.positions[(account, contract.conId)] = (contract, D(size), D(cost))
 
+    def position_rows(self, account: str, *, first: Optional[int] = None, ib: Optional[IB] = None) -> None:
+        """PART of an answer to a positions request arrives: the rows of
+        ``account`` (its ``first`` rows only, when given) - and not the
+        positionEnd that closes the answer. TWS answers for every account of
+        the login, one row at a time; a client that looks between two socket
+        reads sees ib_async's table half filled."""
+        wrapper = self.wire(ib).ib.wrapper
+        rows = [(owner, contract, size, cost) for (owner, _con_id), (contract, size, cost) in self.positions.items()
+                if owner == account]
+        for owner, contract, size, cost in rows[:first]:
+            wrapper.position(owner, contract, size, cost)
+
 
 # ---------------------------------------------------------------------- the stack
 class _Published:
