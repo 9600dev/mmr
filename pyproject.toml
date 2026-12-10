@@ -647,13 +647,18 @@ pytest_add_cli_args_test_selection = [
     "tests/test_executor_holding_scenarios.py",
     "tests/test_executor_close_identity.py",
     # WP-13: what constrains signal_codec.py and signal_handoff.py. The two
-    # specs, and the worker-boundary file for the exact words of each refusal
+    # specs, the worker-boundary file for the exact words of each refusal
     # (the spec says only THAT a payload is refused, so a mutated message
-    # survives it). NOT tests/invariants/test_tick_routing.py (it exercises
-    # strategy_runtime.py, outside only_mutate - see _ORACLE_EXCLUSIONS) and NOT
-    # the tests/test_runtime_* files: test_runtime_executor_composition.py walks
+    # survives it), and the contracts file: it holds wrong bodies to each
+    # contract and pins the contracts' own second opinions (the interval table
+    # and its lookup are code in signal_handoff.py, mutated like the rest - a
+    # second opinion that went soft would otherwise survive). NOT
+    # tests/invariants/test_tick_routing.py (it exercises strategy_runtime.py,
+    # outside only_mutate - see _ORACLE_EXCLUSIONS) and NOT the
+    # tests/test_runtime_* files: test_runtime_executor_composition.py walks
     # trader/ by AST, which does not survive mutmut's rewritten copy of the tree.
     "tests/invariants/test_signal_codec.py",
     "tests/invariants/test_signal_handoff_fields.py",
     "tests/test_worker_signal_boundary.py",
+    "tests/test_signal_contracts.py",
 ]

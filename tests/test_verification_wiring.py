@@ -130,6 +130,16 @@ _CROSSHAIR_EXCLUSIONS = {
     # failure is symbolic values meeting C code, which no rewrite of this
     # function fixes short of reimplementing the inverse normal CDF.
     'trader.simulation.selection_bias.expected_max_sharpe',
+    # WP-13. Exactly the bar for entry stated above: under CrossHair,
+    # BarSize.to_pandas_freq raises "SystemError: Objects/dictobject.c: bad
+    # argument to internal function" for EVERY bar size (its dict display of 21
+    # enum-keyed entries; seventeen entries are fine), the conversion's own
+    # `except Exception` answers 0.0 - "unknown" - and every path satisfies any
+    # contract that allows unknown. A body that answers sixty seconds for every
+    # bar size was "confirmed over all paths". The domain is 21 bar sizes and
+    # None, so the contract is evaluated for all of it at run time instead
+    # (tests/test_signal_contracts.py), and wrong bodies are held to it there.
+    'trader.strategy.signal_handoff.bar_interval_seconds',
 }
 
 
