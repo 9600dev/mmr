@@ -1,0 +1,633 @@
+"""Pinned scenarios of the executor's holding lifecycle: what a holding survives.
+
+Each scenario drives a REAL AutoExecutor (temporary DuckDB + SQLite journal,
+its own queue and worker dispatch) against the model broker of
+tests/executor_model_broker.py - two instruments, an order book whose fills,
+cancels and lost replies are separate events, and one clock for both sides, so
+nothing here depends on the wall clock.
+
+They are the reproductions of the 2026-12 verification review turned into
+tests. Until now each of these was a wrong implementation that passed every
+test that executed it:
+
+* a holding given up on the CLOSE path while the broker still has it, because
+  the position report trails the fill (the fix of the 2026-12-09 incident was
+  tested on the reconcile path only);
+* a broker reply that does not SAY its position list is complete, believed;
+* an externally closed holding retired without its stop being cancelled;
+* fills of a working entry never applied once an older cancelled intent of the
+  same instrument has settled;
+* a second close sent beside one that is in flight but has no order id yet;
+* an exit that proceeds past (or waits for) an entry with no broker evidence.
+
+One family is exhaustive rather than an example: the service is killed at EVERY
+call a close makes to the trader, before and after the call takes effect, and
+restarted - never two closes, never the manual shares, and exactly one point
+at which the exit is left to an operator (pinned as today's behaviour).
+
+Two defects are pinned as strict xfails (tests/invariants/README.md, policy 2):
+BUG-16 (an external retirement cancels only the tracked stop: four routes, one
+of them found while building the lifecycle machine) and BUG-54 (a disaster stop
+that cannot be priced is silently absent).
+"""
+import collections
+import logging
+from types import SimpleNamespace
+
+import pytest
+
+from executor_model_broker import ALPHA, BRAVO, ExecutorHarness, ProcessDies
+
+OWNER = 'orb_alpha'
+OTHER = 'vwap_bravo'
+
+
+@pytest.fixture
+def harness():
+    with ExecutorHarness() as built:
+        yield built
+
+
+def _statuses(harness, strategy=OWNER, conid=ALPHA.conid):
+    return [row[2] for row in harness.rows() if (row[0], row[1]) == (strategy, conid)]
+
+
+def _own_sells(harness, strategy=OWNER, conid=ALPHA.conid):
+    """Every SELL carrying the strategy's reference that can still execute."""
+    return harness.broker.working(owner=strategy, conid=conid, action='SELL')
+
+
+def _open_owned(harness, quantity=140, strategy=OWNER, instrument=ALPHA, **fields):
+    harness.buy(strategy, instrument.conid, quantity, **fields)
+    held = harness.holding(strategy, instrument.conid)
+    assert held is not None and held['quantity'] == quantity
+    return held
+
+
+# ---------------------------------------------------------------------------
+# A holding the broker still has is never given up (the close path).
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('exit_request', ['sell signal', 'operator close'])
+def test_a_close_right_after_the_fill_does_not_give_up_the_holding(harness, exit_request):
+    """The broker reports an execution before the position it creates.
+
+    Found live 2026-12-09 on the reconcile path. The close path asks the same
+    question - "is there anything left to sell?" - and a wrong answer there
+    retires the holding with 140 shares at the broker: no stop (none can be
+    planned until the position is listed), no exit and no attribution.
+    """
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)          # the account holds something else: the book is not empty
+    broker.report_lag = True                    # ...and this fill's position report trails it
+    _open_owned(harness)
+    assert broker.position(ALPHA.conid) == 140
+    assert [row['conId'] for row in broker.position_rows()] == [BRAVO.conid]
+    assert broker.working_stops(OWNER, ALPHA.conid) == []
+
+    harness.clock.advance(50)                   # the next bar completes; the fill is still under a minute old
+    if exit_request == 'sell signal':
+        harness.sell(OWNER, ALPHA.conid)
+    else:
+        report = harness.operator_close(OWNER, ALPHA.conid, 'flatten before the close')
+        assert report['status'] == 'PENDING'
+
+    assert _statuses(harness) == ['OPEN'], 'the holding was given up while the broker still has it'
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    close, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+    assert close['status'] == 'WAITING'
+    assert broker.placed(owner=OWNER, action='SELL') == []
+
+    broker.deliver_position_reports()           # the report arrives
+    harness.manage()
+
+    sold, = broker.placed(owner=OWNER, conid=ALPHA.conid, action='SELL', kinds=('close',))
+    assert sold['totalQuantity'] == 140 and sold['status'] == 'Filled'
+    assert broker.position(ALPHA.conid) == 0 and broker.position(BRAVO.conid) == 5
+    assert harness.holding(OWNER, ALPHA.conid) is None and _statuses(harness) == ['CLOSED']
+    assert broker.violations == []
+
+
+def test_a_holding_closed_elsewhere_long_after_its_fill_is_retired_by_the_close_path(harness):
+    """The twin: the same read an hour after the fill IS evidence, and the exit ends there."""
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    _open_owned(harness)
+    harness.clock.advance(3600)
+    broker.external_flatten(ALPHA.conid)        # sold in TWS; the strategy's stop is still working
+
+    harness.sell(OWNER, ALPHA.conid)
+
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY']
+    assert harness.holding(OWNER, ALPHA.conid) is None
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == []
+    assert _own_sells(harness) == [], 'the close path cancels every own stop before it asks'
+    close, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+    assert close['status'] == 'RESOLVED' and close['payload']['never_submitted'] is True
+    assert broker.position(BRAVO.conid) == 5 and broker.violations == []
+
+
+def test_a_position_read_that_does_not_say_it_is_complete_retires_nothing(harness):
+    """A reply without ``positions_complete`` (an older trader build, a new adapter) is incomplete.
+
+    Every fake in the suite supplied the flag, so its fail-closed default could
+    be flipped unnoticed: the reply below would then read "complete, and the
+    instrument is absent", an hour after the fill.
+    """
+    broker = harness.broker
+    _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    harness.clock.advance(3600)
+    answer = broker.execution_snapshot
+
+    def without_the_flag(intent_id='', order_ids=None):
+        reply = answer(intent_id=intent_id, order_ids=order_ids)
+        del reply['positions_complete']
+        reply['positions'] = []
+        return reply
+
+    broker.execution_snapshot = without_the_flag
+    harness.executor._snapshot_cache = None
+    assert harness.executor._position_snapshot() == ({}, False)
+
+    harness.manage()
+
+    assert _statuses(harness) == ['OPEN'] and harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    assert broker.cancel_calls == [] and _own_sells(harness) == [stop]
+    assert broker.position(ALPHA.conid) == 140
+
+
+# ---------------------------------------------------------------------------
+# A retired holding leaves nothing working (reconcile path).
+# ---------------------------------------------------------------------------
+
+def test_an_external_close_retires_the_holding_and_takes_its_tracked_stop_with_it(harness):
+    """The stop here is still working at the broker when reconciliation runs
+    (tests/test_seams.py's trim-to-zero test passes when reconcile cancels nothing:
+    its stop is already gone by then)."""
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    held = _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    assert held['protective_order_id'] == stop['orderId']
+    harness.clock.advance(3600)
+    broker.external_flatten(ALPHA.conid)
+    assert _own_sells(harness) == [stop], 'premise: nobody cancelled the stop when the position was sold'
+
+    harness.manage()
+
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY']
+    assert broker.cancel_calls == [stop['orderId']]
+    assert _own_sells(harness) == [], 'a GTC stop was left working with no position behind it'
+    assert broker.violations == []
+
+
+@pytest.fixture
+def stop_whose_reply_was_lost(harness):
+    """BUG-16, route (a): the stop is working, its placement reply never arrived, and the
+    position is sold elsewhere before a later pass records the stop's id on the holding."""
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    broker.faults['protective'] = 'lose_reply'
+    _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    assert stop['auxPrice'] == 92.0
+    assert harness.holding(OWNER, ALPHA.conid)['protective_order_id'] is None
+    harness.clock.advance(3600)
+    broker.external_flatten(ALPHA.conid)
+    for _ in range(3):
+        harness.manage()
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY']
+    return stop
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-16: an external retirement cancels only the tracked stop - a stop '
+                                       'whose placement reply was lost stays working with no position behind it')
+def test_no_stop_outlives_an_external_retirement_when_its_placement_reply_was_lost(
+        harness, stop_whose_reply_was_lost):
+    assert _own_sells(harness) == [], (
+        f"order {stop_whose_reply_was_lost['orderId']} is a GTC SELL STP for 140 with no position behind it")
+
+
+@pytest.fixture
+def two_stops_for_one_holding(harness):
+    """BUG-16, route (b): another authorised workflow replaced the stop with two halves that
+    carry the strategy's reference; the holding records one of them."""
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    _open_owned(harness)
+    original, = broker.working_stops(OWNER, ALPHA.conid)
+    broker.broker_cancels(original['orderId'])
+    halves = [broker.stop_placed_elsewhere(OWNER, ALPHA.conid, 70, 92.0) for _ in range(2)]
+    harness.manage()
+    assert harness.holding(OWNER, ALPHA.conid)['protective_order_id'] in halves
+    assert sorted(row['orderId'] for row in broker.working_stops(OWNER, ALPHA.conid)) == halves
+    harness.clock.advance(3600)
+    broker.external_flatten(ALPHA.conid)
+    for _ in range(2):
+        harness.manage()
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY']
+    return halves
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-16: an external retirement cancels only the tracked stop - the other '
+                                       'half of a two-stop protection stays working')
+def test_no_stop_outlives_an_external_retirement_when_the_holding_had_two(harness, two_stops_for_one_holding):
+    assert _own_sells(harness) == []
+
+
+@pytest.fixture
+def close_order_resting_when_the_position_is_sold_elsewhere(harness):
+    """BUG-16, route (c), found by the lifecycle machine's model (2026-12-10): the strategy's own
+    close was accepted and is resting unfilled - a market order sent after the close is held by
+    IB until the next open - when the operator sells the position by hand."""
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    _open_owned(harness)
+    harness.clock.advance(60)
+    broker.fill_next = 0                        # accepted, not executed
+    harness.sell(OWNER, ALPHA.conid)
+    broker.fill_next = None
+    resting, = broker.working_closes(OWNER, ALPHA.conid)
+    assert resting['totalQuantity'] == 140 and broker.working_stops(OWNER, ALPHA.conid) == []
+    harness.clock.advance(3600)
+    broker.external_flatten(ALPHA.conid)
+    for _ in range(3):
+        harness.manage()
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and broker.position(ALPHA.conid) == 0
+    return resting
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-16: an external retirement cancels only the tracked stop - the '
+                                       'holding\'s own resting close order stays working and sells short when '
+                                       'it executes')
+def test_no_close_order_outlives_an_external_retirement(
+        harness, close_order_resting_when_the_position_is_sold_elsewhere):
+    assert _own_sells(harness) == [], (
+        f"order {close_order_resting_when_the_position_is_sold_elsewhere['orderId']} is a SELL 140 MKT in the "
+        f"strategy's name with no position behind it")
+
+
+@pytest.fixture
+def reentry_beside_an_orphan_stop(harness, stop_whose_reply_was_lost):
+    """BUG-16, the consequence: the strategy re-enters at half the price."""
+    broker = harness.broker
+    broker.instruments[ALPHA.conid] = ALPHA._replace(price=50.0)
+    harness.clock.advance(60)
+    _open_owned(harness)
+    harness.manage()
+    held = harness.holding(OWNER, ALPHA.conid)
+    assert held['avg_cost'] == 50.0
+    assert _own_sells(harness), 'premise: the new holding has a stop working in its name'
+    return held
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-16: the orphan stop of the earlier holding is adopted by the next '
+                                       'entry by quantity alone - a stop ABOVE the new entry price')
+def test_a_new_entry_is_never_protected_by_a_stop_priced_off_an_earlier_holding(
+        harness, reentry_beside_an_orphan_stop):
+    cost = reentry_beside_an_orphan_stop['avg_cost']
+    for stop in _own_sells(harness):
+        assert 0 < stop['auxPrice'] < cost, (
+            f"SELL STP at {stop['auxPrice']} for an entry at {cost}: that is an immediate exit, not protection")
+
+
+# ---------------------------------------------------------------------------
+# Every working intent is reconciled, whatever sorts before it.
+# ---------------------------------------------------------------------------
+
+def test_a_later_fill_is_applied_although_an_older_cancelled_intent_has_settled(harness):
+    """Five minutes after the day's first cancelled stop there is a settled intent in the
+    journal, and it sorts before everything updated later. Stopping at it meant the fills
+    of every later entry were never applied by management: no holding, no stop, no time exit."""
+    broker = harness.broker
+    _open_owned(harness)
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    assert _statuses(harness) == ['CLOSED']
+    harness.clock.advance(301)
+    harness.manage()
+    settled = [row for row in harness.intents(strategy=OWNER, conid=ALPHA.conid)
+               if row['status'] == 'CANCELLED' and row['payload'].get('reconciled_terminal')]
+    assert len(settled) == 1 and settled[0]['kind'] == 'PROTECTIVE', 'premise: the cancelled stop has settled'
+
+    broker.fill_next = 40                       # the next entry is accepted and partly filled
+    harness.buy(OWNER, ALPHA.conid, 140)
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 40
+    entry = broker.placed(owner=OWNER, conid=ALPHA.conid, action='BUY')[-1]
+    order = [row['intent_id'] for row in harness.intents(strategy=OWNER, conid=ALPHA.conid)]
+    assert order.index(settled[0]['intent_id']) < order.index(entry['clientIntentId']), (
+        'premise: the settled intent is read before the working entry')
+    broker.fill(entry['orderId'], 60)           # more of it fills later
+    harness.manage()
+
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 100
+    assert sum(broker.remainder(stop) for stop in broker.working_stops(OWNER, ALPHA.conid)) == 100
+    assert broker.violations == []
+
+
+# ---------------------------------------------------------------------------
+# One executable close per holding.
+# ---------------------------------------------------------------------------
+
+def _fault_the_durable_close_once(harness, monkeypatch):
+    """The durable close's position read raises once, so the journal-independent
+    emergency path takes the exit over (as a storage or transport fault does)."""
+    read = harness.executor._position_snapshot
+    state = {'fail': True}
+
+    def flaky():
+        if state['fail']:
+            state['fail'] = False
+            raise RuntimeError('positions read failed mid-close')
+        return read()
+
+    monkeypatch.setattr(harness.executor, '_position_snapshot', flaky)
+
+
+def test_a_close_in_flight_without_an_order_id_keeps_a_second_close_from_being_sent(harness, monkeypatch):
+    """The emergency reduction is working at the broker and can be read back by its reference
+    only (order id 0). It has no order id to show - and still owns the holding's reduction."""
+    broker = harness.broker
+    _open_owned(harness)
+    broker.fill_next = 0                        # the reduction is accepted and rests unfilled
+    _fault_the_durable_close_once(harness, monkeypatch)
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    emergency, = broker.placed(owner=OWNER, kinds=('emergency',))
+    assert emergency['totalQuantity'] == 140 and emergency['status'] == 'Submitted'
+    broker.report_by_reference_only(emergency['permId'] - 10_000)
+
+    for _ in range(3):
+        harness.manage()
+
+    closes = {row['intent_id']: row for row in harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')}
+    restored = closes.pop(emergency['clientIntentId'])
+    durable, = closes.values()
+    assert (restored['status'], restored['payload']['order_ids']) == ('WORKING', [])
+    assert durable['status'] == 'WAITING' and not durable['payload'].get('order_ids')
+    assert broker.placed(owner=OWNER, kinds=('close',)) == [], 'a second close was sent beside the first'
+    assert [row['permId'] for row in broker.working_closes(OWNER, ALPHA.conid)] == [emergency['permId']]
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
+    assert broker.violations == []
+
+
+def test_a_close_that_holds_a_broker_order_id_reserves_the_reduction_whatever_its_status(harness):
+    """The other half of the same rule, on a hand-made journal row.
+
+    No path of the current executor leaves a close in a status outside
+    SUBMITTING / UNKNOWN / WORKING while it holds an order id; a row restored
+    from a backup or written by another build can. Its order id is broker
+    evidence, and a second submitter beside it is the failure the rule exists
+    to prevent.
+    """
+    broker = harness.broker
+    held = _open_owned(harness)
+    broker.faults['cancel'] = 'refuse'          # the stop cannot be cancelled: the close stays pending
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    durable, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+    assert durable['status'] == 'WAITING' and len(broker.working_stops(OWNER, ALPHA.conid)) == 1
+    other = harness.executor.intents.restore_exit(
+        'emergency-restored-from-another-build', OWNER, ALPHA.conid,
+        dict(bar_ts=durable['payload']['bar_ts'], reason='restored', order_ids=[777], emergency=True,
+             ownership_epoch=held['ownership_epoch'], ownership_started_at=held['ownership_started_at'],
+             exit_request_active=True))
+    harness.executor.intents.update(other, status='WAITING')
+
+    for _ in range(3):
+        harness.manage()
+
+    assert broker.placed(owner=OWNER, kinds=('close', 'emergency')) == []
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
+    assert len(broker.working_stops(OWNER, ALPHA.conid)) == 1, 'and its own stop was left in place meanwhile'
+    assert broker.violations == []
+
+
+# ---------------------------------------------------------------------------
+# An exit and an entry that left no broker evidence.
+# ---------------------------------------------------------------------------
+
+def test_today_an_exit_waits_for_an_entry_that_left_no_broker_evidence(harness):
+    """PINS TODAY'S BEHAVIOUR - the intended outcome is the owner's to state.
+
+    A pyramid add whose submission vanished (no reply, no order, no claim at the
+    trader) leaves an entry intent with no broker order id. A SELL then waits:
+    the size of the exit is not final while that entry might still fill. The
+    alternative - sell what is held now and keep the request for the add - is
+    equally defensible; what must not happen unnoticed is a silent change from
+    one to the other, which is what this test is for. While it waits the
+    holding keeps its stop, and nothing is logged about the wait (recorded in
+    the 2026-12 review as an observability gap).
+    """
+    broker = harness.broker
+    _open_owned(harness, pyramid_max_adds=1)
+    harness.clock.advance(60)
+    broker.faults['approve'] = 'vanish'
+    harness.buy(OWNER, ALPHA.conid, 140, pyramid_max_adds=1)
+    stuck, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='OPEN', active=True)
+    assert stuck['status'] == 'UNKNOWN' and not stuck['payload'].get('order_ids')
+    assert broker.position(ALPHA.conid) == 140
+
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    for _ in range(5):
+        harness.manage()
+
+    close, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+    assert close['status'] == 'WAITING' and not close['payload'].get('order_ids')
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == []
+    assert broker.cancel_calls == []
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    assert broker.remainder(stop) == 140
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
+    assert harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='OPEN', active=True)[0]['intent_id'] \
+        == stuck['intent_id']
+    assert broker.violations == []
+
+
+def test_an_exit_cancels_an_entry_that_is_still_working_and_sells_what_it_bought(harness):
+    """The contrast: an entry WITH a broker order is cancelled first, its fills are applied,
+    and the exit is sized on what was really bought - 40, not the 140 asked for."""
+    broker = harness.broker
+    broker.hold_manual(ALPHA.conid, 100)        # shares in the same instrument that are not the strategy's
+    broker.fill_next = 40
+    harness.buy(OWNER, ALPHA.conid, 140)
+    entry, = broker.placed(owner=OWNER, action='BUY')
+    assert entry['status'] == 'Submitted' and harness.holding(OWNER, ALPHA.conid)['quantity'] == 40
+    broker.fill_next = None
+
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+
+    assert entry['status'] == 'Cancelled' and entry['filled'] == 40
+    sold, = broker.placed(owner=OWNER, action='SELL', kinds=('close',))
+    assert sold['totalQuantity'] == 40
+    assert broker.position(ALPHA.conid) == 100, 'the manual shares are not the strategy\'s to sell'
+    assert harness.holding(OWNER, ALPHA.conid) is None and _own_sells(harness) == []
+    assert broker.violations == []
+
+
+# ---------------------------------------------------------------------------
+# The service dies while it closes: every point at which it can.
+# ---------------------------------------------------------------------------
+
+def _die_while_closing(index, when, rests):
+    """140 owned beside 100 manual shares; SELL; the service dies at its ``index``-th call to
+    the trader (``before`` it takes effect / ``after``); it is restarted; the market fills what
+    rests; six management passes with five minutes between. None once ``index`` is past the
+    last call the close makes."""
+    with ExecutorHarness() as harness:
+        broker = harness.broker
+        broker.hold_manual(ALPHA.conid, 100)
+        _open_owned(harness)
+        harness.clock.advance(60)
+        broker.fill_next = 0 if rests else None
+        calls = broker.die_at(index, when)
+        try:
+            harness.sell(OWNER, ALPHA.conid)
+        except ProcessDies:
+            pass
+        else:
+            broker.live()
+            return None
+        broker.fill_next = None
+        left_behind = harness.executor.intents.all(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+        harness.restart()
+        for _ in range(6):
+            for row in broker.working_closes(OWNER, ALPHA.conid):
+                broker.fill(row['permId'] - 10_000)
+            harness.clock.advance(301)
+            harness.manage()
+        held = harness.holding(OWNER, ALPHA.conid)
+        return SimpleNamespace(
+            died_in=calls[-1], claim=left_behind[0] if left_behind else None,
+            sent=bool(left_behind) and broker.claims.get(left_behind[0]['intent_id']) == 'SENT',
+            held=held['quantity'] if held else 0.0, position=broker.position(ALPHA.conid),
+            closes=[(row['totalQuantity'], row['status']) for row in broker.placed(kinds=('close', 'emergency'))],
+            stops=[broker.remainder(row) for row in broker.working_stops(OWNER, ALPHA.conid)],
+            own_sells=_own_sells(harness), violations=list(broker.violations),
+            pending=[(row['kind'], row['status']) for row in harness.intents(strategy=OWNER, active=True)])
+
+
+@pytest.mark.parametrize('rests', [False, True], ids=['close-fills-at-once', 'close-rests-then-fills'])
+@pytest.mark.parametrize('when', ['before', 'after'])
+def test_the_service_dying_at_any_call_of_a_close_never_sells_twice_and_loses_only_what_it_says(when, rests):
+    """Every call the close makes to the trader, one death each (about a dozen), then a restart.
+
+    Whatever the point: at most ONE close order ever exists, it is for the 140 the strategy
+    owns, and the 100 manual shares are never touched. What becomes of the EXIT depends on
+    how far it got, and there are exactly three cases:
+
+    * not yet claimed in the journal - the request was only in the dead process's memory.
+      Nothing was sent, the holding keeps its stop, and a later signal or bar asks again;
+    * claimed - the exit completes after the restart with no further signal, whether or
+      not the order had already been placed when the service died;
+    * PINS TODAY'S BEHAVIOUR: proposed, and the approval never left the process. The close
+      stays SUBMITTING for good: its proposal says a submission may have begun and the trader
+      has no record that proves it did not, so nothing re-sends it - and the stop was
+      cancelled before the close was proposed. The holding sits with no stop and no exit
+      until an operator resolves the intent (`mmr strategies resolve-intent`). An entry in
+      the same state is released by proof (its proposal is still PENDING); a close has no
+      such proof today. Reported in the 2026-12 verification, not fixed here.
+    """
+    seen = collections.Counter()
+    for index in range(40):
+        outcome = _die_while_closing(index, when, rests)
+        if outcome is None:
+            break
+        where = f'died {when} call {index} ({outcome.died_in})'
+        assert outcome.violations == [], where
+        assert len(outcome.closes) <= 1 and outcome.position in (100.0, 240.0), where
+        claim = outcome.claim
+        if claim is None:
+            seen['not yet claimed'] += 1
+            assert (outcome.held, outcome.position, outcome.closes, outcome.stops) == (140.0, 240.0, [], [140.0]), where
+            assert outcome.pending == [('PROTECTIVE', 'WORKING')], where
+        elif claim['status'] == 'SUBMITTING' and claim['payload'].get('proposal_id') and not outcome.sent:
+            seen['approval never left'] += 1
+            assert (outcome.held, outcome.position, outcome.closes) == (140.0, 240.0, []), where
+            assert outcome.stops == [] and outcome.pending == [('CLOSE', 'SUBMITTING')], where
+        else:
+            seen['claimed'] += 1
+            assert (outcome.held, outcome.position, outcome.closes) == (0.0, 100.0, [(140.0, 'Filled')]), where
+            assert outcome.own_sells == [] and outcome.pending == [], where
+    else:
+        pytest.fail('the close never completed without dying: the enumeration did not end')
+    assert index >= 10, 'the close made implausibly few calls: the enumeration is not looking at it'
+    assert seen['not yet claimed'] >= 1 and seen['claimed'] >= 4, seen
+    assert seen['approval never left'] == (1 if when == 'before' else 0), seen
+
+
+# ---------------------------------------------------------------------------
+# Two strategies, two instruments: one holding's exit touches nothing else.
+# ---------------------------------------------------------------------------
+
+def test_closing_one_holding_leaves_the_other_strategy_and_the_other_instrument_alone(harness):
+    broker = harness.broker
+    _open_owned(harness, 140, OWNER, ALPHA)
+    _open_owned(harness, 30, OTHER, ALPHA)
+    _open_owned(harness, 16, OWNER, BRAVO)
+    assert broker.position(ALPHA.conid) == 170 and broker.position(BRAVO.conid) == 16
+    before = {(row['orderRef'], row['conId']): (broker.remainder(row), row['auxPrice'])
+              for row in broker.working_stops()}
+    assert before == {(OWNER, ALPHA.conid): (140, 92.0), (OTHER, ALPHA.conid): (30, 92.0),
+                      (OWNER, BRAVO.conid): (16, 34.27)}
+
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+
+    sold, = broker.placed(action='SELL', kinds=('close',))
+    assert (sold['orderRef'], sold['conId'], sold['totalQuantity']) == (OWNER, ALPHA.conid, 140)
+    assert broker.position(ALPHA.conid) == 30 and broker.position(BRAVO.conid) == 16
+    assert harness.holding(OWNER, ALPHA.conid) is None
+    assert harness.holding(OTHER, ALPHA.conid)['quantity'] == 30
+    assert harness.holding(OWNER, BRAVO.conid)['quantity'] == 16
+    after = {(row['orderRef'], row['conId']): (broker.remainder(row), row['auxPrice'])
+             for row in broker.working_stops()}
+    assert after == {key: value for key, value in before.items() if key != (OWNER, ALPHA.conid)}
+    assert broker.violations == []
+
+
+# ---------------------------------------------------------------------------
+# BUG-54: a disaster stop that cannot be priced.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def protection_seen_by_an_operator(request, caplog):
+    """A priced holding under a given stop percentage, after three management passes:
+    its working stops, and every WARNING-or-louder line that mentions protection."""
+    pct, price = request.param
+    with caplog.at_level(logging.INFO), ExecutorHarness(protective_pct=pct, quiet=False) as harness:
+        harness.broker.instruments[ALPHA.conid] = ALPHA._replace(price=price)
+        held = _open_owned(harness)
+        for _ in range(3):
+            harness.manage()
+        stops = harness.broker.working_stops(OWNER, ALPHA.conid)
+        assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and harness.broker.position(ALPHA.conid) == 140
+    # The holding is real and its cost is known: nothing about it is "pending".
+    assert held['cost_evaluable'] and held['avg_cost'] == price
+    warnings = [record.getMessage() for record in caplog.records
+                if record.levelno >= logging.WARNING
+                and any(word in record.getMessage().lower() for word in ('protect', 'stop'))]
+    return SimpleNamespace(price=price, stops=stops, warnings=warnings)
+
+
+@pytest.mark.parametrize('protection_seen_by_an_operator', [('8', 100.0), ('99', 100.0), ('8', 0.02)],
+                         ids=['default', 'ninety-nine-percent', 'two-cent-entry'], indirect=True)
+def test_a_holding_whose_stop_can_be_priced_has_one(protection_seen_by_an_operator):
+    seen = protection_seen_by_an_operator
+    stop, = seen.stops
+    assert stop['totalQuantity'] == 140 and 0 < stop['auxPrice'] < seen.price
+    assert stop['orderType'] == 'STP' and stop['action'] == 'SELL'
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
+                                       'executor places nothing and logs nothing - the only dead-feed protection '
+                                       'is silently absent')
+@pytest.mark.parametrize('protection_seen_by_an_operator', [('100', 100.0), ('150', 100.0), ('8', 0.0101)],
+                         ids=['hundred-percent', 'above-hundred-percent', 'sub-cent-stop'], indirect=True)
+def test_a_holding_without_a_stop_says_why(protection_seen_by_an_operator):
+    """For a holding with a readable quantity and cost: a stop, or a WARNING naming why none can be."""
+    seen = protection_seen_by_an_operator
+    assert seen.stops or seen.warnings, 'no disaster stop and not a word about it at WARNING or above'
