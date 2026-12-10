@@ -264,6 +264,8 @@ _ORACLE_EXCLUSIONS = {
     # Sequence-level test of orchestration (9,000 cells through the real chokepoint in a booted
     # trader_service): too slow to run per mutant; its teeth are the execution-model kill matrix.
     'tests/invariants/test_execution_chokepoint_table.py',
+    # Sequences through the whole booted trader stack: too slow per kernel mutant; its teeth are the kill matrix.
+    'tests/invariants/test_execution_path.py',
 }
 
 
