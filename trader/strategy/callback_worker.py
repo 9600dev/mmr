@@ -22,7 +22,6 @@ an explicit error, never a silently ignored safety setting.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields
-import datetime as dt
 import hashlib
 import importlib.util
 import json
@@ -192,37 +191,19 @@ def _send_json(conn, value):
 
 
 def _signal_dict(signal):
-    from trader.trading.strategy import Signal
-    if signal is None:
-        return None
-    if not isinstance(signal, Signal):
-        raise TypeError(f'on_prices must return Signal or None, got {type(signal).__name__}')
-    values = {field.name: getattr(signal, field.name) for field in fields(Signal)}
-    values['action'] = signal.action.name
-    values['date_time'] = signal.date_time.isoformat()
-    values['close_by_time'] = signal.close_by_time.isoformat() if signal.close_by_time else None
-    return values
+    """Child side of the signal pipe; the rules are ``signal_codec.signal_to_wire``.
+
+    Imported here, not at module level: the child imports this module before
+    ``_child_main`` has pointed the configuration at the parent's.
+    """
+    from trader.trading.signal_codec import signal_to_wire
+    return signal_to_wire(signal)
 
 
 def _signal_from_dict(values):
-    from trader.objects import Action
-    from trader.trading.strategy import Signal
-    if values is None:
-        return None
-    if not isinstance(values, dict) or set(values) != {field.name for field in fields(Signal)}:
-        raise ValueError('malformed strategy signal response')
-    values = dict(values)
-    values['action'] = Action[values['action']]
-    values['date_time'] = dt.datetime.fromisoformat(values['date_time'])
-    if values['close_by_time'] is not None:
-        values['close_by_time'] = dt.time.fromisoformat(values['close_by_time'])
-    if not isinstance(values['source_name'], str) or not isinstance(values['metadata'], dict):
-        raise ValueError('signal source_name and metadata must be a string and a mapping')
-    for key in ('probability', 'risk', 'quantity'):
-        if (isinstance(values[key], bool) or not isinstance(values[key], (int, float))
-                or not math.isfinite(values[key])):
-            raise ValueError(f'signal {key} must be finite numeric data')
-    return Signal(**values)
+    """Parent side of the signal pipe; the rules are ``signal_codec.signal_from_wire``."""
+    from trader.trading.signal_codec import signal_from_wire
+    return signal_from_wire(values)
 
 
 def _apply_memory_limit(limit: int | None) -> None:
