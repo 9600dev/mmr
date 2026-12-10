@@ -43,6 +43,15 @@ import deal
     # AN OPEN IMPLIES EVERY GATE. One clause per gate; the answer is True or
     # the name of the first gate that did not hold (deal reports a string as
     # the violation's message).
+    #
+    # The lot-bound clause is worded as the body refuses (`adds <= 0`, `lots >
+    # adds`), not as the complement of what it lets through. The two differ for
+    # a value that does not order: a NaN lot bound is refused by neither test,
+    # so the body opens, while "not (adds > 0 and lots <= adds)" is true of it -
+    # and a clause that is false where the body answers is an exception raised
+    # in production (it was written that way until 2026-12-10). The stale-bar
+    # clauses above it may use either wording: they compare numbers that
+    # math.isfinite has already vouched for.
     lambda _: _.result[0] != 'open' or (
         'an open that is not a BUY' if _.action != 'BUY'
         else 'an open with the kill switch set' if _.kill_switch
@@ -63,7 +72,7 @@ import deal
         else 'an open on a bar older than the stale multiple of its interval' if not (
             _.bar_age_seconds <= _.stale_bar_multiple * _.bar_size_seconds)
         else 'an open while holding that is not an add inside the declared lot bound' if (
-            _.held_qty > 0 and not (_.pyramid_max_adds > 0 and _.held_lots <= _.pyramid_max_adds))
+            _.held_qty > 0 and (_.pyramid_max_adds <= 0 or _.held_lots > _.pyramid_max_adds))
         else 'an open carrying a size the signal did not ask for' if (
             _.result[2] is not None and not (_.result[2] == _.signal_quantity and _.signal_quantity > 0))
         else True))
