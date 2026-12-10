@@ -13,9 +13,12 @@ This file is the comparison:
 * ``TestTheStatusesIbAsyncHas`` writes ib_async's own classification out and
   fails when the installed library disagrees (a new status, a moved one).
 * ``TestEveryHandWrittenList`` finds every literal collection of status words
-  in the source tree, requires each to be in a catalogue that says what it
-  means, and checks its members against ib_async's sets. A new hand-written
-  list, or a word added to or dropped from an old one, fails here.
+  in the source tree - two or more of them, whatever else the collection
+  holds, or a single one alone - requires each to be in a catalogue that says
+  what it means, and checks its members against ib_async's sets. A new
+  hand-written list, or a word added to or dropped from an old one, fails
+  here. (Not found: a status compared one at a time with ``==``, and a list
+  built at run time.)
 * The remaining classes drive the lists that decide something on the order
   path with every status there is: the book's open-order count, the working
   orders reduction coordination sees (on a real ``IB``, with a second
@@ -70,7 +73,8 @@ WORKING_TODAY = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submi
 BUG_46_MARKER = ('BUG-46: ValidationError and ApiUpdate - a live order carrying a warning, such as the 2109 '
                  'every MKT / STP order draws - are not in this list of working statuses')
 BUG_46_OUTAGE = ('BUG-46: an order that ended while the socket was down stays Disconnected in the book '
-                 'and is counted open until restart')
+                 'and is counted open until restart (the test replays the resync of Trader.setup_subscriptions '
+                 'by hand: a fix made there has to be made in the replay too before this marker can expire)')
 BUG_46_KEY = 'BUG-46: the book keys orders by order id alone, so orders of different clients collapse into one'
 
 # Source-text tests are meaningless on mutmut's generated trampolines.
@@ -120,6 +124,8 @@ MEANINGS = {
     'finished or unknown': DONE | {'Unknown'},
     # it ended without (necessarily) filling: rejected, cancelled, expired
     'dead': DONE - {'Filled'},
+    # it ended by filling
+    'filled': frozenset({'Filled'}),
     # the broker has confirmed it is working
     'confirmed': frozenset({'PreSubmitted', 'Submitted'}),
     'confirmed or filled': frozenset({'PreSubmitted', 'Submitted', 'Filled'}),
@@ -129,6 +135,8 @@ MEANINGS = {
     'working': WORKING_TODAY,
     # ... or might: the socket dropped and nobody knows
     'working or uncertain': WORKING_TODAY | UNCERTAIN,
+    # not a broker observation at all: this process lost its socket
+    'uncertain': UNCERTAIN,
 }
 WORKING_MEANINGS = ('working', 'working or uncertain')
 
@@ -144,7 +152,7 @@ CATALOGUE = {
     ('trader/sdk.py', 'MMR.compute_resize_plan'): ['finished'],
     ('trader/sdk.py', 'MMR.status'): ['finished'],
     ('trader/strategy/auto_executor.py', '<module>'): ['working'],            # _WORKING_STATUSES
-    ('trader/strategy/auto_executor.py', 'AutoExecutor._reconcile_intent'): ['finished'],
+    ('trader/strategy/auto_executor.py', 'AutoExecutor._reconcile_intent'): ['finished', 'filled'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._adopt_observed_protectives'): ['finished', 'finished'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._protective_rows'): ['working'],
     ('trader/strategy/auto_executor.py', 'AutoExecutor._opening_is_broker_terminal'): ['finished'],
@@ -153,7 +161,7 @@ CATALOGUE = {
     ('trader/trading/execution_replay.py', 'replay_execution_history'): ['finished or unknown', 'finished or unknown'],
     ('trader/trading/executioner.py', 'TradeExecutioner._coordinate_reduction'): ['finished'],
     ('trader/trading/order_acceptance.py', '<module>'): ['confirmed or filled', 'dead'],
-    ('trader/trading/order_lifecycle.py', '<module>'): ['confirmed', 'dead'],
+    ('trader/trading/order_lifecycle.py', '<module>'): ['confirmed', 'filled', 'dead', 'uncertain'],
     ('trader/trading/reconciliation.py', '<module>'): ['working'],            # _WORKING
     ('trader/trading/trading_runtime.py', 'Trader._live_submitted_trades'): ['finished'],
     ('trader/trading/trading_runtime.py', 'Trader.working_trades'): ['finished'],
@@ -163,21 +171,23 @@ CATALOGUE = {
 
 
 def _strings_of(node):
-    """The string members of a literal set / tuple / list (also inside
-    ``frozenset(...)`` / ``set(...)``), or None."""
+    """``(the string members, how many members there are)`` of a literal set /
+    tuple / list (also inside ``frozenset(...)`` / ``set(...)``), or None."""
     if (isinstance(node, ast.Call) and getattr(node.func, 'id', '') in ('frozenset', 'set', 'tuple', 'list')
             and len(node.args) == 1):
         node = node.args[0]
     if not isinstance(node, (ast.Set, ast.Tuple, ast.List)) or not node.elts:
         return None
-    if not all(isinstance(element, ast.Constant) and isinstance(element.value, str) for element in node.elts):
-        return None
-    return [element.value for element in node.elts]
+    return ([element.value for element in node.elts
+             if isinstance(element, ast.Constant) and isinstance(element.value, str)], len(node.elts))
 
 
 class _StatusLiterals(ast.NodeVisitor):
-    """Every literal collection that holds two or more order-status words and
-    nothing else (bar 'Unknown', MMR's own word for a replayed fill)."""
+    """Every literal collection that holds two or more order-status words -
+    whatever else it holds beside them - or one status word and nothing else.
+
+    (One status word among other things is not taken for a status list: a row
+    of column headers may say 'Filled'.)"""
 
     def __init__(self):
         self.scope, self.found, self._inner = [], [], set()
@@ -190,10 +200,11 @@ class _StatusLiterals(ast.NodeVisitor):
     visit_FunctionDef = visit_AsyncFunctionDef = visit_ClassDef = _scoped
 
     def generic_visit(self, node):
-        words = _strings_of(node)
-        if words is not None and id(node) not in self._inner:
-            members = frozenset(words)
-            if len(members & EVERY_STATUS) >= 2 and members <= EVERY_STATUS | {'Unknown'}:
+        literal = _strings_of(node)
+        if literal is not None and id(node) not in self._inner:
+            members, size = frozenset(literal[0]), literal[1]
+            statuses = len(members & EVERY_STATUS)
+            if statuses >= 2 or (statuses == 1 and size == 1):
                 if isinstance(node, ast.Call):
                     self._inner.add(id(node.args[0]))        # frozenset({...}): count the set once
                 self.found.append(('.'.join(self.scope) or '<module>', members))
@@ -219,6 +230,22 @@ def _catalogued_working_lists():
 
 @reads_source
 class TestEveryHandWrittenList:
+    def test_what_the_scan_takes_for_a_list_of_statuses(self):
+        visitor = _StatusLiterals()
+        visitor.visit(ast.parse(
+            "GONE = {'Cancelled', 'Inactive', ''}\n"                    # status words beside something else
+            "FILLED = frozenset({'Filled'})\n"                          # a single status, alone
+            "ALSO = ('Filled',)\n"
+            "MIXED = {'Submitted', OTHER, 'Filled'}\n"
+            "HEADERS = ['Symbol', 'Filled', 'Avg price']\n"             # one status word among other things: not a list
+            "PROPOSALS = ('PENDING', 'APPROVED')\n"                     # another vocabulary
+            "class Book:\n"
+            "    def is_working(self, status):\n"
+            "        return status in ('PreSubmitted', 'Submitted', None)\n"))
+        assert visitor.found == [
+            ('<module>', {'Cancelled', 'Inactive', ''}), ('<module>', {'Filled'}), ('<module>', {'Filled'}),
+            ('<module>', {'Submitted', 'Filled'}), ('Book.is_working', {'PreSubmitted', 'Submitted'})]
+
     def test_every_list_of_status_words_in_the_tree_is_catalogued(self):
         found = _literals_in_the_tree()
         uncatalogued = sorted(set(found) - set(CATALOGUE))
@@ -244,7 +271,7 @@ class TestEveryHandWrittenList:
             for members, meaning in zip(lists, CATALOGUE.get(key, [])):
                 if meaning in WORKING_MEANINGS:
                     assert not members & DONE, f'{key}: a finished status is listed as working'
-                elif meaning in ('finished', 'finished or unknown', 'dead', 'shown as gone'):
+                elif meaning in ('finished', 'finished or unknown', 'dead', 'filled', 'shown as gone'):
                     assert not members & (ACTIVE | UNCERTAIN), f'{key}: a status that may still execute is listed as finished'
 
     @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_MARKER)
@@ -377,7 +404,11 @@ class TestTheOpenOrderCount:
 
         # `ended` fills during the outage. The reconnect builds a fresh IB,
         # the same book subscribes to it, and the open-orders sync lists the
-        # one order the broker still has (Trader.setup_subscriptions).
+        # one order the broker still has. This is Trader.setup_subscriptions
+        # written out by hand (the book's five events, then book.on_next for
+        # every order of reqAllOpenOrdersAsync): no test drives that method
+        # yet, so a fix placed THERE - rather than in the book - will not turn
+        # this test green until the replay below is replaced by the real call.
         new, new_gateway = real_ib()
         asyncio.run(book.subscribe_to_eventkit_event(events(new)))
         new_gateway.open_order_rows.append((survivor_request, 'PreSubmitted', survivor.orderStatus.permId, 7))
@@ -551,6 +582,23 @@ class TestWorkingTrades:
         gateway.status(trade.order.orderId, status)
         assert trader._live_submitted_trades() == ([] if status in DONE else [trade])
         assert trader._submitted_trades == ([] if status in DONE else [trade])
+
+    def test_a_captured_receipt_is_still_believed_when_the_sessions_own_list_cannot_be_read(self):
+        # Not knowing is not evidence that the receipt is stale: dropped, a just-placed order nobody has
+        # confirmed yet would stop counting as working for whoever asks next.
+        ib, gateway = real_ib()
+        trade = ib.placeOrder(_stock(), new_stop_order('SELL', 10, 9.0, account=ACCOUNT, tif='GTC'))
+        gateway.accept(trade.order.orderId, 'PreSubmitted')
+
+        def unreadable():
+            raise ConnectionError('the session cannot list its trades')
+        trader = object.__new__(Trader)
+        trader.ib_account, trader.client = ACCOUNT, SimpleNamespace(ib=SimpleNamespace(trades=unreadable))
+        trader._submitted_trades = [trade]
+        assert trader._live_submitted_trades() == [trade] and trader._submitted_trades == [trade]
+        # ... whereas a session that CAN be read and does not track the receipt has moved on: a frozen copy
+        trader.client = SimpleNamespace(ib=SimpleNamespace(trades=lambda: []))
+        assert trader._live_submitted_trades() == [] and trader._submitted_trades == []
 
     @pytest.mark.parametrize('status', sorted(ACTIVE | UNCERTAIN))
     @pytest.mark.asyncio

@@ -351,7 +351,9 @@ class TestAnySequenceOfBrokerMessages:
         for trade, worked in _play([('accept', first), *events]):
             _check(trade, worked)
 
-    @pytest.mark.xfail(strict=True, reason=BUG_43)
+    # raises=: the two pinned examples run first and fail on one line, so what Hypothesis raises is that
+    # AssertionError itself (several DISTINCT failures would arrive as an exception group, and read as a failure).
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_43)
     @settings(max_examples=300, deadline=None)
     @example(events=[('error', 399)])
     @example(events=[('error', 404), ('accept', 'PreSubmitted')])

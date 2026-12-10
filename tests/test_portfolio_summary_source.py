@@ -17,7 +17,8 @@ then sends.
 
 What is pinned as it is TODAY, pending the owner's decision on what a failed
 live read should mean ("use the cache" or "unknown"): both readers answer a
-read that RAISES from the cache.
+read that RAISES from the cache, and the exit classifier's reader calls a
+remembered row whose size was never stated flat.
 
 Everything runs on a real ``IB`` (``tests/ib_boundary_harness.py``): the live
 tables are ib_async's own, filled from the gateway's frames, and the cache is
@@ -275,3 +276,17 @@ class TestThePositionsReader:
             trader.get_positions()
         assert trader._signed_position(AIG.conId) is None
         assert trader.order_reduces_exposure(AIG, 'SELL', 5) is False    # not provably an exit: gated like an open
+
+    def test_a_remembered_row_whose_size_was_never_stated_is_read_as_flat(self):
+        # TODAY'S BEHAVIOUR, pending the owner's decision on what an unknown
+        # size means: the exit classifier's reader says 0.0 - flat - for the
+        # row the executor's snapshot reports as NaN and the emergency close
+        # refuses. What it should say is the spec's strict xfail
+        # (tests/invariants/test_position_readers.py: every reader calls a
+        # size the broker did not state unknown); this is what it says now.
+        ib, gateway = real_ib()
+        trader = _trader(ib, synced=False)
+        gateway.position(ACCOUNT, AIG, None)                 # the last word on AIG: a message with no size
+        assert [(p.contract.conId, p.position) for p in trader.get_positions()] == [(AIG.conId, None)]
+        assert trader._signed_position(AIG.conId) == 0.0
+        assert trader.order_reduces_exposure(AIG, 'SELL', 5) is False    # flat: a SELL is an open, and gated as one

@@ -119,6 +119,15 @@ class TestTheMarginPreviewIsAWhatIf:
     def _preview_order(self):
         return new_limit_order('BUY', 100, 9.5, account=ACCOUNT, tif='DAY', orderRef='orb_x')
 
+    @staticmethod
+    def _the_only_order_frame(gateway):
+        """The preview's frame, once every order frame written is known to be
+        a what-if and there is exactly one of them."""
+        requests = gateway.place_requests()
+        flags = [request.order.whatIf for request in requests]
+        assert flags == [True], f'the preview wrote {len(flags)} order frame(s) with what-if flags {flags}: a live order'
+        return requests[0]
+
     @pytest.mark.asyncio
     async def test_the_frame_carries_the_flag_and_nothing_else_is_touched(self, stack):
         trader, ib, gateway = stack()
@@ -128,8 +137,7 @@ class TestTheMarginPreviewIsAWhatIf:
 
         margin = await trader.check_order_margin(_stock(), order)
 
-        request, = gateway.place_requests()
-        assert request.order.whatIf is True
+        request = self._the_only_order_frame(gateway)
         assert (request.order.action, request.order.totalQuantity, request.order.lmtPrice) == ('BUY', '100', 9.5)
         # the caller's own order is not the one that was marked, and was given no id
         assert order.whatIf is False and order.orderId == 0
@@ -154,8 +162,7 @@ class TestTheMarginPreviewIsAWhatIf:
 
         await TraderServiceApi(trader).check_order_margin(Stock('AUDIT', '', 'USD', conId=100, primaryExchange='NYSE'), order)
 
-        request, = gateway.place_requests()
-        assert request.order.whatIf is True
+        request = self._the_only_order_frame(gateway)
         assert request.contract.exchange == 'SMART'          # and the RPC boundary routed the blank exchange
         assert ib.trades() == []
 
@@ -167,8 +174,8 @@ class TestTheMarginPreviewIsAWhatIf:
             request.orderId, 201, 'Order rejected - reason:MARGIN CALCULATION IS NOT SUPPORTED')
         with pytest.raises(ValueError, match='refused by the broker: 201 Order rejected'):
             await trader.check_order_margin(_stock(), self._preview_order())
-        request, = gateway.place_requests()
-        assert request.order.whatIf is True and ib.trades() == []
+        self._the_only_order_frame(gateway)
+        assert ib.trades() == []
 
     @pytest.mark.asyncio
     async def test_a_preview_nobody_answers_is_bounded_and_was_still_a_what_if(self, stack):
@@ -177,8 +184,8 @@ class TestTheMarginPreviewIsAWhatIf:
         trader.WHATIF_TIMEOUT_S = 0.05
         with pytest.raises(TimeoutError, match='no margin reply'):
             await trader.check_order_margin(_stock(), self._preview_order())
-        request, = gateway.place_requests()
-        assert request.order.whatIf is True and ib.trades() == []
+        self._the_only_order_frame(gateway)
+        assert ib.trades() == []
 
 
 # ---------------------------------------------------------------------------
