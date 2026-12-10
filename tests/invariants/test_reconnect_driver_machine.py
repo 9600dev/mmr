@@ -437,6 +437,40 @@ def test_a_hangup_and_then_an_unanswered_request_are_met_within_one_outage():
     _run(trouble, lambda machine: machine.the_gateway_goes_down(), lambda machine: machine.the_gateway_comes_back())
 
 
+def test_pinned_one_answer_then_four_unanswered_requests_close_the_connection_at_the_fourth():
+    """TRIGGER-HAPPY as one sequence, because the machine seldom draws it: a
+    connection closed for silence AFTER it had answered needs an answered
+    request, then four unanswered ones, then two minutes, in that order.
+    Measured on the unchanged driver, ten runs: 7 of 413 generated sequences
+    got there; with the rule wrong (three misses for four) the machine alone
+    failed in 4 runs of 16. So the same statement where it does not depend on
+    a draw: one answered request, four unanswered - the trader closes the
+    link at the fourth and not before, and ends connected and subscribed on a
+    new one."""
+    state = _run(lambda machine: machine.time_passes(seconds=31.0),
+                 lambda machine: machine.the_next_live_requests_get_no_answer(silent=4),
+                 lambda machine: machine.time_passes(seconds=125.0))
+    first, second = state.gateway.sessions
+    assert first.closed_by == 'client' and first.index not in state.forced
+    assert first.outcomes_of('currentTime') == ['answered', 'silent', 'silent', 'silent', 'silent']
+    assert second.closed_by is None
+
+
+def test_pinned_three_unanswered_requests_and_then_an_answer_close_nothing_however_often():
+    """The other side of the same line: the count is of misses IN A ROW. Three
+    unanswered requests and an answer, twice over - six misses in five minutes
+    - and the connection is the one the trader started with."""
+    state = _run(lambda machine: machine.time_passes(seconds=31.0),
+                 lambda machine: machine.the_next_live_requests_get_no_answer(silent=3),
+                 lambda machine: machine.time_passes(seconds=125.0),
+                 lambda machine: machine.the_next_live_requests_get_no_answer(silent=3),
+                 lambda machine: machine.time_passes(seconds=125.0))
+    session, = state.gateway.sessions
+    assert session.closed_by is None
+    three_missed_and_an_answer = ['silent', 'silent', 'silent', 'answered']
+    assert session.outcomes_of('currentTime') == ['answered'] + three_missed_and_an_answer * 2
+
+
 # ------------------------------------------------------------------------- the model's own arithmetic
 
 def test_the_backoff_table_is_two_doubling_to_sixty_four_then_two_minutes():
