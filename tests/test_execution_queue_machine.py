@@ -353,6 +353,48 @@ def test_a_bar_is_served_before_a_management_pass_requested_at_the_same_clock_re
         execution_queue_module.time = real
 
 
+def test_a_management_pass_keeps_its_place_however_often_it_is_asked_for_again():
+    """The management slot holds ONE request: the first, with the instant it was asked for.
+    Management is asked for every second, so a pass that is waiting is asked for again and
+    again - and that changes nothing. A bar that arrived after the first request waits behind
+    that one pass; a pass that was asked for before the bar is not pushed behind it by its own
+    repeats.
+
+    Re-stamping the slot on every request puts management behind everything queued before its
+    LATEST repeat - under a steady stream of bars and entries, for good: no reconciliation,
+    no stop repair, no retried exit. That passed every example in this file and was caught
+    only by the machine above, which is a sample (2026-12-11 review).
+    """
+    clock = SteppedClock()
+    real = execution_queue_module.time
+    execution_queue_module.time = clock
+    try:
+        q = ExecutionWorkQueue()
+        first = ManagementWork()
+        assert q.put(first)                                 # asked for at 1000
+        clock.now += 1.0
+        bar = _work(KEYS[0], None, 'bar')
+        assert q.put(bar)                                   # a bar arrives at 1001
+        clock.now += 1.0
+        assert q.put(ManagementWork())                      # ...and management is asked for again at 1002
+        assert q.qsize() == 2, 'the repeat is the same request, not a second one'
+        assert q.metrics()['queue_oldest_seconds'] == 2.0, 'the slot is as old as its FIRST request'
+        assert q.get() is first, 'the pass asked for before the bar was pushed behind it, or swapped for its repeat'
+        assert q.get() is bar and q.qsize() == 0
+        with pytest.raises(queue.Empty):
+            q.get(timeout=0)
+
+        # Once that pass has been served the slot is free: the next request is a new one, behind the bar before it.
+        later_bar = _work(KEYS[1], None, 'later bar')
+        assert q.put(later_bar)
+        clock.now += 1.0
+        again = ManagementWork()
+        assert q.put(again)
+        assert q.get() is later_bar and q.get() is again
+    finally:
+        execution_queue_module.time = real
+
+
 def test_a_blocked_worker_is_woken_by_new_work():
     q = ExecutionWorkQueue()
     served = []
