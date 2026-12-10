@@ -364,6 +364,40 @@ def test_the_worker_module_imports_nothing_of_the_trading_system_at_import_time(
     assert [name for name in eager if name.split('.')[0] in ('trader', 'pandas', 'pyarrow', 'deal')] == []
 
 
+def test_the_child_writes_to_the_pipe_through_its_sender_and_nothing_else():
+    """The child's refusal of a non-finite number is ``_send_json``'s, and the
+    spec states that half of the boundary through that function
+    (tests/invariants/test_signal_codec.py). It is a statement about what leaves
+    the child only for as long as nothing else writes to the child's end of the
+    pipe: here, every use of the connection inside ``_child_main`` is a read, the
+    close, or the first argument of ``_send_json``; and the sender writes one
+    frame, after it has encoded and measured the whole response."""
+    tree = ast.parse(Path(callback_worker.__file__).read_text())
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    child, sender = functions['_child_main'], functions['_send_json']
+    assert child.args.args[0].arg == 'conn' and [argument.arg for argument in sender.args.args] == ['conn', 'value']
+
+    parents = {id(node): parent for parent in ast.walk(child) for node in ast.iter_child_nodes(parent)}
+    uses = []
+    for node in ast.walk(child):
+        if isinstance(node, ast.Name) and node.id == 'conn':
+            parent = parents[id(node)]
+            if isinstance(parent, ast.Attribute):
+                uses.append(parent.attr)
+            elif (isinstance(parent, ast.Call) and isinstance(parent.func, ast.Name) and parent.func.id == '_send_json'
+                  and parent.args and parent.args[0] is node):
+                uses.append('_send_json')
+            else:
+                uses.append(ast.dump(parent)[:60])
+    assert sorted(uses) == ['_send_json', '_send_json', '_send_json', 'close', 'recv_bytes']
+
+    written = [node for node in ast.walk(sender) if isinstance(node, ast.Call)
+               and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+               and node.func.value.id == 'conn']
+    assert [call.func.attr for call in written] == ['send_bytes']
+    assert sender.body[-1].value is written[0], 'the frame is written last: a refused response leaves no partial frame'
+
+
 # ---------------------------------------------------------------------------
 # Real spawned workers.
 # ---------------------------------------------------------------------------
