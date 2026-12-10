@@ -1,13 +1,32 @@
-"""A snapshot shows THIS account only, and never claims a completeness it lacks.
+"""A snapshot's positions and order rows are THIS account's, and a snapshot that could not read is not complete.
 
 ``Trader.execution_snapshot`` is what the AutoExecutor believes about the
 broker: which of its orders are working or filled, and what the account holds.
-Two things about it were pinned by nothing: that it is scoped to the pinned
-account (the live login manages two - a foreign position on the same
-instrument, a foreign order with the same number, an intent journaled for the
-other account), and that ``complete`` / ``orders_complete`` /
-``positions_complete`` turn False whenever a read failed or the socket went.
-Every one of those lines could be deleted with the suite green.
+Two things about it were pinned by nothing: that its positions and its order
+rows are scoped to the pinned account (the live login manages two - a foreign
+position on the same instrument, a foreign order with the same number, an
+intent journaled for the other account), and that ``complete`` /
+``orders_complete`` / ``positions_complete`` turn False whenever a read failed
+or the socket went. Every one of those lines could be deleted with the suite
+green.
+
+Two limits of what is said here:
+
+* One part of the answer is NOT scoped: the raw ``executions`` list.
+  docs/STRATEGY_EXECUTION_CONTRACT.md documents it as the journal's receipts,
+  filtered by requested order NUMBERS only - every account, every client,
+  whatever intent was asked for. What it holds is pinned as found at the end
+  of the production-stack tests, beside the order rows of the same answers,
+  so that nobody reads it as "this account's" or "this intent's" on the
+  strength of the tests around it.
+* "Not complete" is shown for what a snapshot's OWN reads and the tracker tell
+  it: a failed or unanswered read, a socket that went, an account that is not
+  managed, history that could not be replayed, a leg that was not observed,
+  an order the journal holds twice. One way to a false ``complete`` is known
+  and not closed: the history flag belongs to no connection, so a snapshot
+  served on a fresh connection before setup_subscriptions has run vouches for
+  the OLD connection's replay (BUG-53, pinned as a strict xfail in
+  tests/test_setup_subscriptions_wiring.py).
 
 Three layers:
 
@@ -33,7 +52,7 @@ from unittest.mock import AsyncMock
 import pytest
 from ib_async import Order, OrderStatus, Position, Stock, Trade
 
-from broker_truth_harness import broker_order, broker_stack, stock
+from broker_truth_harness import SESSION, broker_order, broker_stack, stock
 from review.test_review_order_contract import _coordinated_trader, _stock
 
 ACCOUNT, MASTER = 'DU_SCOPE', 'U_MASTER'
@@ -210,6 +229,71 @@ async def test_a_failed_positions_read_shows_no_positions_and_says_so(tmp_path):
 
 
 # =============================================================================================
+# The production stack: the raw `executions` list, pinned as found
+# =============================================================================================
+def receipts(snapshot) -> list:
+    return sorted((receipt['account'], receipt['execId'], receipt['orderId'], receipt['permId'])
+                  for receipt in snapshot['executions'])
+
+
+@pytest.mark.asyncio
+async def test_the_executions_list_is_every_receipt_in_the_journal_whoever_it_belongs_to(tmp_path):
+    """Pinned AS FOUND, and as documented - not as a property anybody should
+    lean on. docs/STRATEGY_EXECUTION_CONTRACT.md: "The raw `executions` array
+    contains diagnostic journal receipts, filtered only by requested numeric
+    order IDs. Without IDs it includes every receipt in the journal, which can
+    contain multiple accounts and broker clients. Receipts carry account,
+    permanent broker ID and numeric order ID; they omit client ID."
+
+    Three executions are in the broker's history when MMR connects: our stop
+    (order 31) sold 10, our cover (order 32) bought 5.5, and the MASTER
+    account's order - another client's, also numbered 31 - sold 1000. Beside
+    the order rows of the same answers, which are this account's and (asked
+    for by number) this client's:
+
+    * a snapshot of everything lists all three receipts, the master's too;
+    * asked for order 31 it lists both receipts numbered 31 - ours and the
+      other client's of the other account - beside ONE order row, ours;
+    * asked for an intent that never had an order it answers with no order
+      row and with every receipt in the journal.
+
+    So the list says nothing about an account, a client or an intent by being
+    there; a reader has to match each receipt (account and permanent id) to an
+    order row it trusts. "Any execution in the answer" is not evidence that
+    the intent asked for was ever submitted."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        stop, cover, foreign = script_book(gateway)
+        book = dict(gateway.positions)
+        gateway.execute(stop, 10, '9.4', exec_id='our-stop-fill', at=SESSION.at, heard=False)
+        gateway.execute(cover, '5.5', '19.0', exec_id='our-cover-fill', at=SESSION.at, heard=False)
+        gateway.execute(foreign, 1000, '12.0', exec_id='master-fill', at=SESSION.at, heard=False)
+        gateway.positions = book                    # the book script_book states is the book after those fills
+        await stack.connect()
+        await stack.settled()
+        ours_31, ours_32, theirs_31 = ((ACCOUNT, 'our-stop-fill', 31, STOP), (ACCOUNT, 'our-cover-fill', 32, COVER),
+                                       (MASTER, 'master-fill', 31, FOREIGN))
+
+        everything = await stack.trader.execution_snapshot()
+        assert receipts(everything) == sorted([ours_31, ours_32, theirs_31])
+        assert {(row['account'], row['permId']) for row in everything['orders']} == {(ACCOUNT, STOP), (ACCOUNT, COVER)}
+
+        by_number = await stack.trader.execution_snapshot(order_ids=[31])
+        assert receipts(by_number) == sorted([ours_31, theirs_31])
+        assert [(row['account'], row['clientId'], row['orderId'], row['permId']) for row in by_number['orders']] == [
+            (ACCOUNT, 7, 31, STOP)]
+
+        assert stack.trader.server_order_journal().claim('never-submitted', 'fingerprint', ACCOUNT) is True
+        for_the_intent = await stack.trader.execution_snapshot(intent_id='never-submitted')
+        assert for_the_intent['orders'] == []
+        assert receipts(for_the_intent) == sorted([ours_31, ours_32, theirs_31])
+
+        assert all(sorted(receipt) == ['account', 'cumQty', 'execId', 'orderId', 'permId', 'price', 'shares', 'time']
+                   for receipt in everything['executions']), 'a receipt names no client'
+        assert everything['execution_receipts_available'] is True
+
+
+# =============================================================================================
 # The table: every combination of what can go wrong
 # =============================================================================================
 OWN, OTHER = 'DU_REVIEW_FAKE', 'U_OTHER_MASTER'
@@ -275,8 +359,10 @@ async def test_a_snapshot_is_complete_only_when_nothing_at_all_went_wrong(
         assert snapshot['complete'] is (orders_read and positions_read and up and ours and history_read
                                         and leg != 'leg missing')
         assert not snapshot['account_confirmed'] or ours
-        # Whatever failed, nothing of another account is ever shown - and an
-        # order asked for by number is this client's, not the third client's 77.
+        # Whatever failed, no position and no order row of another account is
+        # shown - and an order asked for by number is this client's, not the
+        # third client's 77. (Positions and order rows: the raw `executions`
+        # list is not scoped at all - see the module docstring.)
         assert sorted((p['account'], p['conId'], p['position']) for p in snapshot['positions']) == (
             [(OWN, 100, 100.0), (OWN, 200, -40.5)] if positions_read else [])
         assert sorted((row['account'], row['clientId'], row['orderId']) for row in snapshot['orders']) == (
