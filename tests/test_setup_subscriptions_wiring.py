@@ -1,0 +1,494 @@
+"""What the broker says reaches MMR - and only after MMR has asked.
+
+``Trader.setup_subscriptions`` is where broker truth is wired in: it feeds IB's
+order statuses and executions to the order tracker (every ORDER_FILLED row in
+the ledger starts there), replays the broker's history on every connection,
+arms the retry for a replay that failed, and records that THIS connection has
+read positions - the one fact that lets an empty position list mean "flat".
+No test ran it to the end: until 2026-12-10 the only caller in the suite
+parked at the book subscription, and each of those lines could be deleted
+with every test green.
+
+Everything here runs the production objects (``Trader`` by its constructor,
+``IBAIORx``, ib_async's ``IB`` and its startup sync, the tracker, its journal,
+the DuckDB event store) against a scripted gateway on an in-memory socket -
+``tests/broker_truth_harness.py`` says exactly what is replaced.
+
+The book is not a unit one: two accounts under one login (the pinned paper
+account and a master holding the SAME instrument), a long and a short
+position, two working exits of this client, and another client's order that
+carries the same numeric order id as one of ours.
+"""
+import ast
+import asyncio
+import pathlib
+
+import pytest
+
+from broker_truth_harness import (SESSION, broker_order, broker_stack, control, shorten_startup_sync,
+                                  skip_reconnect_backoff, stock, until)
+from trader.trading import trading_runtime
+from trader.trading.trading_runtime import Trader
+
+ACCOUNT, MASTER = 'DU_WIRING', 'U_MASTER'
+AAA, BBB = stock('AAA', 111), stock('BBB', 222)
+STOP, COVER, ENTRY, FOREIGN = 3131, 3232, 3030, 9131          # permanent ids
+
+
+def script_book(gateway):
+    """Long 100 AAA and short 40 BBB in the pinned account, each behind a
+    working exit; the entry that opened the long filled earlier today; the
+    master account holds AAA too and has an order numbered like our stop."""
+    gateway.hold_position(ACCOUNT, AAA, 100, '10.5')
+    gateway.hold_position(ACCOUNT, BBB, -40, '20.25')
+    gateway.hold_position(MASTER, AAA, 5000, 10)
+    entry = broker_order(AAA, order_id=30, perm_id=ENTRY, account=ACCOUNT, action='BUY', quantity=100,
+                         owner='orb', intent='i-entry', lmtPrice=10.5)
+    stop = broker_order(AAA, order_id=31, perm_id=STOP, account=ACCOUNT, action='SELL', quantity=100,
+                        order_type='STP', owner='orb', intent='i-stop', status='PreSubmitted', auxPrice=9.5)
+    cover = broker_order(BBB, order_id=32, perm_id=COVER, account=ACCOUNT, action='BUY', quantity=40,
+                         owner='vwap', intent='i-cover', lmtPrice=19)
+    foreign = broker_order(AAA, order_id=31, perm_id=FOREIGN, account=MASTER, action='SELL', quantity=5000,
+                           owner='desk', client_id=9, lmtPrice=12)
+    gateway.orders += [entry, stop, cover, foreign]
+    # The entry's fill is history by the time MMR connects: nobody heard it live,
+    # and it moved the position script_book already states.
+    held = dict(gateway.positions)
+    gateway.execute(entry, 100, '10.5', exec_id='entry-fill', at=SESSION.at, heard=False)
+    gateway.positions = held
+    return entry, stop, cover, foreign
+
+
+def observations(tracker) -> list:
+    """Every observation handed to the tracker from here on, as (permId, is an execution)."""
+    seen, observe = [], tracker._observe
+
+    def spy(trade, fill=None, *, completed=False):
+        seen.append((trade.order.permId, fill is not None))
+        return observe(trade, fill, completed=completed)
+
+    tracker._observe = spy
+    return seen
+
+
+def holdings(trader) -> dict:
+    return {(p.account, p.contract.symbol): float(p.position) for p in trader.get_positions()}
+
+
+def ledger(stack, perm_id) -> list:
+    return [(event.action, event.quantity, event.price, event.strategy_name, event.conid, event.order_id)
+            for event in stack.fills() if event.metadata['broker_identity'].endswith(f':perm:{perm_id}')]
+
+
+# ---------------------------------------------------------------------------------------------
+# The first connection: everything the broker already knows.
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_what_the_broker_did_before_the_connection_is_known_once_it_is_up(tmp_path):
+    """A restart must not forget a working stop or today's fills: after the
+    connection is up the tracker holds every order the broker reports for this
+    client, with the broker's status and executed quantity, and the ledger has
+    the entry's fill - once."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        await stack.settled()
+
+        rows = stack.rows()
+        stop, cover, entry = rows[(ACCOUNT, STOP)], rows[(ACCOUNT, COVER)], rows[(ACCOUNT, ENTRY)]
+        assert (stop['status'], stop['action'], stop['orderType'], stop['filled'], stop['remaining']) == (
+            'PreSubmitted', 'SELL', 'STP', 0, 100)
+        assert (cover['status'], cover['action'], cover['filled'], cover['remaining']) == ('Submitted', 'BUY', 0, 40)
+        assert (entry['status'], entry['filled'], entry['fillQuantityKnown'], entry['remaining']) == (
+            'Filled', 100, True, 0)
+        assert (stop['orderRef'], stop['clientIntentId'], cover['orderRef']) == ('orb', 'i-stop', 'vwap')
+        assert (stop['orderId'], stop['clientId'], stop['conId']) == (31, 7, AAA.conId)
+        assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)]
+        assert len(stack.fills()) == 1
+
+        trader = stack.trader
+        assert trader._execution_history_ready is True
+        assert stack.tracker.health['replay_required'] is False and stack.tracker.health['healthy'] is True
+
+
+# ---------------------------------------------------------------------------------------------
+# Live: one broker message, one observation, one ledger row.
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_a_fill_reported_by_order_status_alone_reaches_the_ledger_once(tmp_path):
+    """orderStatus can be the only message that carries a fill (the execDetails
+    is lost, or late). It must become a ledger row, and one broker message must
+    be one observation - a second registration would double the tracker's work
+    on every status of every order."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        _entry, _stop, cover, _foreign = script_book(stack.gateway)
+        await stack.connect()
+        await stack.settled()
+        seen = observations(stack.tracker)
+
+        stack.gateway.execute(cover, 15, '19.02', exec_id='cover-1', at=SESSION.at, report_execution=False)
+        await stack.settled()
+
+        row = stack.rows()[(ACCOUNT, COVER)]
+        assert (row['status'], row['filled'], row['remaining'], row['avgFillPrice']) == ('Submitted', 15, 25, 19.02)
+        assert ledger(stack, COVER) == [('BUY', 15, 19.02, 'vwap', BBB.conId, 32)]
+        assert seen == [(COVER, False)]
+
+
+@pytest.mark.asyncio
+async def test_a_fill_reported_by_exec_details_alone_reaches_the_ledger_once(tmp_path):
+    """execDetails can arrive with no orderStatus beside it. It must become a
+    ledger row carrying the execution id; the status that follows later reports
+    the same shares and must not add them again."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        _entry, stop, _cover, _foreign = script_book(stack.gateway)
+        await stack.connect()
+        await stack.settled()
+        seen = observations(stack.tracker)
+
+        stack.gateway.execute(stop, 60, '9.41', exec_id='stop-1', at=SESSION.at, report_status=False)
+        await stack.settled()
+
+        row = stack.rows()[(ACCOUNT, STOP)]
+        assert (row['filled'], row['remaining'], row['action']) == (60, 40, 'SELL')
+        assert ledger(stack, STOP) == [('SELL', 60, 9.41, 'orb', AAA.conId, 31)]
+        assert [event.metadata.get('execId') for event in stack.fills()][-1] == 'stop-1'
+        assert seen == [(STOP, True)]
+
+        stack.gateway.report(stop)                    # the order status for the same 60 shares
+        await stack.settled()
+        assert stack.rows()[(ACCOUNT, STOP)]['status'] == 'PreSubmitted'
+        assert ledger(stack, STOP) == [('SELL', 60, 9.41, 'orb', AAA.conId, 31)]
+        assert seen == [(STOP, True), (STOP, False)]
+
+
+# ---------------------------------------------------------------------------------------------
+# Reconnects: nothing that happened across the gap is lost, and the feeds do not multiply.
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize('reconnects', [1, 2])
+async def test_what_happened_while_the_socket_was_down_is_replayed_on_every_reconnect(
+        tmp_path, monkeypatch, reconnects):
+    """The socket drops, the real reconnect loop runs (ib_async wipes its state;
+    IBAIORx builds a fresh IB and carries the handlers over). Whatever the
+    broker did meanwhile - here the stop filling in two pieces across two
+    outages - is in the tracker and the ledger afterwards, once; and each
+    broker message is still one observation."""
+    skip_reconnect_backoff(monkeypatch)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        _entry, stop, cover, _foreign = script_book(gateway)
+        await stack.connect()
+        stack.follow_the_socket()
+        await stack.settled()
+
+        filled = 0
+        for outage in range(1, reconnects + 1):
+            old = stack.ib
+            gateway.drop()
+            assert not old.isConnected() and old.trades() == []       # ib_async's own teardown
+            piece = 100 // reconnects
+            gateway.execute(stop, piece, '9.4', exec_id=f'outage-{outage}', at=SESSION.at, heard=False)
+            filled += piece
+            fresh = await stack.reconnected(old)
+            assert fresh is not old
+            await stack.settled()
+
+            row = stack.rows()[(ACCOUNT, STOP)]
+            assert row['filled'] == filled
+            assert row['status'] == ('Filled' if filled == 100 else 'PreSubmitted')
+            # Quantity, side, owner and instrument. The PRICE of a row learned
+            # in a replay has its own tests (test_execution_replay_session.py).
+            assert [(action, quantity, owner, conid, order_id)
+                    for action, quantity, _price, owner, conid, order_id in ledger(stack, STOP)] == [
+                ('SELL', piece, 'orb', AAA.conId, 31)] * outage
+            assert stack.trader._execution_history_ready is True
+            assert stack.tracker.health['replay_required'] is False
+
+            seen = observations(stack.tracker)
+            gateway.execute(cover, 5, '19.0', exec_id=f'status-{outage}', at=SESSION.at, report_execution=False)
+            gateway.execute(cover, 3, '19.0', exec_id=f'receipt-{outage}', at=SESSION.at, report_status=False)
+            await stack.settled()
+            assert seen == [(COVER, False), (COVER, True)], 'one message from the broker is one observation'
+            del stack.tracker._observe
+
+        assert sum(quantity for _action, quantity, *_rest in ledger(stack, STOP)) == filled
+        assert [quantity for _action, quantity, *_rest in ledger(stack, COVER)] == [5, 3] * reconnects
+        assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)]
+
+
+@pytest.mark.asyncio
+async def test_a_replay_that_failed_at_connect_is_retried_without_anyone_asking(tmp_path, monkeypatch):
+    """The gateway does not answer the history request at connect. Opens stay
+    refused while the history is unread - and nothing but the retry that
+    setup_subscriptions arms will ever read it."""
+    monkeypatch.setattr(Trader, '_EXECUTION_REPLAY_RETRY_S', 0.05)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        trader = stack.trader
+        await trader.client.connect_async()
+        completed_orders, unanswered = stack.ib.reqCompletedOrdersAsync, [asyncio.TimeoutError()]
+
+        def gateway_is_slow_once(api_only):
+            if unanswered:
+                raise unanswered.pop()
+            return completed_orders(api_only)
+
+        stack.ib.reqCompletedOrdersAsync = gateway_is_slow_once
+        await trader.connected_event()
+        assert trader._execution_history_ready is False
+        assert stack.tracker.health['replay_required'] is True and stack.tracker.health['healthy'] is False
+
+        await until(lambda: not stack.tracker.health['replay_required'], 'the armed retry to replay', timeout=5.0)
+        assert trader._execution_history_ready is True
+        await stack.settled()
+        assert stack.rows()[(ACCOUNT, ENTRY)]['filled'] == 100
+        assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)]
+
+
+# ---------------------------------------------------------------------------------------------
+# "Empty" means flat only after THIS connection has read positions.
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.parametrize('after_the_outage', ['flat', 'short_remains'])
+async def test_an_empty_position_list_is_flat_only_once_this_connection_has_read_positions(
+        tmp_path, monkeypatch, after_the_outage):
+    """While MMR was disconnected the broker closed positions. On the new
+    connection ib_async's own startup fetch of positions times out, so its
+    list is empty because it was never loaded. Until MMR's own read completes,
+    "empty" must not be believed (a SELL would then be an opening short): the
+    last known holdings answer. Once the read completes, the broker's answer
+    stands - an account that is now flat reads flat, however stale the cache."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        script_book(gateway)
+        first = await stack.connect()
+        before = {(ACCOUNT, 'AAA'): 100.0, (ACCOUNT, 'BBB'): -40.0}
+        assert holdings(trader) == before, 'the live list: this account only, sign kept'
+
+        gateway.drop()
+        shorten_startup_sync(monkeypatch, 1.0)        # the reconnect's startup fetch gives up after a second
+        del gateway.positions[(ACCOUNT, AAA.conId)]
+        if after_the_outage == 'flat':
+            del gateway.positions[(ACCOUNT, BBB.conId)]
+        asked = gateway.count('positions')
+        gateway.hold('positions')                     # neither ib_async's startup fetch nor MMR's read is answered
+        reconnecting = asyncio.create_task(stack.connect())
+        await gateway.received('positions', count=asked + 2)
+
+        fresh = stack.ib
+        assert fresh is not first and fresh.isConnected()
+        assert fresh.positions() == [], 'ib_async has not been told anything on this connection'
+        assert holdings(trader) == before, 'not loaded yet is not flat'
+
+        gateway.release('positions')
+        await reconnecting
+        expected = {} if after_the_outage == 'flat' else {(ACCOUNT, 'BBB'): -40.0}
+        assert holdings(trader) == expected, 'the broker has answered on this connection'
+        assert {p.account for p in fresh.positions()} >= {MASTER}, 'the master account is still reported by IB'
+
+
+# ---------------------------------------------------------------------------------------------
+# Every sequence of three: a fill heard by status, a fill heard by execution, a fill nobody heard.
+# ---------------------------------------------------------------------------------------------
+EVENTS = {
+    'status': 'the broker fills 20 and the client hears the order status only',
+    'receipt': 'the broker fills 20 and the client hears the execution only',
+    'outage': 'the socket drops, the broker fills 20 unheard, the client reconnects',
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sequence', [(a, b, c) for a in EVENTS for b in EVENTS for c in EVENTS],
+                         ids=lambda sequence: '-'.join(sequence))
+async def test_after_every_sequence_of_three_events_mmr_holds_what_the_broker_holds(tmp_path, sequence):
+    """A stop for the whole 60-share position fills in three pieces of 20, each
+    delivered one of three ways - all 27 orderings. After EVERY event the
+    tracker's executed quantity and status, the ledger's shares and the
+    position MMR reports equal the broker's; the last piece leaves the account
+    flat, which must read as flat however the cache was filled before."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        gateway.hold_position(ACCOUNT, AAA, 60, '10.5')
+        gateway.hold_position(MASTER, AAA, 5000, 10)
+        stop = broker_order(AAA, order_id=31, perm_id=STOP, account=ACCOUNT, action='SELL', quantity=60,
+                            order_type='STP', owner='orb', intent='i-stop', status='PreSubmitted', auxPrice=9.5)
+        gateway.orders.append(stop)
+        await stack.connect()
+        await stack.settled()
+        assert holdings(trader) == {(ACCOUNT, 'AAA'): 60.0}
+
+        for step, event in enumerate(sequence, start=1):
+            if event == 'outage':
+                gateway.drop()
+                gateway.execute(stop, 20, '9.4', exec_id=f'fill-{step}', at=SESSION.at, heard=False)
+                await stack.connect()
+            else:
+                gateway.execute(stop, 20, '9.4', exec_id=f'fill-{step}', at=SESSION.at,
+                                report_status=event == 'status', report_execution=event == 'receipt')
+            await stack.settled()
+
+            sold, where = 20 * step, f'after {sequence[:step]}'
+            row = stack.rows()[(ACCOUNT, STOP)]
+            assert row['filled'] == sold, where
+            if event != 'receipt':          # an execution alone does not carry the order's new status
+                assert row['status'] == ('Filled' if sold == 60 else 'PreSubmitted'), where
+            quantities = [quantity for _action, quantity, *_rest in ledger(stack, STOP)]
+            assert sum(quantities) == sold and min(quantities) > 0, where
+            assert {action for action, *_rest in ledger(stack, STOP)} == {'SELL'}, where
+            assert holdings(trader) == ({(ACCOUNT, 'AAA'): 60.0 - sold} if sold < 60 else {}), where
+            assert trader._execution_history_ready and not stack.tracker.health['replay_required'], where
+
+
+@pytest.mark.asyncio
+async def test_setup_refuses_to_run_on_a_socket_that_is_not_connected(tmp_path):
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        with pytest.raises(ConnectionError, match='not connected'):
+            await stack.trader.setup_subscriptions()
+        assert not hasattr(stack.trader, '_positions_synced_ib')
+        assert stack.trader._execution_history_ready is False
+
+
+@pytest.mark.asyncio
+async def test_a_disconnect_that_raises_does_not_leave_the_tracker_unfed(tmp_path, monkeypatch):
+    """The disconnect-before-connect is best effort: an event layout whose
+    disconnect raises (eventkit 1.x did, for a listener it did not hold) must
+    not cost the connect that follows it."""
+    from eventkit import Event
+    from trader.trading.order_lifecycle import OrderLifecycleTracker
+    disconnect = Event.disconnect
+
+    def raises_for_the_tracker(event, listener, *args, **kwargs):
+        if isinstance(getattr(listener, '__self__', None), OrderLifecycleTracker):
+            raise ValueError('listener is not connected')
+        return disconnect(event, listener, *args, **kwargs)
+
+    monkeypatch.setattr(Event, 'disconnect', raises_for_the_tracker)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        _entry, stop, cover, _foreign = script_book(stack.gateway)
+        await stack.connect()
+        stack.gateway.execute(cover, 15, '19.02', exec_id='cover-1', at=SESSION.at, report_execution=False)
+        stack.gateway.execute(stop, 60, '9.41', exec_id='stop-1', at=SESSION.at, report_status=False)
+        await stack.settled()
+        assert [quantity for _action, quantity, *_rest in ledger(stack, COVER)] == [15]
+        assert [quantity for _action, quantity, *_rest in ledger(stack, STOP)] == [60]
+
+
+# ---------------------------------------------------------------------------------------------
+# The two connect calls themselves.
+# ---------------------------------------------------------------------------------------------
+def test_the_tracker_is_connected_to_both_feeds_once_each_after_a_disconnect():
+    """Structural pin of the wiring itself: in setup_subscriptions the tracker
+    is connected exactly once to ``orderStatusEvent`` (on_trade) and once to
+    ``execDetailsEvent`` (on_execution) of the CURRENT ib, with a strong
+    reference, each after a disconnect of the same handler on the same event
+    (IBAIORx copies the handlers onto every fresh IB)."""
+    tree = ast.parse(pathlib.Path(trading_runtime.__file__).read_text())
+    setup, = [node for node in ast.walk(tree)
+              if isinstance(node, ast.AsyncFunctionDef) and node.name == 'setup_subscriptions']
+    names = {target.id: ast.unparse(node.value) for node in ast.walk(setup) if isinstance(node, ast.Assign)
+             for target in node.targets if isinstance(target, ast.Name)}
+
+    def calls(method):
+        found = []
+        for node in ast.walk(setup):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == method
+                    and node.args and ast.unparse(node.args[0]).startswith('self.order_tracker.')):
+                receiver = ast.unparse(node.func.value)
+                found.append((ast.unparse(node.args[0]), names.get(receiver, receiver),
+                              {keyword.arg: ast.unparse(keyword.value) for keyword in node.keywords}, node.lineno))
+        return sorted(found)
+
+    connects, disconnects = calls('connect'), calls('disconnect')
+    assert [(handler, event, keywords) for handler, event, keywords, _line in connects] == [
+        ('self.order_tracker.on_execution', 'self.client.ib.execDetailsEvent', {'keep_ref': 'True'}),
+        ('self.order_tracker.on_trade', 'self.client.ib.orderStatusEvent', {'keep_ref': 'True'}),
+    ]
+    assert [(handler, event) for handler, event, _keywords, _line in disconnects] == [
+        ('self.order_tracker.on_execution', 'self.client.ib.execDetailsEvent'),
+        ('self.order_tracker.on_trade', 'self.client.ib.orderStatusEvent'),
+    ]
+    for (_handler, _event, _keywords, connected_at), (*_same, disconnected_at) in zip(connects, disconnects):
+        assert disconnected_at < connected_at
+
+
+# ---------------------------------------------------------------------------------------------
+# The order book beside the tracker
+# ---------------------------------------------------------------------------------------------
+def announce(stack, order_id, perm_id):
+    """TWS announces a new order (openOrder, then orderStatus). Returns how
+    many entries the book made of it and how many updates were published."""
+    order = broker_order(BBB, order_id=order_id, perm_id=perm_id, account=ACCOUNT, action='BUY', quantity=5,
+                         owner='vwap', intent=f'i-{order_id}', lmtPrice=18)
+    stack.gateway.orders.append(order)
+    published = stack.trader.zmq_pubsub_server.messages
+    before = len(published)
+    stack.gateway.report(order)
+    return len(stack.trader.book.trades[order_id]), len(published) - before
+
+
+@pytest.mark.asyncio
+async def test_on_the_first_connection_one_broker_message_is_one_book_update(tmp_path):
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        assert announce(stack, 50, 5050) == (2, 2), 'openOrder and orderStatus: one entry and one update each'
+
+
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP07-E: IBAIORx copies the book\'s handlers onto every fresh IB and setup_subscriptions subscribes '
+    'the book again without a disconnect, so after a reconnect each newOrder / openOrder / orderModify / '
+    'cancelOrder event is entered in the book and published twice'))
+async def test_after_a_reconnect_one_broker_message_is_still_one_book_update(tmp_path):
+    """The tracker's two feeds are disconnected before they are connected; the
+    book's five are not."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        control(announce(stack, 50, 5050) == (2, 2), 'one entry and one update per message before the reconnect')
+        stack.gateway.drop()
+        await stack.connect()
+        assert announce(stack, 51, 5151) == (2, 2)
+
+
+# ---------------------------------------------------------------------------------------------
+# BUG-53
+# ---------------------------------------------------------------------------------------------
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-53: _execution_history_ready is a bare flag, not bound to the IB instance - a snapshot served on a '
+    'fresh connection before setup_subscriptions clears it reports complete on the OLD connection\'s replay'))
+async def test_a_snapshot_never_vouches_for_history_this_connection_has_not_replayed(tmp_path):
+    """The stop fills while the socket is down. The reconnect has reached the
+    point where the API is up and ib_async's startup sync is waiting for its
+    last answer; setup_subscriptions has not run on this connection. A
+    snapshot taken now may be incomplete, or it may replay - what it may not do
+    is call itself complete while still showing the stop as working."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader = stack.gateway, stack.trader
+        _entry, stop, _cover, _foreign = script_book(gateway)
+        first = await stack.connect()
+        await stack.settled()
+        control(stack.rows()[(ACCOUNT, STOP)]['status'] == 'PreSubmitted', 'the stop is working before the outage')
+
+        gateway.drop()
+        gateway.execute(stop, 100, '9.4', exec_id='filled-in-the-outage', at=SESSION.at, heard=False)
+        asked = gateway.count('executions')
+        gateway.hold('executions', times=1)           # the last request of ib_async's startup sync
+        reconnecting = asyncio.create_task(stack.connect())
+        try:
+            await gateway.received('executions', count=asked + 1)
+            control(stack.ib is not first and stack.ib.isConnected(), 'a new connection whose API is up')
+
+            snapshot = await trader.execution_snapshot()
+            rows = [row for row in snapshot['orders'] if row['permId'] == STOP]
+            control(len(rows) == 1, 'the snapshot shows the stop')
+            control([p['conId'] for p in snapshot['positions']] == [BBB.conId],
+                    'the snapshot read the NEW connection: the stop\'s shares are gone')
+            stop_is_known_filled = (rows[0]['status'], rows[0]['filled']) == ('Filled', 100)
+            assert not snapshot['complete'] or stop_is_known_filled
+            assert not snapshot['executions_complete'] or stop_is_known_filled
+        finally:
+            gateway.release('executions')
+            await reconnecting
