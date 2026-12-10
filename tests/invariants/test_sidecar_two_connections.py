@@ -357,3 +357,349 @@ def test_what_a_service_was_told_is_there_after_the_service_is_killed(tmp_path):
     finally:
         journal.journal.close()
         intents.journal.close()
+
+
+# ── the race again, placed where the other connection can get in ─────────────
+#
+# `_Step` stops the first call just before its first WRITE. For a call that
+# decides in one transaction and writes in a second, that is too late: by its
+# first write such a call owns the write lock again, the other connection
+# waits exactly as it does today, and every race above passes - while between
+# the two transactions both connections were free to read "not claimed".
+# Measured with a one-line split after the SELECT: the loser of
+# `ServerOrderJournal.claim` is handed `UNIQUE constraint failed`, and
+# `IntentStore.create` leaves one holding with two active CLOSE intents.
+#
+# Here the first call is stopped where the test says; SQLite is asked, through
+# a third connection that does not wait, whether another connection could
+# write at that moment; and the second call is made accordingly - there and
+# then, to its end, when it can get in, or left waiting behind the first when
+# it cannot. That is scheduling only. What is asserted is, as everywhere in
+# this file, what each connection was told and what both read afterwards.
+
+def _another_connection_could_write(path: str) -> bool:
+    probe = sqlite3.connect(path, timeout=0, isolation_level=None)
+    try:
+        probe.execute('BEGIN IMMEDIATE')
+    except sqlite3.OperationalError:
+        return False
+    else:
+        probe.execute('ROLLBACK')
+        return True
+    finally:
+        probe.close()
+
+
+class _StepUntil(_Step):
+    """A journal call on its own thread, stopped at most once: just before the
+    first statement for which `stop_before(its statements so far, this one)`
+    holds. Without a rule it is never stopped."""
+
+    def __init__(self, journal, call, stop_before=None):
+        self._journal = journal
+        self._stop_before = stop_before
+        self._statements: list[str] = []
+        super().__init__(journal, call)
+
+    def _trace(self, statement: str) -> None:
+        text = statement.lstrip().upper()
+        if self._stop_before is not None and self._stop_before(self._statements, text):
+            self._stop_before = None
+            self.progress.put('stopped')
+            assert self.resume.wait(60), 'the test never resumed this call'
+        elif text.startswith('BEGIN'):
+            self.progress.put('asks for a transaction')
+        self._statements.append(text)
+
+    def finish(self):
+        outcome = super().finish()
+        self._journal._connection.set_trace_callback(None)
+        return outcome
+
+
+def _after_its_first_read(statements: list[str], statement: str) -> bool:
+    """The call has read, and the next thing it does begins a transaction or
+    writes: the moment a decision taken on that read is about to be acted on."""
+    return (any(earlier.startswith('SELECT') for earlier in statements)
+            and statement.startswith(('BEGIN', 'INSERT', 'UPDATE', 'DELETE', 'REPLACE')))
+
+
+def _overtake(first_journal, first_call, second_journal, second_call, stop_before):
+    """Returns what each call was told, and whether the second was made - whole
+    - while the first stood where `stop_before` put it."""
+    first = _StepUntil(first_journal, first_call, stop_before).start()
+    stopped = first.until('stopped', 'finished') == 'stopped'
+    got_in = stopped and _another_connection_could_write(first_journal.path)
+    second = _StepUntil(second_journal, second_call).start()
+    if got_in or not stopped:
+        second.until('finished')                              # nothing is in its way
+    else:
+        second.until('asks for a transaction', 'finished')    # it is behind the first, which goes on now
+    first_outcome = first.finish()
+    second_outcome = second.finish()
+    return first_outcome, second_outcome, got_in
+
+
+def _claim_in_two_transactions(journal, intent_id: str) -> bool:
+    """What the placement exists to see, written out on the real journal: the
+    decision is read in one transaction and acted on in the next."""
+    with journal.transaction() as conn:
+        row = conn.execute('SELECT 1 FROM server_order_intents WHERE intent_id=?', (intent_id,)).fetchone()
+    with journal.transaction() as conn:
+        if row is not None:
+            return False
+        conn.execute('INSERT INTO server_order_intents(intent_id,fingerprint,account,status) VALUES (?,?,?,?)',
+                     (intent_id, 'buy-100-amd', 'DU111', 'CLAIMED'))
+        return True
+
+
+def test_the_placement_reaches_the_moment_between_a_read_and_a_later_write(shared):
+    """The placement, held against the harm it exists for: a claim written as
+    two transactions IS overtaken here, and the one that read first IS handed
+    a storage error. If this fails, the races below are no longer made where
+    the harm is and prove nothing."""
+    journals = [shared(ServerOrderJournal), shared(ServerOrderJournal)]
+
+    first_outcome, second_outcome, got_in = _overtake(
+        journals[0].journal, lambda: _claim_in_two_transactions(journals[0].journal, 'open-1'),
+        journals[1].journal, lambda: _claim_in_two_transactions(journals[1].journal, 'open-1'),
+        _after_its_first_read)
+
+    assert got_in, 'the second claim was never made between the first one\'s two transactions'
+    assert second_outcome == ('told', True)
+    assert first_outcome[0] == 'raised' and isinstance(first_outcome[1], sqlite3.IntegrityError), first_outcome
+
+
+@pytest.mark.parametrize('winner', [0, 1])
+def test_an_intent_id_is_won_once_when_the_second_claim_arrives_after_the_first_ones_read(shared, winner):
+    journals = [shared(ServerOrderJournal), shared(ServerOrderJournal)]
+    first, second = journals[winner], journals[1 - winner]
+
+    first_outcome, second_outcome, _ = _overtake(
+        first.journal, lambda: first.claim('open-1', 'buy-100-amd', 'DU111'),
+        second.journal, lambda: second.claim('open-1', 'buy-100-amd', 'DU111'),
+        _after_its_first_read)
+
+    assert first_outcome[0] == 'told' and second_outcome[0] == 'told', (
+        f'a claim was answered with an error instead of yes or no: {first_outcome!r}, {second_outcome!r}')
+    assert sorted([first_outcome[1], second_outcome[1]]) == [False, True], (
+        f'one intent id, two claims, answers {first_outcome[1]!r} and {second_outcome[1]!r}')
+    for journal in journals:
+        row = journal.get('open-1')
+        assert row['status'] == 'CLAIMED' and row['fingerprint'] == 'buy-100-amd' and row['orders'] == []
+
+
+@pytest.mark.parametrize('winner', [0, 1])
+def test_an_intent_handed_back_is_taken_up_once_when_the_second_claim_arrives_after_the_first_ones_read(shared, winner):
+    """The retry of a refused order: the intent is RETRYABLE with no broker id,
+    and both connections ask for it again. Two winners is the order sent twice."""
+    journals = [shared(ServerOrderJournal), shared(ServerOrderJournal)]
+    first, second = journals[winner], journals[1 - winner]
+    assert first.claim('close-1', 'sell-40-bhp', 'U222') is True
+    second.finish('close-1', 'RETRYABLE', error='RETRYABLE: DEFERRED behind a working stop')
+
+    first_outcome, second_outcome, _ = _overtake(
+        first.journal, lambda: first.claim('close-1', 'sell-40-bhp', 'U222'),
+        second.journal, lambda: second.claim('close-1', 'sell-40-bhp', 'U222'),
+        _after_its_first_read)
+
+    assert first_outcome[0] == 'told' and second_outcome[0] == 'told', (first_outcome, second_outcome)
+    assert sorted([first_outcome[1], second_outcome[1]]) == [False, True], (
+        f'a retryable intent was taken up {[first_outcome[1], second_outcome[1]].count(True)} times')
+    for journal in journals:
+        assert journal.get('close-1')['status'] == 'CLAIMED'
+
+
+@pytest.mark.parametrize('winner', [0, 1])
+def test_one_holding_gets_one_intent_when_the_second_executor_arrives_after_the_first_ones_read(shared, winner):
+    stores = [shared(IntentStore), shared(IntentStore)]
+    first, second = stores[winner], stores[1 - winner]
+
+    first_outcome, second_outcome, _ = _overtake(
+        first.journal, lambda: first.create('orb_amd', 4391, 'CLOSE', {'reason': 'time exit'}),
+        second.journal, lambda: second.create('orb_amd', 4391, 'CLOSE', {'reason': 'operator close'}),
+        _after_its_first_read)
+
+    assert first_outcome[0] == 'told' and second_outcome[0] == 'told', (first_outcome, second_outcome)
+    assert second_outcome[1]['intent_id'] == first_outcome[1]['intent_id'], (
+        'two executors were each handed an intent of their own for one holding')
+    assert second_outcome[1]['payload']['reason'] == first_outcome[1]['payload']['reason']
+    for store in stores:
+        active = store.all(strategy='orb_amd', conid=4391, kind='CLOSE', active=True)
+        assert [row['intent_id'] for row in active] == [first_outcome[1]['intent_id']], (
+            f'{len(active)} active CLOSE intents for one holding')
+
+
+def test_two_broker_ids_reserved_at_once_for_one_intent_are_both_on_record(shared):
+    """Two legs of one order get their broker ids on two connections. An id
+    the journal was told about and no longer lists is an order at the broker
+    that nothing reconciles."""
+    journals = [shared(ServerOrderJournal), shared(ServerOrderJournal)]
+    assert journals[1].claim('close-1', 'sell-40-bhp', 'U222') is True
+
+    first_outcome, second_outcome, _ = _overtake(
+        journals[0].journal, lambda: journals[0].reserve_order(
+            'close-1', 1901, 7, conid=4036812, action='SELL', quantity=40.0, is_exit=True),
+        journals[1].journal, lambda: journals[1].reserve_order(
+            'close-1', 1902, 8, conid=4036812, action='SELL', quantity=60.5, is_exit=True),
+        _after_its_first_read)
+
+    assert first_outcome == ('told', None) and second_outcome == ('told', None)
+    for journal in journals:
+        listed = sorted((order['clientId'], order['orderId']) for order in journal.get('close-1')['orders'])
+        assert listed == [(7, 1901), (8, 1902)], f'a reserved broker id is gone from its intent: {listed}'
+        assert sorted((item['client_id'], item['order_id'], item['quantity'])
+                      for item in journal.reservations('U222')) == [(7, 1901, 40.0), (8, 1902, 60.5)]
+
+
+# ── every pair of calls, wherever the second can get in ──────────────────────
+
+class _Named(Sidecar):
+    """`Sidecar` for calls made at the same time. An executor intent is named
+    by the operation that made it (kept in its payload) instead of by the
+    order its random id was first seen in - two calls running at once have no
+    such order - and the notes written into it are part of what is told."""
+
+    def __init__(self, directory: str, before: list):
+        super().__init__(directory, 2)
+        self.made: dict[str, str] = {}        # the operation that made an intent -> its id
+        for op in before:
+            self.apply(op)
+
+    def journal_of(self, op):
+        return (self.intents if op[0] in ('create', 'update', 'note') else self.server)[op[1]].journal
+
+    def _intent(self, row: dict) -> tuple:
+        notes = tuple(sorted(key for key in row['payload'] if key.startswith('note-')))
+        return (row['payload']['made_by'], row['strategy'], row['conid'], row['kind'], row['status'], notes)
+
+    def apply(self, op) -> object:
+        name, intents = op[0], self.intents[op[1]]
+        if name not in ('create', 'update', 'note'):
+            return super().apply(op)
+        try:
+            if name == 'create':
+                (strategy, conid), kind, maker = op[2], op[3], op[4]
+                row = intents.create(strategy, conid, kind, {'made_by': maker})
+                self.made.setdefault(row['payload']['made_by'], row['intent_id'])
+                return self._intent(row)
+            if op[2] not in self.made:
+                return 'no such intent yet'
+            handle = {'intent_id': self.made[op[2]]}
+            if name == 'update':
+                intents.update(handle, status=op[3])
+            else:                             # one more field in the payload: read, merge, write
+                intents.update(handle, **{'note-' + op[3]: True})
+            return self._intent(handle)
+        except sqlite3.Error:
+            raise                             # a storage error is never an acceptable answer here
+        except Exception as ex:
+            return ('refused', type(ex).__name__, str(ex))
+
+    def everything(self) -> list:
+        """What each of the two connections is told when it asks for all of it."""
+        told = []
+        for which in (0, 1):
+            told += [self.apply(('read', which, intent_id)) for intent_id in INTENTS]
+            told += [self.apply(('reservations', which, account)) for account in ACCOUNTS]
+            told += [self.apply(('highest-order-id', which, client_id)) for client_id in (7, 8)]
+            told += [self.apply(('intents', which, owner, kind, False)) for owner in OWNERS for kind in KINDS]
+        return told
+
+
+# Every call that writes, as the first connection makes it and as the second
+# does: on the same intent id and the same holding, but with another broker
+# id, status or note, so that a write which is lost shows afterwards.
+_AT_ONCE = {
+    'claim': (('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
+              ('claim', 1, 'open-1', 'buy-100-amd', 'DU111')),
+    'reserve': (('reserve', 0, 'open-1', (7, 1900), (4391, 'BUY', 100.5, False)),
+                ('reserve', 1, 'open-1', (8, 1901), (4391, 'BUY', 40.0, False))),
+    'finish': (('finish', 0, 'open-1', 'UNKNOWN'),
+               ('finish', 1, 'open-1', 'RETRYABLE')),
+    'discard': (('discard', 0, 'open-1', (7, 1903)),
+                ('discard', 1, 'open-1', (7, 1903))),
+    'create': (('create', 0, ('orb_amd', 4391), 'CLOSE', 'the first call'),
+               ('create', 1, ('orb_amd', 4391), 'CLOSE', 'the second call')),
+    'update': (('update', 0, 'earlier', 'WORKING'),
+               ('update', 1, 'earlier', 'FILLED')),
+    'note': (('note', 0, 'earlier', 'from the first call'),
+             ('note', 1, 'earlier', 'from the second call')),
+}
+
+# What the journal holds when the two calls are made.
+_BEFORE = {
+    'nothing yet': [],
+    'an order being sent and a holding with an exit outstanding': [
+        ('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
+        ('reserve', 1, 'open-1', (7, 1903), (4391, 'BUY', 100.5, False)),
+        ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+        ('reserve', 0, 'close-1', (8, 1902), (4036812, 'SELL', 40.0, True)),
+        ('create', 1, ('orb_amd', 4391), 'CLOSE', 'earlier'),
+        ('create', 0, ('orb_bhp', 4036812), 'OPEN', 'another holding'),
+    ],
+    'an order handed back for a retry and a holding whose exit has filled': [
+        ('claim', 1, 'open-1', 'buy-100-amd', 'DU111'),
+        ('finish', 0, 'open-1', 'RETRYABLE'),
+        ('create', 0, ('orb_amd', 4391), 'CLOSE', 'earlier'),
+        ('update', 1, 'earlier', 'FILLED'),
+    ],
+}
+
+
+@pytest.mark.parametrize('before', sorted(_BEFORE))
+@pytest.mark.parametrize('first', sorted(_AT_ONCE))
+def test_two_calls_at_once_end_as_if_one_had_been_made_after_the_other(first, before):
+    """For EVERY ordered pair of the writing calls above (and a note added to
+    an intent's payload), from each starting state, and wherever in the first
+    call the second can be made: what the two are told, and what both
+    connections read afterwards, is what one of the two orders gives when the
+    calls are simply made one after the other.
+
+    A claim won twice, a second intent for one holding, a reserved broker id
+    or a note that is gone again, a storage error handed to whoever came
+    second - each is an outcome neither order has."""
+    one = _AT_ONCE[first][0]
+    for second in sorted(_AT_ONCE):
+        other = _AT_ONCE[second][1]
+
+        # The two orders, each on a journal of its own. While the first call
+        # runs alone, note before which of its statements another connection
+        # could have written: those are the places the second call can be made.
+        open_to_others: list[bool] = []
+        with tempfile.TemporaryDirectory() as in_order, tempfile.TemporaryDirectory() as reversed_order:
+            forwards, backwards = _Named(in_order, _BEFORE[before]), _Named(reversed_order, _BEFORE[before])
+            try:
+                journal = forwards.journal_of(one)
+                journal._connection.set_trace_callback(
+                    lambda _statement: open_to_others.append(_another_connection_could_write(journal.path)))
+                told_one = forwards.apply(one)
+                journal._connection.set_trace_callback(None)
+                either = [(('told', told_one), ('told', forwards.apply(other)), forwards.everything())]
+                told_other = backwards.apply(other)
+                either.append((('told', backwards.apply(one)), ('told', told_other), backwards.everything()))
+            finally:
+                forwards.close()
+                backwards.close()
+
+        # Once behind the first call (it has the journal to itself from that
+        # statement on), and once at every later statement where it does not.
+        behind = [index for index, free in enumerate(open_to_others) if not free][:1]
+        inside = [index for index, free in enumerate(open_to_others) if free and index > 0]
+        for at in behind + inside:
+            with tempfile.TemporaryDirectory() as shared_directory:
+                together = _Named(shared_directory, _BEFORE[before])
+                try:
+                    told_one, told_other, got_in = _overtake(
+                        together.journal_of(one), lambda: together.apply(one),
+                        together.journal_of(other), lambda: together.apply(other),
+                        lambda statements, _statement, at=at: len(statements) == at)
+                    outcome = (told_one, told_other, together.everything())
+                finally:
+                    together.close()
+            assert outcome in either, (
+                f'{before}: {one} was stopped before its statement {at} and {other} '
+                f'{"was made there" if got_in else "waited behind it"}. They were told {told_one!r} and '
+                f'{told_other!r}; made one after the other they are told {either[0][:2]!r} or, in the other '
+                f'order, {either[1][:2]!r} - and what both connections read afterwards '
+                f'{"differs from both orders too" if outcome[2] not in (either[0][2], either[1][2]) else "matches"}.')
