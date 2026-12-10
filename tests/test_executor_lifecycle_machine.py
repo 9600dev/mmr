@@ -59,6 +59,12 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
     (documented: external trading can require ownership reconciliation).
   * Somebody else's resting SELL only reserves the position (the trader then
     answers DEFERRED); it never fills.
+  * A position report trails an OPENING fill only, never a reduction (the
+    model's world, tests/executor_model_broker.py). At IB every position
+    update follows its execution by a fraction of a second; what a stop or a
+    close sized inside that gap AFTER a sale does is decided on the server
+    (reduction coordination, the position read at the send) and is not
+    modelled here.
   * An order BUG-16 leaves behind (a SELL the holding did not track as its stop,
     still working after the holding was retired as closed elsewhere) is noted
     and then cancelled, as an operator has to today. Left alone it executes
@@ -77,43 +83,53 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
 WHERE A RUN STARTS
     Every run starts from an account (manual shares or none, a cooldown or
     none, up to one entry per key) and then from a SCENE: nothing more, or the
-    first few steps of a run chosen instead of drawn - a management pass at
-    once, five minutes passing, the position sold elsewhere, the cancel of a
-    stop refused, somebody else's order resting. A scene calls the same rule
-    methods a run draws and checks the invariants after each, so it reaches
-    nothing the rules could not. The scenes exist because the default budget
-    does not get there by chance. The review of the first version of this
-    machine measured it (2026-12-10, this file alone, 123 runs): one
-    management pass inside a fill's reporting gap, seven external retirements
-    - and three wrong implementations of exactly those paths passed: a
-    retirement that cancels nothing, one that does not wait for its cancel,
-    and one that does not wait for the position report.
+    first few steps of a run chosen instead of drawn - a fill whose position
+    report trails it and a management pass at once, five minutes passing, a
+    holding sold elsewhere, the cancel of its stop refused, somebody else's
+    order resting. A scene calls the same rule methods a run draws and checks
+    the invariants after each, so it reaches nothing the rules could not; the
+    ones that need a holding make an entry of their own, so that arriving does
+    not depend on the account having drawn one. There is one machine per
+    scene, each with a fixed share of the profile's runs (``SCENE_SHARE``).
 
-    ``test_each_scene_arrives_where_it_says_and_the_run_ends_clean`` drives the
-    machine through every scene BY HAND from a fixed account: a scene that
+    The scenes exist because the default budget does not get there by chance.
+    The review of the first version of this machine measured it (2026-12-10,
+    this file alone, 123 runs): one management pass inside a fill's reporting
+    gap, seven external retirements - and three wrong implementations of
+    exactly those paths passed: a retirement that cancels nothing, one that
+    does not wait for its cancel, and one that does not wait for the position
+    report. Scenes drawn as an argument of one machine, and relying on the
+    account's own entries, reached the first two in every context measured and
+    the third in two of three (not when run after the rest of the suite); and
+    a scene meant for one run in nine got anything from two to twenty-eight.
+
+    ``test_each_scene_arrives_where_it_says_and_the_run_ends_clean`` drives
+    each machine through its scene BY HAND from a fixed account: a scene that
     stopped reaching its state fails there, and so does the executor when it
     breaks an invariant on one of those paths - whatever Hypothesis explores.
 
 PROFILES
-    default   ``MMR_EXECUTOR_MACHINE`` unset: derandomized, about a minute.
-    nightly   ``MMR_EXECUTOR_MACHINE=nightly``: many more and longer runs, a
+    default   ``MMR_EXECUTOR_MACHINE`` unset: 120 runs of 25 steps over the six
+              machines, derandomized, about a minute.
+    nightly   ``MMR_EXECUTOR_MACHINE=nightly``: 2,500 runs of 40 steps, a
               fresh seed each time (``--hypothesis-seed=N`` reproduces one,
-              under the same command).
+              under the same command). ``-k TestHoldingLifecycle`` selects
+              the six machines and nothing else.
 
     "Derandomized" means the same COMMAND explores the same runs every time. It
-    does not mean one fixed set of runs. The seed is a digest of the source of
-    ``HoldingLifecycle``, so any edit to the class explores another 120; and
-    Hypothesis also draws from the constants it collects in every project
-    module imported so far, so this file run alone, this file run after the
-    rest of the suite, and either of them after a literal has changed anywhere
-    under trader/, explore different runs (2026-12-10 review: the 21st run
-    differed with and without pytest's conftest imports). What the default
-    profile FINDS is therefore a statement about one command and one version
-    of this file, and was measured that way; what must be found every time is
-    pinned in the scenarios and in the scene runs below. A failure prints the
-    steps that led to it and a ``@reproduce_failure`` blob (put it on
-    ``HoldingLifecycle``); either replays the run in any context.
-    ``--hypothesis-show-statistics`` lists what the runs of a session reached
+    does not mean one fixed set of runs: Hypothesis also draws from the
+    constants it collects in every project module imported so far, so this
+    file run alone, this file run after the rest of the suite, and either of
+    them after a literal has changed anywhere under trader/, explore different
+    runs (2026-12-10 review: the 21st run differed with and without pytest's
+    conftest imports) - and so does any change to what a rule does, because
+    every later draw then lands elsewhere. What the default profile FINDS is
+    therefore a statement about one command and one version of the code, and
+    was measured that way; what must be found every time is pinned in the
+    scenarios and in the scene runs below. A failure prints the steps that led
+    to it and a ``@reproduce_failure`` blob (put it on the machine class the
+    failure names); either replays the run in any context.
+    ``--hypothesis-show-statistics`` lists, per machine, what its runs reached
     (the ``reached:`` events).
 """
 import collections
@@ -137,17 +153,31 @@ fills = st.sampled_from(['all', 'part', 'none'])
 EPSILON = 1e-9
 
 # A scene: (rule method, its arguments) in order. See "WHERE A RUN STARTS".
+
+
+def _own_entry(lag):
+    """The entry a scene makes for itself, so that reaching its state does not depend on the
+    account having drawn the right one: 40 of BRAVO for ORB, filled at once. BRAVO is the
+    instrument no other strategy and no manual share is in. (When the account already has an
+    entry there, this BUY is refused or skipped by the executor like any other.)"""
+    return ('the_strategy_buys', dict(key=(ORB, BRAVO.conid), quantity=40, fill='all', lag=lag,
+                                      max_hold=None, adds=0, gap=5))
+
+
 _SETTLED = (('time_passes', dict(seconds=301)), ('management_runs', {}))
-_SOLD = _SETTLED + (('the_world_intervenes', dict(event='sold elsewhere', instrument=ALPHA, index=0)),
-                    ('the_world_intervenes', dict(event='sold elsewhere', instrument=BRAVO, index=0)))
+_SOLD = (_own_entry(lag=False),) + _SETTLED + (
+    ('the_world_intervenes', dict(event='sold elsewhere', instrument=ALPHA, index=0)),
+    ('the_world_intervenes', dict(event='sold elsewhere', instrument=BRAVO, index=0)))
 SCENES = {
     'as it is': (),
-    # A management pass with nothing in between: inside the gap between a fill and its position report.
-    'managed at once': (('management_runs', {}),),
+    # A fill whose position report trails it, and a management pass with nothing in between:
+    # the pass reads an account that does not list what was just bought.
+    'a fill unreported, managed at once': (_own_entry(lag=True), ('management_runs', {})),
     # Reports have arrived, stops are placed and tracked, every grace and cooldown is over.
     'five minutes on': _SETTLED,
-    # ...and then the operator flattens, in TWS, each instrument that one strategy alone is in.
-    # The executor has not looked yet: the holdings are still attributed, their stops still working.
+    # A holding of its own, settled; then the operator flattens, in TWS, each instrument that one
+    # strategy alone is in. The executor has not looked yet: the holdings are still attributed,
+    # their stops still working.
     'sold elsewhere': _SOLD,
     # ...and the executor looks while the trader refuses the first cancel it is asked for.
     'sold elsewhere, the cancel refused': _SOLD + (('something_goes_wrong', dict(fault='cancel refused', turns=1)),
@@ -157,12 +187,17 @@ SCENES = {
         ('the_world_intervenes', dict(event='foreign order rests', instrument=ALPHA, index=0)),
         ('the_world_intervenes', dict(event='foreign order rests', instrument=BRAVO, index=0))),
 }
-# How often each scene starts a run (out of nine).
-SCENE_ODDS = ['as it is', 'as it is', 'managed at once', 'managed at once', 'five minutes on',
-              'sold elsewhere', 'sold elsewhere', 'sold elsewhere, the cancel refused', 'a foreign order rests']
+# How a profile's runs are shared between the scenes, in twelfths. Each scene has a machine of
+# its own (below), so its share is a count, not a chance: drawn as an argument of ONE machine,
+# a scene meant for one run in nine got fifteen runs of 125 under one version of this file and
+# two of 129 under the next (measured 2026-12-10).
+SCENE_SHARE = {'as it is': 3, 'a fill unreported, managed at once': 2, 'five minutes on': 1,
+               'sold elsewhere': 3, 'sold elsewhere, the cancel refused': 2, 'a foreign order rests': 1}
 
 
 class HoldingLifecycle(RuleBasedStateMachine):
+    #: Where every run of this machine starts (a key of SCENES). One subclass per scene, below.
+    SCENE = 'as it is'
     #: BUG-16 (an external retirement cancels only the tracked stop): a SELL left
     #: working for a holding that was retired as closed-elsewhere is tolerated
     #: until the defect is fixed. Nothing else about M3 is.
@@ -234,21 +269,19 @@ class HoldingLifecycle(RuleBasedStateMachine):
     @initialize(manual=st.sampled_from([0, 100]), cooldown=st.sampled_from([0.0, 300.0]),
                 entries=st.lists(st.tuples(keys, st.sampled_from([7, 40, 140]), fills, st.booleans(),
                                            st.sampled_from([None, 2]), st.sampled_from([0, 1])),
-                                 max_size=3, unique_by=lambda entry: entry[0]),
-                scene=st.sampled_from(SCENE_ODDS))
-    def an_account(self, manual, cooldown, entries, scene):
+                                 max_size=3, unique_by=lambda entry: entry[0]))
+    def an_account(self, manual, cooldown, entries):
         """Where a run starts: manual shares or none, a cooldown or none, up to one entry per
         key already made - filled, part filled or still working, its position report arrived
-        or not - and then a scene (see the module docstring). (Hypothesis switches rules off
-        for whole runs; a run in which the strategy never buys, or the executor never gets a
-        management pass, would otherwise have nothing to exercise.)"""
+        or not - and then this machine's scene (see the module docstring). (Hypothesis
+        switches rules off for whole runs; a run in which the strategy never buys, or the
+        executor never gets a management pass, would otherwise have nothing to exercise.)"""
         if manual:
             self.broker.hold_manual(ALPHA.conid, manual)
         self.h.cooldown_seconds = self.h.executor.cooldown_seconds = cooldown
         for key, quantity, fill, lag, max_hold, adds in entries:
             self._buy(key, quantity, fill, lag, max_hold, adds, gap=5)
-        self.reached.add(f'scene - {scene}')
-        for step, arguments in SCENES[scene]:
+        for step, arguments in SCENES[self.SCENE]:
             self.judged()                           # as Hypothesis does between two steps of a run
             getattr(self, step)(**arguments)
 
@@ -593,13 +626,57 @@ PROFILE = os.environ.get('MMR_EXECUTOR_MACHINE', 'default')
 if PROFILE not in PROFILES:
     raise RuntimeError(f'MMR_EXECUTOR_MACHINE={PROFILE!r}: expected one of {sorted(PROFILES)}')
 
-HoldingLifecycle.TestCase.settings = settings(
-    deadline=None, database=None,
-    suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large, HealthCheck.filter_too_much],
-    **PROFILES[PROFILE])
 
-# Its own time limit: the suite's usual per-test limit (60 s) is for unit tests.
-TestHoldingLifecycle = pytest.mark.timeout(7200 if PROFILE == 'nightly' else 900)(HoldingLifecycle.TestCase)
+
+# One machine per scene. They differ in nothing but where their runs start, and each gets its
+# share of the profile's runs (SCENE_SHARE).
+class FromTheAccountAsItIs(HoldingLifecycle):
+    SCENE = 'as it is'
+
+
+class FromAFillUnreported(HoldingLifecycle):
+    SCENE = 'a fill unreported, managed at once'
+
+
+class FromFiveMinutesOn(HoldingLifecycle):
+    SCENE = 'five minutes on'
+
+
+class FromAHoldingSoldElsewhere(HoldingLifecycle):
+    SCENE = 'sold elsewhere'
+
+
+class FromACancelRefused(HoldingLifecycle):
+    SCENE = 'sold elsewhere, the cancel refused'
+
+
+class FromBesideAForeignOrder(HoldingLifecycle):
+    SCENE = 'a foreign order rests'
+
+
+MACHINES = {machine.SCENE: machine for machine in (
+    FromTheAccountAsItIs, FromAFillUnreported, FromFiveMinutesOn, FromAHoldingSoldElsewhere,
+    FromACancelRefused, FromBesideAForeignOrder)}
+
+
+def _as_a_test(machine):
+    """The machine's test case with its share of the profile's runs, and a time limit of its
+    own (the suite's usual per-test limit, 60 s, is for unit tests)."""
+    budget = dict(PROFILES[PROFILE])
+    budget['max_examples'] = budget['max_examples'] * SCENE_SHARE[machine.SCENE] // sum(SCENE_SHARE.values())
+    machine.TestCase.settings = settings(
+        deadline=None, database=None,
+        suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large, HealthCheck.filter_too_much],
+        **budget)
+    return pytest.mark.timeout(7200 if PROFILE == 'nightly' else 900)(machine.TestCase)
+
+
+TestHoldingLifecycleFromTheAccountAsItIs = _as_a_test(FromTheAccountAsItIs)
+TestHoldingLifecycleFromAFillUnreported = _as_a_test(FromAFillUnreported)
+TestHoldingLifecycleFromFiveMinutesOn = _as_a_test(FromFiveMinutesOn)
+TestHoldingLifecycleFromAHoldingSoldElsewhere = _as_a_test(FromAHoldingSoldElsewhere)
+TestHoldingLifecycleFromACancelRefused = _as_a_test(FromACancelRefused)
+TestHoldingLifecycleFromBesideAForeignOrder = _as_a_test(FromBesideAForeignOrder)
 
 
 # ---------------------------------------------------------------------------
@@ -633,15 +710,17 @@ def _arrived_as_it_is(state):
     assert _stops(state) == {(ORB, ALPHA.conid): (140.0, 'Submitted')} and _tracked(state, (ORB, ALPHA.conid))
 
 
-def _arrived_managed_at_once(state):
-    """The pass ran inside the reporting gap: the account read does not list the instrument,
-    the entry has filled, and the holding is still there - unprotected, since no stop can be
-    planned for a position the broker has not reported."""
-    assert state.broker.stale_reports == {BRAVO.conid: 0.0} and state.broker.position_rows() == []
+def _arrived_with_a_fill_unreported(state):
+    """The pass ran inside the reporting gap: the account read is complete, lists the OTHER
+    instrument and not the one just bought; that entry has filled; and its holding is still
+    there - unprotected, since no stop can be planned for a position the broker has not
+    reported."""
+    assert state.broker.stale_reports == {BRAVO.conid: 0.0}
+    assert [row['conId'] for row in state.broker.position_rows()] == [ALPHA.conid]
     assert state.h.intents(kind='OPEN', active=True) == []
     assert "a management pass inside a fill's reporting gap" in state.reached
-    assert state.h.rows() == [(ORB, BRAVO.conid, 'OPEN', 40.0, None)]
-    assert state.h.retirements == [] and state.broker.working() == []
+    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None), (ORB, BRAVO.conid, 'OPEN', 40.0, None)]
+    assert state.h.retirements == [] and _stops(state) == {(ORB, ALPHA.conid): (140.0, 'Submitted')}
 
 
 def _arrived_five_minutes_on(state):
@@ -666,10 +745,10 @@ def _arrived_sold_elsewhere(state):
 def _arrived_with_the_cancel_refused(state):
     """The executor has looked, asked for the cancel and been refused: the holding is still
     attributed and its tracked stop still working - nothing was retired around it."""
-    stop, = state.broker.working_stops(ORB, ALPHA.conid)
+    stop, = state.broker.working_stops(ORB, BRAVO.conid)
     assert state.broker.cancel_calls == [stop['orderId']] and state.broker.faults == {}
-    assert state.broker.position(ALPHA.conid) == 0
-    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None)] and _tracked(state, (ORB, ALPHA.conid))
+    assert state.broker.position(BRAVO.conid) == 0 and state.broker.position(ALPHA.conid) == 0
+    assert state.h.rows() == [(ORB, BRAVO.conid, 'OPEN', 40.0, None)] and _tracked(state, (ORB, BRAVO.conid))
     assert state.h.retirements == []
 
 
@@ -690,30 +769,37 @@ def _retired_elsewhere(*keys):
     return ended
 
 
-# scene -> (manual shares of ALPHA, the entries already made, where it arrives, how the run ends)
+# scene -> (manual shares of ALPHA, the entries already made, where it arrives, how the run ends).
+# The 40 of BRAVO in three of them are the scene's own entry.
 DIRECTED = {
     'as it is': (0, [_filled((ORB, ALPHA.conid), 140)], _arrived_as_it_is, None),
-    'managed at once': (0, [_filled((ORB, BRAVO.conid), 40, lag=True)], _arrived_managed_at_once, None),
+    'a fill unreported, managed at once': (0, [_filled((ORB, ALPHA.conid), 140)], _arrived_with_a_fill_unreported, None),
     'five minutes on': (100, [_filled((ORB, ALPHA.conid), 140, lag=True)], _arrived_five_minutes_on, None),
-    'sold elsewhere': (100, [_filled((ORB, ALPHA.conid), 140), _filled((ORB, BRAVO.conid), 40)],
+    'sold elsewhere': (100, [_filled((ORB, ALPHA.conid), 140)],
                        _arrived_sold_elsewhere, _retired_elsewhere((ORB, ALPHA.conid), (ORB, BRAVO.conid))),
-    'sold elsewhere, the cancel refused': (100, [_filled((ORB, ALPHA.conid), 140)], _arrived_with_the_cancel_refused,
-                                           _retired_elsewhere((ORB, ALPHA.conid))),
+    'sold elsewhere, the cancel refused': (100, [], _arrived_with_the_cancel_refused,
+                                           _retired_elsewhere((ORB, BRAVO.conid))),
     'a foreign order rests': (100, [_filled((ORB, ALPHA.conid), 140), _filled((VWAP, ALPHA.conid), 7)],
                               _arrived_beside_a_foreign_order, None),
 }
 
 
-def test_every_scene_is_driven_by_hand_and_drawn():
-    assert set(DIRECTED) == set(SCENES) == set(SCENE_ODDS)
+def test_every_scene_has_a_machine_a_share_of_the_runs_and_a_run_by_hand():
+    assert set(DIRECTED) == set(SCENES) == set(MACHINES) == set(SCENE_SHARE)
+    runs = {scene: machine.TestCase.settings.max_examples for scene, machine in MACHINES.items()}
+    assert all(count >= 10 for count in runs.values()), runs
+    assert sum(runs.values()) <= PROFILES[PROFILE]['max_examples'], runs
+    if PROFILE == 'default':
+        assert runs == {'as it is': 30, 'a fill unreported, managed at once': 20, 'five minutes on': 10,
+                        'sold elsewhere': 30, 'sold elsewhere, the cancel refused': 20, 'a foreign order rests': 10}
 
 
 @pytest.mark.parametrize('scene', sorted(SCENES))
 def test_each_scene_arrives_where_it_says_and_the_run_ends_clean(scene):
     manual, entries, arrived, ended = DIRECTED[scene]
-    state = HoldingLifecycle()
+    state = MACHINES[scene]()
     try:
-        state.an_account(manual=manual, cooldown=0.0, entries=entries, scene=scene)
+        state.an_account(manual=manual, cooldown=0.0, entries=entries)
         state.judged()
         arrived(state)
     except BaseException:
@@ -831,6 +917,29 @@ def test_the_model_records_each_harm_when_it_is_asked_for(harm, expected):
         broker.emergency_close_position(con_id=ALPHA.conid, quantity=140, strategy_name=ORB,
                                         client_intent_id='emergency-1')
     assert [violation.split()[0] for violation in broker.violations] == [expected], broker.violations
+
+
+def test_the_models_account_read_never_shows_more_than_is_held_once_shares_have_been_sold():
+    """The model's world, as its docstring states it: a position report can trail an OPENING
+    fill; it never trails a reduction. The first version kept showing the report that trailed
+    an add after the holding's own stop had sold the position down - 94 shown, 7 held - and
+    the long run then reported, as an oversell by the executor, a stop sized on a number
+    the model says is never shown (2026-12-11; the executor's clamp was right)."""
+    broker = _owned_position(94)
+    assert _ask_for_a_stop(broker, 94).is_success()
+    broker.adds_allowed[(ORB, ALPHA.conid)] = 1
+    broker.report_lag = True
+    assert _ask_to_enter(broker, 7, 'add').is_success()
+    broker.report_lag = False
+    assert broker.position(ALPHA.conid) == 101
+    assert [row['position'] for row in broker.position_rows()] == [94], 'premise: the add is not reported yet'
+    stop, = broker.working_stops(ORB, ALPHA.conid)
+
+    assert broker.fill(stop['orderId']) == 94       # the stop sells 94 of the 101
+
+    assert broker.position(ALPHA.conid) == 7
+    assert [row['position'] for row in broker.position_rows()] == [7]
+    assert broker.violations == []
 
 
 def test_the_models_reduce_only_endpoint_displaces_the_owners_stop_and_sells_no_more_than_the_account_holds():

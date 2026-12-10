@@ -264,6 +264,14 @@ class ModelBroker:
             # The execution is reported; the position it creates is not yet.
             self.stale_reports.setdefault(conid, before)
             self.stale_since[conid] = self.clock.now
+        elif row['action'] == 'SELL':
+            # A report never trails a reduction and never overstates the position (see the
+            # module docstring) - also when an earlier opening fill's report was still on its
+            # way. Without this the account went on being shown 94 shares after the holding's
+            # own stop had sold them down to 7, and the executor's clamp to "what the account
+            # holds" was judged against a number the model itself says cannot be shown
+            # (found by the lifecycle machine at its long budget, 2026-12-11).
+            self.deliver_position_report(conid)
         if self.remainder(row) <= EPSILON:
             row['status'] = row['brokerStatus'] = 'Filled'
         return amount
