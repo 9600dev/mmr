@@ -23,6 +23,7 @@ from trader.data.universe import Universe
 from trader.messaging.clientserver import consume, RPCClient, TopicPubSub, pack, unpack
 from trader.messaging.data_service_api import DataServiceApi
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.base_currency import to_base
 from trader.trading.strategy import StrategyConfig, StrategyState
 from typing import Any, Callable, Dict, List, Optional, Union
 
@@ -921,17 +922,10 @@ class MMR:
         """Convert a local-currency amount to base using fx_rates.
 
         Unknown currency, missing rate or nonfinite input refuses valuation.
+        The rule is ``trader.trading.base_currency.to_base`` (contracted,
+        CrossHair-checked, mutation-tested); this is its SDK entry point.
         """
-        import math
-        if not currency or currency not in fx_rates:
-            raise ValueError(f'FX rate unavailable for {currency!r}')
-        rate = float(fx_rates[currency])
-        if not math.isfinite(rate) or rate <= 0 or not math.isfinite(value):
-            raise ValueError(f'invalid FX valuation for {currency!r}')
-        result = value * rate
-        if not math.isfinite(result):
-            raise ValueError(f'FX valuation overflow for {currency!r}')
-        return result
+        return to_base(value, currency, fx_rates)
 
     def positions(self) -> pd.DataFrame:
         """Raw positions (no P&L)."""
