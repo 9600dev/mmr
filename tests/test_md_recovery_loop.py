@@ -208,7 +208,13 @@ def test_today_any_tick_ends_the_outage_even_a_snapshot_of_another_instrument(wi
     """Pinned by name, not endorsed. Recovery is judged for the connection,
     not per stream: one tick of any kind after the loss - here the snapshot of
     an instrument that has no stream - is announced as RECOVERED and ends the
-    re-requests, while the two streams have not ticked."""
+    re-requests, while the two streams have not ticked.
+
+    The assessment asks for the opposite here ("'recovered' is not announced
+    on a tick of another kind", X02 property 5). No defect is registered for
+    it and no owner decision carries it, so it cannot be a strict expected
+    failure yet: it is on the list for the owner in the package report, and
+    becomes one when it has a number."""
     client, session = _streaming(wire)
     wire.gateway.quotes[NVDA.conId] = dict(bid=131.10, ask=131.14, last=131.12)
     _lose_the_feed(wire, session)

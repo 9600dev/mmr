@@ -362,7 +362,10 @@ def test_a_placement_that_goes_on_while_the_socket_is_still_down_sends_nothing(w
     result = world.run(placement)
 
     assert not result.is_success()
-    assert result.not_submitted is (reply == 'refused, nothing sent')
+    if reply == 'refused, nothing sent':
+        assert result.not_submitted is True, 'no order id was allocated: this answer can say so'
+    # (What the answer to the CUT send should say about itself is the strict
+    # expected failure above, decision 21: nothing is pinned about it here.)
     assert ('UNKNOWN' in result.error) is (reply == 'UNKNOWN')
     status, order_ids = _journal(world, 'exit-held')
     assert (status, len(order_ids)) == journal
@@ -373,23 +376,25 @@ def test_a_placement_that_goes_on_while_the_socket_is_still_down_sends_nothing(w
 
 def test_today_an_order_reserved_before_the_reconnect_goes_out_under_its_old_id(world):
     """Pinned by name, not endorsed. The id was allocated on the OLD
-    connection's counter; the order is sent with it on the new connection,
-    whose own counter is only raised above the journal's highest id when the
-    NEXT order id is allocated (``_floor_order_ids``). ib_async draws request
-    ids and order ids from that one counter - here the next request id the new
-    connection would hand out equals the order id just used."""
+    connection's counter; the order is sent with it on the NEW connection,
+    whose own counter is raised above the journal's highest id only when the
+    next order id is allocated (``_floor_order_ids``). Two facts, neither of
+    which depends on where a gateway starts a connection's ids: the order goes
+    out on the second connection under the id reserved on the first, and the
+    next order's id is past it."""
     trader = world.trader
     parked, release = _park(world, 'between the reservation and the send')
     placement = world.loop.create_task(
         trader.place_expressive_order(AAPL, 'SELL', 100, MARKET, client_intent_id='exit-held'))
     world.run(parked.wait())
+    _, (reserved_id,) = _journal(world, 'exit-held')        # reserved while the first connection was up
+    assert len(world.gateway.sessions) == 1
     trader.reconnect()
     world.reconnected()
     release.set()
     assert world.run(placement).is_success()
-    (connection, order_id), = _sent(world)
-    assert connection == 1
-    assert world.ib.client._reqIdSeq == order_id            # the next id ib_async allocates on this connection
+    assert _sent(world) == [(1, reserved_id)], 'not sent on the new connection under the id it had reserved'
     # the floor is applied when the next ORDER is allocated, and then ids move past it
     assert _exit(world, BHP, 'BUY', 40, 'cover').is_success()
-    assert _sent(world, 'cover') == [(1, order_id + 1)]
+    (connection, cover_id), = _sent(world, 'cover')
+    assert connection == 1 and cover_id > reserved_id, 'an order id in use was handed out again'
