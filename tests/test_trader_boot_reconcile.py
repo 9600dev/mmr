@@ -237,6 +237,26 @@ def test_the_exit_feed_of_a_holding_whose_strategy_no_longer_subscribes_is_resto
     assert second.streams() == {AAPL.conId: 1, WDS.conId: 1}
 
 
+def test_with_no_strategy_left_and_one_holding_open_a_trader_restart_is_still_noticed(stack):
+    """The whole roster has been retired and one holding is still open: no
+    strategy is loaded, so nothing subscribes to anything. That holding's
+    bars are all that is left to take it to its time exit - and a reconcile
+    that looked for a restarted trader only when it had strategies to
+    subscribe would never ask the new process for them."""
+    runtime = stack.runtime
+    assert runtime.strategy_implementations == []
+    runtime._managed_contexts = {('retired_strategy', WDS.conId): SimpleNamespace(name='retired_strategy')}
+    first = stack.start_trader('boot-A')
+    runtime._reconcile_sync()
+    assert first.streams() == {WDS.conId: 1}
+
+    second = stack.start_trader('boot-B')
+    runtime._reconcile_sync()                           # ONE cycle
+    assert second.streams() == {WDS.conId: 1}, 'the holding was left without its exit feed by a trader restart'
+    runtime._reconcile_sync()
+    assert stack.port.publish_calls == [WDS.conId, WDS.conId]
+
+
 def test_a_holding_whose_instrument_cannot_be_resolved_does_not_stop_the_others(stack, caplog):
     runtime = stack.runtime
     runtime.strategy_implementations = [_strategy('orb', AAPL)]
