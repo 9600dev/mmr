@@ -189,6 +189,45 @@ def test_the_number_of_subscribers_on_the_shared_streams_is_what_it_was():
 
 
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-106: a quote that is refused, or given up on, leaves the same two subscribers on the '
+                          'shared tick and error streams as a quote that is answered')
+@pytest.mark.parametrize('ending', ['refused', 'given up on'])
+def test_a_quote_that_is_refused_or_given_up_on_leaves_no_subscriber_behind_either(ending):
+    """The defect is about every quote that has to be ASKED for, not only the
+    ones that are answered: a scan of a venue the account is not subscribed
+    to is refused name by name, a quote on a dark feed is given up on, and
+    each leaves its listeners behind like any other. Stated apart from the
+    statement above, so that a repair on the way out of an answered quote
+    does not read as the repair of the defect while the other two ways out
+    still leak."""
+    quotes = 6
+
+    async def main():
+        wire = Wire()
+        stream_id = wire.open_stream(STREAMED)
+        for _ in range(quotes):
+            mark = wire.mark()
+            pending = asyncio.ensure_future(wire.rx.get_snapshot(COLD))
+            await asyncio.sleep(0.01)
+            if ending == 'refused':
+                wire.error(wire.request_id(COLD.conId, mark), 354, 'Requested market data is not subscribed.')
+            (outcome,) = await asyncio.gather(pending, return_exceptions=True)     # 'given up on': the hard wait
+            assert isinstance(outcome, Exception), f'the fixture: the quote was to be {ending}, and got {outcome!r}'
+        filtered = []
+        original = wire.rx._filter_contract
+        wire.rx._filter_contract = lambda contract, data: filtered.append(contract.conId) or original(contract, data)
+        wire.quote(stream_id, bid=348.44)               # ONE tick of the strategy's instrument
+        later_error = _CountedError()
+        wire.rx.error_subject.on_next(later_error)      # ... and ONE error message, for nobody's request
+        return len(filtered), later_error.examined
+
+    filter_calls, error_examinations = run_virtual(main)
+    known_defect(filter_calls == 0 and error_examinations == 0,
+                 f'after {quotes} quotes that were {ending} one later tick of another instrument was filtered '
+                 f'{filter_calls} times and one later error was examined {error_examinations} times')
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
                    reason='BUG-112: get_shortable_shares decides before its wait whether the instrument has a '
                           'stream - a strategy subscription that arrives during the wait is cancelled with it')
 def test_a_stream_a_strategy_subscribes_to_during_a_generic_tick_request_survives_it():
