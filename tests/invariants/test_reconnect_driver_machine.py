@@ -252,6 +252,57 @@ class ReconnectDriver(RuleBasedStateMachine):
             self._reach_quiescence()
         self.frozen_recently = True
 
+    # -- for as long as it takes -------------------------------------------------------------------
+    # IDLE and DEAF name no number of attempts and no number of hours, and the
+    # rules above reach neither far: time passes by at most 400 s a step, a
+    # reconnect meets at most three failing connects and two failing setups,
+    # and a long outage is made of freezes, each of which starts the loop's
+    # own count again. Measured on the unchanged driver, ten runs: 255 of 319
+    # generated outages saw at most one attempt and none more than sixteen,
+    # so a loop that gave up after thirteen attempts passed in ten runs of
+    # ten; and one that gave up a setup after six tries on a live socket
+    # could not fail at all, since no reconnect above meets more than five
+    # failures. The two rules below are the same two troubles, lasting.
+
+    @precondition(lambda self: self.outage is not None and getattr(self, 'hours_down', 0) < 3)
+    @rule(hours=st.sampled_from([1, 2]))
+    def the_gateway_stays_down_for_hours(self, hours) -> None:
+        """An outage is not over because it has lasted: thirty attempts an
+        hour, each when the backoff says, for as many hours as it takes.
+        (At most four hours in one generated sequence: what bounds it is the
+        cost of a run, nothing in the property. The pinned sequence below is
+        ten hours long, and tests/test_reconnect_loop_retry.py lets a day
+        pass.)"""
+        world = self.world
+        world.settle()
+        with world.quietly():
+            world.advance(hours * 3600.0)
+        self.outage.time_passed_until(world.loop.time())
+        self.hours_down = getattr(self, 'hours_down', 0) + hours
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(tries=st.integers(min_value=3, max_value=24))
+    def the_socket_drops_and_the_gateway_leaves_open_orders_unanswered_time_after_time(self, tries) -> None:
+        """The gateway is reachable, and what setup needs from it does not
+        come. Setup fails ``tries`` times in a row on a socket that stays up;
+        every failure is followed by the next try, no later than the backoff
+        says, until one works."""
+        world = self.world
+        world.settle()
+        self.gateway.unanswered['allOpenOrders'] += tries
+        before = len(self.gateway.sessions)
+        world.drop()
+        # each try waits 30 s for its answer; then the backoff's next wait
+        with world.quietly():
+            world.advance(sum(wait_before(n) for n in range(1, tries + 2)) + 30.0 * tries + 1.0)
+        self._reach_quiescence()
+        session = self.gateway.sessions[before]
+        asked = session.times('allOpenOrders')
+        assert session.outcomes_of('allOpenOrders') == ['silent'] * tries + ['answered'], (
+            f'setup was tried {len(asked)} times on a connection that never answered, and then no more')
+        assert all(later - earlier <= 30 + 120 for earlier, later in zip(asked, asked[1:]))
+        assert self.gateway.unanswered['allOpenOrders'] == 0                # none left behind for another rule
+
     # -- what IB says ------------------------------------------------------------------------------
     @precondition(lambda self: self.outage is None and not self.shut_down)
     @rule(silent=st.integers(min_value=1, max_value=5))
@@ -469,6 +520,83 @@ def test_pinned_three_unanswered_requests_and_then_an_answer_close_nothing_howev
     assert session.closed_by is None
     three_missed_and_an_answer = ['silent', 'silent', 'silent', 'answered']
     assert session.outcomes_of('currentTime') == ['answered'] + three_missed_and_an_answer * 2
+
+
+def test_pinned_a_gateway_down_for_ten_hours_is_being_tried_every_two_minutes_at_the_end_of_them():
+    """IDLE as one sequence, so that it does not depend on a draw: the gateway
+    goes down and stays down for five hours; the process is then frozen for a
+    thousand seconds (the sequence of waits starts again, which is the rule);
+    five more hours; the gateway comes back. Every attempt of those ten hours
+    is made when the backoff says - more than three hundred of them - and
+    after every step exactly one loop is at work with its marker set. A loop
+    that gives up after thirteen attempts, after fifty, or after an hour of
+    trying fails here every time."""
+    outage = {}
+
+    def at_the_end_of_it(machine):
+        outage['made'] = machine.gateway.attempts[machine.outage.first:]
+        outage['the backoff says'] = list(machine.outage.expected)
+
+    state = _run(lambda machine: machine.the_gateway_goes_down(),
+                 lambda machine: machine.the_gateway_stays_down_for_hours(hours=5),
+                 lambda machine: machine.the_process_is_frozen(seconds=1000.0),
+                 lambda machine: machine.the_gateway_stays_down_for_hours(hours=5),
+                 at_the_end_of_it,
+                 lambda machine: machine.the_gateway_comes_back())
+    assert outage['made'] == outage['the backoff says'] and len(outage['made']) > 300
+    waits = [later - earlier for earlier, later in zip(outage['made'], outage['made'][1:])]
+    # two minutes apart, all but the two runs of 4 .. 64 s and the one attempt the freeze made late
+    assert waits.count(120) == len(waits) - 11 and waits[-1] == 120
+    assert [session.closed_by for session in state.gateway.sessions] == ['gateway', None]
+
+
+def test_pinned_a_setup_that_fails_forty_times_on_a_live_socket_is_run_a_forty_first_time():
+    """DEAF as one sequence: the new connection is up and open orders go
+    unanswered forty times in a row - an hour and three quarters. The
+    forty-first try is made, works, and leaves the trader subscribed. A loop
+    that gives a setup up after a handful of tries ends connected, deaf and
+    idle, and fails here every time."""
+    state = _run(lambda machine: machine.the_socket_drops_and_the_gateway_leaves_open_orders_unanswered_time_after_time(
+        tries=40))
+    first, second = state.gateway.sessions
+    assert len(second.asked('allOpenOrders')) == 41 and second.closed_by is None
+    asked = second.times('allOpenOrders')
+    assert asked[-1] - asked[0] == (4 + 8 + 16 + 32 + 64) + 120 * 35 + 30 * 40
+
+
+def test_pinned_the_hundredth_reconnect_leaves_the_trader_as_the_first_did():
+    """IDLE, DEAF and TWICE for a link that keeps failing, rather than for one
+    long failure. A generated sequence is twelve steps, so nothing here saw
+    more than a dozen reconnects of one trader. A hundred and two of them, in
+    the three ways a link can end while the gateway is reachable - the socket
+    drops, IB says 1101, four live requests in a row go unanswered - with
+    every property checked after every step. A trader that reconnects ten
+    times and not an eleventh, or leaves one more heartbeat or handler behind
+    now and then, fails here every time."""
+    def the_socket_drops(machine):
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(connect_failures=[], setup_failures=[])
+
+    def ib_says_data_lost(machine):
+        machine.ib_reports_its_own_connectivity(code=1101)
+
+    def a_minute_passes(machine):                           # ONE heartbeat: two or three live requests, both answered
+        machine.time_passes(seconds=61.0)
+
+    def the_next_four_live_requests_get_no_answer(machine):
+        machine.the_next_live_requests_get_no_answer(silent=4)
+
+    def two_minutes_pass(machine):                          # ... and at the fourth the trader closes the socket itself
+        machine.time_passes(seconds=125.0)
+
+    three_reconnects = [the_socket_drops, ib_says_data_lost,
+                        a_minute_passes, the_next_four_live_requests_get_no_answer, two_minutes_pass]
+    state = _run(*three_reconnects * 34)
+    sessions = state.gateway.sessions
+    assert [session.closed_by for session in sessions] == ['gateway', 'client', 'client'] * 34 + [None]
+    silent = [session for session in sessions[2::3] if session.index not in state.forced]
+    assert len(silent) == 34
+    assert {tuple(session.outcomes_of('currentTime')) for session in silent} == {
+        ('answered', 'answered', 'silent', 'silent', 'silent', 'silent')}
 
 
 # ------------------------------------------------------------------------- the model's own arithmetic
