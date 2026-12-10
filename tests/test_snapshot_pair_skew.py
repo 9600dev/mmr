@@ -19,12 +19,13 @@ The nightly job fires on a minute boundary (22:17:00 New York), the instant a
 one-minute ASX bar completes, and the backup's own read lock holds the DuckDB
 writes back until that copy ends: exactly the writes that then land in between.
 
-THE PROPERTY: restoring ONE snapshot and restarting never leaves a fill the
-restored journal calls FILLED without its attribution (or without the restart
-naming the intent), and never releases an intent as never-submitted when its
-order executed. Strict xfails naming BUG-81, on one real ``run_backup`` with
-the executor's open between its two copies, the real ``restore_snapshot`` and
-a restarted executor. Copy order, or a consistency stamp across the pair, is
+THE PROPERTY (judged against the broker's record of what the strategy's order
+bought): restoring ONE snapshot and restarting never leaves those shares
+without their attribution - or without the restart naming the open it cannot
+account for - and never releases an intent as never-submitted when its order
+executed. Strict xfails naming BUG-81, on one real ``run_backup`` with the
+executor's open between its two copies, the real ``restore_snapshot`` and a
+restarted executor. Copy order, or a consistency stamp across the pair, is
 the owner's decision 17.
 
 PINNED AS TODAY'S BEHAVIOUR (they pass): the order of the two copies, each
@@ -140,20 +141,22 @@ def test_a_fill_between_the_two_copies_of_one_snapshot_is_still_attributed_after
 
     restarted = _restore_and_restart(site, summary)
 
-    unaccounted = []
-    listed = {row['intent_id']: row for row in restarted.list_execution_intents(active_only=True)}
-    for intent in restarted.intents.all(kind='OPEN'):
-        if intent['status'] != 'FILLED':
-            continue
-        holding = restarted.state.open_position(intent['strategy'], intent['conid'])
-        attributed = holding['quantity'] if holding else 0.0
-        named = listed.get(intent['intent_id'], {}).get('blocking', 'none') != 'none'
-        if attributed != intent['payload']['cumulative_filled'] and not named:
-            unaccounted.append((intent['strategy'], intent['conid'], intent['payload']['cumulative_filled'],
-                                attributed))
-    assert not unaccounted, f'FILLED in the restored journal, attributed to nobody, named nowhere: {unaccounted}'
+    # Judged against the broker's record of what the strategy's order bought.
+    # Either outcome satisfies the property (gap G108): the shares are
+    # attributed, or the restart NAMES the open whose fill it cannot find - the
+    # intent is listed for the operator (`mmr strategies intents`) with what it
+    # blocks, so the shares are not silently nobody's. Which of the two is the
+    # owner's decision 17; today it is neither.
+    bought = site.broker.own('alpha', WDS.conId)
     holding = restarted.state.open_position('alpha', WDS.conId)
-    assert holding is not None and holding['quantity'] == site.broker.own('alpha', WDS.conId)
+    attributed = holding['quantity'] if holding else 0.0
+    listed = {row['intent_id']: row for row in restarted.list_execution_intents(active_only=True)}
+    named = [intent['intent_id'] for intent in restarted.intents.all(strategy='alpha', conid=WDS.conId, kind='OPEN')
+             if listed.get(intent['intent_id'], {}).get('blocking', 'none') != 'none']
+    assert attributed == bought or named, (
+        f"the strategy's order bought {bought:g}; after the restore {attributed:g} are attributed and no "
+        f'open is named for the rest: '
+        f'{[(i["kind"], i["status"], i["payload"].get("cumulative_filled")) for i in restarted.intents.all()]}')
 
 
 @pytest.mark.xfail(strict=True, reason=BUG_81 + 'of an open in flight is released as never submitted although it executed')

@@ -100,9 +100,11 @@ def test_today_empty_journals_read_as_a_flat_book_and_the_next_buy_opens_on_top(
     fresh = site.lose_the_volume()
 
     # No marker, no refusal, nothing attributed - while the broker says otherwise.
-    assert sorted(path.name for path in site.directory.iterdir()) == [
-        'mmr.duckdb', 'mmr.duckdb.execution.sqlite3',
-        'mmr.duckdb.execution.sqlite3-shm', 'mmr.duckdb.execution.sqlite3-wal']
+    # The stack created both journals and wrote nothing else beside them
+    # (whatever sidecars the two engines keep are theirs, not a message).
+    created = {path.name for path in site.directory.iterdir()}
+    assert {'mmr.duckdb', 'mmr.duckdb.execution.sqlite3'} <= created
+    assert not [name for name in created if not name.startswith('mmr.duckdb')], created
     assert not (site.directory / RESTORE_MARKER).exists()
     assert fresh.state.open_position('alpha', WDS.conId) is None and fresh.managed_positions() == []
     assert fresh.intents.all() == []
