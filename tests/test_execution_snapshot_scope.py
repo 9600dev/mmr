@@ -1,0 +1,271 @@
+"""A snapshot shows THIS account only, and never claims a completeness it lacks.
+
+``Trader.execution_snapshot`` is what the AutoExecutor believes about the
+broker: which of its orders are working or filled, and what the account holds.
+Two things about it were pinned by nothing: that it is scoped to the pinned
+account (the live login manages two - a foreign position on the same
+instrument, a foreign order with the same number, an intent journaled for the
+other account), and that ``complete`` / ``orders_complete`` /
+``positions_complete`` turn False whenever a read failed or the socket went.
+Every one of those lines could be deleted with the suite green.
+
+Three layers:
+
+* the production stack on the scripted gateway (``tests/broker_truth_harness``):
+  a master account holding the same instrument, another client's order
+  numbered like ours, an order TWS lists without a status, the socket closing
+  right after an answer;
+* the review harness's coordinated trader, for a TABLE: every combination of
+  {open-orders read answered / timed out / failed} x {positions read ...} x
+  {socket up / gone} x {account managed / not} x {history read / replayed now /
+  unreadable} x {no leg asked for / leg observed / leg missing} - 324 rows, each
+  compared with the rule written out below, not with the code;
+* the same harness for the one clause the real library cannot show apart
+  (the socket is gone while the account list is still there).
+"""
+import asyncio
+import itertools
+from decimal import Decimal as D
+from unittest.mock import AsyncMock
+
+import pytest
+from ib_async import Order, OrderStatus, Position, Stock, Trade
+
+from broker_truth_harness import broker_order, broker_stack, stock
+from review.test_review_order_contract import _coordinated_trader, _stock
+
+ACCOUNT, MASTER = 'DU_SCOPE', 'U_MASTER'
+AAA, BBB = stock('AAA', 111), stock('BBB', 222)
+STOP, COVER, FOREIGN, UNANNOUNCED = 3131, 3232, 9131, 3333
+
+
+def script_book(gateway):
+    """Long 100 AAA and short 40.5 BBB in the pinned account; the master
+    account holds 5000 AAA and has an order numbered 31, like our stop."""
+    gateway.hold_position(ACCOUNT, AAA, 100, '10.5')
+    gateway.hold_position(ACCOUNT, BBB, '-40.5', '20.25')
+    gateway.hold_position(MASTER, AAA, 5000, 10)
+    stop = broker_order(AAA, order_id=31, perm_id=STOP, account=ACCOUNT, action='SELL', quantity=100,
+                        order_type='STP', owner='orb', intent='i-stop', status='PreSubmitted', auxPrice=9.5)
+    cover = broker_order(BBB, order_id=32, perm_id=COVER, account=ACCOUNT, action='BUY', quantity='40.5',
+                         owner='vwap', intent='i-cover', lmtPrice=19)
+    foreign = broker_order(AAA, order_id=31, perm_id=FOREIGN, account=MASTER, action='SELL', quantity=5000,
+                           owner='desk', client_id=9, lmtPrice=12)
+    gateway.orders += [stop, cover, foreign]
+    return stop, cover, foreign
+
+
+# =============================================================================================
+# The production stack: this account only
+# =============================================================================================
+@pytest.mark.asyncio
+async def test_positions_are_this_account_s_with_their_sign(tmp_path):
+    """The master account holds 5000 of the same instrument. Read as ours it
+    would make every SELL an exit; and a short reported without its sign would
+    be covered by selling."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        assert {p.account for p in stack.ib.positions()} == {ACCOUNT, MASTER}, 'control: IB reports both accounts'
+
+        snapshot = await stack.trader.execution_snapshot()
+        assert sorted((p['account'], p['conId'], p['position'], p['avgCost']) for p in snapshot['positions']) == [
+            (ACCOUNT, 111, 100.0, 10.5), (ACCOUNT, 222, -40.5, 20.25)]
+        assert all(type(p['position']) is float and type(p['avgCost']) is float for p in snapshot['positions'])
+        assert snapshot['account'] == ACCOUNT and snapshot['account_confirmed'] is True
+        assert (snapshot['complete'], snapshot['orders_complete'], snapshot['positions_complete'],
+                snapshot['executions_complete']) == (True, True, True, True)
+
+
+@pytest.mark.asyncio
+async def test_orders_are_this_account_s_even_when_another_account_s_order_has_the_same_number(tmp_path):
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        await stack.settled()
+        assert (MASTER, FOREIGN) in stack.rows(), 'control: the tracker does hold the master account\'s order 31'
+
+        everything = await stack.trader.execution_snapshot()
+        assert {(row['account'], row['permId']) for row in everything['orders']} == {(ACCOUNT, STOP), (ACCOUNT, COVER)}
+
+        by_number = await stack.trader.execution_snapshot(order_ids=[31])
+        assert [(row['account'], row['clientId'], row['orderId'], row['permId']) for row in by_number['orders']] == [
+            (ACCOUNT, 7, 31, STOP)]
+        assert by_number['complete'] is True
+
+
+@pytest.mark.asyncio
+async def test_an_intent_journaled_for_another_account_is_refused_not_answered(tmp_path):
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        journal = stack.trader.server_order_journal()
+        assert journal.claim('theirs', 'fingerprint-1', MASTER) is True
+        assert journal.claim('ours', 'fingerprint-2', ACCOUNT) is True
+
+        with pytest.raises(ValueError, match='different broker account'):
+            await stack.trader.execution_snapshot(intent_id='theirs')
+        ours = await stack.trader.execution_snapshot(intent_id='ours')
+        assert ours['account'] == ACCOUNT and ours['orders'] == []
+
+
+@pytest.mark.asyncio
+async def test_an_open_order_the_tracker_never_heard_of_is_in_the_snapshot(tmp_path):
+    """TWS lists an order by openOrder alone (it promises no orderStatus for
+    every openOrder), so no status event ever reached the tracker. The
+    snapshot's own read of open orders must put it in front of the executor."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        script_book(gateway)
+        await stack.connect()
+        await stack.settled()
+        quiet = broker_order(AAA, order_id=33, perm_id=UNANNOUNCED, account=ACCOUNT, action='SELL', quantity=60,
+                             order_type='LMT', owner='orb', intent='i-target', lmtPrice=12)
+        quiet.announces_status = False
+        gateway.orders.append(quiet)
+        assert (ACCOUNT, UNANNOUNCED) not in stack.rows()
+
+        snapshot = await stack.trader.execution_snapshot()
+        row, = [row for row in snapshot['orders'] if row['permId'] == UNANNOUNCED]
+        assert (row['status'], row['action'], row['orderType'], row['totalQuantity'], row['clientIntentId']) == (
+            'Submitted', 'SELL', 'LMT', 60, 'i-target')
+        assert snapshot['orders_complete'] is True
+
+
+# =============================================================================================
+# The production stack: completeness
+# =============================================================================================
+@pytest.mark.asyncio
+@pytest.mark.parametrize('failure', [asyncio.TimeoutError(), ConnectionError('socket down')], ids=['timeout', 'error'])
+async def test_a_failed_open_orders_read_is_not_a_complete_snapshot(tmp_path, failure):
+    """The executor retires holdings and re-places stops on a complete
+    snapshot. One whose open orders could not be read says nothing about
+    working orders - it must not be complete, while what WAS read (positions)
+    stays usable for exits."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        stack.ib.reqOpenOrdersAsync = AsyncMock(side_effect=failure)
+
+        snapshot = await stack.trader.execution_snapshot()
+        assert (snapshot['orders_complete'], snapshot['complete']) == (False, False)
+        assert (snapshot['positions_complete'], snapshot['account_confirmed'],
+                snapshot['executions_complete']) == (True, True, True)
+        assert len(snapshot['positions']) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_socket_that_closes_right_after_the_open_orders_answer_is_not_a_complete_snapshot(tmp_path):
+    """The read returned; the socket is gone by the time its result is used.
+    What the answer said is already history."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway = stack.gateway
+        script_book(gateway)
+        await stack.connect()
+        gateway.then('openOrders', gateway.drop)
+
+        snapshot = await stack.trader.execution_snapshot()
+        assert (snapshot['orders_complete'], snapshot['complete']) == (False, False)
+        assert (snapshot['positions_complete'], snapshot['positions']) == (False, [])
+
+
+@pytest.mark.asyncio
+async def test_a_failed_positions_read_shows_no_positions_and_says_so(tmp_path):
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        await stack.connect()
+        stack.ib.reqPositionsAsync = AsyncMock(side_effect=asyncio.TimeoutError())
+
+        snapshot = await stack.trader.execution_snapshot()
+        assert (snapshot['positions'], snapshot['positions_complete'], snapshot['complete']) == ([], False, False)
+        assert snapshot['orders_complete'] is True
+
+
+# =============================================================================================
+# The table: every combination of what can go wrong
+# =============================================================================================
+OWN, OTHER = 'DU_REVIEW_FAKE', 'U_OTHER_MASTER'
+SECOND = Stock('SECOND', 'SMART', 'USD', conId=200)
+READ = {'answered': None, 'timed out': asyncio.TimeoutError(), 'failed': ConnectionError('socket down')}
+SOCKET = {'up': True, 'gone': False}
+MANAGED = {'managed': True, 'not managed': False}
+HISTORY = ['read', 'replayed now', 'unreadable']
+LEG = ['no leg asked for', 'leg observed', 'leg missing']
+TABLE = list(itertools.product(READ, READ, SOCKET, MANAGED, HISTORY, LEG))
+
+
+def table_trader(tmp_path):
+    """The review harness's trader, with a foreign position on the SAME
+    instrument, a short in a second one, and three tracker rows: our own leg
+    (client 7, order 77), another client's order 77 of the other account, and
+    an order of the other account under our own client id."""
+    trader = _coordinated_trader(tmp_path)
+    trader.own_positions = [Position(OWN, _stock(), D(100), D(10)), Position(OWN, SECOND, D('-40.5'), D('20.25'))]
+    for order_id, client_id, perm_id, account in ((77, 7, 7001, OWN), (77, 9, 9001, OTHER), (78, 7, 7002, OTHER)):
+        trader.order_tracker.on_trade(Trade(
+            _stock(), Order(orderId=order_id, clientId=client_id, permId=perm_id, account=account, action='SELL',
+                            orderType='STP', totalQuantity=D(100), orderRef='owner|mmr:leg'),
+            OrderStatus(orderId=order_id, clientId=client_id, permId=perm_id, status='Submitted',
+                        filled=D(0), remaining=D(100))))
+    return trader
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('orders,positions,socket,managed,history,leg', TABLE,
+                         ids=['|'.join(row) for row in TABLE])
+async def test_a_snapshot_is_complete_only_when_nothing_at_all_went_wrong(
+        tmp_path, orders, positions, socket, managed, history, leg):
+    trader = table_trader(tmp_path)
+    broker = trader.client.ib
+    try:
+        if READ[orders] is not None:
+            broker.reqOpenOrdersAsync = AsyncMock(side_effect=READ[orders])
+        broker.reqPositionsAsync = AsyncMock(
+            side_effect=READ[positions],
+            return_value=trader.own_positions + [Position(OTHER, _stock(), D(5000), D(10))])
+        broker.isConnected = lambda: SOCKET[socket]
+        broker.managedAccounts = lambda: [OWN, OTHER] if MANAGED[managed] else [OTHER]
+        if history != 'read':
+            trader._execution_history_ready = False
+            broker.reqCompletedOrdersAsync = AsyncMock(
+                side_effect=ConnectionError('history unavailable') if history == 'unreadable' else None,
+                return_value=[])
+            broker.reqExecutionsAsync = AsyncMock(return_value=[])
+            broker.trades = lambda: []
+        asked = {'no leg asked for': None, 'leg observed': [77], 'leg missing': [77, 404]}[leg]
+
+        snapshot = await trader.execution_snapshot(order_ids=asked)
+
+        # The rule, written out. Nothing below is read from the implementation.
+        orders_read, positions_read = orders == 'answered', positions == 'answered'
+        up, ours, history_read = SOCKET[socket], MANAGED[managed], history != 'unreadable'
+        assert snapshot['orders_complete'] is (orders_read and up)
+        assert snapshot['positions_complete'] is (positions_read and up and ours)
+        assert snapshot['executions_complete'] is history_read
+        assert snapshot['complete'] is (orders_read and positions_read and up and ours and history_read
+                                        and leg != 'leg missing')
+        assert not snapshot['account_confirmed'] or ours
+        # Whatever failed, nothing of another account is ever shown.
+        assert sorted((p['account'], p['conId'], p['position']) for p in snapshot['positions']) == (
+            [(OWN, 100, 100.0), (OWN, 200, -40.5)] if positions_read else [])
+        assert [(row['account'], row['clientId'], row['orderId']) for row in snapshot['orders']] == [(OWN, 7, 77)]
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.asyncio
+async def test_positions_are_not_complete_when_the_socket_is_gone_although_the_account_is_still_listed(tmp_path):
+    """ib_async empties its account list in the same teardown that closes the
+    socket, so the production stack cannot show this clause apart; a client
+    that kept the list must still not call a dead socket's positions complete."""
+    trader = table_trader(tmp_path)
+    broker = trader.client.ib
+    try:
+        broker.reqPositionsAsync = AsyncMock(return_value=trader.own_positions)
+        broker.isConnected = lambda: False
+        snapshot = await trader.execution_snapshot()
+        assert snapshot['account_confirmed'] is True
+        assert (snapshot['positions_complete'], snapshot['orders_complete'], snapshot['complete']) == (
+            False, False, False)
+    finally:
+        trader.order_tracker.close(timeout=1)
