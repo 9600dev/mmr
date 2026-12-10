@@ -1003,6 +1003,128 @@ def test_closing_one_holding_leaves_the_other_strategy_and_the_other_instrument_
     assert broker.violations == []
 
 
+# The test above closes a holding whose order fills at once: no close is ever IN FLIGHT beside
+# another holding. Below, one is - and it is that holding's business alone. "The other
+# holding" is the same strategy's holding of the other instrument, or the other strategy's
+# shares of the same instrument: an executor that looks for unresolved closes by strategy
+# alone, or by instrument alone, fails one of the two.
+ELSEWHERE = {'the same strategy, another instrument': (OWNER, BRAVO),
+             'another strategy, the same instrument': (OTHER, ALPHA)}
+
+
+def _two_holdings_and_the_other_ones_close_unresolved(harness, elsewhere, state='accepted and resting'):
+    """OWNER holds 24 of ALPHA; the other holding (16 shares) has asked for its exit, and that
+    close is unresolved: accepted and resting unfilled (a market order sent after the close is
+    held by IB until the next open), or sent into a silence only an operator can end. Returns
+    (the other holding's key, its close as the journal has it, its close orders at the broker)."""
+    broker = harness.broker
+    strategy, instrument = ELSEWHERE[elsewhere]
+    _open_owned(harness, 24, OWNER, ALPHA)
+    _open_owned(harness, 16, strategy, instrument)
+    harness.clock.advance(60)
+    if state == 'accepted and resting':
+        broker.fill_next = 0
+    else:
+        broker.faults['approve'] = 'vanish'
+    harness.sell(strategy, instrument.conid)
+    broker.fill_next = None
+    unresolved, = harness.intents(strategy=strategy, conid=instrument.conid, kind='CLOSE', active=True)
+    resting = broker.working_closes(strategy, instrument.conid)
+    assert (unresolved['status'], len(resting)) == (
+        ('WORKING', 1) if state == 'accepted and resting' else ('UNKNOWN', 0)), 'premise: the other close is unresolved'
+    assert harness.holding(strategy, instrument.conid)['quantity'] == 16
+    return (strategy, instrument.conid), unresolved, resting
+
+
+def _the_other_holding_is_as_it_was(harness, key, unresolved, resting):
+    still, = harness.intents(strategy=key[0], conid=key[1], kind='CLOSE', active=True)
+    assert (still['intent_id'], still['status'], still['payload'].get('order_ids')) \
+        == (unresolved['intent_id'], unresolved['status'], unresolved['payload'].get('order_ids'))
+    assert harness.broker.working_closes(*key) == resting and all(row['filled'] == 0 for row in resting)
+    assert harness.holding(*key)['quantity'] == 16 and harness.broker.owned_by(*key) == 16
+    assert len(harness.broker.placed(owner=key[0], conid=key[1], action='SELL', kinds=('close', 'emergency'))) == len(resting)
+
+
+@pytest.mark.parametrize('state', ['accepted and resting', 'its approval never reached the trader'])
+@pytest.mark.parametrize('elsewhere', sorted(ELSEWHERE))
+def test_an_unresolved_close_of_another_holding_does_not_hold_this_exit_back(harness, elsewhere, state):
+    """This holding's exit goes out at once, for its own 24, whatever the other holding's close
+    is waiting for.
+
+    If it waited instead, it would wait for as long as the other close does - and a close the
+    trader never answered waits for an operator (pinned above): one stuck exit would hold
+    every other exit of the strategy, or of the instrument, with it. An executor that looked
+    for a competing close by strategy alone passed every test of this package, both lifecycle
+    profiles and the 96 pre-existing files that reach it (2026-12-11 review): the only close
+    beside another holding in any of them filled before anything looked.
+    """
+    broker = harness.broker
+    key, unresolved, resting = _two_holdings_and_the_other_ones_close_unresolved(harness, elsewhere, state)
+    before = broker.position(ALPHA.conid)
+
+    harness.clock.advance(5)
+    harness.sell(OWNER, ALPHA.conid)
+
+    assert [(row['totalQuantity'], row['status'])
+            for row in broker.placed(owner=OWNER, conid=ALPHA.conid, action='SELL', kinds=('close',))] \
+        == [(24, 'Filled')], 'the exit was held back, or was not for its own shares'
+    assert harness.holding(OWNER, ALPHA.conid) is None and broker.position(ALPHA.conid) == before - 24
+    assert harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE', active=True) == []
+    assert _own_sells(harness) == []
+    _the_other_holding_is_as_it_was(harness, key, unresolved, resting)
+    assert broker.violations == []
+
+
+@pytest.mark.parametrize('elsewhere', sorted(ELSEWHERE))
+def test_the_rest_of_an_exit_is_asked_for_again_whatever_another_holdings_close_is_doing(harness, elsewhere):
+    """This holding's close fills 9 of its 24 and the broker then ends the order. The exit
+    was not fulfilled: the other 15 are asked for again, by the next management pass - not
+    once the other holding's resting close has gone. (Pre-existing
+    tests/test_execution_close_lifetime_contract_gaps.py pins the same-strategy half on a
+    hand-made journal; this is both halves at the broker.)"""
+    broker = harness.broker
+    key, unresolved, resting = _two_holdings_and_the_other_ones_close_unresolved(harness, elsewhere)
+    before = broker.position(ALPHA.conid)
+    broker.fill_next = 9                        # this holding's close fills 9 and rests
+    harness.clock.advance(5)
+    harness.sell(OWNER, ALPHA.conid)
+    broker.fill_next = None
+    first, = broker.working_closes(OWNER, ALPHA.conid)
+    assert (first['totalQuantity'], first['filled']) == (24, 9)
+    broker.broker_cancels(first['orderId'])     # the broker ends it: 15 are still held
+
+    harness.manage()
+
+    closes = broker.placed(owner=OWNER, conid=ALPHA.conid, action='SELL', kinds=('close',))
+    assert [(row['totalQuantity'], row['filled'], row['status']) for row in closes] \
+        == [(24, 9, 'Cancelled'), (15, 15, 'Filled')], 'the rest of the exit is still waiting'
+    assert harness.holding(OWNER, ALPHA.conid) is None and broker.position(ALPHA.conid) == before - 24
+    _the_other_holding_is_as_it_was(harness, key, unresolved, resting)
+    assert broker.violations == []
+
+
+@pytest.mark.parametrize('elsewhere', sorted(ELSEWHERE))
+def test_a_holdings_stop_is_put_back_whatever_another_holdings_close_is_doing(harness, elsewhere):
+    """The broker ends this holding's stop. Nothing is closing THIS holding, so the next
+    management pass protects it again - a close in flight for another holding does not leave
+    this one without its stop for as long as that close rests. (Pre-existing
+    tests/test_auto_executor.py pins the same-strategy half on the native stack.)"""
+    broker = harness.broker
+    key, unresolved, resting = _two_holdings_and_the_other_ones_close_unresolved(harness, elsewhere)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    broker.broker_cancels(stop['orderId'])      # the broker ends this holding's stop
+    harness.clock.advance(5)
+
+    harness.manage()
+
+    replacement, = broker.working_stops(OWNER, ALPHA.conid)
+    assert replacement['orderId'] != stop['orderId'] and broker.remainder(replacement) == 24
+    assert 0 < replacement['auxPrice'] < ALPHA.price
+    assert harness.holding(OWNER, ALPHA.conid)['protective_order_id'] == replacement['orderId']
+    _the_other_holding_is_as_it_was(harness, key, unresolved, resting)
+    assert broker.violations == []
+
+
 @pytest.fixture
 @_premises('an exit deferred inside the gap between a fill and its position report')
 def exit_deferred_while_its_position_report_trailed(harness):
