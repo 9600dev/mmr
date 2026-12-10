@@ -115,6 +115,41 @@ def test_a_close_right_after_the_fill_does_not_give_up_the_holding(harness, exit
     assert broker.violations == []
 
 
+def test_a_management_pass_right_after_the_fill_does_not_give_up_the_holding(harness):
+    """The same gap on the RECONCILE path - the 2026-12-09 incident itself (3 BHP bought, a
+    complete position read 0.38 s later did not list them).
+
+    No signal and no operator is involved: a management pass looks at every holding, finds
+    this one missing from a complete, non-empty position read, and the entry has FILLED, so
+    no working intent says "still filling" either. Only the age of the fill stands between
+    the holding and its retirement. Removing that check on this path passed every test of
+    this file and the lifecycle machine's default run (2026-12-10 review of this package).
+    """
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    broker.report_lag = True
+    _open_owned(harness)
+    assert [row['conId'] for row in broker.position_rows()] == [BRAVO.conid]
+    assert harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='OPEN', active=True) == [], (
+        'premise: the entry has filled - no working intent says the position is still arriving')
+
+    harness.manage()                            # the pass that came 0.38 s after the fill
+    harness.clock.advance(50)
+    harness.manage()                            # ...and the next one, still inside the minute
+
+    assert _statuses(harness) == ['OPEN'], 'the holding was given up while the broker still has it'
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    assert harness.retirements == [] and broker.cancel_calls == []
+    assert broker.position(ALPHA.conid) == 140
+
+    broker.deliver_position_reports()           # the report arrives: now the holding can be protected
+    harness.manage()
+
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    assert broker.remainder(stop) == 140 and harness.holding(OWNER, ALPHA.conid)['protective_order_id'] == stop['orderId']
+    assert _statuses(harness) == ['OPEN'] and broker.violations == []
+
+
 def test_a_holding_closed_elsewhere_long_after_its_fill_is_retired_by_the_close_path(harness):
     """The twin: the same read an hour after the fill IS evidence, and the exit ends there."""
     broker = harness.broker
@@ -187,6 +222,40 @@ def test_an_external_close_retires_the_holding_and_takes_its_tracked_stop_with_i
     assert broker.cancel_calls == [stop['orderId']]
     assert _own_sells(harness) == [], 'a GTC stop was left working with no position behind it'
     assert broker.violations == []
+
+
+@pytest.mark.parametrize('cancel', ['refused', 'requested and not yet confirmed'])
+def test_an_external_close_does_not_retire_the_holding_while_its_stop_cannot_be_cancelled(harness, cancel):
+    """Retiring first and cancelling "later" is the same orphan by another route: once the
+    holding is retired nothing looks at its stop again. The holding stays OPEN - attributed,
+    visible, retried every pass - until the broker says the stop is gone."""
+    broker = harness.broker
+    broker.hold_manual(BRAVO.conid, 5)
+    _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    harness.clock.advance(3600)
+    broker.external_flatten(ALPHA.conid)
+    broker.faults['cancel'] = 'refuse' if cancel == 'refused' else 'pending'
+
+    harness.manage()
+
+    assert broker.cancel_calls == [stop['orderId']], 'premise: the retirement did ask for the cancel'
+    assert _statuses(harness) == ['OPEN'], 'retired while a GTC stop in its name can still execute'
+    assert _own_sells(harness) == [stop]
+    assert harness.holding(OWNER, ALPHA.conid)['protective_order_id'] == stop['orderId']
+    assert harness.retirements == []
+
+    if cancel == 'refused':
+        harness.manage()                        # asked again, and this time the trader answers
+        assert broker.cancel_calls == [stop['orderId']] * 2
+    else:
+        broker.confirm_cancel(stop['orderId'])  # the broker confirms the cancel it was sent
+        harness.manage()
+        assert broker.cancel_calls == [stop['orderId']]
+
+    assert _statuses(harness) == ['CLOSED_EXTERNALLY'] and harness.holding(OWNER, ALPHA.conid) is None
+    assert _own_sells(harness) == [] and stop['status'] == 'Cancelled'
+    assert broker.position(BRAVO.conid) == 5 and broker.violations == []
 
 
 @pytest.fixture
@@ -358,6 +427,37 @@ def test_a_later_fill_is_applied_although_an_older_cancelled_intent_has_settled(
     assert broker.violations == []
 
 
+def test_a_resting_entry_that_fills_is_applied_although_a_working_stop_is_read_before_it(harness):
+    """A WORKING intent sorting first must not end the pass either (the settled one above is
+    skipped; this one is read). The entry here rests unfilled, so its instrument has no
+    holding yet and nothing but the management pass's one sweep over every intent will ever
+    read its order: no per-holding repair, no bar. If the sweep stops after the stop of the
+    OTHER instrument - the first live intent it meets - the shares that entry buys are never
+    attributed: no holding, no stop, no exit. A wrong implementation doing exactly that
+    passed every test of this package (2026-12-10 review)."""
+    broker = harness.broker
+    _open_owned(harness, 140, OWNER, ALPHA)
+    harness.clock.advance(60)
+    broker.fill_next = 0                        # the next entry is accepted and rests
+    harness.buy(OWNER, BRAVO.conid, 16)
+    broker.fill_next = None
+    entry, = broker.placed(owner=OWNER, conid=BRAVO.conid, action='BUY')
+    assert entry['status'] == 'Submitted' and harness.holding(OWNER, BRAVO.conid) is None
+    assert [(row['kind'], row['conid']) for row in harness.intents() if row['status'] == 'WORKING'] \
+        == [('PROTECTIVE', ALPHA.conid), ('OPEN', BRAVO.conid)], 'premise: the stop is read before the entry'
+
+    harness.clock.advance(30)
+    broker.fill(entry['orderId'])               # the market reaches it
+    harness.manage()
+
+    held = harness.holding(OWNER, BRAVO.conid)
+    assert held is not None and held['quantity'] == 16, 'shares were bought and never attributed'
+    stop, = broker.working_stops(OWNER, BRAVO.conid)
+    assert broker.remainder(stop) == 16 and stop['auxPrice'] == 34.27
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    assert broker.violations == []
+
+
 # ---------------------------------------------------------------------------
 # One executable close per holding.
 # ---------------------------------------------------------------------------
@@ -498,6 +598,50 @@ def test_an_exit_cancels_an_entry_that_is_still_working_and_sells_what_it_bought
     assert broker.position(ALPHA.conid) == 100, 'the manual shares are not the strategy\'s to sell'
     assert harness.holding(OWNER, ALPHA.conid) is None and _own_sells(harness) == []
     assert broker.violations == []
+
+
+# ---------------------------------------------------------------------------
+# A time exit belongs to the entry it was set for.
+# ---------------------------------------------------------------------------
+
+def test_a_timer_queued_for_an_earlier_entry_never_closes_the_entry_held_now(harness):
+    """max_hold_bars is 2. The first entry was held for one bar and sold; the strategy bought
+    again. Timer work queued for the FIRST entry keeps arriving - three more of its bars,
+    past its limit if they counted - and the entry held now has not seen one bar of its own.
+    Nothing asked for it to be sold (review property M5; a wrong implementation that lets
+    such a timer through passed every test of this package, 2026-12-10)."""
+    broker = harness.broker
+    first = _open_owned(harness, max_hold_bars=2)
+    harness.clock.advance(60)
+    assert harness.bar(OWNER, ALPHA.conid) is not None          # one bar of the first entry: 1 of 2
+    assert harness.holding(OWNER, ALPHA.conid) is not None
+    harness.clock.advance(60)
+    harness.sell(OWNER, ALPHA.conid)
+    assert _statuses(harness) == ['CLOSED']
+    first_close, = broker.placed(owner=OWNER, action='SELL', kinds=('close',))
+    harness.clock.advance(60)
+    second = _open_owned(harness, max_hold_bars=2)
+    assert second['entry_bar_ts'] != first['entry_bar_ts'] and second['max_hold_bars'] == 2
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+
+    for _ in range(3):
+        harness.clock.advance(60)
+        assert harness.bar(OWNER, ALPHA.conid, entry_bar_ts=first['entry_bar_ts'], due=lambda *_: False) is not None
+
+    assert _statuses(harness) == ['CLOSED', 'OPEN'], 'a timer of the first entry closed the second'
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == [first_close]
+    assert _own_sells(harness) == [stop]
+    assert broker.violations == []
+
+    # The entry held now still has its own timer: two bars of ITS OWN close it, and only then.
+    harness.clock.advance(60)
+    harness.bar(OWNER, ALPHA.conid)
+    assert _statuses(harness) == ['CLOSED', 'OPEN']
+    harness.clock.advance(60)
+    harness.bar(OWNER, ALPHA.conid)
+    assert _statuses(harness) == ['CLOSED', 'CLOSED'] and broker.position(ALPHA.conid) == 0
+    assert _own_sells(harness) == [] and broker.violations == []
 
 
 # ---------------------------------------------------------------------------
