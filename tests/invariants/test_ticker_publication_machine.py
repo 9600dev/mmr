@@ -130,6 +130,17 @@ class TickerPublication(RuleBasedStateMachine):
             self.on_this_connection[con_id] = delayed
         self.asked[con_id] = delayed
 
+    @precondition(lambda self: self.up and self.on_this_connection)
+    @rule(data=st.data())
+    def a_client_asks_again_the_other_way_for_an_instrument_that_is_streaming(self, data) -> None:
+        """Live for one that was last asked for delayed, or the reverse.
+        Nothing is sent now and the stream stays as it was made; it is the
+        NEXT connection that must ask the way the instrument was last asked
+        for. (Left to the rule above, a sequence seldom asks twice for one
+        instrument with the other flag and then loses the connection.)"""
+        con_id = data.draw(st.sampled_from(sorted(self.on_this_connection)))
+        self.a_client_asks_for_an_instrument(con_id=con_id, delayed=not self.asked[con_id])
+
     @precondition(lambda self: not self.up and self.streaming_before_the_drop)
     @rule(con_id=st.sampled_from(sorted(INSTRUMENTS)), delayed=st.booleans())
     def a_client_asks_while_the_socket_is_down(self, con_id, delayed) -> None:
