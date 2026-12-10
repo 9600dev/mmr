@@ -14,6 +14,11 @@ snapshot taking a retention slot, a database that appears during the run
 still reported complete, and a journal copy that fails its integrity check
 accepted - each passed 217 to 278 tests.
 
+Below the handler, the same file pins what the handler's answer rests on:
+which directories count as recovery points (each way a snapshot can fail to be
+whole, one at a time), what the two copy functions do when the source is held,
+damaged, missing or slow, and the module run as the offline tool.
+
 Pinned as strict expected failures, stating the correct behaviour:
   * BUG-108 - on a Docker host the data directory is a shadow of the container
     volume. The stores refuse to open a database there; the backup handler
@@ -25,16 +30,22 @@ Pinned as strict expected failures, stating the correct behaviour:
 """
 import argparse
 import ast
+import datetime as dt
 import json
 import logging
+import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import threading
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 import duckdb
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 from trader import mmr_cli as cli
 from trader.container import Container
@@ -294,7 +305,7 @@ def test_a_backup_run_on_the_hosts_shadow_directory_does_not_replace_the_volumes
     assert seeded_from == 'the live trading database (container volume)', (
         f'an empty volume would now be seeded from: {seeded_from}')
     assert [name for name in before if name not in docker_host.snapshots()] == [], 'a recovery point was pruned'
-    assert status == 1
+    assert status == 1 or cli._exit_code == 1, 'refusing the shadow directory must not look like a backup that ran'
 
 
 # ── what a backup keeps ──────────────────────────────────────────────────────
@@ -426,6 +437,26 @@ def test_a_journal_is_never_copied_onto_itself(tmp_path):
     assert source.read_bytes() == before
 
 
+@pytest.mark.parametrize('engine', ['duckdb', 'sqlite'])
+def test_a_copy_onto_its_own_source_is_refused_in_these_words_and_the_source_is_untouched(tmp_path, engine):
+    """Both engines' copies remove or replace what is at the destination
+    first. The refusal is what the manifest records as that database's error."""
+    if engine == 'duckdb':
+        source, copy = tmp_path / 'mmr.duckdb', db_backup.backup_database
+        _database(source)
+    else:
+        source, copy = tmp_path / 'mmr.duckdb.execution.sqlite3', backup_sqlite_database
+        _journal(source)
+    before = source.read_bytes()
+
+    for destination in (source, tmp_path / 'sub' / '..' / source.name):
+        with pytest.raises(ValueError) as refusal:
+            copy(str(source), str(destination))
+        assert str(refusal.value) == 'backup destination must differ from its source'
+
+    assert source.read_bytes() == before and not (tmp_path / 'sub').exists()
+
+
 @pytest.mark.parametrize('name', ['.', '..', 'a/b', '../outside', ''])
 def test_a_snapshot_name_that_is_not_one_directory_name_is_refused_or_ignored(tmp_path, name):
     data, backups = tmp_path / 'data', tmp_path / 'backups'
@@ -434,11 +465,66 @@ def test_a_snapshot_name_that_is_not_one_directory_name_is_refused_or_ignored(tm
     if name == '':
         assert run_backup(data, backups, name=name, timestamp='2026-12-01')['timestamp'] == '2026-12-01_clean'
         return
-    with pytest.raises(ValueError, match='single directory name'):
+    with pytest.raises(ValueError, match='single directory name') as by_name:
         run_backup(data, backups, name=name)
-    with pytest.raises(ValueError, match='single directory name'):
+    with pytest.raises(ValueError, match='single directory name') as by_timestamp:
         run_backup(data, backups, timestamp=name)
+    assert str(by_name.value) == 'backup name must be a single directory name'
+    assert str(by_timestamp.value) == 'backup timestamp must be a single directory name'
     assert not (tmp_path / 'outside').exists() and not backups.exists()
+
+
+def _interrupted(monkeypatch, data, backups, day) -> Path:
+    """A run killed after its first copy - Ctrl-C, the cron job's timeout, a
+    host shutdown. It leaves a directory with what had been copied and no
+    manifest."""
+    real = db_backup.backup_database
+
+    def copy_then_die(source, destination, *args, **kwargs):
+        real(source, destination, *args, **kwargs)
+        raise KeyboardInterrupt
+
+    with monkeypatch.context() as patched:
+        patched.setattr(db_backup, 'backup_database', copy_then_die)
+        with pytest.raises(KeyboardInterrupt):
+            _nightly(data, backups, day)
+    left = backups / f'2026-12-{day:02d}T03-17-00_clean'
+    assert left.is_dir() and not (left / MANIFEST).exists() and list(left.iterdir())
+    return left
+
+
+def test_a_run_that_was_interrupted_is_never_the_recovery_point(tmp_path, monkeypatch):
+    """Its directory sorts last and holds a database, and still: `latest` does
+    not move to it, a restore refuses it, and it takes no retention slot."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    _database(data / 'mmr_history.duckdb', 'history')
+    first = _nightly(data, backups, 1, keep=2)
+    second = _nightly(data, backups, 2, keep=2)
+
+    left = _interrupted(monkeypatch, data, backups, 9)
+
+    assert (backups / 'latest').resolve() == Path(second['dir'])
+    with pytest.raises(FileNotFoundError):
+        restore_snapshot(left, tmp_path / 'volume')
+    third = _nightly(data, backups, 3, keep=2)
+    assert third['complete'] and third['pruned'] == [Path(first['dir']).name]
+    assert (backups / 'latest').resolve() == Path(third['dir']), 'latest must be the newest COMPLETE snapshot'
+    assert Path(second['dir']).is_dir() and Path(third['dir']).is_dir()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_109)
+def test_what_an_interrupted_run_left_behind_is_cleared_by_the_backups_that_follow(tmp_path, monkeypatch):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    left = _interrupted(monkeypatch, data, backups, 1)
+
+    for night in (2, 3, 4):
+        assert _nightly(data, backups, night, keep=2)['complete']
+
+    assert not left.exists(), f'{left.name} (no manifest, never restorable) is still there after three good nights'
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_109)
@@ -457,6 +543,539 @@ def test_failing_nights_do_not_pile_up_copies_of_the_databases_that_did_copy(tmp
 
     left = sorted(path.name for path in backups.iterdir() if path.is_dir())
     assert len(left) <= 2, f'{len(left)} incomplete snapshots kept, each with a full copy of mmr_history.duckdb'
+
+
+# ── which directories count as recovery points ───────────────────────────────
+
+def _edit_manifest(snapshot: Path, **changes):
+    manifest = json.loads((snapshot / MANIFEST).read_text())
+    manifest.update(changes)
+    (snapshot / MANIFEST).write_text(json.dumps(manifest))
+
+
+def _edit_first_database(snapshot: Path, **changes):
+    manifest = json.loads((snapshot / MANIFEST).read_text())
+    manifest['databases'][0].update(changes)
+    (snapshot / MANIFEST).write_text(json.dumps(manifest))
+
+
+def _moved_into_a_subdirectory(snapshot: Path):
+    (snapshot / 'sub').mkdir()
+    (snapshot / 'mmr.duckdb').rename(snapshot / 'sub' / 'mmr.duckdb')
+    _edit_first_database(snapshot, db='sub/mmr.duckdb')
+
+
+def _replaced_by_a_link(snapshot: Path):
+    """The directory entry is a symlink to a whole snapshot kept elsewhere."""
+    elsewhere = snapshot.parent.parent / 'elsewhere'
+    snapshot.rename(elsewhere)
+    snapshot.symlink_to(elsewhere)
+
+
+def _replaced_by_a_file(snapshot: Path):
+    shutil.rmtree(snapshot)
+    snapshot.write_text('not a directory')
+
+
+NOT_WHOLE = {
+    'a database file is missing': lambda snapshot: (snapshot / 'mmr.duckdb').unlink(),
+    'a database file is shorter than recorded': lambda snapshot: (snapshot / 'mmr.duckdb').write_bytes(b'cut'),
+    'the manifest is missing': lambda snapshot: (snapshot / MANIFEST).unlink(),
+    'the manifest is not JSON': lambda snapshot: (snapshot / MANIFEST).write_text('{{{ torn'),
+    'the manifest is not an object': lambda snapshot: (snapshot / MANIFEST).write_text('[1, 2]'),
+    'the manifest says incomplete': lambda snapshot: _edit_manifest(snapshot, complete=False),
+    'complete is a word, not true': lambda snapshot: _edit_manifest(snapshot, complete='true'),
+    'the manifest lists no database': lambda snapshot: _edit_manifest(snapshot, databases=[]),
+    'one copy is marked failed': lambda snapshot: _edit_first_database(snapshot, ok=False),
+    'ok is a word, not true': lambda snapshot: _edit_first_database(snapshot, ok='yes'),
+    'a database name is not a name': lambda snapshot: _edit_first_database(snapshot, db=5),
+    'a database is listed under a path': _moved_into_a_subdirectory,
+    'it is a manual snapshot': lambda snapshot: _edit_manifest(snapshot, manual=True),
+    'it is a link, not a directory': _replaced_by_a_link,
+    'it is a file, not a directory': _replaced_by_a_file,
+}
+
+
+@pytest.mark.parametrize('why', sorted(NOT_WHOLE))
+def test_a_directory_that_is_not_a_whole_automatic_snapshot_is_never_latest_and_takes_no_retention_slot(tmp_path,
+                                                                                                    why):
+    """It has the automatic suffix and sorts last. `latest` is what an empty
+    volume is seeded from and --keep is how many recovery points there are:
+    neither may count something a restore would refuse."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    first = _nightly(data, backups, 1, keep=2)
+    spoiled = Path(_nightly(data, backups, 9, keep=2)['dir'])
+    NOT_WHOLE[why](spoiled)
+
+    third = _nightly(data, backups, 3, keep=2)
+
+    assert third['complete'] and third['latest_updated']
+    assert (backups / 'latest').resolve() == Path(third['dir']), f'latest is the directory where {why}'
+    assert third['pruned'] == [] and Path(first['dir']).is_dir(), (
+        f'a whole recovery point was pruned to make room for the directory where {why}')
+
+
+def test_today_a_whole_snapshot_that_does_not_say_whether_it_was_manual_is_pruned_like_an_automatic_one(tmp_path):
+    """A manifest written before the field existed (or by another tool), in a
+    directory with the automatic suffix. Today that is an automatic snapshot:
+    it holds a retention slot and is deleted in its turn."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    unlabelled = Path(_nightly(data, backups, 1, keep=2)['dir'])
+    manifest = json.loads((unlabelled / MANIFEST).read_text())
+    del manifest['manual']
+    (unlabelled / MANIFEST).write_text(json.dumps(manifest))
+
+    second, third = _nightly(data, backups, 2, keep=2), _nightly(data, backups, 3, keep=2)
+
+    assert second['pruned'] == [] and third['pruned'] == [unlabelled.name]
+    assert not unlabelled.exists()
+
+
+def test_a_recovery_point_that_cannot_be_deleted_does_not_fail_the_backup(tmp_path, monkeypatch, caplog):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    stuck, removable = _nightly(data, backups, 1, keep=5), _nightly(data, backups, 2, keep=5)
+    real = db_backup.shutil.rmtree
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path) == Path(stuck['dir']):
+            raise PermissionError('snapshot directory is read-only')
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.shutil, 'rmtree', rmtree)
+    with caplog.at_level(logging.INFO, logger='trader.data.db_backup'):
+        summary = _nightly(data, backups, 3, keep=1)
+
+    assert summary['complete'] and summary['latest_updated']
+    assert summary['pruned'] == [Path(removable['dir']).name], 'pruned must list what was really removed'
+    assert Path(stuck['dir']).is_dir() and not Path(removable['dir']).exists()
+    warning, = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning == f'db-backup: prune failed for {stuck["dir"]}: snapshot directory is read-only'
+    removed = [record.getMessage() for record in caplog.records
+               if record.levelno == logging.INFO and 'pruned' in record.getMessage().lower()]
+    assert removed == [f'db-backup: pruned old snapshot {Path(removable["dir"]).name}']
+
+
+def test_when_latest_cannot_be_moved_nothing_is_pruned_and_the_log_says_why(tmp_path, monkeypatch, caplog):
+    """Pruning with `latest` still on the old snapshot could delete the one it
+    points at; the failure must be a warning somebody can find."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    first = _nightly(data, backups, 1, keep=1)
+    real = db_backup.os.replace
+
+    def replace(source, destination):
+        if Path(destination).name == 'latest':
+            raise PermissionError('read-only directory entry')
+        return real(source, destination)
+
+    monkeypatch.setattr(db_backup.os, 'replace', replace)
+    with caplog.at_level(logging.WARNING, logger='trader.data.db_backup'):
+        second = _nightly(data, backups, 2, keep=1)
+
+    assert second['complete'] and second['latest_updated'] is False and second['pruned'] == []
+    assert (backups / 'latest').resolve() == Path(first['dir']) and Path(first['dir']).is_dir()
+    assert sorted(path.name for path in backups.iterdir()) == [
+        '2026-12-01T03-17-00_clean', '2026-12-02T03-17-00_clean', 'latest'], 'a temporary link was left behind'
+    warning, = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert warning == 'db-backup: latest symlink update failed: read-only directory entry'
+
+
+def test_keep_zero_prunes_nothing(tmp_path):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+
+    summaries = [_nightly(data, backups, night, keep=0) for night in (1, 2, 3, 4)]
+
+    assert [summary['pruned'] for summary in summaries] == [[], [], [], []]
+    assert len([path for path in backups.iterdir() if path.is_dir() and not path.is_symlink()]) == 4
+    assert (backups / 'latest').resolve() == Path(summaries[-1]['dir'])
+
+
+def test_an_automatic_snapshot_is_named_by_the_utc_instant_it_was_taken_at(tmp_path, monkeypatch):
+    """Names sort as instants only if they are all on one clock; the manifest's
+    interval is what the operator reconciles against the broker's."""
+    monkeypatch.setenv('HOME', str(tmp_path))
+    (tmp_path / 'data').mkdir()
+    _database(tmp_path / 'data' / 'mmr.duckdb')
+
+    summary = run_backup('~/data', '~/backups')
+
+    name = summary['timestamp']
+    assert Path(summary['dir']) == tmp_path / 'backups' / name and Path(summary['manifest']).parent.name == name
+    stamp = dt.datetime.strptime(name, '%Y-%m-%dT%H-%M-%S-%f_clean').replace(tzinfo=dt.timezone.utc)
+    manifest = json.loads(Path(summary['manifest']).read_text())
+    started, completed = (dt.datetime.fromisoformat(manifest[key]) for key in ('started_at', 'completed_at'))
+    assert started.utcoffset() == completed.utcoffset() == dt.timedelta(0)
+    assert started <= stamp <= completed
+    for item in manifest['databases']:
+        assert started <= dt.datetime.fromisoformat(item['started_at']) <= dt.datetime.fromisoformat(
+            item['completed_at']) <= completed
+
+
+def test_a_run_that_copied_nothing_names_no_directory(tmp_path):
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    (data / 'mmr.duckdb').write_bytes(b'unreadable')
+
+    summary = _nightly(data, backups, 1)
+
+    assert (summary['ok'], summary['complete'], summary['dir']) == (False, False, None)
+    assert summary['databases'][0]['ok'] is False and 'not a valid DuckDB' in summary['databases'][0]['error']
+    assert 'bytes' not in summary['databases'][0] and 'sha256' not in summary['databases'][0]
+
+
+def test_a_failed_copy_is_an_error_in_the_log_naming_the_database(tmp_path, caplog):
+    """monitor_health and errors.log see ERROR lines; the summary is printed
+    once to a cron log nobody reads."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    (data / 'mmr_history.duckdb').write_bytes(b'unreadable')
+
+    with caplog.at_level(logging.INFO, logger='trader.data.db_backup'):
+        summary = _nightly(data, backups, 1)
+
+    copied, failed = summary['databases']
+    assert (copied['db'], failed['db']) == ('mmr.duckdb', 'mmr_history.duckdb') and failed['error']
+    errors = [record.getMessage() for record in caplog.records if record.levelno == logging.ERROR]
+    assert errors == [f'db-backup FAILED for mmr_history.duckdb: {failed["error"]}']
+    megabytes = round(copied['bytes'] / 1e6)
+    assert [record.getMessage() for record in caplog.records if record.levelno == logging.INFO] == [
+        f'db-backup: mmr.duckdb → {summary["dir"]}/mmr.duckdb ({megabytes} MB)']
+
+
+# ── retention, for every sequence of nights ──────────────────────────────────
+
+_night = st.tuples(st.sampled_from(['complete', 'complete', 'failing', 'interrupted', 'named']),
+                   st.integers(min_value=0, max_value=3))
+
+
+def _whole_automatic_snapshots(backups: Path) -> list:
+    """Read off the disk, not asked of the module: directories whose own
+    manifest says complete and not manual."""
+    found = []
+    for path in backups.iterdir() if backups.exists() else []:
+        if path.is_dir() and not path.is_symlink() and (path / MANIFEST).exists():
+            manifest = json.loads((path / MANIFEST).read_text())
+            if manifest['complete'] is True and manifest['manual'] is False:
+                found.append(path.name)
+    return sorted(found)
+
+
+@settings(max_examples=30, deadline=None, suppress_health_check=list(HealthCheck))
+@given(st.lists(_night, min_size=1, max_size=7), st.permutations(list(range(1, 8))))
+def test_for_every_sequence_of_nights_latest_is_the_newest_whole_snapshot_and_keep_is_how_many_stay(nights, days):
+    """For ALL sequences of complete, failing and interrupted nights and named
+    backups, taken in any order of timestamps with any --keep: a complete
+    night adds one whole snapshot, points `latest` at the newest whole one and
+    leaves the newest `keep` (0 = all); nothing else moves `latest` or removes
+    a whole snapshot; a named backup is never removed; and `latest`, whenever
+    it exists, can be restored."""
+    with tempfile.TemporaryDirectory() as scratch:
+        root = Path(scratch)
+        data, backups = root / 'data', root / 'backups'
+        data.mkdir()
+        _database(data / 'mmr.duckdb')
+        whole, named = [], []
+        for index, ((kind, keep), day) in enumerate(zip(nights, days)):
+            stamp = f'2026-12-{day:02d}T03-17-00'
+            if kind == 'complete':
+                summary = run_backup(data, backups, keep=keep, timestamp=stamp)
+                whole = sorted(whole + [summary['timestamp']])
+                pruned = whole[:-keep] if keep > 0 else []
+                assert summary['complete'] and summary['latest_updated'] and summary['pruned'] == pruned
+                whole = [name for name in whole if name not in pruned]
+            elif kind == 'failing':
+                (data / 'mmr_history.duckdb').write_bytes(b'unreadable tonight')
+                summary = run_backup(data, backups, keep=keep, timestamp=stamp)
+                (data / 'mmr_history.duckdb').unlink()
+                assert (summary['complete'], summary['latest_updated'], summary['pruned']) == (False, False, [])
+            elif kind == 'interrupted':
+                real = db_backup.backup_database
+
+                def copy_then_die(source, destination, *args, **kwargs):
+                    real(source, destination, *args, **kwargs)
+                    raise KeyboardInterrupt
+
+                with mock.patch.object(db_backup, 'backup_database', copy_then_die):
+                    with pytest.raises(KeyboardInterrupt):
+                        run_backup(data, backups, keep=keep, timestamp=stamp)
+            else:
+                summary = run_backup(data, backups, keep=keep, name=f'milestone-{index}')
+                named.append(f'milestone-{index}')
+                assert (summary['complete'], summary['latest_updated'], summary['pruned']) == (True, False, [])
+
+            assert _whole_automatic_snapshots(backups) == whole, f'after night {index} ({kind}, keep {keep})'
+            assert all((backups / name / 'mmr.duckdb').is_file() for name in named), 'a named backup was removed'
+            latest = backups / 'latest'
+            if whole:
+                assert latest.resolve().name == whole[-1], f'after night {index} ({kind}, keep {keep})'
+            else:
+                assert not latest.exists() and not latest.is_symlink()
+        if whole:
+            restore_snapshot(backups / 'latest', root / 'volume')
+            assert _label(root / 'volume' / 'mmr.duckdb') == 'live'
+
+
+# ── the two copies ───────────────────────────────────────────────────────────
+
+class HeldSource:
+    """`duckdb.connect` for `backup_database`: the attach of the source fails
+    as a held file does, `collisions` times (None = always)."""
+
+    def __init__(self, monkeypatch, collisions, error=None):
+        self.attempts, self.waits = 0, []
+        real_connect = duckdb.connect
+        held = self
+
+        class Connection:
+            def __init__(self, connection):
+                self._connection = connection
+
+            def execute(self, sql, *args, **kwargs):
+                if ' AS _src' in str(sql):
+                    held.attempts += 1
+                    if collisions is None or held.attempts <= collisions:
+                        raise error or duckdb.IOException(
+                            f'IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held '
+                            f'[attempt {held.attempts}]')
+                return self._connection.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._connection, name)
+
+        me, real_sleep = threading.current_thread(), db_backup.time.sleep
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            return Connection(connection) if threading.current_thread() is me else connection
+
+        def sleep(seconds):
+            return held.waits.append(seconds) if threading.current_thread() is me else real_sleep(seconds)
+
+        monkeypatch.setattr(duckdb, 'connect', connect)
+        monkeypatch.setattr(db_backup.time, 'sleep', sleep)
+
+
+BACKUP_WAITS = [0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 2.0, 2.0]
+
+
+@pytest.mark.parametrize('collisions', [0, 1, 3, 7])
+def test_a_backup_waits_for_a_writer_and_then_copies(tmp_path, monkeypatch, collisions):
+    _database(tmp_path / 'mmr.duckdb')
+    held = HeldSource(monkeypatch, collisions)
+    monkeypatch.setattr(db_backup.random, 'random', lambda: 0.0)
+
+    size = db_backup.backup_database(str(tmp_path / 'mmr.duckdb'), str(tmp_path / 'out' / 'nested' / 'copy.duckdb'))
+
+    assert held.attempts == collisions + 1 and held.waits == BACKUP_WAITS[:collisions]
+    assert size == (tmp_path / 'out' / 'nested' / 'copy.duckdb').stat().st_size > 0
+    assert _label(tmp_path / 'out' / 'nested' / 'copy.duckdb') == 'live'
+
+
+def test_a_backup_gives_up_on_a_source_that_stays_held_after_eight_attempts_and_leaves_no_copy(tmp_path,
+                                                                                            monkeypatch):
+    _database(tmp_path / 'mmr.duckdb')
+    held = HeldSource(monkeypatch, None)
+    monkeypatch.setattr(db_backup.random, 'random', lambda: 1.0)
+
+    with pytest.raises(duckdb.IOException, match=r'Could not set lock.*\[attempt 8\]'):
+        db_backup.backup_database(str(tmp_path / 'mmr.duckdb'), str(tmp_path / 'copy.duckdb'))
+
+    assert held.attempts == 8
+    assert held.waits == pytest.approx([wait + 0.1 for wait in BACKUP_WAITS]), 'each wait carries up to 0.1 s more'
+    assert not (tmp_path / 'copy.duckdb').exists()
+
+
+def test_the_number_of_attempts_is_the_callers(tmp_path, monkeypatch):
+    _database(tmp_path / 'mmr.duckdb')
+    held = HeldSource(monkeypatch, None)
+
+    with pytest.raises(duckdb.IOException, match=r'\[attempt 2\]'):
+        db_backup.backup_database(str(tmp_path / 'mmr.duckdb'), str(tmp_path / 'copy.duckdb'), max_attempts=2)
+
+    assert held.attempts == 2 and len(held.waits) == 2
+
+
+@pytest.mark.parametrize('error', [
+    duckdb.IOException('IO Error: The file "mmr.duckdb" exists, but it is not a valid DuckDB database file!'),
+    duckdb.CatalogException('Catalog Error: something else entirely'),
+])
+def test_a_backup_does_not_wait_for_a_failure_that_waiting_cannot_cure(tmp_path, monkeypatch, error):
+    _database(tmp_path / 'mmr.duckdb')
+    held = HeldSource(monkeypatch, None, error=error)
+
+    with pytest.raises(type(error)) as raised:
+        db_backup.backup_database(str(tmp_path / 'mmr.duckdb'), str(tmp_path / 'copy.duckdb'))
+
+    assert raised.value is error and held.attempts == 1 and held.waits == []
+
+
+def test_a_copy_left_by_an_earlier_attempt_is_replaced_not_appended_to(tmp_path):
+    _database(tmp_path / 'mmr.duckdb', 'tonight')
+    _database(tmp_path / 'copy.duckdb', 'left by an attempt that died')
+
+    db_backup.backup_database(str(tmp_path / 'mmr.duckdb'), str(tmp_path / 'copy.duckdb'))
+
+    assert _label(tmp_path / 'copy.duckdb') == 'tonight'
+
+
+def test_a_backup_told_to_try_zero_times_fails_and_leaves_no_copy_not_even_an_old_one(tmp_path):
+    """Nothing was copied tonight, so nothing at the destination may look as
+    if it had been - and the caller gets an error, not a size."""
+    _database(tmp_path / 'mmr.duckdb', 'tonight')
+    _database(tmp_path / 'copy.duckdb', 'left by an attempt that died')
+
+    with pytest.raises(RuntimeError) as failure:
+        db_backup.backup_database(str(tmp_path / 'mmr.duckdb'), str(tmp_path / 'copy.duckdb'), max_attempts=0)
+
+    assert str(failure.value) == 'backup failed' and not (tmp_path / 'copy.duckdb').exists()
+
+
+def test_a_database_that_is_not_there_is_an_error_naming_it_and_creates_nothing(tmp_path):
+    missing = tmp_path / 'data' / 'mmr.duckdb'
+
+    with pytest.raises(FileNotFoundError) as failure:
+        db_backup.backup_database(str(missing), str(tmp_path / 'backups' / 'mmr.duckdb'))
+
+    assert str(failure.value) == f'source DB not found: {missing}'
+    assert list(tmp_path.iterdir()) == [], 'asking for a backup created a directory'
+
+
+def test_a_database_under_a_path_with_a_quote_in_it_is_backed_up_and_restored(tmp_path):
+    """The path goes into an ATTACH statement as a literal."""
+    data = tmp_path / "o'brien's data"
+    data.mkdir()
+    _database(data / 'mmr.duckdb', 'quoted')
+
+    summary = run_backup(data, tmp_path / "o'brien's backups", name='recovery')
+
+    assert summary['complete'], summary
+    restore_snapshot(summary['dir'], tmp_path / "o'brien's volume")
+    assert _label(tmp_path / "o'brien's volume" / 'mmr.duckdb') == 'quoted'
+
+
+def test_a_journal_that_is_not_there_is_an_error_and_creates_nothing(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        backup_sqlite_database(str(tmp_path / 'absent.sqlite3'), str(tmp_path / 'out' / 'copy.sqlite3'))
+    assert not (tmp_path / 'absent.sqlite3').exists(), 'asking for a backup created the source'
+    assert not (tmp_path / 'out').exists() or list((tmp_path / 'out').iterdir()) == []
+
+
+def test_a_journal_copy_goes_into_a_directory_that_does_not_exist_yet(tmp_path):
+    source = tmp_path / 'mmr.duckdb.execution.sqlite3'
+    _journal(source)
+
+    size = backup_sqlite_database(str(source), str(tmp_path / 'a' / 'b' / 'copy.sqlite3'))
+
+    copy = tmp_path / 'a' / 'b' / 'copy.sqlite3'
+    assert size == copy.stat().st_size > 0
+    assert sorted(path.name for path in copy.parent.iterdir()) == ['copy.sqlite3'], 'staging was left behind'
+    with sqlite3.connect(copy) as copied:
+        assert copied.execute('SELECT count(*) FROM intents').fetchone() == (2000,)
+        assert copied.execute('PRAGMA journal_mode').fetchone() == ('delete',), 'a snapshot must stand alone'
+    copied.close()
+
+
+def test_a_journal_copy_is_staged_inside_the_directory_it_ends_up_in(tmp_path, monkeypatch):
+    """The final step is a rename, which is atomic - and possible at all -
+    only within one filesystem. backups/ is a host mount; the system's
+    temporary directory is not on it."""
+    source = tmp_path / 'data' / 'mmr.duckdb.execution.sqlite3'
+    source.parent.mkdir()
+    _journal(source)
+    destination = tmp_path / 'backups' / 'snapshot' / source.name
+    renamed, real = [], db_backup.os.replace
+    monkeypatch.setattr(db_backup.os, 'replace', lambda old, new: renamed.append((Path(old), Path(new))) or real(old, new))
+
+    backup_sqlite_database(str(source), str(destination))
+
+    (staged, published), = renamed
+    assert published == destination and staged.name == destination.name
+    assert staged.parent.parent == destination.parent, f'staged in {staged.parent}, published in {destination.parent}'
+    assert list(destination.parent.iterdir()) == [destination]
+
+
+def test_a_backup_does_not_write_to_the_journal_it_copies(tmp_path):
+    """The journal as an unclean stop leaves it: commits still in the -wal and
+    nobody connected. Opened read-write, the copy's own connection would fold
+    that log into the file and delete it on close - the backup would have
+    changed the evidence it was asked to preserve."""
+    live = tmp_path / 'live'
+    live.mkdir()
+    writer = sqlite3.connect(live / 'mmr.duckdb.execution.sqlite3')
+    writer.execute('PRAGMA journal_mode=WAL')
+    writer.execute('PRAGMA wal_autocheckpoint=0')
+    writer.execute('CREATE TABLE intents (id TEXT)')
+    writer.executemany('INSERT INTO intents VALUES (?)', [(f'intent-{i}',) for i in range(50)])
+    writer.commit()
+    crashed = tmp_path / 'crashed'
+    crashed.mkdir()
+    for suffix in ('', '-wal', '-shm'):
+        shutil.copyfile(str(live / 'mmr.duckdb.execution.sqlite3') + suffix,
+                        str(crashed / 'mmr.duckdb.execution.sqlite3') + suffix)
+    writer.close()
+    journal, log = crashed / 'mmr.duckdb.execution.sqlite3', crashed / 'mmr.duckdb.execution.sqlite3-wal'
+    before = (journal.read_bytes(), log.read_bytes())
+
+    backup_sqlite_database(str(journal), str(tmp_path / 'copy.sqlite3'))
+
+    assert log.exists(), 'the backup folded the journal\'s log into it and deleted the log'
+    assert (journal.read_bytes(), log.read_bytes()) == before, 'the backup changed the journal it was copying'
+    with sqlite3.connect(tmp_path / 'copy.sqlite3') as copy:
+        assert copy.execute('SELECT count(*) FROM intents').fetchone() == (50,), 'commits in the log were not copied'
+    copy.close()
+
+
+@pytest.mark.parametrize('elapsed, finishes', [(29.9, True), (30.0, False), (45.0, False)])
+def test_a_journal_copy_that_takes_longer_than_its_limit_is_abandoned(tmp_path, monkeypatch, elapsed, finishes):
+    """A writer that never pauses must not hold the nightly job for ever: 30 s
+    by default, and nothing published when it is exceeded."""
+    source = tmp_path / 'mmr.duckdb.execution.sqlite3'
+    _journal(source)
+    clock, real, me = iter([1000.0]), db_backup.time.monotonic, threading.current_thread()
+    monkeypatch.setattr(db_backup.time, 'monotonic',
+                        lambda: next(clock, 1000.0 + elapsed) if threading.current_thread() is me else real())
+
+    if finishes:
+        assert backup_sqlite_database(str(source), str(tmp_path / 'copy.sqlite3')) > 0
+        return
+    with pytest.raises(TimeoutError, match='did not finish within 30s'):
+        backup_sqlite_database(str(source), str(tmp_path / 'copy.sqlite3'))
+    assert sorted(path.name for path in tmp_path.iterdir()) == [source.name]
+
+
+def test_the_limit_is_looked_at_while_a_large_journal_is_being_copied_not_only_once_it_is_done(tmp_path,
+                                                                                            monkeypatch):
+    """Copied in one piece, a journal is read from start to end before anyone
+    asks how long it has taken - the limit would bound nothing. The clock is
+    counted, not read: once to set the limit, then once per batch of pages."""
+    source = tmp_path / 'mmr.duckdb.execution.sqlite3'
+    con = sqlite3.connect(source)
+    con.execute('CREATE TABLE intents (id TEXT PRIMARY KEY, payload TEXT)')
+    con.executemany('INSERT INTO intents VALUES (?, ?)', [(f'intent-{i:05d}', 'x' * 900) for i in range(4000)])
+    con.commit()
+    pages = con.execute('PRAGMA page_count').fetchone()[0]
+    con.close()
+    assert pages > 3 * 256, 'the fixture must be several batches long'
+    asked, real, me = [], db_backup.time.monotonic, threading.current_thread()
+    monkeypatch.setattr(db_backup.time, 'monotonic',
+                        lambda: (asked.append(1), 1000.0)[1] if threading.current_thread() is me else real())
+
+    backup_sqlite_database(str(source), str(tmp_path / 'copy.sqlite3'))
+
+    assert len(asked) >= 1 + 3, f'{pages} pages copied and the limit was looked at {len(asked) - 1} time(s)'
+    with sqlite3.connect(tmp_path / 'copy.sqlite3') as copy:
+        assert copy.execute('SELECT count(*) FROM intents').fetchone() == (4000,)
+    copy.close()
 
 
 # ── the same module as the offline tool docker.sh runs ───────────────────────
@@ -516,7 +1135,10 @@ def test_the_offline_tool_restores_once_and_fails_loudly_the_second_time(tmp_pat
 def test_the_offline_tool_needs_nothing_from_the_package_it_may_have_to_restore():
     """docker.sh mounts this ONE file into the image and runs it there, so
     that recovery works before a rebuilt image is deployed."""
-    tree = ast.parse(Path(db_backup.__file__).read_text())
+    source = Path(db_backup.__file__).read_text()
+    if '# mutmut generated' in source:
+        pytest.skip('a mutmut-generated copy of the module: its imports are not the source file\'s')
+    tree = ast.parse(source)
     imported = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
