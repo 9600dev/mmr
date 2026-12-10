@@ -22,6 +22,11 @@ it out or default it - which is the change these properties stand in front of.
      the history is readable, so the history is the only reason.
   3. An exit is still placed: the history is an opening-policy input, and no
      opening-policy input may stand in front of a reduction.
+  4. All of that for a gate - and a Trader - that HAS read its history before.
+     An approval rests on a history read for THIS order. What the gate read
+     for the last order, and the answer it gave then, are not this order's
+     history: the orders submitted since are exactly what a rate limit and a
+     turnover cap are about.
 
 What the refusal should LOOK like - an ``unevaluable:`` check naming the
 history, a reply that says nothing was sent - needs a state the gate's
@@ -462,5 +467,292 @@ class TestWhatTheRefusalSays:
             refused = await _open(trader, path, 'open-on-unreadable-history')
             assert _sent(trader) == []
             assert refused.not_submitted is True
+        finally:
+            _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# A gate, and a Trader, with a past (statement 4).
+#
+# Everything above hands the failing store to a gate that has never read
+# anything: a new ``RiskGate`` for each evaluation, a Trader whose first or
+# second history read is the one that fails. There is a second cure for a
+# busy store, and this codebase already uses it for positions, for
+# reservations and for the vendor's ETF list: answer the read that failed
+# from what was read LAST time. It leaves every statement above true - the
+# first read of a gate's life has nothing to fall back on and still raises -
+# and from then on every failure approves on a count that is one order, or a
+# day's budget, out of date.
+#
+# The stores below stay down once they have gone down: an outage, not one
+# refused read. That is on purpose, and it is where these statements are
+# weaker than the two properties at the top of the file. Those fail one read
+# ONCE and require a refusal, which also forbids a gate that reads again and
+# approves on the history it then DID read - an approval that rests on a
+# history that was read, and harms nobody. Here such a retry finds the store
+# still down. (If a retry is ever wanted, the two properties at the top are
+# the ones to restate, by the four-point protocol.)
+# ---------------------------------------------------------------------------
+
+class _HistoryThatGoesDown(_History):
+    """The same store, readable until it ``goes_down``: from the ``nth`` read
+    after that on, every read fails."""
+
+    make_failure = None
+
+    def goes_down(self, nth, make_failure):
+        self.fail_read = self.reads + nth
+        self.make_failure = make_failure
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        if self.fail_read and self.reads >= self.fail_read:
+            self.failed = True
+            raise self.make_failure()
+        return [e for e in self.events
+                if e.timestamp >= since and (event_type is None or e.event_type == event_type)]
+
+
+@_SETTINGS
+@given(case=_gate_cases(), how=st.sampled_from(sorted(_FAILURES)))
+def test_a_gate_that_has_read_its_history_before_does_not_approve_once_it_cannot_be_read(case, how):
+    limits, signal, inputs, history = case
+    readable = _History(history)
+    healthy = RiskGate(limits, readable).evaluate(signal, **inputs)
+    if healthy.approved:
+        assert readable.reads >= 1, 'the gate approved without reading the order history'
+        event('approved on a readable history, by a gate whose store then went down')
+    for nth in range(1, readable.reads + 1):
+        store = _HistoryThatGoesDown(history)
+        gate = RiskGate(limits, store)
+        gate.evaluate(signal, **inputs)             # this gate has read its history, and answered
+        store.goes_down(nth, _FAILURES[how])
+        try:
+            result = gate.evaluate(signal, **inputs)
+        except Exception:
+            assert store.failed
+            continue    # refusing by raising is a refusal: nothing was approved
+        assert store.failed, 'the same inputs did not reach the same read'
+        assert not result.approved, (
+            f'the store went down at read {nth} of {readable.reads} ({how}) and the order was APPROVED by a gate '
+            f'that had read its history for an earlier order: {result.checks}')
+
+
+_ORDER = dict(open_order_count=2, daily_pnl=-150.0, portfolio_value=250_000.0, position_value=4_004.0)
+
+
+def _opened(order_id, source='orb_googl'):
+    """An opening order of 4,050 submitted just now."""
+    return TradingEvent(EventType.ORDER_SUBMITTED, dt.datetime.now(), source, conid=300, action='BUY',
+                        quantity=40, price=101.25, order_id=order_id,
+                        metadata={'notional': 4_050.0, 'notional_evaluable': True})
+
+
+def _approved_by(gate, signal):
+    try:
+        return gate.evaluate(signal, **_ORDER).approved
+    except Exception:
+        return False        # refusing by raising is a refusal
+
+
+@pytest.mark.parametrize('caps', [
+    dict(),
+    dict(max_daily_open_notional=5_000_000.0),
+    dict(max_daily_open_notional_per_strategy=2_000_000.0),
+    dict(max_daily_open_notional=5_000_000.0, max_daily_open_notional_per_strategy=2_000_000.0),
+], ids=['no turnover cap', 'an account turnover cap', 'a strategy turnover cap', 'both caps'])
+def test_every_history_read_of_a_gate_that_approved_before_is_one_whose_failure_refuses(caps):
+    """The by-hand case above, for ONE gate: it approves an order on a readable
+    history, and then each of its reads in turn is where the store goes down,
+    in every way a read can fail."""
+    limits = RiskLimits(**caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+    readable = _History([_opened(7)])
+    assert RiskGate(limits, readable).evaluate(signal, **_ORDER).approved
+    assert readable.reads >= 1
+    for nth in range(1, readable.reads + 1):
+        for how, failure in _FAILURES.items():
+            store = _HistoryThatGoesDown([_opened(7)])
+            gate = RiskGate(limits, store)
+            assert gate.evaluate(signal, **_ORDER).approved
+            store.goes_down(nth, failure)
+            approved = _approved_by(gate, signal)
+            assert store.failed and not approved, (
+                f'the store went down at read {nth} ({how}) and a gate that had approved before approved again')
+
+
+@pytest.mark.parametrize('caps', [dict(), dict(max_daily_open_notional=5_000_000.0)],
+                         ids=['no turnover cap', 'an account turnover cap'])
+def test_three_orders_later_a_gate_does_not_approve_on_the_order_rate_it_read_before(caps):
+    """What the stale answer costs. The limit is three opening orders an hour.
+    A gate approves an order on an empty hour; three orders are submitted; the
+    store goes down. The history it can no longer read says 3 >= 3."""
+    limits = RiskLimits(max_signals_per_hour=3, **caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+
+    def three_orders_later():
+        store = _HistoryThatGoesDown([])
+        gate = RiskGate(limits, store)
+        assert gate.evaluate(signal, **_ORDER).approved
+        for order_id in (1, 2, 3):
+            store.append(_opened(order_id))
+        return gate, store
+
+    gate, _store = three_orders_later()
+    assert not gate.evaluate(signal, **_ORDER).approved, 'the control: read, that history refuses the fourth order'
+    for how, failure in _FAILURES.items():
+        gate, store = three_orders_later()
+        store.goes_down(1, failure)
+        approved = _approved_by(gate, signal)
+        assert store.failed and not approved, (
+            f'approved on an order history that could not be read ({how}) - and that says 3 >= 3 an hour')
+
+
+@pytest.mark.parametrize('caps', [dict(max_daily_open_notional=10_000.0),
+                                  dict(max_daily_open_notional_per_strategy=10_000.0)],
+                         ids=['an account turnover cap', 'a strategy turnover cap'])
+def test_a_days_budget_later_a_gate_does_not_approve_on_the_turnover_it_read_before(caps):
+    """The same for the day's turnover. The cap is 10,000 a day. A gate
+    approves an order of 4,004 on an empty day; two orders of 4,050 are
+    submitted; the store goes down behind the order-rate read, which still
+    answers. The turnover it can no longer read says 8,100 + 4,004 > 10,000."""
+    limits = RiskLimits(**caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+
+    def a_days_budget_later():
+        store = _HistoryThatGoesDown([])
+        gate = RiskGate(limits, store)
+        assert gate.evaluate(signal, **_ORDER).approved
+        assert store.reads == 3, 'the order rate, the submissions of the day, the fills of the day'
+        for order_id in (1, 2):
+            store.append(_opened(order_id))
+        return gate, store
+
+    gate, _store = a_days_budget_later()
+    assert not gate.evaluate(signal, **_ORDER).approved, 'the control: read, that turnover refuses the third order'
+    for nth in (2, 3):          # the submissions of the day; the fills of the day
+        for how, failure in _FAILURES.items():
+            gate, store = a_days_budget_later()
+            store.goes_down(nth, failure)
+            approved = _approved_by(gate, signal)
+            assert store.failed and not approved, (
+                f'approved on a turnover history that could not be read (read {nth}, {how}) - '
+                f'and that says 8,100 + 4,004 > 10,000 a day')
+
+
+#: What the service has cached for each instrument: (bid, ask, last).
+_CACHED = {_HELD: (9.98, 10.02, 10.01), _SHORT: (12.48, 12.52, 12.5), _UNHELD: (101.2, 101.3, 101.25),
+           _FOREIGN: (46.1, 46.2, 46.15), _CALLS: (1.2, 1.3, 1.25)}
+
+
+def _trader_with_a_past(tmp_path, unreadable):
+    """``_trader`` with a readable history and ONE gate for the whole test - the
+    Trader's own, as in production - and a turnover cap when it is the
+    turnover history that is going to go down."""
+    trader = _trader(tmp_path, '')
+    # The order placed first has to be VALUED in the day's record, as a market
+    # order is from the service's cached price for its instrument. One that
+    # could not be valued refuses the next open under a turnover cap by itself,
+    # whatever the history read does - and the control below would not hold.
+    trader.client.ib.tickers = lambda: [
+        SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last)
+        for contract, (bid, ask, last) in _CACHED.items()]
+    limits = RiskLimits(max_daily_open_notional=5_000_000.0) if unreadable == 'turnover' else RiskLimits()
+    trader.history = _TraderHistoryFailing(trader.event_store, 0, 'duckdb lock held by another process')
+    trader.risk_gate = RiskGate(limits, trader.history)
+    return trader
+
+
+def _the_history_goes_down(trader, unreadable, how='duckdb lock held by another process'):
+    """From the gate's next read on ('rate'), or from the one after it
+    ('turnover': the order rate still answers), and for good."""
+    trader.history.how = how
+    trader.history.first_failing = trader.history.reads + {'rate': 1, 'turnover': 2}[unreadable]
+
+
+class TestNoOpeningOrderFollowsAPlacedOneOnceTheHistoryIsUnreadable:
+    """Statement 4 through the real Trader, on both order paths: its gate has
+    read the history and approved an opening order, that order is at the
+    broker, and then the store goes down."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @pytest.mark.parametrize('contract, quantity', _OPENS)
+    async def test_the_next_open_is_not_placed(self, tmp_path, contract, quantity, path, unreadable):
+        """The next open in the same listing, in a listing in another currency, in an option."""
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        try:
+            placed = await _open(trader, path, 'placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            assert at_the_broker == [('BUY', 40.0, _UNHELD.conId)]
+            _the_history_goes_down(trader, unreadable)
+            refused = await _open(trader, path, 'next-open-on-an-unreadable-history', contract, quantity)
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == at_the_broker, f'an opening order reached the broker: {_sent(trader)}'
+            assert not refused.is_success()
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @pytest.mark.parametrize('how', sorted(_FAILURES))
+    async def test_the_next_open_is_not_placed_however_the_read_fails(self, tmp_path, how, unreadable, path):
+        """Where an order path calls the gate, a deadline for the history read
+        arrives as a ``TimeoutError`` - and the answer the gate gave for the
+        last order is to hand there too."""
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        try:
+            placed = await _open(trader, path, 'placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            _the_history_goes_down(trader, unreadable, how)
+            refused = await _open(trader, path, 'next-open-on-a-history-read-that-failed')
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == at_the_broker, f'an opening order reached the broker ({how}): {_sent(trader)}'
+            assert not refused.is_success()
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('contract, quantity', _OPENS)
+    async def test_the_same_next_open_is_placed_while_the_history_can_be_read(self, tmp_path, contract, quantity, path):
+        """The control: an open that follows a placed open is refused for nothing else."""
+        trader = _trader_with_a_past(tmp_path, 'turnover')
+        try:
+            placed = await _open(trader, path, 'placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            again = await _open(trader, path, 'next-open-on-a-readable-history', contract, quantity)
+            assert again.is_success(), again.error
+            assert _sent(trader) == [('BUY', 40.0, _UNHELD.conId), ('BUY', float(quantity), contract.conId)]
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    async def test_an_exit_is_still_placed(self, tmp_path, path, unreadable):
+        """A reduction of the long, a cover of the short and a sale of contracts,
+        after the store went down and the next open was refused."""
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        exits = [(_HELD, 'SELL', 60), (_SHORT, 'BUY', 40), (_CALLS, 'SELL', 2)]
+        try:
+            await _open(trader, path, 'placed-on-a-readable-history')
+            _the_history_goes_down(trader, unreadable)
+            await _open(trader, path, 'refused-next')
+            assert trader.history.failed
+            for number, (contract, action, quantity) in enumerate(exits):
+                if path == 'approve path':
+                    placed = await trader.place_expressive_order(
+                        contract, action, quantity, {'order_type': 'MARKET'}, client_intent_id=f'exit-{number}')
+                else:
+                    placed = await TraderServiceApi(trader).place_order_simple(
+                        contract, action, None, quantity, None, market_order=True, client_intent_id=f'exit-{number}')
+                assert placed.is_success(), placed.error
+            assert [order for order in _sent(trader) if order[2] != _UNHELD.conId] == [
+                ('SELL', 60.0, 100), ('BUY', 40.0, 200), ('SELL', 2.0, 500)]
         finally:
             _close(trader)
