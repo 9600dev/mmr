@@ -141,6 +141,27 @@ async def test_a_position_read_one_float_above_the_request_is_not_an_oversize(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('held', [100, 250_000])
+async def test_the_tolerance_is_a_billionth_of_the_position_whatever_its_size(tmp_path, held):
+    """The tolerance is RELATIVE: float noise in a broker quantity grows with the quantity.
+    Half a billionth over the position is the position; two billionths over is more than it.
+    (One float above 100 is far inside any tolerance: with only that case, a tolerance of a
+    billionth of a SHARE - or a hundred times tighter - passed.)"""
+    stack = staged_stack(tmp_path, held=held)
+    try:
+        over = await stack.api.place_standalone_order(audit(), 'SELL', held * (1 + 2e-9), 'STP', aux_price=8.25)
+        assert not over.is_success() and 'exceeds the live' in over.error
+        assert stack.broker.sent == []
+
+        within = await stack.api.place_standalone_order(audit(), 'SELL', held * (1 + 5e-10), 'STP', aux_price=8.25)
+        assert within.is_success(), within.error
+        (sent,) = stack.broker.sent
+        assert held <= sent.quantity <= held * (1 + 1e-9)       # as asked, or clamped to the position
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('order_type, price', [
     ('STP', {'aux_price': 9.0}), ('TRAIL', {'trailing_percent': 5.5}), ('TRAIL', {'aux_price': 0.75}),
     ('LMT', {'limit_price': 9.0}),

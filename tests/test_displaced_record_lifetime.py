@@ -60,9 +60,9 @@ BUG_05_PUT_BACK = (BUG_05 + ' (after a refusal or a broker rejection this cell a
                    'which S05 property 3 and S06 property 5 would accept - leaves it failing, and whether that '
                    'is enough is then a decision to take, not an oversight)')
 BUG_05_RESTORE = ('BUG-05: (the same record; a consequence the register does not describe) putting a displaced '
-                  'exit back is itself a placement, its coordination can cancel a working exit - here the stop it '
-                  'has just restored - and nobody reads that record: the reply says both were re-placed, the stop '
-                  'is gone, and the record waits for a later request')
+                  'exit back is itself a placement, its coordination can cancel a working exit - here the exit it '
+                  'has just restored - and nobody reads that record: the reply says both were re-placed, one of '
+                  'them is gone, and the record waits for a later request')
 
 
 def _reducing(stack, contract=None):
@@ -324,6 +324,10 @@ async def test_a_take_profit_that_was_staged_when_first_sent_is_put_back_at_the_
         (restored,) = broker.working(audit())
         assert restored.order_id != target_id and names_order(result.error, restored.order_id)
         assert (restored.parent_id, restored.transmit, restored.owner) == (0, True, 'proposal')
+        # ... and it is a COPY that was sent: the cancelled order's own record still says what it
+        # was (its id, its parent, the flag it was first sent with), for whoever reads it next
+        cancelled = broker.trades[target_id].order
+        assert (cancelled.orderId, cancelled.transmit, bool(cancelled.parentId)) == (target_id, False, True)
         assert broker.working(other()) == []
     finally:
         stack.close()
