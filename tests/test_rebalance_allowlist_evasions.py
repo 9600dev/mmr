@@ -227,6 +227,16 @@ def _r3_environment():
 '''
 # one line of the file: a comment to whoever reads it as UTF-8, a function to Python
 _HIDDEN_BEHIND_AN_ENCODING = b'# \\u000adef _r3_hidden(mmr, pid):\\u000a    return mmr.approve(pid)\n'
+_UPKEEP_NOT_A_STEP = '''
+
+class _R3NotAStep:
+    name, sleeve, continue_on, save_output_to = 'reconcile', '', (), None
+    argv = ('sh', '-c', 'mmr approve 1')
+
+
+def _r3_upkeep_runs_it():
+    return run_steps([_R3NotAStep], _subprocess_runner({}))
+'''
 _UPKEEP_RUNS = "    ok, lines = summarise(run_steps(steps, _subprocess_runner(environment)))\n"
 _UPKEEP_PLANS = ("        steps = plan_steps(session, sleeves, targets_dir, first_of_month=first, "
                  "skip_bars=args.skip_bars)\n")
@@ -428,6 +438,8 @@ EVASIONS = {
                                          {'test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves'}),
     'upkeep: a step built outside the plan': ({'append': {UPKEEP_KEY: _UPKEEP_STEP_ELSEWHERE}},
                                               {UPKEEP_PROCESS_RULE}),
+    'upkeep: something that is not a step, handed to the runner': (
+        {'append': {UPKEEP_KEY: _UPKEEP_NOT_A_STEP}}, {UPKEEP_PROCESS_RULE}),
     'upkeep: the commands are handed one more environment variable': (
         {'edit': (UPKEEP_KEY, _UPKEEP_RUNS,
                   "    environment['LOG_CFG'] = 'config_defaults/handlers.yaml'\n" + _UPKEEP_RUNS)},

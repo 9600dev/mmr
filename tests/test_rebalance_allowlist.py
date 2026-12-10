@@ -1370,6 +1370,21 @@ def test_the_upkeep_script_starts_processes_in_one_place_from_the_planned_steps_
     signature = _function(UPKEEP_KEY, 'plan_steps').args
     assert [ast.unparse(default) for argument, default in zip(signature.kwonlyargs, signature.kw_defaults)
             if argument.arg == 'python'] == ['sys.executable']
+    # ... and what is run is what was planned. The runner takes anything that has an `argv`: a class
+    # with five attributes is not a Step, is not built by `Step(`, and would be run all the same. The
+    # plan, the loop over it and the runner are each called in one place, and the list between them is
+    # bound once and handed on as it is.
+    for helper in ('plan_steps', 'run_steps', '_subprocess_runner'):
+        (use,) = [node for node in ast.walk(tree)
+                  if isinstance(node, ast.Name) and node.id == helper and isinstance(node.ctx, ast.Load)]
+        assert isinstance(parents[use], ast.Call) and parents[use].func is use, f'{helper} used as a value'
+        assert _enclosing_function(UPKEEP_KEY, use).name == 'main', helper
+    main = _function(UPKEEP_KEY, 'main')
+    assert sorted({ast.unparse(_statement(parents, node)) for node in ast.walk(main)
+                   if isinstance(node, ast.Name) and node.id == 'steps'}) == [
+        "for step in steps:\n    print('  ' + ' '.join(step.argv))",
+        'ok, lines = summarise(run_steps(steps, _subprocess_runner(environment)))',
+        'steps = plan_steps(session, sleeves, targets_dir, first_of_month=first, skip_bars=args.skip_bars)']
 
 
 def test_the_commands_inherit_the_jobs_environment_plus_one_setting_and_run_from_the_repository():
