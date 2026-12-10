@@ -579,6 +579,27 @@ def test_a_memory_limit_the_engine_refuses_is_the_engines_own_error_and_nothing_
     assert sorted(path.name for path in database.parent.iterdir()) == [database.name]
 
 
+def test_a_spill_directory_that_cannot_be_made_is_that_error_and_nothing_is_left(database, monkeypatch):
+    """One step earlier still: the data directory cannot be written to. The
+    caller must be told so - not handed `No such file or directory` from
+    removing the spill directory that was never made."""
+    source = database.read_bytes()
+    real_mkdir = Path.mkdir
+
+    def mkdir(self, *args, **kwargs):
+        if self.name.endswith('.spill'):
+            raise PermissionError(13, 'Permission denied', str(self))
+        return real_mkdir(self, *args, **kwargs)
+
+    monkeypatch.setattr(db_compact.Path, 'mkdir', mkdir)
+    with pytest.raises(PermissionError) as refused:
+        compact_database(database)
+
+    assert refused.value.filename.endswith('.spill') and Path(refused.value.filename).parent == database.parent
+    assert database.read_bytes() == source
+    assert sorted(path.name for path in database.parent.iterdir()) == [database.name]
+
+
 def test_names_and_paths_with_quotes_in_them_survive_a_rebuild(tmp_path_factory):
     """Every name goes into SQL text: the path as a literal, tables and
     columns as identifiers."""
