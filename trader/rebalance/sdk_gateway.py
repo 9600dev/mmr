@@ -268,6 +268,13 @@ def price_from_snapshot(snap: Mapping[str, Any] | None) -> Optional[float]:
     the result is such a number: a field equal to the sentinel is still read as
     a price here (1.797e308, or infinity for a quote of two), which is pinned
     as a known defect in ``tests/test_rebalance_price_source.py``.
+
+    ``deal.has()`` is enforced while the function runs, as on every contracted
+    kernel function: standard output, standard error and the socket class are
+    swapped for the duration of the call. A snapshot field whose own ``float()``
+    conversion wrote to a stream would therefore raise
+    ``deal.SilentContractError`` where the undecorated function priced it;
+    ``MMR.snapshot`` / ``snapshots_by_symbol`` hand this function floats and None.
     """
     if not snap:
         return None
