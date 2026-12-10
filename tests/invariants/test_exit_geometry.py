@@ -624,6 +624,137 @@ async def test_the_refusal_names_the_leg_and_a_corrected_spec_is_placed(tmp_path
         stack.close()
 
 
+# ---- a MARKET entry at the server: what needs no price to be wrong -------------------
+#
+# A bracket whose stop is at or beyond its target is wrong at every price, so the server
+# can refuse it without a quote - and does. This is NOT BUG-44 (the legs of a MARKET entry
+# judged against the market, at the end of this file): it holds today, and every test of
+# the server above this line draws LIMIT entries only, so the server could stop judging
+# MARKET entries altogether with the suite green (review of 2026-12-10, seed
+# 'server_geometry_only_for_limit_entries').
+
+@st.composite
+def _inverted_market_bracket(draw):
+    """(side, spec) for a MARKET entry whose bracket has its stop at or beyond its target."""
+    side = draw(_SIDES)
+    target = draw(st.integers(min_value=500, max_value=2000)) / 100.0
+    off = draw(st.integers(min_value=0, max_value=400)) / 100.0          # 0 = the stop exactly AT the target
+    stop = target + off if side == 'BUY' else max(0.01, target - off)
+    return side, {'order_type': 'MARKET', 'exit_type': 'BRACKET', 'take_profit_price': target,
+                  'stop_loss_price': stop}
+
+
+@_SERVER
+@given(request=_inverted_market_bracket(), quantity=st.integers(min_value=1, max_value=200))
+def test_the_server_sends_nothing_for_an_opening_market_entry_whose_bracket_is_inverted(request, quantity):
+    side, spec = request
+    with tempfile.TemporaryDirectory() as directory:
+        result, broker, row = asyncio.run(_place(Path(directory), 0, side, quantity, spec))
+    assert not result.is_success()
+    assert broker.sent == []
+    assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
+
+
+@_SERVER
+@given(request=_inverted_market_bracket(), held=st.integers(min_value=1, max_value=500),
+       part=st.integers(min_value=1, max_value=100))
+def test_the_server_never_refuses_a_closing_market_entry_for_its_bracket(request, held, part):
+    """The same brackets on a MARKET order that reduces the live position: ONE order goes
+    out, with no legs - there is nothing left to be inverted."""
+    side, spec = request
+    signed = held if side == 'SELL' else -held
+    quantity = max(1, held * part // 100)
+    with tempfile.TemporaryDirectory() as directory:
+        result, broker, row = asyncio.run(_place(Path(directory), signed, side, quantity, spec))
+    assert result.is_success(), result.error
+    (only,) = broker.sent
+    assert (only.action, only.quantity, only.parent_id, only.order_type) == (side, float(quantity), 0, 'MKT')
+    assert row['status'] == 'SUBMITTED'
+
+
+_BRACKET_ON_A_MARKET_ENTRY = {'order_type': 'MARKET', 'exit_type': 'BRACKET'}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side, target, stop', [
+    ('BUY', 8.0, 12.0), ('BUY', 9.0, 9.0), ('SELL', 12.0, 8.0), ('SELL', 11.0, 11.0),
+], ids=['buy-stop-above-its-target', 'buy-stop-at-its-target', 'sell-stop-below-its-target',
+        'sell-stop-at-its-target'])
+async def test_an_inverted_bracket_on_a_market_entry_is_refused_and_the_same_bracket_the_right_way_round_is_placed(
+        tmp_path, side, target, stop):
+    """The pinned cases, with their control: the refusal is about the ORDER of the two
+    prices, not about brackets on MARKET entries. The other instrument holds a position this
+    side would close - read for the wrong instrument, the entry would pass for an exit."""
+    stack = staged_stack(tmp_path, gate=True, other_held=-50 if side == 'BUY' else 50)
+    broker = stack.broker
+    try:
+        wrong = await stack.api.place_expressive_order(
+            audit(), side, 37, {**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': target, 'stop_loss_price': stop},
+            algo_name=OWNER, client_intent_id='inverted')
+        assert not wrong.is_success()
+        assert broker.sent == []
+        row = stack.journal('inverted')
+        assert row['status'] == 'REJECTED' and row['orders'] == [] and wrong.not_submitted is True
+
+        # around the market (9.98 / 10.00 / 10.02), each on its own side
+        low, high = 8.25, 12.5
+        right = await stack.api.place_expressive_order(
+            audit(), side, 37, {**_BRACKET_ON_A_MARKET_ENTRY,
+                                'take_profit_price': high if side == 'BUY' else low,
+                                'stop_loss_price': low if side == 'BUY' else high},
+            algo_name=OWNER, client_intent_id='upright')
+        assert right.is_success(), right.error
+        assert [(s.order_type, s.action) for s in broker.sent] == [
+            ('MKT', side), ('LMT', 'SELL' if side == 'BUY' else 'BUY'), ('STP', 'SELL' if side == 'BUY' else 'BUY')]
+        assert [s.order_id for s in broker.working()] == [s.order_id for s in broker.sent]
+    finally:
+        stack.close()
+
+
+# ---- an order that crosses the position ------------------------------------------------
+
+_FIRES_ON_ARRIVAL_ACROSS_THE_POSITION = [
+    # (id, position, side, a spec whose leg is on the wrong side for an OPENING entry on that side)
+    ('sell-limit-stop-below-the-entry', 100, 'SELL',
+     {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 5.0}),
+    ('buy-limit-stop-above-the-entry', -100, 'BUY',
+     {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 50.0}),
+    ('sell-market-bracket-inverted', 100, 'SELL',
+     {'order_type': 'MARKET', 'exit_type': 'BRACKET', 'take_profit_price': 12.0, 'stop_loss_price': 8.0}),
+    ('buy-market-bracket-inverted', -100, 'BUY',
+     {'order_type': 'MARKET', 'exit_type': 'BRACKET', 'take_profit_price': 8.0, 'stop_loss_price': 12.0}),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held, side, spec', [case[1:] for case in _FIRES_ON_ARRIVAL_ACROSS_THE_POSITION],
+                         ids=[case[0] for case in _FIRES_ON_ARRIVAL_ACROSS_THE_POSITION])
+async def test_an_order_that_crosses_the_position_closes_it_and_opens_nothing_with_a_leg_that_fires(
+        tmp_path, held, side, spec):
+    """SELL 137 with 100 held is two things. The 100 that close the long are an exit: they
+    go out - one order, no legs - whatever the spec's legs say. The 37 that would open a
+    short are an opening entry, and with a stop that fires the moment it fills nothing of
+    them is sent: no entry, no leg. Both rules of this file in one order. (An opening half
+    that skipped the judgement because the order as a whole "reduces" passed every test.)"""
+    stack = staged_stack(tmp_path, held=held, gate=True)
+    broker = stack.broker
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), side, 137, dict(spec), algo_name=OWNER, client_intent_id='crossing')
+        assert not result.is_success()
+        (reduction,) = broker.sent
+        assert (reduction.action, reduction.quantity, reduction.parent_id, reduction.transmit) == (side, 100.0, 0, True)
+        assert reduction.order_type == ('MKT' if spec['order_type'] == 'MARKET' else 'LMT')
+        assert broker.working() == [reduction] and broker.staged() == [] and broker.cancels == []
+        # The failure does not read as "nothing was sent": an order IS at the broker, and the
+        # journal holds exactly that one.
+        row = stack.journal('crossing')
+        assert [order['orderId'] for order in row['orders']] == [reduction.order_id]
+        assert row['status'] != 'REJECTED' and result.not_submitted is not True
+    finally:
+        stack.close()
+
+
 # ---- the structural rules, at the server ---------------------------------------------
 
 _LIMIT_AT_10 = {'order_type': 'LIMIT', 'limit_price': 10.0}
@@ -726,6 +857,27 @@ def test_propose_stores_nothing_whose_leg_fires_on_arrival(tmp_path, spec, why):
         stack.close()
 
 
+@pytest.mark.parametrize('side, distance, why', [
+    ('BUY', {'trailing_stop_percent': 100.0}, 'a trail of 100% is a stop at zero'),
+    ('SELL', {'trailing_stop_percent': 250.0}, 'nor can a wider one trigger, on a short either'),
+    ('BUY', {'trailing_stop_amount': 10.0}, 'a trailing amount equal to the entry puts a long stop at zero'),
+], ids=['a-percent-of-100', 'a-wider-percent-on-a-short', 'an-amount-equal-to-the-entry'])
+def test_propose_stores_no_trailing_stop_that_can_never_trigger(tmp_path, side, distance, why):
+    """The trailing rules at propose, each by example (the three cases above are a stop, a stop
+    and a target: a gate that skipped trailing stops stored all of these)."""
+    stack = staged_stack(tmp_path)                 # flat: every entry opens
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        entry = {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'TRAILING_STOP'}
+        with pytest.raises(ValueError):
+            sdk.propose(side, {**entry, **distance})
+        assert sdk.stored() == [], why
+        sdk.propose(side, {**entry, 'trailing_stop_percent': 5.5})      # the control: only the distance was wrong
+        assert len(sdk.stored()) == 1
+    finally:
+        stack.close()
+
+
 def test_propose_stores_a_closing_proposal_whatever_its_legs_say(tmp_path):
     """SELL against a held long: the server will drop the legs, so propose must not refuse
     the close over them (and a refused close proposal is an exit that was not made)."""
@@ -744,6 +896,164 @@ def test_propose_stores_a_closing_proposal_whatever_its_legs_say(tmp_path):
         assert len(sdk.stored()) == 1
     finally:
         stack.close()
+
+
+# ---- which entries OPEN, at propose ----------------------------------------------------
+#
+# "An entry that reduces a held position is not judged" was pinned at two points: a flat
+# instrument, and a SELL against a long - with one instrument held and a position that
+# could always be read. Three wrong versions of it passed every test (review of
+# 2026-12-10): the positions of EVERY instrument added up, a position that cannot be read
+# counted as a close, and a BUY that ADDS to a long counted as one. Each of them stores a
+# stop that fires on fill.
+
+# A leg on the wrong side of an OPENING entry on that side, and the same leg on the right one.
+_FIRES_ON_FILL = {
+    'BUY': {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 50.0},
+    'SELL': {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 5.0},
+}
+_PROTECTS = {
+    'BUY': {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 8.25},
+    'SELL': {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 11.75},
+}
+
+# (id, AUDIT held, OTHER held, side and size of the proposal for AUDIT, does it open?). OTHER
+# always holds what gives the wrong answer when its position is read for AUDIT's, or added to it.
+_WHAT_OPENS_AT_PROPOSE = [
+    ('buy-while-flat-and-another-instrument-is-short', 0, -50, 'BUY', 37, True),
+    ('sell-while-flat-and-another-instrument-is-long', 0, 50, 'SELL', 37, True),
+    ('buy-that-adds-to-a-long', 100, -50, 'BUY', 37, True),
+    ('sell-that-adds-to-a-short', -100, 50, 'SELL', 37, True),
+    ('buy-that-adds-to-a-single-share', 1, -50, 'BUY', 1, True),
+    ('buy-that-adds-to-half-a-share', 0.5, -50, 'BUY', 0.5, True),
+    ('sell-that-adds-to-half-a-share-short', -0.5, 50, 'SELL', 0.5, True),
+    ('sell-that-closes-a-long-beside-a-larger-short-elsewhere', 100, -500, 'SELL', 37, False),
+    ('buy-that-covers-a-short-beside-a-larger-long-elsewhere', -100, 500, 'BUY', 37, False),
+    ('sell-of-the-one-share-held', 1, -500, 'SELL', 1, False),
+    ('buy-of-the-one-share-short', -1, 500, 'BUY', 1, False),
+    ('sell-of-the-half-share-held', 0.5, -500, 'SELL', 0.5, False),
+]
+
+
+@pytest.mark.parametrize('held, other_held, side, quantity, opens',
+                         [case[1:] for case in _WHAT_OPENS_AT_PROPOSE],
+                         ids=[case[0] for case in _WHAT_OPENS_AT_PROPOSE])
+def test_propose_judges_the_legs_of_an_entry_exactly_when_it_opens_in_its_own_instrument(
+        tmp_path, held, other_held, side, quantity, opens):
+    """An entry opens unless the position of ITS instrument is on the other side of it. What
+    another instrument holds says nothing about it, and neither does a position on the SAME
+    side (a BUY that adds to a long opens exposure like any other BUY). A position is a
+    position at any size: one share, half a share."""
+    stack = staged_stack(tmp_path, held=held, other_held=other_held)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        if opens:
+            with pytest.raises(ValueError):
+                sdk.propose(side, _FIRES_ON_FILL[side], quantity=quantity)
+            assert sdk.stored() == []
+            sdk.propose(side, _PROTECTS[side], quantity=quantity)       # the control: only the leg was wrong
+            assert [(p.action, p.execution.stop_loss_price) for p in sdk.stored()] == [
+                (side, _PROTECTS[side]['stop_loss_price'])]
+        else:
+            sdk.propose(side, _FIRES_ON_FILL[side], quantity=quantity)  # a close: its legs will be dropped
+            assert [(p.action, p.status) for p in sdk.stored()] == [(side, 'PENDING')]
+    finally:
+        stack.close()
+
+
+def _make_the_position_unreadable(stack, how, held):
+    if how == 'the-position-is-not-a-number':
+        stack.broker.hold(audit(), float('nan'))
+    elif how == 'the-position-is-infinite':
+        stack.broker.hold(audit(), math.copysign(math.inf, held))
+    elif how == 'the-answer-is-not-a-list':
+        stack.trader.get_positions = lambda: None
+    else:
+        error = {'the-service-does-not-answer': ConnectionError, 'the-request-times-out': TimeoutError,
+                 'the-server-fails': RuntimeError}[how]
+
+        def no_answer():
+            raise error(how)
+
+        stack.trader.get_positions = no_answer
+
+
+@pytest.mark.parametrize('how', ['the-service-does-not-answer', 'the-request-times-out', 'the-server-fails',
+                                 'the-answer-is-not-a-list', 'the-position-is-not-a-number',
+                                 'the-position-is-infinite'])
+@pytest.mark.parametrize('side', ['SELL', 'BUY'], ids=['a-sell-against-a-long', 'a-buy-against-a-short'])
+def test_propose_treats_a_position_it_cannot_read_as_an_opening(tmp_path, side, how):
+    """100 AUDIT are held on the other side of the proposal: while the position can be read
+    the entry is a close and a leg on the wrong side is stored (it will be dropped). Then the
+    position cannot be read, and the same proposal is refused: "refusing a proposal costs a
+    re-propose, storing a stop that fires on fill does not". What is refused is the LEG, not
+    proposing - the same entry with its stop on the right side is stored."""
+    held = 100 if side == 'SELL' else -100
+    stack = staged_stack(tmp_path, held=held, other_held=-held)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        sdk.propose(side, _FIRES_ON_FILL[side])
+        assert len(sdk.stored()) == 1                       # readable: a close
+
+        _make_the_position_unreadable(stack, how, held)
+        with pytest.raises(ValueError):
+            sdk.propose(side, _FIRES_ON_FILL[side])
+        assert len(sdk.stored()) == 1
+
+        sdk.propose(side, _PROTECTS[side])
+        assert len(sdk.stored()) == 2
+    finally:
+        stack.close()
+
+
+def test_propose_treats_an_entry_whose_instrument_it_cannot_name_as_an_opening(tmp_path):
+    """A proposal with no conId (the symbol could not be resolved when it was made) has no
+    position to be looked up: nothing says it closes one, so its legs are judged. Named -
+    under either spelling of the key - the same SELL is the close of the 100 held."""
+    stack = staged_stack(tmp_path, held=100, other_held=-500)
+    try:
+        sdk = _Sdk(stack, tmp_path, QUOTE)
+        wrong = ExecutionSpec.from_dict(dict(_FIRES_ON_FILL['SELL']))
+        for metadata in ({}, {'con_id': None}, {'con_id': 0}):
+            with pytest.raises(ValueError):
+                sdk.mmr.propose('AUDIT', 'SELL', quantity=37, execution=wrong, metadata=dict(metadata))
+        assert sdk.stored() == []
+        for key in ('con_id', 'conId'):
+            sdk.mmr.propose('AUDIT', 'SELL', quantity=37, execution=wrong, metadata={key: audit().conId})
+        assert [(p.action, p.status) for p in sdk.stored()] == [('SELL', 'PENDING')] * 2
+    finally:
+        stack.close()
+
+
+_PROPOSE = settings(max_examples=60, deadline=None,
+                    suppress_health_check=[HealthCheck.too_slow, HealthCheck.function_scoped_fixture])
+
+
+@_PROPOSE
+@given(request=_wrong_side_limit_spec(), held=st.integers(min_value=-300, max_value=300),
+       other_held=st.integers(min_value=-300, max_value=300), part=st.integers(min_value=1, max_value=100))
+def test_propose_stores_a_leg_that_fires_on_arrival_only_on_an_entry_that_reduces_its_own_position(
+        request, held, other_held, part):
+    """For ALL positions of the instrument and of another one, both sides and every kind of
+    leg on the wrong side: stored exactly when the entry reduces the position of its own
+    instrument (a close no larger than the position; what a proposal that CROSSES it is at
+    propose is not stated here - the server refuses its opening half, above)."""
+    side, spec = request
+    reduces = held > 0 if side == 'SELL' else held < 0
+    quantity = max(1, abs(held) * part // 100) if reduces else 37
+    with tempfile.TemporaryDirectory() as directory:
+        stack = staged_stack(Path(directory), held=held, other_held=other_held)
+        try:
+            sdk = _Sdk(stack, Path(directory), QUOTE)
+            if reduces:
+                sdk.propose(side, spec, quantity=quantity)
+                assert [(p.action, p.quantity) for p in sdk.stored()] == [(side, quantity)]
+            else:
+                with pytest.raises(ValueError):
+                    sdk.propose(side, spec, quantity=quantity)
+                assert sdk.stored() == []
+        finally:
+            stack.close()
 
 
 def test_propose_cannot_judge_a_market_entry_without_a_quote_and_does_not_guess(tmp_path):
