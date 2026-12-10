@@ -298,6 +298,12 @@ only_mutate = [
     # an expiry test that is off by its boundary or blind to a missing
     # timestamp, lets a proposal sized on last month's prices be approved.
     "trader/data/proposal_expiry.py",
+    # WP-07 (2026-12-10). The reconnect replay: what turns "the socket is back"
+    # into "MMR knows what happened". Dropping the session's orders from it,
+    # not replaying their own fills, inverting the side of a fill that matches
+    # no order and withdrawing nothing after a timeout all passed the suite,
+    # because every test handed it an empty ib.trades().
+    "trader/trading/execution_replay.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -576,4 +582,13 @@ pytest_add_cli_args_test_selection = [
     # on constraining mutants of proposal_expiry.py, as they did while they
     # sat in the spec.
     "tests/test_proposal_expiry_contracts.py",
+    # WP-07 (2026-12-10): broker-truth ingestion. The replay over a non-empty
+    # session (real ib_async objects through the scripted gateway, and the
+    # status tables), the fill-accounting state machine (the spec for "each
+    # broker fill is journaled once"; ~13 s), how a fill row is dated, and the
+    # tracker fed by the real event wiring of setup_subscriptions.
+    "tests/test_execution_replay_session.py",
+    "tests/invariants/test_fill_accounting_machine.py",
+    "tests/test_fill_row_dating.py",
+    "tests/test_setup_subscriptions_wiring.py",
 ]
