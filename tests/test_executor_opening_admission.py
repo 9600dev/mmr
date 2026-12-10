@@ -329,6 +329,34 @@ def test_an_unreadable_probability_is_never_sized_above_no_confidence(tmp_path, 
 
 
 # ---------------------------------------------------------------------------
+# The cooldown
+# ---------------------------------------------------------------------------
+
+def test_the_executors_cooldown_reaches_the_decision(tmp_path, monkeypatch):
+    """Every other scenario in these files switches the cooldown off, so a
+    worker that never told the decision about it passed them all. A round trip,
+    then a BUY on the next bar with an hour of cooldown still to run: refused by
+    name before any proposal exists. With the cooldown over, the BUY after it
+    opens - it was the cooldown and nothing else."""
+    executor, sdk = _executor(tmp_path, monkeypatch)
+    executor.cooldown_seconds = 3600.0
+    executor._process_signal(make_work(quantity=140))
+    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0, 'a close is never cooled'
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+
+    executor._process_signal(make_work(quantity=140, bar_ts=TS + pd.Timedelta(minutes=2)))
+
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL'], 'nothing was proposed'
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0
+    assert _decisions(executor)[-1] == ('BUY', 'skip', 'cooldown active')
+
+    executor.cooldown_seconds = 0
+    executor._process_signal(make_work(quantity=140, bar_ts=TS + pd.Timedelta(minutes=3)))
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140 and sdk.broker[CONID] == 140
+
+
+# ---------------------------------------------------------------------------
 # The decision is exactly its gates (the mutation oracle for decide_signal)
 # ---------------------------------------------------------------------------
 
@@ -539,6 +567,26 @@ def test_an_add_to_a_holding_of_one_share_or_less_is_named_an_add_not_flat(held)
     """The reason is what the operator reads in the bar log and the journal."""
     directive = _decide(dict(_ALL_PASS, held_qty=held, pyramid_max_adds=2, held_lots=1))
     assert (directive.kind, directive.reason, directive.quantity) == ('open', 'pyramid add (lot 2)', None)
+
+
+def test_TODAY_an_attributed_quantity_that_is_no_number_opens_for_a_buy_and_closes_for_a_sell():
+    """PINNED AS FOUND, for the owner to decide - and deliberately not in
+    tests/invariants, whose property leaves a NaN holding out and says so.
+
+    NaN compares False with everything. `held_qty > 0` is False, so a BUY is
+    not "already holding": it OPENS beside a holding of unknown size, and names
+    itself an add. `held_qty <= 0` is False as well, so a SELL is not "flat":
+    it answers a close - of NaN shares. Should an unreadable attribution refuse
+    the open, as every other unreadable gate input does? No writer attributes
+    a NaN quantity today."""
+    unreadable = float('nan')
+    buy = _decide(dict(_ALL_PASS, held_qty=unreadable))
+    assert (buy.kind, buy.reason, buy.quantity) == ('open', 'pyramid add (lot 1)', None)
+    sell = _decide(dict(_ALL_PASS, action=Action.SELL, held_qty=unreadable))
+    assert (sell.kind, sell.reason) == ('close', 'SELL while holding') and math.isnan(sell.quantity)
+    # ...and a strategy that is not armed may not even close it: `held_qty > 0` again.
+    disarmed = _decide(dict(_ALL_PASS, action=Action.SELL, held_qty=unreadable, auto_execute=False))
+    assert (disarmed.kind, disarmed.reason) == ('skip', 'auto_execute is false')
 
 
 # ---------------------------------------------------------------------------

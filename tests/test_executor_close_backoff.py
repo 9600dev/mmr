@@ -108,14 +108,25 @@ def _counts(executor, sdk, owner=OWNER):
                 cancels=len(sdk.cancel_calls), stops=len(sdk.protective_calls))
 
 
+def _armed(executor, owner=OWNER):
+    """Is a close backoff on record for the holding - whether or not its wait is over?
+
+    ``_retry_blocked`` cannot answer that: the first step of the schedule is
+    0 s, so a backoff armed once reads "not blocked" exactly like none at all.
+    """
+    return ('close', owner, CONID) in executor._volatile('_retry_backoff', dict)
+
+
 def test_a_refused_close_is_retried_at_once_then_waits_out_the_backoff(tmp_path, monkeypatch, clock):
     executor, sdk = _holding(tmp_path, monkeypatch)
     _refuse_closes(sdk, monkeypatch)
 
+    assert not _armed(executor)
     _signal(executor, monkeypatch, minutes=1, action=Action.SELL)
     # Attempt 1: the stop is cancelled, the close proposed, refused, filed REJECTED.
     assert _counts(executor, sdk) == dict(closes=1, statuses=['REJECTED'], sells=1, cancels=1, stops=1)
     assert executor._retry_blocked('close', OWNER, CONID) is False, 'the first retry is immediate'
+    assert _armed(executor), 'but the refusal is on record: the next one waits'
 
     executor.manage_positions()
     # Attempt 2, at once. Refused again: the stop is put back and the wait begins.
@@ -214,17 +225,64 @@ def test_the_backoff_of_one_holding_does_not_delay_another_strategys_close(tmp_p
 
 
 def test_an_unknown_close_is_not_a_refusal_and_arms_nothing(tmp_path, monkeypatch, clock):
-    """UNKNOWN is never re-sent on a timer: only the trader's proof releases it."""
+    """UNKNOWN is never re-sent on a timer: only the trader's proof releases it.
+
+    "Arms nothing" is read off the backoff table itself. Asking
+    ``_retry_blocked`` proved nothing: it answers False for a backoff armed
+    once (the first step is 0 s), so arming one for an UNKNOWN close as well
+    passed this test."""
     executor, sdk = _holding(tmp_path, monkeypatch)
     _refuse_closes(sdk, monkeypatch, error='UNKNOWN: reply lost', not_submitted=False)
     _signal(executor, monkeypatch, minutes=1, action=Action.SELL)
     assert _counts(executor, sdk) == dict(closes=1, statuses=['UNKNOWN'], sells=1, cancels=1, stops=1)
     assert executor._retry_blocked('close', OWNER, CONID) is False
+    assert not _armed(executor), 'an UNKNOWN close is not a refusal: no backoff is on record for it'
 
     clock.now += 3600.0
     for _ in range(3):
         executor.manage_positions()
     assert _counts(executor, sdk) == dict(closes=1, statuses=['UNKNOWN'], sells=1, cancels=1, stops=1)
+    assert not _armed(executor)
+
+
+def test_the_first_refusal_after_an_unknown_close_is_still_retried_at_once(tmp_path, monkeypatch, clock):
+    """What an UNKNOWN close must not leave behind, as the holding sees it.
+
+    The reply to a close is lost (UNKNOWN). The trader then proves that attempt
+    sent nothing, the same close is resumed - and this time refused outright.
+    That is the FIRST refusal of the run, so the next pass retries at once. Had
+    the UNKNOWN attempt armed the backoff as well, this refusal would count as
+    the second and the exit would wait five seconds it does not owe."""
+    executor, sdk = _holding(tmp_path, monkeypatch)
+    reply = dict(error='UNKNOWN: reply lost', not_submitted=False)
+    original = sdk.approve
+
+    def approve(pid, **kwargs):
+        if sdk.propose_calls[-1]['action'] != 'SELL':
+            return original(pid)
+        sdk.approve_calls.append(pid)
+        result = FakeResult(ok=False, error=reply['error'])
+        result.not_submitted = reply['not_submitted']
+        return result
+
+    monkeypatch.setattr(sdk, 'approve', approve)
+    _signal(executor, monkeypatch, minutes=1, action=Action.SELL)
+    assert _counts(executor, sdk)['statuses'] == ['UNKNOWN']
+
+    sdk.retry_safe = True                                        # the trader: that attempt sent nothing
+    reply.update(error='No valid quantity', not_submitted=True)  # ...and it refuses the next one
+    executor._snapshot_cache = None
+
+    executor.manage_positions()
+
+    # One pass: the resumed close is refused (the first refusal), retried at
+    # once with a new CLOSE intent, refused again - and only now does it wait.
+    assert _counts(executor, sdk) == dict(closes=2, statuses=['REJECTED'], sells=2, cancels=1, stops=2)
+    assert executor._retry_blocked('close', OWNER, CONID) is True
+    for _ in range(3):
+        executor.manage_positions()
+    assert _counts(executor, sdk)['closes'] == 2, 'inside the window nothing more is attempted'
+    assert sdk.broker[CONID] == 140 and executor.state.open_position(OWNER, CONID)['quantity'] == 140
 
 
 @pytest.mark.xfail(strict=True, reason='BUG-42: a close whose propose raises is filed REJECTED without arming '

@@ -370,6 +370,43 @@ def test_an_intent_of_this_very_process_is_not_judged_at_all(tmp_path, monkeypat
     assert executor.intents.get(stuck['intent_id'])['status'] == STILL_RESERVED
 
 
+@pytest.mark.parametrize('kept_by', ['the-older', 'the-later'])
+def test_TODAY_of_two_proposals_that_reached_approval_the_older_one_is_judged(tmp_path, monkeypatch, kept_by):
+    """PINNED AS FOUND. The crash pre-empted the id write and the lookup finds
+    TWO proposals carrying the intent's id that both reached approval. The
+    ladder adopts the OLDER one and judges that one alone (the query is ordered
+    by id; reversing the order passed every test).
+
+    When the older proposal is the one that kept the broker's order ids, they
+    go to the intent and replay judges them. When the LATER one kept them, they
+    are never read: the intent is held on the trader's word about the older
+    proposal alone. That half is for the owner - two approved proposals for one
+    intent should not exist, and if they do, order ids on either are evidence."""
+    executor, sdk, store, path, stuck = _stuck_opening(tmp_path, monkeypatch, died_in='approve')
+    older = stuck['payload']['proposal_id']
+    original = store.get(older)
+    later = store.add(TradeProposal(symbol=original.symbol, action=original.action, quantity=original.quantity,
+                                    source=original.source, metadata=dict(original.metadata)))
+    assert later > older and store.get(later).metadata['client_intent_id'] == stuck['intent_id']
+    _move_proposal(store, older, 'EXECUTED' if kept_by == 'the-older' else 'APPROVED', order_ids=[4242])
+    _move_proposal(store, later, 'EXECUTED' if kept_by == 'the-later' else 'APPROVED', order_ids=[4242])
+    executor.intents.update(stuck, proposal_id=None)          # the crash pre-empted the id write
+    _trader_says(sdk, monkeypatch, 'no')
+
+    restarted = _later_process(path, sdk, stuck)
+    restarted.manage_positions()
+
+    intent = restarted.intents.get(stuck['intent_id'])
+    assert intent['payload']['proposal_id'] == older, 'the older of the two is adopted'
+    assert 'never_submitted' not in intent['payload']
+    if kept_by == 'the-older':
+        assert intent['status'] == 'UNKNOWN' and intent['payload']['order_ids'] == [4242]
+    else:
+        assert intent['status'] == STILL_RESERVED and not intent['payload'].get('order_ids')
+    assert restarted.intents.all(strategy=OWNER, conid=CONID, active=True) != [], 'reserved either way'
+    assert sdk.approve_calls == [] and sdk.broker == {}
+
+
 # ---------------------------------------------------------------------------
 # BUG-41: the lost compare-and-swap
 # ---------------------------------------------------------------------------

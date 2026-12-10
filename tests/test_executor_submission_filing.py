@@ -201,8 +201,31 @@ def test_an_order_seen_at_the_broker_outranks_whatever_the_reply_said(tmp_path, 
 
     opening, = executor.intents.all(kind='OPEN')
     assert opening['status'] == 'WORKING' and opening['payload']['order_ids'] == [4242]
+    assert opening['payload']['error'] == error, 'what the reply said stays on file beside what the broker showed'
     assert executor.intents.all(strategy=OWNER, conid=CONID, active=True) != []
     assert _decisions(executor) == [], 'a recovered order is not an open_failed row'
+
+
+def test_a_failed_reply_is_on_file_before_the_broker_is_asked_about_it(tmp_path, monkeypatch):
+    """Asking can fail. The reply is filed UNKNOWN - key reserved, its text
+    recorded - BEFORE the reconciliation that follows it. Here that read finds
+    the order and the local store then faults: what is left behind is an
+    intent that says what the trader answered and which order the broker
+    showed, not a bare SUBMITTING claim."""
+    sdk = SnapshotSDK()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch, protective_pct='0')
+    _failing_approve(sdk, monkeypatch, action='BUY', reply=_reply('order rejected by broker'),
+                     evidence=OPEN_EVIDENCE)
+    monkeypatch.setattr(executor.state, 'apply_fill', _raiser(OSError('disk full')))
+
+    with pytest.raises(OSError, match='disk full'):
+        executor._process_signal(make_work(quantity=140))
+
+    opening, = executor.intents.all(kind='OPEN')
+    assert opening['status'] == 'UNKNOWN' and opening['payload']['error'] == 'order rejected by broker'
+    assert opening['payload']['order_ids'] == [4242]
+    assert [intent['intent_id'] for intent in executor.intents.all(strategy=OWNER, conid=CONID, active=True)] == \
+        [opening['intent_id']], 'the key stays reserved'
 
 
 # (id, where it raised, the exception, how the intent is filed)
@@ -337,6 +360,7 @@ def test_a_close_seen_at_the_broker_is_not_filed_as_refused(tmp_path, monkeypatc
     close = _sell(executor)
 
     assert close['status'] == 'WORKING' and close['payload']['order_ids'] == [5151]
+    assert close['payload']['error'] == error, 'what the reply said stays on file beside what the broker showed'
     executor.manage_positions()
     assert len(executor.intents.all(kind='CLOSE')) == 1 and sdk.approve_calls == [100, 101]
 

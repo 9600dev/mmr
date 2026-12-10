@@ -331,6 +331,102 @@ def test_the_sized_quantity_is_a_plain_finite_number(tmp_path, monkeypatch):
     assert type(quantity) is float and math.isfinite(quantity) and quantity == 3.0
 
 
+@pytest.mark.parametrize('retry_owner', [60], indirect=True)
+def test_a_broker_row_known_only_by_its_order_number_still_counts(retry_owner):
+    """Completed-order history can keep an order's number and lose its
+    reference. The BUY of 60 (40 published) is such a row now, and shows 60
+    filled: the 20 unseen shares are found through the order id the intent
+    recorded and are sold with the rest. With the reference gone and the
+    recorded ids not consulted, the same opening reads as an order nobody can
+    account for and the exit is held back.
+
+    (Every broker row in these files carried its reference, so matching by the
+    recorded order ids could be dropped with all of them green.)"""
+    ctx = retry_owner
+    remember(ctx, timer=True)
+    row = ctx.sdk.accepted[0]
+    opening, = ctx.executor.intents.all(kind='OPEN')
+    assert opening['payload']['order_ids'] == [row['orderId']]
+    row.update(filled=60, status='Filled')
+    del row['clientIntentId']
+    ctx.sdk.broker[CONID] = 160
+    ctx.executor._snapshot_cache = None
+
+    ctx.executor._retry_emergency_exits()
+
+    assert [call['quantity'] for call in ctx.calls] == [60] and ctx.faults == []
+
+
+# -- receipts that belong to another holding period -------------------------------------------------
+
+@pytest.mark.parametrize('broker,asked', [(60.0, 60.0), (200.0, 60.0), (50.0, 50.0)])
+def test_a_late_fill_on_an_earlier_holdings_stop_is_not_taken_off_the_current_holding(
+        tmp_path, monkeypatch, broker, asked):
+    """A first holding of 140 was opened, protected and closed. The strategy
+    then opened 60 - a new holding, with its own ownership epoch and its own
+    stop. Now the broker reports 15 shares against the FIRST holding's stop
+    that nobody has applied. That receipt carries the first holding's epoch: it
+    says nothing about the 60 owned now, and the emergency exit for them asks
+    for 60, not 45.
+
+    Every earlier test had one holding period, so "a reducing order that is
+    bound to ANY epoch counts against the current holding" passed them all."""
+    sdk = SnapshotSDK()
+    executor, _ = build_executor(tmp_path, sdk, monkeypatch)
+    executor.cooldown_seconds = 0
+    open_owned(executor, 140)
+    first = executor.state.open_position(OWNER, CONID)
+    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0
+    second_bar = TS + pd.Timedelta(minutes=2)
+    executor._process_signal(make_work(quantity=60, bar_ts=second_bar))
+    second = executor.state.open_position(OWNER, CONID)
+    assert second['quantity'] == 60 and second['ownership_epoch'] != first['ownership_epoch']
+    old_stop, new_stop = executor.intents.all(kind='PROTECTIVE')
+    assert old_stop['payload']['ownership_epoch'] == first['ownership_epoch']
+    assert new_stop['payload']['ownership_epoch'] == second['ownership_epoch']
+    # The broker's row for the first stop: cancelled when its holding was
+    # closed, and now reported with 15 filled - late, applied by nobody.
+    stop_id, = old_stop['payload']['order_ids']
+    placed = sdk.cancelled_stops.pop(stop_id)
+    sdk.accepted.append(dict(orderId=stop_id, orderRef=placed['order_ref'], conId=CONID, status='Cancelled',
+                             action='SELL', orderType='STP', totalQuantity=placed['quantity'], filled=15.0,
+                             avgFillPrice=95.0, clientIntentId=placed.get('client_intent_id', '')))
+    sdk.broker[CONID] = broker
+    calls = _endpoint(sdk)
+
+    executor._remember_emergency_exit(OWNER, CONID, TS + pd.Timedelta(minutes=3),
+                                      'time exit (local state unavailable)',
+                                      entry_bar_ts=second_bar, capture_explicit=False)
+    executor._snapshot_cache = None
+    executor._retry_emergency_exits()
+
+    assert [(call['quantity'], call['strategy_name'], call['con_id']) for call in calls] == [(asked, OWNER, CONID)]
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 60
+
+
+def test_a_timer_made_obsolete_by_a_later_entry_is_let_go_not_kept(retry_owner):
+    """Published: 40, from the entry the timer was armed for. A LATER entry has
+    since filled one share nobody has published: the holding period is that
+    entry's now, and its own exits apply. The old timer's request sells nothing
+    and is released - kept, it would reserve the instrument against every later
+    open and be re-sized on every pass for nothing."""
+    ctx = retry_owner
+    addition, _opening = pending_add(ctx, quantity=1)
+    remember(ctx, timer=True)
+    addition.update(filled=1, status='Filled')
+    ctx.sdk.broker[CONID] += 1
+    ctx.executor._snapshot_cache = None
+    assert ctx.executor.status_metrics()['emergency_exit_intents'] == 1
+
+    ctx.executor._retry_emergency_exits()
+
+    assert ctx.calls == [] and ctx.faults == []
+    assert ctx.executor.status_metrics()['emergency_exit_intents'] == 0, 'the obsolete request is gone'
+    ctx.executor._retry_emergency_exits()
+    assert ctx.calls == [] and ctx.executor.state.open_position(OWNER, CONID)['quantity'] == 40
+
+
 # ---------------------------------------------------------------------------
 # The sizing is trader/trading/emergency_quantity.py; the executor reads the
 # facts. These pin the hand-off and the contract (they need the new module).
