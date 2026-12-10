@@ -35,9 +35,11 @@ WHAT IS HERE
 
     Sections 1-8b pass on the unmodified code and are unchanged by the extraction. Section 9
     was added with the extracted module: the pure function against the same recorded table,
-    cell by cell, and a property that it and from_yaml can never disagree. The properties
-    (and the two that fail today, BUG-86 and BUG-87) are in
-    ``tests/invariants/test_service_identity.py``.
+    cell by cell, and against an oracle of its own - the rule as config.py spelt it inline at
+    a46ee8a, written out here and itself held to the recorded table - for every generated file
+    and environment; and a property that the function, from_yaml and the Container's
+    write-back can never disagree. The properties (and the two that fail today, BUG-86 and
+    BUG-87) are in ``tests/invariants/test_service_identity.py``.
 
 THE RECORDED TABLE IS NOT A SPEC. It pins what the code DID, hazards included (an absent or null
 ``trading_mode`` is live: BUG-87). When a deliberate change moves a cell, dump the new table
@@ -1063,17 +1065,36 @@ class TestWhatFailsBeforeTheRuleIsAsked:
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # 9. The extracted function against the same evidence
 # ═════════════════════════════════════════════════════════════════════════════════════════════
-# Added with trader/trading/service_identity.py. Sections 1-8 are as they were before the
-# extraction and still go through the real from_yaml / Container; this section asks the pure
-# function the same questions directly, and asks whether it and from_yaml can ever disagree.
+# Added with trader/trading/service_identity.py. Sections 1-8b pass on the code as it was
+# before the extraction and still go through the real from_yaml / Container; this section asks
+# the pure function the same questions directly, compares it with the rule as it was written
+# inline for every generated file and environment, and asks whether it and from_yaml can
+# ever disagree.
 
-def function_answer(document: dict, env: dict) -> str:
-    """resolve_identity's answer in the form the recorded table's first column has."""
+def function_answer(document: dict, env: dict, rule=None) -> str:
+    """resolve_identity's answer (or another ``rule``'s) in the form the recorded table's
+    first column has."""
     try:
-        mode, account, port, paper = resolve_identity(document, env)
+        mode, account, port, paper = (rule or resolve_identity)(document, env)
     except ValueError as refusal:
         return f'REFUSED {type(refusal).__name__}: {refusal}'
     return f'identity mode={mode} account={account} port={port} paper={paper}'
+
+
+def cells_that_differ_from_the_recorded_table(rule=None, also_in_the_file=None) -> list:
+    """Every lattice cell ``rule`` (default: resolve_identity) answers differently from the
+    recorded table. ``also_in_the_file``: extra keys put into every cell's document."""
+    recorded = read_recorded()
+    documents = {label: {**yaml.safe_load(BASE_YAML + tail), **(also_in_the_file or {})}
+                 for label, tail in YAML_MODE.items()}
+    moved = []
+    for labels, yaml_label, env in lattice_cells():
+        environment = {name: value for name, value in env.items() if value is not None}
+        today = function_answer(documents[yaml_label], environment, rule)
+        before = recorded[labels].split(' | ')[0]
+        if today != before:
+            moved.append(f'{labels}: recorded {before!r}, today {today!r}')
+    return moved
 
 
 class TestTheExtractedFunctionAgainstTheRecordedAnswers:
@@ -1081,15 +1102,22 @@ class TestTheExtractedFunctionAgainstTheRecordedAnswers:
         """THE comparison of the extraction: the table of the pure function, generated here
         for all 1,260 cells, against what MMRConfig.from_yaml answered before the function
         existed - cell by cell."""
-        recorded = read_recorded()
-        documents = {label: yaml.safe_load(BASE_YAML + tail) for label, tail in YAML_MODE.items()}
-        moved = []
-        for labels, yaml_label, env in lattice_cells():
-            environment = {name: value for name, value in env.items() if value is not None}
-            today = function_answer(documents[yaml_label], environment)
-            before = recorded[labels].split(' | ')[0]
-            if today != before:
-                moved.append(f'{labels}: recorded {before!r}, the function {today!r}')
+        moved = cells_that_differ_from_the_recorded_table()
+        assert not moved, f'{len(moved)} of 1260 cells differ:\n' + '\n'.join(moved[:12])
+
+    @pytest.mark.parametrize('never_the_answer', [
+        {'ib_account': 'U_STATED'}, {'ib_account': 'DU_STATED', 'ib_server_port': 5555},
+        {'ib_account': None, 'ib_server_port': None}, {'ib_account': ''}, {'ib_account': ' ', 'ib_server_port': '5555'},
+        {'ib_account': 12345, 'ib_server_port': 1}, {'ib_account': True, 'ib_server_port': True},
+        {'ib_account': False, 'ib_server_port': 0}, {'ib_server_port': 65535},
+    ], ids=['a live-looking id', 'a paper-looking id and a port', 'both with no value', 'an empty account',
+            'a blank account and a port as text', 'numbers', 'true', 'false and zero', 'a port alone'])
+    def test_a_yaml_ib_account_and_ib_server_port_in_every_file_move_no_cell(self, never_the_answer):
+        """A YAML ``ib_account`` / ``ib_server_port`` is never the answer: with the keys in
+        every document - an id of either kind, a port, no value, empty or blank text, values
+        that are not text - all 1,260 cells are still the recorded ones, the 630 with a
+        non-empty IB_ACCOUNT and the 840 with IB_SERVER_PORT included."""
+        moved = cells_that_differ_from_the_recorded_table(also_in_the_file=never_the_answer)
         assert not moved, f'{len(moved)} of 1260 cells differ:\n' + '\n'.join(moved[:12])
 
     def test_paper_trading_in_the_environment_never_changes_the_identity(self):
@@ -1112,6 +1140,17 @@ class TestTheExtractedFunctionAgainstTheRecordedAnswers:
                 resolve_identity(document, env)
             assert type(refusal.value) is expected and str(refusal.value) == EDGE_MESSAGES[index]
 
+    @pytest.mark.parametrize('lines, env, expected', PARTIAL)
+    def test_every_file_that_states_only_part_of_the_identity_gets_the_same_answer(self, lines, env, expected):
+        """Section 8b, asked of the function: a mode whose own account is missing has NO
+        account (never the other mode's), a YAML ``ib_account`` is never the answer (beside
+        IB_ACCOUNT, or where the mode has no account), a port with no value is that mode's
+        default, and a number that is no TCP port is the port as written."""
+        document = yaml.safe_load(_without_the_accounts_and_ports() + lines)
+        identity = resolve_identity(document, env)
+        assert isinstance(identity, ServiceIdentity) and tuple(identity) == expected
+        assert type(identity.port) is int and type(identity.account) is str
+
     def test_normalise_mode_refuses_with_the_message_from_yaml_always_had(self):
         with pytest.raises(ValueError) as refusal:
             normalise_mode(' Papr ')
@@ -1129,9 +1168,125 @@ class TestTheExtractedFunctionAgainstTheRecordedAnswers:
         assert tuple(resolve_identity({'trading_mode': 'paper'}, {})) == ('paper', '', DEFAULT_PAPER_PORT, True)
 
 
-# Values a trader.yaml or an environment can actually hold for the keys the rule reads -
-# usable ones and every kind of unusable one.
-_TEXT = st.text(alphabet=st.sampled_from('paperlivPL 0123456789.-,\tDU '), max_size=7)
+# ── an oracle of its own ─────────────────────────────────────────────────────────────────────
+# The comparisons above have their answers written out. The properties below generate files
+# and environments, and need something to compare the function WITH. from_yaml will not do:
+# it calls the function, so the two agree whatever the function answers. What could object
+# was a contract inside the function (nothing, with deal switched off) and one comparison
+# with the per-mode fields from_yaml's loop fills, which says nothing where IB_ACCOUNT is
+# set. So the rule as config.py spelt it before the extraction is written out here, and the
+# function is compared with THAT for every generated input.
+
+def the_inline_rule_at_a46ee8a(raw: dict, env: dict) -> tuple:
+    """``MMRConfig.from_yaml`` as it stood before the extraction, as a function of the parsed
+    file and an environment: (mode, account, port, paper flag), or the exception it raised.
+
+    The lines are that commit's - the key loop (trader/config.py 142-173 at a46ee8a) and the
+    23 lines the extraction replaced by a call (192-214) - with ``os.getenv(NAME)`` written
+    ``env.get(NAME)`` and nothing else changed. Left out: opening the file, the two API-key
+    fallbacks and the path expansion, none of which reads a mode, an account or a port.
+    Compare with ``git show a46ee8a:trader/config.py``.
+    """
+    config = MMRConfig()
+
+    for flat_key, nested_path in config._FLAT_KEY_MAP.items():
+        # Check env var override first (uppercase)
+        env_val = env.get(flat_key.upper())
+        yaml_val = raw.get(flat_key)
+
+        value = env_val if env_val is not None else yaml_val
+        if value is None:
+            continue
+
+        if len(nested_path) == 1:
+            # Top-level field
+            attr = nested_path[0]
+            current_val = getattr(config, attr)
+            setattr(config, attr, type(current_val)(value) if current_val is not None else value)
+        elif len(nested_path) == 2:
+            # Nested field
+            section = getattr(config, nested_path[0])
+            attr = nested_path[1]
+            current_val = getattr(section, attr)
+            if isinstance(current_val, bool):
+                setattr(section, attr, str(value).strip().lower() in ('1', 'true', 'yes', 'on'))
+            elif isinstance(current_val, int):
+                setattr(section, attr, int(value))
+            else:
+                setattr(section, attr, str(value))
+
+    mode = str(config.trading_mode or '').strip().lower()
+    if mode not in ('paper', 'live'):
+        raise ValueError(
+            f"trading_mode must be 'paper' or 'live', got {config.trading_mode!r} — "
+            f"refusing to guess which account to trade")
+    config.trading_mode = mode
+
+    # Derive paper_trading flag from trading_mode
+    config.paper_trading = config.trading_mode == 'paper'
+
+    # Auto-resolve active account from trading_mode unless IB_ACCOUNT env var is set.
+    if not env.get('IB_ACCOUNT'):
+        if config.trading_mode == 'paper':
+            config.ib.account = config.ib.paper_account
+        else:
+            config.ib.account = config.ib.live_account
+
+    # Auto-resolve active port from trading_mode unless IB_SERVER_PORT env var is set.
+    if not env.get('IB_SERVER_PORT'):
+        if config.trading_mode == 'paper':
+            config.ib.server_port = config.ib.paper_port
+        else:
+            config.ib.server_port = config.ib.live_port
+
+    return (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading)
+
+
+class TestTheInlineRuleWrittenOutHereIsTheOneRecorded:
+    """An oracle is only as good as its own evidence. The copy above is held to everything
+    that was recorded from a46ee8a through the real from_yaml: the 1,260-cell table and every
+    example whose answer is written out in sections 8 and 8b."""
+
+    def test_it_reproduces_the_recorded_table_cell_by_cell(self):
+        moved = cells_that_differ_from_the_recorded_table(rule=the_inline_rule_at_a46ee8a)
+        assert not moved, f'{len(moved)} of 1260 cells differ:\n' + '\n'.join(moved[:12])
+
+    def test_it_reproduces_every_edge_input_and_every_refusal_word_for_word(self):
+        wrong = []
+        for index, (tail, env, expected) in enumerate(EDGES):
+            document = yaml.safe_load(BASE_YAML + tail)
+            if isinstance(expected, tuple):
+                answer = the_inline_rule_at_a46ee8a(document, env)
+                if answer != expected:
+                    wrong.append(f'row {index}: expected {expected!r}, the copy {answer!r}')
+            else:
+                with pytest.raises(expected) as refusal:
+                    the_inline_rule_at_a46ee8a(document, env)
+                if type(refusal.value) is not expected or str(refusal.value) != EDGE_MESSAGES[index]:
+                    wrong.append(f'row {index}: expected {expected.__name__}: {EDGE_MESSAGES[index]!r}, '
+                                 f'the copy {type(refusal.value).__name__}: {refusal.value}')
+        assert not wrong, '\n'.join(wrong)
+
+    def test_it_reproduces_every_file_that_states_only_part_of_the_identity(self):
+        wrong = []
+        for param in PARTIAL:
+            lines, env, expected = param.values
+            answer = the_inline_rule_at_a46ee8a(yaml.safe_load(_without_the_accounts_and_ports() + lines), env)
+            if answer != expected:
+                wrong.append(f'{param.id}: expected {expected!r}, the copy {answer!r}')
+        assert not wrong, '\n'.join(wrong)
+
+
+# ── generated files and environments ──────────────────────────────────────────────────────────
+# Two families. ANY: values a trader.yaml or an environment can actually hold for the keys the
+# rule reads - usable ones and every kind of unusable one. Three in four of these end in a
+# refusal and one in a hundred resolves paper: good for "the same refusal, word for word", and
+# nearly blind to which ACCOUNT a mode gets. THAT RESOLVES: a mode is always named, paper as
+# often as live, and every port is a number - so every example reaches the account and port
+# rule, with each account and port key of the file absent, written with no value, or holding
+# a value (an ``ib_account`` key included) and each variable unset, empty or set.
+
+_TEXT = st.text(alphabet=st.sampled_from('paperlivPL 0123456789.-,\tDU '), max_size=7)
 _MODE_VALUES = st.one_of(st.none(), st.sampled_from(['paper', 'live', 'Paper', ' LIVE ', 'papr', '', ' ']),
                          _TEXT, st.booleans(), st.integers(min_value=-2, max_value=5))
 _ACCOUNT_VALUES = st.one_of(st.none(), st.sampled_from(['DU111', 'U999', 'DF7', '', ' ', '\t', ' DU111 ', 'U999\n']), _TEXT,
@@ -1150,7 +1305,78 @@ _ENVIRONMENTS = st.fixed_dictionaries({}, optional={
     name: _VARIABLE for name in ('TRADING_MODE', 'IB_ACCOUNT', 'IB_SERVER_PORT', 'IB_PAPER_ACCOUNT',
                                  'IB_LIVE_ACCOUNT', 'IB_PAPER_PORT', 'IB_LIVE_PORT', 'PAPER_TRADING')}
 ).map(lambda env: {name: value for name, value in env.items() if value is not None})
+ANY_FILE_AND_ENVIRONMENT = st.tuples(_DOCUMENTS, _ENVIRONMENTS)
 
+_SPELLINGS = (str, str, str.upper, str.capitalize, lambda mode: f' {mode}', lambda mode: f'{mode}\t\n')
+_AN_ID = st.sampled_from(['DU111', 'U999', 'DU222', 'U888', 'DF7', 'I5'])
+# In a file: no value (None), an id, or text / a value of another kind that is still an account.
+_AN_ACCOUNT_IN_A_FILE = st.one_of(st.none(), st.none(), _AN_ID, _AN_ID, _AN_ID,
+                                  st.sampled_from(['', ' ', ' DU111 ', 'U999\n', 12345, True]))
+_AN_ACCOUNT_VARIABLE = st.one_of(st.just(''), _AN_ID, _AN_ID, st.sampled_from([' ', ' U888 ', 'DU222\n']))
+_A_PORT = st.integers(min_value=1, max_value=65535)
+_A_PORT_IN_A_FILE = st.one_of(st.none(), st.none(), _A_PORT, _A_PORT, _A_PORT,
+                              st.sampled_from([0, -1, 70000, '4004', ' 4003 ', 4004.9, True]))
+_A_PORT_VARIABLE = st.one_of(_A_PORT.map(str), _A_PORT.map(str), st.sampled_from([' 4004 ', '0', '-1', '70000']))
+
+
+@st.composite
+def a_file_and_environment_that_resolve(draw):
+    """(document, environment) on which the rule ANSWERS: never a refusal."""
+    mode = draw(st.sampled_from(['paper', 'live']))
+    spelt = draw(st.sampled_from(_SPELLINGS))(mode)
+    document = draw(st.fixed_dictionaries({}, optional={
+        'ib_account': _AN_ACCOUNT_IN_A_FILE,
+        'ib_paper_account': _AN_ACCOUNT_IN_A_FILE, 'ib_live_account': _AN_ACCOUNT_IN_A_FILE,
+        'ib_paper_port': _A_PORT_IN_A_FILE, 'ib_live_port': _A_PORT_IN_A_FILE, 'ib_server_port': _A_PORT_IN_A_FILE,
+        'paper_trading': st.booleans()}))
+    # The per-mode variables are rarer than the keys of the file (one draw in three), so that
+    # "the file is all there is" stays the common case.
+    env = draw(st.fixed_dictionaries({}, optional={
+        'IB_ACCOUNT': _AN_ACCOUNT_VARIABLE, 'IB_SERVER_PORT': _A_PORT_VARIABLE,
+        'PAPER_TRADING': st.sampled_from(['true', 'false', ''])}))
+    for name, values in (('IB_PAPER_ACCOUNT', _AN_ACCOUNT_VARIABLE), ('IB_LIVE_ACCOUNT', _AN_ACCOUNT_VARIABLE),
+                         ('IB_PAPER_PORT', _A_PORT_VARIABLE), ('IB_LIVE_PORT', _A_PORT_VARIABLE)):
+        if draw(st.integers(min_value=0, max_value=2)) == 0:
+            env[name] = draw(values)
+    named_by = draw(st.sampled_from(['the file', 'the variable', 'the variable, against the file']))
+    if named_by == 'the file':
+        document['trading_mode'] = spelt
+    else:
+        env['TRADING_MODE'] = spelt
+        if named_by == 'the variable, against the file':
+            document['trading_mode'] = 'live' if mode == 'paper' else 'paper'
+    return document, env
+
+
+# The inputs the review of this package was answered with, tried in EVERY run of the
+# properties below and not only when they are drawn: the mode's own account missing beside
+# the other mode's (absent, and written with no value), a YAML ib_account beside IB_ACCOUNT
+# and beside a mode with no account, a per-mode port with no value, a port that is no port.
+ALWAYS_TRIED = [
+    ({'trading_mode': 'paper', 'ib_live_account': 'U999'}, {}),
+    ({'trading_mode': 'paper', 'ib_paper_account': None, 'ib_live_account': 'U999'}, {'IB_ACCOUNT': ''}),
+    ({'trading_mode': 'live', 'ib_paper_account': 'DU111'}, {}),
+    ({'trading_mode': 'live', 'ib_paper_account': 'DU111', 'ib_live_account': None}, {}),
+    ({'ib_paper_account': 'DU111', 'ib_live_account': None}, {'TRADING_MODE': 'live'}),
+    ({'trading_mode': 'paper', 'ib_account': 'U_STATED', 'ib_paper_account': 'DU111', 'ib_live_account': 'U999'},
+     {'IB_ACCOUNT': 'U888'}),
+    ({'trading_mode': 'live', 'ib_account': 'DU_STATED', 'ib_paper_account': 'DU111', 'ib_live_account': 'U999'},
+     {'IB_ACCOUNT': 'DU222'}),
+    ({'trading_mode': 'live', 'ib_account': '', 'ib_live_account': 'U999'}, {'IB_ACCOUNT': 'U888'}),
+    ({'trading_mode': 'paper', 'ib_account': 'DU_STATED', 'ib_live_account': 'U999'}, {}),
+    ({'trading_mode': 'live', 'ib_account': 'U_STATED', 'ib_paper_account': 'DU111', 'ib_live_account': None}, {}),
+    ({'trading_mode': 'paper', 'ib_paper_port': None, 'ib_live_port': 14003}, {}),
+    ({'trading_mode': 'live', 'ib_paper_port': 14004, 'ib_live_port': None, 'ib_live_account': None}, {}),
+    ({'trading_mode': 'paper', 'ib_paper_port': 0}, {'IB_SERVER_PORT': '70000'}),
+    ({'trading_mode': 'paper', 'ib_server_port': 5555, 'ib_paper_port': None, 'ib_live_port': 14003}, {}),
+    ({'trading_mode': 'live', 'ib_server_port': 5555, 'ib_live_port': 14003}, {'IB_SERVER_PORT': '4003'}),
+    ({'trading_mode': 'paper', 'ib_paper_account': False, 'ib_live_account': 'U999'}, {}),
+    ({'trading_mode': 'live', 'ib_paper_account': 'DU111', 'ib_live_account': ''}, {}),
+    ({'trading_mode': 'paper', 'ib_server_port': 5555, 'ib_paper_port': 0}, {}),
+    ({'trading_mode': 'live', 'ib_paper_port': None, 'ib_live_port': 14003, 'ib_paper_account': None,
+      'ib_live_account': 'U999'}, {}),
+    ({'trading_mode': 'paper', 'ib_account': 'DU_STATED', 'ib_paper_account': 'DU111'}, {'IB_ACCOUNT': 'U888'}),
+]
 
 # What a file and an environment can make the configuration raise: the mode refusal, and a
 # port that is not a whole number (int() raises ValueError for text and NaN, TypeError for a
@@ -1173,32 +1399,110 @@ def _outcome(build):
         return (type(refusal).__name__, str(refusal))
 
 
+def _always_tried(test):
+    for case in ALWAYS_TRIED:
+        test = example(case=case)(test)
+    return test
+
+
+class TestTheFunctionIsTheInlineRule:
+    """resolve_identity against the rule as it was written inline, with no file, no process
+    environment and no contract in between. Every example is one comparison of two answers:
+    it holds or fails the same with deal switched off, and does not depend on which fields
+    from_yaml's loop happens to fill."""
+
+    @given(case=a_file_and_environment_that_resolve())
+    @_always_tried
+    @settings(max_examples=2000, deadline=None)
+    def test_for_every_file_and_environment_that_resolve(self, case):
+        """For ALL of them the function gives the four values the inline code gave - which
+        account a mode gets when its own is missing, when the file also has an ``ib_account``,
+        when IB_ACCOUNT is set beside either; which port, when one has no value."""
+        document, env = case
+        before = the_inline_rule_at_a46ee8a(document, env)      # never a refusal: these all resolve
+        identity = resolve_identity(document, env)
+        assert tuple(identity) == before
+        assert type(identity.account) is str and type(identity.port) is int and type(identity.paper_trading) is bool
+
+    @given(case=ANY_FILE_AND_ENVIRONMENT)
+    @_always_tried
+    @settings(max_examples=2000, deadline=None)
+    def test_for_any_file_and_environment_the_same_answer_or_the_same_refusal(self, case):
+        """For ALL values the keys can hold, unusable ones included: the same four values,
+        or the same exception with the same message. A refusal the function ADDS where the
+        inline code answered is a difference like any other."""
+        document, env = case
+        assert _outcome(lambda: tuple(resolve_identity(document, env))) == \
+            _outcome(lambda: the_inline_rule_at_a46ee8a(document, env))
+
+    def test_the_files_that_resolve_reach_both_modes_and_every_shape_that_was_missed(self):
+        """What the first property is worth: the generator it draws from, counted. The
+        property this file had before drew a file that resolves PAPER four times in four
+        hundred, which is how a paper-only fallback to the live account passed it. Counted
+        with a fixed seed, so this is the same count in every run."""
+        seen = {'paper': 0, 'live': 0, 'own account missing beside the other': 0,
+                'ib_account in the file beside IB_ACCOUNT': 0, 'ib_account in the file and no account for the mode': 0,
+                'own port with no value': 0}
+
+        @given(case=a_file_and_environment_that_resolve())
+        @settings(max_examples=600, deadline=None, derandomize=True, database=None)
+        def count(case):
+            document, env = case
+            mode, account, _, _ = the_inline_rule_at_a46ee8a(document, env)
+            other = 'live' if mode == 'paper' else 'paper'
+            seen[mode] += 1
+
+            def stated(key):
+                return env[key.upper()] if key.upper() in env else document.get(key)
+
+            if not env.get('IB_ACCOUNT') and stated(f'ib_{mode}_account') is None and stated(f'ib_{other}_account'):
+                seen['own account missing beside the other'] += 1
+            if env.get('IB_ACCOUNT') and document.get('ib_account'):
+                seen['ib_account in the file beside IB_ACCOUNT'] += 1
+            if account == '' and document.get('ib_account'):
+                seen['ib_account in the file and no account for the mode'] += 1
+            if not env.get('IB_SERVER_PORT') and f'ib_{mode}_port' in document and stated(f'ib_{mode}_port') is None:
+                seen['own port with no value'] += 1
+
+        count()
+        total = seen['paper'] + seen['live']
+        assert total >= 500, seen
+        assert min(seen['paper'], seen['live']) >= 0.35 * total, seen
+        for shape in ('own account missing beside the other', 'ib_account in the file beside IB_ACCOUNT',
+                      'ib_account in the file and no account for the mode', 'own port with no value'):
+            assert seen[shape] >= 0.02 * total, (shape, seen)
+
+
 @pytest.fixture(scope='module')
 def scratch_yaml(tmp_path_factory):
     return tmp_path_factory.mktemp('differential') / 'trader.yaml'
 
 
 class TestTheFunctionAndFromYamlNeverDisagree:
-    @given(document=_DOCUMENTS, env=_ENVIRONMENTS)
+    @given(case=st.one_of(a_file_and_environment_that_resolve(), ANY_FILE_AND_ENVIRONMENT))
     # Tried in every run, not only when they are drawn: inputs on which a wrong rule makes a
     # contract of resolve_identity fire. On the first this property was seen to pass in review.
-    @example(document={'trading_mode': 'paper', 'ib_paper_account': 'DU111'}, env={'IB_ACCOUNT': ' U888 '})
-    @example(document={'trading_mode': 'live', 'ib_live_account': 'U999'}, env={'IB_ACCOUNT': ' '})
-    @example(document={'trading_mode': 'paper', 'ib_paper_account': ' DU111 '}, env={})
-    @example(document={'trading_mode': 'live', 'ib_paper_account': 'DU111'}, env={'TRADING_MODE': '\t'})
+    @example(case=({'trading_mode': 'paper', 'ib_paper_account': 'DU111'}, {'IB_ACCOUNT': ' U888 '}))
+    @example(case=({'trading_mode': 'live', 'ib_live_account': 'U999'}, {'IB_ACCOUNT': ' '}))
+    @example(case=({'trading_mode': 'paper', 'ib_paper_account': ' DU111 '}, {}))
+    @example(case=({'trading_mode': 'live', 'ib_paper_account': 'DU111'}, {'TRADING_MODE': '\t'}))
+    @_always_tried
     @settings(max_examples=400, deadline=None)
-    def test_for_any_file_and_environment(self, scratch_yaml, document, env):
-        """For ALL documents and environments over the keys the rule reads: from_yaml on the
-        file and resolve_identity on its parsed mapping give the same four values or raise
-        the same exception with the same message - and so does the Container's write-back.
+    def test_for_any_file_and_environment(self, scratch_yaml, case):
+        """For ALL documents and environments over the keys the rule reads - half of them
+        drawn so that they resolve, in either mode, half from every value the keys can hold:
+        from_yaml on the file and resolve_identity on its parsed mapping give the same four
+        values or raise the same exception with the same message - and so do the Container's
+        write-back and the rule as it was written inline before the extraction.
 
         Also what the moved lines used to say in so many words: with no IB_ACCOUNT /
         IB_SERVER_PORT, the active account and port are the typed config's OWN per-mode
         fields (so the loop that fills those and the function cannot read a key differently).
 
-        A contract that fires on any of the three sides is neither an answer nor a refusal:
-        it is not caught here and fails the property (``_outcome``).
+        A contract that fires on any side is neither an answer nor a refusal: it is not
+        caught here and fails the property (``_outcome``).
         """
+        document, env = case
         scratch_yaml.write_text(yaml.safe_dump(document))
         parsed = yaml.safe_load(scratch_yaml.read_text()) or {}
         with pytest.MonkeyPatch.context() as patch:
@@ -1208,6 +1512,7 @@ class TestTheFunctionAndFromYamlNeverDisagree:
                 patch.setenv(name, value)
 
             expected = _outcome(lambda: tuple(resolve_identity(parsed, env)))
+            assert _outcome(lambda: the_inline_rule_at_a46ee8a(parsed, env)) == expected
             config = _outcome(lambda: MMRConfig.from_yaml(str(scratch_yaml)))
             if isinstance(config, MMRConfig):
                 assert typed_fields(config) == expected
