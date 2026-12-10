@@ -6,10 +6,12 @@ trading filter, the leverage check, the risk gate, proposal approval and the
 approver tier at once, and ``Trader.split_for_order`` decides how many shares
 of an order share that exemption. ``tests/invariants/test_exit_class.py`` and
 ``test_order_split.py`` prove the DECISION, given the position. This file is
-about the position: both resolvers read it through ``Trader.get_positions``
--> ``Trader._signed_position``, and the same position is what the executor is
-told it holds (``execution_snapshot``), what the emergency close sizes
-against, and what a resize trims.
+about the position: both resolvers read it from ``Trader.get_positions``, and
+the same position is what the executor is told it holds
+(``execution_snapshot``), what the emergency close sizes against, and what a
+resize trims. Everything here is asked of those public answers - what the
+resolvers say, what the snapshot reports, what reaches the socket - and of
+nothing behind them, so the readers can be restructured under this file.
 
 THE HARM
     A SELL classified as an exit against a long nobody can vouch for - another
@@ -37,8 +39,9 @@ THE PROPERTIES
        a sync in flight that has delivered some of the account's rows: what a
        not-yet-delivered holding should read as then is not decided anywhere.)
     3. A position of UNKNOWN size is never the reason an order is an exit.
-       (Two strict xfails pin where today's code falls short of that for
-       hand-built rows: G16 in the 2026-12 gap register.)
+       (A strict xfail pins where today's code falls short of that for a
+       hand-built row - IBKR's unset sentinel held as a size: G16 in the
+       2026-12 gap register.)
     4. The executor is never told that a holding of unknown size is flat; and
        neither the emergency close nor a resize sends anything against one.
 """
@@ -53,7 +56,8 @@ import pytest
 from hypothesis import given, settings, strategies as st
 from ib_async import Position, Stock
 
-from ib_boundary_harness import OTHER_ACCOUNT, close_trader, reader_on, real_ib, reconnect, trader_on_real_ib
+from ib_boundary_harness import (
+    OTHER_ACCOUNT, close_trader, positions_synced, reader_on, real_ib, reconnect, trader_on_real_ib)
 from ib3_harness import PLACE_ORDER
 from trader.messaging.trader_service_api import TraderServiceApi
 
@@ -106,6 +110,18 @@ def _is_exit(action, size):
     return size is not None and ((action == 'SELL' and size > 0) or (action == 'BUY' and size < 0))
 
 
+def _believed(trader, contract):
+    """The signed size of ``contract`` that the gates act on, asked of the
+    resolver every gate asks (``split_for_order``): of an order far larger
+    than any holding, the shares exempt as a reduction - a SELL's for a long,
+    a BUY's for a short. Flat, and a position nobody can read, are both 0."""
+    far_more = 1e12
+    long_side = trader.split_for_order(contract, 'SELL', far_more).reduce_qty
+    short_side = trader.split_for_order(contract, 'BUY', far_more).reduce_qty
+    assert not (long_side and short_side), 'one holding excused a SELL and a BUY alike'
+    return long_side - short_side
+
+
 class TestWhatTheGatewaySaysTheAccountHolds:
     @_SETTINGS
     @given(book=_BOOK, action=_ACTION, quantity=_QUANTITY)
@@ -133,9 +149,8 @@ class TestWhatTheGatewaySaysTheAccountHolds:
         held = _deliver(gateway, book)
         believed = {(p.account, p.contract.conId): p.position for p in trader.get_positions()}
         assert believed == {key: size for key, size in held.items() if key[0] == ACCOUNT}
-        for conid in (TARGET.conId, ELSEWHERE.conId):
-            signed = trader._signed_position(conid)
-            assert type(signed) is float and signed == float(held.get((ACCOUNT, conid), 0))
+        for contract in (TARGET, ELSEWHERE):
+            assert _believed(trader, contract) == float(held.get((ACCOUNT, contract.conId), 0))
 
     def test_another_accounts_long_and_another_instruments_long_excuse_nothing(self):
         ib, gateway = real_ib()
@@ -189,7 +204,7 @@ class TestAcrossDisconnectsAndReconnects:
                 ib, gateway = reconnect(trader, synced=False)
                 live, synced = {}, False
             else:
-                trader._positions_synced_ib = ib                 # as setup_subscriptions marks it
+                positions_synced(trader)                         # as setup_subscriptions marks it
                 synced = True
 
             rows = trader.get_positions()
@@ -198,12 +213,13 @@ class TestAcrossDisconnectsAndReconnects:
             if synced:
                 # exactly what this connection reports: empty means flat
                 assert {row.contract.conId: row.position for row in rows} == ours_live
-                assert trader._signed_position(TARGET.conId) == float(ours_live.get(TARGET.conId, 0))
+                assert _believed(trader, TARGET) == float(ours_live.get(TARGET.conId, 0))
             elif not ours_live:
                 # nothing from this connection yet: what MMR remembers stands
                 for (account, conid), size in remembered.items():
                     if account == ACCOUNT:
-                        assert trader._signed_position(conid) == float(size), 'a remembered holding read as flat'
+                        contract = TARGET if conid == TARGET.conId else ELSEWHERE
+                        assert _believed(trader, contract) == float(size), 'a remembered holding read as flat'
 
     def test_a_position_closed_during_an_outage_does_not_make_a_sell_an_exit_after_the_resync(self):
         # The 2026-11-14 incident, on real ib_async sessions.
@@ -232,8 +248,6 @@ _SENTINEL_SIZE = st.sampled_from([SENTINEL, Decimal(repr(SENTINEL)), Decimal('1.
 NOT_A_BUG_ID = 'G16 (2026-12 gap register; latent, no BUG id): '
 SENTINEL_BELIEVED = NOT_A_BUG_ID + ('IBKR\'s unset sentinel held as a position size is believed as a 1.8e308 '
                                     'long, so a SELL against it is exit-class')
-UNKNOWN_READ_AS_FLAT = NOT_A_BUG_ID + ('a remembered position whose size the broker did not state reads 0.0 '
-                                       '(flat) to the exit classifier, NaN to the executor\'s snapshot')
 
 
 def _holding(rows):
@@ -271,7 +285,7 @@ class TestSeveralRecordsOfOneInstrument:
         trader = _holding(rows)
         trader.get_positions = lambda: [row for row in rows if row.account == ACCOUNT]      # what get_positions returns
         net = sum(sizes)
-        assert trader._signed_position(TARGET.conId) == float(net)
+        assert _believed(trader, TARGET) == float(net)
         assert trader.order_reduces_exposure(TARGET, action, quantity) is _is_exit(action, net or None)
         plan = trader.split_for_order(TARGET, action, quantity)
         assert plan.reduce_qty == (min(quantity, float(abs(net))) if _is_exit(action, net or None) else 0.0)
@@ -306,7 +320,6 @@ class TestAPositionOfUnknownSize:
             raise ConnectionError('positions unreadable')
 
         trader.get_positions = unreadable
-        assert trader._signed_position(TARGET.conId) is None
         assert trader.order_reduces_exposure(TARGET, action, quantity) is False
         plan = trader.split_for_order(TARGET, action, quantity)
         assert (plan.reduce_qty, plan.open_qty) == (0.0, quantity)
@@ -318,18 +331,19 @@ class TestAPositionOfUnknownSize:
         trader = _holding([Position(ACCOUNT, TARGET, size, None)])
         assert _verdicts(trader, 'SELL', quantity) == (False, 0.0)
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=UNKNOWN_READ_AS_FLAT)
-    def test_every_reader_calls_a_size_the_broker_did_not_state_unknown(self):
+    def test_a_remembered_holding_whose_size_the_broker_did_not_state_excuses_nothing(self):
         # Reachable: the last position message for the instrument carried no
         # believable size, and this connection has not synced yet, so the
-        # exit classifier reads MMR's cache. The executor's snapshot says NaN
-        # for the same record and the emergency close refuses it.
+        # resolvers read what MMR remembers. (What the exit classifier's own
+        # reader CALLS such a row - flat, where the executor's snapshot says
+        # unknown - is pinned beside the reader, with a strict xfail for what
+        # it should say: tests/test_portfolio_summary_source.py.)
         ib, gateway = real_ib()
         trader = reader_on(ib, synced=False)
         gateway.position(ACCOUNT, TARGET, None)
         assert [(p.contract.conId, p.position) for p in trader.get_positions()] == [(TARGET.conId, None)]
-        signed = trader._signed_position(TARGET.conId)
-        assert signed is None or math.isnan(signed), f'unknown size read as {signed!r}'
+        for action in ('SELL', 'BUY'):
+            assert _verdicts(trader, action, 10) == (False, 0.0)
 
 
 # ---------------------------------------------------------------------------
