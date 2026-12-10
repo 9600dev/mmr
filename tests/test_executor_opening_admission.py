@@ -532,3 +532,140 @@ def test_the_documented_defaults_of_the_decision():
     held = dict(common, held_qty=10.0)
     add = decide_signal(make_work(pyramid_max_adds=1), paper_trading=True, bar_age_seconds=10.0, **held)
     assert (add.kind, add.reason) == ('open', 'pyramid add (lot 1)')
+
+
+@pytest.mark.parametrize('held', [0.5, 1.0, 1.5])
+def test_an_add_to_a_holding_of_one_share_or_less_is_named_an_add_not_flat(held):
+    """The reason is what the operator reads in the bar log and the journal."""
+    directive = _decide(dict(_ALL_PASS, held_qty=held, pyramid_max_adds=2, held_lots=1))
+    assert (directive.kind, directive.reason, directive.quantity) == ('open', 'pyramid add (lot 2)', None)
+
+
+# ---------------------------------------------------------------------------
+# The contract on the decision (trader/trading/signal_decision.py)
+# ---------------------------------------------------------------------------
+
+import deal  # noqa: E402
+
+from trader.trading.signal_decision import decide  # noqa: E402
+
+_CORE_ARGS = dict(action='BUY', auto_execute=True, state_running=True, paper_only=False, signal_quantity=0.0,
+                  pyramid_max_adds=0, bar_size_seconds=60.0, kill_switch=False, paper_trading=True, held_qty=0.0,
+                  already_executed_bar=False, cooldown_active=False, bar_age_seconds=10.0, stale_bar_multiple=3.0,
+                  live_armed=False, held_lots=0, bar_label='2026-07-06 10:39:00', action_label='BUY')
+
+
+def _contract_violations(function, arguments, result):
+    """What the function's deal.ensure clauses say about ``result`` for ``arguments``."""
+    deal.introspection.init_all(function)
+    messages = []
+    for contract in deal.introspection.get_contracts(function):
+        if isinstance(contract, deal.introspection.Ensure):
+            try:
+                contract.validate(**arguments, result=result)
+            except contract.exception_type as violation:
+                messages.append(violation.message)
+    return messages
+
+
+class TestTheContractOnTheDecision:
+    """``decide`` carries "an open implies every gate" as a deal contract that
+    runs on every call. A contract can be vacuous too: these hand it an 'open'
+    that the real function would never return and require it to object."""
+
+    def test_the_real_answer_satisfies_it(self):
+        assert decide(**_CORE_ARGS) == ('open', 'BUY while flat', None)
+        assert _contract_violations(decide, _CORE_ARGS, ('open', 'BUY while flat', None)) == []
+        assert _contract_violations(decide, _CORE_ARGS, ('skip', 'anything', None)) == []
+
+    @pytest.mark.parametrize('change,objection', [
+        (dict(action='SELL'), 'an open that is not a BUY'),
+        (dict(action=''), 'an open that is not a BUY'),
+        (dict(auto_execute=False), 'an open from a strategy that is not armed (auto_execute)'),
+        (dict(state_running=False), 'an open from a strategy that is not RUNNING'),
+        (dict(paper_only=True, paper_trading=False, live_armed=True),
+         'an open from a paper_only strategy on a live service'),
+        (dict(paper_trading=False, live_armed=False), 'a live open without the second arm'),
+        (dict(cooldown_active=True), 'an open inside the cooldown'),
+        (dict(bar_age_seconds=None), 'an open on a bar that cannot be dated'),
+        (dict(bar_age_seconds=float('nan')), 'an open on a bar that cannot be dated'),
+        (dict(bar_age_seconds=float('inf')), 'an open on a bar that cannot be dated'),
+        (dict(bar_size_seconds=0.0), 'an open with no positive finite bar interval'),
+        (dict(bar_size_seconds=float('nan')), 'an open with no positive finite bar interval'),
+        (dict(stale_bar_multiple=-1.0), 'an open with no positive finite stale multiple'),
+        (dict(stale_bar_multiple=float('inf')), 'an open with no positive finite stale multiple'),
+        (dict(bar_age_seconds=180.5), 'an open on a bar older than the stale multiple of its interval'),
+        (dict(bar_size_seconds=1e200, stale_bar_multiple=1e200, bar_age_seconds=1e300),
+         'an open with no finite age threshold'),
+        (dict(held_qty=0.5), 'an open while holding that is not an add inside the declared lot bound'),
+        (dict(held_qty=100.0, pyramid_max_adds=2, held_lots=3),
+         'an open while holding that is not an add inside the declared lot bound'),
+    ])
+    def test_an_open_with_one_gate_not_holding_is_objected_to_by_name(self, change, objection):
+        arguments = dict(_CORE_ARGS, **change)
+        assert _contract_violations(decide, arguments, ('open', 'whatever', None)) == [objection]
+        assert decide(**arguments)[0] == 'skip', 'and the real decision does refuse it'
+
+    @pytest.mark.parametrize('change', [dict(kill_switch=True), dict(already_executed_bar=True)])
+    def test_the_two_absolute_refusals_object_to_an_open_and_to_a_close(self, change):
+        arguments = dict(_CORE_ARGS, **change)
+        assert len(_contract_violations(decide, arguments, ('open', 'whatever', None))) == 2
+        selling = dict(arguments, action='SELL', held_qty=10.0)
+        assert _contract_violations(decide, selling, ('close', 'whatever', 10.0)) == [
+            'the kill switch and the per-bar dedup stop every signal, BUY or SELL']
+
+    @pytest.mark.parametrize('quantity,carried,fine', [
+        (25.0, 25.0, True), (25.0, None, True), (0.0, None, True),
+        (25.0, 26.0, False), (0.0, 0.0, False), (-5.0, -5.0, False),
+    ])
+    def test_an_open_carries_the_signals_own_positive_size_or_none(self, quantity, carried, fine):
+        arguments = dict(_CORE_ARGS, signal_quantity=quantity)
+        objections = _contract_violations(decide, arguments, ('open', 'whatever', carried))
+        assert objections == ([] if fine else ['an open carrying a size the signal did not ask for'])
+
+    @pytest.mark.parametrize('change,result,fine', [
+        (dict(action='SELL', held_qty=140.0), ('close', 'x', 140.0), True),
+        (dict(action='SELL', held_qty=140.0), ('close', 'x', 141.0), False),     # more than is attributed
+        (dict(action='SELL', held_qty=140.0), ('close', 'x', None), False),
+        (dict(action='SELL', held_qty=0.0), ('close', 'x', 0.0), False),         # nothing held
+        (dict(action='SELL', held_qty=-5.0), ('close', 'x', -5.0), False),
+        (dict(action='BUY', held_qty=140.0), ('close', 'x', 140.0), False),      # a BUY never closes
+    ])
+    def test_a_close_is_a_sell_for_exactly_the_attributed_holding(self, change, result, fine):
+        objections = _contract_violations(decide, dict(_CORE_ARGS, **change), result)
+        assert objections == ([] if fine else ['a close is a SELL for exactly the attributed holding'])
+
+    def test_an_answer_that_is_none_of_the_three_is_objected_to(self):
+        assert len(_contract_violations(decide, _CORE_ARGS, ('refused', 'x', None))) == 1
+
+    def test_it_runs_on_every_call(self, monkeypatch):
+        """Live, not decoration: give the contracted function a body that opens
+        with the kill switch set, and the contract stops its answer."""
+        contracts = getattr(decide, '__deal_contract')        # where deal keeps a function's contracts
+        assert deal.introspection.unwrap(decide) is contracts.func and contracts.func is not decide
+        monkeypatch.setattr(contracts, 'func', lambda **arguments: ('open', 'BUY while flat', None))
+        assert decide(**_CORE_ARGS) == ('open', 'BUY while flat', None)
+        with pytest.raises(deal.PostContractError) as stopped:
+            decide(**dict(_CORE_ARGS, state_running=False))
+        assert stopped.value.message == 'an open from a strategy that is not RUNNING'
+        with pytest.raises(deal.PostContractError):
+            decide(**dict(_CORE_ARGS, kill_switch=True))
+
+    def test_the_contract_holds_on_generated_inputs(self):
+        """deal's own Hypothesis integration: inputs from the annotations."""
+        deal.cases(decide, count=300)()
+
+    @settings(max_examples=500, deadline=None)
+    @given(values=_inputs())
+    def test_decide_signal_is_this_decision_read_off_the_work_item(self, values):
+        directive = _decide(values)
+        action = 'BUY' if values['action'] is Action.BUY else 'SELL' if values['action'] is Action.SELL else ''
+        assert (directive.kind, directive.reason, directive.quantity) == decide(
+            action=action, auto_execute=values['auto_execute'], state_running=values['state_running'],
+            paper_only=values['paper_only'], signal_quantity=values['quantity'],
+            pyramid_max_adds=values['pyramid_max_adds'], bar_size_seconds=values['bar_size_seconds'],
+            kill_switch=values['kill_switch'], paper_trading=values['paper_trading'], held_qty=values['held_qty'],
+            already_executed_bar=values['already_executed_bar'], cooldown_active=values['cooldown_active'],
+            bar_age_seconds=values['bar_age_seconds'], stale_bar_multiple=values['stale_bar_multiple'],
+            live_armed=values['live_armed'], held_lots=values['held_lots'],
+            bar_label=str(_BAR), action_label=str(values['action']))

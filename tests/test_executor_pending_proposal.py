@@ -402,3 +402,216 @@ def test_an_opening_whose_proposal_was_approved_under_the_ladder_stays_reserved(
     intent = restarted.intents.get(stuck['intent_id'])
     assert intent['status'] != RESOLVED and 'never_submitted' not in intent['payload'], \
         'retired while its order is about to go out: the fill will never be attributed'
+
+
+# ---------------------------------------------------------------------------
+# The ladder's verdict is trader/trading/submission_outcome.never_submitted_verdict;
+# the executor reads the facts. These pin the hand-off and the contract (they
+# need the new module).
+# ---------------------------------------------------------------------------
+
+import deal  # noqa: E402
+
+from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
+from trader.trading.submission_outcome import (  # noqa: E402
+    approval_reached, never_submitted_verdict, predates_process,
+)
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """Every question the executor puts to the ladder, with its answer."""
+    calls = []
+
+    def spy(*facts):
+        answer = never_submitted_verdict(*facts)
+        calls.append(facts + (answer,))
+        return answer
+
+    monkeypatch.setattr(auto_executor_module, 'never_submitted_verdict', spy)
+    return calls
+
+
+class TestTheExecutorHandsTheLadderTheFactsAsReadSoFar:
+    def _run(self, tmp_path, monkeypatch, *, state, recorded, trader, order_seen=False, order_ids=()):
+        executor, sdk, store, path, stuck = _stuck_opening(tmp_path, monkeypatch, died_in='approve')
+        _move_proposal(store, stuck['payload']['proposal_id'], state, order_ids=order_ids)
+        if not recorded:
+            executor.intents.update(stuck, proposal_id=None)
+        _trader_says(sdk, monkeypatch, trader, order_for=stuck['intent_id'] if order_seen else None)
+        restarted = _later_process(path, sdk, stuck)
+        restarted.manage_positions()
+        return sdk
+
+    def test_a_pending_proposal_never_reaches_the_trader(self, tmp_path, monkeypatch, asked):
+        sdk = self._run(tmp_path, monkeypatch, state='PENDING', recorded=True, trader='retry-safe')
+        assert asked == [(True, ('PENDING',), False, 'never_approved')]
+
+    def test_a_looked_up_proposal_is_judged_again_as_a_recorded_one(self, tmp_path, monkeypatch, asked):
+        self._run(tmp_path, monkeypatch, state='APPROVED', recorded=False, trader='silent')
+        assert asked == [
+            (False, ('APPROVED',), 'ask_trader'),
+            (True, ('APPROVED',), False, 'ask_trader'),
+            # the affirmation is ABSENT from the snapshot: None, and no row was read
+            (True, ('APPROVED',), False, True, None, False, 'unproven'),
+        ]
+
+    def test_an_affirmation_and_the_order_that_contradicts_it(self, tmp_path, monkeypatch, asked):
+        self._run(tmp_path, monkeypatch, state='FAILED', recorded=True, trader='retry-safe', order_seen=True)
+        assert asked == [(True, ('FAILED',), False, 'ask_trader'),
+                         (True, ('FAILED',), False, True, True, True, 'unproven')]
+
+    def test_an_affirmation_with_no_order(self, tmp_path, monkeypatch, asked):
+        self._run(tmp_path, monkeypatch, state='EXECUTED', recorded=True, trader='retry-safe')
+        assert asked == [(True, ('EXECUTED',), False, 'ask_trader'),
+                         (True, ('EXECUTED',), False, True, True, False, 'retryable')]
+
+    def test_without_an_affirmation_the_rows_are_not_even_read(self, tmp_path, monkeypatch, asked):
+        self._run(tmp_path, monkeypatch, state='APPROVED', recorded=True, trader='no', order_seen=True)
+        assert asked[-1] == (True, ('APPROVED',), False, True, False, False, 'unproven')
+
+    def test_recorded_order_ids_end_the_ladder_before_the_trader(self, tmp_path, monkeypatch, asked):
+        self._run(tmp_path, monkeypatch, state='EXECUTED', recorded=True, trader='retry-safe', order_ids=[4242])
+        assert asked == [(True, ('EXECUTED',), True, 'order_ids_recorded')]
+
+    def test_a_missing_proposal(self, tmp_path, monkeypatch, asked):
+        self._run(tmp_path, monkeypatch, state='missing', recorded=True, trader='retry-safe')
+        assert asked == [(True, (), False, 'proposal_missing')]
+
+    def test_an_intent_of_this_process_is_never_put_to_the_ladder(self, tmp_path, monkeypatch, asked):
+        executor, sdk, store, path, stuck = _stuck_opening(tmp_path, monkeypatch, died_in='approve')
+        executor.manage_positions()
+        assert asked == []
+        # ...nor one whose creation time is not earlier than the process's start
+        restarted = AutoExecutor(path, paper_trading=True, cooldown_seconds=0, sdk_factory=lambda: sdk)
+        restarted._started_at = stuck['payload']['intent_created_at']
+        restarted.manage_positions()
+        assert asked == []
+
+
+def _objections(function, arguments, result):
+    deal.introspection.init_all(function)
+    messages = []
+    for contract in deal.introspection.get_contracts(function):
+        if isinstance(contract, deal.introspection.Ensure):
+            try:
+                contract.validate(**arguments, result=result)
+            except contract.exception_type as violation:
+                messages.append(violation.message)
+    return messages
+
+
+_APPROVED = dict(proposal_recorded=True, proposal_statuses=('APPROVED',), order_ids_recorded=False,
+                 trader_asked=True, retry_safe=True, order_observed=False)
+
+
+class TestTheContractOnTheLadder:
+    def test_the_real_answer_satisfies_it(self):
+        assert never_submitted_verdict(**_APPROVED) == 'retryable'
+        assert _objections(never_submitted_verdict, _APPROVED, 'retryable') == []
+
+    @pytest.mark.parametrize('change,wrong,objection', [
+        (dict(retry_safe=None), 'retryable',
+         "the absence of the trader's affirmation is never read as the affirmation"),
+        (dict(retry_safe=False), 'retryable',
+         "the absence of the trader's affirmation is never read as the affirmation"),
+        (dict(trader_asked=False), 'retryable',
+         "the absence of the trader's affirmation is never read as the affirmation"),
+        (dict(order_observed=True), 'retryable', 'an order for the intent contradicts the affirmation'),
+        (dict(order_ids_recorded=True), 'retryable', 'an order for the intent contradicts the affirmation'),
+        (dict(retry_safe=False), 'never_approved',
+         'an opening is declared never sent only if no proposal reached approval, or the trader affirms a '
+         'retry is safe and shows no order for it'),
+        (dict(proposal_statuses=('PENDING', 'FAILED'), retry_safe=None), 'never_approved',
+         'an opening is declared never sent only if no proposal reached approval, or the trader affirms a '
+         'retry is safe and shows no order for it'),
+        (dict(proposal_statuses=()), 'never_proposed',
+         '"never proposed" needs an intent that recorded no proposal and a lookup that found none'),
+        (dict(proposal_recorded=False, proposal_statuses=('REJECTED',)), 'never_proposed',
+         '"never proposed" needs an intent that recorded no proposal and a lookup that found none'),
+        (dict(), 'ask_trader', 'the trader is asked exactly when only it can answer, and once'),
+        # ...and the other direction: what is proven is never left reserving the key
+        (dict(), 'unproven', "the trader's proof - a retry is safe and no order is shown - retires the opening"),
+        (dict(proposal_statuses=('PENDING', 'EXPIRED')), 'unproven',
+         'proposals that never reached approval are proof that nothing was sent'),
+        (dict(proposal_recorded=False, proposal_statuses=()), 'proposal_missing',
+         'an opening for which nothing was ever proposed is retired'),
+        # ...and the verdicts that keep the reservation are told apart
+        (dict(proposal_statuses=()), 'unproven',
+         'a recorded proposal the store no longer has proves nothing - and nothing else is "missing"'),
+        (dict(), 'proposal_missing',
+         'a recorded proposal the store no longer has proves nothing - and nothing else is "missing"'),
+        (dict(order_ids_recorded=True), 'unproven',
+         'order ids kept by a proposal that reached approval outrank the trader - and only those'),
+        (dict(retry_safe=None), 'order_ids_recorded',
+         'order ids kept by a proposal that reached approval outrank the trader - and only those'),
+        (dict(trader_asked=False), 'unproven', 'the trader is asked exactly when only it can answer, and once'),
+        (dict(trader_asked=False, order_ids_recorded=True), 'ask_trader',
+         'the trader is asked exactly when only it can answer, and once'),
+    ])
+    def test_a_wrong_verdict_is_objected_to_by_name(self, change, wrong, objection):
+        facts = dict(_APPROVED, **change)
+        assert objection in _objections(never_submitted_verdict, facts, wrong)
+        assert never_submitted_verdict(**facts) != wrong
+
+    def test_a_verdict_outside_the_seven_is_objected_to(self):
+        assert _objections(never_submitted_verdict, _APPROVED, 'resolved') != []
+
+    def test_the_small_predicates_contracts_object_too(self):
+        assert _objections(approval_reached, dict(status='PENDING'), True) != []
+        assert _objections(approval_reached, dict(status='APPROVED'), False) != []
+        assert _objections(approval_reached, dict(status='APPROVED'), True) == []
+        in_flight = ['an intent with no readable creation time, or created by this process, may still be in flight']
+        for started_at, created_at in ((10.0, 10.0), (10.0, 11.0), (10.0, None), (10.0, True), (None, 9.0)):
+            assert _objections(predates_process, dict(started_at=started_at, created_at=created_at), True) == \
+                in_flight
+        assert _objections(predates_process, dict(started_at=10.0, created_at=9.0), True) == []
+        assert _objections(predates_process, dict(started_at=10.0, created_at=None), False) == []
+        # the other direction: an intent of an earlier process is not left unjudged
+        assert _objections(predates_process, dict(started_at=10.0, created_at=9.0), False) == [
+            'an intent created before this process started is always judged']
+        # a NaN creation time: the contract permits today's answer and does not require it
+        for answer in (True, False):
+            assert _objections(predates_process, dict(started_at=10.0, created_at=float('nan')), answer) == []
+
+    def test_the_contract_leaves_no_combination_open(self):
+        """For every combination of what the ladder reads, exactly ONE verdict
+        satisfies the contract - the one the ladder gives. So the contract is the
+        whole decision table, not a set of one-way implications that "always
+        unproven" (or any other cautious answer) would also satisfy."""
+        import itertools
+
+        from trader.trading.submission_outcome import VERDICTS
+        statuses = ('PENDING', 'REJECTED', 'EXPIRED', 'APPROVED', 'EXECUTED', 'FAILED', 'A_STATUS_NOBODY_KNOWS')
+        lists = [chosen for length in range(3) for chosen in itertools.product(statuses, repeat=length)]
+        count = 0
+        for recorded, listed, ids, asked, retry_safe, observed in itertools.product(
+                (False, True), lists, (False, True), (False, True), (None, False, True), (False, True)):
+            facts = dict(proposal_recorded=recorded, proposal_statuses=listed, order_ids_recorded=ids,
+                         trader_asked=asked, retry_safe=retry_safe, order_observed=observed)
+            allowed = [verdict for verdict in VERDICTS
+                       if _objections(never_submitted_verdict, facts, verdict) == []]
+            assert allowed == [never_submitted_verdict(**facts)], facts
+            count += 1
+        assert count == 57 * 2 * 2 * 2 * 3 * 2
+
+    def test_an_affirmation_whose_order_rows_were_not_read_proves_nothing(self):
+        """The defaults are what an unread fact is taken to be, and none of them
+        resolves anything: with the trader's affirmation but no word on the
+        order rows, the opening stays reserved."""
+        assert never_submitted_verdict(True, ('APPROVED',), False, True, True) == 'unproven'
+        assert never_submitted_verdict(True, ('APPROVED',), False, True, True, False) == 'retryable'
+        assert never_submitted_verdict(True, ('APPROVED',), False, True, True, order_observed=True) == 'unproven'
+
+    def test_the_contracts_hold_on_generated_inputs(self):
+        deal.cases(never_submitted_verdict, count=300)()
+        deal.cases(approval_reached, count=100)()
+
+
+def test_TODAY_a_nan_creation_time_reads_as_an_earlier_process():
+    """As found, not blessed, and deliberately not in tests/invariants: every
+    comparison with NaN is False and the rule is "not created >= started", so
+    an intent whose creation time is NaN is judged like one of an earlier
+    process. No writer produces a NaN creation time today."""
+    assert predates_process(1000.0, float('nan')) is True
+    assert predates_process(float('nan'), 999.0) is True

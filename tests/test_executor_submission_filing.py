@@ -391,3 +391,210 @@ def test_how_a_refused_stop_is_filed(tmp_path, monkeypatch, error, not_submitted
     assert executor._retry_blocked('protective', OWNER, CONID) is False
     executor.manage_positions()
     assert len(attempts) == (2 if filed == 'REJECTED' else 1)
+
+
+# ---------------------------------------------------------------------------
+# The decision is trader/trading/submission_outcome.py; the worker hands it the
+# facts. These pin the hand-off and the contract (they need the new module).
+# ---------------------------------------------------------------------------
+
+import deal  # noqa: E402
+
+from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
+from trader.trading import submission_outcome as outcome_module  # noqa: E402
+from trader.trading.submission_outcome import classify_submission, deferral_text, submission_outcome  # noqa: E402
+
+
+@pytest.fixture
+def classified(monkeypatch):
+    """Every call the worker makes to the classifier, with its answer."""
+    calls = []
+
+    def spy(*arguments):
+        answer = classify_submission(*arguments)
+        calls.append(arguments + (answer,))
+        return answer
+
+    monkeypatch.setattr(auto_executor_module, 'classify_submission', spy)
+    return calls
+
+
+class TestTheWorkerHandsTheClassifierTheFactsAsTheyAre:
+    def test_a_refused_opening(self, tmp_path, monkeypatch, classified):
+        sdk = SnapshotSDK()
+        executor, _ = build_executor(tmp_path, sdk, monkeypatch, protective_pct='0')
+        _failing_approve(sdk, monkeypatch, action='BUY', reply=_reply('No valid quantity', True))
+        executor._process_signal(make_work(quantity=140))
+        # Asked twice: before the reconcile (is it a deferred close?) and after
+        # it, with what the broker showed.
+        assert classified == [('OPEN', True, False, 'No valid quantity', True, False, 'REJECTED')] * 2
+
+    def test_an_opening_whose_order_is_seen_at_the_broker(self, tmp_path, monkeypatch, classified):
+        sdk = SnapshotSDK()
+        executor, _ = build_executor(tmp_path, sdk, monkeypatch, protective_pct='0')
+        _failing_approve(sdk, monkeypatch, action='BUY', reply=_reply('order rejected', _ABSENT),
+                         evidence=OPEN_EVIDENCE)
+        executor._process_signal(make_work(quantity=140))
+        assert classified == [('OPEN', True, False, 'order rejected', False, False, 'REJECTED'),
+                              ('OPEN', True, False, 'order rejected', False, True, 'UNKNOWN')]
+
+    @pytest.mark.parametrize('where,started', [('propose', False), ('approve', True)])
+    def test_an_opening_that_raised(self, tmp_path, monkeypatch, classified, where, started):
+        sdk = SnapshotSDK()
+        executor, _ = build_executor(tmp_path, sdk, monkeypatch, protective_pct='0')
+        failure = RuntimeError('boom')
+        if where == 'propose':
+            _failing_propose(sdk, monkeypatch, action='BUY', raises=failure)
+        else:
+            _failing_approve(sdk, monkeypatch, action='BUY', raises=failure)
+        executor._process_signal(make_work(quantity=140))
+        assert classified == [('OPEN', started, True, 'boom', False, False, 'UNKNOWN' if started else 'REJECTED')]
+
+    def test_a_deferred_close_is_decided_before_anything_is_reconciled(self, tmp_path, monkeypatch, classified):
+        executor, sdk = _holding(tmp_path, monkeypatch)
+        _failing_approve(sdk, monkeypatch, action='SELL', reply=_reply(DEFERRED_SELL, True))
+        classified.clear()
+        close = _sell(executor)
+        assert classified == [('CLOSE', True, False, DEFERRED_SELL, True, False, 'DEFERRED')]
+        assert close['status'] == 'WAITING'
+
+    def test_a_refused_stop(self, tmp_path, monkeypatch, classified):
+        sdk = SnapshotSDK()
+        executor, _ = build_executor(tmp_path, sdk, monkeypatch, protective_pct='8')
+        monkeypatch.setattr(sdk, 'place_protective_order', lambda **kwargs: _reply('risk gate: blocked', 1))
+        executor._process_signal(make_work(quantity=140))
+        assert classified == [('PROTECTIVE', True, False, 'risk gate: blocked', False, False, 'UNKNOWN')]
+
+    def test_the_executors_own_deferral_reader_is_the_modules(self):
+        from trader.strategy.auto_executor import AutoExecutor
+        for text in (DEFERRED_SELL, f'REJECTED: intent a: {DEFERRED_SELL}', f'UNKNOWN: x {DEFERRED_SELL}', '', None):
+            assert AutoExecutor._deferral_text(text) == deferral_text(text)
+
+
+def _objections(function, arguments, result):
+    deal.introspection.init_all(function)
+    messages = []
+    for contract in deal.introspection.get_contracts(function):
+        if isinstance(contract, deal.introspection.Ensure):
+            try:
+                contract.validate(**arguments, result=result)
+            except contract.exception_type as violation:
+                messages.append(violation.message)
+    return messages
+
+
+_REPLY = dict(kind='OPEN', approve_started=True, raised=False, not_submitted=False, order_ids_recovered=False,
+              deferred=False, ambiguous=False, refused=True)
+
+
+class TestTheContractOnTheFiling:
+    """The contract must object to a WRONG answer - handed one here - or it
+    would hold for any decision table at all."""
+
+    def test_the_real_answer_satisfies_it(self):
+        assert submission_outcome(**_REPLY) == 'REJECTED'
+        assert _objections(submission_outcome, _REPLY, 'REJECTED') == []
+
+    @pytest.mark.parametrize('change,wrong,objection', [
+        (dict(order_ids_recovered=True), 'REJECTED', 'an order seen at the broker is never filed as refused'),
+        (dict(raised=True), 'REJECTED', 'no reply once approval began is not proof that nothing was sent'),
+        (dict(ambiguous=True), 'REJECTED',
+         'a reply that names a transport failure is a refusal only if the trader says nothing was sent'),
+        (dict(refused=False), 'REJECTED', "a reply is a refusal only by the trader's statement or by its wording"),
+        (dict(refused=False, not_submitted=True), 'UNKNOWN',
+         'what the trader states was never sent is never left UNKNOWN'),
+        (dict(), 'UNKNOWN', 'a refusal in plain words is never left UNKNOWN'),
+        (dict(raised=True, approve_started=False), 'UNKNOWN', 'a failure before approval began sent nothing'),
+        (dict(kind='SOMETHING_ELSE'), 'REJECTED', 'an unrecognised kind of submission is never declared unsent'),
+        (dict(), 'DEFERRED', 'DEFERRED is a close the trader deferred once approval began - nothing else'),
+        (dict(kind='CLOSE', deferred=True), 'REJECTED',
+         'DEFERRED is a close the trader deferred once approval began - nothing else'),
+        (dict(kind='PROTECTIVE', deferred=True), 'DEFERRED',
+         'DEFERRED is a close the trader deferred once approval began - nothing else'),
+        # an opening the trader deferred: a refusal even with no refusal word
+        (dict(deferred=True, refused=False), 'UNKNOWN',
+         'an opening the trader deferred was never sent: it is a refusal'),
+        (dict(deferred=True, ambiguous=True), 'UNKNOWN',
+         'an opening the trader deferred was never sent: it is a refusal'),
+        # ...which is an OPENING's exception: a stop is filed by its wording alone
+        (dict(kind='PROTECTIVE', deferred=True, refused=False), 'REJECTED',
+         "a reply is a refusal only by the trader's statement or by its wording"),
+        (dict(kind='PROTECTIVE', deferred=True, ambiguous=True), 'REJECTED',
+         'a reply that names a transport failure is a refusal only if the trader says nothing was sent'),
+        # a reply that answers no request (unreachable) is still no refusal
+        (dict(approve_started=False), 'REJECTED', 'a reply with no request behind it is never a refusal'),
+        (dict(approve_started=False, not_submitted=True), 'REJECTED',
+         'a reply with no request behind it is never a refusal'),
+    ])
+    def test_a_wrong_answer_is_objected_to_by_name(self, change, wrong, objection):
+        arguments = dict(_REPLY, **change)
+        assert objection in _objections(submission_outcome, arguments, wrong)
+        assert submission_outcome(**arguments) != wrong
+
+    def test_an_answer_outside_the_three_is_objected_to(self):
+        assert _objections(submission_outcome, _REPLY, 'WAITING') != []
+
+    def test_the_contract_leaves_no_combination_open(self):
+        """For each of the 512 combinations of the eight facts exactly ONE answer
+        satisfies the contract - the one the function gives. The contract is
+        therefore the whole decision table, and CrossHair's "confirmed over all
+        paths" on this function says the function IS that table."""
+        import itertools
+        facts = ('kind', 'approve_started', 'raised', 'not_submitted', 'order_ids_recovered', 'deferred',
+                 'ambiguous', 'refused')
+        count = 0
+        for values in itertools.product(('OPEN', 'CLOSE', 'PROTECTIVE', 'SOMETHING_ELSE'), *([(False, True)] * 7)):
+            case = dict(zip(facts, values))
+            allowed = [answer for answer in ('REJECTED', 'UNKNOWN', 'DEFERRED')
+                       if _objections(submission_outcome, case, answer) == []]
+            assert allowed == [submission_outcome(**case)], case
+            count += 1
+        assert count == 512
+
+    def test_the_text_level_contract_objects_too(self):
+        arguments = dict(kind='CLOSE', approve_started=True, raised=False, error_text=DEFERRED_SELL,
+                         not_submitted=False, order_ids_recovered=False)
+        assert _objections(classify_submission, arguments, 'DEFERRED') == []
+        assert _objections(classify_submission, arguments, 'REJECTED') == [
+            'DEFERRED is a close the trader deferred once approval began - nothing else']
+        assert _objections(classify_submission, dict(arguments, order_ids_recovered=True, error_text='x'),
+                           'REJECTED') == ['an order seen at the broker is never filed as refused']
+        assert _objections(classify_submission, dict(arguments, raised=True, error_text='x'), 'REJECTED') == [
+            'no reply once approval began is not proof that nothing was sent']
+
+    @pytest.mark.parametrize('message,wrong', [
+        ('DEFERRED: x', None),                 # a verdict not recognised
+        ('DEFERRED: x', 'EFERRED: x'),         # not quoted from its marker
+        ('a DEFERRED: x', 'DEFERRED: y'),      # not the tail of the message
+        ('UNKNOWN: a DEFERRED: x', 'DEFERRED: x'),   # a lost reply read as a deferral
+        ('DEFERRED: a; DEFERRED: b', 'DEFERRED: b'),  # quoted from a later marker
+        ('UNKNOWN: a DEFERRED: x UNKNOWN: b', 'DEFERRED: x UNKNOWN: b'),   # the LAST UNKNOWN consulted
+    ])
+    def test_the_deferral_readers_contract_objects_to_a_wrong_reading(self, message, wrong):
+        assert _objections(deferral_text, dict(message=message), wrong) != []
+        assert _objections(deferral_text, dict(message=message), deferral_text(message)) == []
+
+    def test_it_runs_on_every_call(self, monkeypatch):
+        contracts = getattr(submission_outcome, '__deal_contract')        # where deal keeps a function's contracts
+        monkeypatch.setattr(contracts, 'func', lambda *arguments, **named: 'REJECTED')
+        assert outcome_module.submission_outcome(**_REPLY) == 'REJECTED'
+        with pytest.raises(deal.PostContractError) as stopped:
+            outcome_module.submission_outcome(**dict(_REPLY, order_ids_recovered=True))
+        assert stopped.value.message == 'an order seen at the broker is never filed as refused'
+
+    def test_the_contracts_hold_on_generated_inputs(self):
+        deal.cases(submission_outcome, count=300)()
+        deal.cases(classify_submission, count=300)()
+        deal.cases(deferral_text, count=300)()
+
+
+def test_TODAY_a_stops_vocabulary_is_narrower_than_an_opens_or_a_closes():
+    """As found, not blessed, and deliberately not in tests/invariants: the same
+    two replies are filed differently for a stop. Whether a stop should know
+    'risk gate' and 'timed out' is the owner's decision."""
+    assert classify_submission('PROTECTIVE', True, False, 'risk gate: blocked', False, False) == 'UNKNOWN'
+    assert classify_submission('OPEN', True, False, 'risk gate: blocked', False, False) == 'REJECTED'
+    assert classify_submission('CLOSE', True, False, 'risk gate: blocked', False, False) == 'REJECTED'
+    assert classify_submission('PROTECTIVE', True, False, 'rejected: request timed out', False, False) == 'REJECTED'
+    assert classify_submission('OPEN', True, False, 'rejected: request timed out', False, False) == 'UNKNOWN'
+    assert classify_submission('CLOSE', True, False, 'rejected: request timed out', False, False) == 'UNKNOWN'

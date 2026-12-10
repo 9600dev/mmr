@@ -269,3 +269,71 @@ class TestStaleBarMultiple:
         executor._process_signal(make_work(quantity=140))
         assert sdk.propose_calls == []
         assert _rows(executor)[0][2].startswith('stale_bar: bar age 181s > 3x')
+
+
+# ---------------------------------------------------------------------------
+# The parses themselves: module-level and pure since 2026-12-10, so the
+# mutation run measures them. The same tables, with no executor in the way.
+# ---------------------------------------------------------------------------
+
+from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
+from trader.strategy.auto_executor import (  # noqa: E402
+    kill_switch_enabled, live_arm_enabled, parse_stale_bar_multiple,
+)
+
+
+class TestTheParsesThemselves:
+    @pytest.mark.parametrize('raw', KILL_OFF)
+    def test_kill_switch_off(self, raw):
+        assert kill_switch_enabled(raw) is False
+
+    @pytest.mark.parametrize('raw', KILL_ON)
+    def test_kill_switch_on(self, raw):
+        assert kill_switch_enabled(raw) is True
+
+    @settings(max_examples=500, deadline=None)
+    @given(raw=st.text(max_size=12))
+    def test_the_kill_switch_is_off_for_exactly_four_texts(self, raw):
+        assert kill_switch_enabled(raw) is (raw not in ('', '0', 'false', 'False'))
+
+    def test_live_arm(self):
+        assert live_arm_enabled('1') is True
+        assert [live_arm_enabled(raw) for raw in ARM_OFF] == [False] * len(ARM_OFF)
+
+    @settings(max_examples=500, deadline=None)
+    @given(raw=st.text(max_size=12))
+    def test_only_the_text_one_arms(self, raw):
+        assert live_arm_enabled(raw) is (raw == '1')
+
+    @pytest.mark.parametrize('raw,multiple', [
+        ('', 3.0), ('2', 2.0), ('0.5', 0.5), (' 4 ', 4.0), ('1e308', 1e308), ('5e-324', 5e-324),
+        ('abc', 3.0), ('nan', 3.0), ('inf', 3.0), ('-inf', 3.0), ('1e999', 3.0), ('0', 3.0), ('-0.0', 3.0),
+        ('-1', 3.0), ('3', 3.0), ('3.0000001', 3.0000001),
+    ])
+    def test_stale_bar_multiple(self, raw, multiple):
+        answer = parse_stale_bar_multiple(raw)
+        assert answer == multiple and type(answer) is float
+
+    @settings(max_examples=500, deadline=None)
+    @given(value=st.floats(allow_nan=True, allow_infinity=True))
+    def test_a_number_is_used_exactly_when_it_is_finite_and_positive(self, value):
+        import math
+        answer = parse_stale_bar_multiple(repr(value))
+        assert answer == (value if math.isfinite(value) and value > 0 else 3.0)
+
+    @pytest.mark.parametrize('name,env,unset_reads', [
+        ('kill_switch_enabled', KILL, 'kill_switch'),
+        ('live_arm_enabled', ARM, 'live_armed'),
+        ('parse_stale_bar_multiple', MULTIPLE, 'stale_bar_multiple'),
+    ])
+    def test_each_property_hands_its_own_variable_to_its_parse(self, monkeypatch, name, env, unset_reads):
+        """Raw, unstripped, and '' when the variable is not set."""
+        seen = []
+        monkeypatch.setattr(auto_executor_module, name, lambda raw: seen.append(raw) or 'the parse\'s answer')
+        for other in (KILL, ARM, MULTIPLE):
+            monkeypatch.setenv(other, 'another variable')
+        monkeypatch.setenv(env, ' as typed ')
+        assert getattr(_bare(), unset_reads) == 'the parse\'s answer'
+        monkeypatch.delenv(env)
+        assert getattr(_bare(), unset_reads) == 'the parse\'s answer'
+        assert seen == [' as typed ', '']

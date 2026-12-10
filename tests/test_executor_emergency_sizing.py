@@ -329,3 +329,234 @@ def test_the_sized_quantity_is_a_plain_finite_number(tmp_path, monkeypatch):
     executor, sdk, calls = _emergency(tmp_path, monkeypatch, attributed=7, broker=3.0)
     quantity = calls[0]['quantity']
     assert type(quantity) is float and math.isfinite(quantity) and quantity == 3.0
+
+
+# ---------------------------------------------------------------------------
+# The sizing is trader/trading/emergency_quantity.py; the executor reads the
+# facts. These pin the hand-off and the contract (they need the new module).
+# ---------------------------------------------------------------------------
+
+import deal  # noqa: E402
+
+from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
+from trader.trading.emergency_quantity import (  # noqa: E402
+    EmergencySizing, IntentObservation, emergency_inventory, emergency_reduction_quantity,
+)
+
+
+@pytest.fixture
+def sized(monkeypatch):
+    """Every book the executor hands to the sizing, with the answers."""
+    calls = []
+
+    def inventory(owned, observations, scoped, expected_entry):
+        answer = emergency_inventory(owned, observations, scoped, expected_entry)
+        calls.append(('inventory', owned, observations, scoped, expected_entry, answer))
+        return answer
+
+    def reduction(owned_now, broker_quantity):
+        answer = emergency_reduction_quantity(owned_now, broker_quantity)
+        calls.append(('reduction', owned_now, broker_quantity, answer))
+        return answer
+
+    monkeypatch.setattr(auto_executor_module, 'emergency_inventory', inventory)
+    monkeypatch.setattr(auto_executor_module, 'emergency_reduction_quantity', reduction)
+    return calls
+
+
+def _observation(**changes):
+    quiet = dict(opening=False, unsubmitted_close=False, ownership_proven=True, current_holding=True,
+                 terminal=False, unsent_waiting_close=False, fills=(), ambiguous=False, checkpoint=0.0,
+                 covered=False, entry=None)
+    return IntentObservation(**dict(quiet, **changes))
+
+
+class TestTheExecutorHandsTheSizingTheFactsAsTheyAre:
+    def test_a_filled_opening_its_working_stop_and_the_close_that_faulted(self, tmp_path, monkeypatch, sized):
+        """The book of the pinned case, intent by intent, in journal order."""
+        executor, sdk, calls = _emergency(tmp_path, monkeypatch, broker=60.0)
+        (_inventory, owned, observations, scoped, expected_entry, answer), reduction = sized
+        assert (owned, scoped, expected_entry) == (140.0, True, None)
+        entry = '2026-07-06T10:39:00+00:00'
+        assert observations == (
+            # the BUY: filled 140, all of it published
+            _observation(opening=True, ownership_proven=False, current_holding=False, terminal=True,
+                         fills=(140.0,), checkpoint=140.0, covered=True, entry=entry),
+            # its stop: working at the broker, nothing filled
+            _observation(fills=(0.0,)),
+            # the durable close that faulted before anything was submitted
+            _observation(unsubmitted_close=True, unsent_waiting_close=True, ownership_proven=False,
+                         current_holding=False),
+        )
+        assert answer == EmergencySizing(140.0, None, False)
+        assert reduction == ('reduction', 140.0, 60.0, 60.0)
+        assert [call['quantity'] for call in calls] == [60.0]
+
+    @pytest.mark.parametrize('retry_owner', [60], indirect=True)
+    def test_a_timer_request_carries_its_entry_and_no_scope(self, retry_owner, sized):
+        """A BUY of 60 with 40 filled and published; the broker then shows 60."""
+        ctx = retry_owner
+        remember(ctx, timer=True)
+        ctx.sdk.accepted[0].update(filled=60, status='Filled')
+        ctx.sdk.broker[CONID] = 160.0
+        ctx.executor._snapshot_cache = None
+        ctx.executor._retry_emergency_exits()
+        (_inventory, owned, observations, scoped, expected_entry, answer), reduction = sized
+        assert (owned, scoped, expected_entry) == (40.0, False, '2026-07-06T10:39:00+00:00')
+        opening, = observations
+        assert (opening.fills, opening.checkpoint, opening.covered, opening.terminal) == ((60,), 40.0, False, False)
+        assert opening.entry == '2026-07-06T10:39:00+00:00' and opening.opening is True
+        assert answer == EmergencySizing(60.0, None, False) and reduction == ('reduction', 60.0, 160.0, 60.0)
+
+    def test_a_deferred_close_is_handed_over_as_waiting_and_unsent(self, tmp_path, monkeypatch, sized):
+        test_a_close_the_trader_deferred_does_not_block_the_emergency_reduction(tmp_path, monkeypatch)
+        (_inventory, _owned, observations, _scoped, _entry, answer), _reduction = sized
+        deferred = [seen for seen in observations if seen.unsent_waiting_close]
+        assert deferred == [_observation(unsent_waiting_close=True)]
+        assert answer == EmergencySizing(140.0, None, False)
+
+    def test_the_broker_is_not_read_when_the_sizing_refuses(self, retry_owner, sized, monkeypatch):
+        ctx = retry_owner
+        remember(ctx)
+        ctx.sdk.accepted[0]['identityAmbiguous'] = True
+        ctx.executor._snapshot_cache = None
+        reads = []
+        position_snapshot = ctx.executor._position_snapshot
+        monkeypatch.setattr(ctx.executor, '_position_snapshot', lambda: reads.append(1) or position_snapshot())
+        ctx.executor._retry_emergency_exits()
+        assert [call[0] for call in sized] == ['inventory'] and reads == []
+
+
+def _objections(function, arguments, result):
+    deal.introspection.init_all(function)
+    messages = []
+    for contract in deal.introspection.get_contracts(function):
+        if isinstance(contract, deal.introspection.Ensure):
+            try:
+                contract.validate(**arguments, result=result)
+            except contract.exception_type as violation:
+                messages.append(violation.message)
+    return messages
+
+
+class TestTheContractOnTheSizing:
+    BOOK = (_observation(opening=True, terminal=True, fills=(60.0,), checkpoint=40.0, covered=True),
+            _observation(fills=(15.0,)))
+    ARGS = dict(owned_quantity=40.0, observations=BOOK, scoped=True, expected_entry=None)
+
+    def test_the_real_answer_satisfies_it(self):
+        assert emergency_inventory(**self.ARGS) == EmergencySizing(45.0, None, False)
+        assert _objections(emergency_inventory, self.ARGS, EmergencySizing(45.0, None, False)) == []
+        # the most the contract allows: published plus the opening fill seen since
+        assert _objections(emergency_inventory, self.ARGS, EmergencySizing(60.0, None, False)) == []
+
+    @pytest.mark.parametrize('wrong,objection', [
+        (EmergencySizing(60.5, None, False),
+         'the holding never owns more than was published plus the opening fills seen since'),
+        (EmergencySizing(1e9, None, False),
+         'the holding never owns more than was published plus the opening fills seen since'),
+        (EmergencySizing(45.0, 'unreadable emergency fill quantities', False),
+         'a refused or superseded request sizes nothing'),
+        (EmergencySizing(45.0, None, True), 'a refused or superseded request sizes nothing'),
+        (EmergencySizing(0.0, 'unreadable emergency fill quantities', True),
+         'a request is refused or superseded, never both'),
+    ])
+    def test_a_wrong_sizing_is_objected_to_by_name(self, wrong, objection):
+        assert objection in _objections(emergency_inventory, self.ARGS, wrong)
+
+    def test_sizing_past_an_unproven_reducing_order_is_objected_to(self):
+        book = self.BOOK + (_observation(ownership_proven=False, fills=(5.0,)),)
+        arguments = dict(self.ARGS, observations=book)
+        assert _objections(emergency_inventory, arguments, EmergencySizing(40.0, None, False)) == [
+            "nothing is sized while a reducing order's ownership is unproven"]
+        assert emergency_inventory(**arguments).refusal == 'reducing order ownership requires reconciliation'
+
+    def test_a_refusal_nobody_has_heard_of_is_objected_to(self):
+        assert _objections(emergency_inventory, self.ARGS, EmergencySizing(0.0, 'because', False)) != []
+
+    @pytest.mark.parametrize('owned,broker,wrong,objection', [
+        (140.0, 60.0, 140.0, 'the emergency reduction would OVERSELL the live broker position'),
+        (140.0, 60.0, 60.5, 'the emergency reduction would OVERSELL the live broker position'),
+        (140.0, float('nan'), 1.0, 'the emergency reduction would OVERSELL the live broker position'),
+        (40.0, 60.0, 60.0, 'the emergency reduction exceeds what the holding owns'),
+        (float('nan'), 60.0, 1.0, 'the emergency reduction exceeds what the holding owns'),
+        (140.0, 60.0, -1.0, 'an emergency reduction is never negative'),
+        # ...and the other direction: an exit that could be sized is not refused
+        (140.0, 60.0, 0.0, 'a readable holding against a readable position is reduced by the smaller of the two'),
+        (140.0, 60.0, 59.0, 'a readable holding against a readable position is reduced by the smaller of the two'),
+        (40.0, 60.0, 39.5, 'a readable holding against a readable position is reduced by the smaller of the two'),
+    ])
+    def test_a_wrong_reduction_is_objected_to_by_name(self, owned, broker, wrong, objection):
+        arguments = dict(owned_now=owned, broker_quantity=broker)
+        assert objection in _objections(emergency_reduction_quantity, arguments, wrong)
+        assert _objections(emergency_reduction_quantity, arguments, emergency_reduction_quantity(owned, broker)) == []
+
+    def test_it_runs_on_every_call(self, monkeypatch):
+        contracts = getattr(emergency_reduction_quantity, '__deal_contract')   # where deal keeps the contracts
+        monkeypatch.setattr(contracts, 'func', lambda owned_now, broker_quantity: owned_now)   # no clamp at all
+        assert emergency_reduction_quantity(40.0, 60.0) == 40.0
+        with pytest.raises(deal.PostContractError) as stopped:
+            emergency_reduction_quantity(140.0, 60.0)
+        assert stopped.value.message == 'the emergency reduction would OVERSELL the live broker position'
+
+    def test_a_cell_that_is_not_a_number_surfaces_as_the_conversion_error(self):
+        """Declared in the contract (deal.raises), so it is not rewrapped."""
+        with pytest.raises(TypeError):
+            emergency_inventory(40.0, (_observation(opening=True, terminal=True, fills=(None,)),), False, None)
+        with pytest.raises(ValueError):
+            emergency_inventory(40.0, (_observation(opening=True, terminal=True, fills=('forty',)),), False, None)
+
+    def test_the_clamp_contract_holds_on_generated_inputs(self):
+        deal.cases(emergency_reduction_quantity, count=300)()
+
+    @pytest.mark.parametrize('broker', [None, 'sixty', object(), [60.0]])
+    def test_a_broker_quantity_that_is_not_a_number_at_all_answers_nothing_without_raising(self, broker):
+        """The clamp's own rule (order_math.reducible_quantity), and a
+        postcondition must never be what raises. The executor cannot hand one
+        over - it builds the broker map with float() - a direct caller can."""
+        assert emergency_reduction_quantity(140.0, broker) == 0.0
+
+
+def test_a_contract_never_changes_what_a_call_does():
+    """A postcondition that raises where the body answers is a behaviour change
+    hiding in a decorator (one such clause was written and withdrawn on
+    2026-12-10: it read a broker quantity of None with math.isfinite).
+
+    For every contracted function of the two pure modules whose arguments are
+    not all numbers, over inputs of the wrong type as well as the right one:
+    the contracted function and its bare body give the same value, or raise
+    the same kind of exception."""
+    import itertools
+
+    from trader.trading import submission_outcome as outcome_module
+
+    def result_of(function, arguments):
+        try:
+            return 'value', repr(function(*arguments))
+        except deal.ContractError as violation:
+            return 'contract', type(violation).__name__
+        except Exception as raised:   # noqa: BLE001 - the kind of failure is the datum
+            return 'raised', type(raised).__name__
+
+    odd = [None, '', 'x', 0, 1, -1, 1.5, float('nan'), float('inf'), -float('inf'), True, False, (),
+           ('APPROVED',), [], object(), b'DEFERRED: x', 'DEFERRED: a UNKNOWN: b DEFERRED: c', 10 ** 400]
+    facts = [True, False, None]
+    cases = [
+        (outcome_module.deferral_text, itertools.product(odd)),
+        (outcome_module.approval_reached, itertools.product(odd)),
+        (outcome_module.predates_process, itertools.product(odd, odd)),
+        (emergency_reduction_quantity, itertools.product(odd, odd)),
+        (outcome_module.never_submitted_verdict, itertools.product(
+            facts, [(), ('APPROVED',), ('PENDING',), (None,), ('x', 'FAILED')], [True, False, None, 1],
+            [True, False, None, 'yes'], [None, 'x', True, False, 1.0, float('nan')], [True, False, None, 0])),
+        (outcome_module.submission_outcome, itertools.product(
+            ['OPEN', 'CLOSE', 'PROTECTIVE', 'X', None], *([facts] * 7))),
+    ]
+    for function, calls in cases:
+        bare = deal.introspection.unwrap(function)
+        assert bare is not function
+        count = 0
+        for arguments in calls:
+            assert result_of(function, arguments) == result_of(bare, arguments), (function.__name__, arguments)
+            count += 1
+        assert count >= 19
