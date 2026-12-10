@@ -304,6 +304,16 @@ only_mutate = [
     # no order and withdrawing nothing after a timeout all passed the suite,
     # because every test handed it an empty ib.trades().
     "trader/trading/execution_replay.py",
+    # WP-11 (2026-12-10): the executor's pure decisions, extracted from
+    # auto_executor.py so that they can carry contracts and be measured on
+    # their own. signal_decision: does this signal open, close or do nothing
+    # - an open implies every gate. submission_outcome: is a failed submission
+    # REJECTED (instrument free), UNKNOWN (reserved) or DEFERRED, and may an
+    # opening with no broker order be declared never sent. emergency_quantity:
+    # how much a journal-independent emergency reduction may sell.
+    "trader/trading/signal_decision.py",
+    "trader/trading/submission_outcome.py",
+    "trader/trading/emergency_quantity.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -591,4 +601,17 @@ pytest_add_cli_args_test_selection = [
     "tests/invariants/test_fill_accounting_machine.py",
     "tests/test_fill_row_dating.py",
     "tests/test_setup_subscriptions_wiring.py",
+    # WP-11 (2026-12-10): the spec and the worker-level tests of the executor's
+    # extracted decisions - the oracle for the three modules above and for the
+    # call sites, the env parses and the close backoff in auto_executor.py.
+    "tests/invariants/test_open_implies_every_gate.py",
+    "tests/invariants/test_submission_outcome.py",
+    "tests/invariants/test_emergency_quantity.py",
+    "tests/test_executor_opening_admission.py",
+    "tests/test_executor_env_switches.py",
+    "tests/test_executor_pending_proposal.py",
+    "tests/test_executor_close_backoff.py",
+    "tests/test_executor_send_instant.py",
+    "tests/test_executor_submission_filing.py",
+    "tests/test_executor_emergency_sizing.py",
 ]

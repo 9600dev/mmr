@@ -131,6 +131,19 @@ TARGETS = [
     "trader.trading.base_currency.to_base",
     "trader.data.proposal_expiry.proposal_ttl",
     "trader.data.proposal_expiry.is_expired",
+    # WP-11 (2026-12-10): the executor's pure decisions. submission_outcome,
+    # approval_reached and emergency_reduction_quantity are confirmed over all
+    # paths in seconds. The others take text, floats or unbounded tuples and
+    # spend their whole per-condition budget, so they are capped.
+    ("trader.trading.signal_decision.decide", 10),
+    "trader.trading.submission_outcome.submission_outcome",
+    ("trader.trading.submission_outcome.classify_submission", 10),
+    ("trader.trading.submission_outcome.deferral_text", 10),
+    "trader.trading.submission_outcome.approval_reached",
+    ("trader.trading.submission_outcome.predates_process", 10),
+    ("trader.trading.submission_outcome.never_submitted_verdict", 10),
+    ("trader.trading.emergency_quantity.emergency_inventory", 10),
+    "trader.trading.emergency_quantity.emergency_reduction_quantity",
 ]
 
 
