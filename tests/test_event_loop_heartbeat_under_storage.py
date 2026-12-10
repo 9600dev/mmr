@@ -15,14 +15,22 @@ answered only when the read returned.
 
 This is the one file of the package that runs in real time: a second process
 cannot be put on a virtual clock. The hold is 1.5 s and the bound half of it,
-so the two strict xfails fail by a wide margin today (the loop stands still for
+so the loop-gap xfails fail by a wide margin today (the loop stands still for
 the hold and then for the store's backoff: 1.9 to 2.2 s here) and a fix has a
 wide margin to pass in; the control - the same order with nobody holding the
 file - is held to the same bound.
+
+Two statements, and they do not flip together. That the LOOP keeps beating is
+BUG-68: a read in a worker thread is enough. That an EXIT queued behind the
+open is placed while the file is still held needs more - the open has to give
+up on its history, or let go of the order lock, before the holder does - and is
+the owner's decision 20. That test times nothing: the file is held until the
+exit has been answered (or, today, until a timer lets go of it).
 """
 import asyncio
 import subprocess
 import sys
+import threading
 
 import duckdb
 import pytest
@@ -68,23 +76,33 @@ HOLDERS = [
 
 
 class _Holder:
-    """Another process holding ``path``: for ``hold`` seconds, or until released."""
+    """Another process holding ``path``: for ``hold`` seconds, or until it is told to let go."""
 
     def __init__(self, path, how, hold=0.0):
         self.process = subprocess.Popen(
             [sys.executable, '-c', _HOLDER, path, how, str(hold)],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        self._telling = threading.Lock()
+        self._told = False
 
     def wait_until_held(self):
         assert self.process.stdout.readline().strip() == 'HELD'
 
+    def let_go(self):
+        """Tell the holder to release the file. From any thread, any number of times."""
+        with self._telling:
+            if self._told:
+                return
+            self._told = True
+            if self.process.poll() is None:
+                try:
+                    self.process.stdin.write('\n')
+                    self.process.stdin.flush()
+                except (BrokenPipeError, ValueError):
+                    pass
+
     def release(self):
-        if self.process.poll() is None:
-            try:
-                self.process.stdin.write('\n')
-                self.process.stdin.flush()
-            except (BrokenPipeError, ValueError):
-                pass
+        self.let_go()
         self.process.wait(timeout=20)
         self.process.stdin.close()
         self.process.stdout.close()
@@ -174,13 +192,32 @@ async def test_the_loop_keeps_beating_while_another_process_holds_the_file(tmp_p
         close_trader(trader)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason=_BUG_68 + '. An exit queued behind the open waits as long')
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'decision needed: 20 - an exit queued behind an opening order waits for that order\'s history read. Today '
+    'the read is the loop stall of BUG-68 (measured: a 1.0 s read -> the exit queued behind the open answered '
+    'at 1.03 s). Taking the read off the loop does not by itself change this while the order lock is held '
+    'across the read: measured with the gate evaluated in a worker thread, the loop keeps beating and these '
+    'two cases still fail. They pass once the open gives up on its history, or lets go of the order lock, '
+    f'while the file is still held - here inside {HOLD_S:g} s'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('how', HOLDERS)
 async def test_an_exit_is_placed_while_another_process_still_holds_the_file(tmp_path, how):
+    """The file is held until this test lets it go: as soon as the exit has
+    been answered, or - because today nothing on this loop runs until the read
+    returns - after ``HOLD_S`` at the latest, from a timer thread. So whether
+    the file was still held when the exit reached the broker does not depend
+    on how fast this machine is; only how long today's failure takes does.
+
+    The exit has a wait of its own on the same file: its submission audit is
+    delivered to the event store before it is sent, and gives up after
+    ``AUDIT_TIMEOUT_S`` (5 s, a bound of the census in
+    ``tests/test_placement_await_budget.py``) when the store cannot be
+    written. That wait is shortened here, so that what stands between the exit
+    and the broker is the open ahead of it and nothing else."""
     trader = storage_trader(tmp_path, BOOK)
-    holder = _Holder(trader.duckdb_path, how, hold=HOLD_S)
+    trader.executioner._audit_timeout = 0.25
+    holder = _Holder(trader.duckdb_path, how)
+    at_the_latest = threading.Timer(HOLD_S, holder.let_go)
     still_held_when_the_exit_reached_the_broker = []
     place = trader.client.subscribe_place_order.side_effect
 
@@ -192,13 +229,16 @@ async def test_an_exit_is_placed_while_another_process_still_holds_the_file(tmp_
     trader.client.subscribe_place_order.side_effect = watching
     try:
         await asyncio.to_thread(holder.wait_until_held)
+        at_the_latest.start()
         opening = asyncio.ensure_future(_open(trader))
         await asyncio.sleep(0)             # the open is first in the queue for the order lock
         cover = await trader.place_expressive_order(SHORT, 'BUY', 40, {'order_type': 'MARKET'})
+        holder.let_go()
         await opening
         assert cover.is_success(), cover.error
         assert still_held_when_the_exit_reached_the_broker == [True], (
             'the exit reached the broker only after the other process had let go of the database')
     finally:
+        at_the_latest.cancel()
         holder.release()
         close_trader(trader)
