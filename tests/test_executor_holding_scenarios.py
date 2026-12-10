@@ -30,7 +30,10 @@ BUG-16 (an external retirement cancels only the tracked stop: three routes to an
 order left working with no holding behind it, and two consequences - the next
 entry adopts it, another strategy's entry is sold by it; one route and one
 consequence were found by the lifecycle machine) and BUG-54 (a disaster stop
-that cannot be priced is silently absent).
+that cannot be priced is silently absent). A third strict xfail has no number
+yet: the lifecycle machine found, on unmodified code, an exit that was deferred
+while its own position report trailed and is then held for as long as another
+strategy keeps its stop on the instrument.
 """
 import collections
 import logging
@@ -615,6 +618,76 @@ def test_closing_one_holding_leaves_the_other_strategy_and_the_other_instrument_
     after = {(row['orderRef'], row['conId']): (broker.remainder(row), row['auxPrice'])
              for row in broker.working_stops()}
     assert after == {key: value for key, value in before.items() if key != (OWNER, ALPHA.conid)}
+    assert broker.violations == []
+
+
+@pytest.fixture
+def exit_deferred_while_its_position_report_trailed(harness):
+    """Two strategies hold one instrument. OTHER's entry has just filled; IB has reported the
+    execution and not yet the position it creates (0.38 s on 2026-12-09), so the account the
+    executor reads still shows OWNER's 7 shares - every one of them reserved by OWNER's own
+    stop. OTHER's SELL arrives inside that gap and is deferred, nothing sent: every share the
+    account is seen to hold is already spoken for."""
+    broker = harness.broker
+    _open_owned(harness, 7)
+    owners_stop, = broker.working_stops(OWNER, ALPHA.conid)
+    harness.clock.advance(20)
+    broker.report_lag = True
+    _open_owned(harness, 140, strategy=OTHER)
+    broker.report_lag = False
+    harness.clock.advance(5)
+    harness.sell(OTHER, ALPHA.conid)
+    waiting, = harness.intents(strategy=OTHER, conid=ALPHA.conid, kind='CLOSE', active=True)
+    assert waiting['status'] == 'WAITING', waiting
+    assert f"[{owners_stop['orderId']} (owner {OWNER})]" in waiting['payload']['deferred_reason']
+    assert broker.placed(owner=OTHER, action='SELL', kinds=('close',)) == [], 'premise: nothing was sent'
+    return owners_stop
+
+
+@pytest.mark.xfail(strict=True, reason="NEW (found by WP-12's lifecycle machine, no BUG number yet): an exit deferred "
+                                       "while its own position report trailed waits for as long as ANOTHER "
+                                       "strategy's stop on the instrument keeps working, although the account "
+                                       "now holds the shares")
+def test_an_exit_deferred_while_its_position_report_trailed_goes_out_once_it_has_arrived(
+        harness, exit_deferred_while_its_position_report_trailed):
+    """The report arrives a moment later: the account holds 147 and OWNER's stop reserves 7 of
+    them. Neither time (every deferral backoff, many times over) nor a fresh SELL is allowed to
+    leave the exit waiting for OWNER to give up a stop that has nothing to do with it."""
+    broker, owners_stop = harness.broker, exit_deferred_while_its_position_report_trailed
+    broker.deliver_position_reports()
+    assert broker.position(ALPHA.conid) == 147
+    for _ in range(6):
+        harness.clock.advance(301)
+        harness.manage()
+    harness.clock.advance(61)
+    harness.sell(OTHER, ALPHA.conid)
+    harness.manage()
+
+    assert harness.holding(OTHER, ALPHA.conid) is None, (
+        f"an exit was asked for and {OTHER} still holds 140: the close waits on order "
+        f"{owners_stop['orderId']}, the stop of {OWNER}'s own 7 shares")
+    assert broker.position(ALPHA.conid) == 7 and harness.holding(OWNER, ALPHA.conid)['quantity'] == 7
+    assert broker.working_stops(OWNER, ALPHA.conid) == [owners_stop]
+    assert broker.violations == []
+
+
+def test_a_deferred_exit_goes_out_once_the_order_it_was_deferred_behind_is_gone(
+        harness, exit_deferred_while_its_position_report_trailed):
+    """The control of the case above, true today and after its fix: the deferred request is
+    not lost. What releases it today is the order id it named ceasing to work (here the broker
+    ends OWNER's stop, and OWNER's holding is given a new one)."""
+    broker, owners_stop = harness.broker, exit_deferred_while_its_position_report_trailed
+    broker.deliver_position_reports()
+    broker.broker_cancels(owners_stop['orderId'])
+    for _ in range(3):
+        harness.clock.advance(301)
+        harness.manage()
+
+    sold, = broker.placed(owner=OTHER, action='SELL', kinds=('close',))
+    assert sold['totalQuantity'] == 140 and harness.holding(OTHER, ALPHA.conid) is None
+    assert broker.position(ALPHA.conid) == 7 and harness.holding(OWNER, ALPHA.conid)['quantity'] == 7
+    replacement, = broker.working_stops(OWNER, ALPHA.conid)
+    assert replacement['orderId'] != owners_stop['orderId'] and broker.remainder(replacement) == 7
     assert broker.violations == []
 
 
