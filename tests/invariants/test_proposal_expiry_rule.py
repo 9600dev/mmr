@@ -295,6 +295,10 @@ _MARGIN = dt.timedelta(minutes=5)       # the test's own run time must not sit o
        age_fraction=st.one_of(st.floats(min_value=0.0, max_value=0.9), st.floats(min_value=1.1, max_value=30.0)),
        via=st.sampled_from(['approve', 'listing', 'sweep']))
 @example(instrument=BHP, ttl_hours=24, age_fraction=35.0, via='approve')
+@example(instrument=BHP, ttl_hours=24, age_fraction=35.0, via='listing')
+@example(instrument=BHP, ttl_hours=24, age_fraction=35.0, via='sweep')
+@example(instrument=BHP, ttl_hours=24, age_fraction=0.5, via='listing')
+@example(instrument=BHP, ttl_hours=24, age_fraction=0.5, via='sweep')
 def test_no_proposal_older_than_its_ttl_is_ever_placed(instrument, ttl_hours, age_fraction, via):
     """For ALL (ttl, age): a PENDING proposal older than the TTL places no
     order and ends EXPIRED - whether approval meets it first, or a listing, or
@@ -309,10 +313,17 @@ def test_no_proposal_older_than_its_ttl_is_ever_placed(instrument, ttl_hours, ag
         sdk = make_sdk(path, rpc, proposal_ttl_hours=ttl_hours)
         proposal_id, _, _ = sdk.propose(instrument.symbol, 'BUY', quantity=3.0, **instrument.hints)
         backdate(sdk._proposal_store(), proposal_id, age, fields=('created_at',))
+        # A listing and the sweep retire a stale row THEMSELVES - it is not left
+        # on offer until someone tries to approve it - and a listing shows
+        # exactly the proposals that can still be approved.
         if via == 'listing':
-            sdk.proposals(status='PENDING')
+            listed = sdk.proposals(status='PENDING')
+            on_offer = set(listed['id']) if len(listed) else set()
+            assert (proposal_id in on_offer) is (not stale), 'a listing offered a proposal that cannot be approved'
         elif via == 'sweep':
             sdk.expire_stale_proposals()
+        if via != 'approve':
+            assert sdk._proposal_store().get(proposal_id).status == ('EXPIRED' if stale else 'PENDING'), via
 
         reply = sdk.approve(proposal_id)
 
