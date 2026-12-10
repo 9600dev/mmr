@@ -20,8 +20,11 @@ Three machines, one rule set apart:
 
   * ``ApprovalMachine`` - every rule a single well-behaved client can make,
     including lost replies, lost requests, a process killed mid-approval,
-    restarts, price moves, time passing and the trader's gates refusing. Its
-    invariants hold today.
+    restarts, price moves, time passing and the trader's gates refusing, for
+    proposals written by hand and by a strategy. Its invariants hold today.
+    Every run of it STARTS from one approval of each fate, resumed after the
+    price has moved (``_FromEveryFateOfAnApproval``): left to chance, about
+    half of the runs never met the event the machine exists for.
   * ``+ a resume while the catalogue is unreachable`` - false today (BUG-35).
   * ``+ a reject that lands while an approval is in flight`` - false today
     (BUG-36).
@@ -50,7 +53,7 @@ from uuid import uuid4
 import pytest
 from hypothesis import HealthCheck, Phase, settings, strategies as st
 from hypothesis.stateful import (
-    Bundle, RuleBasedStateMachine, initialize, invariant, rule, run_state_machine_as_test,
+    Bundle, RuleBasedStateMachine, initialize, invariant, multiple, rule, run_state_machine_as_test,
 )
 
 from approve_pipeline_fakes import (
@@ -67,6 +70,21 @@ TERMINAL_WITHOUT_AN_ORDER = ('FAILED', 'REJECTED', 'EXPIRED')
 
 class _Killed(BaseException):
     """The approving process dies: nothing after this point runs."""
+
+
+# What can become of the placement request of one approval.
+EVERY_FATE = (
+    'delivered',
+    'the reply is lost',                              # the trader placed; the client times out
+    'the request never arrives',                      # the client times out; the trader saw nothing
+    'the connection drops after the trader acted',
+    'the process is killed after the trader acted',
+    'the process is killed before the wire',          # claimed, payload not yet durable
+)
+# The strategies that write proposals beside the operator. A strategy's proposal
+# carries its name (the order's owner label) and the intent id the executor
+# journals the submission under; a manual one is `proposal` / `proposal:<id>`.
+STRATEGIES = ('orb_bhp', 'vwap_reclaim', 'rebalance:s2p')
 
 
 # --------------------------------------------------------------------------
@@ -90,10 +108,13 @@ class ApprovalMachine(RuleBasedStateMachine):
 
     def _connect(self):
         """A (re)started client process: nothing in memory survives."""
+        quote = Quote()
         if getattr(self, 'rpc', None) is not None:
             self.all_requests.extend(sent(self.rpc))
+            quote = self.rpc.quote                # the market does not reset when a client restarts
         DuckDBConnection._instances.pop(self._path, None)
         self.rpc = RecordingRpc(trader=self.trader)
+        self.rpc.quote = quote
         self.sdk = make_sdk(self._path, self.rpc, proposal_ttl_hours=TTL_HOURS)
 
     def teardown(self):
@@ -151,17 +172,21 @@ class ApprovalMachine(RuleBasedStateMachine):
 
     @rule(target=proposals, instrument=st.sampled_from(CATALOGUE), side=st.sampled_from(['BUY', 'SELL']),
           size=st.one_of(st.integers(1, 900).map(lambda q: ('quantity', float(q))),
-                         st.integers(150_000, 900_000).map(lambda a: ('amount', float(a)))))
-    def propose(self, instrument, side, size):
-        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, **dict([size]), **instrument.hints)
-        self.reviewed[proposal_id] = dict(instrument=instrument, side=side, size=size)
+                         st.integers(150_000, 900_000).map(lambda a: ('amount', float(a)))),
+          strategy=st.one_of(st.none(), st.sampled_from(STRATEGIES)))
+    def propose(self, instrument, side, size, strategy=None):
+        metadata = None
+        if strategy is not None:
+            metadata = {'strategy': strategy, 'client_intent_id': f'{strategy}:open:{len(self.reviewed) + 1}'}
+        proposal_id, _, _ = self.sdk.propose(instrument.symbol, side, metadata=metadata, **dict([size]),
+                                             **instrument.hints)
+        self.reviewed[proposal_id] = dict(
+            instrument=instrument, side=side, size=size, owner=strategy or 'proposal',
+            intent=metadata['client_intent_id'] if metadata else f'proposal:{proposal_id}')
         self.age[proposal_id] = 0.0
         return proposal_id
 
-    _DELIVERIES = st.sampled_from([
-        'delivered', 'delivered', 'the reply is lost', 'the request never arrives',
-        'the connection drops after the trader acted', 'the process is killed after the trader acted',
-        'the process is killed before the wire'])
+    _DELIVERIES = st.sampled_from(('delivered',) + EVERY_FATE)        # 'delivered' twice as likely
 
     @rule(proposal_id=proposals, delivery=_DELIVERIES)
     def approve(self, proposal_id, delivery):
@@ -229,10 +254,56 @@ class ApprovalMachine(RuleBasedStateMachine):
                 kind, value = reviewed['size']
                 if kind == 'quantity':
                     assert order['quantity'] == value, where
+                # The order is its writer's: a strategy's fills are attributed by
+                # this label, and reject looks for evidence under this intent id.
+                assert (order['owner'], order['intent_id']) == (reviewed['owner'], reviewed['intent']), where
             # Every request for one proposal is the SAME request (a retry never re-sizes).
             requests = self._requests_for(proposal_id)
-            assert len({(r['contract'].conId, r['action'], r['quantity'], r['client_intent_id'])
+            assert len({(r['contract'].conId, r['action'], r['quantity'], r['client_intent_id'], r['algo_name'])
                         for r in requests}) <= 1, f'{where}: retries differ: {requests}'
+
+
+class _FromEveryFateOfAnApproval(ApprovalMachine):
+    """The same rules; every run starts where the machine earns its keep.
+
+    Left to chance, a run of twenty examples often contained no ambiguous
+    approval followed by a resume: three wrong implementations of exactly that
+    path (a lost reply filed "never sent"; a retry that re-sizes; a payload
+    that is never made durable) each survived five to eight runs in ten. So
+    every example begins with one approval per fate of its placement request -
+    amounts, so that a re-sizing shows, half of them written by a strategy -
+    then the price moves, each one is resumed, and an operator tries to reject
+    each. The rules take over from there.
+    """
+
+    @initialize(target=ApprovalMachine.proposals)
+    def one_approval_of_every_fate_resumed_after_the_price_moved(self):
+        started = []
+        for index, fate in enumerate(EVERY_FATE):
+            proposal_id = self.propose(
+                CATALOGUE[index % len(CATALOGUE)], 'BUY' if index % 2 == 0 else 'SELL',
+                ('amount', 400_000.0 + 37_000.0 * index),
+                STRATEGIES[index // 2] if index % 2 else None)
+            self._attempt(proposal_id, fate, resume=False)
+            started.append(proposal_id)
+        self.the_price_moves(0.4)                 # every amount now buys 2.5 times as many
+        for proposal_id in started:
+            self._attempt(proposal_id, 'delivered', resume=True)
+        for proposal_id in started:
+            self.reject(proposal_id)
+        # What that leaves - stated, so that a change to the fakes cannot quietly
+        # empty the scenario. One order per proposal. The three approvals that
+        # never heard back from a trader that HAD placed are still claimed
+        # (their resume was answered UNKNOWN); the other three are EXECUTED.
+        # Four proposals were sent twice: first attempt and resume.
+        rows = {row.id: row for row in self.sdk._proposal_store().query(limit=10_000)}
+        fate_of = dict(zip(started, EVERY_FATE))
+        still_claimed = {fate_of[proposal_id] for proposal_id in started if rows[proposal_id].status == 'APPROVED'}
+        assert still_claimed == {'the reply is lost', 'the connection drops after the trader acted',
+                                 'the process is killed after the trader acted'}, still_claimed
+        assert [len(self.trader.orders_for(proposal_id)) for proposal_id in started] == [1] * len(EVERY_FATE)
+        assert [len(self._requests_for(proposal_id)) for proposal_id in started] == [1, 2, 2, 2, 2, 1]
+        return multiple(*started)
 
 
 class _WithAResumeWhileTheCatalogueIsDown(ApprovalMachine):
@@ -295,8 +366,9 @@ _KNOWN_TO_FAIL = dict(_MACHINE_SETTINGS, max_examples=25, derandomize=True, data
 def test_no_interleaving_of_one_client_records_never_sent_beside_an_order():
     """approve / lose the reply / lose the request / die / resume / reject /
     sweep / restart, in any order: at most one order per proposal, and no
-    proposal reads "never traded" beside it."""
-    run_state_machine_as_test(ApprovalMachine, settings=settings(max_examples=20, **_MACHINE_SETTINGS))
+    proposal reads "never traded" beside it. Every example starts from one
+    approval of each fate, resumed after the price has moved."""
+    run_state_machine_as_test(_FromEveryFateOfAnApproval, settings=settings(max_examples=10, **_MACHINE_SETTINGS))
 
 
 @pytest.mark.xfail(strict=True, reason=(
@@ -718,6 +790,51 @@ def test_reject_reads_the_journal_under_the_proposals_own_intent_id(tmp_duckdb_p
         assert sdk.reject(proposal_id) is True
     asked = [kwargs['intent_id'] for name, _args, kwargs in rpc.calls if name == 'execution_snapshot']
     assert asked == [f'proposal:{manual}', _INTENT]
+
+
+@pytest.mark.parametrize('metadata, owner, intent', [
+    (None, 'proposal', 'proposal:{id}'),
+    ({'strategy': 'orb_bhp', 'client_intent_id': _INTENT}, 'orb_bhp', _INTENT),
+    ({'strategy': 'llm'}, 'llm', 'proposal:{id}'),        # a named writer that journals nothing of its own
+], ids=['manual', 'a strategy with its own intent id', 'a named writer without one'])
+def test_the_order_carries_its_writers_name_and_intent_id(tmp_duckdb_path, metadata, owner, intent):
+    """The owner label is what attributes the fill (`mmr strategies pnl`); the
+    intent id is the key the trader journals the submission under - and the
+    key ``reject`` and the executor's reconciliation look it up by."""
+    sdk, rpc = _client(tmp_duckdb_path)
+    proposal_id, _, _ = sdk.propose('BHP', 'BUY', quantity=40.0, **BHP.hints, metadata=metadata)
+
+    assert sdk.approve(proposal_id).is_success()
+
+    (request,) = sent(rpc)
+    assert (request['algo_name'], request['client_intent_id']) == (owner, intent.format(id=proposal_id))
+    (order,) = rpc.trader.orders_for(proposal_id)
+    assert (order['owner'], order['intent_id']) == (owner, intent.format(id=proposal_id))
+
+
+def test_a_strategy_proposal_whose_reply_was_lost_cannot_be_rejected(tmp_duckdb_path):
+    """A strategy's proposal is journalled by the trader under the executor's
+    intent id, not under ``proposal:<id>``. After a lost reply its order is at
+    the broker under THAT id; ``reject`` asks for evidence under the same id,
+    finds the order and refuses. (Were approval to submit under any other id,
+    reject would look in the wrong place and file the proposal FAILED - "never
+    traded" - beside the live order.)"""
+    sdk, rpc = _client(tmp_duckdb_path)
+    proposal_id, _, _ = sdk.propose('BHP', 'BUY', quantity=40.0, **BHP.hints,
+                                    metadata={'strategy': 'orb_bhp', 'client_intent_id': _INTENT})
+    rpc.lose_replies.append(TimeoutError('no reply within the RPC timeout'))
+    assert 'UNKNOWN' in str(sdk.approve(proposal_id).error)
+    (order,) = rpc.trader.orders_for(proposal_id)
+    assert (order['owner'], order['intent_id']) == ('orb_bhp', _INTENT)
+    backdate(sdk._proposal_store(), proposal_id, STALE)
+
+    with pytest.raises(ValueError, match='broker evidence'):
+        sdk.reject(proposal_id, 'operator: looks stale')
+
+    row = sdk._proposal_store().get(proposal_id)
+    assert row.status == 'APPROVED' and not _never_traded(row), 'the claim stands: its order is at the broker'
+    assert [name for name, _args, kwargs in rpc.calls
+            if name == 'execution_snapshot' and kwargs['intent_id'] == _INTENT], 'evidence was asked for by that id'
 
 
 def test_reject_of_a_pending_row_needs_no_trader(tmp_duckdb_path):
