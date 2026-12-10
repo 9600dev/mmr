@@ -28,6 +28,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -48,6 +49,20 @@ def store(tmp_path):
     built = IntentStore(str(tmp_path / 'execution.duckdb'))
     yield built
     built.journal.close()
+
+
+@pytest.fixture
+def store_clock(monkeypatch):
+    """``store_clock(read)``: the intent store's clock is ``read`` for the rest of the test.
+
+    The STORE's clock and no other: the name ``time`` inside ``execution_intents`` is
+    replaced, as the state machine below does. The first version of these tests replaced the
+    standard library's ``time.time`` itself, which every thread of the process reads - any of
+    them would have drawn a value from a test's four-value clock (2026-12-11 review).
+    """
+    def install(read):
+        monkeypatch.setattr(execution_intents_module, 'time', SimpleNamespace(time=read))
+    return install
 
 
 def _stored(store, intent_id):
@@ -98,9 +113,9 @@ def test_every_reader_agrees_on_which_statuses_have_ended(store, status):
 # create: one outstanding intent of a kind per owned instrument.
 # ---------------------------------------------------------------------------
 
-def test_a_second_claim_returns_the_outstanding_intent_instead_of_another(store, monkeypatch):
+def test_a_second_claim_returns_the_outstanding_intent_instead_of_another(store, store_clock):
     clock = iter([1000.0, 1000.5, 2000.0, 2000.5])
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: next(clock))
+    store_clock(lambda: next(clock))
     first = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts=ENTRY_TEXT, quantity=140.0), status='WAITING')
     again = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts='2026-07-06T11:00:00+00:00', quantity=1.0))
     assert again == first and _count(store) == 1
@@ -143,11 +158,11 @@ def test_two_processes_share_the_one_claim(tmp_path):
 # update: merges into the committed row; some facts never change.
 # ---------------------------------------------------------------------------
 
-def test_a_stale_copy_cannot_erase_what_was_written_after_it_was_read(store, monkeypatch):
+def test_a_stale_copy_cannot_erase_what_was_written_after_it_was_read(store, store_clock):
     intent = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts=ENTRY_TEXT), status='WAITING')
     stale = copy.deepcopy(intent)
     store.update(intent, status='SUBMITTING', proposal_id=7)
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 5000.0)
+    store_clock(lambda: 5000.0)
     store.update(stale, order_ids=[71])
     committed = _stored(store, intent['intent_id'])
     assert committed['status'] == 'SUBMITTING', 'an update without a status keeps the committed one'
@@ -192,9 +207,9 @@ def test_an_origin_can_be_recorded_while_no_holding_is_bound_yet(store):
 # all / get / cached / has_pending_open.
 # ---------------------------------------------------------------------------
 
-def test_intents_are_listed_by_last_update_and_filtered_exactly(store, monkeypatch):
+def test_intents_are_listed_by_last_update_and_filtered_exactly(store, store_clock):
     clock = [100.0]
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: clock[0])
+    store_clock(lambda: clock[0])
     made = {}
     for name, (strategy, conid, kind, status) in dict(
             a=(OWNER, CONID, 'OPEN', 'FILLED'), b=(OWNER, CONID, 'CLOSE', 'WAITING'),
@@ -215,8 +230,8 @@ def test_intents_are_listed_by_last_update_and_filtered_exactly(store, monkeypat
     assert listed(strategy='nobody') == [] and listed(conid=0) == []
 
 
-def test_two_intents_updated_at_the_same_instant_are_listed_by_identity(store, monkeypatch):
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 100.0)
+def test_two_intents_updated_at_the_same_instant_are_listed_by_identity(store, store_clock):
+    store_clock(lambda: 100.0)
     ids = sorted(store.restore_exit(name, OWNER, CONID, dict(bar_ts=ENTRY_TEXT))['intent_id']
                  for name in ('emergency-b', 'emergency-c', 'emergency-a'))
     assert [row['intent_id'] for row in store.all()] == ids == ['emergency-a', 'emergency-b', 'emergency-c']
@@ -321,13 +336,13 @@ def test_an_exit_request_is_not_consumed_once_a_newer_request_has_been_retained(
 
 
 @pytest.mark.parametrize('scope', [None, SCOPE], ids=['timer', 'explicit'])
-def test_a_fulfilled_exit_request_is_consumed_and_the_broker_history_is_left_alone(store, monkeypatch, scope):
+def test_a_fulfilled_exit_request_is_consumed_and_the_broker_history_is_left_alone(store, store_clock, scope):
     intent = _terminal_close(store, explicit_exit_scope=copy.deepcopy(scope))
     request = dict(request_id='due-B', bar_ts='2026-07-06T11:00:00+00:00', reason='B is due',
                    entry_bar_ts=ENTRY_TEXT, policy_entry_bar_ts=None)
     store.retain_exit_successor(intent, request)
     worker_copy = copy.deepcopy(store.get(intent['intent_id']))
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 7000.0)
+    store_clock(lambda: 7000.0)
 
     assert store.finish_exit_request(worker_copy, 'due-B') is True
 
@@ -345,11 +360,11 @@ def test_a_fulfilled_exit_request_is_consumed_and_the_broker_history_is_left_alo
 # retain_exit_scope / retain_exit_successor.
 # ---------------------------------------------------------------------------
 
-def test_retained_authority_is_merged_into_the_committed_request_not_a_stale_copy(store, monkeypatch):
+def test_retained_authority_is_merged_into_the_committed_request_not_a_stale_copy(store, store_clock):
     intent = store.create(OWNER, CONID, 'CLOSE', dict(bar_ts=ENTRY_TEXT, exit_request_active=False), status='WAITING')
     stale = copy.deepcopy(intent)
     store.retain_exit_scope(intent, copy.deepcopy(SCOPE))
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 8000.0)
+    store_clock(lambda: 8000.0)
     store.retain_exit_scope(stale, copy.deepcopy(GROWN))
     committed = _stored(store, intent['intent_id'])
     assert committed['payload']['explicit_exit_scope'] == merge_exit_scopes(SCOPE, GROWN)
@@ -410,11 +425,11 @@ def test_a_timer_cannot_narrow_an_explicit_exit_request(store):
 # restore_exit: once.
 # ---------------------------------------------------------------------------
 
-def test_restoring_an_emergency_reduction_twice_leaves_what_was_learned_since(store, monkeypatch):
+def test_restoring_an_emergency_reduction_twice_leaves_what_was_learned_since(store, store_clock):
     """Every management pass that still sees the order at the broker restores it again. A
     restore that replaced the row would reset its status, forget the order ids found since
     and drop the exit request retained on it."""
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 100.0)
+    store_clock(lambda: 100.0)
     identity = 'emergency-18f0a-0123456789ab-epoch-' + EPOCH_A
     first = store.restore_exit(identity, OWNER, CONID, dict(bar_ts=ENTRY_TEXT, order_ids=[], emergency=True,
                                                             ownership_epoch=EPOCH_A))
@@ -477,8 +492,8 @@ def test_the_adoption_identity_of_a_physical_stop_is_stable():
 
 
 @pytest.mark.parametrize('unresolved, status', [(False, 'WORKING'), (True, 'UNKNOWN')])
-def test_an_adopted_stop_is_tracked_as_a_protective_intent(store, monkeypatch, unresolved, status):
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 300.0)
+def test_an_adopted_stop_is_tracked_as_a_protective_intent(store, store_clock, unresolved, status):
+    store_clock(lambda: 300.0)
     adopted = _adopt(store, attribution_unresolved=unresolved)
     assert adopted == dict(
         intent_id=IntentStore.protective_identity(OWNER, CONID, STOP, ENTRY_TEXT), strategy=OWNER, conid=CONID,
@@ -588,6 +603,30 @@ def test_a_later_ambiguous_sighting_does_not_unprove_a_bound_stop_but_does_hold_
     assert held['status'] == 'UNKNOWN' and held['payload']['attribution_unresolved'] is True
 
 
+def test_a_stop_that_is_bound_and_proven_keeps_its_holding_when_it_is_seen_again_for_another(store):
+    """The third state of the same rule. An UNPROVEN stop refuses proof that names another
+    holding (above); a stop whose holding was never recorded takes the one it is given
+    (above). A stop that is already BOUND and PROVEN - holding A, origin 10.0 - and is then
+    seen again by a caller that names holding B keeps A: its fills reduce the holding it was
+    proven for, and no later sighting moves them to another.
+
+    No caller in the executor names a different holding for a bound stop today, which is why
+    rebinding it passed every test of this package and the 96 pre-existing files that reach
+    the executor (2026-12-11 review). The store is the last place that can refuse it.
+    """
+    bound = _adopt(store)
+    assert (bound['status'], bound['payload']['ownership_epoch'], bound['payload']['ownership_started_at']) \
+        == ('WORKING', EPOCH_A, 10.0)
+    before = _stored(store, bound['intent_id'])
+
+    again = _adopt(store, existing=copy.deepcopy(bound), ownership_epoch=EPOCH_B, ownership_started_at=20.0)
+
+    assert again['payload']['ownership_epoch'] == EPOCH_A, 'the stop was re-attributed to holding B'
+    assert again['payload']['ownership_started_at'] == 10.0
+    assert (again['status'], again['payload']['attribution_unresolved']) == ('WORKING', False)
+    assert _facts(_stored(store, bound['intent_id'])) == _facts(before) and _count(store) == 1
+
+
 # ---------------------------------------------------------------------------
 # submitted_recently: the cooldown's durable half.
 # ---------------------------------------------------------------------------
@@ -604,8 +643,8 @@ def test_a_later_ambiguous_sighting_does_not_unprove_a_bound_stop_but_does_hold_
     ('OPEN', 'RESOLVED', dict(submitted_at=950.0, never_submitted=1), True),    # only a proven True counts
     ('CLOSE', 'WORKING', dict(submitted_at=950.0), False),           # a close holds no cooldown
 ])
-def test_which_submissions_still_hold_the_cooldown(store, monkeypatch, kind, status, payload, expected):
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: 1000.0)
+def test_which_submissions_still_hold_the_cooldown(store, store_clock, kind, status, payload, expected):
+    store_clock(lambda: 1000.0)
     store.create(OWNER, CONID, kind, dict(bar_ts=ENTRY_TEXT, **payload), status=status)
     store.create('vwap_bravo', CONID, 'OPEN', dict(bar_ts=ENTRY_TEXT, submitted_at=999.0), status='WORKING')
     store.create(OWNER, 2222, 'OPEN', dict(bar_ts=ENTRY_TEXT, submitted_at=999.0), status='WORKING')
@@ -613,11 +652,11 @@ def test_which_submissions_still_hold_the_cooldown(store, monkeypatch, kind, sta
     assert store.submitted_recently(OWNER, CONID, 0.0) is False
 
 
-def test_attempts_that_hold_no_cooldown_do_not_hide_a_real_one_listed_after_them(store, monkeypatch):
+def test_attempts_that_hold_no_cooldown_do_not_hide_a_real_one_listed_after_them(store, store_clock):
     """Every attempt is looked at: a refused one and a proven-unsent one, listed first, must
     not end the search before the submission that really reached the broker."""
     now = [0.0]
-    monkeypatch.setattr(execution_intents_module.time, 'time', lambda: now[0])
+    store_clock(lambda: now[0])
     for written_at, status, payload in [(901.0, 'REJECTED', dict(submitted_at=990.0)),
                                         (902.0, 'RESOLVED', dict(submitted_at=980.0, never_submitted=True)),
                                         (903.0, 'FILLED', dict(submitted_at=970.0))]:
