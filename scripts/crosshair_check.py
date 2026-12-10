@@ -144,6 +144,19 @@ TARGETS = [
     ("trader.trading.submission_outcome.never_submitted_verdict", 10),
     ("trader.trading.emergency_quantity.emergency_inventory", 10),
     "trader.trading.emergency_quantity.emergency_reduction_quantity",
+    # WP-13, strategy runtime hand-off. The numeric admission of a signal that
+    # crossed the callback-worker pipe, and the scalar decisions of the
+    # signal -> SignalWork mapping. The whole-payload codec functions and
+    # build_signal_work carry no contract and are NOT here on purpose: a
+    # symbolic checker cannot construct a payload that passes the shape check,
+    # nor a strategy context, and would report them clean without having
+    # examined them (see the two modules' docstrings).
+    "trader.trading.signal_codec.is_finite_number",
+    "trader.trading.signal_codec.first_non_finite",
+    "trader.strategy.signal_handoff.bar_interval_seconds",
+    "trader.strategy.signal_handoff.stated_number",
+    ("trader.strategy.signal_handoff.stated_count", 10),
+    ("trader.strategy.signal_handoff.declared_conids", 10),
 ]
 
 

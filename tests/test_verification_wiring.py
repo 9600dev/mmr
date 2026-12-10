@@ -99,6 +99,11 @@ _ORACLE_EXCLUSIONS = {
     # (Twenty-four since the second review of the package, which gave its books
     # positions that only the positions read lists; the reason stands.)
     'tests/invariants/test_command_to_order.py',
+    # WP-13: tick routing through StrategyRuntime.on_ticker_next / _reconcile_sync.
+    # strategy_runtime.py is outside only_mutate, so no mutant is constrained by
+    # it; in the oracle it would only add a real runtime, a temporary DuckDB and
+    # sixty Hypothesis examples to every stats pass.
+    'tests/invariants/test_tick_routing.py',
 }
 
 

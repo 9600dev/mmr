@@ -322,6 +322,14 @@ only_mutate = [
     # idempotence and two queue-ordering rules could be deleted unnoticed.
     "trader/strategy/execution_intents.py",
     "trader/strategy/execution_queue.py",
+    # WP-13, strategy runtime hand-off. signal_codec: what crosses the pipe
+    # between a strategy's child process and the parent - a NaN that gets
+    # through is sized at full confidence, an exit rule that is dropped leaves a
+    # position with no exit. signal_handoff: the one mapping from a Signal and
+    # its deployment to the SignalWork every executor gate believes; a field
+    # replaced by a constant disconnects a gate without any gate being wrong.
+    "trader/trading/signal_codec.py",
+    "trader/strategy/signal_handoff.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -638,4 +646,14 @@ pytest_add_cli_args_test_selection = [
     "tests/invariants/test_exit_scope_merge.py",
     "tests/test_executor_holding_scenarios.py",
     "tests/test_executor_close_identity.py",
+    # WP-13: what constrains signal_codec.py and signal_handoff.py. The two
+    # specs, and the worker-boundary file for the exact words of each refusal
+    # (the spec says only THAT a payload is refused, so a mutated message
+    # survives it). NOT tests/invariants/test_tick_routing.py (it exercises
+    # strategy_runtime.py, outside only_mutate - see _ORACLE_EXCLUSIONS) and NOT
+    # the tests/test_runtime_* files: test_runtime_executor_composition.py walks
+    # trader/ by AST, which does not survive mutmut's rewritten copy of the tree.
+    "tests/invariants/test_signal_codec.py",
+    "tests/invariants/test_signal_handoff_fields.py",
+    "tests/test_worker_signal_boundary.py",
 ]

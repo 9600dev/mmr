@@ -55,6 +55,10 @@ SCOPES: dict[str, dict[str, object]] = {
                  "trader/strategy/execution_queue.py",
                  "trader/strategy/live_bars.py",
                  "trader/strategy/parameters.py",
+                 # WP-13: the pure signal -> SignalWork mapping. New and
+                 # type-clean, so held at zero. (Its sibling extraction,
+                 # trader/trading/signal_codec.py, is under trader/trading/.)
+                 "trader/strategy/signal_handoff.py",
                  # The paper-sleeve order path (targets file -> plan -> PENDING
                  # proposals; fills journal + reconcile). It turns a weights file
                  # into propose->approve orders on a real IB account and was
