@@ -122,6 +122,7 @@ def test_a_generic_tick_request_closes_the_stream_it_had_to_open_and_no_other():
         return wire, stream_id, opened, shares
 
     wire, stream_id, opened, shares = run_virtual(main)
+    assert opened[0] == 'request', f'the stream was asked for as something IBKR bills per request: {opened}'
     assert opened[3] is False and opened[4] == '236'
     assert shares == 2_500_000.0
     assert wire.cancels() == [opened[1]], 'exactly the stream this request opened was closed'

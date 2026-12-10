@@ -86,10 +86,11 @@ OPENS = [
     ('direct', 'LIMIT', 'amount'),               # sized at the ask / bid
     ('expressive', 'MARKET', 'quantity'),        # valued at the ask / bid, then last, then close
     ('expressive', 'LIMIT-SHORT', 'quantity'),   # a sell limit that opens a short: max(limit, the live bid)
-    # A limit order by quantity carries its own price: it reads no quote for
-    # its size and, a BUY, none for the position cap. With the approver tier
-    # configured it is still VALUED on the quote - at max(limit, the live
-    # ask / bid) - and goes out without a key when that is under the threshold.
+    # A limit order by quantity carries its own price: its size is taken from
+    # no quote and, for a BUY, neither is its value for the position cap. With
+    # the approver tier configured it is still VALUED on the quote - at
+    # max(limit, the live ask / bid) - and goes out without a key when that
+    # is under the threshold.
     ('direct', 'LIMIT-KEYLESS', 'quantity'),
     ('expressive', 'LIMIT-KEYLESS', 'quantity'),
 ]
