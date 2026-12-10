@@ -735,6 +735,60 @@ def test_the_service_dying_at_any_call_of_a_close_never_sells_twice_and_loses_on
     assert seen['approval never left'] == (1 if when == 'before' else 0), seen
 
 
+def test_today_a_close_whose_approval_never_reached_the_trader_waits_for_an_operator(harness):
+    """PINS TODAY'S BEHAVIOUR - the same state as "the approval never left the process" above,
+    reached with nothing dying: the approve call gets no answer because the request never
+    arrived (the trader service restarting, an RPC lost before receipt).
+
+    The executor cannot tell that from a reply lost AFTER the order was placed, so it files
+    the close UNKNOWN and waits for the trader's proof that nothing was sent - and the
+    trader gives that proof only for an intent it has a record of (``retry_safe`` is false
+    when it has none; trading_runtime.execution_snapshot). So the proof never comes. The
+    stop was cancelled before the close was proposed and is not put back while a close is
+    unresolved: the holding sits with NO stop and NO exit, through every management pass and
+    every further SELL, until an operator resolves the intent. Then the request, which was
+    never withdrawn, goes out once. Whether "no record at the trader" should release it by
+    itself after a bounded wait is the owner's decision (2026-12 verification); what this
+    test is for is that neither a second close nor a silent release appears unnoticed.
+    """
+    broker = harness.broker
+    broker.hold_manual(ALPHA.conid, 100)
+    _open_owned(harness)
+    harness.clock.advance(60)
+    broker.faults['approve'] = 'vanish'
+    harness.sell(OWNER, ALPHA.conid)
+
+    stuck, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+    assert stuck['status'] == 'UNKNOWN' and stuck['payload']['proposal_id'] and not stuck['payload'].get('order_ids')
+    assert stuck['intent_id'] not in broker.claims, 'premise: the trader has no record of the request'
+    assert broker.working_stops(OWNER, ALPHA.conid) == [], 'premise: the stop went before the close was proposed'
+
+    for _ in range(6):
+        harness.clock.advance(301)
+        harness.manage()
+    harness.clock.advance(61)
+    harness.sell(OWNER, ALPHA.conid)            # the strategy asks again
+    harness.manage()
+
+    waiting, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='CLOSE')
+    assert (waiting['intent_id'], waiting['status']) == (stuck['intent_id'], 'UNKNOWN')
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == []
+    assert broker.approve_calls == [(100, False), (101, False)], 'nothing was sent a second time'
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 240
+    assert _own_sells(harness) == [], 'and no stop is put back meanwhile'
+    assert harness.executor.status_metrics()['unprotected_positions'] == 1
+
+    # What releases it today: `mmr strategies resolve-intent` (refused while IB shows an order for it).
+    harness.executor.resolve_execution_intent(stuck['intent_id'], 'checked at IB: no order carries this intent')
+    harness.drain()
+
+    sold, = broker.placed(owner=OWNER, action='SELL', kinds=('close',))
+    assert sold['totalQuantity'] == 140 and sold['status'] == 'Filled'
+    assert harness.holding(OWNER, ALPHA.conid) is None and _statuses(harness) == ['CLOSED']
+    assert broker.position(ALPHA.conid) == 100, 'the manual shares are not the strategy\'s to sell'
+    assert broker.violations == []
+
+
 # ---------------------------------------------------------------------------
 # Two strategies, two instruments: one holding's exit touches nothing else.
 # ---------------------------------------------------------------------------
