@@ -1029,6 +1029,43 @@ def test_a_deferred_exit_goes_out_once_the_order_it_was_deferred_behind_is_gone(
 
 
 # ---------------------------------------------------------------------------
+# The stop follows the account, not the attribution.
+# ---------------------------------------------------------------------------
+
+def test_a_stop_never_covers_more_than_the_account_holds_when_the_executor_attributes_more(harness):
+    """Part of a position is sold outside. Nothing tells the executor whose shares went, so it
+    goes on attributing all 140 (documented: external trading can require ownership
+    reconciliation). What it may not do is ask for a SELL the account does not hold: the stop
+    is cut to what is left, and cut again when the stop itself has sold some of that.
+
+    The lifecycle machine's long run reported exactly this state as an oversell (a stop for
+    53 on an account holding 7) - wrongly: its model was still showing the executor a
+    position report from before the stop had fired. The model was corrected; this is the
+    executor's side of it, which was right."""
+    broker = harness.broker
+    _open_owned(harness)
+    first, = broker.working_stops(OWNER, ALPHA.conid)
+    assert broker.remainder(first) == 140
+
+    harness.clock.advance(3600)
+    broker.external_sell(ALPHA.conid, 100)      # the operator sells 100 of them in TWS
+    harness.manage()
+
+    second, = broker.working_stops(OWNER, ALPHA.conid)
+    assert broker.remainder(second) == 40 and first['status'] == 'Cancelled'
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140, 'premise: the attribution is unchanged'
+
+    broker.fill(second['orderId'], 25)          # the stop triggers and 25 of the 40 trade
+    assert broker.position(ALPHA.conid) == 15
+    harness.manage()
+
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 115
+    assert sum(broker.remainder(stop) for stop in broker.working_stops(OWNER, ALPHA.conid)) == 15
+    assert broker.placed(owner=OWNER, action='SELL', kinds=('close', 'emergency')) == []
+    assert broker.violations == []
+
+
+# ---------------------------------------------------------------------------
 # BUG-54: a disaster stop that cannot be priced.
 # ---------------------------------------------------------------------------
 
