@@ -1,0 +1,534 @@
+"""What must be true before the executor proposes an opening order - at the worker.
+
+``decide_signal`` is pure and well tested. What stood between it and the money
+was not: the worker hands it its OWN mode and arming state, the deployment
+authority is a second rule written twice, and the confidence handed to the
+sizer is clamped on the way. Each of those can be wrong with the decision
+itself correct, and until this file a test would not have noticed:
+
+* ``live_armed=True`` (or ``paper_trading=True``) passed to the decision in
+  place of the worker's real state - every existing worker test ran on paper or
+  armed, so the permissive constant and the real value agreed;
+* "no authority check installed" read as "authorised";
+* the lower bound of the confidence clamp.
+
+Every scenario drives ``AutoExecutor._process_signal`` against the repository's
+snapshot-bearing fake SDK with a real state store and intent journal. The
+fixtures are deliberately not the usual ones: a live executor, an unarmed one, a
+``paper_only`` strategy, a deployment generation with and without a check.
+
+Recorded here, not decided here (the owner's, register decision 9): a BUY that
+carries NO deployment generation skips an installed authority check entirely.
+That is today's behaviour and it is pinned as such, by name, at the end of the
+authority section.
+
+BUG-21 (strict xfail): a NaN probability reaches the sizer as confidence 1.0.
+"""
+import math
+
+import pandas as pd
+import pytest
+from hypothesis import assume, example, given, settings, strategies as st
+
+from test_intent_support import CONID, OWNER, SnapshotSDK, TS, make_work
+from trader.objects import Action
+from trader.strategy.auto_executor import AutoExecutor, SignalWork, decide_signal
+
+GENERATION = 'generation-7'
+
+
+def _decisions(executor):
+    return executor.state.db.execute(
+        'SELECT action, decision, reason FROM auto_exec_bar_log WHERE strategy=? ORDER BY created',
+        [OWNER], fetch='all')
+
+
+def _executor(tmp_path, monkeypatch, *, paper_trading=True, armed=False, authority_check=None):
+    monkeypatch.delenv('MMR_AUTO_EXECUTE_DISABLED', raising=False)
+    monkeypatch.delenv('MMR_STALE_BAR_MULTIPLE', raising=False)
+    monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '0')
+    if armed:
+        monkeypatch.setenv('MMR_AUTO_EXECUTE_LIVE', '1')
+    else:
+        monkeypatch.delenv('MMR_AUTO_EXECUTE_LIVE', raising=False)
+    monkeypatch.setattr(AutoExecutor, '_now_utc',
+                        lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+    sdk = SnapshotSDK()
+    executor = AutoExecutor(str(tmp_path / 'admission.duckdb'), paper_trading=paper_trading,
+                            cooldown_seconds=0, sdk_factory=lambda: sdk, authority_check=authority_check)
+    return executor, sdk
+
+
+# ---------------------------------------------------------------------------
+# The worker's own mode and arming state reach the decision
+# ---------------------------------------------------------------------------
+
+# (paper_trading, armed, paper_only) -> does a fresh BUY open, and if not, the words its skip row carries
+MODES = [
+    (True, False, False, True, None),
+    (True, True, False, True, None),
+    (True, False, True, True, None),
+    (True, True, True, True, None),
+    (False, True, False, True, None),
+    (False, False, False, False, 'MMR_AUTO_EXECUTE_LIVE'),
+    (False, True, True, False, 'paper_only strategy in live trading mode'),
+    (False, False, True, False, 'paper_only strategy in live trading mode'),
+]
+
+
+@pytest.mark.parametrize('paper_trading,armed,paper_only,opens,why', MODES,
+                         ids=[f"{'paper' if p else 'live'}-{'armed' if a else 'unarmed'}"
+                              f"{'-paper_only' if o else ''}" for p, a, o, _opens, _why in MODES])
+def test_a_buy_opens_only_in_the_mode_the_executor_is_really_in(
+        tmp_path, monkeypatch, paper_trading, armed, paper_only, opens, why):
+    executor, sdk = _executor(tmp_path, monkeypatch, paper_trading=paper_trading, armed=armed)
+
+    executor._process_signal(make_work(quantity=140, paper_only=paper_only))
+
+    if opens:
+        assert [call['action'] for call in sdk.propose_calls] == ['BUY'] and sdk.approve_calls == [100]
+        assert executor.state.open_position(OWNER, CONID)['quantity'] == 140 and sdk.broker[CONID] == 140
+        return
+    # Refused BEFORE anything exists: no proposal, no intent, nothing at the broker.
+    assert sdk.propose_calls == [] and sdk.approve_calls == [] and sdk.broker == {}
+    assert executor.intents.all(strategy=OWNER, conid=CONID) == []
+    assert executor.state.open_position(OWNER, CONID) is None
+    (action, decision, reason), = _decisions(executor)
+    assert (action, decision) == ('BUY', 'skip') and why in reason
+
+
+def test_disarming_a_live_executor_stops_opens_and_not_the_close_of_what_it_holds(tmp_path, monkeypatch):
+    executor, sdk = _executor(tmp_path, monkeypatch, paper_trading=False, armed=True)
+    executor._process_signal(make_work(quantity=140))
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140
+
+    monkeypatch.delenv('MMR_AUTO_EXECUTE_LIVE')
+    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1)))
+
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0
+    # ...and the same executor, still disarmed, will not open again.
+    executor._process_signal(make_work(quantity=140, bar_ts=TS + pd.Timedelta(minutes=2)))
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+    assert 'MMR_AUTO_EXECUTE_LIVE' in _decisions(executor)[-1][2]
+
+
+# ---------------------------------------------------------------------------
+# The same gates must not strand a holding (BUG-39)
+# ---------------------------------------------------------------------------
+
+def _holding_then_sell(tmp_path, monkeypatch, state):
+    """A strategy's own SELL for the 140 shares the executor holds for it,
+    arriving while the strategy is not RUNNING (waiting for history, or just
+    disabled) or is `paper_only` on a service that has since gone live."""
+    live = state == 'paper-only-on-live'
+    executor, sdk = _executor(tmp_path, monkeypatch, paper_trading=True, armed=live)
+    executor._process_signal(make_work(quantity=140, paper_only=live))
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140
+    if live:
+        executor.paper_trading = False
+    executor._process_signal(make_work(action=Action.SELL, bar_ts=TS + pd.Timedelta(minutes=1),
+                                       state_running=state != 'not-running',
+                                       paper_only=live))
+    return executor, sdk
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-39: a strategy\'s own SELL for a held position is skipped when the '
+                                       'strategy is not RUNNING (or is paper_only on a live service)')
+@pytest.mark.parametrize('state', ['not-running', 'paper-only-on-live'])
+def test_a_strategys_own_sell_closes_its_holding_whatever_the_strategys_state(tmp_path, monkeypatch, state):
+    executor, sdk = _holding_then_sell(tmp_path, monkeypatch, state)
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL'], _decisions(executor)[-1]
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0
+
+
+def test_TODAY_the_same_sell_is_acted_on_while_the_entry_order_is_still_working(tmp_path, monkeypatch):
+    """PINNED AS FOUND (register G57 / owner decision 8). With the entry order
+    still working the SELL goes straight to the close path and never meets the
+    RUNNING gate: 40 of 140 had filled, the remainder is cancelled and the 40
+    are sold. The moment the entry completes, the same signal from the same
+    strategy is skipped (the xfail above). One of the two is wrong."""
+    executor, sdk = _executor(tmp_path, monkeypatch)
+    sdk.fill_next = 40.0
+    executor._process_signal(make_work(quantity=140))
+    sdk.fill_next = None
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 40
+    assert executor.intents.all(kind='OPEN', active=True) != []
+
+    executor._process_signal(make_work(action=Action.SELL, state_running=False,
+                                       bar_ts=TS + pd.Timedelta(minutes=1)))
+
+    assert [call['action'] for call in sdk.propose_calls] == ['BUY', 'SELL']
+    assert sdk.propose_calls[-1]['quantity'] == 40 and sdk.cancel_calls == [1000]
+    assert executor.state.open_position(OWNER, CONID) is None and sdk.broker[CONID] == 0
+
+
+# ---------------------------------------------------------------------------
+# Deployment authority
+# ---------------------------------------------------------------------------
+
+def _recording(answers):
+    """An authority check that records each read and answers from ``answers``."""
+    reads = []
+    replies = iter(answers)
+
+    def check(strategy, generation):
+        reads.append((strategy, generation))
+        return next(replies)
+
+    return check, reads
+
+
+def test_a_generation_the_runtime_confirms_opens_and_is_asked_twice(tmp_path, monkeypatch):
+    """Once when the opening is decided, once more just before it is approved."""
+    check, reads = _recording([True, True])
+    executor, sdk = _executor(tmp_path, monkeypatch, authority_check=check)
+
+    executor._process_signal(make_work(quantity=140, deployment_generation=GENERATION))
+
+    assert reads == [(OWNER, GENERATION)] * 2
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140
+    opening, = executor.intents.all(kind='OPEN')
+    assert opening['payload']['deployment_generation'] == GENERATION
+
+
+def test_a_generation_the_runtime_no_longer_holds_is_refused_before_any_proposal(tmp_path, monkeypatch):
+    check, reads = _recording([False])
+    executor, sdk = _executor(tmp_path, monkeypatch, authority_check=check)
+
+    executor._process_signal(make_work(quantity=140, deployment_generation=GENERATION))
+
+    assert reads == [(OWNER, GENERATION)]
+    assert sdk.propose_calls == [] and executor.intents.all(strategy=OWNER, conid=CONID) == []
+    assert _decisions(executor) == [('BUY', 'refused', 'deployment authority revoked')]
+
+
+def test_a_generation_with_no_check_installed_is_refused_not_waved_through(tmp_path, monkeypatch):
+    """A missing check is never permission. An executor built without one (a
+    test double, a future caller) refuses every BUY that claims a generation."""
+    executor, sdk = _executor(tmp_path, monkeypatch, authority_check=None)
+
+    executor._process_signal(make_work(quantity=140, deployment_generation=GENERATION))
+
+    assert sdk.propose_calls == [] and sdk.approve_calls == [] and sdk.broker == {}
+    assert executor.intents.all(strategy=OWNER, conid=CONID) == []
+    assert _decisions(executor) == [('BUY', 'refused', 'deployment authority revoked')]
+
+
+@pytest.mark.parametrize('removed', ['answers False', 'uninstalled'])
+def test_authority_lost_while_the_proposal_was_being_created_stops_the_approval(tmp_path, monkeypatch, removed):
+    """Checked again after ``propose`` returns: a strategy disabled, redeployed
+    or failed in between must not have its opening approved. And again a check
+    that is no longer THERE is a refusal, not a pass."""
+    check, reads = _recording([True, False])
+    executor, sdk = _executor(tmp_path, monkeypatch, authority_check=check)
+    original = sdk.propose
+
+    def propose(**kwargs):
+        if removed == 'uninstalled':
+            executor.authority_check = None
+        return original(**kwargs)
+
+    monkeypatch.setattr(sdk, 'propose', propose)
+
+    executor._process_signal(make_work(quantity=140, deployment_generation=GENERATION))
+
+    assert len(sdk.propose_calls) == 1 and sdk.approve_calls == [] and sdk.broker == {}
+    opening, = executor.intents.all(kind='OPEN')
+    assert opening['status'] == 'REJECTED'
+    assert opening['payload']['error'] == 'opening authority revoked before approval'
+    assert len(reads) == (2 if removed == 'answers False' else 1)
+    assert executor.state.open_position(OWNER, CONID) is None
+
+
+def test_a_buy_without_a_generation_and_without_a_check_opens(tmp_path, monkeypatch):
+    """The path every direct caller and most of the suite uses."""
+    executor, sdk = _executor(tmp_path, monkeypatch, authority_check=None)
+    executor._process_signal(make_work(quantity=140))
+    assert executor.state.open_position(OWNER, CONID)['quantity'] == 140
+
+
+def test_TODAY_a_buy_without_a_generation_skips_an_installed_check(tmp_path, monkeypatch):
+    """PINNED AS FOUND, not endorsed (register G29 / owner decision 9).
+
+    ``SignalWork.deployment_generation`` defaults to '' and an empty generation
+    switches the authority rule off at both places it is written - even for an
+    executor whose check would refuse. Production always supplies a generation
+    (``StrategyRuntime`` grants one at load), so this is the shape of the
+    ``bar_size_seconds=0`` defect rather than a live one: a safety input whose
+    default disables its own check. Whether to refuse instead is the owner's
+    decision; when it is taken this test changes with it, on purpose."""
+    check, reads = _recording([])
+    executor, sdk = _executor(tmp_path, monkeypatch, authority_check=check)
+
+    executor._process_signal(make_work(quantity=140, deployment_generation=''))
+
+    assert reads == [], 'the installed check was never consulted'
+    assert sdk.approve_calls == [100] and executor.state.open_position(OWNER, CONID)['quantity'] == 140
+
+
+# ---------------------------------------------------------------------------
+# The confidence handed to the sizer
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('probability,confidence', [
+    (0.25, 0.25), (0.0, 0.0), (1.0, 1.0),
+    (1.5, 1.0), (float('inf'), 1.0),            # never above certainty
+    (-0.5, 0.0), (-1e-9, 0.0), (float('-inf'), 0.0),   # never below nothing
+])
+def test_the_signals_probability_is_clamped_to_a_confidence(tmp_path, monkeypatch, probability, confidence):
+    executor, sdk = _executor(tmp_path, monkeypatch)
+
+    executor._process_signal(make_work(probability=probability))
+
+    call, = sdk.propose_calls
+    assert call['confidence'] == confidence and call['quantity'] is None and call['amount'] is None
+    opening, = executor.intents.all(kind='OPEN')
+    assert opening['payload']['probability'] == confidence
+
+
+def _sized_amount(tmp_path, monkeypatch, name, probability):
+    """The amount the REAL proposer and position sizer give an auto-sized BUY,
+    or None when the executor proposed nothing."""
+    from test_auto_executor import _native_open_proposal_boundary
+    directory = tmp_path / name
+    directory.mkdir()
+    executor, _sdk, store, _reads = _native_open_proposal_boundary(directory, monkeypatch)
+    try:
+        monkeypatch.setattr(AutoExecutor, '_now_utc',
+                            lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=10)).to_pydatetime())
+        executor._process_signal(make_work(quantity=0, probability=probability, deployment_generation=GENERATION))
+        openings = executor.intents.all(kind='OPEN')
+        if not openings or openings[0]['payload'].get('proposal_id') is None:
+            return None
+        return store.get(openings[0]['payload']['proposal_id']).amount
+    finally:
+        executor.intents.journal.close()
+
+
+def test_the_real_sizer_scales_the_amount_with_the_confidence(tmp_path, monkeypatch):
+    """The control for the xfail below: base 1000, scaled by confidence."""
+    amounts = {p: _sized_amount(tmp_path, monkeypatch, f'p{index}', p)
+               for index, p in enumerate((0.25, 0.5, 1.0, 1.5, -0.5))}
+    assert amounts[0.25] == 250 and amounts[0.5] == 500 and amounts[1.0] == 1000
+    assert amounts[1.5] == 1000, 'clamped above'
+    assert amounts[-0.5] is not None and amounts[-0.5] < amounts[0.25], 'clamped below, not sized by magnitude'
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-21: a NaN signal probability is clamped to 1.0 by '
+                                       'max(0.0, min(1.0, nan)) and sized at full confidence')
+def test_an_unreadable_probability_is_never_sized_above_no_confidence(tmp_path, monkeypatch):
+    """The sizer itself sizes a NaN confidence as 0 (2026-11-14); the executor's
+    clamp runs first and hands it a clean 1.0. Any fix satisfies this: refuse
+    the opening, pass 0.0, or pass the NaN through to the sizer's own guard."""
+    unreadable = _sized_amount(tmp_path, monkeypatch, 'nan', float('nan'))
+    none = _sized_amount(tmp_path, monkeypatch, 'zero', 0.0)
+    full = _sized_amount(tmp_path, monkeypatch, 'full', 1.0)
+    assert full == 1000
+    assert unreadable is None or unreadable <= none, f'NaN sized at {unreadable}, confidence 0 at {none}'
+
+
+# ---------------------------------------------------------------------------
+# The decision is exactly its gates (the mutation oracle for decide_signal)
+# ---------------------------------------------------------------------------
+
+_BAR = TS.to_pydatetime()
+_ANY_FLOAT = st.floats(allow_nan=True, allow_infinity=True)
+
+# Inputs for which every gate holds: a fresh BUY from a running, armed strategy.
+_OPENING = dict(
+    action=st.just(Action.BUY), auto_execute=st.just(True), state_running=st.just(True),
+    paper_only=st.booleans(), paper_trading=st.just(True), live_armed=st.booleans(),
+    kill_switch=st.just(False), already_executed_bar=st.just(False), cooldown_active=st.just(False),
+    held_qty=st.floats(min_value=-1e6, max_value=0.0), held_lots=st.integers(0, 10),
+    pyramid_max_adds=st.integers(0, 5), quantity=st.floats(min_value=-10, max_value=1e6),
+    bar_size_seconds=st.floats(min_value=1.0, max_value=86400.0),
+    stale_bar_multiple=st.floats(min_value=1.0, max_value=10.0),
+    bar_age_seconds=st.floats(min_value=-1e6, max_value=1.0),
+)
+# The whole cube, readable holdings only (a NaN attributed quantity is its own finding).
+_ANYTHING = dict(
+    action=st.sampled_from([Action.BUY, Action.BUY, Action.SELL, Action.NEUTRAL]),
+    auto_execute=st.booleans(), state_running=st.booleans(), paper_only=st.booleans(),
+    paper_trading=st.booleans(), live_armed=st.booleans(), kill_switch=st.booleans(),
+    already_executed_bar=st.booleans(), cooldown_active=st.booleans(),
+    held_qty=st.floats(allow_nan=False), held_lots=st.integers(-2, 12),
+    pyramid_max_adds=st.integers(-2, 6), quantity=_ANY_FLOAT, bar_size_seconds=_ANY_FLOAT,
+    stale_bar_multiple=_ANY_FLOAT, bar_age_seconds=st.one_of(st.none(), _ANY_FLOAT),
+)
+
+
+@st.composite
+def _inputs(draw):
+    """Mostly an opening with a few inputs replaced by anything at all, so that
+    every gate is the ONLY reason for a refusal in a good share of the cases."""
+    values = {name: draw(strategy) for name, strategy in _OPENING.items()}
+    changed = draw(st.lists(st.sampled_from(sorted(_ANYTHING)), max_size=4, unique=True))
+    for name in changed:
+        values[name] = draw(_ANYTHING[name])
+    return values
+
+
+def _decide(values):
+    work = SignalWork(strategy_name='s', conid=7, action=values['action'], bar_ts=_BAR,
+                      bar_size_seconds=values['bar_size_seconds'], quantity=values['quantity'],
+                      auto_execute=values['auto_execute'], paper_only=values['paper_only'],
+                      state_running=values['state_running'], pyramid_max_adds=values['pyramid_max_adds'])
+    return decide_signal(
+        work, kill_switch=values['kill_switch'], paper_trading=values['paper_trading'],
+        held_qty=values['held_qty'], already_executed_bar=values['already_executed_bar'],
+        cooldown_active=values['cooldown_active'], bar_age_seconds=values['bar_age_seconds'],
+        stale_bar_multiple=values['stale_bar_multiple'], live_armed=values['live_armed'],
+        held_lots=values['held_lots'])
+
+
+def _every_gate_holds(v):
+    """Written out independently of the implementation, one line per gate."""
+    if v['action'] != Action.BUY or v['kill_switch']:
+        return False
+    if not v['auto_execute'] or not v['state_running']:
+        return False
+    if v['paper_only'] and not v['paper_trading']:
+        return False
+    if not v['paper_trading'] and not v['live_armed']:
+        return False
+    if v['already_executed_bar'] or v['cooldown_active']:
+        return False
+    if v['held_qty'] > 0 and (v['pyramid_max_adds'] <= 0 or v['held_lots'] > v['pyramid_max_adds']):
+        return False
+    age, interval, multiple = v['bar_age_seconds'], v['bar_size_seconds'], v['stale_bar_multiple']
+    if age is None or not math.isfinite(age):
+        return False
+    if not (math.isfinite(interval) and interval > 0 and math.isfinite(multiple) and multiple > 0):
+        return False
+    return math.isfinite(multiple * interval) and age <= multiple * interval
+
+
+_ALL_PASS = dict(action=Action.BUY, auto_execute=True, state_running=True, paper_only=False,
+                 paper_trading=True, live_armed=False, kill_switch=False, already_executed_bar=False,
+                 cooldown_active=False, held_qty=0.0, held_lots=0, pyramid_max_adds=0, quantity=0.0,
+                 bar_size_seconds=60.0, stale_bar_multiple=3.0, bar_age_seconds=10.0)
+
+
+class TestTheDecisionIsExactlyItsGates:
+    @settings(max_examples=1500, deadline=None)
+    @given(values=_inputs())
+    @example(values=_ALL_PASS)
+    @example(values=dict(_ALL_PASS, bar_age_seconds=180.0))                      # the boundary itself opens
+    @example(values=dict(_ALL_PASS, held_qty=0.5, pyramid_max_adds=1, held_lots=1))  # the last allowed add
+    @example(values=dict(_ALL_PASS, paper_trading=False, live_armed=True))
+    def test_a_buy_opens_exactly_when_every_gate_holds(self, values):
+        directive = _decide(values)
+        assert (directive.kind == 'open') == _every_gate_holds(values), (values, directive)
+
+    @settings(max_examples=300, deadline=None)
+    @given(values=_inputs())
+    def test_an_opening_carries_the_signals_own_size_or_none(self, values):
+        directive = _decide(values)
+        assume(directive.kind == 'open')
+        if values['quantity'] > 0:
+            assert directive.quantity == values['quantity']
+        else:
+            assert directive.quantity is None, 'zero, negative and unreadable sizes are left to the sizer'
+
+    @pytest.mark.parametrize('change,reason', [
+        (dict(kill_switch=True), 'kill switch'),
+        (dict(auto_execute=False), 'auto_execute is false'),
+        (dict(state_running=False), 'not RUNNING'),
+        (dict(paper_only=True, paper_trading=False, live_armed=True), 'paper_only'),
+        (dict(paper_trading=False, live_armed=False), 'not armed'),
+        (dict(already_executed_bar=True), 'already executed'),
+        (dict(cooldown_active=True), 'cooldown active'),
+        (dict(held_qty=0.5), 'no pyramiding'),
+        (dict(held_qty=100.0, pyramid_max_adds=2, held_lots=3), 'pyramid stack full'),
+        (dict(bar_age_seconds=None), 'not datable'),
+        (dict(bar_age_seconds=float('nan')), 'not datable'),
+        (dict(bar_size_seconds=0.0), 'bar interval must be positive'),
+        (dict(stale_bar_multiple=float('inf')), 'age multiplier must be positive'),
+        (dict(bar_size_seconds=1e200, stale_bar_multiple=1e200), 'age threshold is not finite'),
+        (dict(bar_age_seconds=180.001), 'stale_bar: bar age'),
+        (dict(action=Action.NEUTRAL), 'unsupported action'),
+        (dict(action=Action.SELL), 'SELL while flat'),
+    ])
+    def test_each_gate_alone_refuses_and_says_which_it_was(self, change, reason):
+        assert _decide(_ALL_PASS).kind == 'open'
+        directive = _decide(dict(_ALL_PASS, **change))
+        assert directive.kind == 'skip' and reason in directive.reason, directive
+
+
+# ---------------------------------------------------------------------------
+# Every directive, word for word
+# ---------------------------------------------------------------------------
+
+# The reason is what the operator reads in `auto_exec_bar_log` and in the
+# strategy log. (change to the all-pass inputs) -> (kind, reason, quantity), in
+# the order the decision checks them.
+DIRECTIVES = [
+    (dict(), ('open', 'BUY while flat', None)),
+    (dict(quantity=25.0), ('open', 'BUY while flat', 25.0)),
+    (dict(held_qty=100.0, pyramid_max_adds=2, held_lots=1), ('open', 'pyramid add (lot 2)', None)),
+    (dict(held_qty=100.0, pyramid_max_adds=2, held_lots=2, quantity=3.0), ('open', 'pyramid add (lot 3)', 3.0)),
+    (dict(kill_switch=True), ('skip', 'kill switch (MMR_AUTO_EXECUTE_DISABLED) is set', None)),
+    (dict(auto_execute=False), ('skip', 'auto_execute is false', None)),
+    (dict(auto_execute=False, action=Action.SELL), ('skip', 'auto_execute is false', None)),
+    (dict(state_running=False), ('skip', 'strategy is not RUNNING', None)),
+    (dict(paper_only=True, paper_trading=False, live_armed=True),
+     ('skip', 'paper_only strategy in live trading mode', None)),
+    (dict(already_executed_bar=True), ('skip', 'already executed for bar 2026-07-06 10:39:00', None)),
+    (dict(paper_trading=False),
+     ('skip', 'live auto-execute not armed (set MMR_AUTO_EXECUTE_LIVE=1) — opens refused, closes unaffected', None)),
+    (dict(held_qty=100.0), ('skip', 'already holding — no pyramiding', None)),
+    (dict(held_qty=100.0, pyramid_max_adds=2, held_lots=3), ('skip', 'pyramid stack full (3 lots, max_adds=2)', None)),
+    (dict(bar_age_seconds=None),
+     ('skip', 'stale_bar: bar timestamp not datable — cannot verify bar freshness, refusing to open (fail-closed)',
+      None)),
+    (dict(bar_size_seconds=float('nan')),
+     ('skip', 'stale_bar: bar interval must be positive and finite — cannot verify freshness, '
+              'refusing to open (fail-closed)', None)),
+    (dict(stale_bar_multiple=0.0),
+     ('skip', 'stale_bar: age multiplier must be positive and finite — cannot verify freshness, '
+              'refusing to open (fail-closed)', None)),
+    (dict(bar_size_seconds=1e200, stale_bar_multiple=1e200),
+     ('skip', 'stale_bar: age threshold is not finite — cannot verify freshness, refusing to open (fail-closed)',
+      None)),
+    (dict(bar_age_seconds=500.0),
+     ('skip', 'stale_bar: bar age 500s > 3x bar_size (60s) — refusing to open on stale data', None)),
+    (dict(bar_age_seconds=200.4, stale_bar_multiple=2.5, bar_size_seconds=0.5),
+     ('skip', 'stale_bar: bar age 200s > 2.5x bar_size (0s) — refusing to open on stale data', None)),
+    (dict(cooldown_active=True), ('skip', 'cooldown active', None)),
+    (dict(action=Action.SELL), ('skip', 'SELL while flat — long-only, no-op', None)),
+    (dict(action=Action.SELL, held_qty=-5.0), ('skip', 'SELL while flat — long-only, no-op', None)),
+    (dict(action=Action.SELL, held_qty=140.0), ('close', 'SELL while holding', 140.0)),
+    (dict(action=Action.SELL, held_qty=0.5, auto_execute=False, cooldown_active=True, bar_age_seconds=None,
+          paper_trading=False), ('close', 'SELL while holding', 0.5)),
+    (dict(action=Action.NEUTRAL), ('skip', 'unsupported action NEUTRAL', None)),
+    (dict(action='BUY'), ('skip', 'unsupported action BUY', None)),      # the enum member, not its name
+    (dict(action=None), ('skip', 'unsupported action None', None)),
+]
+
+
+@pytest.mark.parametrize('change,expected', DIRECTIVES)
+def test_every_directive_reads_the_same(change, expected):
+    directive = _decide(dict(_ALL_PASS, **change))
+    assert (directive.kind, directive.reason, directive.quantity) == expected
+
+
+def test_the_bar_in_the_dedup_reason_is_printed_as_the_bar_was_given():
+    bar = pd.Timestamp('2026-07-06 10:39:00', tz='Australia/Sydney')
+    work = make_work(bar_ts=bar)
+    directive = decide_signal(work, kill_switch=False, paper_trading=True, held_qty=0.0,
+                              already_executed_bar=True, cooldown_active=False, bar_age_seconds=10.0)
+    assert directive.reason == 'already executed for bar 2026-07-06 10:39:00+10:00'
+
+
+def test_the_documented_defaults_of_the_decision():
+    """Omitted: an undatable bar (refused), a 3x stale multiple, DISARMED, no lots."""
+    work = make_work()
+    common = dict(kill_switch=False, held_qty=0.0, already_executed_bar=False, cooldown_active=False)
+    assert decide_signal(work, paper_trading=True, **common).reason.startswith('stale_bar: bar timestamp not datable')
+    assert decide_signal(work, paper_trading=True, bar_age_seconds=180.0, **common).kind == 'open'
+    assert decide_signal(work, paper_trading=True, bar_age_seconds=180.5, **common).kind == 'skip'
+    assert 'not armed' in decide_signal(work, paper_trading=False, bar_age_seconds=10.0, **common).reason
+    held = dict(common, held_qty=10.0)
+    add = decide_signal(make_work(pyramid_max_adds=1), paper_trading=True, bar_age_seconds=10.0, **held)
+    assert (add.kind, add.reason) == ('open', 'pyramid add (lot 1)')
