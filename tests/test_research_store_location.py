@@ -141,10 +141,29 @@ def test_the_strategy_runtime_reads_gauntlet_verdicts_from_the_file_the_cli_writ
                    reason='decision needed: 20 - where the research stores live. Every BacktestStore / GauntletStore '
                           'is constructed on duckdb_path, the trading database the risk gate and the executor read '
                           '(X05 missing property 7: research cannot delay trading)')
-def test_no_research_store_can_hold_the_file_an_order_path_read_needs():
-    on_the_trading_file = [(module, function, store) for module, function, store, source in _constructions()
-                           if store == 'BacktestStore'
-                           and (f"'{TRADING_DATABASE_KEY}'" in source
-                                or source.startswith(('parameter', '_gauntlet_db_path')))]
+def test_no_research_store_can_hold_the_file_an_order_path_read_needs(two_databases, monkeypatch, capsys, tmp_path):
+    """Stated as behaviour, so that it passes once the stores have moved,
+    however their paths are handed around by then: with a trading file and
+    another file configured, a sweep listing, a backtest listing and a
+    gauntlet run (its PSR and DSR stages read the backtest table through a
+    path handed down as a parameter) open no backtest store on the trading
+    file."""
+    opened = []
+    real = backtest_store.BacktestStore.__init__
+    monkeypatch.setattr(backtest_store.BacktestStore, '__init__',
+                        lambda self, path: opened.append(Path(path).resolve()) or real(self, path))
+    monkeypatch.setattr(cli, '_json_mode', True)
+    strategy = tmp_path / 'refused_before_it_is_imported.py'
+    strategy.write_text('import os\n\n\nclass Refused:\n    pass\n')      # S1 denies it: no stage imports or runs it
+
+    cli._handle_sweep_list(argparse.Namespace(limit=5))
+    cli._handle_backtests(argparse.Namespace(bts_action='list', limit=5))
+    cli._handle_strategies_gauntlet(argparse.Namespace(module_path=str(strategy), class_name='Refused'))
+    capsys.readouterr()
+
+    if len(opened) < 4:                      # not an AssertionError: the expected failure must not absorb it
+        raise RuntimeError(f'the handlers opened {len(opened)} backtest stores: this test has stopped looking')
+    trading = Path(two_databases[TRADING_DATABASE_KEY]).resolve()
+    on_the_trading_file = [path for path in opened if path == trading]
     assert on_the_trading_file == [], (
-        f'{len(on_the_trading_file)} places write backtest / sweep rows into the trading database')
+        f'{len(on_the_trading_file)} of {len(opened)} backtest stores were opened on the trading database')

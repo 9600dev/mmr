@@ -237,12 +237,14 @@ def test_today_with_a_turnover_cap_one_evaluation_reads_three_times(trading_data
 
 class Statements:
     """`duckdb.connect` for the code under test, recording every statement and
-    whether any connection of this thread has the trading file at each wait."""
+    whether any connection of this thread has the trading file at each wait.
+    A wait is a sleep or a timed wait on an Event: a hold written either way
+    is the same hold."""
 
     def __init__(self, monkeypatch):
         self.thread = threading.current_thread()
         self.log, self.holding = [], 0
-        real_connect, real_sleep = duckdb.connect, time.sleep
+        real_connect, real_sleep, real_event_wait = duckdb.connect, time.sleep, threading.Event.wait
         outer = self
 
         class Recorded:
@@ -279,11 +281,20 @@ class Statements:
                 return real_sleep(seconds)
             self.log.append(('wait', seconds, 'HOLDING' if self.holding else 'not holding'))
 
+        def event_wait(event, timeout=None):
+            if threading.current_thread() is self.thread and timeout:
+                self.log.append(('wait', timeout, 'HOLDING' if self.holding else 'not holding'))
+            return real_event_wait(event, timeout)
+
         monkeypatch.setattr(duckdb, 'connect', connect)
         monkeypatch.setattr(time, 'sleep', sleep)
+        monkeypatch.setattr(threading.Event, 'wait', event_wait)
 
     def waits(self):
         return [entry for entry in self.log if isinstance(entry, tuple)]
+
+    def statements(self):
+        return [entry for entry in self.log if isinstance(entry, str)]
 
 
 def test_the_backup_holds_the_trading_database_for_its_copy_and_nothing_else(trading_database, monkeypatch,
@@ -292,12 +303,13 @@ def test_the_backup_holds_the_trading_database_for_its_copy_and_nothing_else(tra
 
     assert backup_database(trading_database, str(tmp_path / 'snapshot.duckdb')) > 0
 
-    held = statements.log[statements.log.index(next(s for s in statements.log if 'AS _src' in s)) + 1:
-                          statements.log.index('DETACH _src')]
+    assert statements.waits() == [], 'a backup of a free database waited for something'
+    made = statements.statements()
+    attach = next(text for text in made if 'AS _src' in text)
+    held = made[made.index(attach) + 1:made.index('DETACH _src')]
     assert [text.split(' ')[0] for text in held] == ['ATTACH', 'COPY', 'DETACH'], held
     assert held[1] == 'COPY FROM DATABASE _src TO _bak' and held[2] == 'DETACH _bak'
-    assert 'READ_ONLY' in next(s for s in statements.log if 'AS _src' in s), 'the backup must not be able to write'
-    assert statements.waits() == [], 'a backup of a free database waited for something'
+    assert 'READ_ONLY' in attach, 'the backup must not be able to write'
     assert statements.holding == 0
 
 

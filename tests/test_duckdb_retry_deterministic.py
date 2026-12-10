@@ -143,6 +143,29 @@ def test_the_callback_runs_once_after_the_wait_and_its_work_is_committed(harness
     assert harness.db.execute('SELECT x FROM t', fetch='all') == [(7,)]
 
 
+@pytest.mark.parametrize('collisions', [0, 3])
+def test_a_callback_that_raises_leaves_nothing_of_what_it_wrote_and_its_error_is_the_callers(harness, collisions):
+    """One call is one transaction, behind a wait as much as without one: a
+    proposal claim or an attribution update that fails half way is not half
+    there for the next reader."""
+    harness.read()
+    harness.db.execute('CREATE TABLE t (x INTEGER)')
+    harness.db.execute('INSERT INTO t VALUES (1)')
+    error = KeyError('decided against it')
+
+    def half(conn):
+        conn.execute('INSERT INTO t VALUES (2)')
+        conn.execute('UPDATE t SET x = x + 10')
+        raise error
+
+    harness.failures = held(collisions)
+    with pytest.raises(KeyError) as raised:
+        harness.db.execute_atomic(half)
+
+    assert raised.value is error
+    assert harness.db.execute('SELECT x FROM t ORDER BY x', fetch='all') == [(1,)]
+
+
 # ── only a lock collision is retried ─────────────────────────────────────────
 
 @pytest.mark.parametrize('message', [
