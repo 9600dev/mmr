@@ -57,7 +57,9 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import importlib
+import logging
 import selectors
 import struct
 import time as _real_time
@@ -668,7 +670,8 @@ class Wire:
     ``settle()`` runs everything that can happen with NO time passing,
     ``advance(s)`` lets ``s`` seconds pass with every timer firing at its own
     instant, ``until(predicate)`` lets time pass until the gateway sees the
-    predicate hold.
+    predicate hold. ``with quietly():`` around any of them writes no log,
+    which is what makes letting a day pass affordable.
     """
 
     def __init__(self, monkeypatch, *, account: str = ACCOUNT) -> None:
@@ -735,6 +738,20 @@ class Wire:
         every connection attempt, request and close); fail the test if
         ``within`` virtual seconds are not enough."""
         self.loop.run_until_complete(asyncio.wait_for(self.gateway.until(predicate), within))
+
+    @contextlib.contextmanager
+    def quietly(self):
+        """Inside, no log record is made. Nothing else is different: every
+        timer still fires at its own instant and every request reaches the
+        gateway. For letting HOURS pass - a day of outage is several thousand
+        records, and rendering them is more than half of what the day costs
+        in real time. Not for a test that reads the log."""
+        previous = logging.root.manager.disable
+        logging.disable(logging.CRITICAL)
+        try:
+            yield
+        finally:
+            logging.disable(previous)
 
     def drop(self) -> None:
         """The gateway closes the socket. Nothing else has run yet."""

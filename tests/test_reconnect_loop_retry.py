@@ -183,7 +183,7 @@ def test_a_setup_that_fails_after_a_successful_connect_is_run_again(world, failu
     assert world.errors == []
 
 
-def test_setup_is_retried_for_as_long_as_it_keeps_failing(world):
+def test_a_setup_that_fails_four_times_running_is_tried_a_fifth_each_try_on_the_backoffs_schedule(world):
     world.start()
     world.gateway.unanswered['allOpenOrders'] = 4
     dropped = _drop(world)
@@ -519,3 +519,103 @@ def test_without_an_outage_three_unanswered_requests_leave_a_connection_open(wor
     world.gateway.unanswered['currentTime'] = 3
     world.advance(30 * 3 + 6)
     assert world.probes(session) == 3 and session.open
+
+
+# ------------------------------------------------------------------------ for as long as it takes
+#
+# Every outage above is over within a quarter of an hour, and every setup has
+# worked by its sixth try. A loop that gave up after thirteen attempts, after
+# fifty, or after an hour - socket down, marker cleared, nothing trying - passed
+# all of it, and one that gave up a setup after six tries on a live socket
+# (connected, deaf, nothing retrying) failed only a test about something else.
+# The promise has no such limit: the longest outage on record here is ten and a
+# half hours (the hung gateway restart of 2026-07-04), and a gateway that stays
+# down over a weekend is down for sixty.
+#
+# So: a DAY, three times over. On the virtual clock that is a few seconds, with
+# no log written meanwhile (``quietly``). What is pinned is the first day and
+# nothing after it - a loop that gives up on the second day passes. (Each test
+# looks once after the first hour, so that a loop that has turned into a storm
+# fails there and is not run for the other twenty-three.)
+
+AN_HOUR = 60 * 60
+A_DAY = 24 * AN_HOUR
+FOR_EVER = 10 ** 9
+
+
+def test_a_gateway_that_stays_down_for_a_day_is_tried_every_two_minutes_of_that_day(world):
+    world.start()
+    world.publish(NVDA)
+    world.gateway.down = True
+    dropped = _drop(world)
+    with world.quietly():
+        world.advance(AN_HOUR)
+        assert len(_gaps(world, dropped)) == 6 + (AN_HOUR - 126) // 120, 'attempts in the first hour'
+        world.advance(A_DAY - AN_HOUR)
+
+    gaps = _gaps(world, dropped)
+    assert gaps[:6] == [2, 4, 8, 16, 32, 64]                # 126 s; after them, every 120 s
+    assert len(gaps) == 6 + (A_DAY - 126) // 120, (
+        f'{len(gaps)} attempts in a day; the last was {world.loop.time() - world.gateway.attempts[-1]:.0f} s ago')
+    assert set(gaps[6:]) == {120}
+    assert set(world.gateway.attempt_outcomes[1:]) == {'refuse'}
+    # at the end of the day it is where it was a minute after the drop: down, and trying
+    assert world.reconnect_loops() == 1 and world.reconnecting() and not world.ib.isConnected()
+    assert world.errors == []
+
+    world.gateway.down = False                              # the gateway is back: the next attempt finds it
+    world.reconnected()
+    assert world.gateway.attempt_outcomes[-1] == 'ok'
+    assert world.gateway.attempts[-1] - world.gateway.attempts[-2] == 120
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == []
+
+
+@pytest.mark.parametrize('trouble, waits_for_an_answer', [
+    # the connection stays; every try asks on it again and waits out its 30 s
+    pytest.param('unanswered', 30, id='open orders: no answer, time after time'),
+    # every try is on a new connection, which the gateway closes as setup reaches its last request
+    pytest.param('hangup_on', 0, id='the socket drops while it waits for open orders, time after time'),
+])
+def test_a_setup_that_fails_for_a_day_is_run_again_all_day_and_works_on_the_first_try_the_gateway_answers(
+        world, trouble, waits_for_an_answer):
+    """DEAF has no retry limit either. The gateway accepts the connection all
+    day, and what setup needs from it does not come all day. Each failure is
+    followed by the next try, on the backoff's schedule, and the first try
+    after the gateway recovers is the one that ends it: connected AND
+    subscribed, with the tickers asked for again."""
+    world.start()
+    world.publish(NVDA)
+    getattr(world.gateway, trouble)['allOpenOrders'] = FOR_EVER
+    dropped = _drop(world)
+
+    def tries():
+        """Seconds after the drop at which setup reached its last request."""
+        return [at - dropped for session in world.gateway.sessions[1:] for at in session.times('allOpenOrders')]
+
+    schedule = [2]                                          # each try fails after its wait; then the backoff's next
+    for wait in [4, 8, 16, 32, 64]:
+        schedule.append(schedule[-1] + waits_for_an_answer + wait)
+    while schedule[-1] + waits_for_an_answer + 120 <= A_DAY:
+        schedule.append(schedule[-1] + waits_for_an_answer + 120)
+    assert len(schedule) > 500
+
+    with world.quietly():
+        world.advance(AN_HOUR)
+        assert tries() == [at for at in schedule if at <= AN_HOUR], 'tries in the first hour'
+        world.advance(A_DAY - AN_HOUR)
+
+    tried = tries()
+    assert tried == schedule, f'setup was tried {len(tried)} times in a day, the last time at +{tried[-1]:.0f} s'
+    assert len(world.gateway.sessions) == (2 if trouble == 'unanswered' else 1 + len(schedule))
+    # at the end of the day: not subscribed, and still at it
+    assert not world.set_up()
+    assert world.reconnect_loops() == 1 and world.reconnecting()
+    assert world.errors == []
+
+    getattr(world.gateway, trouble)['allOpenOrders'] = 0    # the gateway recovers
+    world.reconnected()
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == []
