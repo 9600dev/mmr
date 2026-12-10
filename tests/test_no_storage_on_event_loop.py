@@ -1,0 +1,237 @@
+"""Which storage calls run on trader_service's event loop (G94, BUG-68).
+
+trader_service has one event loop: IB's messages, every RPC and every order
+decision run on it. A DuckDB transaction made on that thread
+(``DuckDBConnection.execute_atomic``) blocks it for as long as it takes to get
+the file - and the file is shared: another process holding it (the nightly
+backup, a sweep child writing its result, a CLI command, an open shell) makes
+the call sleep and retry for up to 55-110 s. For that long no fill is
+processed, no exit is placed, no RPC is answered. The store's own docstring
+says to keep contention off the loop; the suite had "runs off the loop" tests
+for the portfolio summary, the provenance lookup and the submission audit, and
+none for these.
+
+What this file records, with the real stores on a real DuckDB file, the real
+Trader and the real RPC handler, is the thread of every DuckDB transaction
+made during an operation:
+
+* an exit, on either path, and a protective order, make NONE on the loop
+  thread - pinned, and it must stay so;
+* every other operation below does. Each one's calls are an allow-list that
+  only shrinks: a new one fails, and so does an entry that is no longer true.
+  "None" is the strict xfail naming BUG-68;
+* and, deterministically: with nobody else holding the file, nothing sleeps
+  on the loop thread - the store waits for a held file by sleeping, so a
+  sleep there is the loop standing still.
+"""
+import asyncio
+
+import pytest
+
+from order_lock_harness import (LONG, SHORT, UNHELD, SleepRecorder, StorageRecorder, close_trader,
+                                storage_trader)
+from trader.data.position_groups import PositionGroupStore
+from trader.data.proposal_store import ProposalStore
+from trader.data.universe import UniverseAccessor
+from trader.messaging.clientserver import RPCServer, unpack
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading.proposal import TradeProposal
+
+BOOK = {LONG: 100, SHORT: -40, UNHELD: 0}
+
+# <the storage method that opens the transaction> < <the component that calls it>
+ORDER_HISTORY = 'EventStore.query_since < RiskGate'             # the order rate, and the day's turnover
+PROPOSAL_STORE = 'ProposalStore.__init__ < TraderServiceApi'    # built per request, before the order is classified
+
+
+def _trader(tmp_path):
+    trader = storage_trader(tmp_path, BOOK)
+    trader.universe_accessor = UniverseAccessor(trader.duckdb_path, 'Universes')
+    trader.client.get_open_orders = lambda: asyncio.sleep(0, result=[])
+    trader.client.get_executions = lambda: asyncio.sleep(0, result=[])
+    return trader
+
+
+def _approved_proposal(trader, symbol, action, quantity, conid):
+    store = ProposalStore(trader.duckdb_path)
+    proposal = TradeProposal(symbol, action, quantity=quantity, metadata={'con_id': conid})
+    proposal_id = store.add(proposal)
+    assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+    return proposal_id, proposal.execution.to_dict()
+
+
+# --------------------------------------------------------------------------- the operations
+#
+# Each takes the trader, does whatever it needs BEFORE anything is recorded, and
+# returns the call to observe.
+
+def _exit_direct(trader):
+    return lambda: TraderServiceApi(trader).place_order_simple(LONG, 'SELL', None, 60, None, market_order=True)
+
+
+def _exit_approve_path(trader):
+    return lambda: trader.place_expressive_order(SHORT, 'BUY', 40, {'order_type': 'MARKET'})
+
+
+def _protective_stop(trader):
+    return lambda: TraderServiceApi(trader).place_standalone_order(LONG, 'SELL', 100, 'STP', aux_price=8.0)
+
+
+def _open_direct(trader):
+    return lambda: TraderServiceApi(trader).place_order_simple(UNHELD, 'BUY', None, 40, None, market_order=True)
+
+
+def _open_approve_path(trader):
+    return lambda: trader.place_expressive_order(UNHELD, 'BUY', 40, {'order_type': 'MARKET'})
+
+
+def _through_zero_direct(trader):
+    return lambda: TraderServiceApi(trader).place_order_simple(LONG, 'SELL', None, 130, None, market_order=True)
+
+
+def _through_zero_approve_path(trader):
+    return lambda: trader.place_expressive_order(SHORT, 'BUY', 55, {'order_type': 'MARKET'})
+
+
+def _open_under_a_turnover_cap(trader):
+    trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0
+    return lambda: trader.place_expressive_order(UNHELD, 'BUY', 40, {'order_type': 'MARKET'})
+
+
+def _exit_with_a_proposal_id(trader):
+    """What the auto-executor sends for every close while approval is required."""
+    proposal_id, spec = _approved_proposal(trader, 'AUDIT', 'SELL', 60, LONG.conId)
+    trader.require_proposal_approval = True
+    return lambda: TraderServiceApi(trader).place_expressive_order(
+        LONG, 'SELL', 60, spec, client_intent_id=f'proposal:{proposal_id}', proposal_id=proposal_id)
+
+
+def _open_with_a_proposal_id(trader):
+    proposal_id, spec = _approved_proposal(trader, 'OPEN', 'BUY', 40, UNHELD.conId)
+    trader.require_proposal_approval = True
+    return lambda: TraderServiceApi(trader).place_expressive_order(
+        UNHELD, 'BUY', 40, spec, client_intent_id=f'proposal:{proposal_id}', proposal_id=proposal_id)
+
+
+def _reconcile(trader):
+    """With an EXECUTED proposal and a sleeve group, so that every one of its reads is made."""
+    store = ProposalStore(trader.duckdb_path)
+    executed = store.add(TradeProposal('AUDIT', 'BUY', quantity=100, metadata={'con_id': LONG.conId}))
+    assert store.try_transition(executed, 'PENDING', 'APPROVED')
+    assert store.try_transition(executed, 'APPROVED', 'EXECUTED', order_ids=[77])
+    groups = PositionGroupStore(trader.duckdb_path)
+    groups.create_group('sleeve_paper')
+    groups.add_member('sleeve_paper', 'SHRT')
+    return lambda: TraderServiceApi(trader).reconcile_with_broker()
+
+
+def _get_universes(trader):
+    """Through the RPC server's own dispatcher: a synchronous @rpcmethod is run inline, on the loop."""
+    async def dispatched():
+        replies = []
+
+        class _Socket:
+            async def send_multipart(self, frames):
+                replies.append(unpack(frames[-1]))
+
+        server = RPCServer[TraderServiceApi](instance=TraderServiceApi(trader), zmq_rpc_server_port=1)
+        server.socket = _Socket()
+        try:
+            await server._handle_request(
+                b'client', {'method': 'get_universes', 'args': [], 'kwargs': {}, 'req_id': 'u'})
+        finally:
+            server.socket = None
+            server.ctx.term()
+        reply, = replies
+        assert reply['error'] is False, reply
+        return reply['result']
+
+    return dispatched
+
+
+#: operation -> the DuckDB calls it makes on the event-loop thread TODAY. Only shrinks.
+ON_THE_LOOP = {
+    _exit_direct: set(),
+    _exit_approve_path: set(),
+    _protective_stop: set(),
+    _open_direct: {ORDER_HISTORY},
+    _open_approve_path: {ORDER_HISTORY},
+    _through_zero_direct: {ORDER_HISTORY},                  # the opening half is gated
+    _through_zero_approve_path: {ORDER_HISTORY},
+    _open_under_a_turnover_cap: {ORDER_HISTORY},
+    _exit_with_a_proposal_id: {PROPOSAL_STORE},
+    _open_with_a_proposal_id: {PROPOSAL_STORE, ORDER_HISTORY},
+    _reconcile: {
+        'ProposalStore.__init__ < Trader',
+        'ProposalStore.query < Trader',
+        'PositionGroupStore.__init__ < Trader',
+        'PositionGroupStore.list_groups < Trader',
+        'PositionGroupStore.get_members < Trader',
+        'EventStore.__init__ < Trader',
+        'EventStore.query_by_order_ids < Trader',
+    },
+    _get_universes: {'UniverseAccessor.list_universes_count < TraderServiceApi'},
+}
+
+_OPERATIONS = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
+               for operation in ON_THE_LOOP]
+_BLOCKING_TODAY = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
+                   for operation, calls in ON_THE_LOOP.items() if calls]
+_CLEAN_TODAY = [pytest.param(operation, id=operation.__name__.strip('_').replace('_', ' '))
+                for operation, calls in ON_THE_LOOP.items() if not calls]
+
+
+async def _observe(tmp_path, monkeypatch, operation):
+    """(storage calls on the loop thread, sleeps on the loop thread, storage calls off it)."""
+    trader = _trader(tmp_path)
+    try:
+        call = operation(trader)
+        storage = StorageRecorder().install(monkeypatch)
+        sleeps = SleepRecorder().install(monkeypatch)
+        result = await call()
+        if hasattr(result, 'is_success'):
+            assert result.is_success(), result.error
+        return set(storage.on_watched_thread()), sleeps.on_watched_thread(), storage.off_watched_thread()
+    finally:
+        close_trader(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', _OPERATIONS)
+async def test_no_storage_call_reaches_the_event_loop_that_is_not_on_the_list(tmp_path, monkeypatch, operation):
+    on_loop, _sleeps, _off_loop = await _observe(tmp_path, monkeypatch, operation)
+    new = on_loop - ON_THE_LOOP[operation]
+    assert not new, (
+        f'a DuckDB transaction now runs on the trader\'s event-loop thread during this operation: '
+        f'{sorted(new)}. While another process holds the file it stops the whole service')
+    gone = ON_THE_LOOP[operation] - on_loop
+    assert not gone, (
+        f'no longer made on the loop thread - remove from ON_THE_LOOP (the list only shrinks): {sorted(gone)}')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', _CLEAN_TODAY)
+async def test_an_exit_makes_no_storage_call_on_the_event_loop(tmp_path, monkeypatch, operation):
+    on_loop, _sleeps, off_loop = await _observe(tmp_path, monkeypatch, operation)
+    assert on_loop == set()
+    assert off_loop, 'no storage call was recorded at all: the recorder is not seeing this path'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', _OPERATIONS)
+async def test_with_nobody_else_holding_the_file_nothing_sleeps_on_the_event_loop(tmp_path, monkeypatch, operation):
+    _on_loop, sleeps, _off_loop = await _observe(tmp_path, monkeypatch, operation)
+    assert sleeps == [], f'the event-loop thread was put to sleep during this operation: {sleeps}'
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-68: blocking DuckDB reads on trader_service\'s event loop - the risk gate\'s order-rate and '
+    'turnover history inside the account order lock (risk_gate.py:306, 446, 453), the ProposalStore '
+    'constructor (trader_service_api.py:535), reconcile\'s reads (trading_runtime.py:4945-4971) and '
+    'get_universes (trader_service_api.py:86-88). Measured: another process holding the file 2.5 s -> '
+    'the gate\'s evaluate, and the loop, stalled 2.6-2.7 s'))
+@pytest.mark.asyncio
+@pytest.mark.parametrize('operation', _BLOCKING_TODAY)
+async def test_no_storage_call_runs_on_the_event_loop_at_all(tmp_path, monkeypatch, operation):
+    on_loop, _sleeps, _off_loop = await _observe(tmp_path, monkeypatch, operation)
+    assert on_loop == set()
