@@ -569,4 +569,11 @@ pytest_add_cli_args_test_selection = [
     "tests/test_proposal_expiry.py",
     "tests/invariants/test_approve_sends_what_was_reviewed.py",
     "tests/invariants/test_approve_amount_sizing.py",
+    # WP-09: the mechanism behind the proposal age rule - its deal contracts,
+    # what they must not change (the outcome of an ill-typed call, process
+    # globals), and the exact wording of its refusals and of describe_ttl,
+    # which the spec file above no longer pins. Listed so that these tests go
+    # on constraining mutants of proposal_expiry.py, as they did while they
+    # sat in the spec.
+    "tests/test_proposal_expiry_contracts.py",
 ]
