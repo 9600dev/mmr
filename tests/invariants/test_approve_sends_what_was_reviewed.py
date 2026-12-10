@@ -9,6 +9,8 @@ PENDING. The harm this file forbids is an order that differs from the one the
 reviewer approved:
 
   * a different INSTRUMENT (another conId than the reviewed symbol's);
+    a listing on another VENUE, in another CURRENCY or of another security
+    TYPE than the block showed;
   * a different SIDE;
   * a different SIZE (not the reviewed quantity; more than the reviewed amount);
   * a different ORDER (limit price, exit legs, time in force);
@@ -36,13 +38,15 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import itertools
 from fractions import Fraction
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from approve_pipeline_fakes import (
-    AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NVDA, SHOP, Quote, RecordingRpc, make_sdk, sent,
+    AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NVDA, SHOP, Instrument, Quote, RecordingRpc, make_sdk,
+    sent,
 )
 from trader.trading.proposal import ExecutionSpec
 
@@ -211,6 +215,65 @@ def test_the_order_sent_is_the_order_shown_for_review(store_path, instrument, si
     for name in _SHOWN_EXECUTION_FIELDS:
         assert request['execution_spec'].get(name) == trusted[name], name
     assert request['proposal_id'] == proposal_id
+    # The venue and the currency. What the proposal named is what the TRUSTED
+    # block shows; and whatever the block shows is true of the contract that
+    # leaves - it is on that venue (as its route or as its listing exchange)
+    # and in that currency. (What the block shows for a proposal that named
+    # neither is not specified here; the pinned conId then says which listing.)
+    contract = request['contract']
+    if naming.get('exchange'):
+        assert trusted['exchange'] == naming['exchange']
+    if naming.get('currency'):
+        assert trusted['currency'] == naming['currency']
+    assert contract.currency == instrument.currency
+    if trusted['currency']:
+        assert contract.currency == trusted['currency']
+    if trusted['exchange']:
+        assert trusted['exchange'] in (contract.exchange, contract.primaryExchange)
+    # The execution spec that leaves is, field for field, the one that was
+    # proposed - including what the TRUSTED block does not show yet
+    # (allow_overnight: a defect of the block, pinned further down).
+    assert request['execution_spec'] == spec.to_dict()
+
+
+@_SETTINGS
+@example(instrument=BHP, side='BUY', amount=100_000.0, notes={})
+@example(instrument=ES_FUTURE, side='SELL', amount=1_000_000.0, notes={'batch': 'hedge'})
+@example(instrument=AAPL_CALL, side='BUY', amount=20_000.0, notes={})
+@given(instrument=instruments, side=sides,
+       amount=st.floats(min_value=20_000, max_value=2_000_000).map(_cents), notes=_NOTES)
+def test_the_amount_shown_for_review_is_the_budget_that_is_spent(store_path, instrument, side, amount, notes):
+    """For ALL amount proposals: the TRUSTED block shows the amount that was
+    proposed, and the order approval sends is sized from THAT figure: at the
+    last trade it costs no more than the amount shown, in the account's
+    currency, and one more share or contract would not have fit. If the block
+    shows a quantity as well, that is the quantity sent.
+
+    A block that showed no amount, or another one, would have the reviewer
+    approve a budget the order does not have. (How an amount becomes a size -
+    the FX rate, the multiplier, which side of the quote - is the subject of
+    ``test_approve_amount_sizing.py``; this is only that the figure reviewed
+    is the figure sized.)
+    """
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, amount=amount, metadata=dict(notes),
+                                    **instrument.hints)
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+    assert trusted['amount'] == amount, 'the amount that was proposed is the amount shown'
+    shown = Fraction(trusted['amount'])
+
+    reply = sdk.approve(proposal_id)
+
+    assert reply.is_success(), reply.error
+    (request,) = sent(rpc)
+    if trusted['quantity'] is not None:
+        assert request['quantity'] == trusted['quantity'], 'a quantity was shown and another one was sent'
+    assert _base_cost(request, instrument) <= shown * _SLACK, 'the order costs more than the amount shown'
+    one_more = dict(request, quantity=request['quantity'] + 1)
+    assert shown < _base_cost(one_more, instrument, Quote().ask) * _SLACK, (
+        'the amount shown is not the amount the order was sized from')
+    assert request['contract'].conId == instrument.con_id and request['action'] == side
 
 
 # --------------------------------------------------------------------------
@@ -289,6 +352,90 @@ def test_no_metadata_makes_an_amount_proposal_spend_more_than_its_amount(
 # --------------------------------------------------------------------------
 # 3. Nothing outside the reviewed fields changes which instrument (BUG-07)
 # --------------------------------------------------------------------------
+
+def _fields_the_other_listing_contradicts(reviewed, other) -> list:
+    """Which of the fields the proposal STATES - its security type, its
+    currency, its venue - the other listing is not."""
+    venue = reviewed.hints['exchange']
+    return [name for name, contradicted in (
+        ('security type', other.sec_type != reviewed.sec_type),
+        ('currency', other.currency != reviewed.currency),
+        ('venue', venue not in (other.exchange, other.primary))) if contradicted]
+
+
+# One venue, one security type, two currencies - two lines of one fund on the
+# London exchange. Nothing but the currency tells these two apart (in the
+# catalogue no two listings on one venue differ in currency).
+VUSA = Instrument('VUSA', 104502304, exchange='LSE', primary='LSE', currency='GBP', valid_exchanges='SMART,LSE')
+VUSD = Instrument('VUSD', 104502309, exchange='LSE', primary='LSE', currency='USD', valid_exchanges='SMART,LSE')
+_LISTINGS = CATALOGUE + (VUSA, VUSD)
+
+# Every ordered pair of catalogue listings in which the second contradicts
+# something the first proposal states, and the two London lines both ways. Two
+# pairs are left out: AMD and NVDA agree in type, currency and venue and differ
+# only in the SYMBOL, which approval does not compare - BUG-07, pinned below.
+_ANOTHER_LISTING = [(reviewed, other) for reviewed in CATALOGUE for other in CATALOGUE
+                    if other is not reviewed and _fields_the_other_listing_contradicts(reviewed, other)]
+_ANOTHER_LISTING += [(VUSA, VUSD), (VUSD, VUSA)]
+
+
+def test_each_stated_field_alone_tells_two_listings_apart_somewhere_in_the_table():
+    """The table below would prove less than it reads if, say, no pair differed
+    in the currency ALONE: then the currency could stop being a requirement
+    and every pair would still be refused for its venue. Each of the three
+    fields is the only difference of at least one pair."""
+    assert len(_ANOTHER_LISTING) == len(CATALOGUE) * (len(CATALOGUE) - 1) - 2 + 2
+    alone = {tuple(_fields_the_other_listing_contradicts(reviewed, other)) for reviewed, other in _ANOTHER_LISTING}
+    assert {('security type',), ('currency',), ('venue',)} <= alone
+    assert _fields_the_other_listing_contradicts(AAPL_CALL, AMD) == ['security type']
+    assert _fields_the_other_listing_contradicts(VUSA, VUSD) == ['currency']
+    assert _fields_the_other_listing_contradicts(AMD, BHP_ADR) == ['venue']
+
+
+@pytest.mark.parametrize('reviewed, other', _ANOTHER_LISTING, ids=[
+    f'{reviewed.symbol}:{reviewed.sec_type}:{reviewed.hints["exchange"]} reviewed, conId of '
+    f'{other.symbol}:{other.sec_type}:{other.hints["exchange"]}' for reviewed, other in _ANOTHER_LISTING])
+def test_a_conid_of_a_listing_on_another_venue_in_another_currency_or_of_another_type_is_not_traded(
+        store_path, reviewed, other):
+    """For ALL pairs of listings where the second is on another venue, in
+    another currency or of another security type than the proposal states -
+    and both spellings of the key, both ways it can arrive: a proposal reviewed
+    as the first never places an order in the second, whatever conId its
+    metadata names. The stated venue, currency and type are requirements on
+    the listing that is traded, not hints - each of them on its own.
+
+    Exhaustive over the catalogue, plus two lines of one fund that differ in
+    currency alone. The shapes that matter most: the two BHP listings (one
+    ticker; Sydney in AUD, New York in USD) and an AAPL option whose metadata
+    names a stock on the same route. Today nothing at all is sent for such a
+    proposal; trading the REVIEWED listing would satisfy this property as well.
+    """
+    arrivals = itertools.product((('con_id', 'BUY'), ('conId', 'SELL')), ('at propose', 'merged while PENDING'))
+    for (key, side), when in arrivals:
+        rpc = RecordingRpc(catalogue=_LISTINGS)
+        sdk = make_sdk(store_path, rpc)
+        metadata = {key: other.con_id}
+        proposal_id = _propose(sdk, reviewed, side, quantity=3.0,
+                               metadata=dict(metadata) if when == 'at propose' else None)
+        if proposal_id is None:
+            assert sent(rpc) == []
+            continue
+        if when == 'merged while PENDING':
+            sdk._proposal_store().update_metadata(proposal_id, dict(metadata))
+        trusted = sdk.proposal_detail(proposal_id)['trusted']
+        assert (trusted['symbol'], trusted['sec_type'], trusted['currency'], trusted['exchange']) == (
+            reviewed.symbol, reviewed.sec_type, reviewed.currency, reviewed.hints['exchange'])
+
+        reply = sdk.approve(proposal_id)
+
+        traded = [request['contract'].conId for request in sent(rpc)]
+        assert traded in ([], [reviewed.con_id]), (
+            f"{key} {when}: reviewed as {reviewed.symbol} {reviewed.sec_type} on {reviewed.hints['exchange']} in "
+            f'{reviewed.currency}; an order left for conId {traded} ({other.symbol} {other.sec_type} on '
+            f"{other.hints['exchange']} in {other.currency})")
+        if not traded:
+            assert not reply.is_success(), 'nothing was sent and approval reported success'
+
 
 @pytest.mark.xfail(strict=True, reason=(
     "BUG-07: approve trades metadata['con_id'] and never compares it with the reviewed symbol "
