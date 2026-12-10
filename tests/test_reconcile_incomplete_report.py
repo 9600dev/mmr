@@ -104,7 +104,7 @@ _COMPLETE = [_STUCK, _FILLED, _SLEEVE, _NO_STOP]
 @pytest.mark.asyncio
 async def test_a_complete_report_for_this_book(trader):
     report = await trader.reconcile_with_broker()
-    assert set(report) == HEALTHY_KEYS
+    assert HEALTHY_KEYS <= set(report)       # at least these: a fix of BUG-94 may add a field that is always there
     assert (report['checked_proposals'], report['checked_positions']) == (2, 2)
     assert _findings(report) == _COMPLETE
     assert report['diverged'] is True
@@ -158,20 +158,29 @@ async def test_with_nobody_holding_the_file_nothing_sleeps_on_the_event_loop_dur
 
 # --------------------------------------------------------------------------- BUG-94
 
-def _says_a_read_failed(report) -> bool:
-    """Any way a report could say it: a field beyond the six a complete report
-    has, or a finding about the read."""
-    extra = [key for key, value in report.items() if key not in HEALTHY_KEYS and value]
+def _beyond_the_six(report) -> dict:
+    return {key: value for key, value in report.items() if key not in HEALTHY_KEYS}
+
+
+def _says_a_read_failed(report, complete) -> bool:
+    """Any way a report could say it, without choosing one: a field beyond the
+    six a report has today, holding something the COMPLETE report for the same
+    book does not hold there - a list of what was unreadable, a flag, whether
+    or not the field exists when nothing failed - or a finding about the read."""
     words = ('unreadable', 'could not be read', 'not read', 'incomplete', 'unavailable', 'read failed')
     about_it = [f for f in report['findings']
                 if any(word in f'{f["kind"]} {f["detail"]}'.lower().replace('_', ' ') for word in words)]
-    return bool(extra or about_it)
+    return bool(about_it) or _beyond_the_six(report) != _beyond_the_six(complete)
 
 
 @pytest.mark.asyncio
 async def test_a_complete_report_does_not_say_that_a_read_failed(trader):
-    """The control for the detector the xfail below uses."""
-    assert not _says_a_read_failed(await trader.reconcile_with_broker())
+    """The control for the detector the xfail below uses: two complete reports
+    of one book say the same beyond the six fields, and neither has a finding
+    about a read."""
+    complete = await trader.reconcile_with_broker()
+    assert not _says_a_read_failed(complete, complete)
+    assert not _says_a_read_failed(await trader.reconcile_with_broker(), complete)
 
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
@@ -182,6 +191,8 @@ async def test_a_complete_report_does_not_say_that_a_read_failed(trader):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('read', READS)
 async def test_a_report_that_could_not_read_something_says_so(trader, monkeypatch, read):
+    complete = await trader.reconcile_with_broker()
     _break(monkeypatch, trader, read)
     report = await trader.reconcile_with_broker()
-    assert _says_a_read_failed(report), f'nothing in the report says that {read} could not be read: {report}'
+    assert _says_a_read_failed(report, complete), (
+        f'nothing in the report says that {read} could not be read: {report}')
