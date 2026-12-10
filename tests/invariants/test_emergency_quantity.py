@@ -202,6 +202,38 @@ class TestWhatIsOwnedIsNeverOverstated:
             assert sizing.quantity == 0.0 and quantity == 0.0
 
     @_SETTINGS
+    @given(owned=_SHARES, before=_READABLE_BOOK, odd=_ANY_OBSERVATION, after=_READABLE_BOOK, scoped=st.booleans(),
+           expected=st.one_of(st.none(), _ENTRY), broker=st.one_of(_SHARES, _SHARES, _ANY_NUMBER))
+    def test_the_same_bound_among_readable_receipts_around_one_intent_that_may_be_anything(
+            self, owned, before, odd, after, scoped, expected, broker):
+        """The bound of the property above, where it bites. A book of anything
+        at all is refused seven times in ten, and a reduction is sold beside an
+        unseen opening fill in fewer than one such book in a hundred: there the
+        bound is mostly about nothing. Here the book is readable except for ONE
+        intent and the broker usually holds whole shares. A reduction is sold
+        beside an unseen opening fill in about one book in ten (448 of 4,000
+        in one run, against 25 for books of anything: 2026-12-11), with unseen
+        fills of both kinds on either side of the odd intent - and what is sold
+        is still never more than the broker holds, nor than was published plus
+        the opening fills seen since."""
+        book = before + (odd,) + after
+        try:
+            sizing = emergency_inventory(owned, book, scoped, expected)
+        except (TypeError, ValueError, OverflowError):
+            return                                   # an entry that cannot be compared: nothing was sized
+        quantity = emergency_reduction_quantity(sizing.quantity, broker)
+        assert quantity >= 0.0
+        if quantity > 0:
+            assert quantity <= broker
+            ceiling = owned
+            for observation in book:
+                if observation.opening and observation.fills:
+                    ceiling += _unseen(observation)          # in book order, as the sizing adds them
+            assert quantity <= ceiling
+        if sizing.refusal is not None or sizing.superseded:
+            assert sizing.quantity == 0.0 and quantity == 0.0
+
+    @_SETTINGS
     @given(owned=_SHARES, before=_ANY_SHORT_BOOK, unproven=_AN_UNPROVEN_REDUCTION, after=_ANY_SHORT_BOOK,
            scoped=st.booleans(), expected=st.one_of(st.none(), _ENTRY))
     def test_nothing_is_sized_while_a_reducing_orders_ownership_is_unproven(
@@ -308,6 +340,22 @@ class TestWhenEverythingIsReadableTheAnswerIsTheArithmetic:
         assert emergency_inventory(40.0, book, True, None) == EmergencySizing(0.0, CROSSED_FLAT, False)
         still_long = (_opening((40.0,), 40.0), _reducing((39.0,), 0.0), _opening((20.0,), 0.0, covered=True))
         assert emergency_inventory(40.0, still_long, True, None) == EmergencySizing(21.0, None, False)
+
+    @pytest.mark.parametrize('added', [1.0, 0.5, 0.01])
+    def test_one_unseen_share_of_an_opening_is_enough_to_have_crossed_flat(self, added):
+        """The boundary of the refusal above, on both sides. Published 40 and
+        the stop has sold all 40: ANY opening fill nobody has published - one
+        share, or part of one - may belong to the next holding, and selling it
+        on this exit is the harm. A rule that waited for MORE than one such
+        share sized here (it survived the mutation run of this file alone)."""
+        crossed = (_opening((40.0,), 40.0), _reducing((40.0,), 0.0), _opening((added,), 0.0, covered=True))
+        assert emergency_inventory(40.0, crossed, True, None) == EmergencySizing(0.0, CROSSED_FLAT, False)
+        # ...sold out with NO opening fill unseen is simply a holding of nothing,
+        flat = (_opening((40.0,), 40.0), _reducing((40.0,), 0.0), _opening((added,), added, covered=True))
+        assert emergency_inventory(40.0, flat, True, None) == EmergencySizing(0.0, None, False)
+        # ...and one share short of sold out the holding never reached flat: the fill is owned.
+        held = (_opening((40.0,), 40.0), _reducing((39.0,), 0.0), _opening((added,), 0.0, covered=True))
+        assert emergency_inventory(40.0, held, True, None) == EmergencySizing(1.0 + added, None, False)
 
 
 class TestTheExitOnlyCoversWhatItWasAskedToCover:
