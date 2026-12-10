@@ -45,7 +45,12 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
   * A request never VANISHES before the trader sees it. A submission with no
     reply and no order leaves an intent only an operator can release (by
     design; pinned in tests/test_executor_holding_scenarios.py), so M6 would
-    not hold and would not be the executor's fault.
+    not hold and would not be the executor's fault. It follows that the second
+    half of M2 - no re-send of a submission whose outcome is unknown - cannot
+    be violated in here: an order that was submitted is always there for a
+    complete snapshot to show. That half is pinned by the scenarios (the
+    service dying at every call of a close, the close in flight without an
+    order id, the approval that never reached the trader).
   * The service is not restarted while an exit request exists only in memory
     (journal outage): the executor says so itself at CRITICAL.
   * The position is sold elsewhere only while one strategy holds the
@@ -69,10 +74,47 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
     in the scenarios. ``TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY = False`` the
     day it is fixed.
 
+WHERE A RUN STARTS
+    Every run starts from an account (manual shares or none, a cooldown or
+    none, up to one entry per key) and then from a SCENE: nothing more, or the
+    first few steps of a run chosen instead of drawn - a management pass at
+    once, five minutes passing, the position sold elsewhere, the cancel of a
+    stop refused, somebody else's order resting. A scene calls the same rule
+    methods a run draws and checks the invariants after each, so it reaches
+    nothing the rules could not. The scenes exist because the default budget
+    does not get there by chance. The review of the first version of this
+    machine measured it (2026-12-10, this file alone, 123 runs): one
+    management pass inside a fill's reporting gap, seven external retirements
+    - and three wrong implementations of exactly those paths passed: a
+    retirement that cancels nothing, one that does not wait for its cancel,
+    and one that does not wait for the position report.
+
+    ``test_each_scene_arrives_where_it_says_and_the_run_ends_clean`` drives the
+    machine through every scene BY HAND from a fixed account: a scene that
+    stopped reaching its state fails there, and so does the executor when it
+    breaks an invariant on one of those paths - whatever Hypothesis explores.
+
 PROFILES
     default   ``MMR_EXECUTOR_MACHINE`` unset: derandomized, about a minute.
     nightly   ``MMR_EXECUTOR_MACHINE=nightly``: many more and longer runs, a
-              fresh seed each time (``--hypothesis-seed=N`` reproduces one).
+              fresh seed each time (``--hypothesis-seed=N`` reproduces one,
+              under the same command).
+
+    "Derandomized" means the same COMMAND explores the same runs every time. It
+    does not mean one fixed set of runs. The seed is a digest of the source of
+    ``HoldingLifecycle``, so any edit to the class explores another 120; and
+    Hypothesis also draws from the constants it collects in every project
+    module imported so far, so this file run alone, this file run after the
+    rest of the suite, and either of them after a literal has changed anywhere
+    under trader/, explore different runs (2026-12-10 review: the 21st run
+    differed with and without pytest's conftest imports). What the default
+    profile FINDS is therefore a statement about one command and one version
+    of this file, and was measured that way; what must be found every time is
+    pinned in the scenarios and in the scene runs below. A failure prints the
+    steps that led to it and a ``@reproduce_failure`` blob (put it on
+    ``HoldingLifecycle``); either replays the run in any context.
+    ``--hypothesis-show-statistics`` lists what the runs of a session reached
+    (the ``reached:`` events).
 """
 import collections
 import math
@@ -80,7 +122,7 @@ import os
 import re
 
 import pytest
-from hypothesis import HealthCheck, settings, strategies as st
+from hypothesis import HealthCheck, currently_in_test_context, event, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness, ModelBroker
@@ -93,6 +135,31 @@ keys = st.sampled_from(KEYS)
 gaps = st.sampled_from([5, 20, 61, 301])
 fills = st.sampled_from(['all', 'part', 'none'])
 EPSILON = 1e-9
+
+# A scene: (rule method, its arguments) in order. See "WHERE A RUN STARTS".
+_SETTLED = (('time_passes', dict(seconds=301)), ('management_runs', {}))
+_SOLD = _SETTLED + (('the_world_intervenes', dict(event='sold elsewhere', instrument=ALPHA, index=0)),
+                    ('the_world_intervenes', dict(event='sold elsewhere', instrument=BRAVO, index=0)))
+SCENES = {
+    'as it is': (),
+    # A management pass with nothing in between: inside the gap between a fill and its position report.
+    'managed at once': (('management_runs', {}),),
+    # Reports have arrived, stops are placed and tracked, every grace and cooldown is over.
+    'five minutes on': _SETTLED,
+    # ...and then the operator flattens, in TWS, each instrument that one strategy alone is in.
+    # The executor has not looked yet: the holdings are still attributed, their stops still working.
+    'sold elsewhere': _SOLD,
+    # ...and the executor looks while the trader refuses the first cancel it is asked for.
+    'sold elsewhere, the cancel refused': _SOLD + (('something_goes_wrong', dict(fault='cancel refused', turns=1)),
+                                                   ('management_runs', {})),
+    # Somebody else's SELL rests on each instrument held, for all of it.
+    'a foreign order rests': _SETTLED + (
+        ('the_world_intervenes', dict(event='foreign order rests', instrument=ALPHA, index=0)),
+        ('the_world_intervenes', dict(event='foreign order rests', instrument=BRAVO, index=0))),
+}
+# How often each scene starts a run (out of nine).
+SCENE_ODDS = ['as it is', 'as it is', 'managed at once', 'managed at once', 'five minutes on',
+              'sold elsewhere', 'sold elsewhere', 'sold elsewhere, the cancel refused', 'a foreign order rests']
 
 
 class HoldingLifecycle(RuleBasedStateMachine):
@@ -116,14 +183,38 @@ class HoldingLifecycle(RuleBasedStateMachine):
         self.entry_now = {}                             # key -> entry bar of the holding it has now
         self.faulty_turns = 0                           # executor turns until a read / journal fault clears
         self.earlier_entries = collections.defaultdict(list)
+        self.reached = set()                            # what this run got to (reported, never asserted)
 
     def teardown(self):
         try:
             if not self.failed:
                 self._settle()
                 self._no_exit_is_lost()
+                self._report_what_was_reached()
         finally:
             self.h.close()
+
+    def _report_what_was_reached(self):
+        """For ``pytest --hypothesis-show-statistics``: how many runs of a session got where
+        (runs that ended clean). Nothing here is asserted; it is how the reach of a profile is
+        MEASURED rather than assumed."""
+        placed = collections.Counter(fact['kind'] for fact in self.broker.facts.values())
+        for kind, what in (('open', 'an entry was placed'), ('stop', 'a stop was placed'),
+                           ('close', 'a close was sent'), ('emergency', 'an emergency reduction was sent'),
+                           ('foreign', "somebody else's order rested")):
+            if placed[kind]:
+                self.reached.add(what)
+        for retirement in self.h.retirements:
+            if retirement['status'] == 'CLOSED_EXTERNALLY':
+                path = 'by reconciliation' if 'position absent' in retirement['reason'] else 'by a pending close'
+                self.reached.add(f'a holding was retired as closed elsewhere {path}')
+                if retirement['tracked_stop_cancelled']:
+                    self.reached.add(f'a holding was retired as closed elsewhere {path}, its tracked stop cancelled first')
+        if any(row['payload'].get('deferred_count') for row in self.h.intents(kind='CLOSE')):
+            self.reached.add('a close was deferred')
+        if currently_in_test_context():
+            for what in sorted(self.reached):
+                event(f'reached: {what}')
 
     def _require(self, condition, message):
         if not condition:
@@ -143,17 +234,28 @@ class HoldingLifecycle(RuleBasedStateMachine):
     @initialize(manual=st.sampled_from([0, 100]), cooldown=st.sampled_from([0.0, 300.0]),
                 entries=st.lists(st.tuples(keys, st.sampled_from([7, 40, 140]), fills, st.booleans(),
                                            st.sampled_from([None, 2]), st.sampled_from([0, 1])),
-                                 max_size=3, unique_by=lambda entry: entry[0]))
-    def an_account(self, manual, cooldown, entries):
-        """Where a run starts: manual shares or none, a cooldown or none, and up to one entry
-        per key already made - filled, part filled or still working, its position report
-        arrived or not. (Hypothesis switches rules off for whole runs; a run in which the
-        strategy never buys would otherwise have nothing to exercise.)"""
+                                 max_size=3, unique_by=lambda entry: entry[0]),
+                scene=st.sampled_from(SCENE_ODDS))
+    def an_account(self, manual, cooldown, entries, scene):
+        """Where a run starts: manual shares or none, a cooldown or none, up to one entry per
+        key already made - filled, part filled or still working, its position report arrived
+        or not - and then a scene (see the module docstring). (Hypothesis switches rules off
+        for whole runs; a run in which the strategy never buys, or the executor never gets a
+        management pass, would otherwise have nothing to exercise.)"""
         if manual:
             self.broker.hold_manual(ALPHA.conid, manual)
         self.h.cooldown_seconds = self.h.executor.cooldown_seconds = cooldown
         for key, quantity, fill, lag, max_hold, adds in entries:
             self._buy(key, quantity, fill, lag, max_hold, adds, gap=5)
+        self.reached.add(f'scene - {scene}')
+        for step, arguments in SCENES[scene]:
+            self.judged()                           # as Hypothesis does between two steps of a run
+            getattr(self, step)(**arguments)
+
+    def judged(self):
+        """Both invariants, in the order Hypothesis checks them after a step."""
+        self.nothing_harmful_was_asked_for()
+        self.the_book_and_the_holdings_agree_on_what_is_allowed()
 
     # ----------------------------------------------------- the strategy's events
     def _served(self):
@@ -253,6 +355,8 @@ class HoldingLifecycle(RuleBasedStateMachine):
     @rule()
     def management_runs(self):
         healthy = self._nothing_is_wrong()
+        if self.broker.stale_reports:
+            self.reached.add("a management pass inside a fill's reporting gap")
         self.h.manage()
         self._served()
         if healthy and not self.broker.faults:
@@ -309,6 +413,8 @@ class HoldingLifecycle(RuleBasedStateMachine):
                         and (self._held(key) is not None or self._entering(key) or broker.owned_by(*key) > 0)]
             if len(involved) <= 1 and broker.position(conid) > 0:
                 owners = [key for key in involved if self._held(key) is not None or broker.owned_by(*key) > 0]
+                if any(self._held(key) is not None and broker.working_stops(*key) for key in owners):
+                    self.reached.add('a position was sold elsewhere while its holding had a stop working')
                 broker.external_flatten(conid)      # the operator flattens the instrument in TWS
                 self.sold_elsewhere.update(owners)  # until the executor retires what it attributes
         elif event == 'foreign order rests':
@@ -329,6 +435,7 @@ class HoldingLifecycle(RuleBasedStateMachine):
         elif (not self.h.journal_broken and not self.h.executor._emergency_exits
               and not self.h.executor._exit_overflow and not self.h.executor._bar_overflow):
             self.h.restart()                        # nothing lives only in memory: the service restarts
+            self.reached.add('the service restarted')
 
     # --------------------------------------------------------------- invariants
     @invariant()
@@ -368,6 +475,7 @@ class HoldingLifecycle(RuleBasedStateMachine):
                 # ANOTHER strategy's (found by this machine at 1,500 runs of 40 steps; both are
                 # pinned in the scenarios) - and the machine would go on reporting BUG-16 in the
                 # guise of every other invariant.
+                self.reached.add('an order left working by BUG-16 (tolerated, then cancelled)')
                 for row in working:
                     self.broker.broker_cancels(row['permId'] - 10_000)
                 continue
@@ -458,6 +566,7 @@ class HoldingLifecycle(RuleBasedStateMachine):
             working = broker.working(owner=key[0], conid=key[1], action='SELL')
             if asked and self.TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY and self._deferred_behind_another_strategy(key):
                 asked = False                           # the known defect, and only it
+                self.reached.add("an exit left deferred behind another strategy's order (tolerated)")
             if asked:
                 self._require(held is None, (
                     f"M6 {key}: an exit was asked for and {held and held['quantity']} is still held after every "
@@ -477,7 +586,7 @@ class HoldingLifecycle(RuleBasedStateMachine):
 
 
 PROFILES = {
-    'default': dict(max_examples=120, stateful_step_count=25, derandomize=True),
+    'default': dict(max_examples=120, stateful_step_count=25, derandomize=True, print_blob=True),
     'nightly': dict(max_examples=2500, stateful_step_count=40, derandomize=False, print_blob=True),
 }
 PROFILE = os.environ.get('MMR_EXECUTOR_MACHINE', 'default')
@@ -491,6 +600,129 @@ HoldingLifecycle.TestCase.settings = settings(
 
 # Its own time limit: the suite's usual per-test limit (60 s) is for unit tests.
 TestHoldingLifecycle = pytest.mark.timeout(7200 if PROFILE == 'nightly' else 900)(HoldingLifecycle.TestCase)
+
+
+# ---------------------------------------------------------------------------
+# Every scene, driven by hand: it arrives where it says, and the run ends clean.
+# ---------------------------------------------------------------------------
+# What Hypothesis explores from a scene changes with the command (see PROFILES).
+# These runs do not: one fixed account per scene, the scene, the invariants,
+# the end of the run (M6 included). They fail when a scene stops reaching the
+# state it exists for - and when the executor breaks an invariant on the way
+# there or on the way out, which is what the three wrong implementations named
+# in the module docstring do.
+
+def _filled(key, quantity, lag=False):
+    """One entry of ``an_account``: fully filled, its position report trailing or not."""
+    return (key, quantity, 'all', lag, None, 0)
+
+
+def _stops(state):
+    return {(row['orderRef'], row['conId']): (ModelBroker.remainder(row), row['status'])
+            for row in state.broker.working_stops()}
+
+
+def _tracked(state, key):
+    held = state.h.holding(*key)
+    return held is not None and (*key, held['protective_order_id']) in state.h.tracked_stops and any(
+        row['orderId'] == held['protective_order_id'] for row in state.broker.working_stops(*key))
+
+
+def _arrived_as_it_is(state):
+    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None)]
+    assert _stops(state) == {(ORB, ALPHA.conid): (140.0, 'Submitted')} and _tracked(state, (ORB, ALPHA.conid))
+
+
+def _arrived_managed_at_once(state):
+    """The pass ran inside the reporting gap: the account read does not list the instrument,
+    the entry has filled, and the holding is still there - unprotected, since no stop can be
+    planned for a position the broker has not reported."""
+    assert state.broker.stale_reports == {BRAVO.conid: 0.0} and state.broker.position_rows() == []
+    assert state.h.intents(kind='OPEN', active=True) == []
+    assert "a management pass inside a fill's reporting gap" in state.reached
+    assert state.h.rows() == [(ORB, BRAVO.conid, 'OPEN', 40.0, None)]
+    assert state.h.retirements == [] and state.broker.working() == []
+
+
+def _arrived_five_minutes_on(state):
+    """The report that trailed has arrived; the stop first sized on the 100 manual shares the
+    account was seen to hold has been replaced by one for the whole holding, and is tracked."""
+    assert state.broker.stale_reports == {} and state.broker.position(ALPHA.conid) == 240
+    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None)]
+    assert _stops(state) == {(ORB, ALPHA.conid): (140.0, 'Submitted')} and _tracked(state, (ORB, ALPHA.conid))
+    assert len(state.broker.placed(kinds=('stop',))) == 2
+
+
+def _arrived_sold_elsewhere(state):
+    """Both instruments are gone from the account (the manual shares with them) and the executor
+    has not looked: both holdings attributed, both tracked stops still working."""
+    assert state.broker.position(ALPHA.conid) == state.broker.position(BRAVO.conid) == 0
+    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None), (ORB, BRAVO.conid, 'OPEN', 40.0, None)]
+    assert _stops(state) == {(ORB, ALPHA.conid): (140.0, 'Submitted'), (ORB, BRAVO.conid): (40.0, 'Submitted')}
+    assert _tracked(state, (ORB, ALPHA.conid)) and _tracked(state, (ORB, BRAVO.conid))
+    assert state.sold_elsewhere == {(ORB, ALPHA.conid), (ORB, BRAVO.conid)} and state.h.retirements == []
+
+
+def _arrived_with_the_cancel_refused(state):
+    """The executor has looked, asked for the cancel and been refused: the holding is still
+    attributed and its tracked stop still working - nothing was retired around it."""
+    stop, = state.broker.working_stops(ORB, ALPHA.conid)
+    assert state.broker.cancel_calls == [stop['orderId']] and state.broker.faults == {}
+    assert state.broker.position(ALPHA.conid) == 0
+    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None)] and _tracked(state, (ORB, ALPHA.conid))
+    assert state.h.retirements == []
+
+
+def _arrived_beside_a_foreign_order(state):
+    resting, = state.broker.working(kinds=('foreign',))
+    assert (resting['conId'], resting['action'], resting['totalQuantity']) == (ALPHA.conid, 'SELL', 247.0)
+    assert state.h.rows() == [(ORB, ALPHA.conid, 'OPEN', 140.0, None), (VWAP, ALPHA.conid, 'OPEN', 7.0, None)]
+    assert _stops(state) == {(ORB, ALPHA.conid): (140.0, 'Submitted'), (VWAP, ALPHA.conid): (7.0, 'Submitted')}
+
+
+def _retired_elsewhere(*keys):
+    """How a run that started with holdings sold elsewhere must have ended: each retired once,
+    as closed elsewhere, by a turn that cancelled its tracked stop first."""
+    def ended(state):
+        assert [(row['strategy'], row['conid'], row['status'], row['tracked_stop_cancelled'])
+                for row in state.h.retirements] == [(*key, 'CLOSED_EXTERNALLY', True) for key in keys]
+        assert state.broker.working() == []
+    return ended
+
+
+# scene -> (manual shares of ALPHA, the entries already made, where it arrives, how the run ends)
+DIRECTED = {
+    'as it is': (0, [_filled((ORB, ALPHA.conid), 140)], _arrived_as_it_is, None),
+    'managed at once': (0, [_filled((ORB, BRAVO.conid), 40, lag=True)], _arrived_managed_at_once, None),
+    'five minutes on': (100, [_filled((ORB, ALPHA.conid), 140, lag=True)], _arrived_five_minutes_on, None),
+    'sold elsewhere': (100, [_filled((ORB, ALPHA.conid), 140), _filled((ORB, BRAVO.conid), 40)],
+                       _arrived_sold_elsewhere, _retired_elsewhere((ORB, ALPHA.conid), (ORB, BRAVO.conid))),
+    'sold elsewhere, the cancel refused': (100, [_filled((ORB, ALPHA.conid), 140)], _arrived_with_the_cancel_refused,
+                                           _retired_elsewhere((ORB, ALPHA.conid))),
+    'a foreign order rests': (100, [_filled((ORB, ALPHA.conid), 140), _filled((VWAP, ALPHA.conid), 7)],
+                              _arrived_beside_a_foreign_order, None),
+}
+
+
+def test_every_scene_is_driven_by_hand_and_drawn():
+    assert set(DIRECTED) == set(SCENES) == set(SCENE_ODDS)
+
+
+@pytest.mark.parametrize('scene', sorted(SCENES))
+def test_each_scene_arrives_where_it_says_and_the_run_ends_clean(scene):
+    manual, entries, arrived, ended = DIRECTED[scene]
+    state = HoldingLifecycle()
+    try:
+        state.an_account(manual=manual, cooldown=0.0, entries=entries, scene=scene)
+        state.judged()
+        arrived(state)
+    except BaseException:
+        state.failed = True                         # a run that has failed is not settled as well
+        raise
+    finally:
+        state.teardown()                            # the end of a run: every fault cleared, then M6
+    if ended is not None:
+        ended(state)
 
 
 # ---------------------------------------------------------------------------

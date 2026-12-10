@@ -681,6 +681,7 @@ class ExecutorHarness:
         self._bars: dict[tuple, set] = {}       # bars reported per (strategy, conid, entry bar)
         self.retirements: list[dict] = []       # every record_close the executor made, as it made it
         self.tracked_stops: set[tuple] = set()  # (strategy, conid, order id) ever recorded as a holding's stop
+        self._cancels_before_turn = 0           # how many cancels had been asked for when the executor's turn began
         self._saved_env = {}
         self._saved_attributes = []
         self._saved_log_level = None
@@ -742,8 +743,14 @@ class ExecutorHarness:
         record_close = executor.state.record_close
 
         def observed(strategy, conid, status, reason, close_proposal_id=None):
-            self.retirements.append(dict(strategy=strategy, conid=int(conid), status=status, reason=reason,
-                                         held_at_broker=self.broker.position(conid), at=self.clock.now))
+            asked = self.broker.cancel_calls[self._cancels_before_turn:]
+            self.retirements.append(dict(
+                strategy=strategy, conid=int(conid), status=status, reason=reason,
+                held_at_broker=self.broker.position(conid), at=self.clock.now,
+                # Did the executor, in the turn that retired the holding, cancel a stop the holding tracked?
+                tracked_stop_cancelled=any(
+                    (strategy, int(conid), order_id) in self.tracked_stops
+                    and self.broker.orders.get(order_id, {}).get('status') == 'Cancelled' for order_id in asked)))
             return record_close(strategy, conid, status, reason, close_proposal_id)
 
         executor.state.record_close = observed
@@ -792,6 +799,7 @@ class ExecutorHarness:
     # ------------------------------------------------------------------- driving
     def drain(self):
         """Serve everything queued, in the worker's own order, on this thread."""
+        self._cancels_before_turn = len(self.broker.cancel_calls)
         self.executor._queue.put(None)
         self.executor._run()
 
@@ -822,6 +830,7 @@ class ExecutorHarness:
         key = (strategy, int(conid))
         before = self.broker.exit_requests.get(key)
         self.broker.note_exit_request(strategy, conid)
+        self._cancels_before_turn = len(self.broker.cancel_calls)
         try:
             return self.executor.operator_close(strategy, int(conid), reason)
         except Exception:
