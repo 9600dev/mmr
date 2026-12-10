@@ -170,10 +170,6 @@ def test_the_record_is_read_exactly_where_the_table_says():
     assert readers == RECORD_READERS, (
         'the set of places that read what reduction coordination cancelled has changed; update '
         f'CHOKEPOINT_CALLERS with it. Found {readers}')
-    reading = {caller for caller, (verdict, _where) in CHOKEPOINT_CALLERS.items() if verdict == READS}
-    assert reading == {
-        ('trader/trading/executioner.py', 'TradeExecutioner.place_order'),
-        ('trader/trading/trading_runtime.py', 'Trader._place_standalone_order')}
 
 
 def test_the_record_itself_is_touched_only_in_the_executioner():

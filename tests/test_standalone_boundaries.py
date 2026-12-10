@@ -141,15 +141,23 @@ async def test_a_position_read_one_float_above_the_request_is_not_an_oversize(tm
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('order_type, price', [
+    ('STP', {'aux_price': 9.0}), ('TRAIL', {'trailing_percent': 5.5}), ('TRAIL', {'aux_price': 0.75}),
+    ('LMT', {'limit_price': 9.0}),
+], ids=['stop', 'trailing-percent', 'trailing-amount', 'take-profit'])
 @pytest.mark.parametrize('contract, action, why', [
     (audit, 'BUY', 'a BUY against a long adds to it'),
     (other, 'SELL', 'a SELL against a short adds to it'),
 ])
-async def test_an_order_that_does_not_reduce_its_own_instrument_is_refused(tmp_path, contract, action, why):
-    """Each instrument is judged against ITS position: AUDIT is long 100, OTHER is short 40."""
+async def test_an_order_that_does_not_reduce_its_own_instrument_is_refused(
+        tmp_path, contract, action, why, order_type, price):
+    """Each instrument is judged against ITS position: AUDIT is long 100, OTHER is short 40.
+    Whatever the type: a trailing stop or a take-profit on the side that adds to the position
+    is as much an opening order as a stop is. (Only a random draw of the property below ever
+    sent a wrong-side TRAIL or LMT; a rule that exempted one of them passed every example.)"""
     stack = staged_stack(tmp_path, held=100, other_held=-40)
     try:
-        result = await stack.api.place_standalone_order(contract(), action, 10, 'STP', aux_price=9.0)
+        result = await stack.api.place_standalone_order(contract(), action, 10, order_type, **price)
         assert not result.is_success() and 'protective/exit-class only' in result.error, why
         assert stack.broker.sent == []
     finally:
@@ -361,6 +369,26 @@ async def test_owner_decision_12_today_a_trailing_stop_with_no_distance_is_sent(
         sent = stack.broker.sent[-1]
         assert (sent.order_type, sent.trailing_percent, sent.aux_price) == ('TRAIL', None, None)
         assert stack.broker.cancels == [stop.obj.order.orderId]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit_price', [0.75, 5.5, 12.5])
+async def test_a_number_in_the_limit_field_is_never_a_trailing_distance(tmp_path, limit_price):
+    """A trailing stop's distance is its percent, or else its amount. Given only a LIMIT
+    price it has none. Whether such an order is then refused is the owner's decision 12 (it
+    is sent today: the test above) and is not stated here; what it must never become is a
+    trailing stop at a distance nobody asked for - 0.75 under the high because 0.75 stood in
+    another order type's field. (A TRAIL that fell back on the limit field passed the whole
+    suite: review of 2026-12-10.)"""
+    stack = staged_stack(tmp_path, held=100)
+    try:
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', limit_price=limit_price)
+        for sent in stack.broker.sent:
+            assert (sent.order_type, sent.trailing_percent, sent.aux_price, sent.limit_price) == (
+                'TRAIL', None, None, None)
+        assert result.is_success() == bool(stack.broker.sent)
     finally:
         stack.close()
 

@@ -95,6 +95,13 @@ SELL_SPECS = {
         {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5},
         [('LMT', 'SELL', QUANTITY, 10.0, None, None, None, False, 'DAY'),
          ('TRAIL', 'BUY', QUANTITY, None, None, 5.5, ENTRY, True, 'GTC')]),
+    # The short's trailing AMOUNT: a price distance, in auxPrice. (Until this row only a random
+    # draw of the property below sent one for a SELL entry; written to the percent field for
+    # shorts alone, it passed every example.)
+    'trailing-amount': (
+        {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'TRAILING_STOP', 'trailing_stop_amount': 0.75},
+        [('LMT', 'SELL', QUANTITY, 10.0, None, None, None, False, 'DAY'),
+         ('TRAIL', 'BUY', QUANTITY, None, 0.75, None, ENTRY, True, 'GTC')]),
     'plain-market': (
         {'order_type': 'MARKET'},
         [('MKT', 'SELL', QUANTITY, None, None, None, None, True, 'DAY')]),

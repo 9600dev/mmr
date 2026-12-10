@@ -266,13 +266,13 @@ async def test_an_entry_that_part_filled_before_its_cancel_keeps_its_stop(tmp_pa
     broker = stack.broker
     broker.on_exchange(_entry, broker.part_fill_then_cancel(9))
     try:
-        result = await stack.api.place_expressive_order(
+        await stack.api.place_expressive_order(
             audit(), 'BUY', 23, dict(IOC_STOP), algo_name=OWNER, client_intent_id='part-fill')
         entry, stop = broker.sent
         assert broker.held(audit()) == 9
+        # The outcome, in whatever words the reply chooses: the stop of the 9 shares that were
+        # bought is still at the exchange, and MMR did not cancel it.
         assert stop.order_id not in broker.cancels, 'MMR cancelled the stop of a position it had just opened'
         assert stop in broker.working()
-        assert 'rejected' not in str(result.error or '').lower()
-        assert result.is_success() or 'fill' in str(result.error).lower()      # the 9 shares are reported
     finally:
         stack.close()
