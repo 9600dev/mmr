@@ -207,6 +207,23 @@ def test_the_account_caps_reach_the_sizer(desk):
     assert proposal.metadata['sizing_result']['capped_by'] == 'max_position_pct'
 
 
+def test_the_total_exposure_cap_binds_on_a_nearly_full_book(desk):
+    """2,245,000 of the account's 2,500,000 is deployed against a 90% ceiling
+    (2,250,000): 5,000 of room is left, and the 10,000 base size is cut to it
+    - by the GrossPositionValue the account RPC reported. Read as zero, the
+    proposal would be sized as if the book were empty. (In every other test
+    of this file the book holds 400,000 and this cap never binds.)"""
+    desk.rpc.account_values['GrossPositionValue'] = {'value': '2245000', 'currency': 'EUR'}
+    desk.rpc.portfolio = [_position('AMD', AMD.con_id, 'USD', 9_000, 140.0, 25.0),
+                          _position('BHP', BHP.con_id, 'AUD', 40_000, 41.0, -10.0)]
+
+    proposal = desk.propose(NVDA)
+
+    assert proposal.amount == pytest.approx(5_000.0)
+    assert proposal.metadata['sizing_result']['capped_by'] == 'max_total_exposure_pct'
+    assert proposal.metadata['auto_sized'] is True
+
+
 @pytest.mark.parametrize('why, portfolio, limit, capped_by', [
     ('at the position limit',
      [_position('AMD', AMD.con_id, 'USD', 100, 140.0, 25.0), _position('BHP', BHP.con_id, 'AUD', 900, 41.0, -10.0),
