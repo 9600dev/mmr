@@ -279,6 +279,15 @@ only_mutate = [
     # with the body of validate moved into a function in a scratch copy, the
     # two files killed 139 of mutmut's 140 mutants of it (2026-12-10).
     "trader/trading/proposal.py",
+    # WP-08 (2026-12 verification plan), the IB boundary. ib_compat: the
+    # readers every broker number passes through and the US listing-route
+    # shape; a value with no number read as one is a holding read as flat or
+    # an unset price read as 1.8e308. order_acceptance: the verdict that
+    # decides whether a displaced stop is re-placed. book: the open-order
+    # count behind max_open_orders.
+    "trader/common/ib_compat.py",
+    "trader/trading/order_acceptance.py",
+    "trader/trading/book.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -518,4 +527,21 @@ pytest_add_cli_args_test_selection = [
     "tests/test_protect_handler.py",
     "tests/test_standalone_boundaries.py",
     "tests/test_multileg_verdict.py",
+    # WP-08: the IB boundary on the real ib_async (tests/ib_boundary_harness.py).
+    # The two spec files, the tests that drive ib_compat / order_acceptance /
+    # book with what the library really produces, and the three older example
+    # files for those modules, which were never listed because the modules
+    # were not in scope. Source-reading tests in these files skip themselves
+    # under mutmut (the sources here are generated trampolines).
+    "tests/invariants/test_broker_numbers.py",
+    "tests/invariants/test_position_readers.py",
+    "tests/test_acceptance_real_wrapper.py",
+    "tests/test_ib_async3_wire_behaviours.py",
+    "tests/test_order_status_tables.py",
+    "tests/test_order_number_write_sites.py",
+    "tests/test_portfolio_summary_source.py",
+    "tests/test_route_agreement.py",
+    "tests/test_ib_compat.py",
+    "tests/test_protect_acceptance.py",
+    "tests/test_book.py",
 ]
