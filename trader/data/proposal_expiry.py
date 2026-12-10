@@ -36,6 +36,21 @@ DEFAULT_PROPOSAL_TTL_HOURS = 24.0
 #                  a CLI flag can hold. It is what a call OUTSIDE the signature
 #                  raises: a wrong arity, or a value whose comparison with ''
 #                  has no truth value (pandas.NA).
+# What no list of types removes: an exception of any OTHER exact type - a
+# SUBCLASS of a declared one included - reaches the caller as
+# deal.RaisesContractError, with the original chained. Here that takes a value
+# whose own method raises it: its __eq__, its __float__ (other than a TypeError
+# or a ValueError, which become the documented refusal whatever their
+# subclass), or its __repr__ while it is being refused.
+#
+# The postconditions read the argument only where it is None or an EXACT str,
+# int or float (`type(x) is ...`, never isinstance). Checking them then runs no
+# method a value could override, so a postcondition cannot turn a call that
+# returns into one that raises - which isinstance() did for a float subclass
+# whose __float__ disagrees with its ordering (the body decides on
+# float(hours); the postcondition compared hours itself), and `hours == ''`
+# for a value that answers that question differently the second time.
+#
 # No @deal.has(): deal enforces it by replacing the process-wide sys.stdout,
 # sys.stderr and socket.socket for the duration of every call, and this module
 # runs on the trader's executor thread (Trader.sweep_stale_proposals, once per
@@ -45,11 +60,11 @@ DEFAULT_PROPOSAL_TTL_HOURS = 24.0
     lambda _: _.result is None or _.result >= dt.timedelta(0),
     message='a TTL is a non-negative duration, or None for "expiry disabled"')
 @deal.ensure(
-    lambda _: (not (_.hours is None or _.hours == '')
+    lambda _: (not (_.hours is None or (type(_.hours) is str and _.hours == ''))
                or _.result == dt.timedelta(hours=DEFAULT_PROPOSAL_TTL_HOURS)),
     message='a missing TTL means the default, never "expiry disabled"')
 @deal.ensure(
-    lambda _: (not isinstance(_.hours, (int, float))
+    lambda _: (not (type(_.hours) is int or type(_.hours) is float)
                or (_.result is None) == (_.hours <= 0)),
     message='a number disables expiry if and only if it is not positive')
 def proposal_ttl(hours: Any) -> Optional[dt.timedelta]:
@@ -103,6 +118,18 @@ def _naive(ts: dt.datetime) -> dt.datetime:
 # _naive() is for) is held by the Hypothesis properties in tests/invariants/
 # test_proposal_expiry_rule.py and tests/test_proposal_expiry_contracts.py and
 # by the mutation pass, not symbolically.
+# As for proposal_ttl, an exception of any other exact type is replaced by
+# deal.RaisesContractError: one an argument's own method raises (the abstract
+# datetime.tzinfo() answers utcoffset() with NotImplementedError), or a
+# subclass of a declared type (pandas' OutOfBoundsDatetime is a ValueError).
+#
+# The third postcondition reads the arguments only where they are an EXACT
+# datetime / timedelta (`type(x) is ...`) - what the store, the clock and
+# proposal_ttl() deliver. For a subclass or a look-alike it says nothing, and
+# so cannot disagree with the body or raise: is_expired returns whatever the
+# arithmetic of such values returns (an array for a pandas DatetimeIndex, NA
+# for a pandas.NA ttl), and a postcondition that compared it again asked for
+# the truth value of that array.
 @deal.raises(OverflowError, ValueError, TypeError, AttributeError)
 @deal.ensure(
     lambda _: _.ttl is not None or _.result is False,
@@ -111,8 +138,9 @@ def _naive(ts: dt.datetime) -> dt.datetime:
     lambda _: _.ttl is None or _.created_at is not None or _.result is True,
     message='an undatable proposal is expired, never assumed fresh')
 @deal.ensure(
-    lambda _: (_.ttl is None or _.created_at is None
-               or _.created_at.tzinfo is not None or _.now.tzinfo is not None
+    lambda _: (not (type(_.ttl) is dt.timedelta
+                    and type(_.created_at) is dt.datetime and type(_.now) is dt.datetime
+                    and _.created_at.tzinfo is None and _.now.tzinfo is None)
                or _.result == (_.now - _.created_at > _.ttl)),
     message='expired if and only if STRICTLY older than the TTL')
 def is_expired(created_at: Optional[dt.datetime], now: dt.datetime,
