@@ -116,6 +116,29 @@ def test_a_currency_without_a_rate_is_refused_and_no_rate_stands_in_for_it(value
     assert 'FX rate unavailable' in str(answer) and repr(currency) in str(answer)
 
 
+# Ways of writing a code that are not the code: another case, padding, a prefix.
+_spelled_differently = st.sampled_from([str.lower, str.title, lambda code: code + ' ', lambda code: ' ' + code,
+                                        lambda code: code[:2]])
+
+
+@_SETTINGS
+@given(value=_finite, currency=_currency, rate=_rate, respell=_spelled_differently,
+       respelled=st.sampled_from(['the currency asked for', 'the key in the table']))
+@example(value=100.0, currency='USD', rate=1.4, respell=str.lower, respelled='the currency asked for')
+def test_a_rate_filed_under_another_spelling_is_not_this_currencys_rate(value, currency, rate, respell, respelled):
+    """'usd', 'Usd', 'USD ' and 'US' have no entry in a table that lists 'USD',
+    and 'USD' has none in a table that lists 'usd'. A lookup that tidied the
+    code up would be supplying a rate the table does not hold for it - the
+    substitution this function exists to refuse, by another route."""
+    other = respell(currency)
+    asked, filed = (other, currency) if respelled == 'the currency asked for' else (currency, other)
+
+    outcome, answer = _convert(value, asked, {filed: rate})
+
+    assert outcome == 'refused' and type(answer) is ValueError, (
+        f'{asked!r} was valued as {answer!r} at the rate filed under {filed!r}')
+
+
 @_SETTINGS
 @given(value=st.one_of(_any_float, _not_a_number), rate=st.one_of(_any_float, _not_a_number))
 @example(value=100.0, rate=None)

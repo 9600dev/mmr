@@ -20,6 +20,9 @@ WHAT IS PINNED
       2. `close` never adds to a position and never takes it through zero: the
          order is on the reducing side, for no more than is held, at market,
          on the position's own contract. A flat position sends nothing.
+         The size asked for may carry a minus sign (`--quantity -40`, or
+         `quantity=-40` from a script that hands a short's size on): it is
+         the same request, and the side is still the position's.
       3. A position whose size is not a number sends nothing.      (BUG-24)
       4. When two open positions share a ticker, a command acts on the
          listing its caller named and on no other, and a bare ticker is
@@ -33,6 +36,18 @@ WHAT IS NOT SAID
     what a refusal is worded like - only what is sent, and that nothing is.
     Nothing about what the server then does with the order: that is the
     other properties in this directory.
+    Nothing about WHAT a close sends when it is asked for a size that is no
+    size: zero, NaN, infinity. 2 says what is sent for every request that is
+    a number of shares, with either sign, below or above what is held. For
+    the others the two routes do not agree today (`quantity=0` sends an
+    order for 0 shares, while `--quantity 0` closes the whole position; NaN
+    is passed on as NaN and left for the server to refuse; infinity closes
+    everything), no document says which is meant, and the choice is the
+    owner's (register, decision 13). What each route does today is pinned
+    outside the spec: tests/test_cli_buy_sell_dispatch.py::
+    TestARequestedSizeThatIsNoSize. What IS said of them here is the harm
+    alone: whatever is asked for, nothing is sent that could add to the
+    position or take it through zero.
 
 Everything on the near side of the RPC is production code
 (``tests/command_harness.py``): the parser, the dispatcher, the SDK, the
@@ -213,6 +228,42 @@ def _reduces(order, held, requested):
 
 
 _requested = st.one_of(st.none(), _size)
+# The same sizes with a minus sign: what a script that hands a short's signed size on sends
+# (`quantity=-40`), and what an operator may type (`--quantity -40`).
+_requested_with_a_minus_sign = _size.map(lambda size: -size)
+# Anything a float can be: zero, negative, a sliver of a share, more than any position, NaN, infinity.
+# The sizes that are no size are drawn on purpose, not left to chance.
+_requested_anything = st.one_of(st.none(),
+                                st.sampled_from([0.0, -0.0, float('nan'), float('inf'), float('-inf')]),
+                                st.floats(allow_nan=True, allow_infinity=True),
+                                st.integers(min_value=-1_000_000, max_value=1_000_000).map(float))
+
+
+def _ask_to_close(mmr, data, target, requested):
+    """Ask for ``requested`` of ``target`` by a route Hypothesis picks: the SDK by
+    ticker, by conId, or with the row's size handed over (as `mmr close` and
+    `close-all` do), or the command line by ticker or by conId."""
+    symbol = target.listing.local_symbol or target.listing.symbol
+    how = data.draw(st.sampled_from(['sdk, by ticker', 'sdk, by conId', 'sdk, conId and size from the caller',
+                                     'command line']))
+    if how == 'sdk, by ticker':
+        mmr.close_position(symbol, quantity=requested)
+    elif how == 'sdk, by conId':
+        mmr.close_position(symbol, quantity=requested, con_id=target.listing.con_id)
+    elif how == 'sdk, conId and size from the caller':
+        mmr.portfolio()
+        mmr.close_position(symbol, quantity=requested, con_id=target.listing.con_id, _pos_size=target.position)
+    else:
+        by_conid = symbol.isdigit() or data.draw(st.booleans())     # a number is read as a row, not a ticker
+        size = []
+        if requested is not None:
+            text = number(requested)
+            # `--quantity -40` is typed as it reads. '-inf', 'nan' or '-1e-05' after a space would be
+            # taken for an option, so those are joined on with '='.
+            plain = text.lstrip('-').replace('.', '', 1).isdigit()
+            size = ['--quantity', text] if plain and data.draw(st.booleans()) else [f'--quantity={text}']
+        run_cli(mmr, ['close'] + (['--conid', str(target.listing.con_id)] if by_conid else [symbol]) + size
+                + ['--yes'])
 
 
 class TestCloseOnlyEverReduces:
@@ -279,6 +330,51 @@ class TestCloseOnlyEverReduces:
                     + ([] if requested is None else ['--quantity', number(requested)]))
 
         assert rpc.changes() == []
+
+    @_SETTINGS
+    @given(holdings=_books(both_bhp=False), requested=_requested_with_a_minus_sign, warm=st.booleans(),
+           data=st.data())
+    def test_a_size_asked_for_with_a_minus_sign_is_that_size(self, holdings, requested, warm, data):
+        """`--quantity -40` and `quantity=-40` ask for 40 shares. The sign of a
+        request is not a side: by every route the order is on the position's
+        reducing side, for the size asked or for what is held, whichever is
+        smaller - never for a negative quantity, which the server refuses,
+        and the close with it."""
+        assume(holdings)
+        target = data.draw(st.sampled_from(holdings))
+        mmr, rpc = _sdk(holdings, warm)
+
+        _ask_to_close(mmr, data, target, requested)
+
+        order = _the_one_order(rpc)
+        assert order.con_id == target.listing.con_id
+        _reduces(order, target.position, abs(requested))
+
+    @_SETTINGS
+    @given(holdings=_books(both_bhp=False), requested=_requested_anything, warm=st.booleans(), data=st.data())
+    def test_whatever_size_is_asked_for_nothing_sent_can_add_to_the_position_or_cross_it(
+            self, holdings, requested, warm, data):
+        """The size asked for can be anything a float can be. What a request
+        for zero, NaN or infinity should send is not said here (WHAT IS NOT
+        SAID); what no request may do is. Whatever is sent is at most one
+        order, at market, on the position's own contract and on its reducing
+        side, and it is not for more than is held. (A quantity that is not a
+        number is not more than is held; the server refuses it.)"""
+        assume(holdings)
+        target = data.draw(st.sampled_from(holdings))
+        mmr, rpc = _sdk(holdings, warm)
+
+        _ask_to_close(mmr, data, target, requested)
+
+        changes = rpc.changes()
+        assert len(changes) <= 1, [(call.method, call.arguments) for call in changes]
+        for order in changes:
+            assert order.method == 'place_order_simple' and order.con_id == target.listing.con_id
+            assert order['action'] == ('SELL' if target.position > 0 else 'BUY')
+            assert not order['quantity'] > abs(target.position), (
+                f'{order["quantity"]} of a position of {abs(target.position)}')
+            assert order['market_order'] is True and order['limit_price'] is None
+            assert order['equity_amount'] is None
 
 
 # --------------------------------------------------------------------------- 3. a size that is not a number
