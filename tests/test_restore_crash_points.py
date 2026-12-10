@@ -25,11 +25,13 @@ every call of every run - the points at which the process could die - and
 again after the failure has propagated, the two rules above are checked on
 what is actually in the directory.
 """
+import datetime as dt
 import errno
 import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import sqlite3
 import threading
@@ -221,6 +223,28 @@ def test_a_restore_that_fails_while_publishing_takes_back_what_it_published(snap
     assert [path.name for path in target.iterdir() if not path.name.startswith('.')] == []
 
 
+def test_the_copies_are_staged_inside_the_target_and_nothing_of_the_staging_is_left(snapshot, tmp_path, monkeypatch):
+    """Publication is a hard link, which exists only within one filesystem:
+    the data directory is a volume of its own, the system's temporary
+    directory is not in it. The target may be a path that does not exist yet."""
+    directory, _ = snapshot
+    target = tmp_path / 'not' / 'yet' / 'there'
+    real_link, linked = os.link, []
+
+    def link(source, destination, *args, **kwargs):
+        linked.append((Path(source), Path(destination)))
+        return real_link(source, destination, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.os, 'link', link)
+    restore_snapshot(directory, target)
+
+    assert [published.name for _, published in linked] == DATABASES
+    for staged, published in linked:
+        assert published.parent == target and staged.name == published.name
+        assert staged.parent.parent == target, f'{staged} was staged outside the directory it is published in'
+    assert sorted(path.name for path in target.iterdir()) == sorted(DATABASES + [RESTORE_MARKER])
+
+
 # ── what counts as an empty target ───────────────────────────────────────────
 
 def _database(path: Path):
@@ -256,7 +280,8 @@ def test_each_thing_that_makes_a_target_not_empty_is_enough_on_its_own(snapshot,
     make(target / name)
     before = {path.name: _sha(path) for path in target.iterdir()}
 
-    with pytest.raises(FileExistsError, match='refuses to overwrite'):
+    with pytest.raises(FileExistsError,
+                       match='^restore refuses to overwrite an existing database or recovery marker$'):
         restore_snapshot(directory, target)
 
     assert {path.name: _sha(path) for path in target.iterdir()} == before, 'a refused restore changed the target'
@@ -283,6 +308,19 @@ def test_files_that_are_not_databases_do_not_stop_a_restore(snapshot, tmp_path):
 
 # ── which snapshots may be restored at all ───────────────────────────────────
 
+def test_a_snapshot_directory_that_is_not_there_is_an_error_naming_it_and_no_target_is_created(tmp_path):
+    """A mistyped name, or `latest` pointing at a snapshot that was removed:
+    the error is about the directory asked for, not about a file inside it."""
+    (tmp_path / 'backups').mkdir()
+    missing = tmp_path / 'backups' / '2026-12-01T03-17-00_clean'
+
+    with pytest.raises(FileNotFoundError) as raised:
+        restore_snapshot(missing, tmp_path / 'data')
+
+    assert Path(raised.value.filename).name == missing.name
+    assert not (tmp_path / 'data').exists()
+
+
 def _copy(snapshot_dir: Path, destination: Path, **manifest_changes) -> Path:
     shutil.copytree(snapshot_dir, destination)
     manifest = json.loads((destination / MANIFEST).read_text())
@@ -291,10 +329,14 @@ def _copy(snapshot_dir: Path, destination: Path, **manifest_changes) -> Path:
     return destination
 
 
-def _refused_before_anything_is_touched(filesystem, directory, target, match):
+INCOMPLETE = 'restore requires a complete, versioned backup manifest'
+INVENTORY = 'backup database inventory does not match its manifest'
+
+
+def _refused_before_anything_is_touched(filesystem, directory, target, message):
     outcome, error = filesystem.run(lambda: restore_snapshot(directory, target))
     assert outcome == 'raised' and isinstance(error, ValueError), error
-    assert match in str(error)
+    assert str(error) == message
     assert 'shutil.copyfile' not in filesystem.calls and 'os.link' not in filesystem.calls, (
         'the snapshot was staged or published before it was refused')
     assert not target.exists() or list(target.iterdir()) == []
@@ -308,7 +350,7 @@ def test_only_a_complete_manifest_of_the_version_this_code_wrote_is_restored(sna
     directory, _ = snapshot
     edited = _copy(directory, tmp_path / 'snapshot', **change)
 
-    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'complete, versioned')
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INCOMPLETE)
 
 
 def test_a_manifest_without_a_version_is_refused(snapshot, filesystem, tmp_path):
@@ -318,7 +360,7 @@ def test_a_manifest_without_a_version_is_refused(snapshot, filesystem, tmp_path)
     del manifest['version']
     (edited / MANIFEST).write_text(json.dumps(manifest))
 
-    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'complete, versioned')
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INCOMPLETE)
 
 
 def test_a_snapshot_with_one_failed_copy_is_refused(snapshot, filesystem, tmp_path):
@@ -328,7 +370,7 @@ def test_a_snapshot_with_one_failed_copy_is_refused(snapshot, filesystem, tmp_pa
     manifest['databases'][1]['ok'] = False
     (edited / MANIFEST).write_text(json.dumps(manifest))
 
-    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'complete, versioned')
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INCOMPLETE)
 
 
 def _with_databases(snapshot_dir: Path, destination: Path, edit) -> Path:
@@ -372,7 +414,7 @@ def test_a_manifest_naming_anything_but_its_own_databases_once_each_is_refused(s
     directory, _ = snapshot
     edited = _with_databases(directory, tmp_path / 'snapshot', edit)
 
-    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'invalid database identity')
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'backup manifest contains an invalid database identity')
 
 
 def test_a_snapshot_directory_holding_a_database_its_manifest_does_not_list_is_refused(snapshot, filesystem,
@@ -382,14 +424,14 @@ def test_a_snapshot_directory_holding_a_database_its_manifest_does_not_list_is_r
     edited = _copy(directory, tmp_path / 'snapshot')
     _database(edited / 'unlisted.duckdb')
 
-    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'inventory does not match')
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INVENTORY)
 
 
 def test_a_manifest_listing_fewer_databases_than_the_directory_holds_is_refused(snapshot, filesystem, tmp_path):
     directory, _ = snapshot
     edited = _with_databases(directory, tmp_path / 'snapshot', lambda databases, _: databases.pop())
 
-    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', 'inventory does not match')
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INVENTORY)
 
 
 @pytest.mark.parametrize('which', DATABASES)
@@ -437,10 +479,21 @@ def test_the_marker_says_which_snapshot_was_restored_and_what_interval_it_covers
     assert written['version'] == 1 and written['snapshot_id'] == manifest['snapshot_id'] == 'recovery'
     assert written['snapshot_started_at'] == manifest['started_at']
     assert written['snapshot_completed_at'] == manifest['completed_at']
-    assert written['status'] == 'BROKER_RECONCILIATION_REQUIRED' and written['restored_at'] and written['reason']
+    assert written['status'] == 'BROKER_RECONCILIATION_REQUIRED'
+    assert written['reason'] == ('Per-database snapshot interval and post-snapshot broker activity must be '
+                                 'reconciled.'), 'what the operator is told the marker is waiting for'
+    restored = dt.datetime.fromisoformat(written['restored_at'])
+    assert restored.utcoffset() == dt.timedelta(0) and restored >= dt.datetime.fromisoformat(
+        written['snapshot_completed_at'])
 
 
 # ── reading the marker ───────────────────────────────────────────────────────
+
+@pytest.mark.parametrize('as_text', [False, True])
+def test_a_directory_without_a_marker_says_so_and_says_where_it_looked(tmp_path, as_text):
+    assert read_restore_marker(str(tmp_path) if as_text else tmp_path) == {
+        'present': False, 'path': str(tmp_path / RESTORE_MARKER), 'marker': None, 'error': None}
+
 
 def test_a_marker_that_cannot_be_read_is_present_not_absent(tmp_path):
     """The runtime refuses opens on an unreadable marker; a reader that calls
@@ -537,11 +590,44 @@ def test_an_unreadable_marker_can_still_be_acknowledged_and_the_record_says_it_w
     assert not (tmp_path / RESTORE_MARKER).exists()
 
 
+def test_acknowledging_where_there_is_no_marker_is_an_error_naming_the_place_and_writes_nothing(tmp_path):
+    with pytest.raises(FileNotFoundError) as raised:
+        acknowledge_restore_marker(tmp_path, 'reviewed')
+
+    assert str(raised.value) == f'no restore marker at {tmp_path / RESTORE_MARKER}'
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_acknowledgment_is_stamped_with_the_utc_instant_it_was_given_at(tmp_path, monkeypatch):
+    """The record is the audit trail of when opens were re-enabled: its time
+    and its file name are on the clock the broker's records are on."""
+    real = db_backup.dt
+
+    class Clock:
+        timezone = real.timezone
+
+        class datetime:
+            @staticmethod
+            def now(tz=None):
+                instant = real.datetime(2026, 12, 9, 3, 17, 5, 250000, tzinfo=real.timezone.utc)
+                return instant if tz is not None else instant.replace(tzinfo=None, hour=14)   # a local clock
+
+    monkeypatch.setattr(db_backup, 'dt', Clock)
+    _marker(tmp_path / RESTORE_MARKER)
+
+    record = acknowledge_restore_marker(tmp_path, 'reviewed')
+
+    assert record['acknowledged_at'] == '2026-12-09T03:17:05.250000+00:00'
+    name = Path(record['path']).name
+    assert re.fullmatch(re.escape(ACKNOWLEDGED_MARKER_PREFIX) + r'20261209T031705Z_[0-9a-f]{8}\.json', name), name
+    assert json.loads(Path(record['path']).read_text())['acknowledged_at'] == record['acknowledged_at']
+
+
 @pytest.mark.parametrize('reason', ['', '   ', None, 5])
 def test_an_acknowledgment_without_a_reason_changes_nothing(tmp_path, reason):
     _marker(tmp_path / RESTORE_MARKER)
 
-    with pytest.raises(ValueError, match='non-empty reason'):
+    with pytest.raises(ValueError, match='^acknowledging the restore marker requires a non-empty reason$'):
         acknowledge_restore_marker(tmp_path, reason)
 
     assert (tmp_path / RESTORE_MARKER).exists() and _acknowledged(tmp_path) == []
