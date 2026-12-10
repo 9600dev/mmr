@@ -96,6 +96,8 @@ _ORACLE_EXCLUSIONS = {
     # 100% on its own three oracle files, so leaving this one out loses no
     # kill there; putting it in would add seventeen CLI-driven properties to
     # the coverage pass of every mutation run.)
+    # (Twenty-four since the second review of the package, which gave its books
+    # positions that only the positions read lists; the reason stands.)
     'tests/invariants/test_command_to_order.py',
 }
 
