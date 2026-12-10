@@ -27,6 +27,11 @@ A request the gateway has no script for is recorded and left unanswered, so a
 new dependency on the broker shows up as a wait that never ends, not as a
 silently empty answer.
 
+One more thing can be replaced, and only where a test asks for it
+(``Stack.own_the_clock``): the wall clock behind the Trader's periodic jobs.
+The jobs stay the ones ``setup_subscriptions`` armed; the test decides when
+their period has passed, so "the retry fired" is never a race with a timer.
+
 Nothing here touches a network, a real account, ``~/.config/mmr`` or
 ``~/.local/share/mmr``.
 """
@@ -46,6 +51,7 @@ from ib_async import IB, Contract, Execution, Order, OrderState, OrderStatus
 from ib_async import _pb_msgids as _M
 from ib_async._pb import (AccountUpdatesMultiRequest_pb2, ConfigRequest_pb2, ConfigResponse_pb2,
                           ExecutionRequest_pb2, ManagedAccounts_pb2, NextValidId_pb2)
+from reactivex.disposable import Disposable
 
 from ib3_harness import MANAGED_ACCOUNTS, NEXT_VALID_ID, PROTOBUF_MSG_ID, handshake_frame, proto_frame
 from trader.data.event_store import EventStore, EventType
@@ -409,6 +415,44 @@ class _Published:
         self.messages.append(message)
 
 
+class OwnedClock:
+    """Time for the Trader's periodic jobs, moved by the test.
+
+    ``setup_subscriptions`` arms its periodic work (the PnL push, the pulse,
+    the execution-replay retry) on ``trader.scheduler`` and uses one method of
+    it: ``schedule_periodic(period, action)``. In production that is reactivex's
+    ``AsyncIOThreadSafeScheduler`` on the wall clock. With this in its place the
+    JOBS are still the ones the production code armed - nothing here knows what
+    they do - and only the passing of time is the test's: ``advance`` runs every
+    live job once for each whole period that has passed, on the calling
+    (event-loop) thread as the real scheduler does, and says how many runs that
+    was. A job that was disposed of - every reconnect disposes of the previous
+    connection's - never runs again."""
+
+    def __init__(self):
+        self.now = 0.0
+        self._jobs: list = []
+
+    def schedule_periodic(self, period, action, state=None):
+        job = SimpleNamespace(period=float(period), action=action, state=state, due=self.now + float(period),
+                              live=True)
+        self._jobs.append(job)
+        return Disposable(lambda: setattr(job, 'live', False))
+
+    def advance(self, seconds: float) -> int:
+        end, runs = self.now + seconds, 0
+        while True:
+            due = [job for job in self._jobs if job.live and job.due <= end]
+            if not due:
+                break
+            job = min(due, key=lambda job: job.due)
+            self.now, job.due = job.due, job.due + job.period
+            job.state = job.action(job.state)
+            runs += 1
+        self.now = end
+        return runs
+
+
 def build_trader(tmp_path, account: str, *, client_id: int = 7) -> Trader:
     """A Trader built by its own constructor, with the collaborators
     ``Trader.connect()`` creates - minus the ZMQ servers, the universe store
@@ -464,6 +508,15 @@ class Stack:
         ib = self.ib
         ib.connectedEvent += self.trader.connected_event
         ib.disconnectedEvent += self.trader.disconnected_event
+
+    def own_the_clock(self) -> OwnedClock:
+        """Before the first connect: the periodic jobs ``setup_subscriptions``
+        arms from now on run when the test moves the clock, not on the wall
+        clock (``setup_subscriptions`` creates its own scheduler only when the
+        Trader has none)."""
+        control(self.trader.scheduler is None, 'the clock is handed over before anything was armed')
+        clock = self.trader.scheduler = OwnedClock()
+        return clock
 
     async def reconnected(self, old: IB) -> IB:
         """Wait for the reconnect loop to finish on a new connection."""

@@ -40,16 +40,21 @@ from ib_async.objects import CommissionReport, Execution, Fill
 from ib_async.order import Order, OrderStatus, Trade
 
 from broker_truth_harness import (SESSION, ScriptedGateway, broker_order, broker_stack, connected_ib, control,
-                                  fill_events, stock)
+                                  fill_events, stock, until)
 from trader.data.event_store import EventStore, EventType
 from trader.trading import execution_replay
 from trader.trading.execution_replay import replay_execution_history
 from trader.trading.order_lifecycle import OrderLifecycleTracker
+from trader.trading.trading_runtime import Trader
 
 ACCOUNT, MASTER = 'DU_REPLAY', 'U_MASTER'
 AAA, BBB = stock('AAA', 111), stock('BBB', 222)
 TERMINAL = ['Filled', 'Cancelled', 'ApiCancelled', 'Inactive']
 WORKING = ['PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel', 'ValidationError']
+# The replay retry's period where a test owns the clock: sooner than anything
+# else setup_subscriptions arms (the PnL push at 10 s, the pulse at 30 s), so
+# that one period passing runs the retry and nothing beside it.
+RETRY_EVERY = 1.0
 
 
 @pytest.fixture
@@ -351,6 +356,75 @@ async def test_the_retry_tick_replays_when_the_tracker_lost_an_observation(tmp_p
         assert stack.tracker.health['replay_required'] is False and stack.tracker.health['healthy'] is True
         assert stack.trader._retry_execution_replay_if_required() is None, 'nothing owed, nothing asked'
         assert stack.gateway.count('completedOrders') == asked + 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('connection', ['the first connection', 'a reconnect'])
+async def test_the_retry_armed_at_connect_replays_once_the_tracker_has_lost_an_observation(
+        tmp_path, monkeypatch, connection):
+    """Nobody calls the retry here. The connection came up cleanly - history
+    read, replay acknowledged, nothing owed - and LATER the tracker loses an
+    observation. No snapshot is asked for and the socket stays up: the only
+    thing that will ever read the broker again is the periodic retry that
+    setup_subscriptions armed on that GOOD connect (armed only after a failed
+    one, there is none, and opens stay refused for as long as nobody happens
+    to ask for a snapshot).
+
+    The clock is the test's (``Stack.own_the_clock``); the job that runs when
+    its period has passed is the one the production code armed - on this
+    connection: a reconnect disposes of the previous connection's. And it is
+    periodic: once it has repaired one loss it is still there for the next."""
+    monkeypatch.setattr(Trader, '_EXECUTION_REPLAY_RETRY_S', RETRY_EVERY)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, tracker, clock = stack.gateway, stack.tracker, stack.own_the_clock()
+        _entry, stop, _cover, _foreign = script_session(gateway)
+        await stack.connect()
+        if connection == 'a reconnect':
+            gateway.drop()
+            await stack.connect()
+        await stack.settled()
+        assert stack.trader._execution_history_ready is True and tracker.health['healthy'] is True
+
+        asked = gateway.count('completedOrders', stack.ib)        # on the connection that is up
+        assert clock.advance(RETRY_EVERY) == 1, 'one job was due: this connection\'s retry'
+        await stack.settled()
+        assert gateway.count('completedOrders', stack.ib) == asked, 'nothing owed, nothing asked'
+
+        for loss in (1, 2):
+            refuse_one_observation(stack, stop)
+            await stack.settled()
+            assert tracker.health['replay_required'] is True and tracker.health['healthy'] is False
+            assert stack.trader._execution_history_ready is True, 'history was read; the debt is the tracker\'s own'
+
+            assert clock.advance(RETRY_EVERY) == 1
+            await gateway.received('completedOrders', ib=stack.ib, count=asked + loss)
+            await until(lambda: not tracker.health['replay_required'], 'the armed retry\'s replay to be acknowledged')
+            assert tracker.health['healthy'] is True
+            assert gateway.count('completedOrders', stack.ib) == asked + loss, 'one replay, asked of this connection'
+
+
+@pytest.mark.asyncio
+async def test_on_the_wall_clock_too_the_scheduler_runs_the_armed_retry_for_a_lost_observation(tmp_path, monkeypatch):
+    """The test above owns the clock; this one does not. The same clean
+    connection and the same lost observation, with the Trader's own scheduler
+    (reactivex's, on the wall clock) and the retry period cut to 50 ms: the
+    retry it runs asks the broker and is acknowledged, and nothing else here
+    asks for a replay. The deadlines only stop a wrong implementation from
+    hanging the suite; nothing is asserted about how long it took."""
+    monkeypatch.setattr(Trader, '_EXECUTION_REPLAY_RETRY_S', 0.05)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, tracker = stack.gateway, stack.tracker
+        _entry, stop, _cover, _foreign = script_session(gateway)
+        await stack.connect()
+        await stack.settled()
+        assert stack.trader._execution_history_ready is True and tracker.health['healthy'] is True
+
+        asked = gateway.count('completedOrders')
+        refuse_one_observation(stack, stop)
+        assert tracker.health['replay_required'] is True, 'owed from this instant; no retry has run in between'
+        await gateway.received('completedOrders', count=asked + 1)
+        await until(lambda: not tracker.health['replay_required'], 'the armed retry\'s replay to be acknowledged')
+        assert tracker.health['healthy'] is True
 
 
 @pytest.mark.asyncio

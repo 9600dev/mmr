@@ -3,8 +3,9 @@
 ``Trader.setup_subscriptions`` is where broker truth is wired in: it feeds IB's
 order statuses and executions to the order tracker (every ORDER_FILLED row in
 the ledger starts there), replays the broker's history on every connection,
-arms the retry for a replay that failed, and records that THIS connection has
-read positions - the one fact that lets an empty position list mean "flat".
+arms the retry for a replay that failed - or that the tracker comes to owe
+later -, and records that THIS connection has read positions - the one fact
+that lets an empty position list mean "flat".
 No test ran it to the end: until 2026-12-10 the only caller in the suite
 parked at the book subscription, and each of those lines could be deleted
 with every test green.
@@ -34,6 +35,10 @@ from trader.trading.trading_runtime import Trader
 ACCOUNT, MASTER = 'DU_WIRING', 'U_MASTER'
 AAA, BBB = stock('AAA', 111), stock('BBB', 222)
 STOP, COVER, ENTRY, FOREIGN = 3131, 3232, 3030, 9131          # permanent ids
+# The replay retry's period where a test owns the clock: sooner than anything
+# else setup_subscriptions arms (the PnL push at 10 s, the pulse at 30 s), so
+# that one period passing runs the retry and nothing beside it.
+RETRY_EVERY = 1.0
 
 
 def script_book(gateway):
@@ -248,7 +253,8 @@ async def test_a_replay_that_failed_at_connect_is_retried_without_anyone_asking(
 
 
 @pytest.mark.asyncio
-async def test_what_the_first_connection_learns_before_the_journal_is_attached_is_journaled_when_it_is(tmp_path):
+async def test_what_the_first_connection_learns_before_the_journal_is_attached_is_journaled_when_it_is(
+        tmp_path, monkeypatch):
     """Trader.connect() opens the socket first and attaches the tracker's
     journal further down, and it runs the event loop in between (to start the
     message bus): the connected event - feeds, replay and all - can run with
@@ -256,16 +262,24 @@ async def test_what_the_first_connection_learns_before_the_journal_is_attached_i
     held in memory. Once the journal is attached it must be in the ledger,
     once - the broker will not say it again unasked. And until a replay has
     been acknowledged WITH the journal attached, opens stay suspended; the
-    retry armed by setup_subscriptions is what ends that."""
+    retry armed by setup_subscriptions is what ends that.
+
+    Nobody calls that retry here. The connect-time replay did not fail - the
+    broker's history was read - so a retry armed only after a FAILED replay
+    would never run, and opens would stay refused until a snapshot or a
+    reconnect happened to replay. The clock is the test's; the job that runs
+    when its period has passed is the one setup_subscriptions armed."""
+    monkeypatch.setattr(Trader, '_EXECUTION_REPLAY_RETRY_S', RETRY_EVERY)
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
         script_book(stack.gateway)
-        trader = stack.trader
+        trader, clock = stack.trader, stack.own_the_clock()
         trader.order_tracker.close(timeout=2)
         trader.order_tracker = OrderLifecycleTracker(None)        # as Trader.__init__ leaves it: no journal yet
         await stack.connect()
         tracker = trader.order_tracker
         assert stack.fills() == [] and tracker.health['pending'] > 0, 'heard and held; nothing is journaled yet'
         assert tracker.health['replay_required'] is True and tracker.health['healthy'] is False
+        assert trader._execution_history_ready is True, 'the history WAS read: the connect-time replay did not fail'
 
         tracker.set_event_store(trader.event_store)               # Trader.connect(), further down
         await stack.settled()
@@ -276,10 +290,12 @@ async def test_what_the_first_connection_learns_before_the_journal_is_attached_i
         assert tracker.health['replay_required'] is True and tracker.health['healthy'] is False, (
             'no replay has been acknowledged with the journal attached')
 
-        retry = trader._retry_execution_replay_if_required()
-        assert retry is not None and await retry is True
+        asked = stack.gateway.count('completedOrders')
+        assert clock.advance(RETRY_EVERY) == 1, 'the retry armed at connect is due, and nothing else is'
+        await stack.gateway.received('completedOrders', count=asked + 1)
+        await until(lambda: not tracker.health['replay_required'], 'the armed retry\'s replay to be acknowledged')
         await stack.settled()
-        assert tracker.health['replay_required'] is False and tracker.health['healthy'] is True
+        assert tracker.health['healthy'] is True
         assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)] and len(stack.fills()) == 1
 
 
