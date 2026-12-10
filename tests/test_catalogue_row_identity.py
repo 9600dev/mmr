@@ -1,0 +1,634 @@
+"""A stored catalogue row and the instrument it stands for.
+
+The catalogue (the universes in DuckDB) is the table every symbol and conId is
+read from: `buy BHP`, `approve` of a pinned conId, the strategy runtime's
+subscriptions. This file follows a row from the writer that stores it to the
+contract an order is built from, one security type at a time (G100), and pins
+the accessor's own identity decisions - int vs text, the exchange and type
+filters, `TICKER.EXCHANGE`, one row per identical definition, the type ranking -
+which at a46ee8a no mutation run measured.
+
+Stack: the real SDK, the real service methods and a real UniverseAccessor on a
+temp DuckDB file; IB is scripted (``catalogue_harness``). The writers exercised
+are production's: the trader's portfolio writer and its wipe at start-up,
+``UniverseAccessor.insert / update / delete / update_from_csv_str``, and the
+deploy-time registration.
+
+``xfail(strict)`` tests assert the CORRECT behaviour and name the defect.
+"""
+from __future__ import annotations
+
+import asyncio
+from types import SimpleNamespace
+
+import pytest
+from eventkit import Event
+from ib_async import Contract, PortfolioItem
+
+import trader.trading.trading_runtime as trading_runtime
+from catalogue_harness import (
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, STM_MILAN, STM_PARIS, TOKYO_4391,
+    Service, catalogue_config, definition, details, listings, run_cli, sdk_for, stored, stored_ids,
+)
+from trader.data import universe as universe_module
+from trader.data.data_access import SecurityDefinition
+from trader.data.universe import Universe, UniverseAccessor
+from trader.trading.trading_runtime import Trader
+
+AIG_SMART = dict(con_id=61319701, symbol='AIG', exchange='SMART', primary='NYSE', currency='USD',
+                 valid='SMART,NYSE')
+AIG_HOME = dict(con_id=61319701, symbol='AIG', exchange='NYSE', primary='NYSE', currency='USD',
+                valid='SMART,NYSE')
+AAPL = dict(con_id=265598, symbol='AAPL', exchange='SMART', primary='NASDAQ', currency='USD',
+            valid='SMART,NASDAQ')
+
+# One row per security type the order path trades, each with what makes it NOT a unit fixture:
+# a non-US listing in another currency, an option and a future with multipliers, a currency
+# pair whose quote currency is not USD.
+ROWS_BY_TYPE = {
+    'STK-US': AMD,
+    'STK-ASX': BHP_ASX,
+    'OPT': AAPL_PUT,
+    'FUT': ES_DEC,
+    'CASH': EURGBP,
+}
+
+
+@pytest.fixture
+def db(tmp_path):
+    return str(tmp_path / 'catalogue.duckdb')
+
+
+def accessor_for(db) -> UniverseAccessor:
+    return UniverseAccessor(db, LIBRARY)
+
+
+# ---------------------------------------------------------------------------
+# One stored row per security type: conId and symbol name the same instrument
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('kind', sorted(ROWS_BY_TYPE))
+def test_a_stored_row_answers_its_conid_and_its_symbol_with_the_same_instrument(db, kind):
+    """Stored once, read by a NEW process: resolve(conId) and resolve(symbol) return exactly
+    the stored row, and the contract an order would carry has that row's conId, symbol,
+    security type, currency and multiplier whichever of the two named it. IB is not asked."""
+    row = definition(**ROWS_BY_TYPE[kind])
+    accessor_for(db).insert('watch', row)
+    accessor_for(db).insert('other', definition(**STM_MILAN))      # a second instrument beside it
+
+    service = Service(accessor_for(db), ib=listings(*ROWS_BY_TYPE.values()))
+    sdk = sdk_for(service)
+    assert sdk.resolve(row.conId, sec_type=row.secType) == [row]
+    assert sdk.resolve(row.symbol, sec_type=row.secType) == [row]
+
+    by_conid = sdk._resolve_contract(row.conId, sec_type=row.secType)
+    by_symbol = sdk._resolve_contract(row.symbol, sec_type=row.secType)
+    assert by_conid == by_symbol                                   # every field of the contract
+    assert (by_conid.conId, by_conid.symbol, by_conid.secType, by_conid.currency, by_conid.multiplier) == (
+        row.conId, row.symbol, row.secType, row.currency, row.multiplier)
+    assert type(by_conid.conId) is int and by_conid.conId > 0
+    assert service.ib_requests == []
+
+
+@pytest.mark.parametrize('kind', sorted(ROWS_BY_TYPE))
+def test_a_contract_built_from_a_row_carries_all_seven_identity_fields(kind):
+    """``to_contract`` (market-data and history subscriptions, the data service) keeps the
+    security type, conId, symbol, currency, both venue fields and the multiplier."""
+    row = definition(**ROWS_BY_TYPE[kind])
+    for contract in (SecurityDefinition.to_contract(row), Universe.to_contract(row)):
+        assert (contract.secType, contract.conId, contract.symbol, contract.currency, contract.exchange,
+                contract.primaryExchange, contract.multiplier) == (
+            row.secType, row.conId, row.symbol, row.currency, row.exchange, row.primaryExchange, row.multiplier)
+
+
+def test_a_contract_passes_through_to_contract_unchanged_and_anything_else_is_refused():
+    contract = Contract(conId=4036812, symbol='BHP', secType='STK', exchange='ASX', currency='AUD')
+    assert Universe.to_contract(contract) is contract
+    with pytest.raises(ValueError, match='unable to cast'):
+        Universe.to_contract('BHP')
+
+
+def test_a_definition_built_from_ib_details_keeps_what_routes_it(db):
+    """IB's `validExchanges` is what lets a non-US listing go out through SMART; a row built
+    from contract details keeps it, and the order contract is SMART with the listing venue."""
+    row = definition(4036812, 'BHP', 'ASX', 'ASX', 'AUD', valid='ASX,SMART,CHIXAU')
+    assert row.validExchanges == 'ASX,SMART,CHIXAU'
+    sdk = sdk_for(Service(accessor_for(db), ib=lambda contract: [
+        details(4036812, 'BHP', 'ASX', 'ASX', 'AUD', valid='ASX,SMART,CHIXAU')]))
+    contract = sdk._resolve_contract('BHP')
+    assert (contract.conId, contract.exchange, contract.primaryExchange) == (4036812, 'SMART', 'ASX')
+
+
+def test_a_details_row_with_no_contract_has_no_identity():
+    """IB can return details with no contract: the row says so (conId -1, blank fields) and
+    never borrows an identity."""
+    from ib_async import ContractDetails
+    row = SecurityDefinition.from_contract_details(ContractDetails(contract=None, validExchanges='SMART'))
+    assert (row.conId, row.symbol, row.secType, row.currency, row.exchange, row.primaryExchange,
+            row.multiplier) == (-1, '', '', '', '', '', '')
+
+
+# ---------------------------------------------------------------------------
+# The accessor: which rows answer a question
+# ---------------------------------------------------------------------------
+
+def test_an_int_is_a_conid_and_text_is_a_ticker_even_when_the_text_is_a_number(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('us', [definition(**AMD)]))
+    accessor.update(Universe('jp', [definition(**TOKYO_4391)]))
+    assert accessor.resolve_symbol(4391) == [definition(**AMD)]
+    assert accessor.resolve_symbol('4391') == [definition(**TOKYO_4391)]
+    assert accessor.resolve_symbol('AMD') == [definition(**AMD)]
+    assert accessor.resolve_symbol(128221987) == [definition(**TOKYO_4391)]
+    assert accessor.resolve_symbol(4392) == [] and accessor.resolve_symbol('4392') == []
+    # ... and stays exact once the answers above are remembered: a float that EQUALS a stored
+    # conId (a number read back from a frame) is not that conId, cold or warm
+    assert accessor.resolve_symbol(4391.0) == [] and accessor.resolve_symbol(128221987.0) == []
+    assert accessor.resolve_symbol(4391) == [definition(**AMD)]
+
+
+def test_a_ticker_question_is_answered_with_every_listing_and_first_only_with_the_first(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**BHP_ADR), definition(**AMD)]))
+    assert accessor.resolve_symbol('BHP') == [definition(**BHP_ASX), definition(**BHP_ADR)]
+    assert accessor.resolve_symbol('BHP', first_only=True) == [definition(**BHP_ASX)]
+    # ... and the truncated answer never becomes what the next full question gets
+    assert accessor.resolve_symbol('BHP') == [definition(**BHP_ASX), definition(**BHP_ADR)]
+
+
+def test_the_exchange_hint_matches_the_route_or_the_listing_venue_exactly(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AIG_SMART), definition(**BHP_ASX), definition(**BHP_ADR)]))
+    assert accessor.resolve_symbol('AIG', exchange='NYSE') == [definition(**AIG_SMART)]     # listing venue
+    assert accessor.resolve_symbol('AIG', exchange='SMART') == [definition(**AIG_SMART)]    # route
+    assert accessor.resolve_symbol('AIG', exchange='NASDAQ') == []
+    assert accessor.resolve_symbol('BHP', exchange='ASX') == [definition(**BHP_ASX)]
+    assert accessor.resolve_symbol('BHP', exchange='NYSE') == [definition(**BHP_ADR)]
+    assert accessor.resolve_symbol(4036812, exchange='NYSE') == []
+    # TODAY the catalogue's venue comparison is case-sensitive (the SDK's own is not)
+    assert accessor.resolve_symbol('BHP', exchange='asx') == []
+
+
+def test_the_security_type_hint_is_exact_and_the_universe_hint_names_one_universe(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('stocks', [definition(**AAPL)]))
+    accessor.update(Universe('derivs', [definition(**AAPL_PUT)]))
+    assert accessor.resolve_symbol('AAPL', sec_type='STK') == [definition(**AAPL)]
+    assert accessor.resolve_symbol('AAPL', sec_type='OPT') == [definition(**AAPL_PUT)]
+    assert accessor.resolve_symbol('AAPL', sec_type='FUT') == []
+    assert accessor.resolve_symbol(700010, sec_type='STK') == []
+    assert accessor.resolve_symbol('AAPL', universe='derivs') == [definition(**AAPL_PUT)]
+    assert accessor.resolve_symbol('AAPL', universe='stocks') == [definition(**AAPL)]
+    assert accessor.resolve_symbol('AAPL', universe='nowhere') == []
+    assert accessor.resolve_symbol(265598, universe='derivs') == []
+
+
+def test_rows_for_a_ticker_come_back_stock_first_then_option_then_future_then_the_rest(db):
+    """Stored warrant first and stock last; answered stock, option, future, then the types
+    with no rank in stored order (a warrant and a currency pair here)."""
+    warrant = definition(900001, 'AAPL', 'FWB', 'FWB', 'EUR', sec_type='WAR')
+    pair = definition(900002, 'AAPL', 'IDEALPRO', '', 'USD', sec_type='CASH')
+    future = definition(900003, 'AAPL', 'CME', '', 'USD', sec_type='FUT', multiplier='100')
+    accessor = accessor_for(db)
+    accessor.update(Universe('everything', [warrant, future, pair, definition(**AAPL_PUT), definition(**AAPL)]))
+    assert [row.secType for row in accessor.resolve_symbol('AAPL')] == ['STK', 'OPT', 'FUT', 'WAR', 'CASH']
+    assert accessor.resolve_symbol('AAPL', first_only=True) == [definition(**AAPL)]
+
+
+def test_ticker_dot_exchange_means_that_ticker_on_that_exchange(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**BHP_ADR)]))
+    assert accessor.resolve_symbol('BHP.ASX') == [definition(**BHP_ASX)]
+    assert accessor.resolve_symbol('BHP.NYSE') == [definition(**BHP_ADR)]
+    assert accessor.resolve_symbol('BHP.LSE') == []
+    assert sorted(row.conId for row in accessor.resolve_symbol('BHP')) == [4721, 4036812]
+    # through the SDK and the service, the same notation reaches the catalogue
+    sdk = sdk_for(Service(accessor))
+    assert sdk.resolve('BHP.ASX') == [definition(**BHP_ASX)]
+
+
+def test_a_ticker_that_contains_a_dot_is_found_only_with_an_exchange_hint(db):
+    """TODAY: `RCI.B` without a hint is read as ticker RCI on exchange B and finds nothing; the
+    hint switches the dot notation off."""
+    row = definition(7001, 'RCI.B', 'SMART', 'TSE', 'CAD')
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [row]))
+    assert accessor.resolve_symbol('RCI.B') == []
+    assert accessor.resolve_symbol('RCI.B', exchange='TSE') == [row]
+
+
+def test_identical_rows_in_two_universes_are_one_answer_and_both_places(db):
+    """The same definition stored in `portfolio` and in `downloads`: one row for a caller that
+    wants the instrument, both (universe, row) pairs for one that wants to know where."""
+    row = definition(**AIG_SMART)
+    accessor = accessor_for(db)
+    accessor.update(Universe('portfolio', [row]))
+    accessor.update(Universe('downloads', [row]))
+    assert accessor.resolve_symbol('AIG') == [row]
+    assert accessor.resolve_symbol(61319701) == [row]
+    assert accessor.resolve_universe_name('AIG') == [('portfolio', row), ('downloads', row)]
+    assert [(u.name, d) for u, d in accessor.resolve_universe(61319701)] == [('portfolio', row), ('downloads', row)]
+    assert accessor.resolve_universe_name(61319701, first_only=True) == [('portfolio', row)]
+    assert accessor.resolve_universe_name('AIG', universe='downloads') == [('downloads', row)]
+    assert accessor.resolve_universe_name('AIG', exchange='NASDAQ') == []
+    assert accessor.resolve_universe_name('AIG', sec_type='OPT') == []
+
+
+def test_one_instrument_stored_with_two_routes_is_one_listing_for_an_order(db):
+    """AIG in `portfolio` (SMART) and `downloads` (the home-listing row): two stored rows, one
+    conId. An order by ticker is for that one instrument - not 'ambiguous'."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('portfolio', [definition(**AIG_SMART)]))
+    accessor.update(Universe('downloads', [definition(**AIG_HOME)]))
+    service = Service(accessor)
+    sdk = sdk_for(service)
+    assert [row.conId for row in sdk.resolve('AIG')] == [61319701, 61319701]
+    assert sdk._resolve_contract('AIG').conId == 61319701
+    sdk.sell('AIG', quantity=10, market=True)
+    assert service.sent_conids() == [61319701]
+
+
+def test_conflicting_multipliers_for_one_instrument_refuse_cold_and_warm(db):
+    """Two rows of one conId that disagree on the multiplier (100 vs 10): the catalogue refuses
+    to answer rather than size an order on either, on the first question and on every later one."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('a', [definition(**AAPL_PUT)]))
+    accessor.update(Universe('b', [definition(**dict(AAPL_PUT, multiplier='10'))]))
+    for _ in range(2):
+        with pytest.raises(ValueError, match='Conflicting multipliers for conId 700010'):
+            accessor.resolve_symbol(700010)
+        with pytest.raises(ValueError, match='Conflicting multipliers'):
+            accessor.resolve_symbol('AAPL', first_only=True)
+    # numerically equal spellings are not a conflict
+    accessor.update(Universe('b', [definition(**dict(AAPL_PUT, multiplier='100.0'))]))
+    assert [row.multiplier for row in accessor.resolve_symbol(700010)] == ['100', '100.0']
+
+
+# ---------------------------------------------------------------------------
+# The accessor: universes
+# ---------------------------------------------------------------------------
+
+def test_a_universe_that_was_never_written_reads_as_empty_and_is_not_created(db):
+    accessor = accessor_for(db)
+    first = accessor.get('never_written')
+    assert (first.name, first.security_definitions) == ('never_written', [])
+    first.security_definitions.append(definition(**AMD))           # a caller's list, not a shared one
+    assert accessor.get('another').security_definitions == []
+    assert accessor.list_universes() == [] and accessor.get_all() == []
+
+
+def test_a_stored_object_that_is_not_a_universe_is_not_read_as_one(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AMD)]))
+    accessor.library.write('settings', {'not': 'a universe'})
+    assert accessor.get('settings') is None
+    assert [universe.name for universe in accessor.get_all()] == ['watch']
+    assert accessor.list_universes_count() == {'watch': 1}
+    assert accessor.resolve_symbol('AMD') == [definition(**AMD)]
+
+
+def test_counts_and_contents_follow_the_store(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**BHP_ADR)]))
+    accessor.update(Universe('portfolio', [definition(**AMD)]))
+    accessor.update(Universe('empty', []))
+    accessor.update(Universe('_internal', [definition(**STM_PARIS)]))
+    assert accessor.list_universes_count() == {'portfolio': 1, 'empty': 0, 'watch': 2}
+    assert [(u.name, len(u.security_definitions)) for u in accessor.get_all()] == [
+        ('portfolio', 1), ('empty', 0), ('watch', 2)]
+    assert accessor.get('watch').name == 'watch'
+    assert accessor.get('_internal').security_definitions == [definition(**STM_PARIS)]   # hidden, not gone
+
+
+def test_find_contract_names_the_first_universe_that_holds_the_conid(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**AMD)]))
+    accessor.update(Universe('portfolio', [definition(**AMD)]))
+    assert accessor.find_contract(Contract(conId=4391)).name == 'portfolio'
+    assert accessor.find_contract(Contract(conId=4036812)).name == 'watch'
+    assert accessor.find_contract(Contract(conId=4721)) is None
+    # by conId only: another instrument with the same ticker is not "found"
+    assert accessor.find_contract(Contract(conId=999, symbol='AMD')) is None
+
+
+def test_a_universe_finds_a_row_by_conid_or_by_ticker_and_never_confuses_the_two():
+    universe = Universe('jp', [definition(**AMD), definition(**TOKYO_4391), definition(**BHP_ASX)])
+    assert universe.find_symbol(4391) == definition(**AMD)
+    assert universe.find_symbol('4391') == definition(**TOKYO_4391)
+    assert universe.find_symbol('BHP') == definition(**BHP_ASX)
+    assert universe.find_symbol('BHP.ASX') is None and universe.find_symbol(4392) is None
+    assert universe.find_symbol('128221987') is None
+    assert universe.find_contract(Contract(conId=4036812)) == definition(**BHP_ASX)
+    assert universe.find_contract(Contract(conId=4391, symbol='4391')) == definition(**AMD)
+    assert universe.find_contract(Contract(conId=1, symbol='BHP')) is None
+    assert (universe.name, len(universe.security_definitions)) == ('jp', 3)
+
+
+# ---------------------------------------------------------------------------
+# The accessor: writers
+# ---------------------------------------------------------------------------
+
+def test_insert_appends_one_row_and_a_new_process_reads_it(db):
+    accessor = accessor_for(db)
+    accessor.insert('watch', definition(**BHP_ASX))
+    accessor.insert('watch', definition(**BHP_ADR))
+    accessor.insert('other', definition(**AMD))
+    assert stored(db, 'watch') == [definition(**BHP_ASX), definition(**BHP_ADR)]
+    assert stored(db, 'other') == [definition(**AMD)]
+
+
+def test_update_replaces_exactly_the_named_universe(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**AMD)]))
+    accessor.update(Universe('other', [definition(**STM_PARIS)]))
+    accessor.update(Universe('watch', [definition(**BHP_ADR)]))
+    assert stored(db, 'watch') == [definition(**BHP_ADR)]
+    assert stored(db, 'other') == [definition(**STM_PARIS)]
+
+
+def test_delete_removes_exactly_the_named_universe(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX)]))
+    accessor.update(Universe('other', [definition(**AMD)]))
+    accessor.delete('watch')
+    assert accessor_for(db).list_universes() == ['other']
+    assert stored(db, 'watch') == [] and stored(db, 'other') == [definition(**AMD)]
+    accessor.delete('never_written')                               # nothing to delete is not an error
+    assert accessor_for(db).list_universes() == ['other']
+
+
+@pytest.mark.parametrize('writer', ['update', 'insert', 'delete', 'import'])
+def test_a_write_through_an_accessor_is_seen_by_its_next_answer(db, writer):
+    """The accessor remembers answers; its OWN write must make it forget them, whichever
+    writer it was - or a running service would keep trading the row it just replaced."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ADR)]))
+    assert accessor.resolve_symbol('BHP') == [definition(**BHP_ADR)]         # now remembered
+    assert accessor.resolve_symbol(4721) == [definition(**BHP_ADR)]
+    if writer == 'update':
+        accessor.update(Universe('watch', [definition(**BHP_ASX)]))
+        expected = [definition(**BHP_ASX)]
+    elif writer == 'insert':
+        accessor.insert('watch', definition(**BHP_ASX))
+        expected = [definition(**BHP_ADR), definition(**BHP_ASX)]
+    elif writer == 'delete':
+        accessor.delete('watch')
+        expected = []
+    else:
+        accessor.update_from_csv_str('watch', 'symbol,conId,secType,exchange,currency\nBHP,4036812,STK,ASX,AUD\n')
+        expected = accessor_for(db).resolve_symbol('BHP')
+        assert len(expected) == 2
+    assert accessor.resolve_symbol('BHP') == expected
+
+
+def test_a_csv_import_returns_the_number_of_rows_and_leaves_missing_columns_blank(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('imported', [definition(**AMD)]))
+    count = accessor.update_from_csv_str(
+        'imported', 'symbol,exchange,currency,longName\nBHP,ASX,AUD,BHP GROUP\nSTM,SBF,EUR,STMICRO\n')
+    assert count == 2
+    kept, bhp, stm = stored(db, 'imported')
+    assert kept == definition(**AMD)
+    assert (bhp.symbol, bhp.exchange, bhp.currency, bhp.longName, bhp.primaryExchange, bhp.secType) == (
+        'BHP', 'ASX', 'AUD', 'BHP GROUP', '', '')
+    assert (stm.symbol, stm.exchange, stm.currency, stm.longName) == ('STM', 'SBF', 'EUR', 'STMICRO')
+    assert accessor.update_from_csv_str('imported', 'symbol,exchange\n') == 0
+    assert len(stored(db, 'imported')) == 3
+
+
+@pytest.mark.parametrize('path,looks_like_a_path', [
+    ('/var/data/mmr.duckdb', True),
+    ('/var/data/catalogue', True),            # absolute, whatever the suffix
+    ('~/mmr/data/mmr.duckdb', True),
+    ('~/mmr/data/catalogue', True),
+    ('data/mmr.duckdb', True),                # relative, by its suffix
+    ('mmr.duckdb', True),
+    ('localhost', False),                     # the host name of the store this replaced
+    ('data/mmr.db', False),
+    ('', False),
+])
+def test_which_database_file_the_accessor_opens(monkeypatch, path, looks_like_a_path):
+    """TODAY, pinned by name: a `duckdb_path` that is absolute, starts with `~` or ends in
+    `.duckdb` is opened as given; ANYTHING ELSE silently selects the default database
+    (a mistyped path reads another catalogue - reader's D55; no refusal exists)."""
+    opened = []
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: opened.append(db_path) or object())
+    monkeypatch.setattr(universe_module, '_default_db_path', lambda: '<the default database>')
+    accessor = UniverseAccessor(path, 'Universes')
+    assert opened == [path if looks_like_a_path else '<the default database>']
+    assert (accessor.duckdb_path, accessor.universe_library) == (path, 'Universes')
+
+
+# ---------------------------------------------------------------------------
+# Writers outside the accessor: the trader's portfolio universe
+# ---------------------------------------------------------------------------
+
+def _bare_trader(db) -> Trader:
+    trader = object.__new__(Trader)
+    trader.universe_accessor = accessor_for(db)
+    trader._known_portfolio_conids = set()
+    return trader
+
+
+def _holding(con_id, symbol, exchange, currency) -> PortfolioItem:
+    return PortfolioItem(contract=Contract(conId=con_id, symbol=symbol, secType='STK', exchange=exchange,
+                                           currency=currency),
+                         position=140.0, marketPrice=71.25, marketValue=9975.0, averageCost=69.8,
+                         unrealizedPNL=203.0, realizedPNL=0.0, account='DU1234567')
+
+
+def test_a_new_holding_is_stored_from_the_first_details_row_ib_gives_for_its_conid(db):
+    """IB answers the conId question with the SMART row first and the direct row second: the
+    row stored in `portfolio` is the first, it carries the holding's conId, and it is stored
+    once however often the position is reported."""
+    asked = []
+
+    async def contract_details(contract):
+        asked.append(contract)
+        return [details(**AIG_SMART), details(**AIG_HOME)]
+
+    trader = _bare_trader(db)
+    trader.client = SimpleNamespace(get_contract_details_async=contract_details)
+    accessor_for(db).update(Universe('portfolio', [definition(**AMD)]))
+    for _ in range(3):
+        asyncio.run(trader.update_portfolio_universe(_holding(61319701, 'AIG', 'NYSE', 'USD')))
+    assert stored(db, 'portfolio') == [definition(**AMD), definition(**AIG_SMART)]
+    assert [(c.conId, c.symbol, c.exchange) for c in asked] == [(61319701, '', '')]   # by conId alone, once
+    # and from then on the running trader resolves the holding by ticker and by conId
+    assert trader.universe_accessor.resolve_symbol('AIG') == [definition(**AIG_SMART)]
+    assert trader.universe_accessor.resolve_symbol(61319701) == [definition(**AIG_SMART)]
+
+
+@pytest.mark.parametrize('answer', ['nothing', 'failure'])
+def test_a_holding_ib_cannot_describe_is_left_out_of_the_catalogue(db, answer):
+    """No details, or a failed lookup: nothing is stored for the holding (and nothing else is
+    lost); the next report of the position asks again."""
+    calls = []
+
+    async def contract_details(contract):
+        calls.append(contract.conId)
+        if answer == 'failure':
+            raise TimeoutError('contract details timed out')
+        return []
+
+    trader = _bare_trader(db)
+    trader.client = SimpleNamespace(get_contract_details_async=contract_details)
+    accessor_for(db).update(Universe('portfolio', [definition(**AMD)]))
+    asyncio.run(trader.update_portfolio_universe(_holding(61319701, 'AIG', 'NYSE', 'USD')))
+    asyncio.run(trader.update_portfolio_universe(_holding(61319701, 'AIG', 'NYSE', 'USD')))
+    assert stored(db, 'portfolio') == [definition(**AMD)]
+    assert calls == [61319701, 61319701]
+
+
+def test_the_wipe_empties_the_portfolio_universe_and_nothing_else(db):
+    trader = _bare_trader(db)
+    trader.universe_accessor.update(Universe('portfolio', [definition(**BHP_ASX), definition(**AMD)]))
+    trader.universe_accessor.update(Universe('watch', [definition(**BHP_ADR)]))
+    assert trader.universe_accessor.resolve_symbol('BHP') == [definition(**BHP_ASX), definition(**BHP_ADR)]
+    Trader.clear_portfolio_universe(trader)
+    assert stored(db, 'portfolio') == []
+    assert stored(db, 'watch') == [definition(**BHP_ADR)]
+    assert accessor_for(db).list_universes() == ['portfolio', 'watch']       # emptied, not deleted
+    # the trader's own next answer no longer includes the wiped row
+    assert trader.universe_accessor.resolve_symbol('BHP') == [definition(**BHP_ADR)]
+    assert trader.universe_accessor.resolve_symbol(4036812) == []
+
+
+def test_a_trader_start_empties_the_portfolio_universe_before_it_reaches_the_gateway(db, tmp_path, monkeypatch):
+    """The real ``Trader.connect()`` body with the gateway refusing the connection: by then the
+    catalogue it opened is the configured one and `portfolio` is empty - yesterday's holdings
+    do not answer a ticker today - while every other universe is untouched."""
+    accessor_for(db).update(Universe('portfolio', [definition(**BHP_ASX), definition(**AMD)]))
+    accessor_for(db).update(Universe('watch', [definition(**BHP_ADR)]))
+    reached = []
+
+    class GatewayDown:
+        def __init__(self, **kwargs):
+            self.ib = SimpleNamespace(connectedEvent=Event('connectedEvent'),
+                                      disconnectedEvent=Event('disconnectedEvent'))
+
+        def connect(self):
+            reached.append(stored_ids(db, 'portfolio'))
+            raise ConnectionRefusedError('gateway is not up')
+
+    monkeypatch.setattr(trading_runtime, 'IBAIORx', GatewayDown)
+    trader = object.__new__(Trader)
+    trader.ib_server_address, trader.ib_server_port = '127.0.0.1', 1
+    trader.trading_runtime_ib_client_id, trader.ib_account = 905, 'DU1234567'
+    trader.history_duckdb_path = str(tmp_path / 'history.duckdb')
+    trader.duckdb_path, trader.universe_library = db, LIBRARY
+    with pytest.raises(ConnectionRefusedError):
+        Trader.connect.__wrapped__(trader)                         # the body, without the retry decorator
+    assert reached == [[]], 'the portfolio universe still held rows when the gateway was contacted'
+    assert stored(db, 'portfolio') == []
+    assert stored(db, 'watch') == [definition(**BHP_ADR)]
+    assert (trader.universe_accessor.duckdb_path, trader.universe_accessor.universe_library) == (db, LIBRARY)
+
+
+# ---------------------------------------------------------------------------
+# Writers outside the accessor: the deploy-time registration
+# ---------------------------------------------------------------------------
+
+STRATEGY_SOURCE = '''
+from trader.trading.strategy import Strategy
+
+
+class Quiet(Strategy):
+    def on_prices(self, prices):
+        return None
+'''
+
+
+def _deploy(db, tmp_path, monkeypatch, capsys, ib, conid):
+    """`mmr strategies deploy quiet --conids N` with the real handler; the short-lived SDK it
+    builds is a real MMR over the scripted service."""
+    import trader.sdk
+    catalogue_config(monkeypatch, db, strategy_config_file=str(tmp_path / 'strategy_runtime.yaml'),
+                     zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1)
+    service = Service(accessor_for(db), ib=ib)
+
+    def connected(*args, **kwargs):
+        sdk = sdk_for(service)
+        sdk.connect = lambda *a, **k: sdk
+        sdk.close = lambda: None
+        return sdk
+
+    monkeypatch.setattr(trader.sdk, 'MMR', connected)
+    module = tmp_path / 'quiet.py'
+    module.write_text(STRATEGY_SOURCE)
+    run_cli(sdk_for(service), capsys, 'strategies', 'deploy', 'quiet', '--conids', str(conid),
+            '--module', str(module), '--class', 'Quiet')
+    return service
+
+
+def test_deploy_registers_an_unknown_conid_in_downloads_from_ibs_answer(db, tmp_path, monkeypatch, capsys):
+    service = _deploy(db, tmp_path, monkeypatch, capsys, listings(AAPL, AMD), 265598)
+    assert stored(db, 'downloads') == [definition(**AAPL)]
+    assert [c.conId for c in service.ib_requests] == [265598]
+
+
+def test_deploy_does_not_register_a_conid_some_universe_already_holds(db, tmp_path, monkeypatch, capsys):
+    accessor_for(db).update(Universe('watch', [definition(**AAPL)]))
+    service = _deploy(db, tmp_path, monkeypatch, capsys, listings(AAPL), 265598)
+    assert stored(db, 'downloads') == [] and service.ib_requests == []
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-70: the deploy-time registration appends resolved[0] to `downloads` '
+                                       'without comparing its conId with the one deployed')
+def test_deploy_registers_only_the_conid_it_was_given(db, tmp_path, monkeypatch, capsys):
+    """Whatever IB answers the conId question with, a row of ANOTHER instrument is never
+    registered for it (sdk._resolve_contract makes this comparison; this writer does not)."""
+    _deploy(db, tmp_path, monkeypatch, capsys, lambda contract: [details(**AAPL)], 111)
+    assert [row.conId for row in stored(db, 'downloads')] in ([], [111])
+
+
+# ---------------------------------------------------------------------------
+# The currency pairs: one base currency, two rows
+# ---------------------------------------------------------------------------
+
+def test_two_pairs_with_one_base_currency_are_two_rows_told_apart_by_conid(db):
+    accessor = accessor_for(db)
+    accessor.update(Universe('portfolio', [definition(**EURUSD), definition(**EURGBP)]))
+    sdk = sdk_for(Service(accessor))
+    assert sdk.resolve(12087792, sec_type='CASH') == [definition(**EURUSD)]
+    assert sdk.resolve(12087807, sec_type='CASH') == [definition(**EURGBP)]
+    assert sdk._resolve_contract(12087807, sec_type='CASH').currency == 'GBP'
+    assert sdk._resolve_contract('EUR', sec_type='CASH', currency='GBP').conId == 12087807
+    with pytest.raises(ValueError, match='Ambiguous contract'):
+        sdk._resolve_contract('EUR', sec_type='CASH')
+
+
+# ---------------------------------------------------------------------------
+# Owner decision 19: nothing without an identity enters the catalogue
+# ---------------------------------------------------------------------------
+
+ROWS_WITHOUT_AN_IDENTITY = {
+    'a text conId': definition('4391', 'AMD', 'SMART', 'NASDAQ', 'USD'),
+    'conId 0': definition(0, 'AMD', 'SMART', 'NASDAQ', 'USD'),
+    'conId -1': definition(-1, 'AMD', 'SMART', 'NASDAQ', 'USD'),
+    'no symbol': definition(4391, '', 'SMART', 'NASDAQ', 'USD'),
+    'no security type': definition(4391, 'AMD', 'SMART', 'NASDAQ', 'USD', sec_type=''),
+    'no currency': definition(4391, 'AMD', 'SMART', 'NASDAQ', ''),
+}
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 19 - UniverseAccessor.insert / update store whatever they are '
+                                       'handed: a text, zero or negative conId, a blank symbol, security type or '
+                                       'currency (three existing tests require the text-conId shape to be storable)')
+@pytest.mark.parametrize('writer', ['insert', 'update'])
+@pytest.mark.parametrize('flaw', sorted(ROWS_WITHOUT_AN_IDENTITY))
+def test_a_row_without_an_identity_never_enters_the_catalogue(db, flaw, writer):
+    """The assessment's property 3, stated for the two writers every other writer goes
+    through: a row whose conId is not a positive int, or that names no symbol, security type or
+    currency, is refused at the write - the universe holds afterwards exactly what it held."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX)]))
+    row = ROWS_WITHOUT_AN_IDENTITY[flaw]
+    try:
+        if writer == 'insert':
+            accessor.insert('watch', row)
+        else:
+            accessor.update(Universe('watch', [definition(**BHP_ASX), row]))
+    except ValueError:
+        pass
+    assert stored(db, 'watch') == [definition(**BHP_ASX)], f'{flaw}: the row was stored'
