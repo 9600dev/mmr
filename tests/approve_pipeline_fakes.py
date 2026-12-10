@@ -1,0 +1,362 @@
+"""Fakes shared by the approve-pipeline tests (not collected: no test_ prefix).
+
+What runs for real in every test that uses this module: ``MMR.propose``,
+``MMR.approve``, ``MMR.reject``, ``MMR.proposal_detail``, the SDK's contract
+matching (``MMR._resolve_contract``) and FX step (``MMR._to_base``), the
+``ProposalStore`` on a temporary DuckDB file, the proposal state machine and the
+``order_math`` kernel. What is replaced is the RPC transport and what sits
+behind it: a catalogue of instruments, a quote per instrument, the account's FX
+table, and a trader that claims each intent once and records every order it
+sends on (the fake broker).
+
+The fixtures are deliberately not unit: seven instruments with distinct conIds
+(two of them share a ticker), three instrument currencies none of which is the
+account's base currency, multipliers 1 / 50 / 100, and a quote whose bid, ask
+and last all differ.
+"""
+from __future__ import annotations
+
+import contextlib
+import dataclasses
+import datetime as dt
+import os
+import shutil
+import tempfile
+from types import SimpleNamespace
+from typing import Any, Callable, Iterator, Optional
+from uuid import uuid4
+
+from trader.common.reactivex import SuccessFail
+from trader.data.data_access import SecurityDefinition
+from trader.data.duckdb_store import DuckDBConnection
+from trader.data.proposal_store import ProposalStore
+from trader.sdk import MMR
+
+NAN = float('nan')
+INF = float('inf')
+
+
+# --------------------------------------------------------------------------
+# The catalogue
+# --------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Instrument:
+    symbol: str
+    con_id: int
+    sec_type: str = 'STK'
+    exchange: str = 'SMART'
+    primary: str = 'NASDAQ'
+    currency: str = 'USD'
+    multiplier: str = ''
+    valid_exchanges: str = 'SMART'
+
+    @property
+    def unit(self) -> float:
+        """Units of the underlying one contract controls (1 for a stock)."""
+        return float(self.multiplier) if self.multiplier else 1.0
+
+
+    @property
+    def hints(self) -> dict:
+        """The propose() arguments that name this listing and no other."""
+        return dict(sec_type=self.sec_type, exchange=self.primary or self.exchange, currency=self.currency)
+
+
+AMD = Instrument('AMD', 4391)
+NVDA = Instrument('NVDA', 4815747)
+# One ticker, two listings: the Sydney line and the New York ADR.
+BHP = Instrument('BHP', 4036812, exchange='ASX', primary='ASX', currency='AUD', valid_exchanges='SMART,ASX')
+BHP_ADR = Instrument('BHP', 4036818, exchange='NYSE', primary='NYSE')
+SHOP = Instrument('SHOP', 195014116, exchange='TSE', primary='TSE', currency='CAD', valid_exchanges='SMART,TSE')
+AAPL_CALL = Instrument('AAPL', 700100, sec_type='OPT', primary='', multiplier='100')
+ES_FUTURE = Instrument('ES', 495512563, sec_type='FUT', exchange='CME', primary='CME', multiplier='50',
+                       valid_exchanges='CME')
+CATALOGUE = (AMD, NVDA, BHP, BHP_ADR, SHOP, AAPL_CALL, ES_FUTURE)
+
+# A EUR account: no instrument above is quoted in the base currency, so no
+# conversion in these tests happens at a rate of one. Values are base-currency
+# units per unit of the instrument's currency (what get_fx_rates answers).
+BASE_CURRENCY = 'EUR'
+FX = {'EUR': 1.0, 'USD': 0.92, 'AUD': 0.61, 'CAD': 0.68}
+
+
+def definition(instrument: Instrument) -> SecurityDefinition:
+    """The real catalogue row type, every required field present."""
+    values: dict[str, Any] = {}
+    for field in dataclasses.fields(SecurityDefinition):
+        if field.default is not dataclasses.MISSING:
+            continue
+        kind = field.type if isinstance(field.type, str) else getattr(field.type, '__name__', '')
+        values[field.name] = {'int': 0, 'float': 0.0, 'bool': False}.get(kind, '')
+    values.update(symbol=instrument.symbol, exchange=instrument.exchange, conId=instrument.con_id,
+                  secType=instrument.sec_type, primaryExchange=instrument.primary,
+                  currency=instrument.currency, validExchanges=instrument.valid_exchanges,
+                  tradingClass=instrument.symbol, longName=f'{instrument.symbol} test listing')
+    return SecurityDefinition(multiplier=instrument.multiplier, **values)
+
+
+@dataclasses.dataclass
+class Quote:
+    """What IB's snapshot carries. -1, 0 and NaN are its ways of saying 'none'."""
+    last: Any = 100.0
+    ask: Any = 100.5
+    bid: Any = 99.5
+
+
+# --------------------------------------------------------------------------
+# The trader behind the RPC seam
+# --------------------------------------------------------------------------
+
+def _trade(order: dict) -> Any:
+    """The shape of an ib_async Trade as far as the SDK reads it."""
+    return SimpleNamespace(
+        contract=SimpleNamespace(conId=order['con_id'], symbol=order['symbol']),
+        order=SimpleNamespace(orderId=order['order_id'], action=order['action'],
+                              totalQuantity=order['quantity'], lmtPrice=None,
+                              orderRef=f"{order['owner']}|mmr:{order['intent_id']}"),
+        orderStatus=SimpleNamespace(status=order['status']))
+
+
+class FakeTrader:
+    """Claims each intent once and records every order it sends on.
+
+    A miniature of ``Trader._run_order_intent`` and its journal, as seen by a
+    client that retries: the first request under an intent id is judged and,
+    unless refused, placed; a repeat is answered from the journal - the stored
+    refusal when the first was refused, ``UNKNOWN`` when an order was
+    reserved, an error when the payload differs (credentials are not part of
+    the payload, as in the trader). It decides nothing about what the SDK does
+    with those answers.
+    """
+
+    def __init__(self, first_order_id: int = 41):
+        self.orders: list[dict] = []          # every order that reached the fake broker
+        self.requests: list[dict] = []        # every request that reached the trader
+        self.journal: dict[str, dict] = {}    # intent id -> its claim
+        self.refusal: Optional[str] = None    # the gates refuse every NEW intent with this text
+        self._next_order_id = first_order_id
+
+    def place_expressive_order(self, *, contract, action, quantity, execution_spec,
+                               algo_name='proposal', approver_key='', client_intent_id='',
+                               proposal_id=None) -> SuccessFail:
+        self.requests.append(dict(
+            contract=contract, action=action, quantity=quantity, execution_spec=dict(execution_spec),
+            algo_name=algo_name, approver_key=approver_key, client_intent_id=client_intent_id,
+            proposal_id=proposal_id))
+        fingerprint = (int(contract.conId), str(action), float(quantity),
+                       tuple(sorted((key, repr(value)) for key, value in execution_spec.items())),
+                       str(algo_name))
+        prior = self.journal.get(client_intent_id)
+        if prior is not None:
+            if prior['fingerprint'] != fingerprint:
+                return SuccessFail.fail(error='intent ID reused with a different account or payload')
+            if prior['status'] == 'REJECTED':
+                return SuccessFail.fail(error=prior['error'])
+            return SuccessFail.fail(
+                error=f'UNKNOWN: intent {client_intent_id} already claimed; '
+                      f'reconcile reserved broker orders {prior["orders"]}')
+        if self.refusal is not None:
+            self.journal[client_intent_id] = dict(
+                fingerprint=fingerprint, status='REJECTED', orders=[], error=self.refusal)
+            reply = SuccessFail.fail(error=self.refusal)
+            reply.not_submitted = True           # the trader's own statement: nothing reserved
+            return reply
+        order = dict(order_id=self._next_order_id, intent_id=client_intent_id, proposal_id=proposal_id,
+                     con_id=int(contract.conId), symbol=contract.symbol, action=str(action),
+                     quantity=float(quantity), owner=str(algo_name), status='Submitted',
+                     execution_spec=dict(execution_spec))
+        self._next_order_id += 1
+        self.orders.append(order)
+        self.journal[client_intent_id] = dict(
+            fingerprint=fingerprint, status='SUBMITTED', orders=[order['order_id']], error='')
+        return SuccessFail.success(obj=[_trade(order)])
+
+    def orders_for(self, proposal_id: int) -> list[dict]:
+        return [order for order in self.orders if order['proposal_id'] == proposal_id]
+
+    def execution_snapshot(self, intent_id: str = '', order_ids=None) -> dict:
+        prior = self.journal.get(intent_id)
+        ids = list(prior['orders']) if prior else []
+        return {'orders': [{'orderId': order_id, 'clientId': 7} for order_id in ids],
+                'executions': [], 'orders_complete': True, 'positions_complete': True}
+
+    def get_trades(self) -> dict:
+        return {order['order_id']: [_trade(order)] for order in self.orders}
+
+
+# --------------------------------------------------------------------------
+# The RPC seam
+# --------------------------------------------------------------------------
+
+class RecordingRpc:
+    """The RPC client surface the proposal pipeline touches, recorded.
+
+    ``calls`` holds every ``(method, args, kwargs)`` in order; ``placements``
+    the keyword arguments of every ``place_expressive_order`` request that
+    left the SDK, whether or not the trader ever saw it.
+    """
+
+    def __init__(self, catalogue=CATALOGUE, *, trader: Optional[FakeTrader] = None,
+                 fx: Optional[dict] = None):
+        self.is_setup = True
+        self.catalogue = tuple(catalogue)
+        self.trader = trader if trader is not None else FakeTrader()
+        self.fx: dict = dict(FX) if fx is None else fx
+        self.quote = Quote()                              # every instrument, unless overridden below
+        self.quotes: dict[int, Quote] = {}                # per conId
+        self.positions: list = []
+        self.account_values: dict = {}                    # tag -> {'value': str, 'currency': str}
+        self.portfolio: list = []                         # PortfolioSummary-shaped tuples
+        self.calls: list[tuple[str, tuple, dict]] = []
+        # method name -> exception raised instead of an answer (the request never arrives)
+        self.faults: dict[str, BaseException] = {}
+        # Runs at the seam after the request left the SDK and before the trader sees it.
+        self.before_place: Optional[Callable[[dict], None]] = None
+        # Replaces the trader for one-off server answers (or raises a transport error).
+        self.place: Optional[Callable[..., Any]] = None
+        # Raised AFTER the trader acted on the request: the reply is lost. One per placement.
+        self.lose_replies: list[BaseException] = []
+
+    def rpc(self, return_type=None):
+        outer = self
+
+        class _Chain:
+            def __getattr__(self, name):
+                def call(*args, **kwargs):
+                    return outer._dispatch(name, args, kwargs)
+                return call
+        return _Chain()
+
+    @property
+    def placements(self) -> list[dict]:
+        return [kwargs for name, _args, kwargs in self.calls if name == 'place_expressive_order']
+
+    def _dispatch(self, name: str, args: tuple, kwargs: dict):
+        self.calls.append((name, args, kwargs))
+        fault = self.faults.get(name)
+        if fault is not None:
+            raise fault
+        handler = getattr(self, f'_rpc_{name}', None)
+        return handler(*args, **kwargs) if handler is not None else None
+
+    # -- catalogue -----------------------------------------------------------
+
+    def _rpc_resolve_symbol(self, symbol, exchange='', universe='', sec_type=''):
+        """The local universe lookup: an int is a conId, a str is a ticker."""
+        if type(symbol) is int:
+            return [definition(i) for i in self.catalogue if i.con_id == symbol]
+        return [definition(i) for i in self.catalogue
+                if i.symbol == symbol and (not sec_type or i.sec_type == sec_type)
+                and (not exchange or exchange in (i.exchange, i.primary))]
+
+    def _rpc_resolve_contract(self, contract):
+        """IB discovery: by exact conId when one is given, else by ticker and hints."""
+        con_id = int(getattr(contract, 'conId', 0) or 0)
+        if con_id:
+            return [definition(i) for i in self.catalogue if i.con_id == con_id]
+        return [definition(i) for i in self.catalogue
+                if i.symbol == contract.symbol
+                and (not contract.secType or i.sec_type == contract.secType)
+                and (not contract.exchange or contract.exchange in (i.exchange, i.primary))
+                and (not contract.currency or i.currency == contract.currency)]
+
+    # -- market and account ----------------------------------------------------
+
+    def _rpc_get_snapshot(self, contract, delayed=False):
+        quote = self.quotes.get(int(getattr(contract, 'conId', 0) or 0), self.quote)
+        return SimpleNamespace(contract=contract, last=quote.last, ask=quote.ask, bid=quote.bid)
+
+    def _rpc_get_fx_rates(self):
+        return dict(self.fx)
+
+    def _rpc_get_account_values(self):
+        return dict(self.account_values)
+
+    def _rpc_get_portfolio_summary(self):
+        return list(self.portfolio)
+
+    def _rpc_get_positions(self):
+        return list(self.positions)
+
+    def _rpc_get_status(self):
+        return {'require_proposal_approval': False}
+
+    # -- the trader --------------------------------------------------------------
+
+    def _rpc_place_expressive_order(self, **kwargs):
+        if self.before_place is not None:
+            self.before_place(kwargs)
+        reply = self.place(**kwargs) if self.place is not None else self.trader.place_expressive_order(**kwargs)
+        if self.lose_replies:
+            raise self.lose_replies.pop(0)
+        return reply
+
+    def _rpc_execution_snapshot(self, **kwargs):
+        return self.trader.execution_snapshot(**kwargs)
+
+    def _rpc_get_trades(self):
+        return self.trader.get_trades()
+
+
+# --------------------------------------------------------------------------
+# The SDK under test
+# --------------------------------------------------------------------------
+
+class _Config:
+    """Stands in for the DI container: ``config()`` is all the pipeline reads."""
+
+    config_file = '<approve-pipeline test>'
+
+    def __init__(self, values: dict):
+        self.values = dict(values)
+
+    def config(self) -> dict:
+        return self.values
+
+
+def make_sdk(duckdb_path: str, rpc: Optional[RecordingRpc] = None, **config) -> MMR:
+    """A real ``MMR`` wired to a real ProposalStore file and a recording RPC seam."""
+    sdk = MMR.__new__(MMR)
+    sdk._client = rpc if rpc is not None else RecordingRpc()
+    sdk._data_client = None
+    sdk._massive_rest_client = None
+    sdk._twelvedata_rest_client = None
+    sdk._subscriptions = []
+    sdk._position_map = {}
+    sdk._contract_map = {}
+    sdk._contract_by_conid = {}
+    sdk._ambiguous_symbols = set()
+    sdk._container = _Config({'duckdb_path': duckdb_path, **config})
+    return sdk
+
+
+@contextlib.contextmanager
+def scratch_duckdb() -> Iterator[str]:
+    """A DuckDB path that lives for one ``with`` block.
+
+    Hypothesis runs many examples inside one pytest test, where pytest's own
+    ``tmp_path`` (and the autouse connection-cache reset) happen once; a
+    property that wants an empty store per example takes one of these.
+    """
+    folder = tempfile.mkdtemp(prefix='mmr_approve_pipeline_')
+    path = os.path.join(folder, f'proposals_{uuid4().hex[:8]}.duckdb')
+    try:
+        yield path
+    finally:
+        DuckDBConnection._instances.pop(path, None)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def backdate(store: ProposalStore, proposal_id: int, age: dt.timedelta, *,
+             fields: tuple = ('created_at', 'updated_at')) -> None:
+    """Make a stored proposal ``age`` old (time passes; nothing else changes)."""
+    stamp = dt.datetime.now() - age
+    for field in fields:
+        store.db.execute(f'UPDATE trade_proposals SET {field} = ? WHERE id = ?',
+                         [stamp, proposal_id], fetch='none')
+
+
+def sent(rpc: RecordingRpc) -> list[dict]:
+    """What left the SDK for the trader, one dict per placement request."""
+    return rpc.placements
