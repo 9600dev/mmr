@@ -129,13 +129,28 @@ def test_a_generic_tick_request_closes_the_stream_it_had_to_open_and_no_other():
 
 
 # --------------------------------------------------------------------------- registered defects
+class _CountedError:
+    """An IB error message for no request of ours, which counts how many
+    listeners looked at whose request it is for."""
+    errorCode, errorString, contract = 2103, 'Market data farm connection is broken:usfarm', None
+
+    def __init__(self) -> None:
+        self.examined = 0
+
+    @property
+    def reqId(self) -> int:
+        self.examined += 1
+        return -1
+
+
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
                    reason='BUG-106: every quote that has to be asked for leaves one permanent subscriber on the '
                           'shared tick stream and one on the error stream, for the life of the connection')
 def test_the_number_of_subscribers_on_the_shared_streams_is_what_it_was():
     """The third clause of the property. Each leftover subscriber is a filter
-    call on EVERY later tick, on the event loop that holds the account order
-    lock; a 60-name rebalance status or a scan adds one per name."""
+    call on EVERY later tick, and another on every later error message, on
+    the event loop that holds the account order lock; a 60-name rebalance
+    status or a scan adds one of each per name."""
     quotes = 25
 
     async def main():
@@ -157,13 +172,19 @@ def test_the_number_of_subscribers_on_the_shared_streams_is_what_it_was():
         original = wire.rx._filter_contract
         wire.rx._filter_contract = lambda contract, data: filtered.append(contract.conId) or original(contract, data)
         wire.quote(stream_id, bid=348.44)               # ONE tick of the strategy's instrument
-        return before, after, len(filtered)
+        later_error = _CountedError()
+        wire.rx.error_subject.on_next(later_error)      # ... and ONE error message, for nobody's request
+        return before, after, len(filtered), later_error.examined
 
-    before, after, filter_calls = run_virtual(main)
+    before, after, filter_calls, error_examinations = run_virtual(main)
     assert before == (0, 0, 0), 'the fixture: nothing subscribed before the first quote'
-    known_defect(after == before and filter_calls == 0,
-                 f'{quotes} answered quotes left (tick-stream, error-stream, kept error) subscribers at {after}; '
-                 f'one later tick of another instrument was filtered {filter_calls} times')
+    # The harm, and nothing but: what ONE later tick and ONE later error cost. The subscriber counts behind it
+    # are in the message for whoever repairs this, not in the condition - a repair that stops listening and
+    # keeps a spent entry in a dictionary has repaired it.
+    known_defect(filter_calls == 0 and error_examinations == 0,
+                 f'after {quotes} answered quotes one later tick of another instrument was filtered {filter_calls} '
+                 f'times and one later error was examined {error_examinations} times ((tick-stream, error-stream, '
+                 f'kept error) subscribers: {after})')
 
 
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
