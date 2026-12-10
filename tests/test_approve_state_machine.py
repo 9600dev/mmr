@@ -23,11 +23,16 @@ Three machines, one rule set apart:
     restarts, price moves, time passing and the trader's gates refusing, for
     proposals written by hand and by a strategy. Its invariants hold today.
     Every run of it STARTS from one approval of each fate, resumed after the
-    price has moved (``_FromEveryFateOfAnApproval``): left to chance, about
-    half of the runs never met the event the machine exists for.
+    price has moved - under another fate, then delivered - and from two
+    proposals that went stale (``_FromEveryFateOfAnApproval``): left to
+    chance, about half of the runs never met the event the machine exists for.
   * ``+ a resume while the catalogue is unreachable`` - false today (BUG-35).
   * ``+ a reject that lands while an approval is in flight`` - false today
     (BUG-36).
+
+What must not be left to sampling is enumerated beside the machine: every
+PAIR of fates - of an approval and of its resume - with a written-out oracle
+for the row, the broker and the flag after each step.
 
 The two failing interleavings are also pinned as deterministic regressions
 against the REAL server (the coordinated ``Trader`` and ``TraderServiceApi``
@@ -35,7 +40,8 @@ of the review harness, via the existing ``receipt_owner`` fixture), together
 with the other half of each defect. Every one is ``xfail(strict=True)``.
 
 Last, ``reject`` of an APPROVED row: the evidence it must look at before
-retiring a claim, as an exhaustive table.
+retiring a claim, as an exhaustive table - and, for the broker book, every
+order status the installed ib_async can report.
 """
 from __future__ import annotations
 
@@ -104,6 +110,7 @@ class ApprovalMachine(RuleBasedStateMachine):
         self.reviewed: dict[int, dict] = {}       # what each proposal was reviewed as
         self.age: dict[int, float] = {}           # hours since it was written
         self.all_requests: list[dict] = []        # every placement request any SDK instance sent
+        self.stale_when_approved: set[int] = set()    # PENDING and past the TTL when approval was tried
         self._connect()
 
     def _connect(self):
@@ -148,6 +155,10 @@ class ApprovalMachine(RuleBasedStateMachine):
 
             store.update_metadata = die
         orders_before = len(self.trader.orders_for(proposal_id))
+        # Ages are sums of 1, 30 and 100 hours and a run has at most fourteen
+        # steps, so no age sits within hours of the 24-hour TTL.
+        if store.get(proposal_id).status == 'PENDING' and self.age[proposal_id] > TTL_HOURS:
+            self.stale_when_approved.add(proposal_id)
         try:
             reply = self.sdk.approve(proposal_id, resume=resume)
         except _Killed:
@@ -248,6 +259,13 @@ class ApprovalMachine(RuleBasedStateMachine):
                 assert row.order_ids == [order['order_id'] for order in at_broker], where
             if row.status == 'PENDING':
                 assert not self._requests_for(proposal_id), f'{where}: a request left without a claim'
+            # The age rule: a proposal that was PENDING and past its TTL when its
+            # approval was tried was expired by that attempt and nothing was sent
+            # for it - whoever wrote it, whichever side, however it is sized.
+            if proposal_id in self.stale_when_approved:
+                assert row.status == 'EXPIRED' and not self._requests_for(proposal_id) and not at_broker, (
+                    f'{where}: {self.age[proposal_id]:g}h old against a {TTL_HOURS}h TTL when approval was tried '
+                    f'({reviewed["side"]} {reviewed["size"]} written by {reviewed["owner"]})')
             for order in at_broker:
                 instrument = reviewed['instrument']
                 assert (order['con_id'], order['action']) == (instrument.con_id, reviewed['side']), where
@@ -272,8 +290,15 @@ class _FromEveryFateOfAnApproval(ApprovalMachine):
     that is never made durable) each survived five to eight runs in ten. So
     every example begins with one approval per fate of its placement request -
     amounts, so that a re-sizing shows, half of them written by a strategy -
-    then the price moves, each one is resumed, and an operator tries to reject
-    each. The rules take over from there.
+    then the price moves and each one is resumed twice: first under the NEXT
+    fate in the list, so that every fate is also the fate of a resume (a
+    resume whose own request was lost, filed "never sent" beside the order,
+    was otherwise met in six or seven runs out of ten), then delivered. An
+    operator tries to reject each. Last, two proposals that went stale before
+    anyone approved them, of the two opposite kinds. The rules take over from
+    there. (Every PAIR of fates, in order, is ``test_no_approval_and_resume_
+    whatever_becomes_of_each_...`` below: exhaustive, and not left to this
+    machine.)
     """
 
     @initialize(target=ApprovalMachine.proposals)
@@ -287,23 +312,38 @@ class _FromEveryFateOfAnApproval(ApprovalMachine):
             self._attempt(proposal_id, fate, resume=False)
             started.append(proposal_id)
         self.the_price_moves(0.4)                 # every amount now buys 2.5 times as many
+        for index, proposal_id in enumerate(started):
+            self._attempt(proposal_id, EVERY_FATE[(index + 1) % len(EVERY_FATE)], resume=True)
         for proposal_id in started:
             self._attempt(proposal_id, 'delivered', resume=True)
         for proposal_id in started:
             self.reject(proposal_id)
         # What that leaves - stated, so that a change to the fakes cannot quietly
-        # empty the scenario. One order per proposal. The three approvals that
-        # never heard back from a trader that HAD placed are still claimed
-        # (their resume was answered UNKNOWN); the other three are EXECUTED.
-        # Four proposals were sent twice: first attempt and resume.
+        # empty the scenario. One order per proposal. Two are EXECUTED: the one
+        # that was delivered, and the one whose approver died before the wire
+        # and whose resume was delivered. The other four heard nothing from a
+        # trader that had placed - at the first attempt, or (the request that
+        # never arrived) at the resume whose connection dropped - and are still
+        # claimed: every later resume was answered UNKNOWN.
         rows = {row.id: row for row in self.sdk._proposal_store().query(limit=10_000)}
         fate_of = dict(zip(started, EVERY_FATE))
         still_claimed = {fate_of[proposal_id] for proposal_id in started if rows[proposal_id].status == 'APPROVED'}
-        assert still_claimed == {'the reply is lost', 'the connection drops after the trader acted',
+        assert still_claimed == {'the reply is lost', 'the request never arrives',
+                                 'the connection drops after the trader acted',
                                  'the process is killed after the trader acted'}, still_claimed
         assert [len(self.trader.orders_for(proposal_id)) for proposal_id in started] == [1] * len(EVERY_FATE)
-        assert [len(self._requests_for(proposal_id)) for proposal_id in started] == [1, 2, 2, 2, 2, 1]
-        return multiple(*started)
+        assert [len(self._requests_for(proposal_id)) for proposal_id in started] == [1, 3, 3, 3, 2, 1]
+
+        # Two proposals nobody approved in time: a strategy's amount-sized BUY
+        # and an operator's SELL of a quantity. Approval expires each and sends
+        # nothing (the invariant holds every such attempt to that).
+        stale = [self.propose(BHP, 'BUY', ('amount', 300_000.0), STRATEGIES[0]),
+                 self.propose(NVDA, 'SELL', ('quantity', 7.0))]
+        for proposal_id in stale:
+            self.time_passes(proposal_id, 30.0)
+            self._attempt(proposal_id, 'delivered', resume=False)
+        assert self.stale_when_approved == set(stale)
+        return multiple(*started, *stale)
 
 
 class _WithAResumeWhileTheCatalogueIsDown(ApprovalMachine):
@@ -383,6 +423,93 @@ def test_nor_does_a_resume_while_the_catalogue_is_unreachable():
     'evidence is read before the trader journals the intent), and the lost final transition is silent'))
 def test_nor_does_a_reject_that_lands_during_an_approval():
     run_state_machine_as_test(_WithARejectDuringAnApproval, settings=settings(**_KNOWN_TO_FAIL))
+
+
+# --------------------------------------------------------------------------
+# An approval and its resume, whatever becomes of each: every pair of fates
+# --------------------------------------------------------------------------
+
+# The fates in which the trader acts on the request (and, the first time, places).
+_REACHES_THE_TRADER = ('delivered', 'the reply is lost', 'the connection drops after the trader acted',
+                       'the process is killed after the trader acted')
+_THE_PROCESS_DIES = ('the process is killed after the trader acted', 'the process is killed before the wire')
+
+
+@pytest.mark.parametrize('first', EVERY_FATE)
+def test_no_approval_and_resume_whatever_becomes_of_each_records_never_sent_beside_an_order(first):
+    """Exhaustive where the machine above samples: for EVERY fate of an
+    approval's placement request and EVERY fate of its resume's (6 x 6 pairs,
+    the price moving in between), then an operator's reject, a third resume
+    that is delivered, and the expiry sweep.
+
+    After every step the ledger is compared with the broker (the machine's
+    invariant), and the step with what must have happened, written out here
+    from first principles and not read from the SDK:
+
+      * a request leaves the SDK unless the row is already terminal or the
+        process dies before the wire;
+      * the broker has one order from the first request the trader sees, and
+        never a second;
+      * the row is EXECUTED only if that first request was answered and the
+        answer arrived; otherwise the claim stays (APPROVED) - through every
+        later attempt, each of which the trader answers UNKNOWN;
+      * NO attempt, resume or not, is ever flagged "never sent": in each of
+        them either a request left or the row was already settled;
+      * reject retires the claim only while the trader has seen nothing.
+
+    The resume is where this bites: the ONLY difference between "the reply to
+    the first attempt was lost" and "the reply to the resume was lost" is the
+    word resume, and a resume is not evidence of anything.
+    """
+    for index, second in enumerate(EVERY_FATE):
+        machine = ApprovalMachine()
+        try:
+            size = ('amount', 400_000.0 + 37_000.0 * index) if index % 3 else ('quantity', 40.0 + index)
+            proposal_id = machine.propose(
+                CATALOGUE[(EVERY_FATE.index(first) + index) % len(CATALOGUE)], 'BUY' if index % 2 == 0 else 'SELL',
+                size, STRATEGIES[index % len(STRATEGIES)] if index % 2 else None)
+            placed = False                        # has the trader seen a request for it?
+
+            def status():
+                return machine.sdk._proposal_store().get(proposal_id).status
+
+            def attempt(fate, *, resume):
+                nonlocal placed
+                where = f'{first!r}, then a resume under {second!r}: at {fate!r} (resume={resume})'
+                settled = status() in ('EXECUTED', 'FAILED')
+                requests_before = len(machine._requests_for(proposal_id))
+                reply = machine._attempt(proposal_id, fate, resume=resume)
+                machine.the_ledger_agrees_with_the_broker()
+
+                leaves = not settled and fate != 'the process is killed before the wire'
+                assert len(machine._requests_for(proposal_id)) - requests_before == int(leaves), where
+                answered_and_heard = leaves and fate == 'delivered' and not placed
+                placed = placed or (leaves and fate in _REACHES_THE_TRADER)
+                assert len(machine.trader.orders_for(proposal_id)) == int(placed), where
+                if not settled:
+                    assert status() == ('EXECUTED' if answered_and_heard else 'APPROVED'), where
+                if not settled and fate in _THE_PROCESS_DIES:
+                    assert reply is None, where                       # nobody is left to hear a reply
+                else:
+                    assert reply.not_submitted is False, f'{where}: flagged never sent ({reply.error})'
+                    assert reply.is_success() is answered_and_heard, where
+
+            attempt(first, resume=False)
+            machine.the_price_moves(0.4)
+            attempt(second, resume=True)
+
+            before = status()
+            machine.reject(proposal_id)
+            machine.the_ledger_agrees_with_the_broker()
+            retired = before == 'APPROVED' and not placed
+            assert status() == ('FAILED' if retired else before), (first, second)
+
+            attempt('delivered', resume=True)
+            machine.sweep()
+            machine.the_ledger_agrees_with_the_broker()
+            assert len(machine.trader.orders_for(proposal_id)) == int(placed) == int(not retired), (first, second)
+        finally:
+            machine.teardown()
 
 
 # --------------------------------------------------------------------------
@@ -703,6 +830,12 @@ def _book_order(order_id, intent, status, owner='orb_bhp'):
                            orderStatus=SimpleNamespace(status=status))
 
 
+def _bare_reference_order(order_id, intent, status):
+    from types import SimpleNamespace
+    return SimpleNamespace(order=SimpleNamespace(orderId=order_id, orderRef=intent),
+                           orderStatus=SimpleNamespace(status=status))
+
+
 _UNREADABLE = ConnectionError('trader_service unreachable')
 
 # name -> (what the row itself records, is it evidence that an order exists?)
@@ -721,9 +854,31 @@ _BOOK = {
     'book: pre-submitted order of this intent': ({812: [_book_order(812, _INTENT, 'PreSubmitted')]}, True),
     'book: FILLED order of this intent': ({812: [_book_order(812, _INTENT, 'Filled')]}, True),
     'book: cancel pending on this intent': ({812: [_book_order(812, _INTENT, 'PendingCancel')]}, True),
+    # An order that is IN FLIGHT is an order. PendingSubmit is what a trade
+    # reads from the moment it is sent until the broker answers - the window in
+    # which an operator's reject can meet an approval that is still running
+    # (BUG-36). ApiPending is the same wait on the gateway's side. Disconnected
+    # is what ib_async 3 shows for EVERY live order after a socket drop: a fact
+    # about the transport, which says nothing about the order having ended.
+    'book: just-sent order of this intent': ({812: [_book_order(812, _INTENT, 'PendingSubmit')]}, True),
+    'book: order of this intent held at the gateway': ({812: [_book_order(812, _INTENT, 'ApiPending')]}, True),
+    'book: order of this intent after a socket drop': ({812: [_book_order(812, _INTENT, 'Disconnected')]}, True),
     'book: cancelled order of this intent': ({812: [_book_order(812, _INTENT, 'Cancelled')]}, False),
+    'book: api-cancelled order of this intent': ({812: [_book_order(812, _INTENT, 'ApiCancelled')]}, False),
     'book: inactive order of this intent': ({812: [_book_order(812, _INTENT, 'Inactive')]}, False),
     'book: working order of another intent': ({813: [_book_order(813, _OTHER_INTENT, 'Submitted')]}, False),
+    # The reference of an order is `<owner>|mmr:<intent>`; one that IS the
+    # intent id, with no owner in front, is this intent's as well. One that
+    # merely starts with it is not.
+    'book: working order whose reference is the bare intent id': (
+        {812: [_bare_reference_order(812, _INTENT, 'Submitted')]}, True),
+    'book: working order whose bare reference only starts with the intent id': (
+        {813: [_bare_reference_order(813, _OTHER_INTENT, 'Submitted')]}, False),
+    # The book is a mapping of LISTS of trades: the order of this intent need
+    # not be the first of its list, and a list may be empty or missing.
+    'book: order of this intent behind another in the same list': (
+        {4815747: None, 4391: [],
+         4036812: [_book_order(813, _OTHER_INTENT, 'Submitted'), _book_order(812, _INTENT, 'Submitted')]}, True),
     'book unreadable': (_UNREADABLE, None),
 }
 
@@ -739,7 +894,9 @@ def test_reject_retires_an_approved_claim_only_when_every_source_shows_no_order(
     order of the intent, with BOTH sources readable. Any evidence, or any
     source it cannot read, refuses and leaves the claim in place.
 
-    2 x 4 x 9 = 72 combinations; the oracle is the sentence above.
+    2 x 4 x 16 = 128 combinations; the oracle is the sentence above. (Which
+    order STATUSES count as "live or filled" is the next test: every status
+    there is.)
     """
     order_ids, row_evidence = _ROW[row_case]
     journal_answer, journal_evidence = _JOURNAL[journal_case]
@@ -773,6 +930,73 @@ def test_reject_retires_an_approved_claim_only_when_every_source_shows_no_order(
         with pytest.raises(ValueError):
             sdk.reject(proposal_id)
         assert store.get(proposal_id).status == 'APPROVED'
+    assert sent(rpc) == []
+
+
+def _every_order_status_ib_async_has() -> list:
+    """The status vocabulary of the installed ib_async, read from the library:
+    its named statuses and every member of its status sets."""
+    from ib_async.order import OrderStatus
+    named = {value for name, value in vars(OrderStatus).items() if isinstance(value, str) and name == value}
+    sets = [value for value in vars(OrderStatus).values() if isinstance(value, frozenset)]
+    return sorted(named.union(*sets))
+
+
+def _ended_without_a_trade() -> frozenset:
+    """ib_async's own classification: the statuses in which an order is DONE,
+    less the one in which it traded."""
+    from ib_async.order import OrderStatus
+    return OrderStatus.DoneStates - {'Filled'}
+
+
+_NO_STATUS_YET = ''                           # a trade the broker has not reported on at all
+_A_STATUS_NOBODY_KNOWS = 'SomethingNewInIb11'    # what an upgrade of the gateway or the library may bring
+
+
+def test_the_status_vocabulary_is_the_one_the_table_below_was_written_for():
+    """A status ib_async adds, or re-classifies as done, fails here first: say
+    what it means for ``reject`` before the table goes on passing without it."""
+    assert _every_order_status_ib_async_has() == [
+        'ApiCancelled', 'ApiPending', 'ApiUpdate', 'Cancelled', 'Disconnected', 'Filled', 'Inactive',
+        'PendingCancel', 'PendingSubmit', 'PreSubmitted', 'Submitted', 'ValidationError']
+    assert _ended_without_a_trade() == {'Cancelled', 'ApiCancelled', 'Inactive'}
+
+
+@pytest.mark.parametrize('status', _every_order_status_ib_async_has() + [_NO_STATUS_YET, _A_STATUS_NOBODY_KNOWS],
+                         ids=lambda status: status or 'no status yet')
+def test_an_order_of_the_intent_is_evidence_in_every_status_but_those_that_ended_without_a_trade(
+        tmp_duckdb_path, status):
+    """For EVERY order status ib_async 3 can report - read from the library,
+    not listed here - and for a status that is blank or unknown: a book order
+    of the proposal's intent stops ``reject`` from retiring the claim, unless
+    the status is one in which the order ENDED WITHOUT TRADING (ib_async's
+    done states less ``Filled``).
+
+    The row has no order ids and the journal is empty, so the book alone
+    decides; a working order of ANOTHER intent sits beside it and must not
+    count. The harm of getting one wrong is a row that reads FAILED - "this
+    never traded" - beside an order that is being sent (PendingSubmit,
+    ApiPending), is working behind a dropped socket (Disconnected) or is
+    working under a warning (ValidationError: what ib_async shows while IB's
+    notice 2109 is on a market or stop order). Unknown is never "no order".
+    """
+    sdk, rpc = _client(tmp_duckdb_path)
+    proposal_id, _, _ = sdk.propose('BHP', 'SELL', quantity=15.0, **BHP_ADR.hints,
+                                    metadata={'strategy': 'orb_bhp', 'client_intent_id': _INTENT})
+    store = sdk._proposal_store()
+    assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+    backdate(store, proposal_id, STALE)
+    rpc._rpc_execution_snapshot = lambda **kwargs: {'orders': [], 'executions': []}
+    rpc._rpc_get_trades = lambda: {813: [_book_order(813, _OTHER_INTENT, 'Submitted')],
+                                   812: [_book_order(812, _INTENT, status)]}
+
+    if status in _ended_without_a_trade():
+        assert sdk.reject(proposal_id) is True
+        assert store.get(proposal_id).status == 'FAILED'
+    else:
+        with pytest.raises(ValueError, match='broker order 812'):
+            sdk.reject(proposal_id)
+        assert store.get(proposal_id).status == 'APPROVED', f'the claim was retired beside a {status!r} order'
     assert sent(rpc) == []
 
 
