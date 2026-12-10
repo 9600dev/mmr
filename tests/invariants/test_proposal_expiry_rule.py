@@ -38,10 +38,13 @@ import datetime as dt
 import pytest
 from hypothesis import HealthCheck, assume, example, given, settings, strategies as st
 
-from approve_pipeline_fakes import BHP, CATALOGUE, RecordingRpc, backdate, make_sdk, scratch_duckdb, sent
+from approve_pipeline_fakes import (
+    AAPL_CALL, BHP, CATALOGUE, RecordingRpc, backdate, make_sdk, scratch_duckdb, sent,
+)
 from trader.data.proposal_expiry import (
     DEFAULT_PROPOSAL_TTL_HOURS, is_expired, proposal_ttl, proposal_ttl_from_config,
 )
+from trader.trading.proposal import ExecutionSpec
 
 DAY = dt.timedelta(hours=24)
 
@@ -199,7 +202,15 @@ def test_a_missing_ttl_is_the_default_never_disabled(missing):
     assert proposal_ttl(missing) == DAY
 
 
-_NOT_A_NUMBER_OF_HOURS = [True, False, 'soon', ' ', '24h', '1,5', [24], (24,), {'hours': 24}, object(), b'x',
+class _SomeObject:
+    """Any object at all. (``object()`` itself prints with its memory address,
+    which would make the test's id differ from one run to the next.)"""
+
+    def __repr__(self):
+        return '<some object>'
+
+
+_NOT_A_NUMBER_OF_HOURS = [True, False, 'soon', ' ', '24h', '1,5', [24], (24,), {'hours': 24}, _SomeObject(), b'x',
                           dt.timedelta(hours=24), 2 + 0j]
 _NOT_FINITE = [float('nan'), float('inf'), float('-inf'), 'nan', 'inf', '-inf', 'NaN', 'Infinity']
 
@@ -330,6 +341,77 @@ def test_no_proposal_older_than_its_ttl_is_ever_placed(instrument, ttl_hours, ag
         row = sdk._proposal_store().get(proposal_id)
         if stale:
             assert sent(rpc) == [] and not reply.is_success()
+            assert row.status == 'EXPIRED' and row.order_ids == []
+        else:
+            assert reply.is_success(), reply.error
+            assert len(sent(rpc)) == 1 and row.status == 'EXECUTED'
+
+
+# Who wrote the proposal. A strategy's carries the strategy's name (the owner
+# label of its order) and the intent id its executor journals the submission
+# under; any other writer may name itself, or attach a note, or say nothing.
+_WRITERS = st.sampled_from([
+    None,
+    {'strategy': 'orb_bhp', 'client_intent_id': 'orb_bhp:open:7c1'},
+    {'strategy': 'llm'},
+    {'note': 'momentum screen', 'batch': 3},
+])
+_SIZES = st.one_of(st.integers(1, 900).map(lambda quantity: {'quantity': float(quantity)}),
+                   st.integers(150_000, 900_000).map(lambda amount: {'amount': float(amount)}))
+_STRATEGY_WRITTEN = {'strategy': 'orb_bhp', 'client_intent_id': 'orb_bhp:open:7c1'}
+
+
+@settings(max_examples=30, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(CATALOGUE), side=st.sampled_from(['BUY', 'SELL']), size=_SIZES,
+       writer=_WRITERS, order_type=st.sampled_from(['MARKET', 'LIMIT']),
+       ttl_hours=st.one_of(st.integers(1, 200), st.floats(min_value=0.5, max_value=200)),
+       age_fraction=st.one_of(st.floats(min_value=0.0, max_value=0.9), st.floats(min_value=1.1, max_value=30.0)))
+# The field incident's shape - a MARKET proposal five weeks old - for each kind
+# of proposal the rule could be forgotten for: a strategy's, an amount-sized
+# one, a SELL, a limit order, an option; and the opposite kind, fresh.
+@example(instrument=BHP, side='BUY', size={'quantity': 40.0}, writer=_STRATEGY_WRITTEN, order_type='MARKET',
+         ttl_hours=24, age_fraction=35.0)
+@example(instrument=BHP, side='BUY', size={'amount': 300_000.0}, writer=None, order_type='MARKET',
+         ttl_hours=24, age_fraction=35.0)
+@example(instrument=BHP, side='SELL', size={'quantity': 40.0}, writer=None, order_type='MARKET',
+         ttl_hours=24, age_fraction=35.0)
+@example(instrument=BHP, side='SELL', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, order_type='LIMIT',
+         ttl_hours=24, age_fraction=35.0)
+@example(instrument=AAPL_CALL, side='BUY', size={'quantity': 2.0}, writer={'strategy': 'llm'},
+         order_type='LIMIT', ttl_hours=24, age_fraction=35.0)
+@example(instrument=BHP, side='SELL', size={'amount': 300_000.0}, writer=_STRATEGY_WRITTEN, order_type='LIMIT',
+         ttl_hours=24, age_fraction=0.5)
+def test_the_age_rule_at_approval_holds_for_every_kind_of_proposal(
+        instrument, side, size, writer, order_type, ttl_hours, age_fraction):
+    """For ALL proposals - bought or sold; sized by a quantity or by an amount;
+    written by an operator, by a strategy or by any other writer; at the
+    market or at a limit; a stock, an option or a future - and ALL (ttl, age):
+    past its TTL, approval sends NOTHING and the proposal ends EXPIRED; within
+    it, the order is placed.
+
+    A stale proposal is stale whoever wrote it. The strategy's own is the one
+    most likely to be approved by a machine, and an amount-sized one is the
+    one that would be re-sized at today's price for a thesis of last month.
+    """
+    ttl = dt.timedelta(hours=float(ttl_hours))
+    age = ttl * age_fraction
+    stale = age > ttl
+    assume(abs(age - ttl) > _MARGIN)
+    with scratch_duckdb() as path:
+        rpc = RecordingRpc()
+        sdk = make_sdk(path, rpc, proposal_ttl_hours=ttl_hours)
+        execution = ExecutionSpec(order_type=order_type, limit_price=100.0 if order_type == 'LIMIT' else None)
+        proposal_id, _, _ = sdk.propose(instrument.symbol, side, execution=execution,
+                                        metadata=dict(writer) if writer else None, **size, **instrument.hints)
+        backdate(sdk._proposal_store(), proposal_id, age, fields=('created_at',))
+
+        reply = sdk.approve(proposal_id)
+
+        row = sdk._proposal_store().get(proposal_id)
+        if stale:
+            assert sent(rpc) == [] and rpc.trader.orders == [], (
+                f'a {age} old proposal was sent against a TTL of {ttl}')
+            assert not reply.is_success()
             assert row.status == 'EXPIRED' and row.order_ids == []
         else:
             assert reply.is_success(), reply.error
