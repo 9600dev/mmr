@@ -612,7 +612,7 @@ def test_a_stop_that_is_bound_and_proven_keeps_its_holding_when_it_is_seen_again
 
     No caller in the executor names a different holding for a bound stop today, which is why
     rebinding it passed every test of this package and the 96 pre-existing files that reach
-    the executor (2026-12-11 review). The store is the last place that can refuse it.
+    the executor (2026-12-11 review). The store is where it is decided, whoever calls.
     """
     bound = _adopt(store)
     assert (bound['status'], bound['payload']['ownership_epoch'], bound['payload']['ownership_started_at']) \

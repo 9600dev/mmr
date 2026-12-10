@@ -654,10 +654,11 @@ def test_a_close_in_flight_without_an_order_id_keeps_a_second_close_from_being_s
     """The emergency reduction is working at the broker and can be read back by its reference
     only (order id 0). It has no order id to show - and still owns the holding's reduction.
 
-    ``unknown``: nor can the trader say how much of it has filled. That is how the real
-    tracker reports an order it knows by reference alone after a restart (``fillQuantityKnown``
-    false, status 'Unknown'; tests/test_native_zero_id_emergency_reservation.py builds the
-    same row on the native stack), and the executor then files the restored close UNKNOWN,
+    ``unknown``: nor can the trader say how much of it has filled - its tracker restored a
+    checkpoint after a restart, or IB delivered the order without a quantity. The real
+    tracker reports such an order with ``fillQuantityKnown`` false and the status 'Unknown'
+    (tests/test_native_zero_id_emergency_reservation.py builds that row on the native stack,
+    for an order that has ended), and the executor then files the restored close UNKNOWN,
     not WORKING. It reserves the reduction just the same: a second SELL of 140 beside an
     order that can still sell 140 is two closes for one holding. With every order reported
     as "quantity known", the UNKNOWN entry of the executor's list of in-flight statuses could
@@ -828,7 +829,7 @@ def test_an_exit_sells_what_is_left_once_its_own_stop_has_traded_while_being_can
 
     Among this package's tests only one lifecycle machine's default exploration caught that
     (a sample, 2026-12-11 review); pre-existing tests/test_advance_close_contract_gaps.py pins
-    it on a one-instrument fake.
+    it on a hand-built executor over one instrument.
     """
     broker = harness.broker
     broker.hold_manual(ALPHA.conid, 100)        # shares in the same instrument that are not the strategy's
@@ -859,7 +860,7 @@ def test_an_exit_asked_for_while_an_add_was_working_sells_the_add_when_it_fills_
     shares with nobody asking for them to be sold. No test of this package failed for that;
     the lifecycle machine's rules can express the sequence and its default budget does not
     reach it (2026-12-11 review; pre-existing tests/test_execution_exit_scope.py pins it on
-    the native stack).
+    the one-instrument snapshot fake, with a hand-made journal row for the request).
     """
     broker = harness.broker
     _open_owned(harness, pyramid_max_adds=1)
@@ -1207,9 +1208,9 @@ def test_a_reply_that_does_not_say_a_retry_is_safe_is_not_proof_that_nothing_was
 
 def test_a_reduction_recovered_from_the_broker_is_not_sent_again_while_the_trader_cannot_answer_for_it(monkeypatch):
     """The emergency reduction is at the broker; the executor learns of it from the
-    account-wide order list, by reference alone (order id 0), and the trader's read for THAT
-    intent - the one that would say how much it has filled and whether it was ever sent - does
-    not answer. The recovered close then has no order id, no proposal and no fill checkpoint:
+    account-wide order list, by reference alone (order id 0), and the trader's intent-scoped
+    read - the one that would say how much of it has filled and whether it was ever sent -
+    does not answer. The recovered close then has no order id, no proposal and no fill checkpoint:
     nothing but the fact that it was recovered from a broker order says "this was sent". That
     fact is enough. It is not submitted again while the trader cannot answer for it, and when
     the trader can, the answer is that an order exists.
@@ -1236,13 +1237,13 @@ def test_a_reduction_recovered_from_the_broker_is_not_sent_again_while_the_trade
         answer = broker.execution_snapshot
         unanswered = []
 
-        def the_trader_does_not_answer_for_one_intent(intent_id='', order_ids=None):
+        def intent_scoped_reads_get_no_answer(intent_id='', order_ids=None):
             if intent_id:
                 unanswered.append(intent_id)
                 raise ConnectionError('intent-scoped read: no answer from the trader')
             return answer(intent_id=intent_id, order_ids=order_ids)
 
-        broker.execution_snapshot = the_trader_does_not_answer_for_one_intent
+        broker.execution_snapshot = intent_scoped_reads_get_no_answer
         approvals, proposals = list(broker.approve_calls), len(broker.propose_calls)
 
         for _ in range(3):
@@ -1506,8 +1507,8 @@ def test_the_rest_of_an_exit_is_asked_for_again_whatever_another_holdings_close_
     """This holding's close fills 9 of its 24 and the broker then ends the order. The exit
     was not fulfilled: the other 15 are asked for again, by the next management pass - not
     once the other holding's resting close has gone. (Pre-existing
-    tests/test_execution_close_lifetime_contract_gaps.py pins the same-strategy half on a
-    hand-made journal; this is both halves at the broker.)"""
+    tests/test_execution_close_lifetime_contract_gaps.py pins both halves with a hand-made
+    journal row for the other close and nothing at the broker; here it is a resting order.)"""
     broker = harness.broker
     key, unresolved, resting = _two_holdings_and_the_other_ones_close_unresolved(harness, elsewhere)
     before = broker.position(ALPHA.conid)
@@ -1534,7 +1535,8 @@ def test_a_holdings_stop_is_put_back_whatever_another_holdings_close_is_doing(ha
     """The broker ends this holding's stop. Nothing is closing THIS holding, so the next
     management pass protects it again - a close in flight for another holding does not leave
     this one without its stop for as long as that close rests. (Pre-existing
-    tests/test_auto_executor.py pins the same-strategy half on the native stack.)"""
+    tests/test_auto_executor.py pins both halves on the native stack, with a close that has
+    been claimed and not yet advanced; here it is a resting order.)"""
     broker = harness.broker
     key, unresolved, resting = _two_holdings_and_the_other_ones_close_unresolved(harness, elsewhere)
     stop, = broker.working_stops(OWNER, ALPHA.conid)
