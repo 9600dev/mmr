@@ -554,7 +554,15 @@ class TestAPositionOfAnotherAccountIsNotClosed:
     """The login can see more than one account; trader_service trades one. A
     position of another account must not size, side or prompt a close in the
     trading account. Through the server's own portfolio read, like the NaN
-    above: the SDK acts on the rows it is given and cannot tell whose they are."""
+    above: the SDK acts on the rows it is given and cannot tell whose they are.
+
+    How far this reaches today: the server's cache keeps every portfolio
+    update it is handed, whatever the account, and serves all of it when IB
+    lists nothing for the trading account. IB sends such updates for the
+    account the connection subscribed to, which is the pinned one, so another
+    account's row gets in only where that does not hold (no account pinned;
+    a subscription changed under a running service). The missing filter is
+    the defect; this is what it lets through at the command line."""
 
     @staticmethod
     def _item(position, account):
