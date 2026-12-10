@@ -265,6 +265,29 @@ async def test_a_history_request_the_gateway_never_answered_does_not_poison_the_
 
 
 @pytest.mark.asyncio
+async def test_a_replay_that_is_cancelled_does_not_poison_the_next_one_either(journal):
+    """The other way a replay gives up: whoever awaited it stopped waiting (a
+    snapshot RPC with its own bound, a shutdown) while the completed-orders
+    request was still unanswered. The request must be withdrawn all the same,
+    or the answer to the NEXT replay is thrown away as this one's."""
+    gateway = ScriptedGateway([ACCOUNT, MASTER])
+    script_session(gateway)
+    async with connected_ib(gateway) as ib:
+        asked = gateway.count('completedOrders')
+        gateway.lose('completedOrders', times=1)
+        abandoned = asyncio.ensure_future(replay_execution_history(ib, journal.tracker, timeout=30.0))
+        await gateway.received('completedOrders', count=asked + 1)
+        abandoned.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await abandoned
+        assert journal.tracker.health['replay_required'] is True, 'opens stay suspended: nothing was read'
+
+        assert await replayed(ib, journal.tracker, timeout=2.0) == 1
+        assert set(journal.rows()) == {1717, 1818, 1919}
+        assert journal.tracker.mark_replay_complete() is True
+
+
+@pytest.mark.asyncio
 async def test_each_history_request_is_bounded_by_the_replay_s_timeout(journal):
     """Whichever of the two requests hangs, the replay ends within its bound
     (it runs inside snapshot RPCs and the reconnect path)."""
