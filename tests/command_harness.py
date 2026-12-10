@@ -335,6 +335,34 @@ def sdk_over(server) -> tuple:
 _PARSER = None
 
 
+def _the_cli():
+    """``trader.mmr_cli``, imported without reading the operator's configuration.
+
+    At import the module looks up two defaults that have nothing to do with an
+    order - which vendor a quote is asked from first, and how a backtest's
+    equity curve is thinned - in the environment and, failing that, in
+    ``~/.config/mmr/trader.yaml``. When this harness is what imports the
+    module (a run of these files alone), both are given through the
+    environment for the duration of the import, at the values the module
+    uses when there is no configuration: the run then neither opens that file
+    nor depends on what it says. When another test module imported it first,
+    this does nothing.
+    """
+    import os
+    import sys
+    if 'trader.mmr_cli' not in sys.modules:
+        given = {name: value for name, value in (('MMR_DEFAULT_DATA_SOURCE', 'massive'),
+                                                 ('MMR_EQUITY_DECIMATION', 'daily'))
+                 if name not in os.environ}
+        os.environ.update(given)
+        try:
+            import trader.mmr_cli  # noqa: F401
+        finally:
+            for name in given:                  # only what was put there, nothing the import set
+                os.environ.pop(name, None)
+    return sys.modules['trader.mmr_cli']
+
+
 def run_cli(mmr, argv: list, *, json_mode: bool = True, interactive: bool = False) -> bool:
     """Parse ``argv`` with the production parser and run the production dispatcher.
 
@@ -343,7 +371,7 @@ def run_cli(mmr, argv: list, *, json_mode: bool = True, interactive: bool = Fals
     longer than everything else a generated test case does.
     """
     global _PARSER
-    import trader.mmr_cli as cli
+    cli = _the_cli()
     if _PARSER is None:
         _PARSER = cli.build_parser()
     saved = (cli._json_mode, cli._exit_code, cli._interactive)

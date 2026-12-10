@@ -30,7 +30,7 @@ import math
 import pandas as pd
 import pytest
 
-from command_harness import (AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, Desk, Holding, Listing, catalogue,
+from command_harness import (ACCOUNT, AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, Desk, Holding, Listing, catalogue,
                              no_role_and_no_key, run_cli, sdk_over)
 from trader.common.reactivex import SuccessFail
 
@@ -272,7 +272,184 @@ class TestCloseSendsTheReducingOrder:
         assert reply['order_id'] == 9001                    # the receipt of the order that was sent
 
 
-BUG_24 = ('BUG-24: close decides the side with `pos_size > 0` and guards only `pos_size == 0`, so a '
+class TestASizeAskedForWithAMinusSign:
+    """`quantity=-40` and `--quantity -40` ask for 40 shares. The sign of a
+    request is not a side - the side is the position's - and the size is still
+    at most what is held. A script that passes a short's signed size along
+    (`quantity=position`) relies on it: sent as it stands, the server refuses a
+    negative quantity and the close does not happen. (The property over all
+    books, sizes and routes is in the spec.)"""
+
+    CASES = [
+        ('AMD', -5, 'SELL', 5),             # long 11: five of them
+        ('AMD', -50, 'SELL', 11),           # more than is held, with either sign: what is held
+        ('SHOP', -5, 'BUY', 5),             # short 40
+        ('SHOP', -40, 'BUY', 40),           # the short's own signed size
+        ('SHOP', -50, 'BUY', 40),
+    ]
+
+    @pytest.mark.parametrize(('symbol', 'requested', 'action', 'quantity'), CASES)
+    def test_through_the_sdk(self, symbol, requested, action, quantity):
+        mmr, rpc = sdk_over(_book())
+
+        assert mmr.close_position(symbol, quantity=requested).is_success()
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == (action, quantity)
+
+    @pytest.mark.parametrize(('symbol', 'requested', 'action', 'quantity'), CASES)
+    @pytest.mark.parametrize('typed', ['--quantity {}', '--quantity={}', '--quantity {}.0'])
+    def test_through_the_command_line(self, typed, symbol, requested, action, quantity, capsys):
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, f'close {symbol} {typed.format(requested)} --yes'.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == (action, quantity)
+        assert json.loads(capsys.readouterr().out)['quantity'] == quantity      # and the reply says so
+
+
+class TestARequestedSizeThatIsNoSize:
+    """What `close` does TODAY when the size asked for is zero, NaN or infinite.
+
+    None of this is specified, and the spec says so. It is pinned as it stands
+    for two reasons. Three wrong implementations of the size passed every test
+    before this class (a requested 0 closing the whole position through the
+    SDK; `--quantity 0` passed on as zero; a NaN clamped to the position). And
+    which answer is MEANT is the owner's decision (register, decision 13),
+    which is easier to take against facts:
+
+        asked for    MMR.close_position(quantity=)     mmr close --quantity
+        0            an order for 0 shares             the WHOLE position
+        NaN          an order for NaN shares           an order for NaN shares
+        infinity     the whole position                the whole position
+
+    The server refuses a quantity of zero or NaN before the broker sees it
+    (``TestTheTypedOrderIsTheBrokerOrder``), so three of the four odd cells
+    place nothing. `--quantity 0` is the one that trades: it closes everything.
+    A change to any cell fails here and has to be made on purpose.
+    """
+
+    @pytest.mark.parametrize('zero', [0, 0.0, -0.0])
+    @pytest.mark.parametrize(('symbol', 'action'), [('AMD', 'SELL'), ('SHOP', 'BUY')])
+    def test_the_sdk_sends_zero_as_an_order_for_zero(self, symbol, action, zero):
+        mmr, rpc = sdk_over(_book())
+
+        mmr.close_position(symbol, quantity=zero)
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == (action, 0)
+
+    @pytest.mark.parametrize('typed', ['0', '0.0', '-0'])
+    @pytest.mark.parametrize(('symbol', 'action', 'held'), [('AMD', 'SELL', 11.0), ('SHOP', 'BUY', 40.0)])
+    def test_the_command_line_reads_zero_as_the_whole_position(self, symbol, action, held, typed, capsys):
+        """The handler tests the option for truth, so `--quantity 0` is the same
+        as no `--quantity` at all."""
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, ['close', symbol, '--quantity', typed, '--yes'])
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == (action, held)
+        assert json.loads(capsys.readouterr().out)['quantity'] == held
+
+    @pytest.mark.parametrize('route', ['sdk', 'command line'])
+    @pytest.mark.parametrize(('symbol', 'action'), [('AMD', 'SELL'), ('SHOP', 'BUY')])
+    def test_nan_is_passed_on_as_nan(self, symbol, action, route):
+        """NaN is not above the position, so the clamp lets it through, on the
+        position's own side."""
+        mmr, rpc = sdk_over(_book())
+
+        if route == 'sdk':
+            mmr.close_position(symbol, quantity=float('nan'))
+        else:
+            run_cli(mmr, ['close', symbol, '--quantity', 'nan', '--yes'])
+
+        order = _order(rpc)
+        assert order['action'] == action and math.isnan(order['quantity'])
+
+    @pytest.mark.parametrize('route', ['sdk +inf', 'sdk -inf', 'command line inf', 'command line =-inf'])
+    @pytest.mark.parametrize(('symbol', 'action', 'held'), [('AMD', 'SELL', 11.0), ('SHOP', 'BUY', 40.0)])
+    def test_infinity_is_the_whole_position(self, symbol, action, held, route):
+        """More than is held, like any other oversized request."""
+        mmr, rpc = sdk_over(_book())
+
+        if route.startswith('sdk'):
+            mmr.close_position(symbol, quantity=float(route.split()[1]))
+        else:
+            option = ['--quantity', 'inf'] if route.endswith(' inf') else ['--quantity=-inf']
+            run_cli(mmr, ['close', symbol] + option + ['--yes'])
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == (action, held)
+
+
+class TestACloseOfWhatAStrategyHolds:
+    """A holding a strategy's executor attributes to itself is closed THROUGH
+    that executor, and the direct order is for what no strategy owns. Sent in
+    full as well, the strategy's shares would be sold a second time."""
+
+    @staticmethod
+    def _desk(attributed):
+        desk = _book()                                      # AMD: long 11
+        desk.strategy_holdings = [{'strategy': 'orb_amd', 'conid': AMD.con_id, 'quantity': attributed,
+                                   'protective_order_id': 77}]
+        return desk
+
+    def test_the_direct_order_is_for_what_no_strategy_owns(self):
+        mmr, rpc = sdk_over(self._desk(4))
+
+        result = mmr.close_position('AMD')
+
+        assert result.is_success()
+        handed, order = rpc.changes()                       # the executor first, then the rest
+        assert (handed.method, handed['strategy'], handed['conid']) == (
+            'close_strategy_holding', 'orb_amd', AMD.con_id)
+        assert (order.method, order['action'], order['quantity'], order.con_id) == (
+            'place_order_simple', 'SELL', 7.0, AMD.con_id)
+        assert [report['strategy'] for report in result.strategy_closes] == ['orb_amd']
+
+    def test_a_position_a_strategy_holds_entirely_sends_no_direct_order(self):
+        mmr, rpc = sdk_over(self._desk(11))
+
+        result = mmr.close_position('AMD')
+
+        assert result.is_success()
+        assert [call.method for call in rpc.changes()] == ['close_strategy_holding']
+
+    def test_a_partial_close_is_sent_directly_and_in_full(self):
+        """Which lot a partial close means is not the SDK's to guess: nothing is
+        handed to the executor and nothing is taken off the size."""
+        mmr, rpc = sdk_over(self._desk(4))
+
+        assert mmr.close_position('AMD', quantity=5).is_success()
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == ('SELL', 5)
+
+    def test_another_instruments_holding_takes_nothing_off(self):
+        desk = self._desk(4)
+        desk.strategy_holdings[0]['conid'] = SHOP.con_id
+        mmr, rpc = sdk_over(desk)
+
+        assert mmr.close_position('AMD').is_success()
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == ('SELL', 11.0)
+
+    def test_through_the_command_line(self, capsys):
+        mmr, rpc = sdk_over(self._desk(4))
+
+        run_cli(mmr, 'close AMD --yes'.split())
+
+        assert [(call.method, call.arguments.get('quantity')) for call in rpc.changes()] == [
+            ('close_strategy_holding', None), ('place_order_simple', 7.0)]
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is True
+        assert [report['strategy'] for report in reply['strategy_closes']] == ['orb_amd']
+
+
+BUG_24 =('BUG-24: close decides the side with `pos_size > 0` and guards only `pos_size == 0`, so a '
           'position whose size is NaN is closed with a BUY')
 
 
@@ -320,6 +497,78 @@ class TestAPositionOfUnknownSizeIsNotClosed:
             run_cli(mmr, argv.split())
             order = _order(rpc)
             assert (order['action'], order['quantity']) == ('SELL', quantity)
+
+
+BUG_23 = ('BUG-23: when IB reports nothing for the trading account the server answers from its Portfolio '
+          'cache, which has no account filter and never forgets an item, and `close` sizes its order from that row')
+
+
+class TestAPositionOfAnotherAccountIsNotClosed:
+    """The login can see more than one account; trader_service trades one. A
+    position of another account must not size, side or prompt a close in the
+    trading account. Through the server's own portfolio read, like the NaN
+    above: the SDK acts on the rows it is given and cannot tell whose they are."""
+
+    @staticmethod
+    def _item(position, account):
+        from ib_async.objects import PortfolioItem
+        return PortfolioItem(contract=AMD.held_contract(), position=position, marketPrice=150.0,
+                             marketValue=position * 150.0, averageCost=150.0, unrealizedPNL=0.0,
+                             realizedPNL=0.0, account=account)
+
+    def _sdk(self, at_the_broker, seen_by_the_server):
+        """``at_the_broker``: what IB holds, for every account, right now.
+        ``seen_by_the_server``: the portfolio updates its cache was sent."""
+        from types import SimpleNamespace
+        from trader.trading.portfolio import Portfolio
+        from trader.trading.trading_runtime import Trader
+        server = object.__new__(Trader)
+        server.ib_account = ACCOUNT
+        server.pnl = SimpleNamespace(cache={})
+        server.portfolio = Portfolio()                      # as Trader.__init__ builds it
+        for item in seen_by_the_server:
+            server.portfolio.add_portfolio_item(item)
+        server.client = SimpleNamespace(ib=SimpleNamespace(
+            portfolio=lambda account=None: [item for item in at_the_broker if account in (None, item.account)]))
+        desk = Desk()
+        desk.get_portfolio_summary = server._get_portfolio_summary_sync
+        return sdk_over(desk)
+
+    ROUTES = {
+        'sdk': lambda mmr: mmr.close_position('AMD'),
+        'command line': lambda mmr: run_cli(mmr, 'close AMD --yes'.split()),
+        'command line, by conId': lambda mmr: run_cli(mmr, 'close --conid 4391 --yes'.split()),
+        'close-all': lambda mmr: run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False),
+    }
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
+    @pytest.mark.parametrize('theirs', [500, -500])
+    @pytest.mark.parametrize('route', sorted(ROUTES))
+    def test_a_flat_trading_account_sends_nothing(self, route, theirs):
+        """Our account holds no AMD; another account is long (or short) 500 and
+        the server's cache has seen that row. `close AMD` then sends SELL 500 -
+        or BUY 500 - in the trading account, where it opens a position."""
+        other = self._item(theirs, 'DU_SOMEONE_ELSE')
+        mmr, rpc = self._sdk(at_the_broker=[other], seen_by_the_server=[other])
+        mmr.portfolio()             # the read answers: a read that raised would also send nothing
+
+        self.ROUTES[route](mmr)
+
+        assert rpc.orders() == [], [(c.method, c['action'], c['quantity']) for c in rpc.orders()]
+
+    @pytest.mark.parametrize('theirs', [500, -500])
+    @pytest.mark.parametrize('route', ['sdk', 'command line', 'command line, by conId'])
+    def test_control_our_own_position_is_what_a_close_reads_while_ib_reports_it(self, route, theirs):
+        """The xfail above fails for the empty report, not for the second
+        account: with our 11 shares reported, the other account's row is not
+        served and the close is ours."""
+        ours, other = self._item(11, ACCOUNT), self._item(theirs, 'DU_SOMEONE_ELSE')
+        mmr, rpc = self._sdk(at_the_broker=[other, ours], seen_by_the_server=[other, ours])
+
+        self.ROUTES[route](mmr)
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('SELL', 11.0, AMD.con_id)
 
 
 class TestTheCloseHandlerItself:
@@ -554,6 +803,34 @@ class TestTheTypedOrderIsTheBrokerOrder:
         mmr.strategy_holdings = lambda con_id: []            # no strategy service in this stack
         assert mmr.close_position('AUDIT', quantity=requested, con_id=100, _pos_size=float(held)).is_success()
         assert _at_the_broker(trader) == [expected]
+
+    @pytest.mark.parametrize(('held', 'requested', 'expected'), [
+        (100, -30, ('SELL', 30.0, 'MKT', None, 100)),        # a size with a minus sign is that size
+        (-100, -30, ('BUY', 30.0, 'MKT', None, 100)),
+        (-100, -100, ('BUY', 100.0, 'MKT', None, 100)),      # a short's own signed size closes it
+        (100, -250, ('SELL', 100.0, 'MKT', None, 100)),
+        (100, float('inf'), ('SELL', 100.0, 'MKT', None, 100)),
+        (-100, float('-inf'), ('BUY', 100.0, 'MKT', None, 100)),
+    ])
+    def test_close_for_a_size_with_a_minus_sign_or_without_bound(self, live, held, requested, expected):
+        mmr, trader = live(held)
+        mmr.strategy_holdings = lambda con_id: []
+        assert mmr.close_position('AUDIT', quantity=requested, con_id=100, _pos_size=float(held)).is_success()
+        assert _at_the_broker(trader) == [expected]
+
+    @pytest.mark.parametrize('held', [100, -100])
+    @pytest.mark.parametrize('requested', [0, 0.0, float('nan')])
+    def test_a_close_for_zero_or_nan_shares_is_refused_by_the_server(self, live, held, requested):
+        """What the SDK passes on for a size that is no size (see
+        ``TestARequestedSizeThatIsNoSize``) never reaches the broker: the
+        server refuses the order and the reply is a failure, not a receipt."""
+        mmr, trader = live(held)
+        mmr.strategy_holdings = lambda con_id: []
+
+        result = mmr.close_position('AUDIT', quantity=requested, con_id=100, _pos_size=float(held))
+
+        assert not result.is_success() and str(result.error).startswith('REJECTED')
+        assert _at_the_broker(trader) == []
 
     @pytest.mark.xfail(strict=True, reason=BUG_24)
     def test_a_close_never_adds_to_the_position(self, live):

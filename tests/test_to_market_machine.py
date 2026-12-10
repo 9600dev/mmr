@@ -22,8 +22,11 @@ production.
 The state machine quantifies over those sequences. The examples below it pin
 the branches the register names (G69): the unfilled part when IB does not
 report what remains, a fill that arrives without quantities, an order with
-nothing left. BUG-32 - an order that had ended before the command is
-re-issued - is stated as it should be and marked ``xfail(strict)``.
+nothing left - and one the register does not: the stop a replacement carries
+is the converted order's own leg, never another order's stop that rests in
+the same book (the machine keeps one on the other instrument throughout).
+BUG-32 - an order that had ended before the command is re-issued - is stated
+as it should be and marked ``xfail(strict)``.
 
 Time: the SDK sleeps 0.2 s between reads and gives up after 5 s of its own
 clock. Both are replaced for the duration of each call, so time passes only
@@ -154,7 +157,7 @@ class Floor:
         return self.book.get_trade(order_id)
 
     def rest(self, side, total, *, contract=AMD, order_type='LMT', order_ref='', parent=0,
-             root=None, quantities='reported') -> _Order:
+             root=None, quantities='reported', stop=90) -> _Order:
         """A working order appears at the broker."""
         order_id, self._next_id = self._next_id, self._next_id + 1
         order = Order(orderId=order_id, clientId=CLIENT_ID, permId=0, action=side, totalQuantity=total,
@@ -162,7 +165,7 @@ class Floor:
         if order_type == 'LMT':
             order.lmtPrice = 100
         if order_type == 'STP':
-            order.auxPrice = 90
+            order.auxPrice = stop
         trade = Trade(contract, order, OrderStatus(orderId=order_id, status='Submitted'))
         self.ib.wrapper.trades[self.ib.wrapper.orderKey(CLIENT_ID, order_id, 0)] = trade
         self.book.add_update_trade(trade)
@@ -311,8 +314,11 @@ class ToMarketMachine(RuleBasedStateMachine):
                 approval=st.booleans())
     def a_book(self, amd, shop, approval):
         self.floor = Floor({AMD.conId: amd, SHOP.conId: shop}, approval_required=approval)
-        # Another instrument's order rests throughout: no command may touch it.
+        # Another instrument's orders rest throughout: no command may touch them,
+        # and the stop that protects that position is no other order's stop.
         self.bystander = self.floor.rest('SELL' if shop > 0 else 'BUY', 150, contract=SHOP)
+        self.bystanders_stop = self.floor.rest('SELL' if shop > 0 else 'BUY', 200, contract=SHOP,
+                                               order_type='STP')
 
     def candidates(self):
         return [o for o in self.floor.orders.values() if o.contract is AMD and not o.ended]
@@ -380,6 +386,9 @@ class ToMarketMachine(RuleBasedStateMachine):
             assert replacement.side == order.side and replacement.contract.conId == order.contract.conId
             assert replacement.total == order.left, (
                 f'{order.left} of {order.total} were left; {replacement.total} went to market')
+            # No order here has a stop leg of its own, so no replacement carries
+            # one: the only stop in the book protects the other instrument.
+            assert replacement.spec['exit_type'] == 'NONE' and 'stop_loss_price' not in replacement.spec
 
     @invariant()
     def nothing_can_execute_twice(self):
@@ -394,8 +403,9 @@ class ToMarketMachine(RuleBasedStateMachine):
     @invariant()
     def the_other_instrument_is_left_alone(self):
         if self.floor is not None:
-            assert self.bystander.status == 'Submitted' and self.bystander.filled == 0
-            assert self.bystander.order_id not in self.floor.cancel_requests
+            for resting in (self.bystander, self.bystanders_stop):
+                assert resting.status == 'Submitted' and resting.filled == 0
+                assert resting.order_id not in self.floor.cancel_requests
             assert all(placed.contract is not SHOP for _, placed in self.floor.replacements)
 
 
@@ -589,6 +599,38 @@ class TestWhenItIsConverted:
         (_, placed), = floor.replacements
         assert placed.owner == 'orb_pltr'
         assert placed.spec['exit_type'] == 'STOP_LOSS' and placed.spec['stop_loss_price'] == 90.0
+
+    def test_the_stop_carried_over_is_the_orders_own(self):
+        """Other stops rest in the same book, earlier than this order's: the one
+        that protects the SHOP position and the stop leg of another AMD entry.
+        The replacement carries its own leg's price, not theirs."""
+        floor = _floor(0)
+        floor.rest('SELL', 200, contract=SHOP, order_type='STP', stop=90)
+        another_entry = floor.rest('BUY', 10)
+        floor.rest('SELL', 10, order_type='STP', parent=another_entry.order_id, stop=85)
+        entry = floor.rest('BUY', 40)
+        floor.rest('SELL', 40, order_type='STP', parent=entry.order_id, stop=75)
+
+        assert floor.to_market(entry, script=[('end', 'Cancelled', 'reported')]).is_success()
+
+        (_, placed), = floor.replacements
+        assert placed.spec['exit_type'] == 'STOP_LOSS' and placed.spec['stop_loss_price'] == 75.0
+
+    def test_an_order_without_a_stop_of_its_own_is_replaced_without_one(self):
+        """The same book, and the order converted has no leg: a replacement that
+        picked up another order's stop would arrive with a stop nobody asked
+        for, at a price chosen for a different position."""
+        floor = _floor(0)
+        floor.rest('SELL', 200, contract=SHOP, order_type='STP', stop=90)
+        another_entry = floor.rest('BUY', 10)
+        floor.rest('SELL', 10, order_type='STP', parent=another_entry.order_id, stop=85)
+        entry = floor.rest('BUY', 40)
+
+        assert floor.to_market(entry, script=[('end', 'Cancelled', 'reported')]).is_success()
+
+        (_, placed), = floor.replacements
+        assert placed.spec['exit_type'] == 'NONE' and 'stop_loss_price' not in placed.spec
+        assert (placed.side, placed.total, placed.contract.conId) == ('BUY', 40, AMD.conId)
 
 
 class TestAnOrderThatHadEndedIsNotBroughtBack:

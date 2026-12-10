@@ -260,18 +260,21 @@ class TestProtect:
     def test_a_hint_never_protects_the_other_listing(self, first, top, hints, listing, held):
         """`protect` takes its quantity and conId from the first matching row of
         the table. A hint that agrees with that row protects the named listing
-        in full; one that contradicts it is refused. Either way the other
-        listing is not touched."""
+        in full. One that contradicts it places nothing today (part of BUG-33:
+        the row is chosen before the hint is read); the fix should protect the
+        named listing instead, so what is pinned for that case is the harm
+        only - no order for the other listing, none at the other listing's
+        size, nothing cancelled."""
         mmr, rpc = sdk_over(_book(first, top))
 
         run_cli(mmr, f'protect BHP --stop 30 {hints}'.split())
 
+        sent = [(call.method, call.con_id, call.arguments.get('quantity')) for call in rpc.changes()]
+        named_listing_in_full = [('place_standalone_order', listing.con_id, held)]
         if top is listing:
-            order = rpc.only('place_standalone_order')
-            assert (order.con_id, order['quantity']) == (listing.con_id, held)
-            assert rpc.changes() == [order]
+            assert sent == named_listing_in_full
         else:
-            assert rpc.changes() == []
+            assert sent in ([], named_listing_in_full), f'{hints} names conId {listing.con_id}; sent {sent}'
 
 
 # --------------------------------------------------------------------------- buy / sell
