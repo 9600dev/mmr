@@ -157,6 +157,22 @@ _ORACLE_EXCLUSIONS = {
     # hydration in order_lifecycle.py) is constrained by
     # tests/invariants/test_stale_checkpoint_release.py, which IS in the oracle.
     'tests/invariants/test_reservation_release_exists.py',
+    # WP-28 (non-stock instruments). None of the four constrains a module in
+    # only_mutate cheaply enough to run per mutant:
+    # drives trader/sdk.py (buy_option / sell_option), which is not mutated.
+    'tests/invariants/test_option_order_arguments.py',
+    # ~1,300 orders through the whole Trader / executioner / gate stack per run
+    # (15 s): the security-type switch it pins sits in trading_runtime.py and
+    # executioner.py, outside only_mutate; the CASH exemption inside
+    # risk_gate.py is constrained in the oracle by tests/test_risk_gate.py.
+    'tests/invariants/test_gates_by_security_type.py',
+    # Two state machines over the journaled Trader (a SQLite sidecar per
+    # example), one of them a strict xfail: constrains no mutant today.
+    'tests/invariants/test_external_position_change_machine.py',
+    # Its true-today half (ticks that divide a cent) restates what
+    # test_protective_stop.py already kills; the rest are strict xfails and
+    # examples that open a DuckDB-backed executor each.
+    'tests/invariants/test_stop_price_tick.py',
 }
 
 
