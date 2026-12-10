@@ -310,8 +310,15 @@ class ToMarketMachine(RuleBasedStateMachine):
         super().__init__()
         self.floor = None
 
+    # The approval policy is on in one book of four. On, it refuses every
+    # conversion of an opening order before anything is cancelled. The machine
+    # must see that, but the arithmetic is in the conversions that PLACE a
+    # replacement: with the policy on in half the books a run of 300 examples
+    # placed 62 on average (40 to 77 over six runs, two of them without one
+    # placement in which a fill had landed during the conversion); with it on
+    # in a quarter, 97 (73 to 120 over five, a fill landing in 7 to 32).
     @initialize(amd=st.sampled_from([-200, 0, 200]), shop=st.sampled_from([-200, 200]),
-                approval=st.booleans())
+                approval=st.sampled_from([False, False, False, True]))
     def a_book(self, amd, shop, approval):
         self.floor = Floor({AMD.conId: amd, SHOP.conId: shop}, approval_required=approval)
         # Another instrument's orders rest throughout: no command may touch them,
@@ -636,9 +643,157 @@ class TestWhenItIsConverted:
         assert (placed.side, placed.total, placed.contract.conId) == ('BUY', 40, AMD.conId)
 
 
-class TestAnOrderThatHadEndedIsNotBroughtBack:
+class TestWhenWhatItNeedsToKnowCannotBeRead:
+    """Before it cancels anything `to-market` asks two things: does the order
+    reduce a position, and does the server require an approved proposal for
+    one that does not. After the cancel it asks a third: has the order ended.
+    Each can go unanswered. None of the three may then be taken for the
+    answer that lets a market order out: the working order is left alone, or
+    the cancelled one is not replaced. (With each of these fallbacks inverted
+    every test of this file passed - review round 2.)"""
 
-    @pytest.mark.xfail(strict=True, reason=BUG_32)
+    @staticmethod
+    def _positions_cannot_be_read(floor):
+        def unreachable():
+            raise TimeoutError('get_positions timed out')
+        floor.get_positions = unreachable
+
+    @staticmethod
+    def _policy_cannot_be_read(floor, local_config):
+        """The service does not answer `get_status`; ``local_config`` is what
+        the SDK's own configuration then says (an exception: it cannot be read
+        either)."""
+        def unreachable():
+            raise TimeoutError('get_status timed out')
+        floor.get_status = unreachable
+        if isinstance(local_config, Exception):
+            floor.mmr._container.config.side_effect = local_config
+        else:
+            floor.mmr._container.config.return_value = local_config
+
+    def test_a_position_that_cannot_be_read_is_not_a_position_the_order_reduces(self):
+        """Long 50 and a resting SELL 30: a reduction, which the approval policy
+        never gates. The position read fails, so that is not known - and with
+        approval required the order is treated as one that may open exposure:
+        it is not cancelled, and nothing is placed."""
+        floor = _floor(50, approval_required=True)
+        order = floor.rest('SELL', 30)
+        self._positions_cannot_be_read(floor)
+
+        result = floor.to_market(order, script=[('end', 'Cancelled', 'reported')])
+
+        assert not result.is_success() and result.not_submitted and 'NOT cancelled' in result.error
+        assert floor.cancel_requests == [] and floor.replacements == []
+        assert order.status == 'Submitted'
+
+    def test_control_the_same_order_is_converted_when_the_position_can_be_read(self):
+        floor = _floor(50, approval_required=True)
+        order = floor.rest('SELL', 30)
+        assert floor.to_market(order, script=[('end', 'Cancelled', 'reported')]).is_success()
+        assert _sent(floor) == [('SELL', 30, 'MARKET', AMD.conId)]
+
+    def test_without_an_approval_policy_the_position_is_not_needed(self):
+        floor = _floor(50, approval_required=False)
+        order = floor.rest('SELL', 30)
+        self._positions_cannot_be_read(floor)
+        assert floor.to_market(order, script=[('end', 'Cancelled', 'reported')]).is_success()
+        assert _sent(floor) == [('SELL', 30, 'MARKET', AMD.conId)]
+
+    @pytest.mark.parametrize(('local_config', 'converted'), [
+        ({'require_proposal_approval': True}, False),       # the SDK's own configuration says so
+        ({'require_proposal_approval': False}, True),       # ... or says the opposite
+        ({}, True),                                         # not configured: the code default, off
+        ({'require_proposal_approval': 'false'}, False),    # not a yes or a no: read as required
+        ({'require_proposal_approval': None}, False),
+        ({'require_proposal_approval': 0}, False),
+        (OSError('trader.yaml: permission denied'), False),     # neither can be read: required
+    ], ids=['config: on', 'config: off', 'config: silent', 'config: text', 'config: null', 'config: zero',
+            'config: unreadable'])
+    def test_a_policy_the_service_does_not_report_is_read_from_the_local_configuration(
+            self, local_config, converted):
+        """Flat, and a resting BUY 30: an opening order. Whether its market
+        replacement could be placed depends on the approval policy, and the
+        service does not say. The SDK's own configuration is asked instead;
+        anything but a plain yes or no there - or no configuration to read -
+        is taken as REQUIRED, the answer that leaves the working order in
+        place."""
+        floor = _floor(0)
+        order = floor.rest('BUY', 30)
+        self._policy_cannot_be_read(floor, local_config)
+
+        result = floor.to_market(order, script=[('end', 'Cancelled', 'reported')])
+
+        assert result.is_success() is converted
+        if converted:
+            assert _sent(floor) == [('BUY', 30, 'MARKET', AMD.conId)]
+        else:
+            assert result.not_submitted and 'NOT cancelled' in result.error
+            assert floor.cancel_requests == [] and floor.replacements == []
+            assert order.status == 'Submitted'
+
+    @pytest.mark.parametrize('status', [{'ib_upstream_connected': True}, {'require_proposal_approval': 'no'},
+                                        {'require_proposal_approval': None}, None, 'ok'],
+                             ids=['no such key', 'text', 'null', 'no status', 'not a mapping'])
+    def test_a_status_that_does_not_say_yes_or_no_is_not_an_answer(self, status):
+        """The service answers, without a usable policy (an older service; a
+        reply that is not what was expected). That is not a "no": the local
+        configuration is asked, and here it cannot say either."""
+        floor = _floor(0)
+        order = floor.rest('BUY', 30)
+        floor.get_status = lambda: status
+
+        result = floor.to_market(order, script=[('end', 'Cancelled', 'reported')])
+
+        assert not result.is_success() and result.not_submitted
+        assert floor.cancel_requests == [] and floor.replacements == []
+
+    def test_a_reduction_needs_neither(self):
+        """Control, and the reason the fallbacks can afford to refuse: an order
+        that reduces a held position is never gated, so an unreadable policy
+        does not hold an exit back."""
+        floor = _floor(50)
+        order = floor.rest('SELL', 30)
+        self._policy_cannot_be_read(floor, OSError('no configuration'))
+        assert floor.to_market(order, script=[('end', 'Cancelled', 'reported')]).is_success()
+        assert _sent(floor) == [('SELL', 30, 'MARKET', AMD.conId)]
+
+    def test_an_order_that_is_gone_from_the_book_after_the_cancel_is_not_taken_for_cancelled(self):
+        """The cancel is accepted, and the book the service then reports no
+        longer has the order (a service that restarted in between rebuilds its
+        book from what is working). Gone is not ended: it may have filled.
+        Nothing is placed, and the reply says the cancel was not confirmed."""
+        floor = _floor()
+        order = floor.rest('SELL', 50)
+        the_book, looks = floor.get_trades, []
+
+        def a_book_without_the_order():
+            looks.append(1)
+            trades = the_book()
+            if len(looks) > 1:                              # every read after the SDK's first look
+                trades = {order_id: trade for order_id, trade in trades.items() if order_id != order.order_id}
+            return trades
+        floor.get_trades = a_book_without_the_order
+
+        result = floor.to_market(order)
+
+        assert not result.is_success() and 'not confirmed' in result.error
+        assert floor.cancel_requests == [order.order_id] and floor.replacements == []
+        assert len(looks) > 2                               # it kept looking until its own clock ran out
+
+
+class TestAnOrderThatHadEndedIsNotBroughtBack:
+    """A note for whoever fixes BUG-32. The two xfails below are about an order
+    that had ended BEFORE the command. The machine above requires the opposite
+    for an order that ends by itself DURING it - between the SDK's first look
+    at the book and the arrival of its cancel: that order IS replaced at
+    market for what it left (``bool(placed) == convertible`` in
+    ``the_operator_converts_to_market``), because today the SDK cannot tell
+    that ending from the confirmation of its own cancel. A fix at the SDK's
+    first look leaves that assertion true. A fix at the server's cancel
+    endpoint (a cancel of an order that has already ended is not a success)
+    makes it false, and it has to change with the fix."""
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_32)
     @pytest.mark.parametrize('ended', DEAD)
     @pytest.mark.parametrize('filled', [0, 20])
     def test_it_is_not_reissued(self, ended, filled):
@@ -655,7 +810,7 @@ class TestAnOrderThatHadEndedIsNotBroughtBack:
 
         assert floor.replacements == [], f'a {ended} order came back as {_sent(floor)}'
 
-    @pytest.mark.xfail(strict=True, reason=BUG_32)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_32)
     def test_an_order_the_operator_cancelled_stays_cancelled(self):
         """The same thing as an operator meets it: cancel, the broker confirms,
         and a later `to-market` of that order number."""
