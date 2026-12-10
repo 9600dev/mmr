@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -55,6 +56,10 @@ PASS_THROUGH = ('sed', 'grep', 'awk', 'cat', 'mkdir', 'rm', 'cp', 'mv', 'date', 
 RECORDED = ('uv', 'python3', 'nc', 'docker', 'podman', 'getent', 'pgrep', 'chown')
 SERVICES = ('trader.data_service', 'trader.trader_service', 'trader.strategy_service')
 LONG_LIVED = SERVICES + ('web.app', 'pycron.pycron')
+# The two variables that make the sandbox one: no invocation may bring its own.
+OWNED_BY_THE_SANDBOX = ('PATH', 'HOME')
+# Characters an unquoted word may not contain without meaning something to the shell.
+SHELL_SPECIAL = '$`"\'\\*?[]{}()<>|&;!#~'
 
 _RECORDER = r'''
 import json, os, sys, time
@@ -145,13 +150,11 @@ class Sandbox:
         # `sleep` is cut to 20 ms whatever it is asked for: the launcher's waits (8 s, 5 s,
         # 3 s, its 2 s supervision poll) are not what is under test, and nothing here depends
         # on how long they take. Not zero, so the supervision loop never spins.
-        self._executable(self.bin / 'sleep', f'#!/bin/sh\nexec {shutil.which("sleep")} 0.02\n')
+        self._executable(self.bin / 'sleep', f'#!/bin/sh\nexec {shlex.quote(shutil.which("sleep"))} 0.02\n')
         for name in RECORDED:
-            self._executable(self.bin / name,
-                             f'#!/bin/sh\nexec {sys.executable} -IS {root / "recorder.py"} {name} "$@"\n')
+            self._executable(self.bin / name, self._recorder(name))
         # start_mmr.sh calls ./docker.sh for the gateway container; the sandbox's records and stops.
-        self._executable(self.app / 'docker.sh',
-                         f'#!/bin/sh\nexec {sys.executable} -IS {root / "recorder.py"} docker.sh "$@"\n')
+        self._executable(self.app / 'docker.sh', self._recorder('docker.sh'))
         self.launcher = self.app / 'start_mmr.sh'
         shutil.copyfile(START_MMR, self.launcher)         # the real script, byte for byte
         self.launcher.chmod(0o755)
@@ -160,6 +163,13 @@ class Sandbox:
     def _executable(path: Path, text: str) -> None:
         path.write_text(text)
         path.chmod(0o755)
+
+    def _recorder(self, name: str) -> str:
+        """The wrapper script that stands in for ``name``. Both paths in it are quoted: the
+        interpreter's (the repository's .venv) and the sandbox's (pytest's temporary
+        directory) are whatever the machine makes them, a space included."""
+        return (f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -IS '
+                f'{shlex.quote(str(self.root / "recorder.py"))} {shlex.quote(name)} "$@"\n')
 
     # ── files ────────────────────────────────────────────────────────────────────────────────
     def write_yaml(self, first_line: str, path: Optional[Path] = None) -> Path:
@@ -180,11 +190,16 @@ class Sandbox:
         runs to its end; without, it execs the real start_mmr.sh copied above."""
         text = ENTRYPOINT.read_text()
         assert text.count('/home/trader') >= 5, 'the entrypoint no longer names /home/trader'
+        # The script names that directory UNQUOTED (`cat > /home/trader/.mmr_env`, `exec ...`),
+        # so the one it is re-rooted to has to be a single plain word to the shell. Say so,
+        # rather than run a script that the replacement has turned into a different one.
+        assert not any(character.isspace() or character in SHELL_SPECIAL for character in str(self.home)), (
+            f'the sandbox directory {str(self.home)!r} would need quoting inside the entrypoint, which names '
+            'its directory unquoted: run pytest with a --basetemp free of spaces and shell metacharacters')
         script = self.root / 'docker-entrypoint.sh'
         script.write_text(text.replace('/home/trader', str(self.home)))
         if start_mmr_stub:
-            self._executable(self.launcher,
-                             f'#!/bin/sh\nexec {sys.executable} -IS {self.root / "recorder.py"} start_mmr.sh "$@"\n')
+            self._executable(self.launcher, self._recorder('start_mmr.sh'))
         return script
 
     # ── running ──────────────────────────────────────────────────────────────────────────────
@@ -192,8 +207,15 @@ class Sandbox:
             until: Optional[Callable[[Run], bool]] = None, timeout: float = 120.0) -> Run:
         """Run ``script`` under the sandbox environment plus ``env`` (what the invoking shell
         had exported). Without ``until`` the script is expected to end by itself; with it, the
-        script is left running until ``until(run so far)`` holds and then torn down."""
-        environment = {'PATH': str(self.bin), 'HOME': str(self.home), 'LC_ALL': 'C', **(env or {})}
+        script is left running until ``until(run so far)`` holds and then torn down.
+
+        ``env`` may not name PATH or HOME. They are what closes this world - with a caller's
+        PATH the scripts would find the machine's docker and uv, with a caller's HOME they
+        would edit its trader.yaml - and an ``env`` built from a file (compose's
+        ``environment:`` block) can grow such an entry without anyone looking here."""
+        brought = sorted(set(env or {}) & set(OWNED_BY_THE_SANDBOX))
+        assert not brought, f'the sandbox decides {brought}; an invocation may not bring its own'
+        environment = {'LC_ALL': 'C', **(env or {}), 'PATH': str(self.bin), 'HOME': str(self.home)}
         output_file = self.root / 'output.txt'
         with open(output_file, 'w') as output:
             process = subprocess.Popen(

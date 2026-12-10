@@ -24,14 +24,14 @@ HOW
     service must not edit the configuration file (BUG-88: ``--cli`` rewrites a live stack's
     trader.yaml to paper) and the file named with ``--config`` must be the file the services
     read (BUG-89: they are launched without it). The setup wizard, the other way a mode gets
-    into the file, is at the end, with the route by which it writes a mode that resolves live
-    (BUG-87).
+    into the file, follows, with the route by which it writes a mode that resolves live
+    (BUG-87). Last: what keeps the sandbox itself closed.
 """
 import pytest
-import yaml
 
 from launch_mode_sandbox import AVAILABLE, LONG_LIVED, SERVICES, Sandbox, container_services_are_up, services_are_up
-from trader.trading.service_identity import resolve_identity
+from trader.config import MMRConfig
+from trader.container import Container
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
@@ -319,8 +319,16 @@ def wizard(box, typed_mode, current='trading_mode: paper') -> str:
 
 
 def resolved_without_a_variable(box) -> str:
-    """The mode a service started by hand, with no TRADING_MODE, resolves from the file."""
-    return resolve_identity(yaml.safe_load(box.trader_yaml.read_text()), {}).mode
+    """The mode a service started by hand, with no TRADING_MODE, resolves from the file.
+
+    Asked of the reader such a service uses - ``Container``, which reads the file through
+    ``MMRConfig.from_yaml`` - with every variable that reader consults out of the way. Not of
+    the pure rule underneath it: a fix of BUG-87 may land in any of the three layers, and
+    the markers below have to expire wherever it does."""
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ('TRADER_CONFIG', *(key.upper() for key in MMRConfig()._FLAT_KEY_MAP)):
+            patch.delenv(name, raising=False)
+        return Container(str(box.trader_yaml)).config()['trading_mode']
 
 
 class TestTheSetupWizard:
@@ -354,3 +362,36 @@ class TestTheSetupWizard:
         except ValueError:
             return                      # refusing to start on it is fine
         assert mode == 'paper'
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The sandbox itself: what keeps "reaches nothing real" true
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+
+class TestTheSandboxStaysClosed:
+    @pytest.mark.parametrize('name', ['PATH', 'HOME'])
+    def test_an_invocation_cannot_bring_its_own_path_or_home(self, box, name):
+        """With a caller's PATH the launcher would find the machine's docker and uv; with a
+        caller's HOME it would rewrite the machine's trader.yaml."""
+        box.write_yaml('trading_mode: live')
+        with pytest.raises(AssertionError, match='the sandbox decides'):
+            box.run(box.launcher, '--cli', env={name: '/usr/bin'})
+        assert not box.calls_file.exists()                              # nothing ran
+        assert first_line(box.trader_yaml) == 'trading_mode: live'
+
+    def test_the_launcher_and_the_recorders_work_from_a_directory_with_a_space_in_its_name(self, tmp_path):
+        """pytest's temporary directory and the repository's interpreter are wherever the
+        machine puts them; a recorder that could not be started would look like a service
+        that was never launched."""
+        box = Sandbox(tmp_path / 'a directory with spaces')
+        box.write_yaml('trading_mode: live')
+        run = ended(box, '--cli', '--live')
+        assert run.returncode == 0 and list(run.launches()) == ['trader.mmr_cli'], run.output
+        assert sorted(port for _, port in run.probes()) == ['42001', '42003', '42005', '7496']
+
+    def test_the_entrypoint_is_not_re_rooted_into_a_directory_the_shell_would_split(self, tmp_path):
+        """The entrypoint names its directory unquoted, so re-rooting it by text into such a
+        path would run a different script. Refused with the remedy, not attempted."""
+        box = Sandbox(tmp_path / 'a directory with spaces')
+        with pytest.raises(AssertionError, match='--basetemp'):
+            box.entrypoint(start_mmr_stub=True)

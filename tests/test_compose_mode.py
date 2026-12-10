@@ -93,6 +93,17 @@ class TestTheFile:
 # compose -> entrypoint -> start_mmr.sh -> the services
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
+def environment_in_the_sandbox(compose: dict, dotenv: dict, box: Sandbox) -> dict:
+    """The environment compose builds for the MMR container, with the one path the image
+    fixes re-rooted into the sandbox, like the entrypoint's own. It is never handed to a
+    script as compose wrote it: on a machine that has /home/trader/.config/mmr/trader.yaml
+    the real start_mmr.sh would edit that file."""
+    environment = container_environment(compose, 'mmr', dotenv)
+    environment['TRADER_CONFIG'] = environment['TRADER_CONFIG'].replace('/home/trader', str(box.home))
+    assert environment['TRADER_CONFIG'] == str(box.trader_yaml)
+    return environment
+
+
 @pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 class TestTheModeComposeNamesIsTheModeEveryServiceGets:
     @pytest.mark.parametrize('dotenv, mode, port', [
@@ -104,10 +115,7 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
     def test_end_to_end(self, tmp_path, compose, dotenv, mode, port):
         box = Sandbox(tmp_path)
         box.write_yaml('trading_mode: paper' if mode == 'live' else 'trading_mode: live')
-        environment = container_environment(compose, 'mmr', dotenv)
-        # the one path the image fixes, re-rooted like the entrypoint's own
-        environment['TRADER_CONFIG'] = environment['TRADER_CONFIG'].replace('/home/trader', str(box.home))
-        assert environment['TRADER_CONFIG'] == str(box.trader_yaml)
+        environment = environment_in_the_sandbox(compose, dotenv, box)
 
         run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
 
@@ -129,7 +137,7 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
     def test_a_mode_that_is_neither_starts_no_service(self, tmp_path, compose):
         box = Sandbox(tmp_path)
         box.write_yaml('trading_mode: paper')
-        environment = container_environment(compose, 'mmr', {'TRADING_MODE': 'both'})
+        environment = environment_in_the_sandbox(compose, {'TRADING_MODE': 'both'}, box)
         run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
         assert run.returncode == 64 and run.calls == []
         assert box.trader_yaml.read_text().splitlines()[0] == 'trading_mode: paper'

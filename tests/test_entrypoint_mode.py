@@ -18,6 +18,7 @@ HOW
     file it writes is read back the way start_mmr.sh reads it (sourced by a shell).
     tests/test_compose_mode.py runs the same entrypoint into the REAL start_mmr.sh.
 """
+import shlex
 import subprocess
 
 import pytest
@@ -43,7 +44,8 @@ def exported_by(mmr_env) -> dict:
     """What a shell that sources the file ends up EXPORTING - which is what
     start_mmr.sh (`source "$HOME/.mmr_env"`) and every service after it sees."""
     names = ('IB_SERVER_ADDRESS', 'IB_SERVER_PORT', 'TRADING_MODE', 'IB_ACCOUNT', 'TRADER_CONFIG')
-    program = f'. "{mmr_env}"; ' + '; '.join(f'echo "{name}=$(printenv {name} || echo "<not exported>")"' for name in names)
+    program = (f'. {shlex.quote(str(mmr_env))}; '
+               + '; '.join(f'echo "{name}=$(printenv {name} || echo "<not exported>")"' for name in names))
     result = subprocess.run([BASH, '-c', program], env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     return dict(line.split('=', 1) for line in result.stdout.splitlines())
