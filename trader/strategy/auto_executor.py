@@ -71,6 +71,7 @@ from trader.objects import Action
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.order_reference import split_order_reference
+from trader.trading.submission_outcome import DEFERRED, REJECTED, classify_submission, deferral_text
 
 # Named logger routed to the strategy_service log (logging.yaml) so the
 # OPENED/CLOSING/CLOSED/CLOSE FAILED audit lines land in the same file as the
@@ -2039,6 +2040,9 @@ class AutoExecutor:
         sdk = self._get_sdk()
         payload = intent['payload']
         action = 'BUY' if intent['kind'] == 'OPEN' else 'SELL'
+        # How a failure is filed is decided by the pure, contracted
+        # trader.trading.submission_outcome: an opening or a close.
+        kind = 'OPEN' if action == 'BUY' else 'CLOSE'
         ident = payload['ident']
         self.intents.update(intent, status='SUBMITTING', submitted_at=time.time())
         approve_started = False
@@ -2071,21 +2075,36 @@ class AutoExecutor:
                 result = sdk.approve(proposal_id)
             self._snapshot_cache = None
         except Exception as exc:
-            deferral = self._deferral_text(str(exc)) if approve_started else None
-            if deferral is not None and action == 'SELL':
+            error = str(exc)
+            outcome = classify_submission(kind, approve_started, True, error, False, False)
+            deferral = deferral_text(error) if outcome == DEFERRED else None
+            if deferral is not None:
                 # The trader refused before any cancellation or send (contract:
                 # DEFERRED names the foreign orders and changes nothing).
                 self._defer_close(intent, deferral)
                 return
             # Even a connection error may occur after server receipt. The
-            # absence of a reply is never proof that the broker did nothing.
-            self.intents.update(intent, status='UNKNOWN' if approve_started else 'REJECTED', error=str(exc))
+            # absence of a reply is never proof that the broker did nothing:
+            # UNKNOWN once approval began, REJECTED before it.
+            self.intents.update(intent, status=outcome, error=error)
             logging.exception('auto-executor: submission UNKNOWN for %s', intent['intent_id'])
             return
         if not result.is_success():
             error = str(result.error)
-            deferral = self._deferral_text(error)
-            if deferral is not None and action == 'SELL':
+            # approve() can state outright that nothing reached the broker (it
+            # failed before placement, or the server refused and reserved no
+            # order). Without that statement the wording alone decides, and it
+            # only recognises 'reject' / 'refus' / 'risk gate': "post-trade
+            # leverage exceeds limit", "is on the denylist", "No valid
+            # quantity" or a failed symbol resolution were all filed UNKNOWN —
+            # which reserves the key: no later open, and for a close no retry
+            # and no stop (it was cancelled first). REJECTED lets the next
+            # pass retry the exit and re-place protection.
+            not_submitted = getattr(result, 'not_submitted', False) is True
+            deferral = (deferral_text(error)
+                        if classify_submission(kind, True, False, error, not_submitted, False) == DEFERRED
+                        else None)
+            if deferral is not None:
                 # Both arrival forms land here: a bare 'DEFERRED: ...' result
                 # and the server wrapper 'REJECTED: intent <id>: DEFERRED: ...'.
                 # Neither is a refusal of the exit and neither is UNKNOWN: the
@@ -2096,26 +2115,16 @@ class AutoExecutor:
             # A terminal rejection/cancellation can race with a real partial
             # fill. Recover executions before treating the response as refusal.
             self._reconcile_intent(intent)
-            if intent['payload'].get('order_ids'):
+            recovered = bool(intent['payload'].get('order_ids'))
+            outcome = classify_submission(kind, True, False, error, not_submitted, recovered)
+            if recovered:
+                # An order for the intent is at the broker: the intent keeps the
+                # status reconciliation gave it (the classifier never answers
+                # REJECTED for it either).
                 return
-            explicit_rejection = (not any(word in error.lower() for word in
-                                          ('unknown', 'timeout', 'timed out', 'connection'))
-                                  and any(word in error.lower() for word in ('reject', 'refus', 'risk gate')))
-            if deferral is not None:
-                # An opening the trader deferred was, by contract, never sent;
-                # it is a clean refusal, not a reservation that blocks the key.
-                explicit_rejection = True
-            if getattr(result, 'not_submitted', False) is True:
-                # approve() states outright that nothing reached the broker
-                # (it failed before placement, or the server refused and
-                # reserved no order). The wording test above only recognises
-                # 'reject' / 'refus' / 'risk gate', so "post-trade leverage
-                # exceeds limit", "is on the denylist", "No valid quantity" or
-                # a failed symbol resolution were all filed UNKNOWN — which
-                # reserves the key: no later open, and for a close no retry
-                # and no stop (it was cancelled first). REJECTED lets the next
-                # pass retry the exit and re-place protection.
-                explicit_rejection = True
+            # An opening the trader deferred was, by contract, never sent: it
+            # is a clean refusal too, not a reservation that blocks the key.
+            explicit_rejection = outcome == REJECTED
             self.intents.update(intent, status='REJECTED' if explicit_rejection else 'UNKNOWN', error=error)
             self.state.log_decision(intent['strategy'], intent['conid'],
                                     dt.datetime.fromisoformat(payload['bar_ts']), action,
@@ -2170,14 +2179,7 @@ class AutoExecutor:
         that declares UNKNOWN before any DEFERRED is a lost reply, not a
         deferral: the broker may have acted.
         """
-        text = str(message or '')
-        at = text.find('DEFERRED:')
-        if at < 0:
-            return None
-        unknown = text.find('UNKNOWN:')
-        if 0 <= unknown < at:
-            return None
-        return text[at:]
+        return deferral_text(message)
 
     def _defer_close(self, intent: dict, reason: str) -> None:
         """Keep ONE pending close request across a trader DEFERRED verdict.
@@ -3825,15 +3827,14 @@ class AutoExecutor:
             self._snapshot_cache = None
             if not result.is_success():
                 error = str(result.error)
-                rejected = ('reject' in error.lower() or 'refus' in error.lower()) and not any(
-                    word in error.lower() for word in ('unknown', 'timeout', 'connection'))
                 # The trader states when nothing was sent (a DEFERRED stop, a
                 # quantity that exceeds the live position, an order that does
                 # not reduce it). Filed UNKNOWN with no order id, such an
                 # intent blocked the stop's own repair, every close and every
                 # open for the key until an operator resolved it by hand.
-                if getattr(result, 'not_submitted', False) is True:
-                    rejected = True
+                rejected = classify_submission(
+                    'PROTECTIVE', True, False, error,
+                    getattr(result, 'not_submitted', False) is True, False) == REJECTED
                 self.intents.update(intent, status='REJECTED' if rejected else 'UNKNOWN', error=error)
                 if rejected:
                     self._retry_failed('protective', strategy, conid)
