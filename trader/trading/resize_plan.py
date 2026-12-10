@@ -56,6 +56,38 @@ A SECOND CORNER, STATED THE SAME WAY (found in review, 2026-12-10)
     than fire on a value the function has always returned;
     tests/test_money_kernel.py pins what comes back in the corner.
 
+A THIRD CORNER (found in review, 2026-12-10): NUMBERS WHOSE ARITHMETIC IS NOT
+PYTHON'S OWN
+    The decision is ``held * target < 0 or abs(target) > abs(held)``. For a
+    numpy fixed-width integer both halves can lie: a product wraps, and the
+    ``abs()`` of a signed type's minimum is that minimum again, a negative
+    number that is "not larger" than anything.
+
+        resize_plan(np.int16(300), -200)      a SELL of 500: 300 x -200 wraps
+            to a positive number, so the target through zero is not seen
+        resize_plan(0.0, np.int8(-128))       a BUY of 128 from FLAT
+        resize_plan(-100.0, np.int16(-32768)) a BUY of 32,668 against a short
+            of 100: asked to grow the short, it buys through zero
+
+    The inline code returned exactly these. The first needs a numpy integer as
+    the POSITION, which ``Trader._resize_position`` never hands in (it passes
+    a sum of Python floats). The other two need one as the TARGET, and that is
+    the caller's: the RPC delivers whatever number the client sent, and a
+    numpy scalar survives the wire. That is a defect of the arithmetic, older
+    than this module, and it is NOT fixed here (WP03-F2: pinned as expected
+    failures in tests/invariants/test_resize_plan.py and
+    tests/test_resize_server.py).
+
+    Until it is, the clauses that state the harm say nothing about a number
+    that is not a Python int or float (``_pythons_own_numbers``, and
+    ``_integers_are_doubles`` for the size of the trim) rather than raise
+    where the inline code returned. The first version of this contract did
+    raise for a flat position and such a target - a different answer on the
+    order path, which a behaviour-preserving extraction may not give and
+    which was not a reviewed fix: the short's case went through all the same.
+    tests/test_money_kernel.py pins what comes back, and that every one of
+    these plans IS refused when the same numbers are Python's own.
+
 Contracts are postconditions only. ``deal.has()`` / ``deal.pure`` are
 deliberately absent: at runtime they replace ``sys.stdout``, ``sys.stderr``
 and ``socket.socket`` process-wide for the duration of the call, and this
@@ -118,6 +150,19 @@ def _integers_are_doubles(held: float, target: float) -> bool:
         return False
 
 
+def _pythons_own_numbers(held: float, target: float) -> bool:
+    """False in the third stated corner: a number that is neither a Python
+    int nor a Python float (a numpy fixed-width integer, a 32-bit float, a
+    Decimal). Its products can wrap and the ``abs()`` of its minimum can be
+    negative, so the comparisons the decision is made with do not mean what
+    the two harm clauses below say, and those clauses have nothing true to
+    say about what comes back.
+
+    A ``bool`` is an int and a numpy ``float64`` is a float: both compute as
+    Python's own numbers do, and both are judged."""
+    return isinstance(held, (int, float)) and isinstance(target, (int, float))
+
+
 @deal.ensure(
     lambda _: _.result.verdict in (UNCHANGED, DEFERRED, REFUSED, TRIM),
     message='a resize plan has exactly four verdicts')
@@ -143,7 +188,8 @@ def _integers_are_doubles(held: float, target: float) -> bool:
     message='UNCHANGED for a target that is not the position')
 @deal.ensure(
     lambda _: (_.result.verdict != TRIM
-               or _.result.action == ('SELL' if _.held > 0 else 'BUY') and _.held != 0),
+               or _.result.action == ('SELL' if _.held > 0 else 'BUY')
+               and (_.held != 0 or not _pythons_own_numbers(_.held, _.target))),
     message='the trim is on the side that ADDS to the position')
 @deal.ensure(
     lambda _: (_.result.verdict != TRIM or not _sign_test_is_exact(_.held, _.target)
@@ -151,7 +197,8 @@ def _integers_are_doubles(held: float, target: float) -> bool:
                or _.result.quantity <= abs(_.held)),
     message='a resize would trade more than the position: it crosses zero')
 @deal.ensure(
-    lambda _: (_.result.verdict != TRIM or not _sign_test_is_exact(_.held, _.target)
+    lambda _: (_.result.verdict != TRIM or not _pythons_own_numbers(_.held, _.target)
+               or not _sign_test_is_exact(_.held, _.target)
                or (abs(_.target) < abs(_.held) and not _other_side_of_zero(_.held, _.target))),
     message='a resize grows the position or takes it through zero')
 def resize_plan(held: float, target: float) -> ResizePlan:
