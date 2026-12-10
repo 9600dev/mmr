@@ -21,6 +21,8 @@ import math
 import sys
 from typing import Any, Iterable, Mapping, Optional, Sequence
 
+import deal
+
 from trader.rebalance.ports import Execution, ExecutionEvidence, Fill, OrderObservation, ProposalRecord
 
 
@@ -242,8 +244,31 @@ def evidence_from_snapshot(snap: Mapping[str, Any], order_ids: Iterable[int]) ->
         replay_scope=str(replay.get('scope') or '') if isinstance(replay, Mapping) else '')
 
 
+@deal.has()  # side-effect free: no I/O, no global mutation
+@deal.ensure(
+    lambda _: _.result is None or _.result > 0,
+    message='a price is never zero, negative or NaN')
+@deal.ensure(
+    lambda _: _.result is None or bool(_.snap),
+    message='no snapshot, no price')
+@deal.ensure(
+    lambda _: (not _.snap or _price(_.snap.get('last')) is None
+               or _.result == _price(_.snap.get('last'))),
+    message='a last trade that is a price IS the price, whatever the quote and the close say')
+@deal.ensure(
+    lambda _: (not _.snap or _.result is not None
+               or (_price(_.snap.get('last')) is None and _price(_.snap.get('close')) is None
+                   and not 0 < (_price(_.snap.get('bid')) or 0.0) <= (_price(_.snap.get('ask')) or 0.0))),
+    message='a snapshot that holds a price is never refused')
 def price_from_snapshot(snap: Mapping[str, Any] | None) -> Optional[float]:
-    """last, else bid/ask midpoint, else close — or None. Never a guess."""
+    """last, else bid/ask midpoint, else close — or None. Never a guess.
+
+    The contract states what holds today, in terms of :func:`_price` (a finite
+    number above zero that is not ib_async's unset sentinel). It does NOT say
+    the result is such a number: a field equal to the sentinel is still read as
+    a price here (1.797e308, or infinity for a quote of two), which is pinned
+    as a known defect in ``tests/test_rebalance_price_source.py``.
+    """
     if not snap:
         return None
 
