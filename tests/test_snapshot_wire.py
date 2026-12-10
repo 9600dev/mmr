@@ -1,0 +1,238 @@
+"""What a quote request puts on the wire, what it hands back, and what it
+leaves behind.
+
+``IBAIORx.get_snapshot`` is the function every price consumer calls: direct
+sizing, the concentration value, the approver tier, ``approve``, the
+rebalancer. Before this file no test of the suite executed it - every consumer
+test replaces it - so it could ask for a stream instead of a one-time
+snapshot, ask for delayed data, or forget the live type, and nothing failed
+(gap G90 / G91 of the verification plan).
+
+Both directions of the wire are real (``tests/snapshot_path_harness.py``):
+what is asserted about a request is the protobuf message ib_async wrote, and
+prices arrive as the tick messages IBKR sends, decoded by ib_async into the
+Ticker the caller gets back. Time is the harness's virtual clock, so "at once"
+is "no time passed", not "under some number of milliseconds".
+"""
+import asyncio
+import datetime as dt
+
+import pytest
+
+from snapshot_path_harness import Wire, now, run_virtual, stock
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.objects import TickList
+from trader.trading.trading_runtime import Trader
+
+AAPL = stock(265598, 'AAPL')
+MSFT = stock(272093, 'MSFT')
+BHP = stock(4036812, 'BHP', currency='AUD', exchange='ASX', primary='ASX')
+
+
+def _api(wire: Wire) -> TraderServiceApi:
+    """The RPC surface in front of the real quote path: the object the SDK's
+    ``get_snapshot`` / ``get_snapshots_batch`` calls land on."""
+    trader = object.__new__(Trader)
+    trader.client = wire.rx
+    return TraderServiceApi(trader)
+
+
+async def _answered(wire: Wire, pending, con_id: int, since: int = 0, **fields):
+    """Let the request go out, answer it for its own request id, return the result."""
+    await asyncio.sleep(0.05)
+    req_id = wire.request_id(con_id, since)
+    wire.quote(req_id, **(fields or dict(bid=10.0, ask=10.2, last=10.1, close=9.9, volume=1234.0)))
+    return req_id, await pending
+
+
+# --------------------------------------------------------------------------- the request
+def test_a_cold_quote_is_one_live_one_time_snapshot_request_for_that_instrument():
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        req_id, ticker = await _answered(wire, pending, MSFT.conId,
+                                         bid=410.10, ask=410.30, last=410.25, close=407.80, volume=5_400.0)
+        return wire, req_id, ticker
+
+    wire, req_id, ticker = run_virtual(main)
+    assert wire.sent() == [('type', 1), ('request', req_id, MSFT.conId, True, '')], (
+        'the live type, then ONE request: a one-time snapshot, for this instrument, with no generic ticks')
+    # what comes back is what IBKR sent for THAT request, on that instrument
+    assert ticker.contract.conId == MSFT.conId
+    assert (ticker.bid, ticker.ask, ticker.last, ticker.close, ticker.volume) == (410.10, 410.30, 410.25, 407.80, 5_400.0)
+    # and nothing is left running: no stream, nothing for the 10197 loop to re-request
+    assert not wire.rx._has_market_data_stream(MSFT)
+    assert wire.rx._streaming_contracts == {}
+    assert wire.ib.tickers() == []
+    assert wire.cancels() == [], 'a snapshot ends by itself; nothing was opened that needs closing'
+
+
+def test_a_delayed_quote_is_bracketed_by_the_delayed_type_and_then_the_live_type():
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(BHP, delayed=True))
+        req_id, _ = await _answered(wire, pending, BHP.conId)
+        return wire, req_id
+
+    wire, req_id = run_virtual(main)
+    assert wire.sent() == [('type', 3), ('request', req_id, BHP.conId, True, ''), ('type', 1)]
+
+
+def test_a_live_quote_never_asks_for_delayed_data():
+    """The other half of the bracket: with ``delayed`` left at its default the
+    delayed type is never requested, whatever was asked before."""
+    async def main():
+        wire = Wire()
+        first = asyncio.ensure_future(wire.rx.get_snapshot(BHP, delayed=True))
+        await _answered(wire, first, BHP.conId)
+        mark = wire.mark()
+        second = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await _answered(wire, second, MSFT.conId, mark)
+        return wire.types(mark)
+
+    assert run_virtual(main) == [1]
+
+
+def test_a_fully_quoted_live_stream_is_the_answer_and_nothing_is_sent():
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        wire.quote(stream, bid=348.43, ask=348.55, last=348.56, close=349.46, volume=59_854.0)
+        live = wire.ib.ticker(AAPL)
+        mark, started = wire.mark(), now()
+        answers = [await wire.rx.get_snapshot(AAPL), await wire.rx.get_snapshot(AAPL, delayed=True)]
+        return wire, live, answers, wire.sent(mark), now() - started
+
+    wire, live, answers, sent, elapsed = run_virtual(main)
+    assert all(answer is live for answer in answers)
+    assert sent == [], 'no request, no type switch and above all no cancel'
+    assert elapsed == 0.0, 'answered at once: the quote did not wait for anything'
+    assert wire.stream_is_live(AAPL)
+
+
+# --------------------------------------------------------------------------- the layers above
+@pytest.mark.parametrize('delayed, expected_types', [(False, [1]), (True, [3, 1])])
+def test_the_rpc_quote_reaches_ib_as_the_snapshot_the_caller_asked_for(delayed, expected_types):
+    """sdk -> RPC -> IBAIORx: ``delayed`` is the caller's, the request is a snapshot."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(_api(wire).get_snapshot(MSFT, delayed))
+        req_id, ticker = await _answered(wire, pending, MSFT.conId, last=77.0, bid=76.9, ask=77.1,
+                                         close=76.0, volume=10.0)
+        return wire, req_id, ticker
+
+    wire, req_id, ticker = run_virtual(main)
+    assert wire.types() == expected_types
+    assert wire.requests() == [('request', req_id, MSFT.conId, True, '')]
+    assert ticker.last == 77.0
+
+
+@pytest.mark.parametrize('delayed, expected_types', [(False, [1, 1, 1]), (True, [3, 1, 3, 1, 3, 1])])
+def test_a_batch_asks_for_every_contract_as_a_snapshot_of_the_kind_the_caller_asked_for(delayed, expected_types):
+    """``Trader.get_snapshots_batch`` hands the whole list and the caller's
+    ``delayed`` to ``IBAIORx``; each member is its own one-time snapshot."""
+    contracts = [AAPL, MSFT, BHP]
+
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(_api(wire).get_snapshots_batch(contracts, delayed))
+        await asyncio.sleep(0.05)
+        for contract in contracts:
+            price = float(contract.conId % 997)
+            wire.quote(wire.request_id(contract.conId), bid=price - 0.1, ask=price + 0.1, last=price,
+                       close=price - 1.0, volume=float(contract.conId % 89))
+        return wire, await pending
+
+    wire, rows = run_virtual(main)
+    assert wire.types() == expected_types
+    assert sorted((kind, con_id, snapshot, ticks) for kind, _, con_id, snapshot, ticks in wire.requests()) == sorted(
+        ('request', contract.conId, True, '') for contract in contracts)
+    assert {row['conId']: row['last'] for row in rows} == {c.conId: float(c.conId % 997) for c in contracts}
+    assert wire.rx._streaming_contracts == {} and wire.cancels() == []
+
+
+# --------------------------------------------------------------------------- what is left behind
+def test_the_callers_own_subscription_is_released_when_the_quote_is_answered():
+    """A quote request listens to the instrument's ticks through a relay of its
+    own. When the answer is in, the request stops listening to that relay.
+    (The relay itself and the request's error filter stay subscribed - that is
+    BUG-106, pinned in tests/invariants/test_quote_request_leaves_feed.py.)"""
+    async def main():
+        wire = Wire()
+        relays = []
+        subscribe = wire.rx._IBAIORx__subscribe_contract
+
+        def recording(*args, **kwargs):
+            relay = subscribe(*args, **kwargs)
+            relays.append(relay)
+            return relay
+
+        wire.rx._IBAIORx__subscribe_contract = recording
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.05)
+        listening = [len(relay.observers) for relay in relays]
+        await _answered(wire, pending, MSFT.conId)
+        return listening, [len(relay.observers) for relay in relays]
+
+    while_waiting, afterwards = run_virtual(main)
+    assert while_waiting == [1], 'one relay, with the request listening to it'
+    assert afterwards == [0], 'the answered request is still subscribed to its relay'
+
+
+def test_a_request_for_generic_ticks_is_never_answered_from_the_live_ticker_without_asking():
+    """Shortable shares ride a generic tick. A fully quoted live stream answers
+    a plain quote at once; it must not answer a generic-tick request that way,
+    or the caller is handed a Ticker nobody asked that tick for as if the
+    request had been made."""
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        wire.quote(stream, bid=348.43, ask=348.55, last=348.56, close=349.46, volume=59_854.0)
+        mark, started = wire.mark(), now()
+        ticker = await wire.rx._IBAIORx__get_single_mrkt_data(AAPL, tick_list=[TickList.Shortable], snapshot=False)
+        return wire, ticker is wire.ib.ticker(AAPL), wire.sent(mark), now() - started
+
+    wire, same, sent, elapsed = run_virtual(main)
+    assert same
+    # ib_async answers the second request for a streamed instrument with the
+    # stream's Ticker and sends nothing, so the request shows as the live-type
+    # switch that precedes it and the wait for its answer to settle.
+    assert sent == [('type', 1)]
+    assert elapsed > 0.0
+    assert wire.stream_is_live(AAPL) and wire.cancels() == []
+
+
+# --------------------------------------------------------------------------- owner decision 14, as the code stands
+def test_today_a_live_streams_ticker_is_the_quote_whatever_its_age_halt_or_recorded_loss():
+    """PIN OF TODAY'S BEHAVIOUR, not a statement that it is right.
+
+    A stream whose last tick is six hours old, halted, on a connection that has
+    recorded a market-data loss (10197) and seen no tick since, is handed back
+    as the quote at once. Whether the snapshot path, or its consumers, should
+    refuse such a quote is owner decision 14 (BUG-64); the order-level
+    statement is tests/invariants/test_price_has_an_age.py, which fails today.
+    This pin exists so that the day the fast path learns about age it is this
+    test that says so.
+    """
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        wire.quote(stream, bid=4.99, ask=5.00, last=5.01, close=5.02, volume=100.0, halted=1.0)
+        wire.data_type(stream, 1)
+        live = wire.ib.ticker(AAPL)
+        received = dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=6)
+        live.time, live.timestamp = received, received.timestamp()      # the packet arrived six hours ago
+        wire.rx._md_last_tick_at = received.timestamp()
+        wire.error(stream, 10197, 'No market data during competing live session')
+        await asyncio.sleep(0)                                          # IBAIORx's error handler runs as a task
+        recorded = wire.rx._md_retry_action()
+        mark, started = wire.mark(), now()
+        ticker = await wire.rx.get_snapshot(AAPL)
+        return live, ticker, recorded, wire.sent(mark), now() - started
+
+    live, ticker, recorded, sent, elapsed = run_virtual(main)
+    assert recorded == 'resubscribe', 'the loss is on record and no tick has arrived since'
+    assert ticker is live and sent == [] and elapsed == 0.0
+    assert int(ticker.halted) == 1 and int(ticker.marketDataType) == 1
+    assert (ticker.bid, ticker.ask, ticker.last) == (4.99, 5.00, 5.01)
+    assert (dt.datetime.now(dt.timezone.utc) - ticker.time) >= dt.timedelta(hours=6)
