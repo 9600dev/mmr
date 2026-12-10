@@ -24,6 +24,8 @@ For every cell of that table:
   2. The reverse: a reply that says nothing was sent, or that the order is
      placed, is true.
   3. Sending the same intent again never puts an order at the broker twice.
+     (This resend FOLLOWS the outage: storage answers again when it is made.
+     The resend made while the outage lasts is 6.)
   4. While storage is down no OPENING order leaves, and an opening order that
      did leave (its one failed call was survivable) is in the durable journal:
      the journal is how an open is accounted for, and an open that cannot be
@@ -31,6 +33,21 @@ For every cell of that table:
   5. A running service's EXIT leaves whatever storage does: every call that
      fails has an in-memory fallback for a reduction, and a reduction is never
      held back for a record (H2).
+  6. A caller does not know when an outage ends. Sent again WHILE storage is
+     still down, the same intent never puts an order at the broker twice
+     either. For an order that only opens this holds. For every order that
+     reduces it is FALSE today (NEW-WP24-A, a strict xfail): the journal that
+     would answer "already sent" is the thing that is down, and a reduction is
+     let through without it. What does hold for such a resend, and is pinned:
+     it adds no opening order, and what it leaves working never exceeds the
+     position plus the opening half that was asked for - a second reduction,
+     not an oversell.
+  7. A reply that says the order is placed - a success that says neither
+     UNKNOWN nor PARTIAL - means the WHOLE order is at the broker. An order
+     through zero of which only the reduction is there says so, and a reply
+     that says PARTIAL carries the id of the order that is there. (2 asks of
+     a success only that something is at the broker, and 1 accepts PARTIAL
+     without asking what it carries.)
 
 What these do not say: which words a refusal uses, which storage call backs
 which step, or that a process which has only just started can always exit (it
@@ -308,6 +325,9 @@ class TestWhatTheCallerIsTold:
     @pytest.mark.asyncio
     async def test_sending_the_same_intent_again_never_puts_an_order_at_the_broker_twice(
             self, scenario, tmp_path_factory):
+        """The resend that FOLLOWS the outage: every cell has storage answering
+        again before it sends the intent a second time. The resend made while
+        the outage lasts is statement 6, further down."""
         _healthy, cells = await _table(scenario, tmp_path_factory)
         _place, _contract, _action, _quantity, reduces, opens = SCENARIOS[scenario]
         wanted = Counter(reduces + opens)
@@ -347,3 +367,221 @@ class TestWhatReachesTheBroker:
         held_back = [f'{_where(cell)}: the broker holds {cell.at_broker}; {cell.reply.error!r}'
                      for cell in cells if cell.state == 'running' and Counter(reduces) - Counter(cell.at_broker)]
         assert not held_back, '\n'.join(held_back)
+
+
+# ---------------------------------------------------------------------------
+# Statement 7: a success means the whole order.
+# ---------------------------------------------------------------------------
+
+_SAYS_NOT_ALL = ('UNKNOWN:', 'PARTIAL:')
+
+
+class TestAReplyThatSaysPlacedMeansTheWholeOrder:
+    """Statement 2 asks of a success only that the broker holds SOMETHING. An
+    order through zero is two orders, and a storage failure between them leaves
+    the reduction at the broker and the opening half nowhere: answered as a
+    plain success, the caller has a position it believes flipped and that is
+    only closed."""
+
+    @_SCENARIOS
+    @pytest.mark.asyncio
+    async def test_a_success_that_names_no_missing_part_has_every_order_at_the_broker(
+            self, scenario, tmp_path_factory):
+        _healthy, cells = await _table(scenario, tmp_path_factory)
+        _place, _contract, _action, _quantity, reduces, opens = SCENARIOS[scenario]
+        wanted = Counter(reduces + opens)
+        plain = [cell for cell in cells if cell.reply.success and not cell.reply.error.startswith(_SAYS_NOT_ALL)]
+        assert plain, 'no cell of this table was answered as a plain success: nothing is checked'
+        lies = [f'{_where(cell)}: the broker holds {cell.at_broker} of {reduces + opens}; the reply: success, '
+                f'{cell.reply.error!r}' for cell in plain if Counter(cell.at_broker) != wanted]
+        assert not lies, '\n'.join(lies)
+
+    @pytest.mark.parametrize('scenario', [name for name, spec in SCENARIOS.items() if spec[4] and spec[5]])
+    @pytest.mark.asyncio
+    async def test_an_order_through_zero_with_only_its_reduction_at_the_broker_says_so(
+            self, scenario, tmp_path_factory):
+        _healthy, cells = await _table(scenario, tmp_path_factory)
+        _place, _contract, _action, _quantity, reduces, _opens = SCENARIOS[scenario]
+        halves = [cell for cell in cells if Counter(cell.at_broker) == Counter(reduces)]
+        assert halves, 'no cell of this table placed the reduction alone: nothing is checked'
+        unsaid = [f'{_where(cell)}: the broker holds {cell.at_broker}; the reply: success={cell.reply.success} '
+                  f'{cell.reply.error!r}' for cell in halves if not cell.reply.error.startswith(_SAYS_NOT_ALL)]
+        assert not unsaid, '\n'.join(unsaid)
+
+    @pytest.mark.parametrize('scenario', [name for name, spec in SCENARIOS.items() if spec[4] and spec[5]])
+    @pytest.mark.asyncio
+    async def test_a_reply_that_says_partial_carries_the_id_of_the_order_that_is_at_the_broker(
+            self, scenario, tmp_path_factory):
+        """Statement 1 allows PARTIAL "with the reduction's ids": a caller told
+        that half its order is working has to be able to find that half. The
+        cells keep a summary of each reply, so every cell that said PARTIAL is
+        placed once more here and the reply itself is read."""
+        _healthy, cells = await _table(scenario, tmp_path_factory)
+        partial = [cell for cell in cells if cell.reply.error.startswith('PARTIAL:')]
+        assert partial, 'no cell of this table was answered PARTIAL: nothing is checked'
+        base = tmp_path_factory.mktemp('partial')
+        unnamed = []
+        for serial, cell in enumerate(partial):
+            reply, at_broker = await _the_reply_itself(base / str(serial), scenario, cell)
+            if not str(reply.error).startswith('PARTIAL:') or not at_broker or not at_broker <= _order_ids_in(reply):
+                unnamed.append(f'{_where(cell)}: the broker holds order ids {sorted(at_broker)}; the reply '
+                               f'({str(reply.error)[:60]!r}) carries {sorted(_order_ids_in(reply))}')
+        assert not unnamed, '\n'.join(unnamed)
+
+
+async def _the_reply_itself(directory, scenario, cell):
+    """The placement of ``cell`` once more: (the reply, the ids of the orders at the broker)."""
+    place, contract, action, quantity, _reduces, _opens = SCENARIOS[scenario]
+    trader = _trader(directory, cell.state)
+    try:
+        await _warm(trader, cell.state)
+        storage = _Storage(trader)
+        storage.fail_at, storage.lasting = cell.fail_at, cell.lasting
+        if cell.lasting == 'from then on' and cell.fail_at[0].startswith('events.'):
+            trader.executioner._audit_timeout = 0.25        # as in _one_placement
+        reply = await place(trader, contract, action, quantity)
+        at_broker = {t.order.orderId for t in trader.placed}
+        storage.healed = True       # only so that the lifecycle tracker can drain and be closed
+        return reply, at_broker
+    finally:
+        _close(trader)
+
+
+def _order_ids_in(reply):
+    """Every broker order id a reply carries, wherever it carries it: in the
+    outcome of an order through zero (reduction and opening half), in the
+    trades of a success."""
+    outcome = reply.obj if isinstance(reply.obj, dict) else getattr(reply, 'execution_outcome', None)
+    ids = {order_id for half in (outcome or {}).values() if isinstance(half, dict)
+           for order_id in half.get('order_ids') or []}
+    trades = reply.obj if isinstance(reply.obj, list) else [] if isinstance(reply.obj, dict) else [reply.obj]
+    return ids | {trade.order.orderId for trade in trades if getattr(trade, 'order', None) is not None}
+
+
+# ---------------------------------------------------------------------------
+# Statement 6: the same intent, sent again while storage is STILL down.
+#
+# Every cell above has storage answering again before the intent is sent a
+# second time. A caller cannot wait for that: it is told UNKNOWN (or nothing -
+# its own timeout) and does not know why. So the table is built once more, one
+# cell for every storage call of the placement: storage fails from that call
+# on, the reply is whatever it is, and the same intent is sent again with
+# storage as it was left.
+# ---------------------------------------------------------------------------
+
+_NEW_WP24_A = (
+    'NEW-WP24-A (found in the review of WP-24; in neither gap register; it belongs with G19): the same EXIT '
+    'intent sent again while the journal is still down is placed a second time and answered success. The '
+    'resend\'s durable claim, or its read of the row, raises; the order reduces exposure; and the in-memory '
+    'emergency journal has never seen an intent whose first send was claimed durably '
+    '(trading_runtime.py:2326-2351; the arm that answers the first send is 2383-2392). Measured: SELL 60 of 100 '
+    'long - the first order cancelled and a second placed; SELL 40 of 100 - two working orders, 80 shares on '
+    'offer where 40 were asked for once. Never more than the position')
+
+#: conId -> the size of the position held in it (the book of ``_trader``).
+_HELD = {_LONG.conId: 100.0, _SHORT.conId: 40.0, _CALLS.conId: 3.0}
+_NOT_WORKING = ('Cancelled', 'ApiCancelled', 'Inactive', 'Filled')
+
+
+async def _resent_while_storage_is_down(directory, scenario, state, fail_at):
+    """Place once with storage failing from ``fail_at`` on; then, storage
+    still down, send the same intent again."""
+    place, contract, action, quantity, _reduces, _opens = SCENARIOS[scenario]
+    trader = _trader(directory, state)
+    try:
+        await _warm(trader, state)
+        storage = _Storage(trader)
+        storage.fail_at, storage.lasting = fail_at, 'from then on'
+        if fail_at[0].startswith('events.'):
+            trader.executioner._audit_timeout = 0.25        # as in _one_placement: the wait is real time
+        first = _summary(await place(trader, contract, action, quantity))
+        at_broker = _at_broker(trader)
+        again = _summary(await place(trader, contract, action, quantity))
+        after = _at_broker(trader)
+        working = [(t.order.action, float(t.order.totalQuantity), t.contract.conId)
+                   for t in trader.placed if t.orderStatus.status not in _NOT_WORKING]
+        # Everything is observed. Storage answers again only so that the
+        # lifecycle tracker can drain, and be closed, without waiting it out.
+        storage.healed = True
+        return SimpleNamespace(
+            fail_at=fail_at, lasting='from then on', state=state, reply=first, at_broker=at_broker,
+            at_broker_when_storage_failed=storage.tripped_with, resend=again, at_broker_after_resend=after,
+            working_after_resend=working)
+    finally:
+        _close(trader)
+
+
+_RESENDS: dict = {}
+
+
+async def _resends(scenario, tmp_path_factory):
+    """The resend cells of one scenario; built once and shared by the properties below."""
+    if scenario not in _RESENDS:
+        healthy, _cells = await _table(scenario, tmp_path_factory)
+        base = tmp_path_factory.mktemp('resent-while-down')
+        cells = []
+        for state in STATES:
+            for name, nth, _at_broker_then in healthy[state].calls:
+                cells.append(await _resent_while_storage_is_down(
+                    base / str(len(cells)), scenario, state, (name, nth)))
+        _RESENDS[scenario] = cells
+    return _RESENDS[scenario]
+
+
+def _resend_of(cell):
+    return (f'{_where(cell)}: the broker held {cell.at_broker} (reply: success={cell.reply.success} '
+            f'{cell.reply.error[:60]!r}); after the resend (success={cell.resend.success} '
+            f'{cell.resend.error[:60]!r}) it holds {cell.at_broker_after_resend}')
+
+
+class TestTheSameIntentSentAgainWhileStorageIsStillDown:
+
+    @_SCENARIOS
+    @pytest.mark.asyncio
+    async def test_the_outage_began_before_the_send_in_some_cells_and_after_it_in_others(
+            self, scenario, tmp_path_factory):
+        """About this file: a resend proves nothing where nothing failed, or
+        where there was never an order to send twice."""
+        cells = await _resends(scenario, tmp_path_factory)
+        assert all(cell.at_broker_when_storage_failed is not None for cell in cells), (
+            'a failure that was planned never happened: the placement did not make that call again')
+        assert any(not cell.at_broker_when_storage_failed for cell in cells)
+        assert any(cell.at_broker_when_storage_failed for cell in cells)
+        assert any(cell.at_broker for cell in cells), 'no cell had an order at the broker before its resend'
+
+    @pytest.mark.parametrize('scenario', [
+        pytest.param(name, marks=[pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NEW_WP24_A)]
+                     if spec[4] else []) for name, spec in SCENARIOS.items()])
+    @pytest.mark.asyncio
+    async def test_it_never_puts_an_order_at_the_broker_twice(self, scenario, tmp_path_factory):
+        cells = await _resends(scenario, tmp_path_factory)
+        _place, _contract, _action, _quantity, reduces, opens = SCENARIOS[scenario]
+        wanted = Counter(reduces + opens)
+        twice = [_resend_of(cell) for cell in cells if Counter(cell.at_broker_after_resend) - wanted]
+        assert not twice, '\n'.join(twice)
+
+    @_SCENARIOS
+    @pytest.mark.asyncio
+    async def test_it_adds_no_opening_order(self, scenario, tmp_path_factory):
+        """Statement 4 for the resend: whatever it sends, it is not an open."""
+        cells = await _resends(scenario, tmp_path_factory)
+        _place, _contract, _action, _quantity, _reduces, opens = SCENARIOS[scenario]
+        opened = [_resend_of(cell) for cell in cells
+                  if Counter(o for o in cell.at_broker_after_resend if o in opens)
+                  - Counter(o for o in cell.at_broker if o in opens)]
+        assert not opened, '\n'.join(opened)
+
+    @_SCENARIOS
+    @pytest.mark.asyncio
+    async def test_what_it_leaves_working_never_exceeds_the_position_and_the_opening_half_asked_for(
+            self, scenario, tmp_path_factory):
+        """Why NEW-WP24-A is a second reduction and not an oversell - and what a
+        fix of it has to keep: the orders left working after the resend sell
+        (or buy back) no more than is held, plus the opening half the order
+        asked for when it is one through zero."""
+        cells = await _resends(scenario, tmp_path_factory)
+        _place, contract, _action, _quantity, _reduces, opens = SCENARIOS[scenario]
+        most = _HELD.get(contract.conId, 0.0) + sum(quantity for _a, quantity, _c in opens)
+        beyond = [f'{_resend_of(cell)}; working: {cell.working_after_resend} against {most:g}'
+                  for cell in cells if sum(quantity for _a, quantity, _c in cell.working_after_resend) > most]
+        assert not beyond, '\n'.join(beyond)
