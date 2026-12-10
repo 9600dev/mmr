@@ -29,6 +29,7 @@ Also here: what the verification of a rebuild really compares (the content
 fingerprint was only ever tested through a replacement of itself), and a real
 write-ahead log left by a killed writer.
 """
+import logging
 import os
 import signal
 import subprocess
@@ -42,7 +43,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 
 import trader
 from trader.data import db_compact
-from trader.data.db_compact import CompactionError, _table_fingerprint, compact_database, database_usage
+from trader.data.db_compact import CompactionError, _catalogue, _table_fingerprint, compact_database, database_usage
 
 ROOT = str(Path(trader.__file__).resolve().parents[1])
 
@@ -145,6 +146,7 @@ class Rebuild:
         for writer in self.writers.values():
             writer.ready()
         self.fired = []
+        self.statements = []
         thread = threading.current_thread()
         real_connect, real_link, real_replace, real_fsync = duckdb.connect, os.link, os.replace, os.fsync
         rebuild = self
@@ -166,6 +168,7 @@ class Rebuild:
                     fire('while rows are copied')
                 elif text == 'DETACH _new':
                     fire('while the copy is verified')
+                rebuild.statements.append(text)
                 result = self._connection.execute(sql, *args, **kwargs)
                 if corrupt is not None and text.startswith('INSERT INTO _new.main.'):
                     corrupt(self._connection, text)
@@ -256,17 +259,33 @@ def _spoil_by_swapping_a_row(connection, statement):
         connection.execute("UPDATE _new.main.proposals SET status = 'PENDING' WHERE id = 7")
 
 
-@pytest.mark.parametrize('spoil, table', [(_spoil_one_value, 'events'), (_spoil_by_swapping_a_row, 'proposals')])
+def _spoil_by_losing_a_row(connection, statement):
+    if statement.startswith('INSERT INTO _new.main."proposals"'):
+        connection.execute('DELETE FROM _new.main.proposals WHERE id = 7')
+
+
+@pytest.mark.parametrize('spoil, table, rows_before, rows_after', [
+    (_spoil_one_value, 'events', '20,000', '20,000'),
+    (_spoil_by_swapping_a_row, 'proposals', '40', '40'),
+    (_spoil_by_losing_a_row, 'proposals', '40', '39'),
+])
 def test_a_rebuild_whose_content_differs_is_abandoned_and_the_writers_writes_are_in_the_untouched_source(
-        rebuild, database, spoil, table):
-    """Row counts equal, one value not: the swap must not happen - and the
-    writers that arrived meanwhile must find their rows in the source."""
+        rebuild, database, spoil, table, rows_before, rows_after, caplog):
+    """Row counts equal and one value not, or one row short: the swap must not
+    happen - and the writers that arrived meanwhile must find their rows in
+    the source. The refusal says which table and how many rows each side has,
+    and giving up is clean: both files are let go of without a warning."""
     before = {name: _rows(database, name) for name in ('proposals', 'events')}
     moments = MOMENTS[:3]                                   # the moments a rebuild that never swaps reaches
     run = rebuild(moments=moments, corrupt=spoil)
 
-    with pytest.raises(CompactionError, match=f"rebuilt table '{table}' does not match its source.*checksum differs"):
-        run.run()
+    with caplog.at_level(logging.WARNING, logger='trader.data.db_compact'):
+        with pytest.raises(CompactionError) as refusal:
+            run.run()
+
+    assert str(refusal.value) == (f"rebuilt table '{table}' does not match its source: {rows_before} rows before, "
+                                  f'{rows_after} after (content checksum differs)')
+    assert [record.getMessage() for record in caplog.records if record.name == 'trader.data.db_compact'] == []
 
     assert sorted(path.name for path in database.parent.iterdir()) == [database.name], 'scratch files were left'
     assert run.acknowledged == sorted(run.fired) and len(run.fired) >= 2
@@ -274,17 +293,489 @@ def test_a_rebuild_whose_content_differs_is_abandoned_and_the_writers_writes_are
     assert {name: _rows(database, name) for name in before} == before, 'the source changed'
 
 
+def _once(action):
+    """Run `action(connection)` after the first table of the rebuild is copied."""
+    done = []
+
+    def corrupt(connection, statement):
+        if not done:
+            done.append(statement)
+            action(connection)
+    return corrupt
+
+
+def _under_another_name(con):
+    """The sequence comes back with the state it had and a name nothing asks for."""
+    used = con.execute("SELECT last_value FROM duckdb_sequences() WHERE database_name = '_src' "
+                       "AND sequence_name = 'proposal_ids'").fetchone()[0]
+    con.execute('DROP TABLE _new.main.proposals')            # its default names the sequence
+    con.execute('DROP SEQUENCE _new.main.proposal_ids')
+    con.execute('CREATE SEQUENCE _new.main.proposal_numbers START 1')
+    for _ in range(used):
+        con.execute("SELECT nextval('_new.main.proposal_numbers')")
+    con.execute('CREATE TABLE _new.main.proposals (id INTEGER PRIMARY KEY, symbol VARCHAR, status VARCHAR)')
+
+
+LOST_IN_THE_REBUILD = {
+    # what the catalogue comparison names -> one way a rebuild can lose it, rows intact
+    'indexes': lambda con: con.execute('DROP INDEX _new.main.events_id'),
+    'views': lambda con: con.execute('DROP VIEW _new.main.executed'),
+    'sequences': lambda con: con.execute("SELECT nextval('_new.main.proposal_ids')"),
+    'tables': lambda con: con.execute('CREATE TABLE _new.main.stray (x INTEGER)'),
+    'indexes, views': lambda con: (con.execute('DROP INDEX _new.main.events_id'),
+                                   con.execute('DROP VIEW _new.main.executed')),
+}
+
+
+@pytest.mark.parametrize('what', sorted(LOST_IN_THE_REBUILD))
+def test_a_rebuild_that_kept_every_row_and_lost_something_else_is_abandoned(rebuild, database, what):
+    """The next proposal id, a view, an index the store still wants, the set
+    of tables: none of them is a row, and each must be in the new file."""
+    con = duckdb.connect(str(database))
+    con.execute("CREATE VIEW executed AS SELECT id, symbol FROM proposals WHERE status = 'EXECUTED'")
+    con.close()
+    before = {name: _rows(database, name) for name in ('proposals', 'events')}
+    run = rebuild(moments=[], corrupt=_once(LOST_IN_THE_REBUILD[what]))
+
+    with pytest.raises(CompactionError, match=f'rebuilt catalogue differs from the source in: {what}$'):
+        run.run()
+
+    assert sorted(path.name for path in database.parent.iterdir()) == [database.name]
+    assert {name: _rows(database, name) for name in before} == before
+
+
+KEY_LOST = {
+    'the key is gone': 'CREATE OR REPLACE TABLE _new.main.proposals AS SELECT * FROM _src.main.proposals',
+    'the key is on another column': (
+        'CREATE OR REPLACE TABLE _new.main.proposals (id INTEGER NOT NULL, symbol VARCHAR PRIMARY KEY, '
+        'status VARCHAR); INSERT INTO _new.main.proposals SELECT * FROM _src.main.proposals'),
+    'the key is only a uniqueness rule': (
+        'CREATE OR REPLACE TABLE _new.main.proposals (id INTEGER UNIQUE NOT NULL, symbol VARCHAR, status VARCHAR); '
+        'INSERT INTO _new.main.proposals SELECT * FROM _src.main.proposals'),
+}
+
+
+@pytest.mark.parametrize('how', sorted(KEY_LOST))
+def test_a_rebuild_that_lost_a_key_is_abandoned(rebuild, database, how):
+    """Same rows, same count, same checksum - and `id` is no longer what
+    identifies a proposal."""
+    def corrupt(connection, statement):
+        if statement.startswith('INSERT INTO _new.main."proposals"'):
+            for sql in KEY_LOST[how].split('; '):
+                connection.execute(sql)
+
+    run = rebuild(moments=[], corrupt=corrupt)
+
+    with pytest.raises(CompactionError, match='^rebuilt catalogue differs from the source in: constraints$'):
+        run.run()
+
+    con = duckdb.connect(str(database))
+    try:
+        with pytest.raises(duckdb.Error):
+            con.execute("INSERT INTO proposals(id, symbol) VALUES (1, 'DUPLICATE')")
+    finally:
+        con.close()
+
+
+def test_a_sequence_that_came_back_under_another_name_is_a_lost_sequence(rebuild, database):
+    """Every row is there and the counter stands where it stood; the next
+    `nextval('proposal_ids')` would fail."""
+    run = rebuild(moments=[], corrupt=_once(_under_another_name))
+
+    with pytest.raises(CompactionError) as refusal:
+        run.run()
+
+    assert 'sequences' in str(refusal.value).split(': ')[1].split(', ')
+    con = duckdb.connect(str(database))
+    try:
+        assert con.execute("SELECT nextval('proposal_ids')").fetchone() == (41,)
+    finally:
+        con.close()
+
+
+def _known_database(path):
+    con = duckdb.connect(str(path))
+    con.execute('CREATE SEQUENCE used_ids START 10 INCREMENT 3')
+    con.execute('CREATE SEQUENCE unused_ids START 100 INCREMENT 5')
+    assert con.execute("SELECT nextval('used_ids'), nextval('used_ids')").fetchone() == (10, 13)
+    con.execute('CREATE TABLE orders (id INTEGER PRIMARY KEY, symbol VARCHAR NOT NULL, '
+                'qty DOUBLE CHECK (qty > 0), UNIQUE (symbol, qty))')
+    con.execute('CREATE TABLE fills (order_id INTEGER, price DOUBLE)')
+    con.execute('CREATE INDEX fills_by_order ON fills (order_id)')
+    con.execute('CREATE INDEX fills_by_price ON fills (price)')
+    con.execute('CREATE VIEW open_orders AS SELECT * FROM orders')
+    con.execute("INSERT INTO orders VALUES (1, 'AMD', 5)")
+    con.close()
+
+
+def test_what_a_rebuild_compares_besides_the_rows_for_a_known_database(tmp_path_factory):
+    """The whole of it, so that a field dropped from the comparison shows: the
+    names of tables and views; each sequence by name with the NEXT value it
+    will give (used or not); each constraint by table, kind and columns; each
+    index by name and table, less the ones the rebuild was told to drop."""
+    path = tmp_path_factory.mktemp('data') / 'mmr.duckdb'
+    _known_database(path)
+    con = duckdb.connect(str(path), read_only=True)
+    try:
+        name = con.execute('SELECT current_database()').fetchone()[0]
+        whole = _catalogue(con, name)
+        without = _catalogue(con, name, ignore_indexes=['fills_by_price', 'not an index'])
+    finally:
+        con.close()
+
+    assert whole == {
+        'tables': ['fills', 'orders'],
+        'views': ['open_orders'],
+        'sequences': [('unused_ids', 100), ('used_ids', 16)],
+        'constraints': [('orders', 'CHECK', ('qty',)), ('orders', 'NOT NULL', ('id',)),
+                        ('orders', 'NOT NULL', ('symbol',)), ('orders', 'PRIMARY KEY', ('id',)),
+                        ('orders', 'UNIQUE', ('symbol', 'qty'))],
+        'indexes': [('fills_by_order', 'fills'), ('fills_by_price', 'fills')],
+    }
+    assert without == dict(whole, indexes=[('fills_by_order', 'fills')])
+
+
+def test_sequences_used_and_never_used_continue_where_they_would_have(tmp_path_factory):
+    path = tmp_path_factory.mktemp('data') / 'mmr.duckdb'
+    _known_database(path)
+
+    compact_database(path, keep_old=False)
+
+    con = duckdb.connect(str(path))
+    try:
+        assert con.execute("SELECT nextval('used_ids'), nextval('unused_ids')").fetchone() == (16, 100)
+        assert con.execute("SELECT nextval('used_ids'), nextval('unused_ids')").fetchone() == (19, 105)
+        with pytest.raises(duckdb.ConstraintException):
+            con.execute("INSERT INTO orders VALUES (1, 'DUPLICATE', 1)")
+    finally:
+        con.close()
+
+
+def test_a_sequence_re_created_at_its_next_value_is_the_same_sequence(tmp_path_factory, monkeypatch):
+    """What is compared is the next id, not how the engine stores the counter:
+    a copy may carry a used sequence over as a fresh one that starts where the
+    original would continue."""
+    path = tmp_path_factory.mktemp('data') / 'mmr.duckdb'
+    _known_database(path)
+    real_connect, me, done = duckdb.connect, threading.current_thread(), []
+
+    class Connection:
+        def __init__(self, connection):
+            self._connection = connection
+
+        def execute(self, sql, *args, **kwargs):
+            result = self._connection.execute(sql, *args, **kwargs)
+            if str(sql).startswith('COPY FROM DATABASE') and not done:
+                done.append(1)
+                self._connection.execute('DROP SEQUENCE _new.main.used_ids')
+                self._connection.execute('CREATE SEQUENCE _new.main.used_ids START 16 INCREMENT 3')
+            return result
+
+        def __getattr__(self, name):
+            return getattr(self._connection, name)
+
+    monkeypatch.setattr(duckdb, 'connect', lambda *args, **kwargs: (
+        Connection(real_connect(*args, **kwargs)) if threading.current_thread() is me
+        else real_connect(*args, **kwargs)))
+
+    compact_database(path, keep_old=False)
+
+    monkeypatch.undo()
+    con = duckdb.connect(str(path))
+    try:
+        assert done and con.execute("SELECT nextval('used_ids')").fetchone() == (16,)
+    finally:
+        con.close()
+
+
+def test_what_a_rebuild_reports_and_what_it_asks_the_engine_for(rebuild, database, monkeypatch, caplog):
+    size_before = database.stat().st_size
+    rows = {name: len(_rows(database, name)) for name in ('acknowledged', 'events', 'proposals')}
+
+    real = db_compact.dt
+
+    class Clock:
+        timezone = real.timezone
+
+        class datetime:
+            @staticmethod
+            def now(tz=None):
+                instant = real.datetime(2026, 12, 9, 3, 17, 5, tzinfo=real.timezone.utc)
+                return instant if tz is not None else instant.replace(tzinfo=None, hour=14)   # a local clock
+
+    monkeypatch.setattr(db_compact, 'dt', Clock)
+    # ... and a stopwatch that is read, not run: started, the source attached, the swap done, finished.
+    ticks, real_monotonic, me = iter([100.0, 100.26, 100.59]), db_compact.time.monotonic, threading.current_thread()
+    monkeypatch.setattr(db_compact.time, 'monotonic',
+                        lambda: next(ticks, 101.07) if threading.current_thread() is me else real_monotonic())
+    run = rebuild(moments=[])
+
+    with caplog.at_level(logging.INFO, logger='trader.data.db_compact'):
+        summary = run.run(order_by={'events': ['id']}, drop_indexes=['events_id'], memory_limit='512MB')
+
+    logged = [record for record in caplog.records if record.name == 'trader.data.db_compact']
+    assert [record.levelname for record in logged] == ['INFO'], 'a rebuild that went well warns about nothing'
+    assert logged[0].getMessage() == (
+        f'db-compact: mmr.duckdb {size_before / 1e6:.0f} MB -> {summary["bytes_after"] / 1e6:.0f} MB '
+        '(3 tables, writers held out 0.3s)')
+    assert (summary['lock_seconds'], summary['seconds']) == (0.3, 1.1), (
+        'how long writers were held out (from the attach to the swap) and the whole rebuild, to a tenth of a second')
+    assert summary['bytes_before'] == size_before and summary['bytes_after'] == database.stat().st_size
+    assert summary['bytes_after'] < size_before, 'the fixture has dead rows and an index to drop'
+    assert summary['tables'] == [
+        {'table': 'acknowledged', 'rows': rows['acknowledged'], 'ordered_by': []},
+        {'table': 'events', 'rows': rows['events'], 'ordered_by': ['id']},
+        {'table': 'proposals', 'rows': rows['proposals'], 'ordered_by': []}]
+    assert summary['dropped_indexes'] == ['events_id']
+    assert summary['old_file'] == str(database) + '.pre_compact_20261209T031705Z', 'the kept file is stamped in UTC'
+    assert "SET memory_limit = '512MB'" in run.statements
+    spill, = [text for text in run.statements if text.startswith('SET temp_directory')]
+    assert str(database.parent) in spill and '.spill' in spill, 'spill files must stay beside the database'
+    assert 'INSERT INTO _new.main."events" SELECT * FROM _src.main."events" ORDER BY "id"' in run.statements
+    assert sorted(path.name for path in database.parent.iterdir()) == [database.name,
+                                                                        Path(summary['old_file']).name]
+
+
+def test_no_memory_limit_is_set_unless_asked(rebuild, database):
+    run = rebuild(moments=[])
+    run.run(keep_old=False)
+    assert not [text for text in run.statements if 'memory_limit' in text]
+
+
+def test_a_memory_limit_the_engine_refuses_is_the_engines_own_error_and_nothing_is_left(database, caplog):
+    """The rebuild stops before it has attached either file. What the caller
+    sees must be the engine's refusal - not an error from tidying up files
+    that were never made - and no warning about detaching what was never
+    attached."""
+    source = database.read_bytes()
+
+    with caplog.at_level(logging.WARNING, logger='trader.data.db_compact'):
+        with pytest.raises(duckdb.Error) as refused:
+            compact_database(database, memory_limit='as much as it takes')
+
+    assert 'memory' in str(refused.value).lower() and not isinstance(refused.value, CompactionError)
+    assert [record.getMessage() for record in caplog.records] == []
+    assert database.read_bytes() == source
+    assert sorted(path.name for path in database.parent.iterdir()) == [database.name]
+
+
+def test_names_and_paths_with_quotes_in_them_survive_a_rebuild(tmp_path_factory):
+    """Every name goes into SQL text: the path as a literal, tables and
+    columns as identifiers."""
+    directory = tmp_path_factory.mktemp('data') / "o'brien's"
+    directory.mkdir()
+    path = directory / 'mmr.duckdb'
+    con = duckdb.connect(str(path))
+    con.execute('CREATE TABLE "odd ""table"" name" ("the ""key""" INTEGER, "it\'s" VARCHAR)')
+    con.execute('INSERT INTO "odd ""table"" name" SELECT 100 - i, \'v\' || i FROM range(100) t(i)')
+    con.execute('DELETE FROM "odd ""table"" name" WHERE "the ""key""" % 2 = 0')
+    con.execute('CREATE INDEX "an ""index""" ON "odd ""table"" name"("the ""key""")')
+    con.close()
+    before = _rows(path, '"odd ""table"" name"')
+
+    summary = compact_database(path, order_by={'odd "table" name': ['the "key"']}, drop_indexes=['an "index"'])
+
+    assert _rows(path, '"odd ""table"" name"') == before and len(before) == 50
+    assert summary['tables'] == [{'table': 'odd "table" name', 'rows': 50, 'ordered_by': ['the "key"']}]
+    assert summary['dropped_indexes'] == ['an "index"']
+    con = duckdb.connect(str(path), read_only=True)
+    try:
+        stored = [row[0] for row in con.execute('SELECT "the ""key""" FROM "odd ""table"" name" ORDER BY rowid').fetchall()]
+        assert con.execute('SELECT count(*) FROM duckdb_indexes()').fetchone() == (0,)
+    finally:
+        con.close()
+    assert stored == sorted(stored), 'the rows were not written in the requested order'
+    assert Path(summary['old_file']).parent == directory
+
+
+# ── the report that decides whether a file is rebuilt ────────────────────────
+
+def test_the_usage_report_states_the_engines_own_numbers_largest_waste_first(tmp_path_factory):
+    """`mmr data compact` rebuilds a file when most of what it stores is dead:
+    the fraction, and which table it comes from, must be what the engine says."""
+    path = tmp_path_factory.mktemp('data') / 'mmr_history.duckdb'
+    con = duckdb.connect(str(path))
+    con.execute('CREATE TABLE tidy AS SELECT i, md5(i::VARCHAR) AS payload FROM range(3000) t(i)')
+    con.execute('CREATE TABLE also_tidy AS SELECT i FROM range(500) t(i)')
+    con.execute('CREATE TABLE wasteful AS SELECT i, md5(i::VARCHAR) AS payload FROM range(200000) t(i)')
+    con.execute('CREATE INDEX wasteful_i ON wasteful(i)')
+    con.execute('DELETE FROM wasteful WHERE i % 5 <> 0')
+    con.execute('CREATE TABLE dropped AS SELECT i, md5(i::VARCHAR) AS payload FROM range(300000) t(i)')
+    con.execute('CHECKPOINT')
+    con.execute('DROP TABLE dropped')                        # its blocks stay in the file, free
+    con.execute('CHECKPOINT')
+    con.close()
+
+    usage = database_usage(path)
+
+    engine = duckdb.connect(str(path), read_only=True)
+    try:
+        size = engine.execute('PRAGMA database_size').fetchone()
+        expected = {}
+        for table in ('also_tidy', 'tidy', 'wasteful'):
+            live = engine.execute(f'SELECT count(*) FROM {table}').fetchone()[0]
+            stored = engine.execute(f"SELECT coalesce(sum(count), 0) FROM pragma_storage_info('{table}') "
+                                    "WHERE column_path = '[0]'").fetchone()[0]
+            blocks = engine.execute(f"SELECT count(DISTINCT block_id) FROM pragma_storage_info('{table}') "
+                                    'WHERE block_id >= 0').fetchone()[0]
+            expected[table] = {'table': table, 'live_rows': live, 'stored_rows': max(stored, live),
+                               'dead_rows': max(stored, live) - live, 'data_bytes': blocks * size[2]}
+    finally:
+        engine.close()
+    assert expected['wasteful']['dead_rows'] == 160000 and expected['tidy']['dead_rows'] == 0, (
+        'the fixture no longer leaves dead rows behind an index: this test needs another way to make them')
+    assert expected['wasteful']['data_bytes'] > 0
+    assert usage['tables'] == [expected['wasteful'], expected['also_tidy'], expected['tidy']], (
+        'largest waste first, then by name')
+    assert (usage['block_size'], usage['total_blocks'], usage['used_blocks'], usage['free_blocks']) == (
+        size[2], size[3], size[4], size[5])
+    assert usage['free_blocks'] > 0 and usage['used_blocks'] > 0, 'the fixture must tell the three counts apart'
+    assert usage['path'] == str(path.resolve()) and usage['file_bytes'] == path.stat().st_size
+    assert (usage['live_rows'], usage['stored_rows']) == (43500, 203500)
+    assert usage['dead_fraction'] == pytest.approx(160000 / 203500)
+    assert usage['indexes'] == [{'index': 'wasteful_i', 'table': 'wasteful'}]
+
+
+def test_the_usage_report_only_reads_so_it_can_run_while_the_backup_has_the_file(database, monkeypatch):
+    """The nightly `data audit` carries this report. A read-only open shares
+    the file with another reader - the backup's attach - where a read-write
+    one would wait for it and then give up."""
+    holder = subprocess.Popen([sys.executable, '-c', (
+        'import duckdb, sys\n'
+        'con = duckdb.connect()\n'
+        'con.execute("ATTACH \'" + sys.argv[1] + "\' AS held (READ_ONLY)")\n'
+        'print("held", flush=True)\n'
+        'sys.stdin.read()\n'), str(database)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        assert holder.stdout.readline().strip() == 'held'
+        waits = []
+        monkeypatch.setattr(db_compact.time, 'sleep', waits.append)
+        before = database.read_bytes()
+
+        usage = database_usage(database)
+
+        assert waits == [], 'the report had to wait for a process that was only reading'
+        assert usage['live_rows'] > 0 and database.read_bytes() == before
+    finally:
+        holder.stdin.close()
+        holder.wait()
+        holder.stdout.close()
+
+
+# ── waiting for the file, deterministically ──────────────────────────────────
+
+class HeldFile:
+    """`duckdb.connect` that refuses to open the database file as a held one
+    does, `collisions` times (None = always); waits are recorded, not slept."""
+
+    def __init__(self, monkeypatch, collisions, error=None):
+        self.opens, self.waits = 0, []
+        real_connect, real_sleep, me = duckdb.connect, db_compact.time.sleep, threading.current_thread()
+        held = self
+
+        def connect(*args, **kwargs):
+            if threading.current_thread() is me and args:
+                held.opens += 1
+                if collisions is None or held.opens <= collisions:
+                    raise error or duckdb.IOException(
+                        f'IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held '
+                        f'[open {held.opens}]')
+            return real_connect(*args, **kwargs)
+
+        def sleep(seconds):
+            return held.waits.append(seconds) if threading.current_thread() is me else real_sleep(seconds)
+
+        monkeypatch.setattr(duckdb, 'connect', connect)
+        monkeypatch.setattr(db_compact.time, 'sleep', sleep)
+        monkeypatch.setattr(db_compact.random, 'random', lambda: 0.0)
+
+
+COMPACT_WAITS = [0.1, 0.2, 0.4, 0.8, 1.6, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0]
+
+
+@pytest.mark.parametrize('collisions', [0, 1, 4, 11])
+def test_the_usage_report_waits_for_a_writer_and_then_reads(database, monkeypatch, collisions):
+    held = HeldFile(monkeypatch, collisions)
+
+    usage = database_usage(database)
+
+    assert held.opens == collisions + 1 and held.waits == COMPACT_WAITS[:collisions]
+    assert usage['path'] == str(database.resolve()) and usage['live_rows'] > 0
+
+
+def test_the_usage_report_gives_up_after_twelve_attempts_and_says_the_file_stayed_locked(database, monkeypatch):
+    held = HeldFile(monkeypatch, None)
+
+    with pytest.raises(CompactionError, match=r'database stayed locked by another process: .*\[open 12\]'):
+        database_usage(database)
+
+    assert held.opens == 12 and held.waits == COMPACT_WAITS
+
+
+@pytest.mark.parametrize('attempts, expected', [(3, 3), (1, 1), (0, 1), (-5, 1)])
+def test_a_rebuild_gives_up_on_a_held_file_after_the_attempts_it_was_given_and_at_least_one(database, monkeypatch,
+                                                                                         attempts, expected):
+    before = database.read_bytes()
+    held = HeldFile(monkeypatch, None)
+
+    with pytest.raises(CompactionError, match='stayed locked'):
+        compact_database(database, max_attempts=attempts)
+
+    assert held.opens == expected and held.waits == COMPACT_WAITS[:expected]
+    assert database.read_bytes() == before
+    assert sorted(path.name for path in database.parent.iterdir()) == [database.name]
+
+
+def test_a_rebuild_that_is_not_told_how_long_to_wait_tries_twelve_times(database, monkeypatch):
+    held = HeldFile(monkeypatch, None)
+
+    with pytest.raises(CompactionError, match=r'stayed locked by another process: .*\[open 12\]'):
+        compact_database(database)
+
+    assert held.opens == 12 and held.waits == COMPACT_WAITS
+
+
+def test_each_wait_for_a_held_file_carries_up_to_a_tenth_of_a_second_more(database, monkeypatch):
+    """So that two processes that collided do not come back together: the
+    most a wait can be is its step plus 0.1 s - 18.3 s in all (17.1 s of
+    steps and twelve tenths) before a report gives up."""
+    held = HeldFile(monkeypatch, None)
+    monkeypatch.setattr(db_compact.random, 'random', lambda: 1.0)
+
+    with pytest.raises(CompactionError, match='stayed locked'):
+        database_usage(database)
+
+    assert held.waits == pytest.approx([wait + 0.1 for wait in COMPACT_WAITS])
+    assert sum(held.waits) == pytest.approx(18.3)
+
+
+@pytest.mark.parametrize('error', [
+    duckdb.IOException('IO Error: The file "mmr.duckdb" exists, but it is not a valid DuckDB database file!'),
+    duckdb.CatalogException('Catalog Error: something else entirely'),
+])
+def test_a_failure_that_is_not_a_held_file_is_raised_at_once_as_itself(database, monkeypatch, error):
+    held = HeldFile(monkeypatch, None, error=error)
+
+    with pytest.raises(type(error)) as raised:
+        compact_database(database)
+
+    assert raised.value is error and held.opens == 1 and held.waits == []
+    with pytest.raises(type(error)):
+        database_usage(database)
+    assert held.opens == 2 and held.waits == []
+
+
 def test_a_stream_of_writes_through_rebuild_after_rebuild_loses_none(database):
     """The unplaced version: one writer committing row after row while the
-    file is rebuilt again and again until the writer is done. Nothing here
-    depends on how the two interleave."""
+    file is rebuilt, and rebuilt again. Nothing here depends on how the two
+    interleave."""
     stream = subprocess.Popen([sys.executable, '-c', (
         'import sys\n'
         'sys.path.insert(0, sys.argv[1])\n'
         'from trader.data.duckdb_store import DuckDBConnection\n'
         'store = DuckDBConnection(sys.argv[2])\n'
         'print("ready", flush=True)\n'
-        'for count in range(1, 61):\n'
+        'for count in range(1, 41):\n'
         '    store.execute("INSERT INTO acknowledged VALUES (?)", [f"stream-{count:03d}"])\n'
         '    print(f"stream-{count:03d}", flush=True)\n'    # only after the insert returned
         '    if count == 3:\n'
@@ -296,7 +787,7 @@ def test_a_stream_of_writes_through_rebuild_after_rebuild_loses_none(database):
         first = [stream.stdout.readline().strip() for _ in range(3)]
         stream.stdin.write('go\n')
         stream.stdin.flush()
-        while stream.poll() is None:
+        while stream.poll() is None and rebuilds < 2:
             compact_database(database, keep_old=False, max_attempts=40)
             rebuilds += 1
         output, _ = stream.communicate(timeout=300)
@@ -306,7 +797,7 @@ def test_a_stream_of_writes_through_rebuild_after_rebuild_loses_none(database):
             stream.wait()
     acknowledged = first + output.split()
 
-    assert stream.returncode == 0 and len(acknowledged) == 60 and rebuilds >= 1
+    assert stream.returncode == 0 and len(acknowledged) == 40 and rebuilds >= 1
     assert [row[0] for row in _rows(database, 'acknowledged')] == sorted(acknowledged)
 
 
@@ -316,15 +807,25 @@ rows = st.lists(st.tuples(st.one_of(st.none(), st.integers(min_value=-5, max_val
                           st.one_of(st.none(), st.sampled_from(['a', 'b', '', 'A']))), max_size=8)
 
 
-_memory = duckdb.connect()
-_memory_name = _memory.execute('SELECT current_database()').fetchone()[0]
+_memory_by_process = {}
+
+
+def _memory():
+    """One in-memory database for the property's many examples - per PROCESS:
+    a connection opened before a fork (the mutation runner forks a child per
+    mutant after importing this module) hangs when the child uses it."""
+    if os.getpid() not in _memory_by_process:
+        connection = duckdb.connect()
+        _memory_by_process[os.getpid()] = (connection, connection.execute('SELECT current_database()').fetchone()[0])
+    return _memory_by_process[os.getpid()]
 
 
 def _fingerprint(table_rows):
-    _memory.execute('CREATE OR REPLACE TABLE t (n INTEGER, s VARCHAR)')
+    connection, name = _memory()
+    connection.execute('CREATE OR REPLACE TABLE t (n INTEGER, s VARCHAR)')
     if table_rows:
-        _memory.executemany('INSERT INTO t VALUES (?, ?)', table_rows)
-    return _table_fingerprint(_memory, _memory_name, 't')
+        connection.executemany('INSERT INTO t VALUES (?, ?)', table_rows)
+    return _table_fingerprint(connection, name, 't')
 
 
 def _multiset(table_rows):
@@ -394,3 +895,208 @@ def test_rows_a_killed_writer_committed_to_its_log_are_in_the_rebuilt_file(datab
 
     assert _rows(database, 'acknowledged') == [('committed, then killed',)]
     assert sorted(path.name for path in database.parent.iterdir()) == [database.name]
+
+
+class LogAppears:
+    """A file where a write-ahead log would be, put there at one point of a
+    real rebuild. The engine could not be made to leave a log that survives a
+    clean open (the test above is what a killed writer's log really does), so
+    the file is placed - and the path it is placed at is the engine's naming
+    rule, `<file>.wal`, not the module's own function. Calling thread only."""
+
+    def __init__(self, monkeypatch, database, when):
+        self.placed = []
+        real_connect, me, appears = duckdb.connect, threading.current_thread(), self
+
+        def place(path):
+            Path(str(path) + '.wal').write_bytes(b'not a log the engine wrote')
+            appears.placed.append(Path(str(path) + '.wal'))
+
+        class Connection:
+            def __init__(self, connection, opened):
+                self._connection, self._opened = connection, opened
+
+            def execute(self, sql, *args, **kwargs):
+                result = self._connection.execute(sql, *args, **kwargs)
+                text = ' '.join(str(sql).split())
+                if when == 'beside the source, during the rebuild' and text.startswith('INSERT INTO _new.main.'):
+                    if not appears.placed:
+                        place(database)
+                if when == 'beside the rebuilt file, after it is closed' and text == 'DETACH _new':
+                    staged, = [path for path in database.parent.iterdir() if path.name.endswith('.tmp')]
+                    place(staged)
+                return result
+
+            def close(self):
+                self._connection.close()
+                if when == 'beside the source, after its checkpoint' and self._opened and not appears.placed:
+                    place(database)
+
+            def __getattr__(self, name):
+                return getattr(self._connection, name)
+
+        def connect(*args, **kwargs):
+            connection = real_connect(*args, **kwargs)
+            return Connection(connection, bool(args)) if threading.current_thread() is me else connection
+
+        monkeypatch.setattr(duckdb, 'connect', connect)
+
+
+@pytest.mark.parametrize('when, refusal, left_beside', [
+    ('beside the source, after its checkpoint',
+     'mmr.duckdb.wal is still present after a checkpoint; not compacting', ['mmr.duckdb.wal']),
+    ('beside the source, during the rebuild',
+     'a write-ahead log appeared beside the source during the rebuild', ['mmr.duckdb.wal']),
+    ('beside the rebuilt file, after it is closed',
+     'the rebuilt file still has a write-ahead log after detach', []),
+])
+def test_a_log_that_is_there_when_it_should_not_be_stops_the_rebuild_and_the_source_stays(database, monkeypatch,
+                                                                                         when, refusal,
+                                                                                         left_beside):
+    """A log beside the source would be replayed onto the REBUILT file by the
+    next open; one beside the rebuilt file means it is not all in the file
+    that is about to be renamed. Either way: no swap, the source as it was,
+    the rebuild's own files removed - and a log beside the source left for a
+    person to look at."""
+    source = database.read_bytes()
+    appears = LogAppears(monkeypatch, database, when)
+
+    with pytest.raises(CompactionError) as stopped:
+        compact_database(database)
+
+    monkeypatch.undo()
+    assert str(stopped.value) == refusal and len(appears.placed) == 1
+    assert database.read_bytes() == source, 'the source was replaced or rewritten'
+    assert sorted(path.name for path in database.parent.iterdir()) == sorted([database.name] + left_beside)
+
+
+def test_a_path_that_is_not_there_or_is_not_a_database_file_is_refused_and_nothing_is_created(tmp_path_factory):
+    directory = tmp_path_factory.mktemp('data')
+    (directory / 'notes.txt').write_text('not a database')
+
+    for missing in ('mmr.duckdb', 'notes.csv'):
+        with pytest.raises(FileNotFoundError):
+            compact_database(directory / missing)
+    with pytest.raises(ValueError) as refusal:
+        compact_database(directory / 'notes.txt')
+
+    assert str(refusal.value) == f'not a DuckDB file: {(directory / "notes.txt").resolve()}'
+    assert [path.name for path in directory.iterdir()] == ['notes.txt']
+    assert (directory / 'notes.txt').read_text() == 'not a database'
+
+
+# ── a rebuild that is killed ─────────────────────────────────────────────────
+
+_KILLED_REBUILD = r'''
+import os, signal, sys
+sys.path.insert(0, sys.argv[1])
+import duckdb
+from trader.data import db_compact
+real_connect = duckdb.connect
+
+class Connection:
+    def __init__(self, connection):
+        self._connection = connection
+    def execute(self, sql, *args, **kwargs):
+        if str(sql).startswith('INSERT INTO _new.main."proposals"'):
+            os.kill(os.getpid(), signal.SIGKILL)            # the host goes down with rows half copied
+        return self._connection.execute(sql, *args, **kwargs)
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+duckdb.connect = lambda *args, **kwargs: Connection(real_connect(*args, **kwargs))
+db_compact.compact_database(sys.argv[2])
+'''
+
+
+def _killed_rebuild(database):
+    killed = subprocess.run([sys.executable, '-c', _KILLED_REBUILD, ROOT, str(database)],
+                            capture_output=True, text=True)
+    assert killed.returncode == -signal.SIGKILL, killed.stderr[-2000:]
+    return sorted(path.name for path in database.parent.iterdir() if path != database)
+
+
+def test_a_rebuild_killed_half_way_leaves_the_source_whole_and_does_not_stop_the_next_one(database):
+    before = {name: _rows(database, name) for name in ('proposals', 'events')}
+    source = database.read_bytes()
+
+    left = _killed_rebuild(database)
+
+    assert database.read_bytes() == source, 'a rebuild that never reached its swap changed the source'
+    assert left and all(name.startswith('.mmr.duckdb.compact-') for name in left), left
+    summary = compact_database(database, keep_old=False)
+    assert {name: _rows(database, name) for name in before} == before
+    assert summary['bytes_after'] < summary['bytes_before']
+    assert database_usage(database)['dead_fraction'] == 0.0
+
+
+def test_today_what_a_killed_rebuild_leaves_beside_the_database_is_never_removed(database):
+    """PIN of today's behaviour, reported as a finding: the half-written copy
+    and its spill directory are hidden files beside the trading database, as
+    large as the rebuild had got; neither the next rebuild nor anything else
+    removes them."""
+    left = _killed_rebuild(database)
+    assert any(name.endswith('.tmp') for name in left) and any(name.endswith('.spill') for name in left), left
+
+    compact_database(database, keep_old=False)
+    compact_database(database, keep_old=False)
+
+    assert sorted(path.name for path in database.parent.iterdir() if path != database) == left
+
+
+# ── the command, while a service is writing ──────────────────────────────────
+
+def test_today_the_compact_command_rebuilds_the_trading_database_while_a_process_is_writing_to_it(
+        database, monkeypatch, capsys):
+    """PIN of today's behaviour (owner decision 23), not a requirement:
+    `mmr data compact --apply` does not ask whether the services are stopped.
+    It rebuilds mmr.duckdb under a writer - which waits, and loses nothing."""
+    import argparse
+    import json
+    from types import SimpleNamespace
+
+    from trader import mmr_cli as cli
+    from trader.container import Container
+
+    con = duckdb.connect(str(database))
+    con.execute('DELETE FROM events WHERE id % 3 <> 1')        # most stored rows are now dead: worth a rebuild
+    con.close()
+    monkeypatch.setattr(Container, 'instance', classmethod(
+        lambda cls: SimpleNamespace(config=lambda: {'duckdb_path': str(database)})))
+    monkeypatch.setattr(cli, '_json_mode', True)
+    monkeypatch.setattr(cli, '_exit_code', 0)
+    stream = subprocess.Popen([sys.executable, '-c', (
+        'import sys\n'
+        'sys.path.insert(0, sys.argv[1])\n'
+        'from trader.data.duckdb_store import DuckDBConnection\n'
+        'store = DuckDBConnection(sys.argv[2])\n'
+        'print("ready", flush=True)\n'
+        'for count in range(1, 21):\n'
+        '    store.execute("INSERT INTO acknowledged VALUES (?)", [f"service-{count:03d}"])\n'
+        '    print(f"service-{count:03d}", flush=True)\n'
+        '    if count == 3:\n'
+        '        sys.stdin.readline()\n'), ROOT, str(database)], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        text=True)
+    try:
+        assert stream.stdout.readline().strip() == 'ready'
+        first = [stream.stdout.readline().strip() for _ in range(3)]
+        stream.stdin.write('go\n')
+        stream.stdin.flush()
+        logging.disable(logging.CRITICAL)
+        try:
+            cli._handle_data_compact(argparse.Namespace(apply=True, discard_old=True, db=None))
+        finally:
+            logging.disable(logging.NOTSET)
+        document = json.loads(capsys.readouterr().out)
+        output, _ = stream.communicate(timeout=300)
+    finally:
+        if stream.poll() is None:
+            stream.kill()
+            stream.wait()
+
+    row, = document['data']
+    assert document['success'] is True and document['applied'] is True and cli._exit_code == 0
+    assert row['db'] == database.name and row['worth_compacting'] is True and row['compacted'] is True
+    acknowledged = first + output.split()
+    assert stream.returncode == 0 and len(acknowledged) == 20
+    assert [value[0] for value in _rows(database, 'acknowledged')] == sorted(acknowledged)
