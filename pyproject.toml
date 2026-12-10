@@ -314,6 +314,14 @@ only_mutate = [
     "trader/trading/signal_decision.py",
     "trader/trading/submission_outcome.py",
     "trader/trading/emergency_quantity.py",
+    # WP-12 (2026-12-10). The executor's durable intent store and its work
+    # queue: every duplicate-order argument rests on IntentStore.create's
+    # one-active-intent rule, every "an exit is never lost" argument on the
+    # queue's admission order, and both sat outside the mutation scope while
+    # three adoption refusals, the exit-scope compare-and-swap, restore
+    # idempotence and two queue-ordering rules could be deleted unnoticed.
+    "trader/strategy/execution_intents.py",
+    "trader/strategy/execution_queue.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -618,4 +626,16 @@ pytest_add_cli_args_test_selection = [
     # what a cell it cannot read does - the oracle for the on-demand hand-off
     # (auto_executor._emergency_facts, emergency_quantity.OnDemand / AsReached).
     "tests/test_executor_emergency_memory.py",
+    # WP-12 (2026-12-10): the intent store's rules and its model machine, the
+    # work queue's model machine, the exit-scope merge spec, and the pinned
+    # holding-lifecycle scenarios (which also constrain auto_executor.py).
+    # NOT tests/test_executor_lifecycle_machine.py: it reaches nearly every
+    # executor function and takes about a minute, so every surviving
+    # auto_executor mutant would cost a minute more; the scenarios it found
+    # are pinned in test_executor_holding_scenarios.py, which is here.
+    "tests/test_execution_intents_rules.py",
+    "tests/test_execution_queue_machine.py",
+    "tests/invariants/test_exit_scope_merge.py",
+    "tests/test_executor_holding_scenarios.py",
+    "tests/test_executor_close_identity.py",
 ]
