@@ -30,6 +30,10 @@ WHY THIS MODULE EXISTS
     CrossHair confirms over ALL paths, and the reading of the text is a second
     function (``classify_submission``) pinned by tables.
 
+The second half of the module is the companion question asked after a crash:
+an OPEN intent has no broker order at all - was it ever sent? See
+``never_submitted_verdict``.
+
 Nothing here does I/O. The executor gathers the facts, lazily and in the order
 it always did, and acts on the answers.
 
@@ -39,7 +43,7 @@ duration of every call, and these functions run on the executor's worker thread
 beside the strategy runtime's event loop.
 """
 
-from typing import Optional
+from typing import Optional, Tuple
 
 import deal
 
@@ -217,3 +221,115 @@ def classify_submission(
         ambiguous=any(word in text for word in _AMBIGUITY_WORDS.get(kind, ())),
         refused=any(word in text for word in _REFUSAL_WORDS.get(kind, ())),
     )
+
+
+# -- was this opening ever sent? --------------------------------------------
+
+# What the proposal store and the trader prove about an OPEN intent that has no
+# broker order. The first three retire it ("never submitted": the key is freed
+# and it holds no cooldown); the others keep the reservation.
+NEVER_PROPOSED = 'never_proposed'            # nothing was ever proposed for it
+NEVER_APPROVED = 'never_approved'            # its proposal(s) never reached approval
+RETRYABLE = 'retryable'                      # approval was reached; the trader proves nothing was sent
+PROPOSAL_MISSING = 'proposal_missing'        # it recorded a proposal the store no longer has
+ORDER_IDS_RECORDED = 'order_ids_recorded'    # the proposal kept broker order ids: replay judges them
+ASK_TRADER = 'ask_trader'                    # approval was reached and nothing is recorded: ask the trader
+UNPROVEN = 'unproven'                        # the trader cannot prove nothing was sent
+VERDICTS = (NEVER_PROPOSED, NEVER_APPROVED, RETRYABLE, PROPOSAL_MISSING, ORDER_IDS_RECORDED,
+            ASK_TRADER, UNPROVEN)
+NEVER_SUBMITTED = (NEVER_PROPOSED, NEVER_APPROVED, RETRYABLE)
+
+# A proposal in one of these was never handed to the trader. Any other status
+# (APPROVED, EXECUTED, FAILED - or one this module has never heard of) means
+# approval was at least attempted.
+_NEVER_APPROVED_STATUSES = ('PENDING', 'REJECTED', 'EXPIRED')
+
+
+@deal.ensure(lambda _: _.result == (_.status not in ('PENDING', 'REJECTED', 'EXPIRED')))
+def approval_reached(status: str) -> bool:
+    """Was a proposal in ``status`` ever handed to the trader for approval?
+
+    Fails toward "yes": an unrecognised status is treated as having reached
+    approval, so it can never count as proof that nothing was sent.
+    """
+    return status not in _NEVER_APPROVED_STATUSES
+
+
+@deal.ensure(
+    lambda _: not _.result or (isinstance(_.started_at, (int, float))
+                               and isinstance(_.created_at, (int, float))
+                               and not isinstance(_.created_at, bool)
+                               and not _.created_at >= _.started_at),
+    message='an intent with no readable creation time, or created by this process, may still be in flight')
+def predates_process(started_at: object, created_at: object) -> bool:
+    """Was the intent created by an EARLIER process than the one asking?
+
+    Only such an intent is judged at all: nothing older than this process can
+    still be mid-submission on one of its threads. ``started_at`` is when this
+    process began, ``created_at`` the intent's own creation time; anything that
+    is not a number (a ``bool`` is not a time) answers False.
+    """
+    if not isinstance(started_at, (int, float)) or not isinstance(created_at, (int, float)):
+        return False
+    if isinstance(created_at, bool):
+        return False
+    return not created_at >= started_at
+
+
+@deal.ensure(lambda _: _.result in VERDICTS)
+@deal.ensure(
+    lambda _: bool(_.result not in NEVER_SUBMITTED
+                   or not any(approval_reached(status) for status in _.proposal_statuses)
+                   or (_.trader_asked and _.retry_safe and not _.order_observed)),
+    message='an opening is declared never sent only if no proposal reached approval, or the trader '
+            'affirms a retry is safe and shows no order for it')
+@deal.ensure(
+    lambda _: bool(_.result != RETRYABLE or (_.trader_asked and _.retry_safe)),
+    message='the absence of the trader\'s affirmation is never read as the affirmation')
+@deal.ensure(
+    lambda _: _.result != RETRYABLE or not (_.order_observed or _.order_ids_recorded),
+    message='an order for the intent contradicts the affirmation')
+@deal.ensure(
+    lambda _: _.result != NEVER_PROPOSED or (not _.proposal_recorded and len(_.proposal_statuses) == 0),
+    message='"never proposed" needs an intent that recorded no proposal and a lookup that found none')
+@deal.ensure(
+    lambda _: _.result != ASK_TRADER or not _.trader_asked,
+    message='the trader is asked once')
+def never_submitted_verdict(
+    proposal_recorded: bool,
+    proposal_statuses: Tuple[str, ...],
+    order_ids_recorded: bool = False,
+    trader_asked: bool = False,
+    retry_safe: Optional[bool] = None,
+    order_observed: bool = False,
+) -> str:
+    """What is proven about an OPEN intent that has no broker order.
+
+    The executor walks a ladder and stops at the first rung that answers; this
+    is the ladder, as a function of what has been read so far.
+
+    ``proposal_recorded``   the intent recorded the id of its proposal.
+    ``proposal_statuses``   the status of that proposal - ``()`` when the store
+                            no longer has it - or, for an intent that recorded
+                            none, the statuses of every proposal carrying its
+                            intent id, oldest first.
+    ``order_ids_recorded``  the proposal that reached approval kept broker ids.
+    ``trader_asked``        the trader's intent-scoped snapshot has been read.
+    ``retry_safe``          its ``retry_safe`` cell (None when absent).
+    ``order_observed``      it lists an order for this intent.
+
+    ``ASK_TRADER`` is the one answer that asks for more: read the snapshot and
+    call again with ``trader_asked=True``. Unread facts keep their defaults,
+    which never resolve anything.
+    """
+    if len(proposal_statuses) == 0:
+        return PROPOSAL_MISSING if proposal_recorded else NEVER_PROPOSED
+    if not any(approval_reached(status) for status in proposal_statuses):
+        return NEVER_APPROVED
+    if order_ids_recorded:
+        return ORDER_IDS_RECORDED
+    if not trader_asked:
+        return ASK_TRADER
+    if retry_safe and not order_observed:
+        return RETRYABLE
+    return UNPROVEN
