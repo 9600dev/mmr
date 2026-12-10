@@ -107,6 +107,105 @@ def test_every_capital_a_targets_file_can_declare_survives_the_upkeep_command_li
 
 
 # ---------------------------------------------------------------------------
+# Several sleeves in one run: each decided from its OWN file, each command about its own sleeve
+# ---------------------------------------------------------------------------
+#
+# Every test above runs the job for one sleeve, and the one existing test with two
+# (tests/test_sleeve_upkeep.py: "two sleeves share the data steps and keep their own spec") has only one
+# of them due. So a job that sized every due sleeve's decision from the FIRST due sleeve's file - its
+# capital, its candidate, its parameters - passed everything, as did one that issued every sleeve's
+# reconcile, track or plan command for the first sleeve (second review, 2026-12-11).
+
+# sleeve -> what its NEWEST targets file declares: capital, strategy family / id, parameters
+DECLARED = {
+    'alpha': (10_000, 'equity', 's2p_top_quintile', {'quantile': 0.2}),
+    'beta': (250_000, 'equity', 'momentum_12_1', {'lookback': 12, 'skip': 1}),
+    'gamma': (37_500.5, 'fx', 'carry', {}),
+    'x9': (99_000, 'equity', 's2p_top_decile', {'quantile': 0.1}),
+}
+DAY = SESSION.isoformat()
+
+
+def _steps_for(decided=(), sleeves=tuple(DECLARED)):
+    """The job's steps on a month's first session for ``sleeves``, of which ``decided`` already have
+    this session's file. Each sleeve also has an OLDER file that declares another sleeve's capital,
+    candidate and parameters: only its newest one counts."""
+    with tempfile.TemporaryDirectory() as tmp:
+        names = list(DECLARED)
+        for sleeve in sleeves:
+            folder = Path(tmp) / sleeve
+            folder.mkdir()
+            somebody_else = names[(names.index(sleeve) + 1) % len(names)]
+            for as_of, whose in (('2026-07-31', somebody_else), ('2026-08-31', sleeve)):
+                capital, family, candidate, params = DECLARED[whose]
+                document = make_doc(sleeve=sleeve, capital_usd=capital, as_of=as_of, prices_as_of=as_of,
+                                    strategy={'family': family, 'id': candidate, 'params': params})
+                (folder / f'{as_of}.json').write_text(json.dumps(document), encoding='utf-8')
+            if sleeve in decided:
+                (folder / f'{DAY}.json').write_text(json.dumps(make_doc(sleeve=sleeve, as_of=DAY)), encoding='utf-8')
+        return upkeep.plan_steps(SESSION, list(sleeves), Path(tmp), first_of_month=True, skip_bars=True,
+                                 python='python3', reports_dir=Path(tmp) / 'reports')
+
+
+@pytest.mark.parametrize('decided', [(), ('x9',), ('alpha',), ('beta', 'gamma')],
+                         ids=['all four due', 'the last has decided', 'the first has decided',
+                              'two in the middle have'])
+def test_sleeves_due_in_the_same_session_are_each_decided_from_their_own_newest_file(decided):
+    steps = _steps_for(decided)
+    decisions = {step.sleeve: list(step.argv) for step in steps if step.name == 'targets'}
+    assert list(decisions) == [sleeve for sleeve in DECLARED if sleeve not in decided]
+    for sleeve, argv in decisions.items():
+        capital, family, candidate, params = DECLARED[sleeve]
+        assert argv[:8] == ['python3', '-m', 'trader.lowfreq_live', 'targets', f'{family}/{candidate}',
+                            '--sleeve', sleeve, '--capital'], sleeve
+        assert float(argv[8]) == capital, f'{sleeve}: decided on a capital of {argv[8]}, its file declares {capital}'
+        assert argv[9:11] == ['--as-of', DAY]
+        assert argv[11:] == (['--params', json.dumps(params, sort_keys=True)] if params else []), sleeve
+
+
+@pytest.mark.parametrize('decided', [(), ('alpha',), ('beta', 'x9')])
+def test_every_command_filed_under_a_sleeve_is_about_that_sleeve(decided):
+    steps = _steps_for(decided)
+    due = [sleeve for sleeve in DECLARED if sleeve not in decided]
+    assert [(step.name, step.sleeve) for step in steps] == (
+        [pair for sleeve in DECLARED for pair in (('reconcile', sleeve), ('track', sleeve))]
+        + ([('fundamentals', '')] if due else [])
+        + [pair for sleeve in due for pair in (('targets', sleeve), ('plan', sleeve))])
+    for step in steps:
+        argv = list(step.argv)
+        if not step.sleeve:
+            assert '--sleeve' not in argv
+            continue
+        assert argv.count('--sleeve') == 1 and argv[argv.index('--sleeve') + 1] == step.sleeve, step
+        assert [part for part in argv if part in DECLARED] == [step.sleeve], step     # ... and names no other sleeve
+        if step.name == 'plan':                                  # the dry run is saved under its own sleeve's name
+            assert step.save_output_to.name == f'sleeve_{step.sleeve}_{DAY}_plan.txt'
+    assert sorted(step.save_output_to.name for step in steps if step.save_output_to is not None) == sorted(
+        f'sleeve_{sleeve}_{DAY}_plan.txt' for sleeve in due)
+
+
+@settings(max_examples=100, deadline=None)
+@given(capitals=st.lists(st.integers(1, 999_999), min_size=4, max_size=4, unique=True),
+       due=st.lists(st.booleans(), min_size=4, max_size=4))
+def test_every_due_sleeve_is_sized_on_its_own_capital_whatever_the_other_sleeves_declare(capitals, due):
+    """For ALL assignments of different whole-dollar capitals to four sleeves, due or not."""
+    names = list(DECLARED)
+    with tempfile.TemporaryDirectory() as tmp:
+        for sleeve, capital, is_due in zip(names, capitals, due):
+            folder = Path(tmp) / sleeve
+            folder.mkdir()
+            document = make_doc(sleeve=sleeve, capital_usd=capital, as_of='2026-08-31', prices_as_of='2026-08-31')
+            (folder / '2026-08-31.json').write_text(json.dumps(document), encoding='utf-8')
+            if not is_due:
+                (folder / f'{DAY}.json').write_text(json.dumps(document), encoding='utf-8')
+        steps = upkeep.plan_steps(SESSION, names, Path(tmp), first_of_month=True, skip_bars=True,
+                                  python='python3', reports_dir=Path(tmp) / 'reports')
+    sized = {step.sleeve: float(step.argv[step.argv.index('--capital') + 1])
+             for step in steps if step.name == 'targets'}
+    assert sized == {sleeve: capital for sleeve, capital, is_due in zip(names, capitals, due) if is_due}
+
+
+# ---------------------------------------------------------------------------
 # The sleeve (S14-D73)
 # ---------------------------------------------------------------------------
 
