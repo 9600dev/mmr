@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from trader.common.logging_helper import setup_logging
+from trader.data.lock_retry import backoff_delays, is_lock_contention
 from trader.data.store import DataStore, ObjectStore
 # No cycle: clientserver imports trader.common only, and resolves the trader
 # classes it allocates by name, at load time.
@@ -152,7 +153,6 @@ class DuckDBConnection:
         import time as _time
 
         with self._lock:
-            delay = 0.05
             last_err: Optional[Exception] = None
             # 32 attempts × growing-then-capped backoff gives 55–110s of
             # sleep before giving up (including jitter). Sized so 15+ concurrent backtest
@@ -161,7 +161,11 @@ class DuckDBConnection:
             # (~6s) silently dropped most writes under sweeps with
             # concurrency >= 8 — see sweep b4v1od34x: 1080 "successful"
             # children, 0 actually persisted.
-            for attempt in range(32):
+            # The schedule and the classification are the pure decisions of
+            # this loop and live in lock_retry (contracted, symbolically
+            # checked, mutation-tested); the open, the wait, the jitter draw
+            # and the per-file lock stay here.
+            for delay in backoff_delays(32, 0.05, 2.0):
                 try:
                     conn = duckdb.connect(self.db_path)
                     break
@@ -169,17 +173,17 @@ class DuckDBConnection:
                     # Only retry on lock contention — not on malformed
                     # files or permission errors. The error string is
                     # the most portable signal across DuckDB versions.
-                    msg = str(ex).lower()
-                    if 'lock' not in msg and 'conflict' not in msg:
+                    if not is_lock_contention(str(ex)):
                         raise
                     last_err = ex
                     _time.sleep(delay + random.uniform(0, delay))
-                    delay = min(delay * 2, 2.0)
             else:
                 # Exhausted retries. Propagate so the caller (usually a
                 # backtest subprocess) exits loudly rather than silently
-                # dropping the write.
-                raise last_err  # type: ignore[misc]
+                # dropping the write. The schedule has 32 entries, so an
+                # attempt has failed and last_err is set; a type checker
+                # cannot see that through the call (it could for range(32)).
+                raise last_err  # type: ignore[misc]  # ty: ignore[invalid-raise]
             try:
                 conn.execute('BEGIN TRANSACTION')
                 result = fn(conn)
