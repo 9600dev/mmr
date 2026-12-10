@@ -29,6 +29,8 @@ receipt once, in the broker's order) a recorder stands in for it; everywhere
 else the tracker, its journal and the event store are real.
 """
 import asyncio
+import datetime as dt
+import os
 from decimal import Decimal as D
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -39,7 +41,7 @@ from ib_async.order import Order, OrderStatus, Trade
 
 from broker_truth_harness import (SESSION, ScriptedGateway, broker_order, broker_stack, connected_ib, control,
                                   fill_events, stock)
-from trader.data.event_store import EventStore
+from trader.data.event_store import EventStore, EventType
 from trader.trading import execution_replay
 from trader.trading.execution_replay import replay_execution_history
 from trader.trading.order_lifecycle import OrderLifecycleTracker
@@ -200,6 +202,49 @@ async def test_a_completed_order_s_receipt_proves_only_what_it_shows(journal):
 
 
 @pytest.mark.asyncio
+async def test_a_cancellation_the_session_never_heard_is_learned_from_the_replay(journal):
+    """The entry trades 40 (heard live); then the broker cancels the remainder
+    and that status never reaches the client. The tracker - like every reader
+    of the session - still believes the order is working: a cancelled exit
+    would count as standing. The replay is what repairs it: the broker lists
+    the order as completed, and afterwards the tracker says cancelled, with
+    one cancellation row and the 40 shares in the ledger once.
+
+    This leans on ib_async, and says so: a completed-order report for an order
+    the session already holds comes back as the session's OWN Trade with the
+    terminal status mirrored onto it - not as a second object carrying the
+    same permanent id beside a stale working one, which the replay would then
+    be handed twice."""
+    gateway = ScriptedGateway([ACCOUNT, MASTER])
+    entry = broker_order(AAA, order_id=17, perm_id=1717, account=ACCOUNT, action='BUY', quantity=100,
+                         owner='orb', intent='i-entry', lmtPrice=10)
+    gateway.orders.append(entry)
+    async with connected_ib(gateway) as ib:
+        ib.orderStatusEvent.connect(journal.tracker.on_trade, keep_ref=True)        # the two feeds, as wired live
+        ib.execDetailsEvent.connect(journal.tracker.on_execution, keep_ref=True)
+        gateway.execute(entry, 40, '10.02', exec_id='heard-live', at=SESSION.at)
+        assert await asyncio.to_thread(journal.tracker.flush, 10.0)
+        held, = ib.trades()
+        before = journal.rows()[1717]
+        assert (held.orderStatus.status, before['status'], before['filled'], before['remaining']) == (
+            'Submitted', 'Submitted', 40, 60)
+
+        entry.status = 'Cancelled'                          # at the broker; no status is pushed
+        assert await replayed(ib, journal.tracker) == 1
+        session = ib.trades()
+        assert len(session) == 1 and session[0] is held and held.orderStatus.status == 'Cancelled', (
+            'ib_async: one Trade for one order, the terminal status mirrored onto it')
+
+    row = journal.rows()[1717]
+    assert (row['status'], row['brokerStatus'], row['filled'], row['orderId'], row['clientId']) == (
+        'Cancelled', 'Cancelled', 40, 17, 7)
+    assert [(e.quantity, e.price, e.metadata['execId']) for e in journal.fills()] == [(40, 10.02, 'heard-live')]
+    cancelled, = journal.store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_CANCELLED)
+    assert (cancelled.order_id, cancelled.strategy_name, cancelled.conid, cancelled.action) == (17, 'orb', 111, 'BUY')
+    assert journal.tracker.mark_replay_complete() is True
+
+
+@pytest.mark.asyncio
 async def test_a_history_request_the_gateway_never_answered_does_not_poison_the_next_replay(journal):
     """The gateway drops the completed-orders request. The replay gives up
     (opens stay suspended) - and the NEXT replay must get its own answer:
@@ -301,15 +346,38 @@ async def test_a_snapshot_replays_when_the_tracker_lost_an_observation(tmp_path)
 
 @pytest.mark.asyncio
 async def test_opens_are_suspended_for_as_long_as_the_broker_s_history_is_being_read(tmp_path):
+    """The socket drops and comes back with the tracker owing NOTHING: every
+    observation so far was read and journaled. From the moment the new
+    connection's replay has asked the broker for its history until the answer
+    is in, the tracker must say a replay is owed (which is what refuses an
+    open - see the doubt table below): what happened during the outage is not
+    known yet. The suspension seen here is the replay's own; a tracker that
+    was already owing would show it whether or not the replay suspended
+    anything."""
     async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
-        asked = await owing_stack(stack)
-        stack.gateway.hold('completedOrders')
-        replay = asyncio.create_task(stack.trader._replay_broker_executions())
-        await stack.gateway.received('completedOrders', count=asked + 1)
-        assert stack.tracker.health['replay_required'] is True and stack.tracker.health['healthy'] is False
-        stack.gateway.release('completedOrders')
-        assert await replay is True
-        assert stack.tracker.health['replay_required'] is False
+        gateway, tracker = stack.gateway, stack.tracker
+        script_session(gateway)
+        await stack.connect()
+        await stack.settled()
+        gateway.drop()
+        await stack.settled()
+        assert tracker.health['replay_required'] is False and tracker.health['healthy'] is True, (
+            'nothing is owed when the read starts')
+
+        # ib_async's own startup sync asks for completed orders first and is
+        # answered; the request after it is the replay's, and is withheld.
+        asked = gateway.count('completedOrders')
+        gateway.then('completedOrders', lambda: gateway.hold('completedOrders'))
+        reconnecting = asyncio.create_task(stack.connect())
+        await gateway.received('completedOrders', count=asked + 2)
+        assert tracker.health['replay_required'] is True and tracker.health['healthy'] is False, (
+            'the broker\'s history is being read: opens are suspended')
+
+        gateway.release('completedOrders')
+        await reconnecting
+        await stack.settled()
+        assert tracker.health['replay_required'] is False and tracker.health['healthy'] is True
+        assert stack.trader._execution_history_ready is True
 
 
 # =============================================================================================
@@ -485,25 +553,110 @@ def test_a_fill_finds_its_order_by_permanent_id_when_the_listing_has_no_order_id
         'Filled', True, 'SELL', 40), 'journaled as the fill of a finished order, not as an orphan'
 
 
-def test_a_fill_finds_an_order_that_has_no_permanent_id_yet_by_client_and_order_id(journal):
-    """The session's order has not been given its permanent id (the execution
-    carries it). Two clients each own an order numbered 17: the receipt belongs
-    to the one of ITS client, and the other is still re-observed untouched."""
+@pytest.mark.parametrize('listing', ['ours listed first', 'ours listed last'])
+def test_a_fill_finds_an_order_that_has_no_permanent_id_yet_by_client_and_order_id(journal, listing):
+    """This session's order 17 has not been given its permanent id yet (its
+    execution carries it). Another client owns an order numbered 17 too. The
+    receipt belongs to the order of ITS client - whichever of the two the
+    broker lists first - and the other is still re-observed untouched. Handed
+    the other client's order, the tracker would book 40 AAA bought for 'orb'
+    as 40 BBB sold for another desk.
+
+    Both listings, because a match that forgot the client keeps whichever
+    order 17 it saw LAST: with one listing it can be right by accident."""
     ours = Trade(AAA, order(17, 0, client_id=7, order_type='MKT'), OrderStatus(orderId=17, clientId=7,
                                                                                 status='Submitted'))
-    theirs = Trade(BBB, order(17, 0, client_id=9, action='SELL', owner='desk', account=MASTER),
-                   OrderStatus(orderId=17, clientId=9, status='Submitted'))
-    replay(journal, session=[theirs, ours], fills=[receipt(AAA, 'r', 17, 1717, client_id=7)])
+    theirs = Trade(BBB, order(17, 9917, client_id=9, action='SELL', owner='desk', account=MASTER),
+                   OrderStatus(orderId=17, clientId=9, permId=9917, status='Submitted'))
+    session = [ours, theirs] if listing == 'ours listed first' else [theirs, ours]
+    replay(journal, session=session, fills=[receipt(AAA, 'r', 17, 1717, client_id=7)])
     rows = {(row['clientId'], row['orderId']): row for row in journal.tracker.snapshot()}
     assert set(rows) == {(7, 17), (9, 17)}
     assert (rows[7, 17]['status'], rows[7, 17]['orderType'], rows[7, 17]['filled'], rows[7, 17]['permId']) == (
         'Submitted', 'MKT', 40, 1717)
+    assert (rows[7, 17]['action'], rows[7, 17]['conId'], rows[7, 17]['account']) == ('BUY', 111, ACCOUNT)
     assert (rows[9, 17]['status'], rows[9, 17]['action'], rows[9, 17]['filled'], rows[9, 17]['account']) == (
         'Submitted', 'SELL', 0, MASTER)
+    assert (rows[9, 17]['conId'], rows[9, 17]['orderRef'], rows[9, 17]['permId']) == (222, 'desk', 9917)
     event, = journal.fills()
-    assert (event.action, event.quantity, event.conid) == ('BUY', 40, 111)
+    assert (event.action, event.quantity, event.price, event.conid, event.symbol, event.strategy_name) == (
+        'BUY', 40, 10.02, 111, 'AAA', 'orb')
+    assert event.metadata['broker_identity'] == f'{ACCOUNT}:perm:1717'
     assert (event.metadata['status'], event.metadata['fill_quantity_known'], event.metadata['remaining']) == (
         'Submitted', True, 60), 'journaled as the fill of a working order (exact), not as an orphan (a lower bound)'
+
+
+def test_another_client_s_fill_is_not_booked_to_this_client_s_order_of_the_same_number(journal):
+    """Order numbers are per client. This session's order 17 has just been
+    placed (no permanent id yet, nothing traded); the answer holds a receipt
+    of ANOTHER client's order 17 - a sale of BBB in the master account, whose
+    order the broker no longer lists. That fill is journaled from the
+    execution alone, as that client's. Found "by number" without the client,
+    it would make our buy of AAA read 7.5 filled, and the ledger say 'orb'
+    sold what another desk sold."""
+    ours = Trade(AAA, order(17, 0, client_id=7, order_type='MKT'), OrderStatus(orderId=17, clientId=7,
+                                                                                status='Submitted'))
+    theirs = receipt(BBB, 'theirs', 17, 9917, side='SLD', shares='7.5', cum='7.5', price='21.25', owner='desk',
+                     intent='i-desk', client_id=9, account=MASTER)
+    assert replay(journal, session=[ours], fills=[theirs]) == 1
+    rows = {(row['clientId'], row['orderId']): row for row in journal.tracker.snapshot()}
+    assert set(rows) == {(7, 17), (9, 17)}
+    assert (rows[7, 17]['status'], rows[7, 17]['action'], rows[7, 17]['conId'], rows[7, 17]['filled'],
+            rows[7, 17]['permId'], rows[7, 17]['account']) == ('Submitted', 'BUY', 111, 0, 0, ACCOUNT)
+    assert (rows[9, 17]['status'], rows[9, 17]['action'], rows[9, 17]['conId'], rows[9, 17]['filled'],
+            rows[9, 17]['fillQuantityKnown'], rows[9, 17]['permId'], rows[9, 17]['account']) == (
+        'Unknown', 'SELL', 222, 7.5, False, 9917, MASTER)
+    event, = journal.fills()
+    assert (event.action, event.quantity, event.price, event.conid, event.strategy_name) == (
+        'SELL', 7.5, 21.25, 222, 'desk')
+    assert event.metadata['broker_identity'] == f'{MASTER}:perm:9917'
+
+
+def test_a_receipt_belongs_to_the_order_with_its_permanent_id_not_to_a_newer_order_with_its_number(journal):
+    """An order number is not an identity: a recreated gateway re-issued 1946
+    and 1950-1952 within one day (before MMR floored its order ids), and IB's
+    history reaches back across such a restart. The session holds a NEW order
+    17 that has traded nothing; the answer holds the receipt of the OLD order
+    17, which TWS lists as completed by its permanent id only. The permanent
+    id decides. Matched by number first, the new working order would read 40
+    filled - and an exit would be sized behind shares that order never
+    bought."""
+    new = Trade(AAA, order(17, 2727, intent='i-new'),
+                OrderStatus(orderId=17, clientId=7, permId=2727, status='Submitted', filled=D(0), remaining=D(100)))
+    old = Trade(AAA, order(0, 1717, client_id=0, total=40, intent='i-old', filledQuantity=D(40)),
+                OrderStatus(status='Filled'))
+    replay(journal, session=[new], completed=[old], fills=[receipt(AAA, 'old-fill', 17, 1717, intent='i-old')])
+    rows = journal.rows()
+    assert set(rows) == {1717, 2727}
+    assert (rows[2727]['status'], rows[2727]['filled'], rows[2727]['remaining'], rows[2727]['clientIntentId']) == (
+        'Submitted', 0, 100, 'i-new'), 'the new order has traded nothing'
+    assert (rows[1717]['status'], rows[1717]['filled'], rows[1717]['fillQuantityKnown'],
+            rows[1717]['clientIntentId']) == ('Filled', 40, True, 'i-old')
+    event, = journal.fills()
+    assert (event.quantity, event.metadata['broker_identity'], event.metadata['execId']) == (
+        40, f'{ACCOUNT}:perm:1717', 'old-fill')
+
+
+def test_a_fill_with_no_order_number_is_not_booked_to_a_listed_order_that_has_none_either(journal):
+    """An order placed by hand in TWS has no API order number (order id 0,
+    client 0) - and TWS lists EVERY completed order that way. A manual buy of
+    BBB that is listed nowhere any more is journaled as its own order, from
+    its own receipt; "order 0 of client 0" must not find the finished AAA
+    stop, which carries those two zeros as well."""
+    stop = Trade(AAA, order(0, 2020, client_id=0, action='SELL', order_type='STP', total=40, filledQuantity=D(40)),
+                 OrderStatus(status='Filled'))
+    manual = Fill(BBB, Execution(execId='by-hand', time=SESSION.at, orderId=0, clientId=0, permId=5005,
+                                 acctNumber=ACCOUNT, side='BOT', shares=D(10), cumQty=D(10), price=D('20.5'),
+                                 avgPrice=D('20.5'), orderRef=''), CommissionReport(), SESSION.at)
+    assert replay(journal, completed=[stop], fills=[manual]) == 1
+    rows = journal.rows()
+    assert set(rows) == {2020, 5005}
+    assert (rows[5005]['action'], rows[5005]['conId'], rows[5005]['filled'], rows[5005]['status'],
+            rows[5005]['fillQuantityKnown']) == ('BUY', 222, 10, 'Unknown', False)
+    assert (rows[2020]['action'], rows[2020]['conId'], rows[2020]['filled'], rows[2020]['status'],
+            rows[2020]['orderType']) == ('SELL', 111, 40, 'Filled', 'STP')
+    assert {(e.action, e.quantity, e.conid, e.metadata['broker_identity']) for e in journal.fills()} == {
+        ('BUY', 10, 222, f'{ACCOUNT}:perm:5005'), ('SELL', 40, 111, f'{ACCOUNT}:perm:2020')}
 
 
 def test_orders_listed_after_one_that_had_a_receipt_are_still_re_observed(journal):
@@ -620,10 +773,60 @@ def _history_unreadable(trader):
     assert asyncio.run(trader._replay_broker_executions()) is False
 
 
+def a_stop(order_id, perm_id, *, account, owner, **fields):
+    return order(order_id, perm_id, action='SELL', order_type='STP', total=40, owner=owner, intent='i-stop',
+                 account=account, **fields)
+
+
+def stop_listed_as_completed(*, with_its_receipt, contract=AAA, account=ACCOUNT, owner='orb'):
+    """A broker answer about ONE order: the stop numbered 17, which sold 40 at
+    9.40, listed as completed - by permanent id only, as TWS lists every
+    completed order - with or without the receipt of that sale."""
+    done = Trade(contract, a_stop(0, 1717, client_id=0, account=account, owner=owner, filledQuantity=D(40)),
+                 OrderStatus(status='Filled'))
+    sale = receipt(contract, 'stop-fill', 17, 1717, side='SLD', price='9.40', owner=owner, intent='i-stop',
+                   account=account)
+    return hand_built(completed=[done], fills=[sale] if with_its_receipt else [])
+
+
+def leave_one_order_as_two_journal_rows(tracker, contract=AAA, account=ACCOUNT, owner='orb') -> None:
+    """Evidence about one order, in an order that leaves its journal in two
+    rows. The tracker first hears of order 17 without its permanent id
+    (ib_async's warning marker, set before TWS has reported the order); a
+    replay lists it as completed with no receipt in the answer; a later replay
+    has the receipt, which is what ties number 17 to permanent id 1717."""
+    tracker.on_trade(Trade(contract, a_stop(17, 0, account=account, owner=owner),
+                           OrderStatus(orderId=17, status='ValidationError')))
+    for with_its_receipt in (False, True):
+        answer = stop_listed_as_completed(with_its_receipt=with_its_receipt, contract=contract, account=account,
+                                          owner=owner)
+        asyncio.run(replay_execution_history(answer, tracker))
+        control(tracker.flush(10.0), f'the journal to drain: {tracker.health}')
+        control(tracker.mark_replay_complete() and tracker.health['healthy'],
+                'every replay so far was acknowledged and the tracker is healthy')
+
+
+def _identities_ambiguous(trader):
+    """The state the last test of this file pins, reached the way it arises:
+    one order left as two journal rows, then a restart on that journal. The
+    order is the hardest one for the exit below: a finished stop on the SAME
+    instrument, in the same account, of the same owner."""
+    from review.test_review_order_contract import _stock
+    store = EventStore(os.path.join(os.path.dirname(trader.duckdb_path), 'restarted.duckdb'))
+    before_the_restart = OrderLifecycleTracker(store)
+    leave_one_order_as_two_journal_rows(before_the_restart, _stock(), trader.ib_account, 'owner')
+    before_the_restart.close(timeout=2)
+    trader.order_tracker.close(timeout=1)
+    trader.order_tracker = OrderLifecycleTracker(store)
+    control('ambiguous persisted broker identities' in trader.order_tracker.health['error'],
+            'the restarted tracker reports ambiguous identities')
+
+
 DOUBT = {
     'a replay is in flight or owed': _replay_owed,
     'the tracker could not read an observation': _observation_unreadable,
     'the replay itself failed': _history_unreadable,
+    'the journal holds one order as two rows': _identities_ambiguous,
 }
 
 
@@ -738,3 +941,43 @@ def test_the_same_two_executions_are_priced_when_the_broker_lists_the_newest_fir
     assert sum(e.quantity for e in events) == 100
     assert all(e.metadata['price_evaluable'] for e in events)
     assert sum(e.quantity * e.price for e in events) == pytest.approx(935.0)
+
+
+# =============================================================================================
+# Pinned as found: the owner's decision (NEW-WP07-D)
+# =============================================================================================
+def test_one_order_left_as_two_journal_rows_refuses_opens_from_the_next_restart_on(journal):
+    """Pinned AS FOUND, not as wanted - whether this should be so is the
+    owner's decision (NEW-WP07-D in the package report).
+
+    One order, and nothing inconsistent in what the broker says about it
+    (``leave_one_order_as_two_journal_rows``: heard first without its
+    permanent id, then listed as completed with no receipt, then with the
+    receipt that ties the two together). Until the restart everything is
+    right: the 40 shares are in the ledger once, every replay is acknowledged
+    and the tracker is healthy.
+
+    The journal, though, now holds TWO rows for (client 7, order 17), one of
+    them without a permanent id - the shape a double-counted fill of the past
+    left behind. A restarted tracker cannot tell the two apart: it flags both
+    rows, reports 'reconciliation required' and acknowledges no replay again.
+    Opens stay refused from then on (an exit is still placed: the last row of
+    the doubt table above), and nothing in band clears it."""
+    leave_one_order_as_two_journal_rows(journal.tracker)
+    assert [(e.action, e.quantity) for e in journal.fills()] == [('SELL', 40)]
+
+    journal.tracker.close(timeout=2)
+    restarted = OrderLifecycleTracker(journal.store)            # the restart: same journal, same store
+    try:
+        asyncio.run(replay_execution_history(stop_listed_as_completed(with_its_receipt=True), restarted))
+        control(restarted.flush(10.0), f'the journal to drain: {restarted.health}')
+
+        assert restarted.mark_replay_complete() is False
+        health = restarted.health
+        assert (health['healthy'], health['replay_required']) == (False, True)
+        assert 'ambiguous persisted broker identities' in health['error']
+        assert sorted((row['orderId'], row['permId'], row['filled'], row['identityAmbiguous'])
+                      for row in restarted.snapshot()) == [(17, 0, 0, True), (17, 1717, 40, True)]
+        assert [(e.action, e.quantity) for e in journal.fills()] == [('SELL', 40)], 'the shares are still there once'
+    finally:
+        restarted.close(timeout=2)
