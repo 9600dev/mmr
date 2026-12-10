@@ -176,6 +176,11 @@ def emergency_inventory(
 
 
 @deal.ensure(
+    lambda _: bool(not (math.isfinite(_.owned_now) and _.owned_now > 0
+                        and math.isfinite(_.broker_quantity) and _.broker_quantity > 0)
+                   or _.result == min(_.owned_now, _.broker_quantity)),
+    message='a readable holding against a readable position is reduced by the smaller of the two')
+@deal.ensure(
     lambda _: _.result >= 0.0,
     message='an emergency reduction is never negative')
 @deal.ensure(

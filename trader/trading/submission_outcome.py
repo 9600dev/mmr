@@ -28,11 +28,16 @@ WHY THIS MODULE EXISTS
     opening deferral): each could be deleted with the suite green. Extracted,
     the decision is a function of eight facts (``submission_outcome``), which
     CrossHair confirms over ALL paths, and the reading of the text is a second
-    function (``classify_submission``) pinned by tables.
+    function (``classify_submission``) pinned by tables. The contract on
+    ``submission_outcome`` leaves no case open - for each of the 512
+    combinations of the facts exactly one answer satisfies it (pinned in
+    ``tests/test_executor_submission_filing.py``) - so "confirmed over all
+    paths" means the function IS that table.
 
 The second half of the module is the companion question asked after a crash:
 an OPEN intent has no broker order at all - was it ever sent? See
-``never_submitted_verdict``.
+``never_submitted_verdict``, whose contract is complete in the same sense:
+every combination of what it reads admits exactly one verdict.
 
 Nothing here does I/O. The executor gathers the facts, lazily and in the order
 it always did, and acts on the answers.
@@ -87,6 +92,10 @@ _AMBIGUITY_WORDS = {
     message='a deferral is the tail of the message, unchanged')
 @deal.ensure(
     lambda _: _.result is None
+    or 'DEFERRED:' not in str(_.message or '')[:len(str(_.message or '')) - len(_.result)],
+    message='a deferral is quoted from the FIRST DEFERRED: marker')
+@deal.ensure(
+    lambda _: _.result is None
     or 'UNKNOWN:' not in str(_.message or '')[:len(str(_.message or '')) - len(_.result)],
     message='a message that declares UNKNOWN before DEFERRED is a lost reply, not a deferral')
 @deal.ensure(
@@ -122,11 +131,20 @@ def deferral_text(message: str) -> Optional[str]:
     lambda _: not (_.raised and _.approve_started and _.result == REJECTED),
     message='no reply once approval began is not proof that nothing was sent')
 @deal.ensure(
-    lambda _: bool(_.result != REJECTED or _.raised or _.not_submitted or _.deferred or not _.ambiguous),
+    lambda _: bool(_.result != REJECTED or _.raised or _.not_submitted or (_.kind == OPEN and _.deferred)
+                   or not _.ambiguous),
     message='a reply that names a transport failure is a refusal only if the trader says nothing was sent')
 @deal.ensure(
-    lambda _: bool(_.result != REJECTED or _.raised or _.not_submitted or _.deferred or _.refused),
+    lambda _: bool(_.result != REJECTED or _.raised or _.not_submitted or (_.kind == OPEN and _.deferred)
+                   or _.refused),
     message='a reply is a refusal only by the trader\'s statement or by its wording')
+@deal.ensure(
+    lambda _: bool(_.raised or _.approve_started or _.result == UNKNOWN),
+    message='a reply with no request behind it is never a refusal')
+@deal.ensure(
+    lambda _: bool(_.kind != OPEN or _.raised or not _.approve_started or _.order_ids_recovered
+                   or not _.deferred or _.result == REJECTED),
+    message='an opening the trader deferred was never sent: it is a refusal')
 @deal.ensure(
     lambda _: bool(_.kind not in KINDS or _.raised or not _.approve_started or _.order_ids_recovered
                    or not _.not_submitted or _.result in (REJECTED, DEFERRED)),
@@ -261,6 +279,15 @@ def approval_reached(status: str) -> bool:
                                and not isinstance(_.created_at, bool)
                                and not _.created_at >= _.started_at),
     message='an intent with no readable creation time, or created by this process, may still be in flight')
+@deal.ensure(
+    # Stated over times that compare: a NaN creation time reads as "earlier"
+    # today (the rule is "not created >= started"), which the clause above
+    # permits and this one deliberately does not require.
+    lambda _: bool(_.result or not (isinstance(_.started_at, (int, float))
+                                    and isinstance(_.created_at, (int, float))
+                                    and not isinstance(_.created_at, bool)
+                                    and _.created_at < _.started_at)),
+    message='an intent created before this process started is always judged')
 def predates_process(started_at: object, created_at: object) -> bool:
     """Was the intent created by an EARLIER process than the one asking?
 
@@ -276,7 +303,37 @@ def predates_process(started_at: object, created_at: object) -> bool:
     return not created_at >= started_at
 
 
+# deal checks the clause nearest the function first, so the clauses that name the
+# harm - an opening declared unsent without proof - sit at the bottom and are the
+# ones reported; the other direction and the bookkeeping verdicts follow.
 @deal.ensure(lambda _: _.result in VERDICTS)
+@deal.ensure(
+    lambda _: (_.result == PROPOSAL_MISSING) == bool(_.proposal_recorded and len(_.proposal_statuses) == 0),
+    message='a recorded proposal the store no longer has proves nothing - and nothing else is "missing"')
+@deal.ensure(
+    lambda _: (_.result == ORDER_IDS_RECORDED) == bool(
+        any(approval_reached(status) for status in _.proposal_statuses) and _.order_ids_recorded),
+    message='order ids kept by a proposal that reached approval outrank the trader - and only those')
+@deal.ensure(
+    lambda _: (_.result == ASK_TRADER) == bool(
+        any(approval_reached(status) for status in _.proposal_statuses) and not _.order_ids_recorded
+        and not _.trader_asked),
+    message='the trader is asked exactly when only it can answer, and once')
+@deal.ensure(
+    lambda _: bool(_.proposal_recorded or len(_.proposal_statuses) != 0 or _.result == NEVER_PROPOSED),
+    message='an opening for which nothing was ever proposed is retired')
+@deal.ensure(
+    lambda _: bool(len(_.proposal_statuses) == 0
+                   or any(approval_reached(status) for status in _.proposal_statuses)
+                   or _.result == NEVER_APPROVED),
+    message='proposals that never reached approval are proof that nothing was sent')
+@deal.ensure(
+    # Required for the affirmation itself (True). Any other truthy value is
+    # read as one today; the clauses below permit that and nothing requires it.
+    lambda _: bool(not any(approval_reached(status) for status in _.proposal_statuses)
+                   or _.order_ids_recorded or not _.trader_asked or _.retry_safe is not True
+                   or _.order_observed or _.result == RETRYABLE),
+    message='the trader\'s proof - a retry is safe and no order is shown - retires the opening')
 @deal.ensure(
     lambda _: bool(_.result not in NEVER_SUBMITTED
                    or not any(approval_reached(status) for status in _.proposal_statuses)
@@ -292,16 +349,13 @@ def predates_process(started_at: object, created_at: object) -> bool:
 @deal.ensure(
     lambda _: _.result != NEVER_PROPOSED or (not _.proposal_recorded and len(_.proposal_statuses) == 0),
     message='"never proposed" needs an intent that recorded no proposal and a lookup that found none')
-@deal.ensure(
-    lambda _: _.result != ASK_TRADER or not _.trader_asked,
-    message='the trader is asked once')
 def never_submitted_verdict(
     proposal_recorded: bool,
     proposal_statuses: Tuple[str, ...],
     order_ids_recorded: bool = False,
     trader_asked: bool = False,
     retry_safe: Optional[bool] = None,
-    order_observed: bool = False,
+    order_observed: bool = True,
 ) -> str:
     """What is proven about an OPEN intent that has no broker order.
 
@@ -320,7 +374,8 @@ def never_submitted_verdict(
 
     ``ASK_TRADER`` is the one answer that asks for more: read the snapshot and
     call again with ``trader_asked=True``. Unread facts keep their defaults,
-    which never resolve anything.
+    which never resolve anything: an affirmation nobody read is absent, and
+    order rows nobody read are taken to show an order.
     """
     if len(proposal_statuses) == 0:
         return PROPOSAL_MISSING if proposal_recorded else NEVER_PROPOSED
