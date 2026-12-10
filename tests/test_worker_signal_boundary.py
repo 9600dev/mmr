@@ -11,7 +11,11 @@ the parent). Until this file:
   crosses this pipe with every open - were never sent through it;
 * a NaN is stopped by two independent layers (the child's ``allow_nan=False``
   and the parent's finiteness check) and neither was tested through the real
-  function; with both removed a NaN signal was delivered.
+  function; with both removed a NaN signal was delivered;
+* what the SUPERVISOR does when the parent refuses a signal the child did send
+  (a confidence of ``True``, a risk written as text) was pinned by nothing:
+  catching that refusal and delivering "no signal" - the signal dropped, a SELL
+  included, and the strategy left running - passed every test.
 
 The functions are called through ``trader.strategy.callback_worker``, the path
 the supervisor thread and the child take, and the second half of the file sends
@@ -409,25 +413,35 @@ def spawn(tmp_path, monkeypatch):
 
 
 def _ask(worker, case):
-    """One bar whose close selects which signal the strategy returns."""
-    results, errors = queue.Queue(), queue.Queue()
+    """One bar whose close selects which signal the strategy returns.
+
+    The worker reports a result or a failure, never both. Whichever it reports
+    is put on the ONE queue returned, as ('result', CallbackResult) or
+    ('failure', CallbackFailure): a test that expects the other one fails at
+    once, and does not wait out a timeout on a queue nothing will ever reach.
+    """
+    reported = queue.Queue()
     frame = pd.DataFrame({'open': [100.0], 'high': [101.0], 'low': [99.0], 'close': [float(case)], 'volume': [5.0]},
                          index=pd.DatetimeIndex(['2026-09-08T16:00:00Z'], name='date'))
-    assert worker.submit(123, frame, frame.index[-1], 'generation-1', results.put, errors.put)
-    return results, errors
+    assert worker.submit(123, frame, frame.index[-1], 'generation-1',
+                         lambda result: reported.put(('result', result)),
+                         lambda failure: reported.put(('failure', failure)))
+    return reported
 
 
 def _answer(worker, case):
-    results, errors = _ask(worker, case)
-    result = results.get(timeout=120)
-    assert errors.empty() and not worker.failed
+    reported = _ask(worker, case)
+    kind, result = reported.get(timeout=120)
+    assert kind == 'result', f'the worker failed: {result.error_type}: {result.message}'
+    assert reported.empty() and not worker.failed
     return result.signal
 
 
 def _refusal(worker, case):
-    results, errors = _ask(worker, case)
-    failure = errors.get(timeout=120)
-    assert results.empty(), 'nothing was delivered'
+    reported = _ask(worker, case)
+    kind, failure = reported.get(timeout=120)
+    assert kind == 'failure', f'a result was delivered, with the signal {failure.signal!r}'
+    assert reported.empty(), 'nothing was delivered'
     assert worker.failed
     return failure
 
@@ -463,18 +477,49 @@ class TestThroughARealWorker:
         worker = spawn("{'action': 'BUY', 'probability': 0.6}")
         assert 'must return Signal or None' in _refusal(worker, 0).message
 
+    # The refusals above are the CHILD's: it will not send them. These the child
+    # does send - JSON carries true, text, null, a number and a list as readily
+    # as it carries 0.6 - so the parent's own check is the only thing between
+    # them and the executor, and the supervisor must treat that refusal as it
+    # treats any other failure: the worker has failed, the caller is told why,
+    # and no result - not even "no signal" - is delivered.
+    ONLY_THE_PARENT_REFUSES = {
+        'a confidence of True':
+            ("Signal(self.name, Action.SELL, True, 0.4)", 'signal probability must be finite numeric data'),
+        'a risk written as text':
+            ("Signal(self.name, Action.BUY, 0.6, '0.4', quantity=3)", 'signal risk must be finite numeric data'),
+        'a quantity of None':
+            ("Signal(self.name, Action.BUY, 0.6, 0.4, quantity=None)", 'signal quantity must be finite numeric data'),
+        'a name that is a number':
+            ("Signal(7, Action.SELL, 0.6, 0.4)", 'signal source_name and metadata must be a string and a mapping'),
+        'metadata that is a list':
+            ("Signal(self.name, Action.BUY, 0.6, 0.4, metadata=[1, 2])",
+             'signal source_name and metadata must be a string and a mapping'),
+    }
+
+    @pytest.mark.parametrize('case', sorted(ONLY_THE_PARENT_REFUSES))
+    def test_a_signal_only_the_parent_refuses_fails_the_worker_and_delivers_nothing(self, spawn, case):
+        returned, words = self.ONLY_THE_PARENT_REFUSES[case]
+        worker = spawn(returned)
+        failure = _refusal(worker, 0)
+        assert (failure.error_type, failure.message) == ('ValueError', words)
+        assert (failure.conid, failure.generation) == (123, 'generation-1')
+        # ...and it has stopped for good: the next bar is refused for the same reason.
+        again = queue.Queue()
+        frame = pd.DataFrame({'close': [0.0]}, index=pd.DatetimeIndex(['2026-09-08T16:01:00Z'], name='date'))
+        assert worker.submit(123, frame, frame.index[-1], 'generation-1', again.put, again.put) is False
+        assert (again.get_nowait().message, again.empty()) == (words, True)
+
     @pytest.mark.xfail(strict=True, reason=(
         'BUG-08: max_hold_bars is validated nowhere; a tuple (a trailing comma) crosses the pipe as a list, '
         'the BUY is approved and filled, and apply_fill then raises on every management pass'))
     @pytest.mark.parametrize('value', ["(20,)", "'20'"])
     def test_a_holding_period_that_is_not_a_positive_whole_number_of_bars_is_not_delivered(self, spawn, value):
         worker = spawn(f"Signal(self.name, Action.BUY, 0.6, 0.4, quantity=10, max_hold_bars={value})")
-        results, errors = _ask(worker, 0)
-        try:
-            delivered = results.get(timeout=120).signal
-        except queue.Empty:                                      # refused: the worker failed instead
-            assert not errors.empty()
+        kind, reported = _ask(worker, 0).get(timeout=120)
+        if kind == 'failure':                                    # refused: the worker failed instead
             return
+        delivered = reported.signal
         assert isinstance(delivered.max_hold_bars, int) and not isinstance(delivered.max_hold_bars, bool) \
             and delivered.max_hold_bars > 0, f'the parent was handed max_hold_bars={delivered.max_hold_bars!r}'
 
@@ -484,33 +529,36 @@ class TestThroughARealWorker:
     def test_a_close_by_time_that_carries_a_timezone_is_not_delivered(self, spawn):
         worker = spawn("Signal(self.name, Action.BUY, 0.6, 0.4, quantity=10, "
                        "close_by_time=dt.time(15, 45, tzinfo=dt.timezone.utc))")
-        results, errors = _ask(worker, 0)
-        try:
-            delivered = results.get(timeout=120).signal
-        except queue.Empty:
-            assert not errors.empty()
+        kind, reported = _ask(worker, 0).get(timeout=120)
+        if kind == 'failure':
             return
+        delivered = reported.signal
         assert delivered.close_by_time is None or delivered.close_by_time.tzinfo is None, (
             f'the parent was handed close_by_time={delivered.close_by_time!r}')
 
 
 @pytest.mark.asyncio
 @pytest.mark.timeout(300)
-async def test_a_nan_from_a_real_strategy_stops_it_and_reaches_no_executor(tmp_path, monkeypatch):
-    """Runtime, real worker, real strategy: probability NaN. The strategy must end
-    in ERROR without opening authority and the executor must hear nothing."""
+@pytest.mark.parametrize('confidence', ["float('nan')", 'True'],
+                         ids=['a-NaN-the-child-will-not-send', 'a-True-only-the-parent-refuses'])
+async def test_a_confidence_that_is_not_a_number_stops_a_real_strategy_and_reaches_no_executor(
+        tmp_path, monkeypatch, confidence):
+    """Runtime, real worker, real strategy, whichever side of the pipe refuses.
+    The strategy must end in ERROR without opening authority and the executor
+    must hear nothing - not a signal, and not "no signal" with the strategy
+    left running."""
     import trader.container as container
     monkeypatch.setattr(container, 'MMR_CONFIG_DIR', tmp_path / 'config')
     monkeypatch.delenv('MMR_GAUNTLET_ENFORCE', raising=False)
     directory = tmp_path / 'strategies'
     directory.mkdir()
     source = directory / 'unsure.py'
-    source.write_text(textwrap.dedent('''
+    source.write_text(textwrap.dedent(f'''
         from trader.trading.strategy import Strategy, Signal
         from trader.objects import Action
         class Unsure(Strategy):
             def on_prices(self, frame):
-                return Signal(self.name, Action.BUY, float('nan'), 0.4)
+                return Signal(self.name, Action.BUY, {confidence}, 0.4)
     '''))
     runtime = _make_runtime(tmp_path, directory)
     runtime.duckdb_path = str(tmp_path / 'runtime.duckdb')
@@ -533,6 +581,8 @@ async def test_a_nan_from_a_real_strategy_stops_it_and_reaches_no_executor(tmp_p
         generation = strategy.ctx.deployment_generation
         assert runtime._opening_authorized('unsure', generation)
         runtime.strategies[1] = [strategy]
+        delivered, hand_result_on = [], runtime._callback_result
+        runtime._callback_result = lambda strategy, result: (delivered.append(result), hand_result_on(strategy, result))
         stamp = pd.Timestamp('2026-09-08 14:00:00', tz='UTC')
         runtime._strategy_frame = lambda *args: pd.DataFrame({'close': [100.0]}, index=pd.DatetimeIndex([stamp]))
         ticker = Ticker(contract=Contract(conId=1), time=(stamp + pd.Timedelta(minutes=1)).to_pydatetime())
@@ -540,8 +590,10 @@ async def test_a_nan_from_a_real_strategy_stops_it_and_reaches_no_executor(tmp_p
         runtime.on_ticker_next(ticker)
         deadline = asyncio.get_running_loop().time() + 240
         while strategy.state != StrategyState.ERROR:
-            assert asyncio.get_running_loop().time() < deadline, 'the worker never reported the NaN'
+            assert not delivered, f'the worker delivered {delivered[0].signal!r} and the strategy is still running'
+            assert asyncio.get_running_loop().time() < deadline, 'the worker never reported the refusal'
             await asyncio.sleep(0.05)
+        assert not delivered
         assert not runtime._opening_authorized('unsure', generation)
         runtime.auto_executor.submit_signal.assert_not_called()
         assert runtime._callback_workers['unsure'].failed
