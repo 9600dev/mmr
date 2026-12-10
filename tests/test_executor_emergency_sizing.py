@@ -1097,6 +1097,7 @@ def _odd_calls_of_decide():
     from decimal import Decimal
 
     nan, inf = float('nan'), float('inf')
+    beyond = 10 ** 400              # a whole number no float can hold: math.isnan / isfinite raise on it
     core = dict(action='BUY', auto_execute=True, state_running=True, paper_only=False, signal_quantity=0.0,
                 pyramid_max_adds=0, bar_size_seconds=60.0, kill_switch=False, paper_trading=True, held_qty=0.0,
                 already_executed_bar=False, cooldown_active=False, bar_age_seconds=10.0, stale_bar_multiple=3.0,
@@ -1106,13 +1107,13 @@ def _odd_calls_of_decide():
         action=['BUY', 'SELL', '', None, 5],
         auto_execute=flag, state_running=flag, paper_only=flag, kill_switch=flag, paper_trading=flag,
         already_executed_bar=flag, cooldown_active=flag, live_armed=flag,
-        signal_quantity=[25.0, -1.0, nan, inf, None, Decimal('5'), True, 'x'],
-        pyramid_max_adds=[1, 2, -1, nan, None, 2.5, inf, Decimal('2'), True],
-        bar_size_seconds=[0.0, -5.0, nan, inf, 1e200, None, Decimal('60'), 'x'],
-        held_qty=[100.0, 0.5, -3.0, nan, inf, -inf, None, Decimal('7'), Decimal('NaN'), 'x'],
-        bar_age_seconds=[None, 180.0, 180.001, nan, inf, -inf, 1e300, Decimal('10'), 'x'],
-        stale_bar_multiple=[0.0, -1.0, nan, inf, 1e200, None, Decimal('3')],
-        held_lots=[1, 2, 3, -1, nan, None, 2.5, Decimal('1'), inf],
+        signal_quantity=[25.0, -1.0, nan, inf, None, Decimal('5'), True, 'x', beyond],
+        pyramid_max_adds=[1, 2, -1, nan, None, 2.5, inf, Decimal('2'), True, beyond],
+        bar_size_seconds=[0.0, -5.0, nan, inf, 1e200, None, Decimal('60'), 'x', beyond],
+        held_qty=[100.0, 0.5, -3.0, nan, inf, -inf, None, Decimal('7'), Decimal('NaN'), 'x', beyond, -beyond],
+        bar_age_seconds=[None, 180.0, 180.001, nan, inf, -inf, 1e300, Decimal('10'), 'x', beyond, -beyond],
+        stale_bar_multiple=[0.0, -1.0, nan, inf, 1e200, None, Decimal('3'), beyond],
+        held_lots=[1, 2, 3, -1, nan, None, 2.5, Decimal('1'), inf, beyond],
     )
     for name, values in odd.items():
         for value in values:
@@ -1128,7 +1129,11 @@ def _odd_calls_of_decide():
 
 def _odd_books(count):
     """Books of up to three observations in which any cell - and the holding
-    itself - may be of the wrong type. Seeded: the same books every run."""
+    itself - may be of the wrong type, or a whole number too large for a float
+    (``math.isnan`` and ``math.isfinite`` raise OverflowError on one; a clause
+    that used either on the holding raised where the body answers, and went
+    unnoticed because no holding drawn here was such a number). Seeded: the
+    same books every run."""
     import random
     from decimal import Decimal
 
@@ -1143,11 +1148,11 @@ def _odd_books(count):
                 opening=rng.choice(flags), unsubmitted_close=rng.choice(flags), ownership_proven=rng.choice(flags),
                 current_holding=rng.choice(flags), terminal=rng.choice(flags),
                 unsent_waiting_close=rng.choice(flags), fills=rng.choice(fills), ambiguous=rng.choice(flags),
-                checkpoint=rng.choice([0.0, 10.0, 40.0, None, nan, inf, -inf, '40', Decimal('40'), True]),
+                checkpoint=rng.choice([0.0, 10.0, 40.0, None, nan, inf, -inf, '40', Decimal('40'), True, 10 ** 400]),
                 covered=rng.choice(flags), entry=rng.choice([None, ENTRY, '2026-07-06T10:41:00+00:00', 5]))
             for _ in range(rng.randint(0, 3)))
         owned = rng.choice([40.0, 140.0, 0.0, 40.0, nan, inf, -inf, -5.0, None, '40', Decimal('40'), 40, True, [],
-                            1e308])
+                            1e308, 10 ** 400, -(10 ** 400), 10 ** 400])
         yield owned, book, rng.choice(flags), rng.choice([None, ENTRY, '2026-07-06T10:40:00+00:00', 5])
 
 
@@ -1159,7 +1164,10 @@ def test_a_contract_never_changes_what_a_call_does():
     quantity of None with math.isfinite, the lot-bound clause of the decision
     worded as the complement of the body's test (false for a NaN lot bound,
     where the body opens), and a bound that read a holding of None with
-    math.isnan.
+    math.isnan. A fourth was found in review the day after: the same bound,
+    guarded by type by then, still asked math.isnan about a holding that is an
+    int too large for a float - OverflowError, where the body hands the
+    holding back. The holdings drawn below held no such number; they do now.
 
     For EVERY contracted function of the three pure modules, over inputs of the
     wrong type as well as the right one: the contracted function and its bare
@@ -1213,6 +1221,44 @@ def test_a_contract_never_changes_what_a_call_does():
         counts[name] = count
     assert all(count >= 19 for count in counts.values()), counts
     assert counts['decide'] > 5000 and counts['classify_submission'] > 15000 and counts['emergency_inventory'] == 20000
+
+
+def test_the_books_put_beside_their_bodies_hold_holdings_no_float_can_hold():
+    """The comparison above says nothing about a kind of input it never draws:
+    that is how the fourth clause got through. Of its 20,000 books, how many
+    have a holding beyond the float range, and how many of those does the
+    sizing answer (no receipt touches the holding) rather than refuse or fail?"""
+    beyond = [(owned, book, scoped, expected) for owned, book, scoped, expected in _odd_books(20000)
+              if isinstance(owned, int) and not isinstance(owned, bool) and abs(owned) > 1e308]
+    assert len(beyond) > 2000
+    bare = deal.introspection.unwrap(emergency_inventory)
+    answered = [arguments for arguments in beyond if _result_of(bare, arguments)[0] == 'value']
+    assert len(answered) > 500
+    assert any(bare(*arguments).refusal is None and not bare(*arguments).superseded for arguments in answered)
+
+
+def test_a_holding_that_is_a_whole_number_too_large_for_a_float_comes_back_as_it_went_in():
+    """The fourth clause, by name. ``math.isnan(10 ** 400)`` raises OverflowError
+    ("int too large to convert to float"). The sizing does no arithmetic on a
+    holding that no receipt touches - it hands it back - and the contract's
+    bound must not be what raises: NaN is the one number that differs from
+    itself, and asking that converts nothing. Not reachable from the executor,
+    which converts the published quantity with float() before it calls."""
+    beyond = 10 ** 400
+    untouched = (_observation(unsubmitted_close=True), _observation(terminal=True),
+                 _observation(current_holding=False, fills=(5.0,)))
+    for sizing in (emergency_inventory, deal.introspection.unwrap(emergency_inventory)):
+        assert sizing(beyond, (), False, None) == EmergencySizing(beyond, None, False)
+        assert sizing(-beyond, (), True, ENTRY) == EmergencySizing(-beyond, None, False)
+        assert sizing(beyond, untouched, True, ENTRY) == EmergencySizing(beyond, None, False)
+        # A receipt that counts needs arithmetic such a holding cannot do: the
+        # body's own error (declared by the contract), with or without it.
+        with pytest.raises(OverflowError):
+            sizing(beyond, (_observation(opening=True, terminal=True, fills=(1.0,)),), False, None)
+    assert emergency_inventory_as_reached(beyond, [], False, None) == EmergencySizing(beyond, None, False)
+    # ...and a NaN holding is still not held to the bound (it compares with nothing).
+    unreadable = emergency_inventory(float('nan'), (), False, None)
+    assert unreadable.quantity != unreadable.quantity and unreadable.refusal is None
 
 
 @pytest.mark.parametrize('evidence', [dict(proposal_id=101), dict(order_ids=[777])],
