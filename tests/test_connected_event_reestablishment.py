@@ -162,6 +162,51 @@ def test_every_reconnect_subscribes_the_new_connection_completely(world, reconne
         assert session.unhandled == [] and world.errors == []
 
 
+ENDINGS = ['the gateway closes the socket', 'IB says 1101: data lost', 'four live requests in a row get no answer']
+
+
+def test_a_link_that_fails_a_hundred_and_fifty_times_is_reconnected_and_resubscribed_the_150th_as_the_first(world):
+    """Not only the first three. A trader that reconnects ten times and not an
+    eleventh - a breaker on rapid reconnects, a budget that runs out - is
+    disconnected and idle from then on, and three reconnects cannot tell it
+    from one that goes on. Here the link fails every minute or two for more
+    than four hours, in the three ways it can end while the gateway is
+    reachable, in turn. Each ending is followed by exactly one new
+    connection, and that connection is the trader's in full: subscribed,
+    both tickers streaming, one heartbeat."""
+    world.start()
+    world.publish(NVDA, delayed=False)
+    world.publish(BHP, delayed=True)
+    gateway = world.gateway
+    with world.quietly():
+        for failure in range(1, 151):
+            ending = ENDINGS[failure % 3]
+            world.advance(61)                                   # two heartbeats, both answered
+            old = gateway.session
+            assert world.probes(old) == 2, f'{world.probes(old)} live requests in a minute on connection {failure}'
+            if ending == 'the gateway closes the socket':
+                world.drop()
+            elif ending == 'IB says 1101: data lost':
+                gateway.error(1101, 'Connectivity between IB and TWS has been restored - data lost.')
+            else:
+                gateway.unanswered['currentTime'] = 4
+                world.advance(4 * 30 + 6)
+            world.reconnected()
+            assert len(gateway.sessions) == failure + 1, (
+                f'after failure {failure} ({ending}) there have been {len(gateway.sessions) - 1} reconnects')
+            assert old.closed_by == ('gateway' if ending == 'the gateway closes the socket' else 'client')
+            assert world.set_up(), f'after failure {failure} ({ending}) the new connection is not subscribed'
+            assert gateway.session.streams() == {NVDA.conId: 1, BHP.conId: 1}, (
+                f'after failure {failure} the tickers were not asked for again')
+            assert sorted(gateway.session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
+    assert len(gateway.live) == 1 and world.errors == []
+    # the 150th connection publishes a tick once, like the first
+    world.publisher.clear()
+    assert world.gateway.tick(NVDA.conId, bid=131.10, ask=131.14, last=131.12) == 1
+    world.settle()
+    assert len(world.publisher.tickers(NVDA.conId)) == 1
+
+
 def test_a_tick_on_the_new_connection_is_published_once(world):
     world.start()
     world.publish(NVDA, delayed=False)
