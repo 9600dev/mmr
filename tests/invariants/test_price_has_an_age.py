@@ -517,8 +517,10 @@ async def _approve(side: str, order_type: str, *, age_s: float, data_type, halte
     proposal store and state machine in front of ``TraderServiceApi`` - the
     quote through the real quote path, the order with everything approve
     sends (its intent, its proposal, no approver key) through the real
-    Trader, journal, gates and chokepoint. Only the ZMQ hop between them is
-    absent (``InProcessRpc``), and which instrument a symbol means is given.
+    Trader, journal, gates and chokepoint. Between them only the two ZMQ
+    sockets are absent (``InProcessRpc``: the wire's codec and the server's
+    dispatch are the real ones, so approve reads a Ticker that has crossed
+    the wire). Which instrument a symbol means is given.
 
     Returns what reached the broker, what approve answered and the
     proposal's final status."""
