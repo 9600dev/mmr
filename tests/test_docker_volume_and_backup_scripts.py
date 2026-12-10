@@ -570,7 +570,7 @@ def test_the_scheduled_db_backup_job_runs_the_backup_handler_keeping_seven(templ
     reached = []
     monkeypatch.setattr(cli, '_handle_data_backup', lambda args: reached.append((args.keep, args.name)))
     for other in ('_handle_data_summary', '_handle_data_compact', '_handle_data_refresh', '_handle_data_status'):
-        monkeypatch.setattr(cli, other, lambda *args: pytest.fail(f'the db_backup job reached {other}'))
+        monkeypatch.setattr(cli, other, lambda *args, other=other: pytest.fail(f'the db_backup job reached {other}'))
     cli._handle_data(parsed)
 
     assert reached == [(7, None)], f'`{job["arguments"]}` does not take the nightly snapshot'

@@ -228,8 +228,9 @@ def test_the_backup_changes_nothing_in_the_data_directory_and_writes_only_beside
     assert 'before_upgrade' in install.snapshots()
 
 
-def test_keep_and_name_reach_the_backup(install):
+def test_keep_and_name_reach_the_backup(install, monkeypatch):
     _database(install.data / 'mmr.duckdb')
+    _ticking_clock(monkeypatch)                    # snapshot names are stamps: their order must not be the real clock's
     for _ in range(3):
         assert install.backup(keep=2)[0] is None
     automatic = install.snapshots()

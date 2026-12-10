@@ -375,6 +375,23 @@ def test_a_snapshot_with_one_failed_copy_is_refused(snapshot, filesystem, tmp_pa
     _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INCOMPLETE)
 
 
+@pytest.mark.parametrize('ok', ['yes', 1, 'true', None, 'no entry at all'])
+def test_a_copy_counts_as_good_only_when_its_entry_says_exactly_true(snapshot, filesystem, tmp_path, ok):
+    """The manifest is read back from disk: a copy whose `ok` is a word, a
+    number, null or missing was not recorded as verified by this code, and a
+    restore must not treat it as one - as it must not for `complete` above."""
+    directory, _ = snapshot
+    edited = _copy(directory, tmp_path / 'snapshot')
+    manifest = json.loads((edited / MANIFEST).read_text())
+    if ok == 'no entry at all':
+        del manifest['databases'][0]['ok']
+    else:
+        manifest['databases'][0]['ok'] = ok
+    (edited / MANIFEST).write_text(json.dumps(manifest))
+
+    _refused_before_anything_is_touched(filesystem, edited, tmp_path / 'data', INCOMPLETE)
+
+
 def _with_databases(snapshot_dir: Path, destination: Path, edit) -> Path:
     shutil.copytree(snapshot_dir, destination)
     manifest = json.loads((destination / MANIFEST).read_text())
