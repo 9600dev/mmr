@@ -14,30 +14,33 @@ authorization. The harms:
     anything but the default;
   * the opposite harm, smaller: a fresh proposal refused.
 
-Stated as documented (module docstring; CLAUDE.md "Proposal expiry"; the
-written-out oracle below is not imported from the implementation):
+Stated as documented (the module docstring of ``proposal_expiry``; the comment
+on ``proposal_ttl_hours`` in ``config_defaults/trader.yaml``; the written-out
+oracle below is not imported from the implementation):
 
     expired(created, now, ttl)  <=>  ttl is set  and  (created is unknown  or  now - created > ttl)
     ttl(hours): missing -> 24h;  a number <= 0 -> disabled;  a number > 0 -> that many hours;
                 anything else -> ValueError naming the setting and the value.
 
-The same statements are ``deal`` contracts on ``is_expired`` / ``proposal_ttl``
-(checked symbolically by ``scripts/crosshair_check.py``); the last section
-runs the rule where it matters, through ``MMR.approve`` and the sweep.
+The last section runs the rule where it matters, through ``MMR.approve``, a
+listing and the sweep.
+
+This file is silent about HOW the module does it. The contracts the two
+functions carry, the exact wording of a refusal and the display helper
+``describe_ttl`` are mechanism and display: they are tested in
+``tests/test_proposal_expiry_contracts.py`` and may change without a revision
+here.
 """
 from __future__ import annotations
 
 import datetime as dt
-import math
 
-import deal
 import pytest
 from hypothesis import HealthCheck, assume, example, given, settings, strategies as st
 
 from approve_pipeline_fakes import BHP, CATALOGUE, RecordingRpc, backdate, make_sdk, scratch_duckdb, sent
-from trader.data import proposal_expiry
 from trader.data.proposal_expiry import (
-    DEFAULT_PROPOSAL_TTL_HOURS, describe_ttl, is_expired, proposal_ttl, proposal_ttl_from_config,
+    DEFAULT_PROPOSAL_TTL_HOURS, is_expired, proposal_ttl, proposal_ttl_from_config,
 )
 
 DAY = dt.timedelta(hours=24)
@@ -201,14 +204,23 @@ _NOT_A_NUMBER_OF_HOURS = [True, False, 'soon', ' ', '24h', '1,5', [24], (24,), {
 _NOT_FINITE = [float('nan'), float('inf'), float('-inf'), 'nan', 'inf', '-inf', 'NaN', 'Infinity']
 
 
+def _names_the_setting_and_shows_the_value(refusal: ValueError, bad) -> None:
+    """Whoever reads the refusal can find the line to fix: the name of the
+    setting and the value it was given are both in it. (The wording around
+    them, and whether the value is shown quoted, are not specified.)"""
+    message = str(refusal)
+    assert 'proposal_ttl_hours' in message, f'the refusal does not name the setting: {message!r}'
+    assert repr(bad) in message or str(bad) in message, (
+        f'the refusal does not show the value it was given: {message!r}')
+
+
 @pytest.mark.parametrize('bad', _NOT_A_NUMBER_OF_HOURS, ids=repr)
 def test_a_malformed_ttl_fails_loudly_and_names_the_setting(bad):
     """A typo in a safety setting must not silently disable the rule: it
     raises, and the message names the setting and shows the value."""
     with pytest.raises(ValueError) as refusal:
         proposal_ttl(bad)
-    assert str(refusal.value) == f'proposal_ttl_hours must be a number of hours, got {bad!r}'
-    assert not isinstance(refusal.value, deal.ContractError)
+    _names_the_setting_and_shows_the_value(refusal.value, bad)
 
 
 @pytest.mark.parametrize('bad', _NOT_FINITE, ids=repr)
@@ -217,7 +229,7 @@ def test_a_non_finite_ttl_fails_loudly_and_names_the_setting(bad):
     TTL that nothing ever exceeds (or everything does)."""
     with pytest.raises(ValueError) as refusal:
         proposal_ttl(bad)
-    assert str(refusal.value) == f'proposal_ttl_hours must be finite, got {bad!r}'
+    _names_the_setting_and_shows_the_value(refusal.value, bad)
 
 
 @_PURE
@@ -250,7 +262,7 @@ def test_a_ttl_too_large_to_represent_raises_rather_than_wrapping(huge):
 
 
 # --------------------------------------------------------------------------
-# proposal_ttl_from_config, describe_ttl
+# proposal_ttl_from_config
 # --------------------------------------------------------------------------
 
 def test_a_config_without_the_key_means_the_default():
@@ -268,48 +280,6 @@ def test_the_config_key_is_the_ttl(hours, other):
 def test_a_malformed_config_value_fails_loudly():
     with pytest.raises(ValueError, match='proposal_ttl_hours'):
         proposal_ttl_from_config({'proposal_ttl_hours': 'tomorrow'})
-
-
-def test_describe_says_disabled_or_the_hours():
-    assert describe_ttl(None) == 'disabled'
-    assert describe_ttl(DAY) == '24h'
-    assert describe_ttl(dt.timedelta(minutes=30)) == '0.5h'
-    assert describe_ttl(dt.timedelta(days=3, hours=1)) == '73h'
-
-
-@_PURE
-@given(hours=st.floats(min_value=0.01, max_value=1e5))
-def test_describe_round_trips_to_the_same_ttl_within_its_six_digits(hours):
-    text = describe_ttl(proposal_ttl(hours))
-    assert text.endswith('h') and text != 'disabled'
-    assert math.isclose(float(text[:-1]), hours, rel_tol=1e-5)
-
-
-# --------------------------------------------------------------------------
-# The contracts are these statements, live on every call
-# --------------------------------------------------------------------------
-
-def test_the_contracts_hold_on_generated_inputs():
-    """deal's own Hypothesis driver: generate arguments from the signatures,
-    call the functions, and let the contracts (postconditions and the declared
-    exception types) judge every call."""
-    unhurried = dict(deadline=None, database=None)
-    deal.cases(is_expired, settings=settings(max_examples=200, **unhurried))()
-    anything_a_config_can_hold = st.one_of(
-        st.none(), st.booleans(), st.integers(), st.floats(), st.text(max_size=8),
-        st.lists(st.integers(), max_size=2), st.dictionaries(st.text(max_size=2), st.integers(), max_size=1))
-    deal.cases(proposal_ttl, kwargs=dict(hours=anything_a_config_can_hold),
-               settings=settings(max_examples=300, **unhurried))()
-
-
-def test_the_contracts_are_enforced_at_runtime(monkeypatch):
-    """Not decoration: if the answer were wrong, the call would raise. Shown
-    by making the helper the rule depends on return a wrong reading."""
-    created, now = dt.datetime(2026, 11, 5, 12), dt.datetime(2026, 11, 9, 12)
-    assert is_expired(created, now, DAY) is True
-    monkeypatch.setattr(proposal_expiry, '_naive', lambda ts: created)        # every age reads as zero
-    with pytest.raises(deal.PostContractError, match='STRICTLY older'):
-        is_expired(created, now, DAY)
 
 
 # --------------------------------------------------------------------------
