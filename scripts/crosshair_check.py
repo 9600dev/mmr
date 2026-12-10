@@ -229,9 +229,16 @@ TARGETS = [
     # each postcondition against those wrong answers directly.
     ("trader.rebalance.sdk_gateway.price_from_snapshot", 10),
     "trader.trading.service_identity.normalise_mode",
-    # Ten postconditions over two symbolic mappings: 10 s each is enough to find
-    # every wrong variant tried (accounts or ports swapped, the paper flag
-    # constant, another default mode) and keeps the target near two minutes.
+    # Ten postconditions over two symbolic mappings, 10 s each (about two minutes
+    # for the target). That finds the gross wrong variants - both accounts or
+    # both ports swapped, the paper flag constant, another default mode. It is
+    # NOT the net for the account rule: at this budget it reports nothing for a
+    # rule that selects the LIVE account in paper mode when the paper account is
+    # missing, nor for one that lets a YAML ib_account beat IB_ACCOUNT (two
+    # independent measurements; the second rule also at 40 s per condition).
+    # Those are held by examples, and by properties that compare the function
+    # with the rule as it was written inline: tests/test_identity_precedence.py
+    # (sections 8b and 9) and tests/invariants/test_service_identity.py.
     ("trader.trading.service_identity.resolve_identity", 10),
 ]
 
