@@ -88,6 +88,8 @@ def test_a_live_stream_answers_at_once_exactly_when_ibkr_has_spoken_for_bid_ask_
     for a second request."""
     async def main():
         wire = Wire()
+        # a neighbour's stream, fully quoted and first in ib_async's registry: its Ticker is not this instrument's quote
+        wire.quote(wire.open_stream(MSFT), bid=410.10, ask=410.30, last=410.25, close=407.80, volume=5_400.0)
         stream = wire.open_stream(AAPL)
         wire.quote(stream, close=349.46, volume=59_854.0, **_fields(combination))
         live = wire.ib.ticker(AAPL)
@@ -100,7 +102,14 @@ def test_a_live_stream_answers_at_once_exactly_when_ibkr_has_spoken_for_bid_ask_
         return wire, live, ticker, wire.sent(mark), now() - started
 
     wire, live, ticker, sent, waited = run_virtual(main)
-    assert ticker is live, 'the quote of a streamed instrument is its stream\'s Ticker'
+    # The quote of a streamed instrument is what its stream holds: this instrument, these three sides, the
+    # previous close and volume beside them. (Whether it is the stream's own Ticker object or another one that
+    # says the same is not something a consumer can tell, and is not stated here.)
+    assert ticker.contract.conId == AAPL.conId and _reads_as(ticker, combination), (
+        f'the stream holds {combination}; the quote says {ticker.bid} / {ticker.ask} / {ticker.last} '
+        f'for conId {ticker.contract.conId}')
+    assert (ticker.close, ticker.volume) == (349.46, 59_854.0)
+    assert _reads_as(live, combination), 'asking for a quote changed what the stream holds'
     assert wire.stream_is_live(AAPL) and wire.cancels() == []
     if _spoken(combination):
         assert waited == 0.0 and sent == [], (
