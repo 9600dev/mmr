@@ -143,6 +143,12 @@ _ORACLE_EXCLUSIONS = {
     # price selection is extracted (trader/trading/quote_price.py, WP-30).
     'tests/invariants/test_no_quote_is_not_a_price.py',
     'tests/invariants/test_price_has_an_age.py',
+    # WP-24 (G98): what Trader._run_order_intent tells a caller when storage
+    # fails. Its subject is trading_runtime.py, which is outside the mutation
+    # scope, and it says it by placing some 330 orders through the whole kernel
+    # (about 15 s): every mutant of a kernel function on the order path would
+    # pay for a table that cannot tell it from the original.
+    'tests/invariants/test_placement_fault_table.py',
 }
 
 

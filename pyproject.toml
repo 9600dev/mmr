@@ -763,4 +763,11 @@ pytest_add_cli_args_test_selection = [
     # messages), and the example tests that predate it.
     "tests/invariants/test_ib_farms_machine.py",
     "tests/test_ib_farms.py",
+    # WP-24 (G76): an order history that cannot be read never approves an
+    # open. The property is over RiskGate.evaluate (in scope): a history read
+    # that swallowed its failure and answered "no history" switched the rate
+    # limit and the turnover cap off, and survived every test until this file.
+    # (No square brackets in these comments: the wiring test reads this list
+    # up to the first closing one.)
+    "tests/invariants/test_unreadable_order_history.py",
 ]
