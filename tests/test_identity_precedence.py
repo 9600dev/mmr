@@ -281,6 +281,14 @@ class TestWhichFileIsRead:
         stack.env(TRADER_CONFIG='')
         assert Container(named_by_argument).config_file == named_by_argument
 
+    def test_a_blank_trader_config_is_a_path_that_names_no_file_and_refuses(self, stack):
+        """Unlike the empty one: a variable holding only whitespace is not read as unset, so
+        the path handed to the Container is not quietly read instead."""
+        _, named_by_argument = self._two_files(stack)
+        stack.env(TRADER_CONFIG=' ')
+        with pytest.raises(ValueError, match='TRADER_CONFIG set incorrectly'):
+            Container(named_by_argument)
+
     def test_a_trader_config_that_names_no_file_refuses(self, stack):
         _, named_by_argument = self._two_files(stack)
         stack.env(TRADER_CONFIG=str(stack.tmp_path / 'missing.yaml'))
