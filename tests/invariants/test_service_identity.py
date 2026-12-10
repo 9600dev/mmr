@@ -28,6 +28,10 @@ WHAT IS STATED
        the real ``Trader`` and ``StrategyRuntime`` constructors with the real ``AutoExecutor``
        the real ``connect()`` builds.
 
+       Beside the lattice: an account that is NOT EMPTY but blank, or has whitespace around
+       it. It is the account exactly as written - for all such text in the pure function,
+       and through the real ``Container`` and ``Trader``, whose pin then refuses to start.
+
     3. Two properties that FAIL today, as xfail(strict), each naming its defect:
        BUG-86 - an executor built for paper implies the trader's account is a paper account;
        BUG-87 - an absent or null mode never selects the live account.
@@ -417,6 +421,115 @@ class TestEveryCellOfTheLattice:
                 resolve_identity(document, env)
         else:
             assert tuple(resolve_identity(document, env)) == expected
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# An account written badly: blank, or with whitespace around it
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The lattice and the property above present an account that is absent, EMPTY or a well-formed
+# id. Between "none given" and "an account" lie the ones a hand-edited .env or YAML produces:
+# nothing but whitespace (' ', a tab), or an id with whitespace around it (' U888 ', 'U999\n').
+#
+# TODAY'S RULE has no special case for them, and that is what is stated: the text is the
+# account, character for character, and ONLY the empty IB_ACCOUNT means "none given" (what
+# compose forwards when .env names no account). No gateway manages an account by such a name,
+# so the trader's pin refuses to start. Trimming the variable, trimming the file's account,
+# or reading a blank variable as "none given" - the MODE's account is then selected - each
+# turn that refusal into a service running on an account that is not the text anybody wrote.
+# Before these were added only CrossHair, a manual-stage gate, reported the three reliably.
+
+# Every character str.strip() removes, ASCII and not.
+BLANK = SPACE + '\x1c\x1d\x1e\x1f\x85\xa0' + ''.join(map(chr, (
+    0x1680, *range(0x2000, 0x200b), 0x2028, 0x2029, 0x202f, 0x205f, 0x3000)))
+WELL_FORMED = ['DU222', 'U888', 'F123', 'du1', 'DU111', 'DF7', 'U999', 'I5']
+_blank = st.text(alphabet=BLANK, min_size=1, max_size=3)
+# Nothing but whitespace, or an id with whitespace on at least one side.
+written_badly = st.one_of(
+    _blank,
+    st.builds(lambda before, account, after: before + account + after,
+              _blank, st.sampled_from(WELL_FORMED), st.text(alphabet=BLANK, max_size=2)),
+    st.builds(lambda account, after: account + after, st.sampled_from(WELL_FORMED), _blank))
+as_written = st.one_of(st.just(''), st.sampled_from(WELL_FORMED), written_badly)
+
+
+@pytest.fixture(scope='module')
+def scratch(tmp_path_factory):
+    return tmp_path_factory.mktemp('as_written')
+
+
+class TestAnAccountIsActedOnExactlyAsWritten:
+    @given(mode=st.sampled_from(['paper', 'live']), mode_named_by=st.sampled_from(['the file', 'TRADING_MODE']),
+           ib_account=st.one_of(st.none(), as_written), accounts=st.tuples(as_written, as_written))
+    @settings(max_examples=600, deadline=None)
+    def test_the_identity_names_the_account_as_written_whatever_whitespace_it_holds(
+            self, mode, mode_named_by, ib_account, accounts):
+        """For ALL accounts - blank and padded ones included - in the variable and in the
+        file: the rule written out at the top (a NON-EMPTY IB_ACCOUNT, else the file's
+        account for the mode), with nothing trimmed and no blank text read as "none given"."""
+        document = {'ib_paper_account': accounts[0], 'ib_live_account': accounts[1],
+                    'ib_paper_port': PAPER_PORT, 'ib_live_port': LIVE_PORT}
+        env = {}
+        if mode_named_by == 'the file':
+            document['trading_mode'] = mode
+        else:
+            env['TRADING_MODE'] = mode
+        if ib_account is not None:
+            env['IB_ACCOUNT'] = ib_account
+        expected = todays_identity(document.get('trading_mode'), env.get('TRADING_MODE'), ib_account, None, accounts)
+        assert expected is not REFUSED and tuple(resolve_identity(document, env)) == expected
+
+    @pytest.mark.parametrize('mode, in_the_file, ib_account, account', [
+        pytest.param('live', 'U999', ' ', ' ', id='IB_ACCOUNT is one space'),
+        pytest.param('paper', 'DU111', '\t', '\t', id='IB_ACCOUNT is a tab'),
+        pytest.param('paper', 'DU111', ' U888 ', ' U888 ', id='IB_ACCOUNT has a space on either side'),
+        pytest.param('paper', ' DU111 ', None, ' DU111 ', id='the paper account in the file has a space on either side'),
+        pytest.param('live', 'U999\n', None, 'U999\n', id='the live account in the file ends with a newline'),
+        pytest.param('live', 'U999\n', '', 'U999\n', id='the same beside the EMPTY IB_ACCOUNT compose forwards'),
+        # the accounts CrossHair answered the three wrong rules with
+        pytest.param('live', 'U999', '\x85', '\x85', id='IB_ACCOUNT is a next-line character'),
+        pytest.param('paper', 'DU111', chr(0x3000), chr(0x3000), id='IB_ACCOUNT is an ideographic space'),
+        pytest.param('live', '\x00\x1c', None, '\x00\x1c', id='the live account in the file ends with a file separator'),
+    ])
+    def test_each_of_these_is_the_account_character_for_character(self, mode, in_the_file, ib_account, account):
+        """Pinned by name: blank and padded accounts of the kind the three wrong rules were
+        answered with."""
+        document = {'trading_mode': mode, f'ib_{mode}_account': in_the_file}
+        env = {} if ib_account is None else {'IB_ACCOUNT': ib_account}
+        assert resolve_identity(document, env).account == account
+
+    @given(mode=st.sampled_from(['paper', 'live']), written=written_badly,
+           written_in=st.sampled_from(['IB_ACCOUNT', "the file's account for the mode", 'the variable of that key']))
+    @settings(max_examples=150, deadline=None)
+    def test_a_trader_never_starts_on_an_account_other_than_the_text_that_was_written(
+            self, scratch, mode, written, written_in):
+        """Through the real Container and the real Trader, for ALL accounts written badly:
+        the text reaches the trader as it was written, and the real pin refuses a gateway
+        that manages every account it could have been meant for - the id inside the
+        whitespace and both of the file's own. Nothing is repaired on the way."""
+        document = yaml.safe_load(BASE_YAML)
+        document.update(trading_mode=mode, duckdb_path=str(scratch / 'mmr.duckdb'),
+                        history_duckdb_path=str(scratch / 'history.duckdb'))
+        key, env = f'ib_{mode}_account', {}
+        if written_in == 'IB_ACCOUNT':
+            env['IB_ACCOUNT'] = written
+        elif written_in == 'the variable of that key':
+            env[key.upper()] = written
+        else:
+            document[key] = written
+        path = scratch / 'trader.yaml'
+        path.write_text(yaml.safe_dump(document))
+        with pytest.MonkeyPatch.context() as patch:
+            for name in _configuration_environment():
+                patch.delenv(name, raising=False)
+            for name, value in env.items():
+                patch.setenv(name, value)
+            container = Container(str(path))
+            trader = container.resolve(Trader, simulation=False)
+        assert container.config()['ib_account'] == container.typed_config().ib.account == written
+        assert trader.ib_account == written
+        meant_for = sorted({written.strip(), PAPER_ACCOUNT, LIVE_ACCOUNT} - {''})
+        with pytest.raises(AccountNotPinnedError):
+            trader._assert_account_pinned(meant_for)
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
