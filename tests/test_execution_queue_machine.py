@@ -267,6 +267,34 @@ def test_work_arriving_behind_a_queued_exit_of_its_instrument_is_refused_and_tol
     assert [q.get(), q.get()] == [flatten, elsewhere] and q.qsize() == 0
 
 
+def test_an_exit_is_served_before_an_operator_act_that_was_asked_for_first():
+    """Exits first, then operator acts: an operator's adoption or resolution waiting on the
+    worker must not hold a strategy's exit back (it may itself be waiting on the broker)."""
+    q = ExecutionWorkQueue()
+    act = OperatorWork(lambda: None, 'legacy adoption')
+    flatten = _work(KEYS[0], Action.SELL, 'flatten')
+    assert q.admit(act) is None and q.admit(flatten) is None
+    assert [q.get(), q.get()] == [flatten, act]
+
+
+def test_nothing_is_admitted_beyond_a_capacity_and_the_caller_is_told_which_one():
+    """Each of the three bounded kinds refuses at its own capacity, with its own reason, and
+    counts the refusal; what was admitted before stays queued. (The machine above runs at
+    tight capacities too; these are the same rules where a reader can see them.)"""
+    q = ExecutionWorkQueue(opening_capacity=2, exit_capacity=1, operator_capacity=1)
+    entry, bar = _work(KEYS[0], Action.BUY, 'entry'), _work(KEYS[1], None, 'bar')
+    assert q.admit(entry) is None and q.admit(bar) is None
+    assert q.admit(_work(KEYS[2], Action.BUY, 'one too many')) == 'opening queue full (2 items)'
+    act = OperatorWork(lambda: None)
+    assert q.admit(act) is None
+    assert q.admit(OperatorWork(lambda: None)) == 'operator queue full (1 items)'
+    flatten = _work(KEYS[2], Action.SELL, 'flatten')
+    assert q.admit(flatten) is None
+    assert q.admit(_work(KEYS[1], Action.SELL, 'a second exit')) == 'exit queue full (1 items)'
+    assert q.metrics()['rejected_queue_items'] == 3 and q.metrics()['coalesced_queue_items'] == 0
+    assert [q.get(), q.get(), q.get(), q.get()] == [flatten, act, entry, bar] and q.qsize() == 0
+
+
 def test_work_that_names_no_owner_is_ordinary_work_and_no_exit_supersedes_it():
     """Anything that is not an exit, an operator act, management or the stop sentinel is
     queued as opening work, whatever it is; an exit arriving later leaves it alone."""
@@ -298,6 +326,15 @@ def test_the_stop_sentinel_waits_for_everything_admitted_before_and_after_it():
     assert q.get() is late and q.get() is bar
     assert isinstance(q.get(), ManagementWork)
     assert q.get() is None and q.get() is None      # and it stays stopped
+
+
+def test_the_stop_sentinel_waits_for_an_exit_that_is_the_only_thing_queued():
+    """The case the test above does not have: nothing but an exit is waiting when the worker
+    is told to stop. An admitted exit is served before the worker is let go."""
+    q = ExecutionWorkQueue()
+    flatten = _work(KEYS[0], Action.SELL, 'flatten')
+    assert q.put(flatten) and q.put(None)
+    assert q.get() is flatten and q.get() is None
 
 
 def test_a_bar_is_served_before_a_management_pass_requested_at_the_same_clock_reading():
