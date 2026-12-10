@@ -132,6 +132,32 @@ def test_reserving_an_order_spends_a_retryable_intent_at_once(journal):
         assert journal.claim('one-request', 'payload', 'DU_FAKE') is False, status
 
 
+def test_an_attempt_that_ended_without_an_error_has_none_recorded(journal):
+    """The stored error is what a replay of a refused request hands back. An
+    attempt recorded as ended with no error stated must not acquire one."""
+    journal.claim('one-request', 'payload', 'DU_FAKE')
+    journal.finish('one-request', 'SUBMITTED')
+
+    assert _record(journal, 'one-request') == ('SUBMITTED', [], '')
+    assert journal.get('one-request')['outcome'] is None
+
+
+class _CountingReads:
+    """A SQLite connection that notes how many parameters each SELECT it is
+    asked to run carries."""
+
+    def __init__(self, connection):
+        self._connection, self.reads = connection, []
+
+    def execute(self, sql, parameters=()):
+        if sql.lstrip().upper().startswith('SELECT'):
+            self.reads.append(len(parameters))
+        return self._connection.execute(sql, parameters)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
 def test_claims_are_read_back_in_bulk_exactly_as_they_were_made(tmp_path):
     """``get_many`` answers "which of these broker order references are
     intents of mine, whose, and since when" for a whole open-order listing at
@@ -146,8 +172,17 @@ def test_claims_are_read_back_in_bulk_exactly_as_they_were_made(tmp_path):
         asked = ['first'] + strangers[:499] + ['middle'] + strangers[499:] + ['last', 'first']
         assert len(asked) == 1202 and asked[500] == 'middle'
 
-        found = journal.get_many(asked)
+        connection = journal.journal._connection
+        counting = journal.journal._connection = _CountingReads(connection)
+        try:
+            found = journal.get_many(asked)
+        finally:
+            journal.journal._connection = connection
 
+        # A listing is read in a few statements, each small enough for any
+        # SQLite build (999 parameters was the limit for years): not one
+        # statement per reference, and not one statement for all of them.
+        assert len(counting.reads) == 3 and max(counting.reads) <= 999
         assert sorted(found) == ['first', 'last', 'middle']
         assert found['middle'] == dict(intent_id='middle', account='DU_OTHER',
                                        created_at=journal.get('middle')['created_at'],

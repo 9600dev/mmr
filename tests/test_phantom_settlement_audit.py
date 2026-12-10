@@ -20,8 +20,10 @@ The last part pins the journals' half of the bargain: a retirement without
 broker evidence needs a reason, and in the durable journal the settled bit and
 its audit row are one write (a real SQLite failure is injected between them).
 """
+import datetime as dt
 import sqlite3
 import time
+from decimal import Decimal
 
 import pytest
 from ib_async import Order, OrderStatus, Trade
@@ -437,6 +439,38 @@ def test_a_retirement_with_a_reason_carries_it(journal, clock):
         later = journal.record_settlement('the-intent', CLIENT_ID, 18, account='DU_FAKE', actor='operator',
                                           reason='likewise')
         assert later['evidence'] == {} and journal.settlements() == [record, later]
+
+
+def test_a_plain_listing_leaves_out_what_has_been_retired(journal):
+    """``list_reservations(account)`` with nothing else said is the capacity
+    view; a retired reservation is listed only when it is asked for."""
+    journal.settle_reservations([('the-intent', CLIENT_ID, 17)])
+
+    assert [row['order_id'] for row in journal.list_reservations('DU_FAKE')] == [18]
+    assert sorted(row['order_id'] for row in journal.list_reservations('DU_FAKE', True)) == [17, 18]
+
+
+def test_evidence_json_has_no_form_for_is_recorded_as_text_and_the_retirement_stands(tmp_path, clock):
+    """A retirement is not lost over the shape of its evidence: a value JSON
+    cannot represent (an instant; a Decimal, which is how ib_async 3 reports a
+    quantity) is stored as its text. The stored form is canonical, keys in
+    order, so the same evidence reads the same however it was assembled."""
+    journal = ServerOrderJournal(str(tmp_path / 'evidence.duckdb'))
+    try:
+        journal.claim('the-intent', 'payload', 'DU_FAKE')
+        journal.reserve_order('the-intent', 17, CLIENT_ID, **SCOPE)
+        seen = dt.datetime(2026, 12, 9, 15, 0, tzinfo=dt.timezone.utc)
+
+        journal.record_settlement('the-intent', CLIENT_ID, 17, account='DU_FAKE', actor='operator',
+                                  reason='never reached the broker',
+                                  evidence={'seen': seen, 'rule': 'operator', 'quantity': Decimal('40')})
+
+        assert _books(journal) == {17: 1}
+        [stored] = journal.settlements()
+        assert stored['evidence'] == {'quantity': '40', 'rule': 'operator', 'seen': '2026-12-09 15:00:00+00:00'}
+        assert list(stored['evidence']) == ['quantity', 'rule', 'seen']
+    finally:
+        journal.journal.close()
 
 
 def test_the_settled_bit_and_its_audit_row_are_one_write(tmp_path, clock):
