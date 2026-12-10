@@ -105,6 +105,17 @@ _ANY_OBSERVATION = st.builds(
 _ANY_BOOK = st.lists(_ANY_OBSERVATION, max_size=6).map(tuple)
 _READABLE_BOOK = st.lists(st.one_of(_readable_opening(), _readable_reduction(), _IRRELEVANT), max_size=7).map(tuple)
 
+# A reducing order that WAS submitted and whose ownership is not established -
+# anything else about it may be anything at all - and the books it stands in.
+# Up to five observations on either side: every book of _ANY_BOOK that holds
+# such an order is one of these.
+_AN_UNPROVEN_REDUCTION = st.builds(
+    IntentObservation, opening=st.just(False), unsubmitted_close=st.just(False), ownership_proven=st.just(False),
+    current_holding=st.booleans(), terminal=st.booleans(), unsent_waiting_close=st.booleans(),
+    fills=st.lists(_ANY_NUMBER, max_size=3).map(tuple), ambiguous=st.booleans(),
+    checkpoint=st.floats(min_value=0.0, max_value=1e6), covered=st.booleans(), entry=st.one_of(st.none(), _ENTRY))
+_ANY_SHORT_BOOK = st.lists(_ANY_OBSERVATION, max_size=5).map(tuple)
+
 
 def _unseen(observation):
     return max(0.0, sum(observation.fills) - observation.checkpoint)
@@ -191,10 +202,18 @@ class TestWhatIsOwnedIsNeverOverstated:
             assert sizing.quantity == 0.0 and quantity == 0.0
 
     @_SETTINGS
-    @given(owned=_SHARES, book=_ANY_BOOK, scoped=st.booleans(), expected=st.one_of(st.none(), _ENTRY))
-    def test_nothing_is_sized_while_a_reducing_orders_ownership_is_unproven(self, owned, book, scoped, expected):
-        unproven = any(not o.opening and not o.unsubmitted_close and not o.ownership_proven for o in book)
-        assume(unproven)
+    @given(owned=_SHARES, before=_ANY_SHORT_BOOK, unproven=_AN_UNPROVEN_REDUCTION, after=_ANY_SHORT_BOOK,
+           scoped=st.booleans(), expected=st.one_of(st.none(), _ENTRY))
+    def test_nothing_is_sized_while_a_reducing_orders_ownership_is_unproven(
+            self, owned, before, unproven, after, scoped, expected):
+        """...wherever the order sits in the book and whatever stands around it.
+
+        The unproven order is BUILT into the book. Drawing any book and keeping
+        the ones that happen to hold one (``assume``) threw away seven draws in
+        ten and nearly every short one, so Hypothesis' own health check failed
+        the property about one run in thirty with no fault in the code."""
+        book = before + (unproven,) + after
+        assert any(not o.opening and not o.unsubmitted_close and not o.ownership_proven for o in book)
         try:
             sizing = emergency_inventory(owned, book, scoped, expected)
         except (TypeError, ValueError, OverflowError):
