@@ -26,8 +26,10 @@ restarted - never two closes, never the manual shares, and exactly one point
 at which the exit is left to an operator (pinned as today's behaviour).
 
 Two defects are pinned as strict xfails (tests/invariants/README.md, policy 2):
-BUG-16 (an external retirement cancels only the tracked stop: four routes, one
-of them found while building the lifecycle machine) and BUG-54 (a disaster stop
+BUG-16 (an external retirement cancels only the tracked stop: three routes to an
+order left working with no holding behind it, and two consequences - the next
+entry adopts it, another strategy's entry is sold by it; one route and one
+consequence were found by the lifecycle machine) and BUG-54 (a disaster stop
 that cannot be priced is silently absent).
 """
 import collections
@@ -35,8 +37,10 @@ import logging
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness, ProcessDies
+from trader.strategy import auto_executor as auto_executor_module
 
 OWNER = 'orb_alpha'
 OTHER = 'vwap_bravo'
@@ -266,6 +270,31 @@ def test_no_close_order_outlives_an_external_retirement(
     assert _own_sells(harness) == [], (
         f"order {close_order_resting_when_the_position_is_sold_elsewhere['orderId']} is a SELL 140 MKT in the "
         f"strategy's name with no position behind it")
+
+
+@pytest.fixture
+def another_strategy_enters_beside_an_orphan_close(
+        harness, close_order_resting_when_the_position_is_sold_elsewhere):
+    """BUG-16, the consequence of route (c), found by the lifecycle machine at its long budget
+    (2026-12-10): the other strategy buys the instrument, and then the market opens and
+    everything still working in the retired holding's name executes."""
+    broker = harness.broker
+    harness.clock.advance(60)
+    bought = _open_owned(harness, 40, strategy=OTHER)
+    assert broker.position(ALPHA.conid) == 40 and broker.owned_by(OTHER, ALPHA.conid) == 40
+    for order in _own_sells(harness):
+        broker.fill(order['orderId'])
+    return bought
+
+
+@pytest.mark.xfail(strict=True, reason="BUG-16: the retired holding's resting close order executes later and sells "
+                                       "the shares ANOTHER strategy has bought since")
+def test_another_strategys_entry_is_never_sold_by_an_order_left_from_a_retired_holding(
+        harness, another_strategy_enters_beside_an_orphan_close):
+    broker = harness.broker
+    assert broker.position(ALPHA.conid) == 40, (
+        f'{OTHER} bought 40 and nobody asked to sell them; the account now holds '
+        f'{broker.position(ALPHA.conid):g}, sold by an order in the name of {OWNER}')
 
 
 @pytest.fixture
@@ -593,24 +622,45 @@ def test_closing_one_holding_leaves_the_other_strategy_and_the_other_instrument_
 # BUG-54: a disaster stop that cannot be priced.
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def protection_seen_by_an_operator(request, caplog):
-    """A priced holding under a given stop percentage, after three management passes:
-    its working stops, and every WARNING-or-louder line that mentions protection."""
-    pct, price = request.param
-    with caplog.at_level(logging.INFO), ExecutorHarness(protective_pct=pct, quiet=False) as harness:
-        harness.broker.instruments[ALPHA.conid] = ALPHA._replace(price=price)
-        held = _open_owned(harness)
-        for _ in range(3):
-            harness.manage()
-        stops = harness.broker.working_stops(OWNER, ALPHA.conid)
-        assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and harness.broker.position(ALPHA.conid) == 140
+class _Heard(logging.Handler):
+    """Every record the executor's own logger emits, kept as (level, message)."""
+
+    def __init__(self):
+        super().__init__(level=logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append((record.levelno, record.getMessage()))
+
+
+def _protection_seen(pct, price):
+    """A priced holding under a given stop percentage, after three management passes: its
+    working stops, and every WARNING-or-louder line of the executor that mentions protection."""
+    heard = _Heard()
+    executor_log = auto_executor_module.logging
+    executor_log.addHandler(heard)
+    try:
+        with ExecutorHarness(protective_pct=pct, quiet=False) as harness:
+            harness.broker.instruments[ALPHA.conid] = ALPHA._replace(price=price)
+            held = _open_owned(harness)
+            for _ in range(3):
+                harness.manage()
+            stops = harness.broker.working_stops(OWNER, ALPHA.conid)
+            assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+            assert harness.broker.position(ALPHA.conid) == 140
+    finally:
+        executor_log.removeHandler(heard)
     # The holding is real and its cost is known: nothing about it is "pending".
     assert held['cost_evaluable'] and held['avg_cost'] == price
-    warnings = [record.getMessage() for record in caplog.records
-                if record.levelno >= logging.WARNING
-                and any(word in record.getMessage().lower() for word in ('protect', 'stop'))]
+    assert any('OPENED' in message for _level, message in heard.records), 'premise: the executor is being heard'
+    warnings = [message for level, message in heard.records
+                if level >= logging.WARNING and any(word in message.lower() for word in ('protect', 'stop'))]
     return SimpleNamespace(price=price, stops=stops, warnings=warnings)
+
+
+@pytest.fixture
+def protection_seen_by_an_operator(request):
+    return _protection_seen(*request.param)
 
 
 @pytest.mark.parametrize('protection_seen_by_an_operator', [('8', 100.0), ('99', 100.0), ('8', 0.02)],
@@ -631,3 +681,17 @@ def test_a_holding_without_a_stop_says_why(protection_seen_by_an_operator):
     """For a holding with a readable quantity and cost: a stop, or a WARNING naming why none can be."""
     seen = protection_seen_by_an_operator
     assert seen.stops or seen.warnings, 'no disaster stop and not a word about it at WARNING or above'
+
+
+@pytest.mark.xfail(strict=True, reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
+                                       'executor places nothing and logs nothing')
+@settings(max_examples=20, derandomize=True, deadline=None, database=None,
+          suppress_health_check=[HealthCheck.too_slow])
+@given(pct=st.one_of(st.integers(1, 99), st.integers(100, 250)).map(str),
+       price=st.sampled_from([0.0101, 0.02, 1.37, 37.25, 100.0, 4810.5]))
+def test_for_any_stop_percentage_and_entry_price_a_holding_has_a_stop_or_says_why(pct, price):
+    """The same statement over every configured percentage and a spread of entry prices."""
+    seen = _protection_seen(pct, price)
+    assert seen.stops or seen.warnings, f'pct={pct} entry={price}: no disaster stop and not a word about it'
+    for stop in seen.stops:
+        assert 0 < stop['auxPrice'] < price and stop['totalQuantity'] == 140
