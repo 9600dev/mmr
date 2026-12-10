@@ -221,6 +221,13 @@ TARGETS = [
     # the wrong result it names, the refusal clause in both directions, and the
     # contracted function against its own body over 8,232 scopes).
     ("trader.data.server_order_journal._reservation_metadata", 10),
+    # WP-16. Capped, and weaker than it looks: the argument is a mapping of
+    # arbitrary values, and within any budget tried (up to 60 s a condition)
+    # CrossHair explores snapshots of one key - it finds a missing close
+    # fallback in seconds and does not find the close returned in place of a
+    # last trade, which needs two keys. tests/test_rebalance_contracts.py runs
+    # each postcondition against those wrong answers directly.
+    ("trader.rebalance.sdk_gateway.price_from_snapshot", 10),
 ]
 
 

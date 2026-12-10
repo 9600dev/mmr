@@ -352,6 +352,15 @@ only_mutate = [
     # here sends an order twice, or lets a second close go out beside one that
     # may still be working.
     "trader/data/server_order_journal.py",
+    # The rebalancer's adapter and command line (WP-16, 2026-12-11). sdk_gateway:
+    # the price every sleeve order is sized at (last, else the midpoint of an
+    # uncrossed quote, else the close), the IB book the holdings are clamped to
+    # and the broker evidence the journal is filled from. It sat outside this
+    # scope and every hand mutant tried in it survived, "previous close first"
+    # included. __main__: which targets file is planned from, as of which day,
+    # against which gateway, and the journal check that runs before sizing.
+    "trader/rebalance/sdk_gateway.py",
+    "trader/rebalance/__main__.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -709,4 +718,22 @@ pytest_add_cli_args_test_selection = [
     "tests/test_intent_replay_rules.py",
     "tests/test_phantom_settlement_audit.py",
     "tests/test_order_id_floor_property.py",
+    # WP-16 (2026-12-11): the tests that constrain the rebalancer's adapter and
+    # command line, now in scope above, and the additions to the sleeve spec.
+    # test_rebalance_cli.py is IN from here on - the 2026-09-29 note above
+    # lists it as left out; it and test_rebalance_gateway.py run in the
+    # mutants/ sandbox (measured). Still out: _offline / _integration /
+    # _static as before, test_rebalance_allowlist.py (reads the package's own
+    # source, which the sandbox rewrites, and scripts/, which it does not
+    # copy), test_rebalance_machine.py (a state machine that every covered
+    # mutant would re-run) and test_sleeve_upkeep_capital.py (loads
+    # scripts/sleeve_upkeep.py).
+    "tests/test_rebalance_gateway.py",
+    "tests/test_rebalance_cli.py",
+    "tests/test_rebalance_price_source.py",
+    "tests/test_rebalance_command_line.py",
+    "tests/test_rebalance_holdings_clamp.py",
+    "tests/test_rebalance_contracts.py",
+    "tests/invariants/test_rebalance_unreadable_book.py",
+    "tests/invariants/test_rebalance_journal_current.py",
 ]
