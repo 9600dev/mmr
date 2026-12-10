@@ -23,10 +23,14 @@ Its claims:
     second stock in a third, an option x100; long and short), closes, clock
     advances, midnights and restarts:
       - an open is admitted exactly when the day's admitted notional plus its
-        own stays within the owner's cap and the account's cap;
+        own stays within the owner's cap and the account's cap — and at the
+        edge: the largest order that still fits is admitted, one share more is
+        not;
       - so the notional admitted within one day never exceeds either cap;
       - nothing opened on an earlier day counts;
-      - a close is never refused and consumes nothing;
+      - a close is never refused and consumes nothing: what the gate reads as
+        the day's total, and as each owner's share, is exactly what was
+        admitted;
       - once an admitted open could not be valued, no further open that day.
 
 The account is CAD. No order is worth its own face value in base currency.
@@ -47,7 +51,7 @@ from unittest import mock
 
 import pytest
 from hypothesis import settings, strategies as st
-from hypothesis.stateful import RuleBasedStateMachine, invariant, rule
+from hypothesis.stateful import RuleBasedStateMachine, invariant, precondition, rule
 from ib_async import Stock
 
 from gate_harness import (PATHS, GateClock, audit, audit_call, bhp, gate_trader, kite, place, placed,
@@ -135,6 +139,7 @@ class TurnoverCapOverDays(RuleBasedStateMachine):
         self.admitted_orders = 0
         self.unvalued = 0
         self.busiest_day = 0.0
+        self.days_taken_to_the_edge = 0
 
     def teardown(self):
         shut_down(self.trader)
@@ -191,6 +196,48 @@ class TurnoverCapOverDays(RuleBasedStateMachine):
             self.admitted[owner] += value
             self.admitted_orders += 1
 
+    @precondition(lambda self: not self.unvalued)
+    @rule(path=st.sampled_from(PATHS), owner=st.sampled_from(OWNERS))
+    def open_all_that_is_left_and_then_one_share_more(self, path, owner):
+        """Takes the day to the edge: as many shares as still fit under this
+        owner's cap AND the account's (whichever is nearer), then one share
+        more. The first is admitted, the second is not — whatever the other
+        owner did, whatever the clock did since, whichever path each took.
+
+        This is where a cap that forgets the order being judged, an account
+        cap that counts one owner only, or a day that is really "the last
+        hour" shows: the rules above reach a cap by chance, this one stands on
+        it."""
+        self._today()
+        per_share = self.books.base(10.02, 'USD')             # BUY AUDIT at the ask, in CAD
+        left = min(OWNER_CAP - self.admitted[owner], ACCOUNT_CAP - sum(self.admitted.values()))
+        shares = int(left // per_share)
+        if shares >= 1:
+            value = shares * per_share
+            fits = self._fits(owner, value)
+            result = self._send(path, audit(), 'BUY', shares, 10.02, owner)
+            if fits is not None:
+                assert fits and result.is_success(), (
+                    f'{shares} shares worth {value:,.2f} fit under both caps with {self.admitted} admitted '
+                    f'today and were refused ({result.error!r})')
+            if result.is_success():
+                self.admitted[owner] += value
+                self.admitted_orders += 1
+        fits = self._fits(owner, per_share)
+        one_more = self._send(path, audit(), 'BUY', 1, 10.02, owner)
+        if fits is not None:
+            assert not fits and not one_more.is_success(), (
+                f'one more share ({per_share:,.2f}) was admitted over a cap with {self.admitted} admitted today')
+            assert 'turnover cap' in one_more.error
+        if one_more.is_success():
+            self.admitted[owner] += per_share
+            self.admitted_orders += 1
+        self.days_taken_to_the_edge += 1
+
+    # One unvalued open per day, and only on a day that has done some business:
+    # every open after it is refused until midnight, so a machine that poisons
+    # its days early spends its opens proving that one sentence again.
+    @precondition(lambda self: not self.unvalued and self.admitted_orders >= 1)
     @rule(path=st.sampled_from(PATHS), owner=st.sampled_from(OWNERS), lots=st.integers(1, 3))
     def open_something_the_audit_trail_cannot_value(self, path, owner, lots):
         """A market order in an instrument with a quote on request and nothing
@@ -255,9 +302,70 @@ class TurnoverCapOverDays(RuleBasedStateMachine):
         assert {row.metadata.get('notional_currency') for row in rows} <= {'BASE'}
         self.busiest_day = max(self.busiest_day, total)
 
+    @invariant()
+    def the_gate_reads_the_day_as_exactly_what_was_admitted(self):
+        """The invariant above reads the audit trail. This one asks the GATE
+        what it makes of it — the total and each owner's share it will judge
+        the next open against — and that must be the ledger: every admitted
+        open, nothing from a close, nothing from yesterday, and as many
+        unvalued submissions as were admitted. A close that consumed budget
+        would show here at once, long before it added up to a refusal (a close
+        in this machine is worth 400 to 1,000 CAD against caps of 12,000 and
+        20,000)."""
+        self._today()
+        spent, by_owner, unvaluable, legacy = self.trader.risk_gate._daily_open_notional()
+        assert _near(spent, sum(self.admitted.values())), (spent, self.admitted)
+        for owner in OWNERS:
+            assert _near(by_owner.get(owner, 0.0), self.admitted[owner]), (owner, by_owner, self.admitted)
+        assert set(by_owner) <= set(OWNERS)
+        assert (unvaluable, legacy) == (self.unvalued, 0)
 
-TurnoverCapOverDays.TestCase.settings = settings(max_examples=20, stateful_step_count=14, deadline=None)
+
+# Fewer, longer runs: a cap binds after several opens, a midnight and a restart
+# only mean something after that, and each of the eight rules has to come up.
+TurnoverCapOverDays.TestCase.settings = settings(max_examples=15, stateful_step_count=20, deadline=None)
 TestTurnoverCapOverDays = TurnoverCapOverDays.TestCase
+
+
+def test_the_machine_can_stand_on_each_cap_and_on_the_day_boundary():
+    """The machine's rules, scripted once: its claims are only worth something
+    if the edge of each cap is a place it actually reaches."""
+    per_share = 10.02 * 1.42
+    machine = TurnoverCapOverDays()
+
+    def invariants():
+        machine.the_audit_trail_holds_exactly_what_was_admitted_today_and_it_is_within_the_caps()
+        machine.the_gate_reads_the_day_as_exactly_what_was_admitted()
+
+    try:
+        # one owner alone: its own cap is the nearer one, and it ends within a share of it
+        machine.open_all_that_is_left_and_then_one_share_more('expressive', 'orb_googl')
+        assert OWNER_CAP - per_share < machine.admitted['orb_googl'] <= OWNER_CAP
+        invariants()
+        # a close in between is admitted and changes nothing the gate reads
+        machine.close('direct', 'orb_googl', 25)
+        invariants()
+        # the other owner is stopped by what is left of the ACCOUNT's cap, well inside its own
+        machine.open_all_that_is_left_and_then_one_share_more('direct', 'momentum')
+        assert ACCOUNT_CAP - per_share < sum(machine.admitted.values()) <= ACCOUNT_CAP
+        assert machine.admitted['momentum'] < OWNER_CAP - per_share
+        invariants()
+        # hours later, and after a restart, the day is still full for both
+        machine.time_passes(300)
+        machine.the_service_restarts()
+        for owner in OWNERS:
+            machine.open_all_that_is_left_and_then_one_share_more('expressive', owner)
+        assert ACCOUNT_CAP - per_share < sum(machine.admitted.values()) <= ACCOUNT_CAP
+        invariants()
+        # at midnight it is empty again
+        machine.midnight_passes(0)
+        machine.open_all_that_is_left_and_then_one_share_more('direct', 'momentum')
+        assert OWNER_CAP - per_share < machine.admitted['momentum'] <= OWNER_CAP
+        assert machine.admitted['orb_googl'] == 0.0
+        invariants()
+        assert machine.days_taken_to_the_edge == 5
+    finally:
+        machine.teardown()
 
 
 # ---------------------------------------------------------------------------
@@ -364,13 +472,15 @@ async def test_an_open_the_audit_trail_could_not_value_stops_every_later_open_th
 @pytest.mark.xfail(strict=True, reason=(
     'BUG-25: the ORDER_SUBMITTED record is valued from the order\'s own limit first, so a '
     'short-opening SELL limit below the market is charged at its limit (568 CAD) although it '
-    'trades at the bid (5,667 CAD) — the day\'s total under-counts and the cap admits several'))
+    'trades at the bid (5,668.64 CAD) — the day\'s total under-counts and the cap admits several. '
+    'On the direct path this also needs BUG-01 fixed: there the GATE values the order at its 1.00 '
+    'limit too, so with the record alone corrected the first two are still admitted'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 async def test_what_the_day_is_charged_for_an_open_is_never_less_than_what_it_can_trade_at(
         tmp_path, clock, path):
     """SELL 400 AUDIT with a limit of 1.00 while the bid is 9.98 is a short of
-    400 x 9.98 USD = 5,667.44 CAD the moment it is sent. Under a 7,000 CAD cap
+    400 x 9.98 USD = 5,668.64 CAD the moment it is sent. Under a 7,000 CAD cap
     one such order fits and a second does not — whatever limit was typed."""
     limits = RiskLimits(max_position_size_pct=1.0, max_signals_per_hour=10 ** 6,
                         max_daily_open_notional=7_000.0)

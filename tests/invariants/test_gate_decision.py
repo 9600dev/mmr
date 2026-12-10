@@ -51,7 +51,9 @@ from gate_harness import GateClock, gate_trader, shut_down, use_real_account_rea
 from trader.data.event_store import EventType, TradingEvent
 from trader.objects import Action
 from trader.trading.gate_decision import (GateInputs, GateLimits, TurnoverHistory,
-                                          approval_is_justified, coerce_limit, gate_decision)
+                                          approval_is_justified, coerce_limit, concentration_check,
+                                          daily_loss_check, gate_decision, open_orders_check,
+                                          order_rate_check, turnover_check)
 from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.strategy import Signal
 
@@ -68,6 +70,25 @@ _ODD = [SENTINEL, -SENTINEL, -1.0, -50_000.0, 0.0, -0.0, 5e-324]
 # ---------------------------------------------------------------------------
 # Generators
 # ---------------------------------------------------------------------------
+#
+# Two kinds of example, mixed in every property below.
+#
+#   ANYTHING    Every field of the limits and of the inputs drawn on its own
+#               from a wide pool. This is the whole domain, and it is where a
+#               refusal that should not be there shows up. It is close to
+#               useless for the opposite defect — an approval that should not
+#               be there. An order count of 0..40 against a cap of 0..30 is
+#               refused two times in three, so of 3,000 such examples about
+#               twenty are approvals, and in fewer than five is one guard or
+#               one cap the only thing between the inputs and an approval.
+#   ON A LIMIT  Limits with room in them and inputs every limit lets through —
+#               and then ONE fact put exactly on its limit, one step past it,
+#               or replaced by something that was not read or is not a number.
+#               The verdict of such an example turns on one check alone, which
+#               is the example a missing guard or an off-by-one cap needs.
+#
+# The limits of an example are drawn once and SHARED (``_limits``), so that the
+# inputs of the same example can be placed on them.
 
 def _money(*, bad=True):
     plain = st.one_of(
@@ -80,7 +101,7 @@ def _money(*, bad=True):
     return st.one_of(plain, st.sampled_from(_NOT_A_NUMBER + _ODD))
 
 
-_limits = st.builds(
+_any_limits = st.builds(
     RiskLimits,
     max_position_size_pct=st.one_of(st.sampled_from([0.0, 0.1, 0.25, 1.0]),
                                     st.floats(min_value=0.0, max_value=1.0)),
@@ -91,6 +112,25 @@ _limits = st.builds(
     max_daily_open_notional=st.sampled_from([0.0, 0.0, 0.01, 5_000.0, 5_000, 250_000.0]),
     max_daily_open_notional_per_strategy=st.sampled_from([0.0, 0.0, 1_500.0, 60_000.0]),
 )
+
+# Limits an order can get through: no cap of zero, a turnover cap on more often than off.
+_roomy_limits = st.builds(
+    RiskLimits,
+    max_position_size_pct=st.sampled_from([0.1, 0.25, 1.0]),
+    max_daily_loss=st.sampled_from([0.0, 500.0, 1_000.0]),
+    max_open_orders=st.sampled_from([1, 3, 15, 30]),
+    max_signals_per_hour=st.sampled_from([1, 2, 20, 30]),
+    max_daily_open_notional=st.sampled_from([0.0, 5_000.0, 5_000, 250_000.0]),
+    max_daily_open_notional_per_strategy=st.sampled_from([0.0, 1_500.0, 60_000.0]),
+)
+
+
+@st.composite
+def _limits_of_an_example(draw):
+    return draw(_any_limits) if draw(st.integers(0, 3)) == 0 else draw(_roomy_limits)
+
+
+_limits = st.shared(_limits_of_an_example(), key='the limits of this example')
 
 _turnover = st.builds(
     TurnoverHistory,
@@ -103,7 +143,7 @@ _turnover = st.builds(
 )
 
 
-def _inputs(*, bad=True, money=None):
+def _any_inputs(*, bad=True, money=None):
     money = money or _money(bad=bad)
     readable = st.booleans() if bad else st.just(True)
     return st.builds(
@@ -118,6 +158,118 @@ def _inputs(*, bad=True, money=None):
                             if bad else st.integers(min_value=0, max_value=40)),
         turnover=st.one_of(st.none(), _turnover) if bad else _turnover,
     )
+
+
+_STEP = 0.01                # one step past a limit on money: a cent
+
+
+def _a_count_within(draw, cap):
+    """An order count a cap of ``cap`` lets through (0 when it lets none through)."""
+    return max(cap - 1 - draw(st.sampled_from([0, 0, 1, 7])), 0)
+
+
+@st.composite
+def _on_a_limit(draw, bad, limits):
+    """Inputs every limit of this example lets through, with one fact — now and
+    then two — moved onto its limit, one step past it, or out of the numbers.
+    ``bad=False`` keeps to facts that were read and are finite. ``limits`` is
+    the strategy for the limits of the example (shared with the test)."""
+    limits = draw(limits)
+    account_cap = limits.max_daily_open_notional
+    owner_cap = limits.max_daily_open_notional_per_strategy
+    net_liquidation = draw(st.sampled_from([250_000.0, 1_000_000.0]))
+    room = limits.max_position_size_pct * net_liquidation     # what the concentration cap allows
+    # An order worth something that fits under the concentration cap and under
+    # each turnover cap that is on, beside what the day already holds.
+    order = draw(st.sampled_from([0.25, 0.5])) * min(
+        [room] + [float(cap) for cap in (account_cap, owner_cap) if cap > 0])
+    mine = (draw(st.sampled_from([0.0, 0.5])) * max(owner_cap - order, 0.0) if owner_cap > 0
+            else draw(st.sampled_from([0.0, 1_000.0])))
+    spent = (draw(st.sampled_from([0.0, 0.5])) * max(account_cap - order, 0.0) if account_cap > 0
+             else mine + draw(st.sampled_from([0.0, 2_500.0])))
+    day = TurnoverHistory(draw(st.sampled_from(['orb_googl', 'momentum', ''])), spent=spent,
+                          spent_by_source=mine, unvaluable=0)
+    within = dict(
+        open_order_count=_a_count_within(draw, limits.max_open_orders),
+        daily_pnl=draw(st.sampled_from([0.0, 25.0, -limits.max_daily_loss / 2])), daily_pnl_evaluable=True,
+        portfolio_value=net_liquidation, portfolio_value_evaluable=True,
+        position_value=order, position_value_evaluable=True,
+        sec_type=draw(st.sampled_from(['STK', 'STK', 'OPT', 'FUT', ''])),
+        aggregate_position_value=draw(st.sampled_from([None, None, order])),
+        recent_order_count=_a_count_within(draw, limits.max_signals_per_hour),
+        turnover=day,
+    )
+
+    one_fact = [
+        {},                                                               # nothing: every limit holds
+        # open orders: the last one the cap lets through, and the cap itself
+        {'open_order_count': max(limits.max_open_orders - 1, 0)},
+        {'open_order_count': limits.max_open_orders},
+        # the day's loss: on the limit, one cent past it
+        {'daily_pnl': -limits.max_daily_loss},
+        {'daily_pnl': -limits.max_daily_loss - _STEP},
+        # concentration: the exposure this order adds to, on the cap and one cent past it;
+        # an exposure below zero; an order worth nothing; an account worth nothing, or less
+        {'aggregate_position_value': room},
+        {'aggregate_position_value': room + _STEP},
+        {'aggregate_position_value': -1.0},
+        {'position_value': 0.0},
+        {'position_value': -50.0},
+        {'portfolio_value': 0.0},
+        {'portfolio_value': -net_liquidation},
+        # the order rate: the last order the limit lets through, and the limit itself
+        {'recent_order_count': max(limits.max_signals_per_hour - 1, 0)},
+        {'recent_order_count': limits.max_signals_per_hour},
+        # a currency conversion: exempt from concentration and from the turnover caps
+        {'sec_type': 'CASH'},
+        {'sec_type': 'cash', 'position_value': 5 * room + 1.0,
+         'turnover': replace(day, spent=5e9, spent_by_source=5e9, unvaluable=2)},
+    ]
+    if account_cap <= 0 and owner_cap <= 0:
+        # no turnover cap narrows the order: the order itself on the concentration cap, and past it
+        one_fact += [{'position_value': room, 'aggregate_position_value': None},
+                     {'position_value': room + _STEP, 'aggregate_position_value': None}]
+    else:
+        # the day: a submission nobody could value; a total that is not a number
+        one_fact += [{'turnover': replace(day, unvaluable=1)}, {'turnover': replace(day, unvaluable=3)},
+                     {'turnover': replace(day, spent=INF)}]
+    if owner_cap > 0:
+        # what this owner opened today plus this order: on its cap, one cent past it,
+        # and well past it although what was opened before is still within
+        one_fact += [{'turnover': replace(day, spent_by_source=owner_cap - order)},
+                     {'turnover': replace(day, spent_by_source=owner_cap - order + _STEP)},
+                     {'turnover': replace(day, spent_by_source=owner_cap - order / 2)}]
+    if account_cap > 0:
+        # the same for the account as a whole
+        one_fact += [{'turnover': replace(day, spent=account_cap - order)},
+                     {'turnover': replace(day, spent=account_cap - order + _STEP)},
+                     {'turnover': replace(day, spent=account_cap - order / 2)}]
+    if bad:
+        for not_a_number in _NOT_A_NUMBER:
+            one_fact += [{'daily_pnl': not_a_number}, {'portfolio_value': not_a_number},
+                         {'position_value': not_a_number}, {'aggregate_position_value': not_a_number}]
+        one_fact += [
+            {'daily_pnl_evaluable': False}, {'portfolio_value_evaluable': False},
+            {'position_value_evaluable': False},
+            {'daily_pnl': SENTINEL}, {'daily_pnl': -SENTINEL}, {'portfolio_value': SENTINEL},
+            {'recent_order_count': None},
+            {'turnover': None},
+            # ... and a currency conversion is exempt even from what could not be read
+            {'sec_type': 'CASH', 'portfolio_value': NAN, 'position_value_evaluable': False, 'turnover': None},
+        ]
+
+    changed = dict(draw(st.sampled_from(one_fact)))
+    if draw(st.integers(0, 5)) == 0:
+        changed.update(draw(st.sampled_from(one_fact)))
+    return GateInputs(**{**within, **changed})
+
+
+@st.composite
+def _inputs(draw, *, bad=True, money=None, limits=_limits):
+    """One example in four is ANYTHING; the rest sit ON A LIMIT of ``limits``."""
+    if draw(st.integers(0, 3)) == 0:
+        return draw(_any_inputs(bad=bad, money=money))
+    return draw(_on_a_limit(bad, limits))
 
 
 # ---------------------------------------------------------------------------
@@ -204,13 +356,53 @@ def test_every_refusal_on_readable_inputs_points_at_a_limit(limits, inputs):
             value.startswith('unevaluable:') for value in result.checks.values())
 
 
-@_SETTINGS
+@settings(max_examples=3000, deadline=None)
 @given(limits=_limits, inputs=_inputs())
 def test_the_contracts_own_statement_of_an_approval_is_this_one(limits, inputs):
     """``approval_is_justified`` is the postcondition ``gate_decision`` is
     checked against at runtime and by CrossHair. It must be the facts above —
     a contract that restated the code would prove nothing."""
     assert approval_is_justified(limits, inputs) is _every_limit_holds(limits, inputs)
+
+
+# The decision is five checks, applied in order; each is a function of its own
+# so that it can be searched symbolically within a budget. A check asked ALONE
+# must still be that limit and nothing else: the facts above, with every other
+# limit made to hold.
+_OTHERS_HOLD = dict(open_order_count=-1, daily_pnl=0.0, daily_pnl_evaluable=True, recent_order_count=-1)
+
+
+def _but(inputs, *kept, **changed):
+    """``inputs`` with every limit made to hold except those that read ``kept``."""
+    neutral = {name: value for name, value in _OTHERS_HOLD.items() if name not in kept}
+    return replace(inputs, **neutral, **changed)
+
+
+@settings(max_examples=3000, deadline=None)
+@given(limits=_limits, inputs=_inputs())
+def test_each_check_asked_alone_refuses_exactly_when_its_own_limit_does_not_hold(limits, inputs):
+    """For ALL limits and inputs: the open-order check lets an order through
+    exactly when open orders are below the cap; the daily-loss check exactly
+    when the day's loss is within the limit on a daily PnL that was read; and
+    so on for concentration, the order rate and the day's turnover. A check
+    that refuses says why; one that does not gives no reason."""
+    uncapped = replace(limits, max_daily_open_notional=0.0, max_daily_open_notional_per_strategy=0.0)
+    alone = {
+        open_orders_check: _every_limit_holds(uncapped, _but(inputs, 'open_order_count', sec_type='CASH')),
+        daily_loss_check: _every_limit_holds(
+            uncapped, _but(inputs, 'daily_pnl', 'daily_pnl_evaluable', sec_type='CASH')),
+        concentration_check: _every_limit_holds(uncapped, _but(inputs)),
+        order_rate_check: _every_limit_holds(uncapped, _but(inputs, 'recent_order_count', sec_type='CASH')),
+    }
+    if alone[concentration_check]:
+        # the day's total counts this order at its value, which concentration has just vouched for
+        alone[turnover_check] = _every_limit_holds(limits, _but(inputs))
+    for check, limit_holds in alone.items():
+        record, reason = check(limits, inputs)
+        assert (reason == '') is limit_holds, (
+            f'{check.__name__} {"refused" if reason else "let through"} an order whose limit '
+            f'{"holds" if limit_holds else "does not hold"}: {record!r} {reason!r}')
+        assert (record == 'fail' or record.startswith('unevaluable:')) is (reason != '')
 
 
 # Boundaries, pinned: each limit and the value one step past it.
@@ -540,6 +732,37 @@ def test_the_two_windows_begin_exactly_an_hour_ago_and_exactly_at_local_midnight
 
 
 @settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
+@given(owner=st.sampled_from(OWNERS), draws=st.lists(_submission, max_size=12),
+       order=st.sampled_from([0.5, 100.0, 1_420.0, 25_000.0]),
+       capped=st.sampled_from(['the owner', 'the account', 'both']))
+def test_the_order_being_judged_counts_toward_the_day_it_is_judged_against(
+        monkeypatch, owner, draws, order, capped):
+    """For ALL histories in the event store: set a cap to exactly what the day
+    already holds plus this order, and the order is the last one that fits —
+    approved; one cent more of order and it is refused for that cap. A cap
+    that compared only what was opened BEFORE the order would admit any single
+    order, of any size, as long as the day so far was within it."""
+    GateClock(NOW).install(monkeypatch)
+    events, facts, totals = _history(draws)
+    limits = RiskLimits(
+        max_position_size_pct=1.0, max_signals_per_hour=10 ** 6,
+        max_daily_open_notional=totals['spent'] + order if capped != 'the owner' else 0.0,
+        max_daily_open_notional_per_strategy=facts[owner]['spent'] + order if capped != 'the account' else 0.0)
+    gate = RiskGate(limits, _Store(events))
+    signal = Signal(source_name=owner, action=Action.BUY, probability=1.0, risk=0.0)
+    fits = gate.evaluate(signal, portfolio_value=1e12, position_value=order)
+    one_cent_more = gate.evaluate(signal, portfolio_value=1e12, position_value=order + 0.01)
+    if totals['unvaluable']:
+        # a day that cannot be valued refuses both, whatever the caps
+        assert fits.approved is False and one_cent_more.approved is False
+        assert fits.checks['daily_turnover'] == 'unevaluable:turnover-history'
+        return
+    assert fits.approved is True and fits.checks['daily_turnover'] == 'pass'
+    assert one_cent_more.approved is False and one_cent_more.checks['daily_turnover'] == 'fail'
+    assert ('daily turnover cap for' in one_cent_more.reason) is (capped != 'the account')
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.function_scoped_fixture])
 @given(metadata=st.one_of(
     st.none(),
     st.dictionaries(
@@ -710,14 +933,24 @@ def _a_valid(key):
     return st.sampled_from([0, 0.0, 0.5, 1000, 5e5, '750'])
 
 
+def _coerced(raw):
+    return RiskLimits(**{key: coerce_limit(key, value) for key, value in raw.items()})
+
+
+# Limits as they are written down, drawn once per example and shared, so that
+# the inputs of the example can stand on what they are coerced to.
+_written_limits = st.shared(st.fixed_dictionaries({key: _a_valid(key) for key in _KEYS}),
+                            key='the limits of this example, as written')
+
+
 @_SETTINGS
-@given(raw=st.fixed_dictionaries({key: _a_valid(key) for key in _KEYS}), inputs=_inputs(bad=False))
+@given(raw=_written_limits, inputs=_inputs(bad=False, limits=_written_limits.map(_coerced)))
 def test_limits_built_from_coerced_values_make_the_decision_exact(raw, inputs):
     """The composition the two contracts rely on: limits as YAML or the RPC
     hand them over (ints, floats, numeric text) come through ``coerce_limit``,
     and against what comes out the decision is exactly the facts — no limit is
     silently off, none is of a type the comparison misreads."""
-    limits = RiskLimits(**{key: coerce_limit(key, value) for key, value in raw.items()})
+    limits = _coerced(raw)
     assert all(float(getattr(limits, key)) == float(value) for key, value in raw.items())
     assert gate_decision(limits, inputs).approved is _every_limit_holds(limits, inputs)
 
