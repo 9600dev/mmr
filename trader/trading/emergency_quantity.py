@@ -176,9 +176,12 @@ def emergency_inventory(
 
 
 @deal.ensure(
-    lambda _: bool(not (math.isfinite(_.owned_now) and _.owned_now > 0
+    # Guarded by type: a broker quantity that is not a number at all answers
+    # 0.0 (the clamp's own rule), and this clause must not be what raises.
+    lambda _: bool(not (isinstance(_.owned_now, (int, float)) and isinstance(_.broker_quantity, (int, float))
+                        and math.isfinite(_.owned_now) and _.owned_now > 0
                         and math.isfinite(_.broker_quantity) and _.broker_quantity > 0)
-                   or _.result == min(_.owned_now, _.broker_quantity)),
+                   or _.result == min(float(_.owned_now), float(_.broker_quantity))),
     message='a readable holding against a readable position is reduced by the smaller of the two')
 @deal.ensure(
     lambda _: _.result >= 0.0,
