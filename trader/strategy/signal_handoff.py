@@ -23,19 +23,37 @@ module whose import writes a file. So nothing from the order path is imported
 at module level: ``SignalWork``, ``StrategyState`` and ``session_bar_ts`` are
 imported where they are used.
 
-Contracts. The four scalar decisions carry ``deal`` contracts and are checked
-symbolically (CrossHair finds ``None -> 1.0``, a sign flip, ``[] -> None`` and a
-shared list when they are introduced). ``build_signal_work`` itself carries
-none, on purpose: a symbolic checker cannot build a strategy context, so a
-contract there would be reported "clean" without the mapping having been
-examined. Its field-for-field statement is the property in
-``tests/invariants/test_signal_handoff_fields.py``, and mutation testing.
+Each of the four scalar decisions exists in two forms, on purpose.
+
+The PLAIN function (``_bar_interval_seconds``, ``_stated_number``,
+``_stated_count``, ``_declared_conids``) is what ``build_signal_work`` runs. A
+live hand-off is given whatever a strategy object and its deployment hold -
+not only values of the types those fields are declared with - and it fails
+exactly as the expression fails: the ``RuntimeError`` of a value that has no
+truth value arrives as that ``RuntimeError``. Nothing is checked around it at
+run time, because a check that fired there would raise inside the hand-off,
+and the runtime drops a signal whose hand-off raises - a SELL included.
+
+The CONTRACTED function (the same name without the underscore) calls the plain
+one and carries the ``deal`` contract: what the decision returns for the
+values its field is declared to hold. That form is what CrossHair executes
+symbolically (it finds ``None -> 1.0``, a sign flip, ``[] -> None`` and a
+shared list when they are introduced) and what the tests call. It is never on
+the path of a live signal: ``deal.raises`` compares exception types exactly,
+so there it would turn every failure of ``bool()`` / ``float()`` / ``int()``
+that is not one of the three it lists - a ``RuntimeError``, a ``KeyError``, any
+subclass of ``ValueError`` - into a ``deal.RaisesContractError``.
+
+``build_signal_work`` itself carries no contract, on purpose: a symbolic
+checker cannot build a strategy context, so a contract there would be reported
+"clean" without the mapping having been examined. Its field-for-field
+statement is the property in ``tests/invariants/test_signal_handoff_fields.py``,
+and mutation testing.
 
 The contracts use ``deal.ensure`` / ``deal.raises`` / ``deal.safe`` only.
 ``deal.has`` / ``deal.pure`` are deliberately absent: at run time they replace
 the process-wide ``socket.socket``, ``sys.stdout`` and ``sys.stderr`` for the
-duration of the call, and this code runs on the service's event loop while
-other threads log and connect.
+duration of the call.
 """
 from __future__ import annotations
 
@@ -54,6 +72,35 @@ if TYPE_CHECKING:
 DEFAULT_SESSION_TZ = 'America/New_York'
 
 
+# ---------------------------------------------------------------------------
+# The plain forms: what the hand-off runs, on whatever it is given.
+# ---------------------------------------------------------------------------
+
+def _bar_interval_seconds(bar_size: Any) -> float:
+    try:
+        # A bar size to_pandas_freq does not know (None included) is refused
+        # there, and that refusal is the 0.0 below.
+        return float(pd.Timedelta(BarSize.to_pandas_freq(bar_size)).total_seconds())
+    except Exception:
+        return 0.0
+
+
+def _stated_number(value: Any) -> float:
+    return float(value or 0.0)
+
+
+def _stated_count(value: Any) -> int:
+    return int(value or 0)
+
+
+def _declared_conids(value: Any) -> Optional[List[int]]:
+    return list(value) if value is not None else None
+
+
+# ---------------------------------------------------------------------------
+# The contracted forms: the same decisions, stated for the declared types.
+# ---------------------------------------------------------------------------
+
 @deal.safe
 @deal.ensure(lambda bar_size, result: result >= 0.0 and math.isfinite(result),
              message='a bar interval is a finite number of seconds, or 0.0 for unknown - never negative, never NaN')
@@ -65,12 +112,7 @@ def bar_interval_seconds(bar_size: Optional[BarSize]) -> float:
     executor refuses an open whose freshness it cannot establish - so a bar
     size that cannot be converted fails closed for opens, never to a guess.
     """
-    try:
-        # A bar size to_pandas_freq does not know (None included) is refused
-        # there, and that refusal is the 0.0 below.
-        return float(pd.Timedelta(BarSize.to_pandas_freq(bar_size)).total_seconds())  # ty: ignore[invalid-argument-type]
-    except Exception:
-        return 0.0
+    return _bar_interval_seconds(bar_size)
 
 
 @deal.raises(ValueError, TypeError, OverflowError)
@@ -87,7 +129,7 @@ def stated_number(value: Union[int, float, None]) -> float:
     ``float()`` refuses is refused with its own exception (text, a sequence, a
     whole number too large to be a float).
     """
-    return float(value or 0.0)
+    return _stated_number(value)
 
 
 @deal.raises(ValueError, TypeError, OverflowError)
@@ -97,7 +139,7 @@ def stated_number(value: Union[int, float, None]) -> float:
 def stated_count(value: Union[int, float, None]) -> int:
     """A whole count as the deployment stated it; 0 when it stated none. A NaN
     or an infinity is not a count and is refused by ``int()``."""
-    return int(value or 0)
+    return _stated_count(value)
 
 
 @deal.ensure(lambda value, result: (result is None) == (value is None),
@@ -110,7 +152,12 @@ def declared_conids(value: Optional[List[int]]) -> Optional[List[int]]:
     ``None`` means no envelope was declared and is kept as ``None``. An EMPTY
     list is a declaration - nothing is tradeable - and is kept as an empty list.
     """
-    return list(value) if value is not None else None
+    return _declared_conids(value)
+
+
+# ---------------------------------------------------------------------------
+# The mapping.
+# ---------------------------------------------------------------------------
 
 
 def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any, *,
@@ -139,9 +186,9 @@ def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any
         # Live bars are UTC; time-of-day exit rules are written on the session clock.
         bar_ts=session_bar_ts(bar_ts, ctx.params if ctx else None,
                               default_tz=DEFAULT_SESSION_TZ, naive_is_utc=True),
-        probability=stated_number(getattr(signal, 'probability', 0.0)),
-        risk=stated_number(getattr(signal, 'risk', 0.0)),
-        quantity=stated_number(getattr(signal, 'quantity', 0.0)),
+        probability=_stated_number(getattr(signal, 'probability', 0.0)),
+        risk=_stated_number(getattr(signal, 'risk', 0.0)),
+        quantity=_stated_number(getattr(signal, 'quantity', 0.0)),
         auto_execute=bool(ctx.auto_execute) if ctx else False,
         paper_only=bool(ctx.paper_only) if ctx else False,
         state_running=state == StrategyState.RUNNING,
@@ -149,13 +196,13 @@ def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any
         max_hold_bars=getattr(signal, 'max_hold_bars', None),
         # Unknown / unparseable intervals remain 0 so the executor refuses an
         # open whose freshness cannot be established.
-        bar_size_seconds=bar_interval_seconds(bar_size),
-        pyramid_max_adds=stated_count(getattr(ctx, 'pyramid_max_adds', 0)) if ctx else 0,
-        trade_amount=stated_number(getattr(ctx, 'trade_amount', 0.0)) if ctx else 0.0,
+        bar_size_seconds=_bar_interval_seconds(bar_size),
+        pyramid_max_adds=_stated_count(getattr(ctx, 'pyramid_max_adds', 0)) if ctx else 0,
+        trade_amount=_stated_number(getattr(ctx, 'trade_amount', 0.0)) if ctx else 0.0,
         # Manifest primitives - carried exactly like pyramid_max_adds. None on
         # every field (no manifest declared) leaves the executor's gate a
         # no-op, so behaviour is unchanged for un-manifested strategies.
-        manifest_allowed_conids=declared_conids(getattr(ctx, 'manifest_allowed_conids', None)) if ctx else None,
+        manifest_allowed_conids=_declared_conids(getattr(ctx, 'manifest_allowed_conids', None)) if ctx else None,
         manifest_direction=getattr(ctx, 'manifest_direction', None) if ctx else None,
         manifest_max_opens_per_day=getattr(ctx, 'manifest_max_opens_per_day', None) if ctx else None,
         manifest_max_opens_per_hour=getattr(ctx, 'manifest_max_opens_per_hour', None) if ctx else None,
