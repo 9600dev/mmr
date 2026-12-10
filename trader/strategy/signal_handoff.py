@@ -22,11 +22,27 @@ This module is imported by tools that execute it symbolically, which refuse a
 module whose import writes a file. So nothing from the order path is imported
 at module level: ``SignalWork``, ``StrategyState`` and ``session_bar_ts`` are
 imported where they are used.
+
+Contracts. The four scalar decisions carry ``deal`` contracts and are checked
+symbolically (CrossHair finds ``None -> 1.0``, a sign flip, ``[] -> None`` and a
+shared list when they are introduced). ``build_signal_work`` itself carries
+none, on purpose: a symbolic checker cannot build a strategy context, so a
+contract there would be reported "clean" without the mapping having been
+examined. Its field-for-field statement is the property in
+``tests/invariants/test_signal_handoff_fields.py``, and mutation testing.
+
+The contracts use ``deal.ensure`` / ``deal.raises`` / ``deal.safe`` only.
+``deal.has`` / ``deal.pure`` are deliberately absent: at run time they replace
+the process-wide ``socket.socket``, ``sys.stdout`` and ``sys.stderr`` for the
+duration of the call, and this code runs on the service's event loop while
+other threads log and connect.
 """
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, Any, List, Optional, Union
 
+import deal
 import pandas as pd
 
 from trader.objects import BarSize
@@ -38,6 +54,9 @@ if TYPE_CHECKING:
 DEFAULT_SESSION_TZ = 'America/New_York'
 
 
+@deal.safe
+@deal.ensure(lambda bar_size, result: result >= 0.0 and math.isfinite(result),
+             message='a bar interval is a finite number of seconds, or 0.0 for unknown - never negative, never NaN')
 def bar_interval_seconds(bar_size: Optional[BarSize]) -> float:
     """Seconds in one bar of ``bar_size``; 0.0 when that cannot be established.
 
@@ -54,20 +73,37 @@ def bar_interval_seconds(bar_size: Optional[BarSize]) -> float:
         return 0.0
 
 
+@deal.raises(ValueError, TypeError, OverflowError)
+@deal.ensure(lambda value, result: isinstance(result, float))
+@deal.ensure(lambda value, result: bool(value) or result == 0.0,
+             message='a number nobody stated is 0.0, never a default that sizes an order')
+@deal.ensure(lambda value, result: not (isinstance(value, float) and value) or result == value or value != value,
+             message='a float that was stated arrives as stated; a NaN stays a NaN')
 def stated_number(value: Union[int, float, None]) -> float:
     """A number as the strategy or its deployment stated it; 0.0 when it stated
     none (``None``, or zero itself).
 
-    A NaN stays a NaN: nothing here makes an unreadable number readable.
+    A NaN stays a NaN: nothing here makes an unreadable number readable. What
+    ``float()`` refuses is refused with its own exception (text, a sequence, a
+    whole number too large to be a float).
     """
     return float(value or 0.0)
 
 
+@deal.raises(ValueError, TypeError, OverflowError)
+@deal.ensure(lambda value, result: isinstance(result, int))
+@deal.ensure(lambda value, result: bool(value) or result == 0,
+             message='a count nobody stated is 0')
 def stated_count(value: Union[int, float, None]) -> int:
-    """A whole count as the deployment stated it; 0 when it stated none."""
+    """A whole count as the deployment stated it; 0 when it stated none. A NaN
+    or an infinity is not a count and is refused by ``int()``."""
     return int(value or 0)
 
 
+@deal.ensure(lambda value, result: (result is None) == (value is None),
+             message="None is 'no envelope declared'; an empty list is 'nothing is tradeable'")
+@deal.ensure(lambda value, result: result is None or (isinstance(result, list) and result is not value),
+             message="the executor holds its own list, never the context's")
 def declared_conids(value: Optional[List[int]]) -> Optional[List[int]]:
     """The executor's own copy of a manifest's allowed conIds.
 

@@ -27,6 +27,20 @@ it symbolically and refuse a module whose import writes a file, and by the child
 process before it knows where its configuration lives. So ``Signal`` - whose
 module pulls in the data stores - is imported where it is used, never at module
 level.
+
+Contracts. The numeric admission (``is_finite_number``, ``first_non_finite``)
+carries ``deal`` contracts and is checked symbolically: CrossHair finds the
+counterexample when a NaN, an infinity or a bool is let through, or when one of
+the three numbers is skipped. The two whole-payload functions carry none, on
+purpose: a symbolic checker cannot construct a payload that passes the shape
+check, so it would report "clean" for a decoder that validated nothing (tried,
+with two wrong decoders). They are pinned by the properties in
+``tests/invariants/test_signal_codec.py`` and by mutation testing instead.
+
+The contracts use ``deal.ensure`` and ``deal.raises`` only. ``deal.has`` /
+``deal.pure`` are deliberately absent: at run time they replace the process-wide
+``socket.socket``, ``sys.stdout`` and ``sys.stderr`` for the duration of the
+call, and ``signal_from_wire`` runs on a supervisor thread per strategy.
 """
 from __future__ import annotations
 
@@ -34,6 +48,8 @@ import datetime as dt
 import math
 from dataclasses import fields
 from typing import TYPE_CHECKING, Any, Dict, Optional
+
+import deal
 
 from trader.objects import Action
 
@@ -45,6 +61,22 @@ if TYPE_CHECKING:
 NUMERIC_FIELDS = ('probability', 'risk', 'quantity')
 
 
+def _real_and_finite(value: object) -> bool:
+    """The contracts' own statement of "a number the executor can use", written
+    without ``math.isfinite`` so that it is a second opinion and not a copy:
+    an int or a float, not a bool, and ``x - x == 0`` (false for NaN and for
+    either infinity, true for every other real)."""
+    return bool(not isinstance(value, bool) and isinstance(value, (int, float)) and value - value == 0)
+
+
+def _first_unusable(probability: object, risk: object, quantity: object) -> Optional[str]:
+    return next((key for key, value in zip(NUMERIC_FIELDS, (probability, risk, quantity))
+                 if not _real_and_finite(value)), None)
+
+
+@deal.raises(OverflowError)
+@deal.ensure(lambda value, result: result == _real_and_finite(value),
+             message='True exactly for an int or float that is not a bool, not NaN and not infinite')
 def is_finite_number(value: object) -> bool:
     """Whether ``value`` is a real number the executor can use: an ``int`` or a
     ``float`` that is neither NaN nor infinite.
@@ -59,6 +91,14 @@ def is_finite_number(value: object) -> bool:
     return math.isfinite(value)
 
 
+@deal.raises(OverflowError)
+@deal.ensure(lambda probability, risk, quantity, result:
+             (result is None) == (_real_and_finite(probability) and _real_and_finite(risk)
+                                  and _real_and_finite(quantity)),
+             message='a signal is admitted only when all three of its numbers are real and finite')
+@deal.ensure(lambda probability, risk, quantity, result:
+             result is None or result == _first_unusable(probability, risk, quantity),
+             message='the number named in a refusal is the first one that cannot be used')
 def first_non_finite(probability: object, risk: object, quantity: object) -> Optional[str]:
     """The name of the first of a signal's three numbers that is not a real,
     finite number - in the order probability, risk, quantity - or ``None`` when
