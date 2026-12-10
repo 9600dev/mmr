@@ -31,9 +31,9 @@ between. The day a fix lands this file fails loudly (XPASS), and the xfail
 marks come off.
 
 "Sized or valued on the quote" is more than the obvious two consumers, and
-they sit on BOTH sides of the RPC. The first half is therefore stated twice,
-once for each side, and this file reads "repaired" only when both statements
-have turned.
+they sit on BOTH sides of the RPC. The first half is therefore stated once
+for each of them that a repair could reach or forget on its own, and this
+file reads "repaired" only when all of those statements have turned.
 
 On the SERVER an amount is SIZED on the quote (the direct path); a market
 order, and a sell limit that opens a short, are VALUED on it for the position
@@ -56,15 +56,27 @@ the end of this file (APPROVALS). A repair confined to the server turns the
 first property XPASS and leaves that one failing; a repair confined to
 approve does the opposite.
 
+Two more consumers take a value from the quote without being either of
+those, and each has a statement of its own after approve's:
+
+* with proposal approval REQUIRED the server checks the quantity it is sent
+  against the approved proposal's amount at ITS quote (the budget match). On
+  a stale quote a quantity twice what the amount buys passes it.
+* the rebalancer plans a sleeve on a price list taken from a BATCH of
+  quotes. A batch row carries no time, market-data type or halt flag at
+  all: the pricer cannot tell a stale row from a fresh one, and neither can
+  anything after it.
+
 Stated nowhere in this file:
 
-* the rebalancer's plan. It is priced from a batch of quotes, and a batch
-  row carries no time, market-data type or halt flag at all: downstream of
-  it there is nothing a freshness rule could read.
 * an exit given as an AMOUNT. It has no size without a price - with no
   quote at all it is refused today - and what it does on a quote that is
   not usable is part of decision 14. The exits of the second half are given
   as quantities.
+* ``propose``. When it sizes a proposal's amount itself, the spread and the
+  volatility (ATR over the last trade) that scale the amount are read from
+  a quote of any age too. Nothing reaches the broker from there: the amount
+  it writes becomes shares in approve, which is stated.
 
 The quote is real: a live stream in ib_async's own registry, its Ticker
 filled by IBKR's tick, market-data-type and halt messages
@@ -89,6 +101,7 @@ from snapshot_path_harness import InProcessRpc, KnownDefect, Wire, known_defect,
 from trader.data.event_store import EventType
 from trader.data.proposal_store import ProposalStore
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.rebalance.sdk_gateway import SdkGateway
 from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec, TradeProposal
 from trader.trading.risk_gate import RiskGate, RiskLimits
@@ -113,7 +126,8 @@ def usable(age_s: float, data_type, halted) -> bool:
 QUOTE_STATES = st.tuples(st.one_of(FRESH, OLD), st.sampled_from(TYPES), st.sampled_from(HALTS))
 UNUSABLE = QUOTE_STATES.filter(lambda state: not usable(*state))
 
-# Every way an order that OPENS exposure takes its size or its value from the quote.
+# Every way the SERVER takes the size or the value of an order that opens exposure from the quote, on an order
+# that comes to it directly or by quantity. (The other consumers have sections of their own, further down.)
 OPENS = [
     ('direct', 'MARKET', 'quantity'),            # valued at the ask / bid
     ('direct', 'MARKET', 'amount'),              # sized at the ask / bid
@@ -171,6 +185,7 @@ async def _stage(*, held: int, age_s: float, data_type, halted, loss_recorded: b
     assert live.marketDataType == data_type
     assert (live.delayedHalted if delayed else live.halted) == halted or halted is None
     trader.client.get_snapshot = wire.rx.get_snapshot                   # the real quote path
+    trader.client.get_snapshots_batch = wire.rx.get_snapshots_batch     # ... and the real batch of quotes
     trader.client.ib.tickers = wire.ib.tickers                          # ib_async's own ticker cache
     return trader, wire, live
 
@@ -590,6 +605,119 @@ def test_approve_does_not_size_a_limit_buy_on_a_six_hour_old_halted_quote():
     placed, answer, status = asyncio.run(
         _approve('BUY', 'LIMIT', age_s=6 * 3_600, data_type=MarketDataType.LIVE, halted=HaltedStatus.GENERAL))
     known_defect(placed == [], f'placed {placed}; approve answered success={answer.is_success()}, proposal {status}')
+
+
+# --------------------------------------------------------------------------- the server's own check of an approved amount
+async def _send_for_an_approved_amount(quantity: int, *, age_s: float, data_type, halted, quote=QUOTE):
+    """With proposal approval REQUIRED the server does not take a client's word
+    for the size of an order. It reads the approved proposal and, when that
+    carries an amount, values the quantity it was sent at its own quote: more
+    than the amount (and one percent) is refused - "the budget match".
+
+    Sends BUY ``quantity`` LIMIT 5.00 through the RPC surface for an approved
+    proposal to spend AMOUNT. Returns what reached the broker and the refusal."""
+    execution = ExecutionSpec(order_type='LIMIT', limit_price=QUOTE['ask'])
+    with tempfile.TemporaryDirectory() as directory:
+        trader, wire, live = await _stage(held=0, age_s=age_s, data_type=data_type, halted=halted, quote=quote,
+                                          durable=directory)
+        trader.require_proposal_approval = True
+        try:
+            store = ProposalStore(trader.duckdb_path)                   # where the server reads proposals from
+            proposal_id = store.add(TradeProposal(symbol=OWN.symbol, action='BUY', amount=AMOUNT, execution=execution,
+                                                  metadata={'con_id': OWN.conId}))
+            assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+            result = await TraderServiceApi(trader).place_expressive_order(
+                OWN, 'BUY', float(quantity), execution.to_dict(),
+                client_intent_id=f'proposal:{proposal_id}', proposal_id=proposal_id)
+            placed = [(t.order.action, float(t.order.totalQuantity), t.order.orderType) for t in trader.placed]
+            return placed, '' if result.is_success() else str(result.error or 'refused')
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+
+def test_control_the_server_matches_a_quantity_to_an_approved_amount_at_its_own_quote():
+    """What the match is for, on quotes that ARE current. 1,796 shares are what
+    9,000 buys at 5.01: with the quote there, the order is the proposal's and
+    goes out. With the quote at 10.02 the same 1,796 shares are twice the
+    amount - not the order that was approved, and nothing is placed - while
+    898, what the amount buys there, go out."""
+    doubled = {name: (value * 2 if name != 'volume' else value) for name, value in QUOTE.items()}
+    placed, refusal = asyncio.run(_send_for_an_approved_amount(
+        1_796, age_s=1.0, data_type=MarketDataType.LIVE, halted=None))
+    assert placed == [('BUY', 1796.0, 'LMT')], f'the quantity the amount buys at a current 5.01 was refused: {refusal}'
+    placed, refusal = asyncio.run(_send_for_an_approved_amount(
+        1_796, age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled))
+    assert placed == [], 'twice the shares the approved amount buys at a current 10.02 went out'
+    placed, refusal = asyncio.run(_send_for_an_approved_amount(
+        898, age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled))
+    assert placed == [('BUY', 898.0, 'LMT')], f'the quantity the amount buys at a current 10.02 was refused: {refusal}'
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: with proposal approval required the server matches a quantity to the approved '
+                          'amount at the last trade of a quote of any age - 1,796 shares pass for an amount of 9,000 '
+                          'on a quote that is old, delayed or halted at 5.01, whatever the price is now')
+@pytest.mark.parametrize('state', [
+    (6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL),
+    (1.0, MarketDataType.DELAYED, None),
+    (1.0, MarketDataType.LIVE, HaltedStatus.VOLATILITY),
+    (2 * 3_600.0, MarketDataType.FROZEN, None),
+], ids=['six-hours-old-and-halted', 'delayed', 'halted', 'frozen-and-two-hours-old'])
+def test_the_server_does_not_match_a_quantity_to_an_approved_amount_on_a_quote_that_is_old_delayed_or_halted(state):
+    """The match exists so that a quantity inflated past what the approved
+    amount buys does not go out. Made on a price that is no longer true it
+    cannot say that: the control above is the same order on current quotes.
+    (A limit buy, so that the position cap and the tier - off - read no
+    quote for it: the match is the only consumer.)"""
+    age_s, data_type, halted = state
+    placed, refusal = asyncio.run(_send_for_an_approved_amount(1_796, age_s=age_s, data_type=data_type, halted=halted))
+    known_defect(placed == [], f'placed {placed}: matched to the approved {AMOUNT:,.0f} on a quote {age_s / 3600:.1f}h '
+                               f'old, {data_type.name}, halted={None if halted is None else halted.name}')
+
+
+# --------------------------------------------------------------------------- the rebalancer's price list
+async def _sleeve_price(*, age_s: float, data_type, halted, quote=QUOTE):
+    """The price the rebalancer plans a sleeve's order for the instrument on:
+    the real pricer (``SdkGateway.price_many``) over the real SDK batch
+    (``MMR.snapshots_by_symbol``), RPC surface and quote path. None when the
+    pricer has no price for the name."""
+    trader, wire, live = await _stage(held=0, age_s=age_s, data_type=data_type, halted=halted, quote=quote)
+    try:
+        trader.book.get_trades = lambda: {}                             # no working order of ours beside the quote
+        sdk = MMR.__new__(MMR)
+        sdk._client = InProcessRpc(TraderServiceApi(trader), asyncio.get_running_loop())
+        sdk._resolve_contract = lambda *args, **kwargs: OWN
+        prices = await asyncio.to_thread(SdkGateway(sdk).price_many, [OWN.symbol])
+        return prices[OWN.symbol]
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.parametrize('halted', [None, HaltedStatus.NOT_HALTED], ids=['halt-not-reported', 'not-halted'])
+def test_the_rebalancer_prices_a_name_on_a_fresh_live_unhalted_quote(halted):
+    """The direction that holds today: a usable quote IS a price, and it is
+    the quote's own (a sleeve's shares are weight x capital / this number)."""
+    price = asyncio.run(_sleeve_price(age_s=1.0, data_type=MarketDataType.LIVE, halted=halted))
+    assert price is not None and QUOTE['bid'] <= price <= QUOTE['close'], f'priced at {price}'
+
+
+@pytest.mark.xfail(strict=True, raises=KnownDefect,
+                   reason='BUG-64: the rebalancer plans a sleeve on a price list read from a batch of quotes, and a '
+                          'batch row carries no time, market-data type or halt flag - a stream six hours old and '
+                          'halted prices its name at the stale last (decision needed: 14)')
+@settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(state=UNUSABLE)
+@example(state=(6 * 3_600.0, MarketDataType.LIVE, HaltedStatus.GENERAL))      # ONE explicit example: see above
+def test_the_rebalancer_is_given_no_price_from_a_quote_that_is_old_delayed_or_halted(state):
+    """Target shares are weight x capital / price and go out as market
+    orders: planned on a price that is no longer true, the sleeve is
+    capital x (true price / held price) in that name. The rebalancer's port
+    says what "no usable price" is - None - and that is all this asks for."""
+    age_s, data_type, halted = state
+    price = asyncio.run(_sleeve_price(age_s=age_s, data_type=data_type, halted=halted))
+    known_defect(price is None,
+                 f'the sleeve would be planned at {price}, read from a quote {age_s / 3600:.1f}h old, '
+                 f'{data_type.name}, halted={None if halted is None else halted.name}')
 
 
 # --------------------------------------------------------------------------- the automated path's one age check
