@@ -112,9 +112,12 @@ _ORACLE_EXCLUSIONS = {
     # is not in the mutation scope.
     'tests/invariants/test_turnover_cap_machine.py',
     # Resolves the real Trader through the real Container from the shipped
-    # config_defaults/trader.yaml, which mutmut does not copy into its sandbox;
-    # its subjects (Container.resolve, Trader.__init__) are outside the mutation
-    # scope, so it would constrain no mutant.
+    # config_defaults/trader.yaml, which mutmut does not copy into its sandbox
+    # (also_copy): that is the whole reason. Most of its subjects
+    # (Container.resolve, Trader.__init__) are outside the mutation scope, but
+    # its risk-limits property exercises RiskLimits.load, which is in it
+    # (trader/trading/risk_gate.py). With config_defaults/ copied, this file
+    # can join the oracle and the exclusion can go.
     'tests/invariants/test_policy_keys.py',
 }
 
