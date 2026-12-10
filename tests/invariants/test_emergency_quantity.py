@@ -337,3 +337,31 @@ class TestTheExitOnlyCoversWhatItWasAskedToCover:
     def test_a_refusal_earlier_in_the_book_outranks_a_later_supersession(self):
         book = (_reducing((10.0,), 0.0, proven=False), _opening((20.0,), 0.0, entry=self.LATER))
         assert emergency_inventory(40.0, book, False, self.ARMED_FOR).refusal == UNPROVEN_REDUCTION
+
+    @_SETTINGS
+    @given(owned=_SHARES, before=_READABLE_BOOK, after=_READABLE_BOOK,
+           unseen=st.integers(min_value=1, max_value=5000).map(float), terminal=st.booleans())
+    def test_unseen_fills_of_an_opening_whose_entry_is_not_known_are_never_sold_on_a_timer(
+            self, owned, before, after, unseen, terminal):
+        """The timer was armed for one entry. An opening the request does not
+        cover has filled shares nobody has published, and its entry bar cannot
+        be read (None). Those shares may be a LATER entry's: selling them on
+        this timer is the harm. How the sizing declines - an error, a refusal,
+        "superseded" - is not prescribed; that it sizes nothing is.
+
+        (A guard that read "no entry" as "no later entry" sized here: 2026-12-10.)"""
+        unknown = _opening((unseen,), 0.0, terminal=terminal, covered=False, entry=None)
+        try:
+            sizing = emergency_inventory(owned, before + (unknown,) + after, False, self.ARMED_FOR)
+        except (TypeError, ValueError, OverflowError):
+            return
+        assert sizing.quantity == 0.0 and (sizing.refusal is not None or sizing.superseded)
+
+    def test_the_same_fills_with_a_known_entry_or_no_timer_are_owned(self):
+        """The other half: declining above must not become declining always."""
+        known = _opening((20.0,), 0.0, covered=False, entry=self.ARMED_FOR)
+        assert emergency_inventory(40.0, (known,), False, self.ARMED_FOR) == EmergencySizing(60.0, None, False)
+        unknown = _opening((20.0,), 0.0, covered=False, entry=None)
+        assert emergency_inventory(40.0, (unknown,), False, None) == EmergencySizing(60.0, None, False)
+        published = _opening((20.0,), 20.0, covered=False, entry=None)
+        assert emergency_inventory(40.0, (published,), False, self.ARMED_FOR) == EmergencySizing(40.0, None, False)
