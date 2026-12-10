@@ -1,0 +1,302 @@
+"""Only the named exemption skips a check, and an exempt order is still an opening.
+
+HARM. The gates in front of an opening order - the trading filter, the margin
+preview, the size cap, the loss and count limits, the approver tier, the
+proposal requirement - were stated and tested with stocks. Which of them an
+order meets also depends on its SECURITY TYPE, in one place per gate, and
+until this file no test sent anything but a stock through them:
+
+  * "every currency-pair order is an exit" (no gate at all), "a pair
+    reduction is an open" (an exit refused), "the approver tier does not
+    apply to pairs", "the proposal requirement does not apply to pairs" and
+    "the filter's refusal is ignored for pairs" each passed the suite;
+  * so did "options and futures skip the margin preview" - the only check
+    that sees what a written option obliges - and "options and futures skip
+    the size cap", and the multiplier dropped from the value on either path.
+
+WHAT IS STATED, through the real RPC handler, Trader, splitter, executioner,
+risk gate and placement chokepoint, on BOTH order paths (the direct
+``place_order_simple`` and the expressive ``place_expressive_order``):
+
+  1. For every security type and every gate state, an opening order from a
+     flat position reaches the broker if and only if no check that APPLIES to
+     its type refuses it. The table ``REFUSES`` below is the specification:
+     which types each state refuses. The one exemption is the documented one
+     - a currency pair is not margin-previewed and not size-capped, and so
+     needs neither the account's value nor a price to be admitted.
+  2. For every security type and every gate state, an order that only
+     reduces the broker's position in that exact contract is placed, as
+     requested: no gate state refuses an exit, whatever the instrument.
+  3. The same two statements for any size, any same-side holding and any
+     limit price (Hypothesis), so they do not rest on the table's quantities.
+
+Statements that need an owner decision (decision 18) are written as strict
+xfails with that reason: what a WRITTEN option is valued at (today the premium
+it collects - two statements), and whether forex stays unbounded under the
+shipped default limits (one order, and a sequence of them under a daily cap).
+
+Fixtures are not unit: multipliers 100 and 50, a pair whose two currencies are
+both foreign to the account (EUR.GBP at 1.25 USD per GBP), bid != ask != last,
+no last trade for the pair.
+"""
+import logging
+
+import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
+
+from non_stock_harness import (
+    GATE_STATES, INSTRUMENTS, QUOTES, floor_value, option, pair, placed_orders, retire, run, send,
+    started_trader,
+)
+from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
+
+SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
+PATHS = ('direct', 'expressive')
+EVERY_TYPE = frozenset(SEC_TYPES)
+# The documented exemption (CLAUDE.md, "Risk gate": a forex conversion is not
+# position concentration; margin_checks: 'skipped:forex-cash').
+NOT_A_PAIR = EVERY_TYPE - {'CASH'}
+
+# THE SPECIFICATION: the security types whose OPENING orders each gate state
+# refuses. Written out, not derived from the implementation.
+REFUSES = {
+    'every check passes': frozenset(),
+    'no risk gate object': EVERY_TYPE,
+    'trading filter denies the type': EVERY_TYPE,
+    'daily PnL unreadable': EVERY_TYPE,
+    'daily loss limit hit': EVERY_TYPE,
+    'open-order limit hit': EVERY_TYPE,
+    'approver tier above the threshold, no key': EVERY_TYPE,
+    'proposal approval required': EVERY_TYPE,
+    # the margin preview: not for a pair
+    'margin preview raises': NOT_A_PAIR,
+    'margin preview is empty': NOT_A_PAIR,
+    'margin preview over the leverage limit': NOT_A_PAIR,
+    'margin preview under the cushion': NOT_A_PAIR,
+    # the size cap, the value it is measured against and the price it needs: not for a pair
+    'size cap exceeded': NOT_A_PAIR,
+    'daily turnover cap spent': NOT_A_PAIR,
+    'account value unreadable': NOT_A_PAIR,
+    'no quote': NOT_A_PAIR,
+}
+assert set(REFUSES) == set(GATE_STATES) | {'every check passes'}
+
+# Quantities that are not 1, per type: contracts for derivatives, currency units for a pair.
+QUANTITY = {'STK': 7, 'OPT': 3, 'FUT': 2, 'FOP': 4, 'CASH': 20_000}
+
+
+@pytest.fixture(autouse=True)
+def _quiet():
+    """The order path logs every call at DEBUG; formatting it costs more than
+    running it, and nothing here reads the log."""
+    logging.disable(logging.CRITICAL)
+    yield
+    logging.disable(logging.NOTSET)
+
+
+def _limit(sec_type, action):
+    """A marketable limit: above the ask for a BUY, below the bid for a SELL."""
+    bid, ask, _last = QUOTES[sec_type]
+    return round(ask * 1.01, 4) if action == 'BUY' else round(bid * 0.99, 4)
+
+
+def _outcome(sec_type, state, path, action, quantity, limit, held=0.0):
+    contract = INSTRUMENTS[sec_type]()
+    trader = started_trader(contract, held=held)
+    if state != 'every check passes':
+        GATE_STATES[state](trader, contract, floor_value(contract, quantity, limit))
+    try:
+        result = run(send(trader, path, contract, action, quantity, limit))
+        return result, placed_orders(trader)
+    finally:
+        retire(trader)
+
+
+def _order_type(limit):
+    return 'MKT' if limit is None else 'LMT'
+
+
+# --------------------------------------------------------------------------
+# 1. Opening orders: the whole table
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_an_opening_order_reaches_the_broker_only_past_every_check_that_applies_to_its_type(sec_type, state):
+    wrong = []
+    quantity = QUANTITY[sec_type]
+    for path in PATHS:
+        for action in ('BUY', 'SELL'):
+            for limit in (None, _limit(sec_type, action)):
+                if state == 'no quote' and limit is not None:
+                    continue        # a limit order carries its own price
+                result, placed = _outcome(sec_type, state, path, action, quantity, limit)
+                case = f'{path} {action} {quantity} {sec_type} {_order_type(limit)}'
+                if sec_type in REFUSES[state]:
+                    if placed or result.is_success():
+                        wrong.append(f'{case}: PLACED {placed} although "{state}" applies to {sec_type}')
+                    elif not str(result.error or result.exception or '').strip():
+                        wrong.append(f'{case}: refused without saying why')
+                elif not result.is_success() or placed != [(action, float(quantity), _order_type(limit))]:
+                    wrong.append(f'{case}: expected exactly this order at the broker, got {placed} '
+                                 f'({result.error})')
+    assert not wrong, '\n'.join(wrong)
+
+
+# --------------------------------------------------------------------------
+# 2. Reductions: the whole table
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_an_order_that_only_reduces_the_position_is_placed_in_every_gate_state(sec_type, state):
+    wrong = []
+    quantity = QUANTITY[sec_type]
+    # A long reduced by a SELL and a short reduced by a BUY, on each path; one
+    # at market and one at a limit per path (the order type of an exit is
+    # drawn freely in the property below).
+    cases = [('direct', 'SELL', None), ('direct', 'BUY', _limit(sec_type, 'BUY')),
+             ('expressive', 'SELL', _limit(sec_type, 'SELL')), ('expressive', 'BUY', None)]
+    for path, action, limit in cases:
+        held = quantity * 3 if action == 'SELL' else -quantity * 3
+        result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
+        if not result.is_success() or placed != [(action, float(quantity), _order_type(limit))]:
+            wrong.append(f'{path} {action} {quantity} {sec_type} {_order_type(limit)} against {held}: '
+                         f'expected exactly this reduction at the broker, got {placed} ({result.error})')
+    assert not wrong, '\n'.join(wrong)
+
+
+# --------------------------------------------------------------------------
+# 3. Any size, any same-side holding, any limit
+# --------------------------------------------------------------------------
+
+_SETTINGS = settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+
+_limit_offsets = st.one_of(st.none(), st.floats(min_value=-0.03, max_value=0.03, allow_nan=False))
+
+
+def _limit_at(sec_type, offset):
+    if offset is None:
+        return None
+    bid, ask, _last = QUOTES[sec_type]
+    return round(((bid + ask) / 2) * (1 + offset), 4)
+
+
+@_SETTINGS
+@given(sec_type=st.sampled_from(SEC_TYPES), state=st.sampled_from(sorted(REFUSES)), path=st.sampled_from(PATHS),
+       action=st.sampled_from(['BUY', 'SELL']), size=st.integers(min_value=1, max_value=8),
+       already_held=st.integers(min_value=0, max_value=8), offset=_limit_offsets)
+def test_an_opening_order_of_any_size_meets_the_checks_of_its_type(
+        sec_type, state, path, action, size, already_held, offset):
+    """From flat, or ADDING to a holding on the same side: every unit opens."""
+    unit = 5_000 if sec_type == 'CASH' else 1
+    quantity, held = size * unit, already_held * unit * (1 if action == 'BUY' else -1)
+    limit = None if state == 'no quote' else _limit_at(sec_type, offset)
+    result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
+    if sec_type in REFUSES[state]:
+        assert not result.is_success() and placed == []
+    else:
+        assert result.is_success(), result.error
+        assert placed == [(action, float(quantity), _order_type(limit))]
+
+
+@_SETTINGS
+@given(sec_type=st.sampled_from(SEC_TYPES), state=st.sampled_from(sorted(REFUSES)), path=st.sampled_from(PATHS),
+       action=st.sampled_from(['BUY', 'SELL']), size=st.integers(min_value=1, max_value=8),
+       beyond=st.integers(min_value=0, max_value=8), offset=_limit_offsets)
+def test_a_reduction_of_any_size_is_placed_whatever_the_gates_say(
+        sec_type, state, path, action, size, beyond, offset):
+    """Up to and including the whole position, long or short."""
+    unit = 5_000 if sec_type == 'CASH' else 1
+    quantity = size * unit
+    held = (size + beyond) * unit * (1 if action == 'SELL' else -1)
+    limit = _limit_at(sec_type, offset)
+    result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
+    assert result.is_success(), result.error
+    assert placed == [(action, float(quantity), _order_type(limit))]
+
+
+# --------------------------------------------------------------------------
+# Decisions the owner has not taken (decision 18)
+# --------------------------------------------------------------------------
+
+def _value_the_size_check_saw(path, contract, quantity, premium, account=100_000):
+    """Place a SELL-to-open at ``premium`` and return (value the risk gate was
+    handed for the size check or None if it was not asked, orders placed)."""
+    bid = premium
+    trader = started_trader(contract, held=0, portfolio_value=account, quote=(bid, round(bid * 1.1, 4), bid))
+    seen = {}
+    evaluate = trader.risk_gate.evaluate
+    trader.risk_gate.evaluate = lambda **kwargs: (seen.update(kwargs), evaluate(**kwargs))[1]
+    run(send(trader, path, contract, 'SELL', quantity, premium))
+    return seen.get('position_value'), placed_orders(trader)
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - a written option is valued at the premium it '
+                                       'collects, not at what it obliges (ten written 200-puts count as 500 '
+                                       'against a 10,000 cap)')
+@pytest.mark.parametrize('path', PATHS)
+def test_a_written_put_is_judged_on_what_it_obliges_or_is_refused(path):
+    """Ten puts written at strike 200 oblige the account to buy 200 x 100 x 10
+    = 200,000 of stock: twice a 100,000 account, twenty times its size cap."""
+    strike, contracts, multiplier = 200.0, 10, 100
+    value, placed = _value_the_size_check_saw(path, option(right='P', strike=strike), contracts, premium=0.50)
+    assert placed == [] or value >= strike * multiplier * contracts
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - the value the limits see for a written option '
+                                       'falls as its premium falls, while what it obliges does not')
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('right', ['C', 'P'])
+def test_the_value_of_a_written_option_never_falls_as_its_premium_falls(path, right):
+    values = []
+    for premium in (5.00, 0.50, 0.05):                          # the same ten contracts, further out of the money
+        value, placed = _value_the_size_check_saw(path, option(right=right), 10, premium, account=10_000_000)
+        values.append(None if not placed else value)
+    judged = [value for value in values if value is not None]   # a refusal is always acceptable
+    assert judged == sorted(judged)
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - forex is bounded by nothing under the shipped '
+                                       'default limits (the approver tier is the only value check that reaches '
+                                       'a CASH order and it is off by default)')
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+def test_a_pair_open_hundreds_of_times_the_account_is_not_placed_under_the_shipped_limits(path, action):
+    """5,000,000 EUR against GBP on a 10,000 account, default RiskLimits, no
+    approver tier, no proposal requirement: the same notional in a stock is
+    refused for size."""
+    contract = pair()
+    trader = started_trader(contract, held=0, portfolio_value=10_000)
+    run(send(trader, path, contract, action, 5_000_000))
+    assert placed_orders(trader) == []
+
+
+def _opened_in_a_sequence(path, contract, quantity, each, cap, orders=5):
+    """Send ``orders`` identical opens under a daily turnover cap; return the
+    account-currency value of those that reached the broker."""
+    trader = started_trader(contract, held=0, portfolio_value=1_000_000)
+    trader.risk_gate.limits.max_daily_open_notional = cap
+    for _ in range(orders):
+        run(send(trader, path, contract, 'BUY', quantity))
+    return len(placed_orders(trader)) * each
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_a_sequence_of_stock_opens_stops_at_the_configured_daily_bound(path):
+    """The control for the statement below: 500 shares at the 10.02 ask are
+    5,010 each; under a 12,000 daily cap two are placed and the rest refused."""
+    opened = _opened_in_a_sequence(path, INSTRUMENTS['STK'](), 500, each=5_010.0, cap=12_000.0)
+    assert opened == 10_020.0 <= 12_000.0
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - a sequence of forex opens is bounded by no '
+                                       'configured limit: the daily turnover cap exempts CASH and the approver '
+                                       'tier is per order')
+@pytest.mark.parametrize('path', PATHS)
+def test_a_sequence_of_pair_opens_stops_at_the_configured_daily_bound(path):
+    """20,000 EUR.GBP at the 0.8601 ask are 21,502.50 USD each. Under the same
+    12,000 daily cap all five are placed: 107,512.50 opened with no key and no
+    proposal."""
+    opened = _opened_in_a_sequence(path, pair(), 20_000, each=21_502.50, cap=12_000.0)
+    assert opened <= 12_000.0
