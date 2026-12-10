@@ -14,11 +14,12 @@ real backup of a 544 MB file -> 1.84 s; an exit queued behind the open was
 answered only when the read returned.
 
 This is the one file of the package that runs in real time: a second process
-cannot be put on a virtual clock. The hold is 1.5 s and the bound half of it,
-so the loop-gap xfails fail by a wide margin today (the loop stands still for
-the hold and then for the store's backoff: 1.9 to 2.2 s here) and a fix has a
-wide margin to pass in; the control - the same order with nobody holding the
-file - is held to the same bound.
+cannot be put on a virtual clock. The hold is 1.5 s - counted from the moment
+the gate BEGINS to read, so that it is the same on a slow machine - and the
+bound half of it, so the loop-gap xfails fail by a wide margin today (the loop
+stands still for the hold and then for the store's backoff: 1.9 to 2.2 s here)
+and a fix has a wide margin to pass in; the control - the same order with
+nobody holding the file - is held to the same bound.
 
 Two statements, and they do not flip together. That the LOOP keeps beating is
 BUG-68: a read in a worker thread is enough. That an EXIT queued behind the
@@ -50,7 +51,7 @@ LONGEST_GAP_S = 0.75
 _HOLDER = r'''
 import sys, time
 import duckdb
-path, how, hold = sys.argv[1], sys.argv[2], float(sys.argv[3])
+path, how = sys.argv[1], sys.argv[2]
 deadline = time.monotonic() + 20
 while True:
     try:
@@ -65,10 +66,7 @@ while True:
             raise
         time.sleep(0.02)
 print('HELD', flush=True)
-if hold:
-    time.sleep(hold)
-else:
-    sys.stdin.readline()
+sys.stdin.readline()
 connection.close()
 print('RELEASED', flush=True)
 '''
@@ -80,11 +78,12 @@ HOLDERS = [
 
 
 class _Holder:
-    """Another process holding ``path``: for ``hold`` seconds, or until it is told to let go."""
+    """Another process holding ``path`` until it is told to let go: a hold that
+    is timed by the test, never by the other process's own clock."""
 
-    def __init__(self, path, how, hold=0.0):
+    def __init__(self, path, how):
         self.process = subprocess.Popen(
-            [sys.executable, '-c', _HOLDER, path, how, str(hold)],
+            [sys.executable, '-c', _HOLDER, path, how],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         self._telling = threading.Lock()
         self._told = False
@@ -229,12 +228,39 @@ _BUG_68 = ('BUG-68: the risk gate reads the order history from DuckDB on trader_
            'event-loop gap as long; the real backup of a 544 MB file -> 1.84 s')
 
 
+def _let_go_after_the_history_read_has_begun(trader, holder, after=HOLD_S):
+    """The other process lets go of the file ``after`` seconds after the risk
+    gate's first history read has BEGUN - not that long after it took the
+    file. Returns (the list that is non-empty once the read has begun, the
+    timer). The hold the read sees is then the same however long this machine
+    took to get to the read."""
+    store = trader.risk_gate.event_store
+    read = store.query_since
+    began: list = []
+    timer = threading.Timer(after, holder.let_go)
+
+    def reading(*args, **kwargs):
+        if not began:
+            began.append(True)
+            timer.start()
+        return read(*args, **kwargs)
+
+    store.query_since = reading
+    return began, timer
+
+
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_68)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('how', HOLDERS)
 async def test_the_loop_keeps_beating_while_another_process_holds_the_file(tmp_path, how):
+    """The file is held from before the open until ``HOLD_S`` after the gate
+    has begun to read its history. A hold that ran from the moment the other
+    process took the file could be over before a slow machine reached the
+    read: the read would then find the file free, the loop would not stand
+    still, and this strict xfail would pass without anything having been fixed."""
     trader = storage_trader(tmp_path, BOOK)
-    holder = _Holder(trader.duckdb_path, how, hold=HOLD_S)
+    holder = _Holder(trader.duckdb_path, how)
+    read_began, at_the_latest = _let_go_after_the_history_read_has_begun(trader, holder)
     try:
         await asyncio.to_thread(holder.wait_until_held)
 
@@ -242,8 +268,12 @@ async def test_the_loop_keeps_beating_while_another_process_holds_the_file(tmp_p
             await _open(trader)
 
         gap = await _longest_gap_during(operation)
+        if not read_began:
+            # Not an AssertionError: the xfail expects its own assertion to fail.
+            raise LookupError('the open made no history read: nothing was measured')
         assert gap < LONGEST_GAP_S, f'the event loop stood still for {gap:.2f} s'
     finally:
+        at_the_latest.cancel()
         holder.release()
         close_trader(trader)
 
