@@ -130,6 +130,7 @@ OPENS = [
 ]
 TIER = 9_500.0                                   # the approver threshold of the keyless shapes: over 1,800 x 5.00,
                                                  # under 1,800 x a true 10.00
+APPROVER_KEY = 'the-approver-key'                # configured with the tier; no order sends it unless it says so
 # ... and the orders that only reduce a position.
 EXITS = [(path, order_type) for path in ('direct', 'expressive') for order_type in ('MARKET', 'LIMIT')]
 # ... with the approver tier configured as well: an exit never needs a key, whatever the tier makes of the quote.
@@ -174,8 +175,10 @@ async def _stage(*, held: int, age_s: float, data_type, halted, loss_recorded: b
     return trader, wire, live
 
 
-async def _send(trader, path: str, order_type: str, side: str, *, by: str = 'quantity', quantity=SHARES) -> str:
-    """Place the order; '' when it was accepted, else the refusal."""
+async def _send(trader, path: str, order_type: str, side: str, *, by: str = 'quantity', quantity=SHARES,
+                key: str = '') -> str:
+    """Place the order; '' when it was accepted, else the refusal. ``key`` is
+    the approver key the order supplies: none, unless a control says so."""
     limit = None
     if order_type == 'LIMIT':
         limit = QUOTE['ask'] if side == 'BUY' else QUOTE['bid']
@@ -183,16 +186,17 @@ async def _send(trader, path: str, order_type: str, side: str, *, by: str = 'qua
         limit = 4.50                             # below the market: the live bid is what values it
     elif order_type == 'LIMIT-KEYLESS':
         # the approver tier is configured and the order supplies no key: at the limit, the tier needs none
-        trader.approver_required_above_usd, trader.approver_key = TIER, 'the-approver-key'
+        trader.approver_required_above_usd, trader.approver_key = TIER, APPROVER_KEY
         limit = QUOTE['ask'] if side == 'BUY' else QUOTE['bid']
     try:
         if path == 'expressive':
             spec = {'order_type': 'LIMIT', 'limit_price': limit} if limit else {'order_type': 'MARKET'}
-            result = await trader.place_expressive_order(OWN, side, quantity, spec)
+            result = await trader.place_expressive_order(OWN, side, quantity, spec, approver_key=key)
         else:
             result = await TraderServiceApi(trader).place_order_simple(
                 OWN, side, equity_amount=AMOUNT if by == 'amount' else None,
-                quantity=None if by == 'amount' else quantity, limit_price=limit, market_order=limit is None)
+                quantity=None if by == 'amount' else quantity, limit_price=limit, market_order=limit is None,
+                approver_key=key)
         refusal = '' if result.is_success() else str(result.error or 'refused')
     except Exception as ex:                      # noqa: BLE001 - the direct path raises some of its refusals
         refusal = f'{type(ex).__name__}: {ex}'
@@ -267,18 +271,22 @@ def test_a_fresh_live_unhalted_quote_admits_the_open(shape, side, halted):
 def test_control_the_same_market_buy_at_twice_the_price_is_refused_by_the_position_cap():
     """Why the age of a quote matters, in one number: BUY 1,800 is 9% of the
     account at the 5.00 the Ticker holds and 18% at a true 10.00 - and at
-    10.00, on a quote that IS current, the cap refuses it."""
-    async def main():
+    10.00, on a quote that IS current, the cap refuses it. What it refuses is
+    the SIZE of the position: half the order, 9% of the account at 10.00,
+    goes out on the same quote."""
+    async def main(quantity):
         doubled = {name: (value * 2 if name != 'volume' else value) for name, value in QUOTE.items()}
         trader, wire, live = await _stage(held=0, age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled)
         try:
-            refusal = await _send(trader, 'expressive', 'MARKET', 'BUY')
-            return trader.placed, refusal
+            refusal = await _send(trader, 'expressive', 'MARKET', 'BUY', quantity=quantity)
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal
         finally:
             trader.order_tracker.close(timeout=1)
 
-    placed, refusal = asyncio.run(main())
-    assert placed == [] and 'concentration' in refusal.lower() and '18.00%' in refusal
+    placed, refusal = asyncio.run(main(SHARES))
+    assert placed == [], 'BUY 1,800 at a current 10.00 is 18% of the account, and it went out'
+    placed, refusal = asyncio.run(main(SHARES // 2))
+    assert placed == [float(SHARES // 2)], f'BUY 900 at a current 10.00 is 9% of the account, and was refused: {refusal}'
 
 
 @pytest.mark.parametrize('path', ['direct', 'expressive'])
@@ -287,18 +295,21 @@ def test_control_the_same_keyless_limit_buy_at_twice_the_price_is_refused_by_the
     values an open at the live quote; a client's limit can push that value
     up, never down. BUY 1,800 LIMIT 5.00 with no key is worth 9,000 to a
     9,500 tier while the quote says 5.00 - and 18,000, key required, when a
-    quote that IS current says 10.00."""
-    async def main():
+    quote that IS current says 10.00. What it is refused for is the key: with
+    the approver's key the same order goes out on the same quote."""
+    async def main(key):
         doubled = {name: (value * 2 if name != 'volume' else value) for name, value in QUOTE.items()}
         trader, wire, live = await _stage(held=0, age_s=1.0, data_type=MarketDataType.LIVE, halted=None, quote=doubled)
         try:
-            refusal = await _send(trader, path, 'LIMIT-KEYLESS', 'BUY')
-            return trader.placed, refusal
+            refusal = await _send(trader, path, 'LIMIT-KEYLESS', 'BUY', key=key)
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal
         finally:
             trader.order_tracker.close(timeout=1)
 
-    placed, refusal = asyncio.run(main())
-    assert placed == [] and 'approver' in refusal.lower() and '$18,000.00' in refusal, refusal
+    placed, refusal = asyncio.run(main(''))
+    assert placed == [], 'a keyless BUY 1,800 LIMIT 5.00 went out while a current quote says 10.00: 18,000 against 9,500'
+    placed, refusal = asyncio.run(main(APPROVER_KEY))
+    assert placed == [float(SHARES)], f'the same order WITH the approver key was refused: {refusal}'
 
 
 HELD = 600                                       # for the orders that cross a position: 600 held, 2,400 ordered
