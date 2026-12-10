@@ -227,7 +227,44 @@ def test_a_batch_asks_for_every_contract_as_a_snapshot_of_the_kind_the_caller_as
     assert wire.rx._streaming_contracts == {} and wire.cancels() == []
 
 
+def test_a_batch_row_names_where_its_instrument_is_listed_and_its_route_only_when_no_listing_is_known():
+    """What `orders`, a scan and a sleeve's price list show beside each quote.
+    SMART is a router, not a venue: the row of a stock routed through it names
+    the exchange the stock is LISTED on, each row its own; a contract that
+    names no listing is shown by its route."""
+    unlisted = stock(72063691, 'BRK B', primary='')                 # routed through SMART, listing not stated
+    contracts = [AAPL, BHP, unlisted]
+
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshots_batch(contracts))
+        await asyncio.sleep(0.05)
+        for contract in contracts:
+            wire.quote(wire.request_id(contract.conId), bid=9.9, ask=10.1, last=10.0, close=9.8, volume=5.0)
+        return await pending
+
+    rows = run_virtual(main)
+    assert {row['conId']: row['exchange'] for row in rows} == {
+        AAPL.conId: 'NASDAQ', BHP.conId: 'ASX', unlisted.conId: 'SMART'}
+
+
 # --------------------------------------------------------------------------- what is left behind
+def _relays(wire: Wire) -> list:
+    """Record the relay each quote request listens through (the Subject
+    ``__subscribe_contract`` hands back), so a test can count who is still
+    listening to it."""
+    relays: list = []
+    subscribe = wire.rx._IBAIORx__subscribe_contract
+
+    def recording(*args, **kwargs):
+        relay = subscribe(*args, **kwargs)
+        relays.append(relay)
+        return relay
+
+    wire.rx._IBAIORx__subscribe_contract = recording
+    return relays
+
+
 def test_the_callers_own_subscription_is_released_when_the_quote_is_answered():
     """A quote request listens to the instrument's ticks through a relay of its
     own. When the answer is in, the request stops listening to that relay.
@@ -235,15 +272,7 @@ def test_the_callers_own_subscription_is_released_when_the_quote_is_answered():
     BUG-106, pinned in tests/invariants/test_quote_request_leaves_feed.py.)"""
     async def main():
         wire = Wire()
-        relays = []
-        subscribe = wire.rx._IBAIORx__subscribe_contract
-
-        def recording(*args, **kwargs):
-            relay = subscribe(*args, **kwargs)
-            relays.append(relay)
-            return relay
-
-        wire.rx._IBAIORx__subscribe_contract = recording
+        relays = _relays(wire)
         pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
         await asyncio.sleep(0.05)
         listening = [len(relay.observers) for relay in relays]
@@ -253,6 +282,27 @@ def test_the_callers_own_subscription_is_released_when_the_quote_is_answered():
     while_waiting, afterwards = run_virtual(main)
     assert while_waiting == [1], 'one relay, with the request listening to it'
     assert afterwards == [0], 'the answered request is still subscribed to its relay'
+
+
+def test_the_callers_own_subscription_is_released_when_the_quote_is_given_up_on():
+    """... and when no answer comes. The relay of a request stays subscribed
+    to the shared tick stream for the life of the connection (BUG-106), so a
+    request that was given up on and kept listening to its relay would be
+    called again by every later tick of that instrument - one more dead
+    listener for each quote that timed out."""
+    async def main():
+        wire = Wire()
+        relays = _relays(wire)
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.05)
+        listening = [len(relay.observers) for relay in relays]
+        with pytest.raises(TimeoutError):
+            await pending                                            # nobody answers: the hard wait runs out
+        return listening, [len(relay.observers) for relay in relays]
+
+    while_waiting, afterwards = run_virtual(main)
+    assert while_waiting == [1], 'one relay, with the request listening to it'
+    assert afterwards == [0], 'the request that was given up on is still subscribed to its relay'
 
 
 def test_a_request_for_generic_ticks_is_never_answered_from_the_live_ticker_without_asking():

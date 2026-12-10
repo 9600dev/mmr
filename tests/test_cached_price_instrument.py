@@ -285,3 +285,60 @@ async def test_the_daily_opening_budget_is_spent_at_the_orders_own_price(path, c
         assert 'turnover' in refusal.lower() or 'notional' in refusal.lower(), refusal
     finally:
         trader.order_tracker.close(timeout=1)
+
+
+# --------------------------------------------------------------------------- as the code stands: no book, a last trade
+NO_BOOK = dict(bid=-1, ask=-1, last=10.0, close=11.0, volume=1_000.0)      # after the close, as IBKR words it
+
+
+@pytest.mark.asyncio
+async def test_today_a_market_open_with_no_book_is_valued_behind_ibkrs_minus_one_on_the_expressive_path_only():
+    """PIN OF TODAY'S BEHAVIOUR, for the owner (decision 14) - not a statement
+    that it is right.
+
+    After the close a stream holds bid = ask = -1 beside the day's last trade.
+    The expressive path values a market open at the marketable side, then the
+    last trade, then the previous close: IBKR's "no quote" is passed over and
+    the order is judged on the prices behind it - placed when it is inside the
+    position cap at both, refused when it is over the cap at both, and
+    recorded at the last. The direct path reads the book and nothing behind
+    it: there the same order has no value, and is refused whatever its size.
+
+    That -1 is never TAKEN for a price is the invariant
+    (tests/invariants/test_no_quote_is_not_a_price.py). That the search goes
+    on past it - on one order path and not on the other - is a choice nothing
+    else pins: stopping at the -1 on the expressive path refuses the open,
+    which is safe, and changes what an order sent after hours does."""
+    streams = ((CHEAP, CHEAP_QUOTE), (OWN, NO_BOOK), (DEAR, DEAR_QUOTE))
+
+    # the cap is 10% of 1,000,000. 9,000 shares are 90,000 at the last and 99,000 at the close: inside it at both
+    trader, wire = _world(streams=streams)
+    try:
+        result = await _place(trader, 'expressive', OWN, 'BUY', 9_000)
+        assert result.is_success(), f'a market open inside the cap at every price behind the -1 was refused: {result.error}'
+        (record,) = _records(trader)
+        assert record['notional_evaluable'] is True and record['notional'] == 9_000 * 10.0
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+    # 12,000 shares are 120,000 at the last and 132,000 at the close: over it at both
+    trader, wire = _world(streams=streams)
+    try:
+        result = await _place(trader, 'expressive', OWN, 'BUY', 12_000)
+        assert not result.is_success() and trader.placed == [] and _records(trader) == []
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+    # the direct path: 100 shares - 1,000 at any price here - and no value to judge them at
+    trader, wire = _world(streams=streams)
+    try:
+        try:
+            result = await _place(trader, 'direct', OWN, 'BUY', 100)
+            refused = not result.is_success()
+        except Exception as ex:                  # noqa: BLE001 - the direct path raises its refusals
+            assert not isinstance(ex, (AttributeError, NameError, KeyError, TypeError)), (
+                f'not a refusal - the order path fell over: {ex!r}')
+            refused = True
+        assert refused and trader.placed == [] and _records(trader) == []
+    finally:
+        trader.order_tracker.close(timeout=1)

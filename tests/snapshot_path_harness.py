@@ -20,6 +20,11 @@ and nothing on the wall: the bounds can be asserted exactly, in both
 directions, on a busy machine. Do not use it for code that hands work to a
 thread (``asyncio.to_thread``): the clock would run ahead while the thread
 works. The order paths do that; they are driven on an ordinary loop.
+
+A path that begins on the CLIENT's side of the RPC - ``MMR.approve`` sizing a
+proposal's amount on a quote it asks the server for - is driven through
+``InProcessRpc``: the SDK's client with the ZMQ hop taken out, each call
+landing on the real server method.
 """
 from __future__ import annotations
 
@@ -115,6 +120,48 @@ def stock(con_id: int, symbol: str, currency: str = 'USD', exchange: str = 'SMAR
           primary: str = 'NASDAQ') -> Contract:
     return Contract(secType='STK', conId=con_id, symbol=symbol, exchange=exchange,
                     primaryExchange=primary, currency=currency)
+
+
+class InProcessRpc:
+    """The SDK's RPC client with the ZMQ hop taken out.
+
+    ``MMR`` reaches trader_service through ``client.rpc(return_type=...)``,
+    which hands back a proxy whose every method call is one request. Here
+    each call runs the REAL server method - a method of the ``TraderServiceApi``
+    an ``RPCServer`` would dispatch to - on the server's event loop, and gives
+    its result (or its exception) to the calling thread. So a test can put the
+    real client-side code (``MMR.approve``) in front of the real server-side
+    code with nothing of either replaced.
+
+    The SDK is synchronous and blocks on each call, so it must run on a
+    thread of its own (``asyncio.to_thread``) while ``loop`` runs the server:
+    that is why this is for ordinary event loops, not ``run_virtual``.
+
+    What is NOT reproduced: serialization. Over ZMQ an argument and a result
+    are copies (msgpack / the restricted unpickler); here they are the objects
+    themselves.
+    """
+    is_setup = True
+
+    def __init__(self, api: Any, loop: asyncio.AbstractEventLoop, timeout: float = 60.0) -> None:
+        self._api, self._loop, self._timeout = api, loop, timeout
+
+    def rpc(self, return_type: Any = None) -> 'InProcessRpc':
+        return self
+
+    def __getattr__(self, name: str) -> Callable[..., Any]:
+        method = getattr(self._api, name)
+        if not getattr(method, '_is_rpc_method', False):
+            raise AttributeError(f'{name} is not an RPC method of {type(self._api).__name__}')
+
+        def call(*args: Any, **kwargs: Any) -> Any:
+            async def on_the_server() -> Any:
+                result = method(*args, **kwargs)
+                return await result if asyncio.iscoroutine(result) else result
+
+            return asyncio.run_coroutine_threadsafe(on_the_server(), self._loop).result(self._timeout)
+
+        return call
 
 
 class Wire:
