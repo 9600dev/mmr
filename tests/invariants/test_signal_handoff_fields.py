@@ -341,3 +341,75 @@ class TestNumbersTheExecutorCannotUse:
     def test_control_finite_numbers_arrive_finite(self, signal, ctx, conid, bar):
         work = _through_the_runtime(_deployed(ctx, StrategyState.RUNNING), conid, signal, bar)
         assert math.isfinite(work.probability) and math.isfinite(work.risk) and math.isfinite(work.quantity)
+
+
+# ---------------------------------------------------------------------------
+# A field nobody stated.
+# ---------------------------------------------------------------------------
+
+# What a signal may state beyond its action, and what a deployment may grant
+# beyond the arm - each with a value that is not the "nothing stated" one.
+_A_SIGNAL_STATES = {'probability': 0.37, 'risk': 0.81, 'quantity': 25.0, 'close_by_time': dt.time(15, 45),
+                    'max_hold_bars': 12}
+_A_DEPLOYMENT_GRANTS = {'pyramid_max_adds': 2, 'trade_amount': 2000.0, 'manifest_allowed_conids': [1111],
+                        'manifest_direction': 'long', 'manifest_max_opens_per_day': 3,
+                        'manifest_max_opens_per_hour': 2, 'deployment_generation': 'g' * 32}
+# What the executor must be told when that was never stated: no confidence, no
+# size, no exit rule; no pyramiding, no fixed notional, no envelope, no generation.
+_NOTHING_STATED = {'probability': 0.0, 'risk': 0.0, 'quantity': 0.0, 'close_by_time': None, 'max_hold_bars': None,
+                   'pyramid_max_adds': 0, 'trade_amount': 0.0, 'manifest_allowed_conids': None,
+                   'manifest_direction': None, 'manifest_max_opens_per_day': None,
+                   'manifest_max_opens_per_hour': None, 'deployment_generation': ''}
+_OPTIONAL = sorted(_NOTHING_STATED)
+
+
+def _handed_over_when_only_these_are_stated(stated):
+    """The SignalWork for a signal and a deployment object that HAVE only the
+    attributes in ``stated`` (beyond the ones every signal and deployment has)."""
+    signal = SimpleNamespace(action=Action.BUY, **{name: value for name, value in _A_SIGNAL_STATES.items()
+                                                   if name in stated})
+    deployment = SimpleNamespace(params={}, auto_execute=True, paper_only=False,
+                                 **{name: value for name, value in _A_DEPLOYMENT_GRANTS.items() if name in stated})
+    return build_signal_work(signal, deployment, StrategyState.RUNNING, 1111, BAR, name='deployed',
+                             bar_size=BarSize.Mins5)
+
+
+def _assert_nothing_was_invented(work, stated):
+    for name in _OPTIONAL:
+        expected = {**_A_SIGNAL_STATES, **_A_DEPLOYMENT_GRANTS}[name] if name in stated else _NOTHING_STATED[name]
+        value = getattr(work, name)
+        assert value == expected and type(value) is type(expected), (
+            f'{name} was {"stated as " + repr(expected) if name in stated else "never stated"} '
+            f'and the executor was told {value!r}')
+
+
+class TestNothingIsInventedForAFieldNobodyStated:
+    """A signal or a deployment object that predates a field does not have it.
+    The executor is then told that nothing was stated - never a default
+    confidence, size, exit rule, notional, envelope or generation that would
+    size an order or let one through."""
+
+    def test_a_signal_that_states_only_its_action_and_a_deployment_that_grants_only_the_arm(self):
+        """The case to read first."""
+        work = _handed_over_when_only_these_are_stated(set())
+        assert (work.probability, work.risk, work.quantity) == (0.0, 0.0, 0.0)
+        assert work.close_by_time is None and work.max_hold_bars is None
+        assert (work.pyramid_max_adds, work.trade_amount) == (0, 0.0)
+        assert work.manifest_allowed_conids is None and work.manifest_direction is None
+        assert work.manifest_max_opens_per_day is None and work.manifest_max_opens_per_hour is None
+        assert work.deployment_generation == ''
+        assert work.auto_execute is True and work.action is Action.BUY and work.conid == 1111
+
+    @pytest.mark.parametrize('missing', _OPTIONAL)
+    def test_one_missing_field_changes_that_field_and_no_other(self, missing):
+        stated = set(_OPTIONAL) - {missing}
+        _assert_nothing_was_invented(_handed_over_when_only_these_are_stated(stated), stated)
+
+    @pytest.mark.parametrize('present', _OPTIONAL)
+    def test_one_stated_field_is_carried_and_no_other_appears(self, present):
+        _assert_nothing_was_invented(_handed_over_when_only_these_are_stated({present}), {present})
+
+    @_SETTINGS
+    @given(stated=st.sets(st.sampled_from(_OPTIONAL)))
+    def test_for_every_combination_of_stated_and_missing_fields(self, stated):
+        _assert_nothing_was_invented(_handed_over_when_only_these_are_stated(stated), stated)
