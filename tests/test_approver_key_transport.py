@@ -375,9 +375,9 @@ def test_an_automated_approval_states_that_it_carries_no_key(relative_path, expe
     assert not keyless, f'{relative_path}: approve() without approver_key=\'\' at lines {keyless}'
 
 
-def _auto_open_above_the_threshold(ctx):
+def _auto_open_above_the_threshold(ctx, threshold=30.0):
     """A strategy signal sized 4 x 10.00 = 40 against a 30 threshold."""
-    ctx.server.approver_required_above_usd = 30.0
+    ctx.server.approver_required_above_usd = threshold
     ctx.server.approver_key = SERVER_KEY
     ctx.manager._process_signal(ctx.work())
     opening, = ctx.manager.intents.all(strategy=ctx.owner, conid=ctx.contract.conId, kind='OPEN')
@@ -393,6 +393,23 @@ def test_control_an_auto_open_above_the_threshold_is_refused_without_a_key(nativ
     _auto_open_above_the_threshold(ctx)
 
     assert ctx.server.placed == []
+    assert [call['approver_key'] for call in ctx.rpc_calls] == ['']
+
+
+@pytest.mark.parametrize('threshold', [41.0, 0.0], ids=['the threshold is above the order', 'the tier is off'])
+def test_control_the_same_auto_open_is_placed_when_the_tier_does_not_apply(
+        native_submit_owner, monkeypatch, threshold):
+    """The other half of the control above: that refusal is the TIER's and
+    nothing else's. With the threshold one above the order's 40.00, or with
+    the tier switched off, the same signal through the same fixture is placed
+    - so the BUG-29 regression below cannot pass because the open is refused
+    for some unrelated reason."""
+    _set_env(monkeypatch, None)
+    ctx = native_submit_owner
+
+    _auto_open_above_the_threshold(ctx, threshold=threshold)
+
+    assert [(trade.order.action, float(trade.order.totalQuantity)) for trade in ctx.server.placed] == [('BUY', 4.0)]
     assert [call['approver_key'] for call in ctx.rpc_calls] == ['']
 
 
