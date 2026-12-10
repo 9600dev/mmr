@@ -7,20 +7,44 @@ This file holds what a spec must not - the mechanism:
   1. The ``deal`` contracts on ``is_expired`` and ``proposal_ttl`` hold on
      generated inputs and are live on every call.
 
-  2. The contracts change nothing. They were added to functions the trader runs
-     on its executor thread and the approval path runs before every order, so
-     a call must return what it returned, and raise what it raised, before the
-     decorators existed - arguments outside the signature included - and
-     nothing in the process may be replaced while it runs. Two things ``deal``
-     does by default would break that, and are therefore absent:
-       * ``@deal.has()`` swaps the process-wide ``sys.stdout``, ``sys.stderr``
-         and ``socket.socket`` for stand-ins that raise, for the duration of
-         every call;
-       * ``@deal.raises`` compares exception types exactly and replaces an
-         undeclared one with ``deal.RaisesContractError`` - an AssertionError
-         with an empty message. ``TypeError`` and ``AttributeError`` are
-         declared, because they are what a call outside the signature raises.
-     One difference remains and is pinned below rather than left to be found.
+  2. What the contracts change, exactly. They were added to functions the
+     trader runs on its executor thread and the approval path runs before
+     every order, so the claim has to be precise:
+
+       * a call that RETURNED before the decorators existed returns the same
+         value - for EVERY argument, of the documented types or not. The
+         postconditions read an argument only where it is ``None`` or an exact
+         builtin (``type(x) is str / int / float / datetime / timedelta``), so
+         checking them runs no method an argument could override. (An earlier
+         form used ``isinstance`` and ``==``: a float subclass whose
+         ``__float__`` disagrees with its ordering, a value that answers
+         ``== ''`` differently the second time, or a pandas index in place of
+         an instant then turned a returning call into one that raised. Those
+         are pinned in section 2b.)
+       * a call that RAISED raises the same exception, type and text, when
+         its exact type is one of those declared - which covers everything a
+         call outside the signature raises (``TypeError``, ``AttributeError``)
+         and every documented refusal;
+       * nothing in the process is replaced while a call runs (no
+         ``@deal.has()``, which swaps the process-wide ``sys.stdout``,
+         ``sys.stderr`` and ``socket.socket`` for stand-ins that raise).
+
+     Two differences remain. Both are inherent in ``deal``, neither can be
+     removed by a contract, and both are pinned in section 2c rather than
+     left to be found:
+
+       (a) ``@deal.raises`` compares exception types EXACTLY. An exception of
+           any other exact type - a SUBCLASS of a declared one included -
+           reaches the caller as ``deal.RaisesContractError`` (an
+           AssertionError with an empty message) with the original chained.
+           In both functions it takes an argument whose own method raises
+           (``__eq__``, ``__float__``, ``__repr__``; a ``tzinfo``), the
+           abstract ``datetime.tzinfo()``, or a third-party type (pandas'
+           ``OutOfBoundsDatetime`` is a ``ValueError``) to produce one.
+       (b) ``deal`` keeps ONE process-wide switch (``deal.state.debug``) and
+           turns it off while it checks a call's contracts, twice per call.
+           Nothing is replaced and no result changes; a contracted function
+           called on another thread in that instant runs unchecked.
 
   3. What declaring those two types costs: CrossHair no longer reports them.
      "The documented argument types never raise them" - which is what
@@ -36,12 +60,15 @@ module die here.
 from __future__ import annotations
 
 import datetime as dt
+import inspect
 import math
 import socket
 import sys
+import weakref
 from zoneinfo import ZoneInfo
 
 import deal
+import numpy as np
 import pandas as pd
 import pytest
 from hypothesis import given, settings, strategies as st
@@ -64,6 +91,16 @@ _PURE = settings(deadline=None)
 # of the ordinary suite; the mutants are killed by the others.)
 BARE_IS_EXPIRED = deal.introspection.unwrap(is_expired)
 BARE_PROPOSAL_TTL = deal.introspection.unwrap(proposal_ttl)
+
+# The same two as plain Python, with nothing between the caller and the body.
+# In the ordinary suite these ARE the two above. In the mutation sandbox the
+# trampoline dispatches to copies that carry the contracts again, so there a
+# call passes TWO layers of contracts and only the end of the __wrapped__ chain
+# is the body itself; the tests of section 2c, which are about what a contract
+# layer adds, need that one.
+PLAIN_IS_EXPIRED = inspect.unwrap(is_expired)
+PLAIN_PROPOSAL_TTL = inspect.unwrap(proposal_ttl)
+CONTRACT_LAYERS = 1 if PLAIN_IS_EXPIRED is BARE_IS_EXPIRED else 2
 
 
 def _outcome(function, *args, **kwargs):
@@ -197,24 +234,344 @@ def test_the_contracts_change_no_outcome_of_proposal_ttl(hours):
     assert _outcome(proposal_ttl, hours) == _outcome(BARE_PROPOSAL_TTL, hours)
 
 
-class _RefusesToBeANumber:
-    """A value whose own conversion fails with an error deal has not been told about."""
+# --------------------------------------------------------------------------
+# 2b. Values that misbehave: a call that returned still returns
+# --------------------------------------------------------------------------
+# None of these is a value a configuration, the proposal store or the clock can
+# deliver. Each one made a contract of this module - in the form it first had -
+# raise out of a call that returns without contracts, because a postcondition
+# asked the VALUE a question the body had already asked it (or asked for the
+# truth of an answer that has none). The postconditions now look only at None
+# and at exact builtins, and every one of these calls returns what it returned.
+
+class _LyingFloat(float):
+    """5.0 by every comparison; -1.0 when asked to be a float."""
 
     def __float__(self):
-        raise RuntimeError('the value itself refused to be a number')
+        return -1.0
 
 
-def test_the_one_difference_an_undeclared_error_from_the_value_itself_is_a_contract_error():
-    """Pinned so that it is not rediscovered. deal compares exception types
-    EXACTLY, so an error of any other type - here a RuntimeError raised by the
-    argument's own ``__float__``, which the function without contracts lets
-    through as it is - reaches the caller as ``deal.RaisesContractError`` with
-    the original chained. No value a configuration can deliver does this
-    (section 3)."""
+class _LyingInt(int):
+    def __float__(self):
+        return -1.0
+
+
+class _BackwardsFloat(float):
+    """An honest ``float()`` and an ordering that is the wrong way round."""
+
+    def __le__(self, other):
+        return not float.__le__(self, other)
+
+
+class _SecondThoughts:
+    """Not the empty string the first time it is asked; the empty string afterwards."""
+
+    __hash__ = None     # type: ignore[assignment]
+
+    def __init__(self):
+        self.asked = 0
+
+    def __eq__(self, other):
+        self.asked += 1
+        return self.asked > 1
+
+    def __float__(self):
+        return 6.0
+
+
+class _FirstThoughts(_SecondThoughts):
+    """The empty string the first time it is asked, and never again."""
+
+    def __eq__(self, other):
+        self.asked += 1
+        return self.asked == 1
+
+
+class _EmptyLookalike(str):
+    """A str subclass that says it equals everything."""
+
+    __hash__ = str.__hash__
+
+    def __eq__(self, other):
+        return True
+
+
+_MISBEHAVING_HOURS = [
+    pytest.param(lambda: _LyingFloat(5.0), None, id='a float whose __float__ says -1'),
+    pytest.param(lambda: _LyingInt(5), None, id='an int whose __float__ says -1'),
+    pytest.param(lambda: _BackwardsFloat(5.0), dt.timedelta(hours=5), id='a float ordered backwards, positive'),
+    pytest.param(lambda: _BackwardsFloat(-5.0), None, id='a float ordered backwards, negative'),
+    pytest.param(_SecondThoughts, dt.timedelta(hours=6), id="== '' only the second time it is asked"),
+    pytest.param(_FirstThoughts, DAY, id="== '' only the first time it is asked"),
+    pytest.param(lambda: _EmptyLookalike('6'), DAY, id='a str subclass that equals everything'),
+    pytest.param(lambda: np.float64(5.0), dt.timedelta(hours=5), id='numpy.float64(5)'),
+    pytest.param(lambda: np.float64(-5.0), None, id='numpy.float64(-5)'),
+    pytest.param(lambda: np.int64(7), dt.timedelta(hours=7), id='numpy.int64(7)'),
+    pytest.param(lambda: np.array(['']), DAY, id="a one-element array that equals ''"),
+]
+
+
+@pytest.mark.parametrize('make, expected', _MISBEHAVING_HOURS)
+def test_a_ttl_value_that_misbehaves_gets_the_answer_it_got_without_contracts(make, expected):
+    """What the body decides on is ``float(hours)`` and the first answer to
+    ``hours == ''``; the result follows from those and nothing else. (Each
+    value is built afresh for each call: some of them keep count.)"""
+    assert proposal_ttl(make()) == expected
+    assert _outcome(proposal_ttl, make()) == _outcome(BARE_PROPOSAL_TTL, make())
+    assert _outcome(proposal_expiry.proposal_ttl_from_config, {'proposal_ttl_hours': make()}) == _outcome(
+        BARE_PROPOSAL_TTL, make())
+
+
+class _InstantReadOnce(dt.datetime):
+    """A naive instant whose zone can be read once - which is how often the rule reads it."""
+
+    def __new__(cls, *args, **kwargs):
+        self = super().__new__(cls, *args, **kwargs)
+        self.reads = 0
+        return self
+
+    @property
+    def tzinfo(self):
+        self.reads += 1
+        if self.reads > 1:
+            raise RuntimeError('the zone was read a second time')
+        return None
+
+
+class _ComparedOnce(dt.timedelta):
+    """A TTL that can be compared once - which is how often the rule compares it."""
+
+    def __new__(cls, *args, **kwargs):
+        self = super().__new__(cls, *args, **kwargs)
+        self.asked = 0
+        return self
+
+    def __lt__(self, other):
+        self.asked += 1
+        if self.asked > 1:
+            raise RuntimeError('the TTL was compared a second time')
+        return dt.timedelta.__lt__(self, other)
+
+
+_MISBEHAVING_INSTANTS = [
+    pytest.param(lambda: (CREATED, _InstantReadOnce(2026, 11, 9, 12), DAY), 'True', id='a zone that can be read once'),
+    pytest.param(lambda: (CREATED, FOUR_DAYS_LATER, _ComparedOnce(hours=24)), 'True',
+                 id='a TTL that can be compared once'),
+    pytest.param(lambda: (CREATED, pd.DatetimeIndex([FOUR_DAYS_LATER, CREATED]), DAY), 'array([ True, False])',
+                 id='a pandas index of two instants'),
+    pytest.param(lambda: (CREATED, FOUR_DAYS_LATER, pd.TimedeltaIndex([DAY, 5 * DAY])), 'array([ True, False])',
+                 id='a pandas index of two TTLs'),
+    pytest.param(lambda: (CREATED, FOUR_DAYS_LATER, np.array([1, 5], dtype='timedelta64[D]')),
+                 'array([ True, False])', id='a numpy array of two TTLs'),
+    pytest.param(lambda: (CREATED, FOUR_DAYS_LATER, pd.NA), '<NA>', id='pandas.NA as the TTL'),
+    pytest.param(lambda: (pd.Timestamp(CREATED), pd.Timestamp(FOUR_DAYS_LATER), pd.Timedelta(days=1)), 'True',
+                 id='pandas scalars throughout'),
+    pytest.param(lambda: (CREATED, pd.NaT, DAY), 'False', id='pandas.NaT as now'),
+]
+
+
+@pytest.mark.parametrize('make, shown', _MISBEHAVING_INSTANTS)
+def test_an_instant_or_a_ttl_that_misbehaves_gets_the_answer_it_got_without_contracts(make, shown):
+    """``is_expired`` returns whatever the arithmetic of its arguments returns
+    - for a pandas index that is an ARRAY of answers, for ``pandas.NA`` it is
+    ``NA``. A postcondition that compared such a result again asked for its
+    truth value, and raised."""
+    assert repr(is_expired(*make())) == shown
+    assert _outcome(is_expired, *make()) == _outcome(BARE_IS_EXPIRED, *make())
+
+
+# --------------------------------------------------------------------------
+# 2c. The two differences that remain
+# --------------------------------------------------------------------------
+
+class _OwnValueError(ValueError):
+    pass
+
+
+class _OwnTypeError(TypeError):
+    pass
+
+
+class _OwnOverflowError(OverflowError):
+    pass
+
+
+class _OwnAttributeError(AttributeError):
+    pass
+
+
+class _EqRaises:
+    __hash__ = None     # type: ignore[assignment]
+
+    def __init__(self, error):
+        self.error = error
+
+    def __eq__(self, other):
+        raise self.error
+
+
+class _FloatRaises:
+    def __init__(self, error):
+        self.error = error
+
+    def __float__(self):
+        raise self.error
+
+
+class _ReprRaises:
+    def __repr__(self):
+        raise RuntimeError('this value cannot be shown')
+
+
+class _Gone:
+    pass
+
+
+def _a_weak_reference_to_an_object_that_is_gone():
+    target = _Gone()
+    proxy = weakref.proxy(target)
+    del target
+    return proxy
+
+
+class _ZoneThatRaises(dt.tzinfo):
+    def __init__(self, error):
+        self.error = error
+
+    def utcoffset(self, when):
+        raise self.error
+
+
+def _in_zone(zone):
+    return FOUR_DAYS_LATER.replace(tzinfo=zone)
+
+
+_UNDECLARED_FROM_PROPOSAL_TTL = [
+    pytest.param(lambda: _FloatRaises(RuntimeError('the value itself refused to be a number')), RuntimeError,
+                 id='__float__ raises RuntimeError'),
+    pytest.param(lambda: _FloatRaises(_OwnOverflowError('own')), _OwnOverflowError,
+                 id='__float__ raises a SUBCLASS of OverflowError'),
+    pytest.param(lambda: _EqRaises(_OwnValueError('own')), _OwnValueError, id='__eq__ raises a SUBCLASS of ValueError'),
+    pytest.param(lambda: _EqRaises(_OwnTypeError('own')), _OwnTypeError, id='__eq__ raises a SUBCLASS of TypeError'),
+    pytest.param(lambda: _EqRaises(KeyError('own')), KeyError, id='__eq__ raises KeyError'),
+    pytest.param(_ReprRaises, RuntimeError, id='__repr__ raises while the value is being refused'),
+    pytest.param(_a_weak_reference_to_an_object_that_is_gone, ReferenceError,
+                 id='a weak reference to an object that is gone'),
+]
+
+_UNDECLARED_FROM_IS_EXPIRED = [
+    pytest.param(lambda: (CREATED, _in_zone(dt.tzinfo()), DAY), NotImplementedError,
+                 id='now in the abstract datetime.tzinfo()'),
+    pytest.param(lambda: (_in_zone(dt.tzinfo()), FOUR_DAYS_LATER, DAY), NotImplementedError,
+                 id='created_at in the abstract datetime.tzinfo()'),
+    pytest.param(lambda: (CREATED, _in_zone(_ZoneThatRaises(_OwnValueError('own'))), DAY), _OwnValueError,
+                 id='a zone raises a SUBCLASS of ValueError'),
+    pytest.param(lambda: (CREATED, _in_zone(_ZoneThatRaises(_OwnTypeError('own'))), DAY), _OwnTypeError,
+                 id='a zone raises a SUBCLASS of TypeError'),
+    pytest.param(lambda: (CREATED, _in_zone(_ZoneThatRaises(_OwnOverflowError('own'))), DAY), _OwnOverflowError,
+                 id='a zone raises a SUBCLASS of OverflowError'),
+    pytest.param(lambda: (CREATED, _in_zone(_ZoneThatRaises(_OwnAttributeError('own'))), DAY), _OwnAttributeError,
+                 id='a zone raises a SUBCLASS of AttributeError'),
+    pytest.param(lambda: (CREATED, _in_zone(_ZoneThatRaises(KeyError('own'))), DAY), KeyError,
+                 id='a zone raises KeyError'),
+    pytest.param(lambda: (pd.Timestamp.min, pd.Timestamp.max, DAY), pd.errors.OutOfBoundsDatetime,
+                 id='pandas: OutOfBoundsDatetime, a SUBCLASS of ValueError'),
+    pytest.param(lambda: (CREATED, _a_weak_reference_to_an_object_that_is_gone(), DAY), ReferenceError,
+                 id='a weak reference to an object that is gone'),
+]
+
+
+def _assert_replaced_by_a_contract_error(contracted, bare, make_arguments, original):
+    with pytest.raises(original) as without_contracts:
+        bare(*make_arguments())
+    assert type(without_contracts.value) is original, 'the scenario: the function itself raises exactly this'
     with pytest.raises(deal.RaisesContractError) as violation:
-        proposal_ttl(_RefusesToBeANumber())
-    assert isinstance(violation.value.__cause__, RuntimeError)
-    assert 'refused to be a number' in str(violation.value.__cause__)
+        contracted(*make_arguments())
+    cause = violation.value.__cause__
+    assert type(cause) is original and str(cause) == str(without_contracts.value), 'the original is chained, intact'
+    assert isinstance(violation.value, AssertionError) and not isinstance(violation.value, original)
+
+
+@pytest.mark.parametrize('make, original', _UNDECLARED_FROM_PROPOSAL_TTL)
+def test_difference_a_in_proposal_ttl_an_undeclared_exact_type_is_a_contract_error(make, original):
+    """Pinned so that it is not rediscovered. ``deal`` compares exception types
+    EXACTLY, so an exception of any type that is not literally ``ValueError``,
+    ``OverflowError`` or ``TypeError`` - a subclass of one of them included -
+    reaches the caller as ``deal.RaisesContractError`` with the original
+    chained. Here only the value's own methods can raise one; no value a
+    configuration can deliver does (section 3)."""
+    _assert_replaced_by_a_contract_error(proposal_ttl, PLAIN_PROPOSAL_TTL, lambda: (make(),), original)
+
+
+@pytest.mark.parametrize('make, original', _UNDECLARED_FROM_IS_EXPIRED)
+def test_difference_a_in_is_expired_an_undeclared_exact_type_is_a_contract_error(make, original):
+    """The same in ``is_expired``: the abstract ``datetime.tzinfo()`` (its
+    ``utcoffset`` raises NotImplementedError), a zone or another argument
+    whose own method raises, a third-party subclass of a declared type. No
+    datetime the store or the clock delivers does this (section 3)."""
+    _assert_replaced_by_a_contract_error(is_expired, PLAIN_IS_EXPIRED, make, original)
+
+
+@pytest.mark.parametrize('error', [_OwnValueError('own'), _OwnTypeError('own'), UnicodeError('own')],
+                         ids=lambda error: type(error).__name__)
+def test_a_type_or_value_error_from_the_conversion_is_the_documented_refusal_whatever_its_subclass(error):
+    """The other side of difference (a), so that it is not overstated: what
+    ``float()`` raises is caught by the function itself - subclasses included
+    - and becomes the documented ValueError before deal sees it."""
+    with pytest.raises(ValueError) as refusal:
+        proposal_ttl(_FloatRaises(error))
+    assert type(refusal.value) is ValueError and 'proposal_ttl_hours must be a number of hours' in str(refusal.value)
+    assert _outcome(proposal_ttl, _FloatRaises(error))[:2] == _outcome(BARE_PROPOSAL_TTL, _FloatRaises(error))[:2]
+
+
+class _RecordedSwitch:
+    """Stands in for deal's ``debug`` slot and records every write to it."""
+
+    def __init__(self, slot, writes):
+        self.slot, self.writes = slot, writes
+
+    def __get__(self, instance, owner):
+        return self.slot.__get__(instance, owner)
+
+    def __set__(self, instance, value):
+        self.writes.append(value)
+        self.slot.__set__(instance, value)
+
+
+def test_difference_b_every_checked_call_turns_the_process_wide_switch_off_and_on(monkeypatch):
+    """``deal`` has one switch for the whole process (``deal.state.debug``)
+    and turns it off while it checks contracts: once before the body (even
+    with no precondition to check) and once for the postconditions. A
+    contracted function - any in the kernel - called on ANOTHER thread in one
+    of those windows runs unchecked. Before the contracts this module never
+    touched the switch.
+
+    Stated, not solved: it is inherent in ``deal`` and no contract removes it.
+    What it costs here is two such windows per call of these two functions,
+    which the trader's executor thread makes for every PENDING and APPROVED
+    row on every sweep. No result changes and nothing is replaced."""
+    from deal._state import state
+    writes: list = []
+    monkeypatch.setattr(type(state), 'debug', _RecordedSwitch(type(state).__dict__['debug'], writes))
+    assert state.debug is True, 'contracts are live in this process'
+    off_and_on = [False, True] * CONTRACT_LAYERS          # once per layer of contracts a call passes (one)
+
+    assert is_expired(CREATED, FOUR_DAYS_LATER, DAY) is True
+    assert writes == off_and_on * 2 and state.debug is True
+
+    del writes[:]
+    assert proposal_ttl(6) == dt.timedelta(hours=6)
+    assert writes == off_and_on * 2 and state.debug is True
+
+    del writes[:]
+    with pytest.raises(ValueError):
+        proposal_ttl('soon')                       # a refusal: the body raises, no postcondition is checked
+    assert writes == off_and_on and state.debug is True
+
+    del writes[:]
+    assert PLAIN_IS_EXPIRED(CREATED, FOUR_DAYS_LATER, DAY) is True
+    assert PLAIN_PROPOSAL_TTL(6) == dt.timedelta(hours=6)
+    assert writes == [], 'the functions without their contracts do not touch the switch'
 
 
 class _WatchfulInstant(dt.datetime):
