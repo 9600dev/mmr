@@ -263,6 +263,24 @@ class TestCloseSendsTheReducingOrder:
         order = _order(rpc)
         assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
 
+    def test_a_row_number_is_the_row_of_the_table_that_was_shown(self, capsys):
+        """The operator reads a number off the `portfolio` table and types
+        `close N`. The table and the map `close N` looks the number up in are
+        numbered in two places; here every row of the table is closed by its
+        number and must be the position that row shows."""
+        mmr, _ = sdk_over(_book())
+        run_cli(mmr, ['portfolio', '--table'], interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        assert [shown[n]['conId'] for n in sorted(shown)] == [AMD.con_id, SHOP.con_id, AMD_CALL.con_id]
+
+        for number, row in shown.items():
+            mmr, rpc = sdk_over(_book())
+            run_cli(mmr, ['portfolio', '--table'], interactive=True)
+            run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+            order = _order(rpc)
+            assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), f'close {number}'
+            assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
+
     def test_the_reply_says_what_was_closed(self, capsys):
         mmr, rpc = sdk_over(_book())
         run_cli(mmr, 'close SHOP --quantity 50 --yes'.split())
@@ -477,6 +495,35 @@ class TestAPositionOfUnknownSizeIsNotClosed:
 
         row = mmr.portfolio().iloc[0]
 
+        assert row['symbol'] == 'AMD' and math.isnan(row['position'])
+
+    def test_the_row_comes_from_the_servers_cache_not_from_ib_asyncs_portfolio(self):
+        """How such a row exists with the ib_async this stack runs. ib_async 3
+        does not keep an item whose size is unset (or zero): ``ib.portfolio()``
+        never lists it. It hands the update to its listeners all the same, and
+        the server's own cache stores it. That cache is what the server
+        answers from when IB lists nothing for the account (BUG-23) - so the
+        NaN row, and with it BUG-24, is reached on that path."""
+        from types import SimpleNamespace
+        from ib_async import IB
+        from trader.trading.portfolio import Portfolio
+        from trader.trading.trading_runtime import Trader
+        ib = IB()                                           # the real client, never connected
+        server = object.__new__(Trader)
+        server.ib_account = ACCOUNT
+        server.pnl = SimpleNamespace(cache={})
+        server.portfolio = Portfolio()                      # as Trader.__init__ builds it
+        server.client = SimpleNamespace(ib=ib)
+        ib.updatePortfolioEvent += server.portfolio.add_portfolio_item      # Trader.__update_portfolio's first act
+
+        # IB reports the position before it has a size for it.
+        ib.wrapper.updatePortfolio(AMD.held_contract(), None, None, None, None, None, None, ACCOUNT)
+
+        assert ib.portfolio(ACCOUNT) == []                  # ib_async dropped it ...
+        desk = _book()
+        desk.get_portfolio_summary = server._get_portfolio_summary_sync
+        mmr, _ = sdk_over(desk)
+        row = mmr.portfolio().iloc[0]                       # ... and the server serves it from its cache
         assert row['symbol'] == 'AMD' and math.isnan(row['position'])
 
     @pytest.mark.xfail(strict=True, reason=BUG_24)
