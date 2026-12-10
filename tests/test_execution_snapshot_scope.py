@@ -13,8 +13,10 @@ Three layers:
 
 * the production stack on the scripted gateway (``tests/broker_truth_harness``):
   a master account holding the same instrument, another client's order
-  numbered like ours, an order TWS lists without a status, the socket closing
-  right after an answer;
+  numbered like ours - in the other account, and in OUR account (order numbers
+  are per client: asked for an order by number, the snapshot answers with this
+  client's) -, an order TWS lists without a status, the socket closing right
+  after an answer;
 * the review harness's coordinated trader, for a TABLE: every combination of
   {open-orders read answered / timed out / failed} x {positions read ...} x
   {socket up / gone} x {account managed / not} x {history read / replayed now /
@@ -36,7 +38,7 @@ from review.test_review_order_contract import _coordinated_trader, _stock
 
 ACCOUNT, MASTER = 'DU_SCOPE', 'U_MASTER'
 AAA, BBB = stock('AAA', 111), stock('BBB', 222)
-STOP, COVER, FOREIGN, UNANNOUNCED = 3131, 3232, 9131, 3333
+STOP, COVER, FOREIGN, UNANNOUNCED, OTHER_CLIENT = 3131, 3232, 9131, 3333, 8131
 
 
 def script_book(gateway):
@@ -91,6 +93,32 @@ async def test_orders_are_this_account_s_even_when_another_account_s_order_has_t
         by_number = await stack.trader.execution_snapshot(order_ids=[31])
         assert [(row['account'], row['clientId'], row['orderId'], row['permId']) for row in by_number['orders']] == [
             (ACCOUNT, 7, 31, STOP)]
+        assert by_number['complete'] is True
+
+
+@pytest.mark.asyncio
+async def test_an_order_asked_for_by_number_is_this_client_s_not_another_client_s_of_the_same_account(tmp_path):
+    """Order numbers are per client. A second API client trading the SAME
+    account has an order numbered 31 too - a working buy on BBB, where ours is
+    the sell stop on AAA. The whole snapshot shows it (it is this account's);
+    asked for order 31, the snapshot answers with our stop alone. Handed the
+    other client's order as its own leg, the executor would take a working BUY
+    on another instrument for its stop."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        stack.gateway.orders.append(broker_order(BBB, order_id=31, perm_id=OTHER_CLIENT, account=ACCOUNT,
+                                                 action='BUY', quantity=15, owner='manual', client_id=11,
+                                                 lmtPrice=18))
+        await stack.connect()
+        await stack.settled()
+
+        everything = await stack.trader.execution_snapshot()
+        assert {(row['account'], row['clientId'], row['orderId'], row['permId']) for row in everything['orders']} == {
+            (ACCOUNT, 7, 31, STOP), (ACCOUNT, 7, 32, COVER), (ACCOUNT, 11, 31, OTHER_CLIENT)}
+
+        by_number = await stack.trader.execution_snapshot(order_ids=[31])
+        assert [(row['account'], row['clientId'], row['orderId'], row['permId'], row['action'], row['conId'])
+                for row in by_number['orders']] == [(ACCOUNT, 7, 31, STOP, 'SELL', 111)]
         assert by_number['complete'] is True
 
 
@@ -196,12 +224,14 @@ TABLE = list(itertools.product(READ, READ, SOCKET, MANAGED, HISTORY, LEG))
 
 def table_trader(tmp_path):
     """The review harness's trader, with a foreign position on the SAME
-    instrument, a short in a second one, and three tracker rows: our own leg
-    (client 7, order 77), another client's order 77 of the other account, and
-    an order of the other account under our own client id."""
+    instrument, a short in a second one, and four tracker rows: our own leg
+    (client 7, order 77), another client's order 77 of the other account, an
+    order of the other account under our own client id, and an order 77 of OUR
+    account placed by a third client."""
     trader = _coordinated_trader(tmp_path)
     trader.own_positions = [Position(OWN, _stock(), D(100), D(10)), Position(OWN, SECOND, D('-40.5'), D('20.25'))]
-    for order_id, client_id, perm_id, account in ((77, 7, 7001, OWN), (77, 9, 9001, OTHER), (78, 7, 7002, OTHER)):
+    for order_id, client_id, perm_id, account in ((77, 7, 7001, OWN), (77, 9, 9001, OTHER), (78, 7, 7002, OTHER),
+                                                  (77, 11, 7003, OWN)):
         trader.order_tracker.on_trade(Trade(
             _stock(), Order(orderId=order_id, clientId=client_id, permId=perm_id, account=account, action='SELL',
                             orderType='STP', totalQuantity=D(100), orderRef='owner|mmr:leg'),
@@ -245,10 +275,12 @@ async def test_a_snapshot_is_complete_only_when_nothing_at_all_went_wrong(
         assert snapshot['complete'] is (orders_read and positions_read and up and ours and history_read
                                         and leg != 'leg missing')
         assert not snapshot['account_confirmed'] or ours
-        # Whatever failed, nothing of another account is ever shown.
+        # Whatever failed, nothing of another account is ever shown - and an
+        # order asked for by number is this client's, not the third client's 77.
         assert sorted((p['account'], p['conId'], p['position']) for p in snapshot['positions']) == (
             [(OWN, 100, 100.0), (OWN, 200, -40.5)] if positions_read else [])
-        assert [(row['account'], row['clientId'], row['orderId']) for row in snapshot['orders']] == [(OWN, 7, 77)]
+        assert sorted((row['account'], row['clientId'], row['orderId']) for row in snapshot['orders']) == (
+            [(OWN, 7, 77), (OWN, 11, 77)] if asked is None else [(OWN, 7, 77)])
     finally:
         trader.order_tracker.close(timeout=1)
 
