@@ -54,15 +54,18 @@ def streams_by_type(sent) -> list:
 
 def shape(sent) -> list:
     """The wire without request ids: ``('type', n)`` / ``('stream', conId)`` /
-    ``('snapshot', conId)`` / ``('cancel',)``."""
+    ``('snapshot', conId)`` / ``('cancel',)`` - and ``('regulatory request',
+    conId)`` for a request nothing here should ever write."""
     out = []
     for message in sent:
         if message[0] == 'type':
             out.append(message)
         elif message[0] == 'request':
             out.append(('snapshot' if message[3] else 'stream', message[2]))
-        else:
+        elif message[0] == 'cancel':
             out.append(('cancel',))
+        else:
+            out.append((message[0], message[2]))
     return out
 
 
@@ -123,6 +126,21 @@ class _Publisher:
         self.published.append(item)
 
 
+def _new_trader(duckdb_path: str) -> Trader:
+    """A Trader built by its own ``__init__`` (which opens no storage: that
+    is ``connect()``'s), with a publisher that only records."""
+    trader = Trader(
+        ib_server_address='127.0.0.1', ib_server_port=1, trading_runtime_ib_client_id=7,
+        ib_account=ACCOUNT, duckdb_path=duckdb_path, universe_library='Universes',
+        zmq_pubsub_server_address='tcp://127.0.0.1', zmq_pubsub_server_port=1,
+        zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1,
+        zmq_strategy_rpc_server_address='tcp://127.0.0.1', zmq_strategy_rpc_server_port=1,
+        zmq_messagebus_server_address='tcp://127.0.0.1', zmq_messagebus_server_port=1,
+        paper_trading=True)
+    trader.zmq_pubsub_server = _Publisher()
+    return trader
+
+
 @pytest.fixture
 def stack(tmp_path, monkeypatch):
     """A real Trader over a real ``IBAIORx`` whose socket is the harness.
@@ -133,15 +151,7 @@ def stack(tmp_path, monkeypatch):
     ``IBAIORx.connect_async``; only ib_async's ``connectAsync`` - the socket -
     is replaced, by the harness making the NEW ``IB`` API-ready and emitting
     its ``connectedEvent`` as ib_async does."""
-    trader = Trader(
-        ib_server_address='127.0.0.1', ib_server_port=1, trading_runtime_ib_client_id=7,
-        ib_account=ACCOUNT, duckdb_path=str(tmp_path / 'mmr.duckdb'), universe_library='Universes',
-        zmq_pubsub_server_address='tcp://127.0.0.1', zmq_pubsub_server_port=1,
-        zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1,
-        zmq_strategy_rpc_server_address='tcp://127.0.0.1', zmq_strategy_rpc_server_port=1,
-        zmq_messagebus_server_address='tcp://127.0.0.1', zmq_messagebus_server_port=1,
-        paper_trading=True)
-    trader.zmq_pubsub_server = _Publisher()
+    trader = _new_trader(str(tmp_path / 'mmr.duckdb'))
     trader._startup_reconciled = True            # no delayed broker reconcile: not on this path
     wire = Wire(account=ACCOUNT, rx=IBAIORx('127.0.0.1', 1, 7, ib_account=ACCOUNT), answer_account_requests=True)
     trader.client = wire.rx
@@ -248,11 +258,23 @@ def test_ib_async_writes_delayed_ticks_into_the_same_fields_and_only_the_type_te
 
 
 # --------------------------------------------------------------------------- BUG-92: what fails today
+# BUG-92 is that the type a strategy's stream is requested under depends on
+# what happened to be asked before it. Two of the statements below say exactly
+# that and no more - the first (through the real Trader, across a reconnect)
+# and the third (for every order of requests). They do not choose WHICH type
+# is the right one (owner decision 14): a repair that requests every strategy
+# stream under the live type, and one that requests every one under the
+# configured type, both make them pass. The second is the plan's own wording
+# and does take a side - the live type; it carries the decision's number for
+# that reason.
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
                    reason='BUG-92: the market-data type a strategy stream is requested under depends on call '
                           'order - 3 after a (re)connect, 1 once any quote had to be asked for')
 @pytest.mark.asyncio
 async def test_a_strategy_stream_is_requested_under_the_same_type_on_the_first_connect_and_on_every_later_one(stack):
+    """Through the real Trader: the same stream, requested on the first
+    connection and again by the republish after a reconnect, goes out under
+    one type - whichever."""
     trader, wire = stack
     await _connect_publish_quote_publish_reconnect(trader, wire)
     seen: dict = {}
@@ -269,9 +291,13 @@ async def test_a_strategy_stream_is_requested_under_the_same_type_on_the_first_c
                           '(delayed accepted) after every connect and reconnect, not under the live type')
 @pytest.mark.asyncio
 async def test_a_stream_a_strategy_trades_on_is_requested_under_the_live_type(stack):
-    """Stated as the plan words it. Whether delayed data may reach a strategy
-    at all is the owner's decision 14; until it is taken this records that
-    today's answer is 'yes, depending on what was asked before'."""
+    """Stated as the plan words it, and the one statement here that takes a
+    side of owner decision 14: whether delayed data may reach a strategy at
+    all. Until that is decided this records that today's answer is 'yes,
+    depending on what was asked before'. If the decision is that it may (the
+    connection stays configured for type 3 and every stream is requested
+    under it), this statement is withdrawn rather than repaired; the one
+    above and the one below are the ones that must hold either way."""
     trader, wire = stack
     await _connect_publish_quote_publish_reconnect(trader, wire)
     under = [request for frames in wire.connections for request in streams_by_type(wire.sent(frames=frames))]
@@ -284,41 +310,77 @@ _REQUESTS = st.lists(st.tuples(st.sampled_from(['stream', 'delayed stream', 'quo
                      min_size=1, max_size=8)
 
 
+@pytest.fixture(scope='module')
+def unopened_database(tmp_path_factory) -> str:
+    """A database path for Traders that never connect (``Trader.__init__``
+    opens no storage; ``connect()`` does, and is not called)."""
+    return str(tmp_path_factory.mktemp('market-data-type') / 'mmr.duckdb')
+
+
+def _live_streams(requests, duckdb_path: str) -> list:
+    """``(conId, type in force)`` for every LIVE stream that ``requests`` - a
+    list of ``(kind, index into POOL)`` - caused to be requested, on a
+    connection that has just been set up.
+
+    Set-up here is the one statement of ``Trader.setup_subscriptions`` that
+    concerns market data: the Trader's configured type is sent (that it is,
+    at every connect, is what the sequence test above pins through the real
+    set-up). A stream is requested the way a strategy's is, through
+    ``Trader.publish_contract``; a quote through the quote path, and answered."""
+    async def main():
+        trader = _new_trader(duckdb_path)
+        wire = Wire(account=ACCOUNT)
+        trader.client = wire.rx
+        wire.ib.reqMarketDataType(trader.market_data)
+        delayed_requests: set = set()
+        for kind, index in requests:
+            contract, delayed, mark = POOL[index], kind.startswith('delayed'), wire.mark()
+            if kind.endswith('stream'):
+                trader.publish_contract(contract, delayed=delayed)       # publishing an instrument again sends nothing
+                if delayed:
+                    delayed_requests |= {request[1] for request in wire.requests(contract.conId, mark)}
+            else:
+                pending = asyncio.ensure_future(wire.rx.get_snapshot(contract, delayed=delayed))
+                await asyncio.sleep(0.05)
+                asked = wire.requests(contract.conId, mark)
+                # a quote for a streamed instrument sends nothing: what answers it is its stream
+                wire.quote(asked[-1][1] if asked else wire.request_id(contract.conId),
+                           bid=10.0, ask=10.2, last=10.1, close=9.9, volume=5.0)
+                await pending
+        in_force, live = None, []
+        for message in wire.sent():
+            if message[0] == 'type':
+                in_force = message[1]
+            elif message[0] == 'request' and message[3] is False and message[1] not in delayed_requests:
+                live.append((message[2], in_force))
+        return live
+
+    return run_virtual(main)
+
+
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
-                   reason='BUG-92: for some orders of requests a live stream is requested under type 3 and for '
-                          'others under type 1 - nothing sets the type a stream is requested under')
+                   reason='BUG-92: the market-data type a live stream is requested under depends on what was '
+                          'requested before it - a stream requested alone right after set-up goes out under one '
+                          'type, the same stream after any quote that had to be asked for under another')
 @settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(requests=_REQUESTS)
 @example(requests=[('quote', 1), ('stream', 2)])        # any quote that had to be asked for, then a strategy's stream
-def test_for_every_order_of_requests_a_live_stream_is_requested_under_the_configured_type(requests):
-    """The data MMR trades on is the kind it asked for: whatever was requested
-    before it, a live stream is requested under the type the connection was
-    configured with at set-up (3 today)."""
-    configured = 3
+def test_whatever_was_requested_before_it_a_live_stream_is_requested_under_the_type_a_lone_stream_gets(
+        unopened_database, requests):
+    """The data MMR trades on is the kind it asked for - WHICHEVER kind that
+    is. For every order of streams, delayed streams, quotes and delayed
+    quotes, a live stream goes out under the type a live stream gets when it
+    is the only thing requested after set-up.
 
-    async def main():
-        wire = Wire()
-        wire.ib.reqMarketDataType(configured)                    # what setup_subscriptions does
-        for kind, index in requests:
-            contract = POOL[index]
-            if kind.endswith('stream'):
-                if not wire.rx._has_market_data_stream(contract):
-                    wire.rx.subscribe_contract_direct(contract, delayed=kind.startswith('delayed'))
-            else:
-                mark = wire.mark()
-                pending = asyncio.ensure_future(wire.rx.get_snapshot(contract, delayed=kind.startswith('delayed')))
-                await asyncio.sleep(0.05)
-                asked = wire.requests(contract.conId, mark)
-                target = asked[-1][1] if asked else wire.request_id(contract.conId)
-                wire.quote(target, bid=10.0, ask=10.2, last=10.1, close=9.9, volume=5.0)
-                await pending
-        return wire.sent()
-
-    sent = run_virtual(main)
-    delayed_streams = {POOL[index].conId for kind, index in requests if kind == 'delayed stream'}
-    live = [(con_id, in_force) for con_id, in_force in streams_by_type(sent) if con_id not in delayed_streams]
-    known_defect(all(in_force == configured for _, in_force in live),
-                 f'live streams requested under {sorted({t for _, t in live})} (configured: {configured}): {shape(sent)}')
+    The reference is the implementation's own answer, not a number written
+    here: which type a strategy's stream should be requested under is owner
+    decision 14, and this statement holds under either answer. What it rules
+    out is today's behaviour, where the answer is whatever ran last."""
+    ((_, alone),) = _live_streams([('stream', 0)], unopened_database)
+    live = _live_streams(requests, unopened_database)
+    known_defect(all(in_force == alone for _, in_force in live),
+                 f'a live stream requested alone after set-up goes out under type {alone}; after {requests} live '
+                 f'streams went out under {sorted({in_force for _, in_force in live}, key=str)}')
 
 
 @pytest.mark.xfail(strict=True, raises=KnownDefect,
@@ -336,5 +398,6 @@ def test_a_caller_that_asked_for_live_data_is_not_handed_a_ticker_marked_delayed
             return None
 
     ticker = run_virtual(main)
+    handed = None if ticker is None else (ticker.marketDataType, ticker.bid)       # None: it was refused
     known_defect(ticker is None or ticker.marketDataType == MarketDataType.LIVE,
-                 f'asked for live data, got a Ticker of type {ticker.marketDataType!r} with bid {ticker.bid}')
+                 f'asked for live data, got a Ticker of (market-data type, bid) {handed}')
