@@ -24,6 +24,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+import yaml
 from hypothesis import HealthCheck, event, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, rule
 from ib_async import Contract
@@ -400,6 +401,90 @@ class TestTheExitFeedOfAManagedHolding:
         rpc.boot_id = 'boot-2'                           # its subscriptions died with it
         runtime._reconcile_sync()
         assert rpc.published == [7, 7]
+
+
+# ---------------------------------------------------------------------------
+# The market-data feed of a holding whose strategy is still deployed.
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def reconciling_with_the_owner_deployed(tmp_path):
+    """The same service with the holding's strategy still in the file: 'review'
+    is deployed on instrument 11 and on nothing else. Every test above had an
+    owner that was gone, so a feed restored only for such owners passed them."""
+    runtime, module = runtime_and_strategy(tmp_path)
+    rpc = TraderRpc()
+    rpc.rows[11] = [_nasdaq(11)]
+    runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: rpc)
+    entry = dict(name='review', module=str(module), class_name='V1', bar_size='1 min', conids=[11],
+                 historical_days_prior=0)
+    (tmp_path / 'strategy_runtime.yaml').write_text(yaml.safe_dump({'strategies': [entry]}))
+    runtime._config_mtime = 0.0
+    return runtime, rpc
+
+
+class TestTheExitFeedOfAHoldingWhoseStrategyIsStillDeployed:
+    """A strategy's own subscription covers the instruments it declares TODAY. A
+    holding it opened on an instrument it has since stopped watching (an edited
+    ``conids:``, a universe that lost a member) has no subscription to ride on:
+    its bars come back through the same request as an orphan's, or not at all."""
+
+    def test_a_holding_on_an_instrument_its_strategy_no_longer_watches_gets_its_feed(
+            self, reconciling_with_the_owner_deployed):
+        runtime, rpc = reconciling_with_the_owner_deployed
+        rpc.rows[22] = [_nasdaq(22)]
+        runtime._managed_contexts = {('review', 22): object()}
+
+        runtime._reconcile_sync()
+        runtime._reconcile_sync()
+
+        assert runtime.get_strategy('review') is not None and runtime.get_strategy('review').conids == [11]
+        assert rpc.published == [11, 22], 'its own subscription, then the feed of what it still holds - once each'
+        assert runtime._published_conids == {11, 22}
+
+    @pytest.mark.parametrize('state', EVERY_STATE, ids=lambda state: state.name)
+    def test_whatever_state_the_deployed_strategy_is_in(self, reconciling_with_the_owner_deployed, state):
+        runtime, rpc = reconciling_with_the_owner_deployed
+        rpc.rows[22] = [_nasdaq(22)]
+        runtime._reconcile_sync()                        # 'review' is deployed on 11 from here on
+        runtime.get_strategy('review').state = state
+        runtime._managed_contexts = {('review', 22): object()}
+        runtime._reconcile_sync()
+        assert rpc.published == [11, 22] and 22 in runtime._published_conids
+
+    def test_a_holding_on_an_instrument_its_strategy_watches_is_not_requested_twice(
+            self, reconciling_with_the_owner_deployed):
+        runtime, rpc = reconciling_with_the_owner_deployed
+        runtime._managed_contexts = {('review', 11): object()}
+        runtime._reconcile_sync()
+        runtime._reconcile_sync()
+        assert rpc.published == [11] and runtime._published_conids == {11}
+
+    def test_the_exact_row_rule_holds_for_a_deployed_owner_too(self, reconciling_with_the_owner_deployed, caplog):
+        runtime, rpc = reconciling_with_the_owner_deployed
+        rpc.rows[22] = [_nasdaq(999)]
+        runtime._managed_contexts = {('review', 22): object()}
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+        assert rpc.published == [11] and runtime._published_conids == {11}
+        assert 'could not restore exit feed for review conId 22' in caplog.text
+
+    def test_a_strategy_subscription_that_times_out_does_not_cost_a_holding_its_feed(
+            self, reconciling_with_the_owner_deployed):
+        """The trader does not answer for the strategy's own instrument in this
+        pass. The holdings' feeds are requested all the same, in the same pass."""
+        runtime, rpc = reconciling_with_the_owner_deployed
+        rpc.failing.add(11)
+        rpc.rows[22] = [_nasdaq(22)]
+        runtime._managed_contexts = {('review', 22): object(), ('gone', 7): object()}
+        rpc.rows[7] = [_nasdaq(7)]
+
+        runtime._reconcile_sync()
+
+        assert rpc.published == [22, 7] and runtime._published_conids == {22, 7}
+        rpc.failing.clear()                              # the trader answers again
+        runtime._reconcile_sync()
+        assert rpc.published == [22, 7, 11]
 
 
 # ---------------------------------------------------------------------------
