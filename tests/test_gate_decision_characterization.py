@@ -28,6 +28,13 @@ WHY THIS FILE EXISTS
     value one step past it, zero, negatives, NaN, +-inf, IBKR's unset sentinel,
     Decimal), so every refusal and every approval path is produced.
 
+    They also go where no caller goes, because "identical" has no domain: limit
+    sets ``coerce_limit`` would refuse (a NaN, negative or infinite turnover
+    cap, NaN in every limit), and signals that cannot say who sent the order
+    (no ``source_name``; one that cannot be a dictionary key). The first review
+    of the extraction found it had moved two things exactly there: a log line
+    under a NaN cap, and the moment the signal is asked for its owner.
+
 IF THE GATE IS CHANGED ON PURPOSE (a new check, a reworded reason): change
 ``_evaluate_at_a46ee8a`` in the same commit and say so. A difference this file
 reports is otherwise an unintended change of behaviour.
@@ -423,8 +430,28 @@ TINY_CAP = RiskLimits(max_daily_open_notional=0.01)
 # a cap below one unit is still a cap that is ON, for either of the two
 TINY_STRATEGY_CAP = RiskLimits(max_daily_open_notional_per_strategy=0.5)
 INT_CAP = RiskLimits(max_daily_open_notional=5_000, max_signals_per_hour=4)
+# Limits ``coerce_limit`` refuses. YAML and the set_risk_limits RPC cannot
+# produce them; a RiskLimits built or assigned in code can, and the gate does
+# something definite with each. The turnover caps are OFF when both are <= 0.
+# A NaN cap answers False to that, so it is ON: the day is read, a forex order
+# is told the cap does not apply to it, and nothing ever compares greater than
+# the cap. A negative cap is off; an infinite one is on and never binds.
+NAN_ACCOUNT_CAP = RiskLimits(max_daily_open_notional=NAN)
+NAN_STRATEGY_CAP = RiskLimits(max_daily_open_notional_per_strategy=NAN)
+NAN_CAP_BESIDE_A_REAL_ONE = RiskLimits(max_daily_open_notional=NAN,
+                                       max_daily_open_notional_per_strategy=1_500.0)
+NAN_CAP_BESIDE_A_NEGATIVE_ONE = RiskLimits(max_daily_open_notional=-1.0,
+                                           max_daily_open_notional_per_strategy=NAN)
+NEGATIVE_CAPS = RiskLimits(max_daily_open_notional=-1.0, max_daily_open_notional_per_strategy=-0.5)
+INFINITE_CAP = RiskLimits(max_daily_open_notional=INF)
+NAN_EVERYWHERE = RiskLimits(max_position_size_pct=NAN, max_daily_loss=NAN, max_open_orders=NAN,
+                            max_signals_per_hour=NAN, max_daily_open_notional=NAN,
+                            max_daily_open_notional_per_strategy=NAN)
+NAN_CAPS = [NAN_ACCOUNT_CAP, NAN_STRATEGY_CAP, NAN_CAP_BESIDE_A_NEGATIVE_ONE, NAN_EVERYWHERE]
 ALL_LIMITS = [DEFAULT, TIGHT, ZERO, ACCOUNT_CAP, STRATEGY_CAP, BOTH_CAPS, TINY_CAP,
-              TINY_STRATEGY_CAP, INT_CAP]
+              TINY_STRATEGY_CAP, INT_CAP, NAN_ACCOUNT_CAP, NAN_STRATEGY_CAP,
+              NAN_CAP_BESIDE_A_REAL_ONE, NAN_CAP_BESIDE_A_NEGATIVE_ONE, NEGATIVE_CAPS,
+              INFINITE_CAP, NAN_EVERYWHERE]
 
 
 def _event(kind, when, strategy='alpha', order_id=0, quantity=1.0, price=0.0, metadata=None):
@@ -506,6 +533,31 @@ def _histories(now: dt.datetime):
             _submitted(minutes(8), 'beta', quantity=1.0, price=30.0,
                        metadata={'notional': [1], 'notional_evaluable': True}),
         ],
+        # this build could not value it, and it is older than the hour: the
+        # hour's count is empty (nobody is asked who they are), the day is not
+        'unvaluable_earlier_today': [
+            _submitted(minutes(120), order_id=43, price=0.0,
+                       metadata={'notional': 0.0, 'notional_evaluable': False}),
+        ],
+        # owners that differ only by case are different owners, in the hour's
+        # count and in the day's per-owner total
+        'owners_by_case': [
+            _valued(minutes(5), 1_000.0, 'Alpha'),
+            _valued(minutes(6), 700.0, 'alpha'),
+            _valued(minutes(7), 900.0, 'ALPHA'),
+            _submitted(minutes(8), 'Alpha', metadata={}),
+        ],
+        # fills that carry no usable price are passed over, newest first, and
+        # the one that does carry a price still values its submission
+        'valued_by_an_older_fill': [
+            _submitted(minutes(9), order_id=9, quantity=100.0, price=SENTINEL,
+                       metadata={'notional': 0.0, 'notional_evaluable': False}),
+            _event(EventType.ORDER_FILLED, minutes(3), order_id=9, quantity=100.0, price=NAN),
+            _event(EventType.ORDER_FILLED, minutes(4), order_id=9, quantity=100.0, price=0.0),
+            _event(EventType.ORDER_FILLED, minutes(5), order_id=9, quantity=100.0, price=-3.0),
+            _event(EventType.ORDER_FILLED, minutes(6), order_id=9, quantity=100.0, price=INF),
+            _event(EventType.ORDER_FILLED, minutes(7), order_id=9, quantity=100.0, price=12.5),
+        ],
     }
 
 
@@ -580,7 +632,7 @@ def test_order_rate_and_daily_turnover_are_unchanged(monkeypatch, instant):
     position_values = [0.0, -50.0, 0.5, 500.0, 1_500.0, 1_500.01, 4_000.0, 5_000.0, 5_000.01, NAN]
     seen = set()
     for limits, name, source, sec_type, position, position_ok in itertools.product(
-            ALL_LIMITS, HISTORY_NAMES, ['alpha', 'gamma'], ['STK', 'CASH'],
+            ALL_LIMITS, HISTORY_NAMES, ['alpha', 'gamma', 'Alpha'], ['STK', 'CASH'],
             position_values, [True, False]):
         kwargs = {**BENIGN, 'sec_type': sec_type, 'position_value': position,
                   'position_value_evaluable': position_ok}
@@ -680,6 +732,200 @@ def test_the_signal_is_first_touched_at_the_order_rate_check(monkeypatch):
     assert raised[:2] == ('raised', 'AttributeError')
 
 
+# --------------------------------------------------------------------------
+# Who sent the order: asked exactly where it was asked before
+# --------------------------------------------------------------------------
+#
+# The signal's source_name is read in three places and nowhere else: the hour's
+# count (only when the hour holds a submission to compare it with), the owner's
+# share of the day (only when a cap is on, the order is not forex and nothing
+# in the day is unvalued), and the approval's log line. An order refused before
+# one of them was never asked — so a "signal" that cannot answer still got that
+# refusal, and one whose answer cannot be a dictionary key failed only at the
+# lookup. Neither order path builds such a signal; the extraction must not move
+# the question all the same.
+
+class _Nameless:
+    """Stands where a Signal should and has no source_name at all."""
+
+
+def _owned_by(source_name):
+    return lambda: Signal(source_name=source_name, action=Action.BUY, probability=1.0, risk=0.0)
+
+
+_ODD_SIGNALS = {
+    'no-source-name': _Nameless,
+    'unhashable-source-name': _owned_by(['alpha']),
+    'source-name-none': _owned_by(None),
+    'source-name-a-number': _owned_by(7),
+    'source-name-a-dict': lambda: SimpleNamespace(source_name={'alpha': 1}),
+    'not-an-object': lambda: None,
+}
+
+
+def test_who_sent_the_order_is_asked_exactly_where_it_was(monkeypatch):
+    """Every odd signal against every limit set and every history, stock and
+    forex, an order worth something, nothing, and more than any cap."""
+    seen = set()
+    for (name, make), limits, history, instant, sec_type, position in itertools.product(
+            _ODD_SIGNALS.items(), ALL_LIMITS, HISTORY_NAMES, [MID_MORNING, AFTER_MIDNIGHT],
+            ['STK', 'CASH'], [1_000.0, 0.0, 5_000.01]):
+        outcome, _, _ = _assert_same(
+            monkeypatch, limits, _memory(_histories(instant)[history]), instant, make(),
+            {**BENIGN, 'sec_type': sec_type, 'position_value': position})
+        seen.add((name, outcome[0], outcome[1] if outcome[0] == 'raised' else outcome[4][-1]))
+    # The grid is evidence only if it reached each way the question can end.
+    assert ('no-source-name', 'raised', 'AttributeError') in seen
+    assert ('no-source-name', 'returned', ('daily_turnover', 'unevaluable:turnover-history')) in seen
+    assert ('unhashable-source-name', 'raised', 'TypeError') in seen
+    assert ('unhashable-source-name', 'returned', ('daily_turnover', 'unevaluable:turnover-history')) in seen
+    assert ('unhashable-source-name', 'returned', ('order_rate', 'pass')) in seen
+    assert ('source-name-none', 'returned', ('daily_turnover', 'pass')) in seen
+    assert ('not-an-object', 'returned', ('daily_turnover', 'unevaluable:turnover-history')) in seen
+
+
+@pytest.mark.parametrize('limits', [ACCOUNT_CAP, STRATEGY_CAP, BOTH_CAPS, NAN_ACCOUNT_CAP],
+                         ids=['account-cap', 'per-strategy-cap', 'both-caps', 'nan-cap'])
+@pytest.mark.parametrize('signal', sorted(_ODD_SIGNALS))
+def test_a_day_that_cannot_be_valued_refuses_before_anyone_is_asked_who_they_are(
+        monkeypatch, limits, signal):
+    """One submission this build could not value, two hours old: outside the
+    hour (nothing to compare an owner with), inside the day. With a cap on, the
+    order is refused for the day's total — by name, for every signal, including
+    the ones that could not have said whose share to look up."""
+    history = _histories(MID_MORNING)['unvaluable_earlier_today']
+    outcome, reads, _ = _assert_same(monkeypatch, limits, _memory(history), MID_MORNING,
+                                     _ODD_SIGNALS[signal](), BENIGN)
+    assert outcome[:2] == ('returned', False)
+    assert outcome[4][-1] == ('daily_turnover', 'unevaluable:turnover-history')
+    assert outcome[3].startswith("1 of today's opening submissions could not be valued by this build")
+    assert len(reads) == 3
+
+
+def test_an_owner_that_cannot_be_looked_up_fails_at_the_lookup_and_not_before(monkeypatch):
+    """Pinned, the three ways it can go for a cap that is on."""
+    histories = _histories(MID_MORNING)
+    unhashable = _ODD_SIGNALS['unhashable-source-name']
+    # compared with the hour's submissions (a list equals no owner), never looked up:
+    # the day holds an unvalued submission and that is the refusal
+    refused, _, _ = _assert_same(monkeypatch, ACCOUNT_CAP, _memory(histories['unvaluable']),
+                                 MID_MORNING, unhashable(), BENIGN)
+    assert refused[0] == 'returned'
+    assert refused[4][-1] == ('daily_turnover', 'unevaluable:turnover-history')
+    # a day that can be valued: the owner's share is looked up, and that is where it fails
+    raised, reads, _ = _assert_same(monkeypatch, ACCOUNT_CAP, _memory(histories['turnover']),
+                                    MID_MORNING, unhashable(), BENIGN)
+    assert raised == ('raised', 'TypeError', "unhashable type: 'list'")
+    assert len(reads) == 3
+    # no source_name at all, and a submission inside the hour: the hour's count asks first
+    asked, reads, _ = _assert_same(monkeypatch, ACCOUNT_CAP, _memory(histories['unvaluable']),
+                                   MID_MORNING, _Nameless(), BENIGN)
+    assert asked[:2] == ('raised', 'AttributeError')
+    assert len(reads) == 1
+
+
+# --------------------------------------------------------------------------
+# Caps that are not numbers, not positive, or not finite
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('limits', NAN_CAPS,
+                         ids=['account', 'per-strategy', 'beside-a-negative-cap', 'every-limit'])
+def test_a_turnover_cap_that_is_not_a_number_is_on_and_binds_nothing(monkeypatch, limits):
+    """"Off" is ``account <= 0 and strategy <= 0``, and NaN answers False to
+    every comparison: a NaN cap is a cap that is ON. So a forex order is told
+    the cap does not apply to it (the line is only logged under a cap that is
+    on), a stock order has the day read for it, and whatever the day holds is
+    within a cap nothing compares greater than — unless the day cannot be
+    valued, which refuses under any cap that is on."""
+    histories = _histories(MID_MORNING)
+    hour_ago = MID_MORNING - dt.timedelta(hours=1)
+    midnight = dt.datetime(2026, 3, 4)
+
+    forex, reads, lines = _assert_same(monkeypatch, limits, _memory(histories['turnover']),
+                                       MID_MORNING, _signal(), {**BENIGN, 'sec_type': 'CASH'})
+    assert forex[:2] == ('returned', True)
+    assert lines == [('DEBUG', 'daily turnover cap does not apply to a CASH order'),
+                     ('DEBUG', 'risk gate approved signal from alpha')]
+    assert reads == [(hour_ago, EventType.ORDER_SUBMITTED)]
+
+    stock, reads, lines = _assert_same(monkeypatch, limits, _memory(histories['at_account_cap']),
+                                       MID_MORNING, _signal(), {**BENIGN, 'position_value': 4_000.0})
+    assert stock[:2] == ('returned', True)
+    assert stock[4][-1] == ('daily_turnover', 'pass')
+    assert lines == [('DEBUG', 'risk gate approved signal from alpha')]
+    assert reads == [(hour_ago, EventType.ORDER_SUBMITTED), (midnight, EventType.ORDER_SUBMITTED),
+                     (midnight, EventType.ORDER_FILLED)]
+
+    blind, _, _ = _assert_same(monkeypatch, limits, _memory(histories['unvaluable']),
+                               MID_MORNING, _signal(), BENIGN)
+    assert blind[:2] == ('returned', False)
+    assert blind[4][-1] == ('daily_turnover', 'unevaluable:turnover-history')
+
+
+@pytest.mark.parametrize('limits', [DEFAULT, NEGATIVE_CAPS, RiskLimits(max_daily_open_notional=-0.0),
+                                    RiskLimits(max_daily_open_notional=None,
+                                               max_daily_open_notional_per_strategy=None)],
+                         ids=['zero', 'negative', 'minus-zero', 'none'])
+def test_turnover_caps_that_are_not_positive_are_off(monkeypatch, limits):
+    """The other side of the same condition: nothing is said to a forex order
+    about a cap, the day is never read, and a stock's record has no turnover
+    entry at all — even on a day that could not be valued."""
+    history = _histories(MID_MORNING)['unvaluable']
+    hour_ago = MID_MORNING - dt.timedelta(hours=1)
+    for sec_type in ('CASH', 'STK'):
+        outcome, reads, lines = _assert_same(monkeypatch, limits, _memory(history), MID_MORNING,
+                                             _signal(), {**BENIGN, 'sec_type': sec_type})
+        assert outcome[:2] == ('returned', True)
+        assert 'daily_turnover' not in dict(outcome[4])
+        assert lines == [('DEBUG', 'risk gate approved signal from alpha')]
+        assert reads == [(hour_ago, EventType.ORDER_SUBMITTED)]
+
+
+def test_an_infinite_cap_is_on_and_never_binds(monkeypatch):
+    outcome, reads, _ = _assert_same(monkeypatch, INFINITE_CAP, _memory(_histories(MID_MORNING)['turnover']),
+                                     MID_MORNING, _signal(), {**BENIGN, 'position_value': 5_000.01})
+    assert outcome[:2] == ('returned', True)
+    assert outcome[4][-1] == ('daily_turnover', 'pass')
+    assert len(reads) == 3
+
+
+# --------------------------------------------------------------------------
+# The day's fold, where the grids compare it but do not say what it is
+# --------------------------------------------------------------------------
+
+def test_owners_that_differ_only_by_case_are_different_owners(monkeypatch):
+    """Alpha has opened 1,000 today, alpha 700, ALPHA 900. Under a 1,500 cap
+    per owner, a 600 order fits alpha and does not fit Alpha; the hour holds
+    two submissions by Alpha, one by alpha."""
+    history = _histories(MID_MORNING)['owners_by_case']
+    order = {**BENIGN, 'position_value': 600.0}
+    lower, _, _ = _assert_same(monkeypatch, STRATEGY_CAP, _memory(history), MID_MORNING,
+                               _signal('alpha'), order)
+    assert lower[:2] == ('returned', True)
+    title, _, _ = _assert_same(monkeypatch, STRATEGY_CAP, _memory(history), MID_MORNING,
+                               _signal('Alpha'), order)
+    assert title[:2] == ('returned', False)
+    assert title[3] == 'daily turnover cap for Alpha: $1,000 opened today + $600 this order > $1,500'
+    rate = RiskLimits(max_signals_per_hour=2)
+    assert _assert_same(monkeypatch, rate, _memory(history), MID_MORNING, _signal('alpha'), order)[0][1] is True
+    assert _assert_same(monkeypatch, rate, _memory(history), MID_MORNING, _signal('Alpha'), order)[0][3] == (
+        'order rate limit exceeded: 2 >= 2/hour')
+
+
+def test_a_fill_without_a_usable_price_is_passed_over_and_an_older_one_still_values_its_order(monkeypatch):
+    """Order 9 could not be valued when it was sent. Its four newest fill rows
+    carry NaN, zero, a negative price and infinity; the oldest carries 12.50.
+    The day is charged 100 x 12.50 for it — it is neither left unvalued (which
+    would refuse every open for the rest of the day) nor valued at nonsense."""
+    history = _histories(MID_MORNING)['valued_by_an_older_fill']
+    within, _, _ = _assert_same(monkeypatch, ACCOUNT_CAP, _memory(history), MID_MORNING, _signal(),
+                                {**BENIGN, 'position_value': 3_750.0})
+    assert within[:2] == ('returned', True)
+    beyond, _, _ = _assert_same(monkeypatch, ACCOUNT_CAP, _memory(history), MID_MORNING, _signal(),
+                                {**BENIGN, 'position_value': 3_750.01})
+    assert beyond[3] == 'daily account turnover cap: $1,250 opened today + $3,750 this order > $5,000'
+
+
 def test_unchanged_against_the_real_event_store(monkeypatch, tmp_path):
     """The same comparison with DuckDB underneath: metadata goes to JSON and
     back, the ordering is the database's, timestamps are compared by SQL."""
@@ -688,8 +934,9 @@ def test_unchanged_against_the_real_event_store(monkeypatch, tmp_path):
         store = EventStore(str(tmp_path / f'history_{index}.duckdb'))
         for event in events:
             store.append(event)
+        sources = ['alpha', 'Alpha'] if name == 'owners_by_case' else ['alpha', 'gamma']
         for limits, source, position in itertools.product(
-                [TIGHT, BOTH_CAPS, TINY_CAP], ['alpha', 'gamma'], [500.0, 5_000.01]):
+                [TIGHT, BOTH_CAPS, TINY_CAP], sources, [500.0, 5_000.01]):
             _assert_same(monkeypatch, limits, lambda: _RecordingRealStore(store), instant,
                          _signal(source), {**BENIGN, 'position_value': position})
 
@@ -705,7 +952,7 @@ _money = st.sampled_from([0.0, -0.0, 0.05, 1.0, 499.99, 500.0, 1_000.0, 1_500.0,
     limits=st.sampled_from(ALL_LIMITS),
     history=st.sampled_from(HISTORY_NAMES),
     instant=st.sampled_from([MID_MORNING, AFTER_MIDNIGHT]),
-    source=st.sampled_from(['alpha', 'beta', 'gamma', '']),
+    source=st.sampled_from(['alpha', 'beta', 'gamma', '', 'Alpha']),
     count=st.sampled_from([0, 2, 3, 14, 15, 16]),
     pnl=_money, portfolio=_money, position=_money,
     aggregate=st.one_of(st.none(), _money),

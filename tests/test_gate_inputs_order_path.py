@@ -19,16 +19,17 @@ was unreadable, non-finite or in breach.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import sys
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
-from ib_async import Forex
+from ib_async import Contract, Forex, Future
 
-from gate_harness import (OTHER_ACCOUNT, PATHS, audit, gate_trader, place, placed, shut_down,
-                          submissions, use_real_account_reader)
+from gate_harness import (OTHER_ACCOUNT, PATHS, audit, audit_call, gate_trader, place, placed,
+                          shut_down, submissions, use_real_account_reader)
 from trader.trading.risk_gate import RiskInputs, RiskLimits
 
 NAN = float('nan')
@@ -187,6 +188,94 @@ async def test_a_stock_order_is_previewed_and_its_record_carries_both_checks():
 
 
 # --------------------------------------------------------------------------
+# WHICH instruments are previewed: every one that is not a currency conversion
+# --------------------------------------------------------------------------
+#
+# Every preview test above places the same stock. The exemption is one
+# comparison on the contract's security type, and nothing said on which side
+# of it an option, a future or a contract that does not state its type falls:
+# with the preview applied to stocks ONLY, all of the above still passed, and
+# an option order whose preview showed three times leverage was placed.
+
+def _future() -> Future:
+    """One contract is 10 x the price: 1,005 USD at the ask, 1,427.10 CAD."""
+    return Future('ZZZ', '202703', 'CME', multiplier='10', currency='USD', conId=300)
+
+
+def _type_not_stated() -> Contract:
+    """The harness's stock as a raw RPC caller may send it: a conId, a route and
+    a currency, and no security type at all."""
+    return Contract(conId=100, symbol='AUDIT', exchange='SMART', primaryExchange='NASDAQ', currency='USD')
+
+
+# name -> (contract, quantity, limit, quote or None when the harness already quotes it)
+_NOT_A_CURRENCY_CONVERSION = {
+    'option-x100': (audit_call, 1, 5.10, dict(bid=4.90, ask=5.10, last=5.00)),
+    'future-x10': (_future, 1, 100.5, dict(bid=99.5, ask=100.5, last=100.0)),
+    'type-not-stated': (_type_not_stated, 10, 10.0, None),
+}
+
+_BREACH = {'initMarginAfter': 3 * NET_LIQUIDATION, 'equityWithLoanAfter': 3.2 * NET_LIQUIDATION}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('instrument', sorted(_NOT_A_CURRENCY_CONVERSION))
+async def test_a_preview_showing_three_times_leverage_places_nothing_whatever_the_instrument(
+        path, instrument):
+    """An option (one contract is 100 shares), a future, and a contract whose
+    security type the request leaves blank: each is previewed, and a preview
+    in breach places nothing. With a healthy preview the SAME order is placed,
+    so the refusal is the preview's and nothing else about the instrument."""
+    contract, quantity, limit, quote = _NOT_A_CURRENCY_CONVERSION[instrument]
+    trader, books = gate_trader(net_liquidation=NET_LIQUIDATION)
+    if quote is not None:
+        books.quote(contract(), **quote)
+
+    trader.check_order_margin = AsyncMock(return_value=_BREACH)
+    refused = await place(trader, path, contract(), 'BUY', quantity, limit=limit)
+    _refused(trader, refused, 'leverage')
+    assert '3.00x' in refused.error
+    assert trader.check_order_margin.await_count == 1, 'the order was refused without being previewed'
+
+    trader.check_order_margin = AsyncMock(return_value={
+        'initMarginAfter': 2_500.0, 'equityWithLoanAfter': NET_LIQUIDATION})
+    accepted = await place(trader, path, contract(), 'BUY', quantity, limit=limit)
+    shut_down(trader)
+    assert accepted.is_success(), accepted.error
+    assert placed(trader) == [(int(contract().conId), 'BUY', float(quantity), 'LMT', limit)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('sec_type, exempt', [
+    ('CASH', True), ('cash', True), ('Cash', True),
+    ('STK', False), ('OPT', False), ('FUT', False), ('FOP', False), ('CFD', False), ('BOND', False),
+    ('CRYPTO', False), ('IND', False), ('', False), (None, False), ('CASHX', False), (' CASH', False),
+], ids=lambda value: repr(value) if not isinstance(value, bool) else None)
+async def test_only_a_security_type_of_cash_is_exempt_from_the_margin_preview(sec_type, exempt):
+    """The exemption, on the function that grants it, for every security type:
+    CASH (in any case) is not previewed and its record says why; anything else
+    — a type that is blank, absent or merely resembles CASH included — is
+    previewed, and a preview in breach is a refusal recorded as a failed
+    leverage check."""
+    trader, _ = gate_trader(net_liquidation=NET_LIQUIDATION)
+    trader.check_order_margin = AsyncMock(return_value=_BREACH)
+    contract = Contract(conId=100, symbol='AUDIT', secType=sec_type, exchange='SMART', currency='USD')
+    order = SimpleNamespace(action='BUY', totalQuantity=100, orderType='MKT')
+    verdict = await trader.margin_checks(contract, order)
+    shut_down(trader)
+    if exempt:
+        assert verdict.approved is True
+        assert verdict.checks == {'leverage': 'skipped:forex-cash', 'margin_cushion': 'skipped:forex-cash'}
+        assert trader.check_order_margin.await_count == 0
+    else:
+        assert verdict.approved is False
+        assert verdict.checks == {'leverage': 'fail'}
+        assert verdict.reason == 'post-trade leverage 3.00x exceeds limit 1.00x'
+        assert trader.check_order_margin.await_count == 1
+
+
+# --------------------------------------------------------------------------
 # NetLiquidation, as the account feed writes it, through the real reader
 # --------------------------------------------------------------------------
 
@@ -342,37 +431,33 @@ async def test_the_open_order_cap_binds_through_the_order_path(path):
 
 _GOOD_PREVIEW = {'initMarginAfter': 2_500.0, 'equityWithLoanAfter': NET_LIQUIDATION}
 
-_net_liquidation = st.sampled_from(
-    [('250000', True), ('250000.00', True), ('2.5e5', True),
-     ('nan', False), ('inf', False), ('-inf', False), ('-250000', False), ('0', False),
-     ('garbage', False), ('', False)])
-_daily_pnl = st.sampled_from(
-    [((0.0, True), True), ((-999.99, True), True), ((1e9, True), True),
-     ((0.0, False), False), ((NAN, True), False), ((INF, True), False), ((-INF, True), False),
-     ((-1_000.01, True), False)])
-_preview = st.sampled_from(
-    [(_GOOD_PREVIEW, True),
-     ({'initMarginAfter': 250_000.0, 'equityWithLoanAfter': 275_000.0}, True),
-     ({}, False),
-     ({'initMarginAfter': None, 'equityWithLoanAfter': NET_LIQUIDATION}, False),
-     ({'initMarginAfter': NAN, 'equityWithLoanAfter': NET_LIQUIDATION}, False),
-     ({'initMarginAfter': SENTINEL, 'equityWithLoanAfter': NET_LIQUIDATION}, False),
-     ({'initMarginAfter': 2_500.0, 'equityWithLoanAfter': INF}, False),
-     ({'initMarginAfter': 2_500.0, 'equityWithLoanAfter': SENTINEL}, False),
-     ({'initMarginAfter': 750_000.0, 'equityWithLoanAfter': 800_000.0}, False),
-     ({'initMarginAfter': 240_000.0, 'equityWithLoanAfter': 250_000.0}, False)])
-_open_orders = st.sampled_from([(0, True), (14, True), (15, False), (400, False)])
+# Each value an input can take, and whether it is good: (what the feed carries, is it usable).
+_ACCOUNT_INPUTS = {
+    'net_liquidation': [
+        ('250000', True), ('250000.00', True), ('2.5e5', True),
+        ('nan', False), ('inf', False), ('-inf', False), ('-250000', False), ('0', False),
+        ('garbage', False), ('', False)],
+    'daily_pnl': [
+        ((0.0, True), True), ((-999.99, True), True), ((1e9, True), True),
+        ((0.0, False), False), ((NAN, True), False), ((INF, True), False), ((-INF, True), False),
+        ((-1_000.01, True), False)],
+    'preview': [
+        (_GOOD_PREVIEW, True),
+        ({'initMarginAfter': 250_000.0, 'equityWithLoanAfter': 275_000.0}, True),
+        ({}, False),
+        ({'initMarginAfter': None, 'equityWithLoanAfter': NET_LIQUIDATION}, False),
+        ({'initMarginAfter': NAN, 'equityWithLoanAfter': NET_LIQUIDATION}, False),
+        ({'initMarginAfter': SENTINEL, 'equityWithLoanAfter': NET_LIQUIDATION}, False),
+        ({'initMarginAfter': 2_500.0, 'equityWithLoanAfter': INF}, False),
+        ({'initMarginAfter': 2_500.0, 'equityWithLoanAfter': SENTINEL}, False),
+        ({'initMarginAfter': 750_000.0, 'equityWithLoanAfter': 800_000.0}, False),
+        ({'initMarginAfter': 240_000.0, 'equityWithLoanAfter': 250_000.0}, False)],
+    'open_orders': [(0, True), (14, True), (15, False), (400, False)],
+}
 
 
-@settings(max_examples=60, deadline=None, suppress_health_check=list(HealthCheck))
-@given(path=st.sampled_from(PATHS), net_liquidation=_net_liquidation, daily_pnl=_daily_pnl,
-       preview=_preview, open_orders=_open_orders)
-def test_an_open_is_placed_only_when_every_account_input_is_readable_and_within_its_limit(
-        path, net_liquidation, daily_pnl, preview, open_orders):
-    """For ALL combinations of a NetLiquidation row, a daily-PnL reading, a
-    margin preview and an open-order count, each independently good,
-    unreadable, non-finite or in breach: the open reaches the broker exactly
-    when every one of them is good."""
+def _placed_exactly_when_every_account_input_is_good(path, net_liquidation, daily_pnl, preview,
+                                                     open_orders) -> None:
     trader, books = gate_trader(net_liquidation=NET_LIQUIDATION)
     use_real_account_reader(trader, daily_pnl=daily_pnl[0], open_orders=open_orders[0])
     books.net_liquidation_text = net_liquidation[0]
@@ -383,8 +468,52 @@ def test_an_open_is_placed_only_when_every_account_input_is_readable_and_within_
         shut_down(trader)
     every_input_good = net_liquidation[1] and daily_pnl[1] and preview[1] and open_orders[1]
     assert result.is_success() is every_input_good, (
-        f'placed={result.is_success()} with inputs good={every_input_good}: {result.error!r}')
+        f'placed={result.is_success()} with inputs good={every_input_good}: {result.error!r} '
+        f'(NetLiquidation {net_liquidation[0]!r}, daily PnL {daily_pnl[0]!r}, preview {preview[0]!r}, '
+        f'open orders {open_orders[0]!r})')
     assert len(placed(trader)) == (1 if every_input_good else 0)
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=list(HealthCheck))
+@given(path=st.sampled_from(PATHS),
+       net_liquidation=st.sampled_from(_ACCOUNT_INPUTS['net_liquidation']),
+       daily_pnl=st.sampled_from(_ACCOUNT_INPUTS['daily_pnl']),
+       preview=st.sampled_from(_ACCOUNT_INPUTS['preview']),
+       open_orders=st.sampled_from(_ACCOUNT_INPUTS['open_orders']))
+def test_an_open_is_placed_only_when_every_account_input_is_readable_and_within_its_limit(
+        path, net_liquidation, daily_pnl, preview, open_orders):
+    """For ALL combinations of a NetLiquidation row, a daily-PnL reading, a
+    margin preview and an open-order count, each independently good,
+    unreadable, non-finite or in breach: the open reaches the broker exactly
+    when every one of them is good."""
+    _placed_exactly_when_every_account_input_is_good(path, net_liquidation, daily_pnl, preview, open_orders)
+
+
+def _every_input_good_and_each_one_spoiled_alone():
+    """The part of that product a sample must not be trusted to find: every
+    combination of good values, then each bad value of each input beside good
+    values of the other three."""
+    good = {name: [case for case in pool if case[1]] for name, pool in _ACCOUNT_INPUTS.items()}
+    cases = [dict(zip(good, combination)) for combination in itertools.product(*good.values())]
+    for name, pool in _ACCOUNT_INPUTS.items():
+        cases.extend({**{other: good[other][0] for other in good}, name: case}
+                     for case in pool if not case[1])
+    return cases
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_each_account_input_decides_alone_whether_an_open_is_placed(path):
+    """ENUMERATED, on each path: the 36 combinations in which all four inputs
+    are good are placed, and each of the 22 cases in which exactly one input is
+    unreadable, non-finite or in breach — the other three good — is refused.
+    The property above draws 60 of 6,400 combinations and most of its draws
+    have two bad inputs, where either one alone explains the refusal; a reader
+    that called an unread daily PnL readable went unnoticed by it four runs in
+    five."""
+    cases = _every_input_good_and_each_one_spoiled_alone()
+    assert len(cases) == 36 + 22
+    for case in cases:
+        _placed_exactly_when_every_account_input_is_good(path, **case)
 
 
 # --------------------------------------------------------------------------
@@ -444,33 +573,37 @@ _MARKET_INPUTS = {
 }
 
 
-@settings(max_examples=80, deadline=None, suppress_health_check=list(HealthCheck))
-@given(path=st.sampled_from(PATHS),
-       price=st.sampled_from(sorted(_MARKET_INPUTS['price'])),
-       rate=st.sampled_from(sorted(_MARKET_INPUTS['fx-rate'])),
-       position=st.sampled_from(sorted(_MARKET_INPUTS['position'])),
-       working=st.sampled_from(sorted(_MARKET_INPUTS['working-orders'])))
-def test_a_market_open_is_placed_only_when_price_rate_position_and_working_orders_can_all_be_read(
-        path, price, rate, position, working):
+@pytest.mark.parametrize('path', PATHS)
+def test_a_market_open_is_placed_only_when_price_rate_position_and_working_orders_can_all_be_read(path):
     """For ALL combinations of a quote, an FX rate, a position read and a
     working-order read, each independently good, absent, non-finite, a
     sentinel or failing: a market order that opens exposure reaches the broker
     exactly when all four are good. An order that cannot be valued in the
     account's currency, or whose resulting exposure cannot be known, is not
-    sent."""
-    trader, books = gate_trader(net_liquidation=NET_LIQUIDATION)
-    chosen = {'price': price, 'fx-rate': rate, 'position': position, 'working-orders': working}
-    good = True
-    for kind, case in chosen.items():
-        apply, is_good = _MARKET_INPUTS[kind][case]
-        apply(trader, books)
-        good = good and is_good
-    try:
-        result = asyncio.run(place(trader, path, audit(), 'BUY', 100))
-    finally:
-        shut_down(trader)
-    assert result.is_success() is good, f'placed={result.is_success()} with {chosen}: {result.error!r}'
-    assert placed(trader) == ([(100, 'BUY', 100.0, 'MKT', None)] if good else [])
+    sent.
+
+    Every one of the 192 combinations is run on each path: the product is
+    small, and a sample of it was the only test that noticed a zero or
+    negative FX rate being taken as a rate."""
+    combinations = list(itertools.product(*(sorted(_MARKET_INPUTS[kind]) for kind in _MARKET_INPUTS)))
+    assert len(combinations) == 6 * 8 * 2 * 2
+    placed_cases = 0
+    for combination in combinations:
+        trader, books = gate_trader(net_liquidation=NET_LIQUIDATION)
+        chosen = dict(zip(_MARKET_INPUTS, combination))
+        good = True
+        for kind, case in chosen.items():
+            apply, is_good = _MARKET_INPUTS[kind][case]
+            apply(trader, books)
+            good = good and is_good
+        try:
+            result = asyncio.run(place(trader, path, audit(), 'BUY', 100))
+        finally:
+            shut_down(trader)
+        assert result.is_success() is good, f'placed={result.is_success()} with {chosen}: {result.error!r}'
+        assert placed(trader) == ([(100, 'BUY', 100.0, 'MKT', None)] if good else [])
+        placed_cases += good
+    assert placed_cases == 1, 'exactly one combination has all four inputs good'
 
 
 @pytest.mark.asyncio

@@ -30,6 +30,7 @@ import math
 import sys
 from types import SimpleNamespace
 
+import pytest
 from hypothesis import settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 from ib_async import PnL
@@ -126,6 +127,33 @@ class AccountPnLFeed(RuleBasedStateMachine):
         self._resync()
         if answered and answered[-1] is self.item:
             self.receipt = float(value) if self._usable(value) else None
+
+    @rule(value=_finite, own=st.one_of(_finite, _not_a_number),
+          order=st.sampled_from(['look-alike-only', 'look-alike-then-own', 'own-then-look-alike']))
+    def subscribe_and_a_look_alike_is_delivered_inside_the_request(self, value, own, order):
+        """While reqPnL is still running, the broker also delivers a callback
+        for an object that LOOKS like this account's total (same account, no
+        model) and is not the object the request goes on to return. Only the
+        returned object's own callback is a receipt, whichever came last."""
+        connection = self.trader.client.ib
+        answered = []
+
+        def answer(item):
+            answered.append(item)
+            if order == 'own-then-look-alike':
+                connection.emit(item, own)
+            connection.pnlEvent.emit(PnL(account=ACCOUNT, modelCode='', dailyPnL=value))
+            if order == 'look-alike-then-own':
+                connection.emit(item, own)
+
+        connection.on_request = answer
+        try:
+            self.trader._ensure_account_pnl_subscription()
+        finally:
+            connection.on_request = None
+        self._resync()
+        if answered and answered[-1] is self.item and order != 'look-alike-only':
+            self.receipt = float(own) if self._usable(own) else None
 
     @precondition(lambda self: self._registered() is not None)
     @rule(value=_finite)
@@ -268,5 +296,38 @@ def test_the_machine_reaches_an_evaluable_daily_pnl():
             revoke()
             assert machine.trader.gather_risk_inputs().daily_pnl_evaluable is False
             machine.evaluable_exactly_on_a_fresh_finite_receipt_and_then_it_is_that_value()
+    finally:
+        machine.teardown()
+
+
+@pytest.mark.parametrize('order, own, expected', [
+    # only the look-alike was delivered: there is no receipt, whatever it carried
+    ('look-alike-only', 0.0, (0.0, False)),
+    # the request's own object answered too: its value is the receipt, in either order
+    ('look-alike-then-own', -5_000.0, (-5_000.0, True)),
+    ('own-then-look-alike', -5_000.0, (-5_000.0, True)),
+    # ... and when its own answer was not a number, the look-alike does not stand in for it
+    ('own-then-look-alike', float('nan'), (0.0, False)),
+    ('look-alike-then-own', None, (0.0, False)),
+])
+def test_a_look_alike_delivered_inside_the_request_is_never_the_receipt(order, own, expected):
+    """Pinned, the scripted form of the machine's rule. The look-alike carries
+    +25. The account's own figure, where there is one, is a loss of 5,000 —
+    five times the limit. An open judged on the look-alike's number would be
+    approved: on a day already past its loss limit, or on a day whose loss was
+    never read."""
+    machine = AccountPnLFeed()
+    try:
+        machine.start()
+        machine.subscribe_and_a_look_alike_is_delivered_inside_the_request(25.0, own, order)
+        inputs = machine.trader.gather_risk_inputs()
+        assert (inputs.daily_pnl, inputs.daily_pnl_evaluable) == expected
+        machine.evaluable_exactly_on_a_fresh_finite_receipt_and_then_it_is_that_value()
+        machine.an_open_is_judged_on_that_number_or_refused_for_want_of_it()
+        verdict = machine.trader.risk_gate.evaluate(
+            Signal(source_name='account-pnl-machine', action=Action.BUY, probability=1.0, risk=0.0),
+            daily_pnl=inputs.daily_pnl, daily_pnl_evaluable=inputs.daily_pnl_evaluable,
+            portfolio_value=100_000.0, position_value=100.0)
+        assert verdict.approved is False
     finally:
         machine.teardown()

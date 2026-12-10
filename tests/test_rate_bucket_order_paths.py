@@ -33,8 +33,10 @@ from trader.trading.risk_gate import RiskLimits
 
 NOON = dt.datetime(2026, 3, 4, 12, 0, 0)
 
-# Owner names as strategies and operators really carry them: no blanks, no padding.
-LABELS = ['orb_googl', 'momentum-12_1', 'vwap.reclaim', 'manual', 'proposal', 'global', 'A']
+# Owner names as strategies and operators really carry them: no blanks, no
+# padding — and in whatever case they were written, which is part of the name.
+LABELS = ['orb_googl', 'momentum-12_1', 'vwap.reclaim', 'manual', 'proposal', 'global', 'A',
+          'ORB_Googl']
 
 # What each path stamps when the caller names no owner.
 DEFAULT_OWNER = {'expressive': 'proposal', 'direct': 'global'}
@@ -161,11 +163,34 @@ async def test_the_per_strategy_turnover_cap_is_charged_to_the_owner_that_opened
 
     first = await buys('orb_googl')
     second = await buys('vwap.reclaim')
+    # An owner is its name as written. 'ORB_Googl' is not 'orb_googl': it has
+    # its own 3,000, and what it opens is charged to it and found again under
+    # that spelling (a day's total kept under a normalised name would be read
+    # back as nothing, and this owner would never be refused).
+    third = await buys('ORB_Googl')
     shut_down(trader)
     assert _accepted(first) == [True, True, False]
     assert 'daily turnover cap for orb_googl: $2,840 opened today + $1,420 this order > $3,000' in first[2].error
     assert _accepted(second) == [True, True, False]
     assert 'daily turnover cap for vwap.reclaim' in second[2].error
+    assert _accepted(third) == [True, True, False]
+    assert 'daily turnover cap for ORB_Googl: $2,840 opened today + $1,420 this order > $3,000' in third[2].error
+    assert [row.strategy_name for row in opening_submissions(trader.event_store.events)] == [
+        'orb_googl', 'orb_googl', 'vwap.reclaim', 'vwap.reclaim', 'ORB_Googl', 'ORB_Googl']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_owners_that_differ_only_by_case_have_separate_hourly_budgets(path):
+    """The same rule for the order rate, on both paths: two opens each."""
+    trader, _ = gate_trader(limits=RiskLimits(max_signals_per_hour=2))
+    lower = await _opens(trader, path, 'orb_googl', 3)
+    mixed = await _opens(trader, path, 'ORB_Googl', 3)
+    shut_down(trader)
+    assert _accepted(lower) == [True, True, False]
+    assert _accepted(mixed) == [True, True, False]
+    assert [row.strategy_name for row in opening_submissions(trader.event_store.events)] == [
+        'orb_googl', 'orb_googl', 'ORB_Googl', 'ORB_Googl']
 
 
 @pytest.mark.asyncio
