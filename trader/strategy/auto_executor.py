@@ -468,6 +468,42 @@ def check_manifest(
 
 
 # ---------------------------------------------------------------------------
+# The environment switches in front of every unattended opening. Module-level
+# and pure - they take the raw value, '' when the variable is unset - so the
+# mutation run measures them (it does not mutate a ``@property``, which is
+# what they were until 2026-12-10) and a test can read them as tables.
+# ---------------------------------------------------------------------------
+
+def kill_switch_enabled(raw: str) -> bool:
+    """Is the operator's stop button ON? ``MMR_AUTO_EXECUTE_DISABLED``.
+
+    ON for ANY value other than '', '0', 'false' and 'False' - loose on
+    purpose: a stop button typed as ``=true``, ``=yes`` or with a stray space
+    has still stopped the book."""
+    return raw not in ('', '0', 'false', 'False')
+
+
+def live_arm_enabled(raw: str) -> bool:
+    """Is LIVE auto-execution armed? ``MMR_AUTO_EXECUTE_LIVE``.
+
+    STRICT '1' - unlike the kill switch's loose parsing, arming real money
+    must not happen via 'true' / 'yes' / a typo (mirrors sibling-project's
+    double-arm)."""
+    return raw == '1'
+
+
+def parse_stale_bar_multiple(raw: str) -> float:
+    """Bar-age multiple beyond which a BUY is refused (opens only).
+    ``MMR_STALE_BAR_MULTIPLE``; invalid, nonfinite or nonpositive values fall
+    back to 3."""
+    try:
+        value = float(raw or 3.0)
+    except ValueError:
+        return 3.0
+    return value if math.isfinite(value) and value > 0 else 3.0
+
+
+# ---------------------------------------------------------------------------
 # Persistent state — position attribution + per-bar execution dedup.
 # ---------------------------------------------------------------------------
 
@@ -1022,24 +1058,20 @@ class AutoExecutor:
 
     @property
     def kill_switch(self) -> bool:
-        return os.environ.get(self.KILL_SWITCH_ENV, '') not in ('', '0', 'false', 'False')
+        return kill_switch_enabled(os.environ.get(self.KILL_SWITCH_ENV, ''))
 
     @property
     def stale_bar_multiple(self) -> float:
         """Bar-age multiple beyond which a BUY is refused (opens only).
         Env-tunable; invalid, nonfinite or nonpositive values fall back to 3."""
-        try:
-            value = float(os.environ.get('MMR_STALE_BAR_MULTIPLE', '') or 3.0)
-        except ValueError:
-            return 3.0
-        return value if math.isfinite(value) and value > 0 else 3.0
+        return parse_stale_bar_multiple(os.environ.get('MMR_STALE_BAR_MULTIPLE', ''))
 
     @property
     def live_armed(self) -> bool:
         """Second arming knob for LIVE auto-execution. STRICT '1' — unlike
         the kill switch's loose truthy parsing, arming real money must not
         happen via 'true'/'yes'/typo (mirrors sibling-project's double-arm)."""
-        return os.environ.get(self.LIVE_ARM_ENV, '') == '1'
+        return live_arm_enabled(os.environ.get(self.LIVE_ARM_ENV, ''))
 
     @property
     def empty_broker_grace_seconds(self) -> float:
