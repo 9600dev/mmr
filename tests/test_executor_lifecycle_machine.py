@@ -79,6 +79,24 @@ WHAT THE MACHINE DOES NOT DO, AND WHY
     that stop to go, not for the report to arrive) and pinned as a strict xfail
     in the scenarios. ``TOLERATE_DEFERRAL_BEHIND_ANOTHER_STRATEGY = False`` the
     day it is fixed.
+  * Every order is reported with its number and a known fill quantity. The
+    model broker can report an order by reference alone (order id 0) and with
+    a fill quantity the trader cannot state, and no rule here asks it to; nor
+    is an order ever reported under an ambiguous identity. So a close that is
+    in flight WITHOUT an order id - and the three statuses in which it still
+    reserves its holding's reduction - is never in front of an invariant.
+    Deleting one of those statuses passed both profiles (2026-12-11 review);
+    each is pinned in the scenarios, on its real route and on a hand-made row.
+  * M6 is judged after the market has filled every resting close, round after
+    round. An exit that is held back by ANOTHER holding's resting close - the
+    same strategy's other instrument, the other strategy's shares of the same
+    one - therefore ends clean: the other close fills, and the exit follows a
+    round later. What that costs when the other close never fills (a
+    submission the trader did not answer waits for an operator, and a request
+    never vanishes in here - first bullet) is not seen. An executor that looked
+    for competing closes by strategy alone passed both profiles and a run of
+    exactly that sequence driven by hand (2026-12-11 review); the scenarios
+    pin it for the exit, for the rest of a part-filled exit and for the stop.
 
 WHERE A RUN STARTS
     Every run starts from an account (manual shares or none, a cooldown or
@@ -136,13 +154,19 @@ import collections
 import math
 import os
 import re
+import tempfile
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import HealthCheck, currently_in_test_context, event, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
+import executor_model_broker
 from executor_model_broker import ALPHA, BRAVO, ExecutorHarness, ModelBroker
-from trader.strategy.auto_executor import AutoExecutionError
+from trader.strategy import auto_executor as auto_executor_module
+from trader.strategy import execution_intents as execution_intents_module
+from trader.strategy import execution_queue as execution_queue_module
+from trader.strategy.auto_executor import AutoExecutionError, AutoExecutor
 from trader.strategy.execution_intents import timestamp_text
 
 ORB, VWAP = 'orb_alpha', 'vwap_bravo'
@@ -981,3 +1005,53 @@ def test_the_model_reports_an_order_whose_fills_the_trader_lost_track_of_as_the_
     assert (shown['status'], shown['brokerStatus'], shown['filled'], shown['fillQuantityKnown']) \
         == ('Filled', 'Filled', 140, True)
     assert broker.position(ALPHA.conid) == 0 and broker.violations == []
+
+
+# ---------------------------------------------------------------------------
+# The harness gives the process back as it found it.
+# ---------------------------------------------------------------------------
+# While it lives a harness changes the PROCESS: the environment, the clock of
+# three production modules, the level of the executor's logger. Everything in
+# this package runs on that, so one harness that does not give it all back
+# changes every test after it in the session - silently.
+
+def _what_a_harness_changes():
+    return (auto_executor_module.time, auto_executor_module.dt, execution_intents_module.time,
+            execution_queue_module.time, auto_executor_module.logging.level,
+            {name: os.environ.get(name) for name in (
+                'MMR_AUTO_EXECUTE_DISABLED', 'MMR_PROTECTIVE_STOP_PCT', 'MMR_POSITION_REPORT_GRACE_S',
+                'MMR_STALE_BAR_MULTIPLE', 'MMR_EMPTY_BROKER_GRACE_S', 'MMR_AUTO_EXECUTE_LIVE')})
+
+
+@pytest.mark.parametrize('ending', ['closed', 'never finished building'])
+def test_a_harness_gives_the_process_back_as_it_found_it(monkeypatch, ending):
+    """``never finished building``: the executor's constructor raises. Nobody holds a harness
+    to close, so it has to undo itself - the first version left the model clock installed in
+    three production modules for the rest of the session (2026-12-11 review)."""
+    monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '3')      # something of the caller's own to give back
+    monkeypatch.setenv('MMR_AUTO_EXECUTE_DISABLED', '1')
+    made = []
+
+    def recording_mkdtemp(**kwargs):
+        made.append(tempfile.mkdtemp(**kwargs))
+        return made[-1]
+
+    monkeypatch.setattr(executor_model_broker, 'tempfile', SimpleNamespace(mkdtemp=recording_mkdtemp))
+    before = _what_a_harness_changes()
+
+    if ending == 'closed':
+        with ExecutorHarness() as harness:
+            assert _what_a_harness_changes() != before, 'premise: a living harness does change the process'
+            assert os.environ['MMR_PROTECTIVE_STOP_PCT'] == '8' and 'MMR_AUTO_EXECUTE_DISABLED' not in os.environ
+            assert auto_executor_module.time is harness.clock
+    else:
+        def cannot_be_built(self, *args, **kwargs):
+            assert auto_executor_module.time is not before[0], 'premise: the model clock was installed by then'
+            raise RuntimeError('the executor could not be built')
+
+        monkeypatch.setattr(AutoExecutor, '__init__', cannot_be_built)
+        with pytest.raises(RuntimeError, match='the executor could not be built'):
+            ExecutorHarness()
+
+    assert _what_a_harness_changes() == before
+    assert len(made) == 1 and not os.path.exists(made[0]), 'its temporary stores were left behind'

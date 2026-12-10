@@ -714,29 +714,39 @@ class ExecutorHarness:
         self._saved_env = {}
         self._saved_attributes = []
         self._saved_log_level = None
+        self._keepalive = None
+        self.executor = None
         settings = {'MMR_AUTO_EXECUTE_DISABLED': None, 'MMR_PROTECTIVE_STOP_PCT': str(protective_pct),
                     'MMR_POSITION_REPORT_GRACE_S': None, 'MMR_STALE_BAR_MULTIPLE': None,
                     'MMR_EMPTY_BROKER_GRACE_S': None, 'MMR_AUTO_EXECUTE_LIVE': None}
         settings.update(env or {})
-        for name, value in settings.items():
-            self._saved_env[name] = os.environ.get(name)
-            if value is None:
-                os.environ.pop(name, None)
-            else:
-                os.environ[name] = value
-        self._install_clock()
-        if quiet:
-            logger = auto_executor_module.logging
-            self._saved_log_level = (logger, logger.level)
-            logger.setLevel(std_logging.CRITICAL + 1)
-        # One idle connection held for the harness's lifetime. The executor's
-        # store still opens, commits and closes a connection per statement
-        # (trader/data/duckdb_store.py is untouched); with this one open DuckDB
-        # serves those from the database instance already in the process
-        # instead of re-opening the file: 0.6 ms a statement instead of 10 ms,
-        # measured, which is what lets a state machine take thousands of steps.
-        self._keepalive = duckdb.connect(self.path)
-        self.executor = self._build()
+        # From here on the PROCESS is changed - environment, the clock of three production
+        # modules, a logger's level - and only close() changes it back. A harness that fails
+        # to build has no caller to close it, so it closes itself: otherwise every test after
+        # it in the session would run on the model clock (2026-12-11 review).
+        try:
+            for name, value in settings.items():
+                self._saved_env[name] = os.environ.get(name)
+                if value is None:
+                    os.environ.pop(name, None)
+                else:
+                    os.environ[name] = value
+            self._install_clock()
+            if quiet:
+                logger = auto_executor_module.logging
+                self._saved_log_level = (logger, logger.level)
+                logger.setLevel(std_logging.CRITICAL + 1)
+            # One idle connection held for the harness's lifetime. The executor's
+            # store still opens, commits and closes a connection per statement
+            # (trader/data/duckdb_store.py is untouched); with this one open DuckDB
+            # serves those from the database instance already in the process
+            # instead of re-opening the file: 0.6 ms a statement instead of 10 ms,
+            # measured, which is what lets a state machine take thousands of steps.
+            self._keepalive = duckdb.connect(self.path)
+            self.executor = self._build()
+        except BaseException:
+            self.close()
+            raise
 
     # ------------------------------------------------------------- time control
     def _install_clock(self):
@@ -801,10 +811,14 @@ class ExecutorHarness:
         return self.executor
 
     def close(self):
+        """Give the process back as it was found. Also the end of a harness that never
+        finished building (``__init__``): whatever of it exists is undone."""
         try:
-            self.executor.intents.journal.close()
+            if self.executor is not None:
+                self.executor.intents.journal.close()
         finally:
-            self._keepalive.close()
+            if self._keepalive is not None:
+                self._keepalive.close()
             DuckDBConnection._instances.pop(self.path, None)
             for module, name, value in reversed(self._saved_attributes):
                 setattr(module, name, value)
