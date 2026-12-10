@@ -18,9 +18,50 @@ renames and removes nothing: a YAML file is another way to change what trades), 
 commands ``scripts/sleeve_upkeep.py`` may run. Anything else - including a new module - fails until it
 is added here by someone who has looked at it.
 
-What a static check on Python cannot do is prove: it reads names, not types. A call made through a
-name the package already uses for its own data (``.append(``, which on a DuckDB connection writes a
-table), on an object the rules cannot follow back to a connection, a store or the SDK, is not seen.
+That last sentence was not true of three more kinds of dead code, each of which NAMES and CALLS
+``approve`` / ``set_risk_limits`` on the SDK handle and passed every rule (review of 2026-12-11):
+
+* a ``match`` statement. ``case Holder(_mmr=Trader(approve=go)): go(pid)`` reads two attributes and there
+  is no ``ast.Attribute`` in it: a class pattern keeps the names as plain strings;
+* a frame. ``(n for n in ()).gi_frame.f_builtins['getattr']`` is ``getattr`` under attribute names that
+  were on none of the listed surfaces, and the member it then asks for is a string;
+* ``typing``, which was exempt from the import rule because it "can do nothing":
+  ``typing.get_type_hints`` evaluates an annotation, and an annotation can be a string holding a call.
+
+Looking for their neighbours found more of the same: ``os`` taken from a sibling module's namespace,
+``DataFrame.eval``, a logging configuration that names what to call, a source-encoding declaration
+that turns a comment into code, and - in the upkeep script - ``subprocess.run`` under another name.
+
+So the rules that were lists of what is sharp are now joined by lists of EVERYTHING, which is what
+"anything else fails" needs: the constructs the package is written in (no ``match``), every attribute
+name each module spells (not only the ones on a surface), every name taken from ``typing``, every
+string annotation, and every string that is exactly the name of a trading member or of a builtin.
+The trees are parsed from the files' BYTES and no file may declare a source encoding: under
+``# coding: unicode_escape`` a line that reads as a comment is code, and every rule here reads the
+source. The same rules are applied to ``scripts/sleeve_upkeep.py``, which holds no SDK handle but
+holds ``subprocess``. And because a rule nobody has ever seen fail is a rule nobody knows works,
+``tests/test_rebalance_allowlist_evasions.py`` runs all of them against what was tried, written into a
+scratch copy: each evasion must be refused by the rules named for it, and of the unmodified copy every
+rule must say what it says of the package itself.
+
+What this costs: a module that starts using an attribute name it did not use before (other than a
+method of a plain value - ``.values()``, ``.upper()``) fails one rule until the name is added to its
+list. That is the point of the list, and the failure says which word to add where.
+
+What a static check on Python cannot do is prove: it reads names, not types. Two limits remain, and
+they are these exactly:
+
+* a call made through a name the MODULE already spells, on an object the rules cannot follow back to
+  a connection, a store or the SDK, is not seen. Where such a name is sharp on something the module
+  holds there is a rule about that thing itself: ``.append(`` on the DuckDB connection (which would
+  write a table), ``.query(`` on the DataFrame the adapter holds (which evaluates its argument), a
+  second ``.propose(`` or ``.record_fills(``;
+* a member name assembled at run time (``'app' + 'rove'``) is not a string these rules can read. What
+  could be done with it is closed one step earlier: there is nothing in the package that turns a
+  string into an attribute or into code (``getattr`` asks for the literal ``'close'``, once; the
+  function that configures logging - from a file that may name callables - is handed the logger's
+  name and nothing else; the environment, which says where that file is, is never written).
+
 The ports (``test_ports_cannot_express_a_trading_action``) and the fakes that raise on a trading call
 are the other two layers.
 """
@@ -32,6 +73,7 @@ import datetime as dt
 import json
 import re
 import tempfile
+import tokenize
 from functools import lru_cache
 from pathlib import Path
 
@@ -41,7 +83,9 @@ from hypothesis import given, settings, strategies as st
 from test_sleeve_upkeep import upkeep
 
 REPO = Path(__file__).resolve().parents[1]
-PACKAGE = REPO / 'trader' / 'rebalance'
+PACKAGE = REPO / 'trader' / 'rebalance'          # test_rebalance_allowlist_evasions.py points these two
+UPKEEP = REPO / 'scripts' / 'sleeve_upkeep.py'   # at scratch copies, and every rule here follows them
+UPKEEP_KEY = 'scripts/sleeve_upkeep.py'          # the name the helpers below know the upkeep script by
 GATEWAY = 'sdk_gateway.py'
 
 # The package, whole. A new module (or a sub-package) is listed here - and in the tables below - or fails.
@@ -54,9 +98,15 @@ def _modules() -> list[str]:
     return sorted(path.relative_to(PACKAGE).as_posix() for path in PACKAGE.rglob('*.py'))
 
 
+def _path(name: str) -> Path:
+    return UPKEEP if name == UPKEEP_KEY else PACKAGE / name
+
+
 @lru_cache(maxsize=None)
 def _tree(name: str) -> ast.Module:
-    return ast.parse((PACKAGE / name).read_text(encoding='utf-8'), filename=name)
+    """The module as PYTHON reads it: from its bytes, so that a source-encoding declaration means here
+    what it means to the interpreter (see `test_the_source_is_plain_utf8...`)."""
+    return ast.parse(_path(name).read_bytes(), filename=name)
 
 
 @lru_cache(maxsize=None)
@@ -64,12 +114,25 @@ def _parents(name: str) -> dict:
     return {child: parent for parent in ast.walk(_tree(name)) for child in ast.iter_child_nodes(parent)}
 
 
+def _attribute_names(tree: ast.AST) -> set[str]:
+    """Every attribute NAME a piece of code spells: `x.name` - and `case Cls(name=...)`, which reads the
+    same attribute off its subject with no Attribute node at all (a class pattern keeps the names as
+    plain strings)."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute):
+            found.add(node.attr)
+        elif isinstance(node, ast.MatchClass):
+            found |= set(node.kwd_attrs)
+    return found
+
+
 def _attributes(name: str) -> set[str]:
-    return {node.attr for node in ast.walk(_tree(name)) if isinstance(node, ast.Attribute)}
+    return _attribute_names(_tree(name))
 
 
 def _where(name: str, node: ast.AST) -> str:
-    return f'trader/rebalance/{name}:{getattr(node, "lineno", "?")}'
+    return f'{name if name == UPKEEP_KEY else "trader/rebalance/" + name}:{getattr(node, "lineno", "?")}'
 
 
 # ---------------------------------------------------------------------------
@@ -83,12 +146,29 @@ def test_the_package_is_exactly_these_files():
                             f'is added to FILES and to every table in {Path(__file__).name} after review')
 
 
+def _declared_encoding(path: Path) -> str:
+    with open(path, 'rb') as source:
+        return tokenize.detect_encoding(source.readline)[0]
+
+
+def test_the_source_is_plain_utf8_so_that_what_these_rules_read_is_what_python_runs():
+    """Every rule below reads the SOURCE. Under `# coding: unicode_escape` on the first line Python turns
+    a `\\u000a` inside a comment into a line break, and what follows it into a statement: code that a
+    reader of the text - a reviewer, or a parser handed the text - sees as a comment. The trees here are
+    parsed from the file's bytes, as the interpreter parses them, and no module may declare an encoding
+    at all."""
+    for name in _modules():
+        assert _declared_encoding(PACKAGE / name) == 'utf-8', (
+            f'trader/rebalance/{name} declares a source encoding ({_declared_encoding(PACKAGE / name)})')
+
+
 # ---------------------------------------------------------------------------
 # 2. Imports (module level and function level, every module)
 # ---------------------------------------------------------------------------
 
 # 'module' = `import module`; 'module:name' = `from module import name`. Sibling modules are listed
-# without names. `typing` and `__future__` are not listed: they can do nothing.
+# without names here; what may be taken from a sibling, from `typing` and from `__future__` is the
+# business of the three rules after this one.
 IMPORTS = {
     '__init__.py': {'trader.rebalance.fills', 'trader.rebalance.plan', 'trader.rebalance.ports',
                     'trader.rebalance.propose', 'trader.rebalance.status', 'trader.rebalance.targets'},
@@ -129,6 +209,9 @@ def _imports(name: str) -> set[str]:
     found: set[str] = set()
     for node in ast.walk(_tree(name)):
         if isinstance(node, ast.Import):
+            for alias in node.names:
+                # `import a.b` binds `a`, and `a.c.d` then reaches whatever else of `a` is loaded
+                assert '.' not in alias.name, f'{_where(name, node)}: `import {alias.name}` (use `from`)'
             found |= {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
             assert node.level == 0, f'{_where(name, node)}: relative import'
@@ -140,9 +223,63 @@ def _imports(name: str) -> set[str]:
     return found
 
 
+def _taken_from(name: str) -> dict[str, set[str]]:
+    """module -> the names a `from module import ...` takes from it, anywhere in the file."""
+    taken: dict[str, set[str]] = {}
+    for node in ast.walk(_tree(name)):
+        if isinstance(node, ast.ImportFrom):
+            taken.setdefault(node.module or '', set()).update(alias.name for alias in node.names)
+    return taken
+
+
 @pytest.mark.parametrize('name', _modules())
 def test_a_module_imports_exactly_what_is_listed_for_it(name):
     assert _imports(name) == IMPORTS.get(name, set()), f'trader/rebalance/{name}'
+
+
+# What the package takes from `typing`: names for annotations. Not here, and so refused: get_type_hints
+# and ForwardRef (they EVALUATE an annotation, and an annotation can be a string holding a call),
+# runtime_checkable (it makes a Protocol something isinstance() and a `match` pattern will read
+# attributes for), cast, TYPE_CHECKING, and `import typing` whole (not in IMPORTS).
+TYPING = {'Any', 'Callable', 'Iterable', 'Mapping', 'Optional', 'Protocol', 'Sequence'}
+
+
+def test_typing_is_imported_for_these_names_and_the_future_for_annotations_only():
+    taken: set[str] = set()
+    for name in _modules():
+        mine = _taken_from(name)
+        assert mine.get('typing', set()) <= TYPING, (
+            f'trader/rebalance/{name}: from typing import {sorted(mine["typing"] - TYPING)}')
+        assert mine.get('__future__', set()) <= {'annotations'}, f'trader/rebalance/{name}'
+        taken |= mine.get('typing', set())
+    assert taken == TYPING                                   # nothing listed that nobody takes
+
+
+def _defined(name: str) -> set[str]:
+    """The names a module itself defines at its top level: classes, functions and assignments - not the
+    modules and names it imported, which are in its namespace as well."""
+    defined: set[str] = set()
+    for node in _tree(name).body:
+        if isinstance(node, (ast.ClassDef, ast.FunctionDef)):
+            defined.add(node.name)
+        elif isinstance(node, ast.Assign):
+            defined |= {target.id for target in node.targets if isinstance(target, ast.Name)}
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            defined.add(node.target.id)
+    return defined
+
+
+def test_what_is_taken_from_a_sibling_is_something_the_sibling_defines():
+    """`from trader.rebalance.targets import os` is `os`, imported by a module that is not allowed it:
+    a sibling's namespace holds everything the sibling imported."""
+    for name in _modules():
+        for module, names in _taken_from(name).items():
+            if module.startswith('trader.rebalance.'):
+                sibling = module.removeprefix('trader.rebalance.').replace('.', '/') + '.py'
+                assert _path(sibling).is_file(), f'trader/rebalance/{name}: {module} is not a module of the package'
+                assert names <= _defined(sibling), (
+                    f'trader/rebalance/{name}: {sorted(names - _defined(sibling))} taken from {module}, which '
+                    f'does not define it')
 
 
 def test_only_the_gateway_imports_the_sdk_and_only_the_cli_imports_the_gateway():
@@ -180,18 +317,59 @@ MODULE_MEMBERS = {
 }
 
 
+def _read_off_modules(name: str) -> dict[str, set[str]]:
+    """module -> the members a file reads off it, for every module the file imports whole. A module is
+    only ever read from: used as a value it has another name, and the lists are about names."""
+    aliases = {alias.asname or alias.name: alias.name for node in ast.walk(_tree(name))
+               if isinstance(node, ast.Import) for alias in node.names}
+    used: dict[str, set[str]] = {}
+    for node in ast.walk(_tree(name)):
+        if isinstance(node, ast.Name) and node.id in aliases and isinstance(node.ctx, ast.Load):
+            parent = _parents(name)[node]
+            assert isinstance(parent, ast.Attribute) and parent.value is node, (
+                f'{_where(name, node)}: module {aliases[node.id]} used as a value')
+            used.setdefault(aliases[node.id], set()).add(parent.attr)
+    return used
+
+
 def test_an_imported_module_is_used_only_for_the_members_listed_and_is_never_handed_on():
     used: dict[str, set[str]] = {}
     for name in _modules():
-        aliases = {alias.asname or alias.name: alias.name for node in ast.walk(_tree(name))
-                   if isinstance(node, ast.Import) for alias in node.names}
-        for node in ast.walk(_tree(name)):
-            if isinstance(node, ast.Name) and node.id in aliases and isinstance(node.ctx, ast.Load):
-                parent = _parents(name)[node]
-                assert isinstance(parent, ast.Attribute) and parent.value is node, (
-                    f'{_where(name, node)}: module {aliases[node.id]} used as a value')
-                used.setdefault(aliases[node.id], set()).add(parent.attr)
+        for module, members in _read_off_modules(name).items():
+            used.setdefault(module, set()).update(members)
     assert used == MODULE_MEMBERS
+
+
+# ---------------------------------------------------------------------------
+# 2b. The constructs the package is written in
+# ---------------------------------------------------------------------------
+
+# Every kind of statement and expression in the package (operators and load / store marks aside).
+# What is not here is refused until someone lists it: `match` above all - a class pattern reads
+# attributes by name and none of the rules below would see them - and with it `async` / `await` /
+# `yield` (a coroutine and a generator each carry a frame), `with`, `del`, `global`, the walrus.
+SYNTAX = {'AnnAssign', 'Assign', 'Attribute', 'AugAssign', 'BinOp', 'BoolOp', 'Call', 'ClassDef', 'Compare',
+          'Constant', 'Continue', 'Dict', 'DictComp', 'ExceptHandler', 'Expr', 'For', 'FormattedValue',
+          'FunctionDef', 'GeneratorExp', 'If', 'IfExp', 'Import', 'ImportFrom', 'JoinedStr', 'Lambda', 'List',
+          'ListComp', 'Module', 'Name', 'Pass', 'Raise', 'Return', 'Set', 'SetComp', 'Slice', 'Subscript', 'Try',
+          'Tuple', 'UnaryOp', 'While', 'alias', 'arg', 'arguments', 'comprehension', 'keyword'}
+_SYMBOLS = (ast.operator, ast.unaryop, ast.cmpop, ast.boolop, ast.expr_context)
+
+
+def _constructs(tree: ast.AST) -> set[str]:
+    return {type(node).__name__ for node in ast.walk(tree) if not isinstance(node, _SYMBOLS)}
+
+
+def test_the_package_is_written_in_the_listed_constructs_and_no_others():
+    used: set[str] = set()
+    for name in _modules():
+        mine = _constructs(_tree(name))
+        assert mine <= SYNTAX, (f'trader/rebalance/{name}: {sorted(mine - SYNTAX)} - a construct the package has '
+                                f'never used; it is listed in SYNTAX only after a look at what it can reach')
+        used |= mine
+    assert used == SYNTAX                                    # nothing listed that the package does not use
+    assert not {'Match', 'MatchClass', 'MatchAs', 'MatchMapping', 'Await', 'AsyncFunctionDef', 'Yield',
+                'YieldFrom'} & SYNTAX
 
 
 # ---------------------------------------------------------------------------
@@ -280,6 +458,134 @@ def test_a_module_names_only_the_listed_members_of_the_trading_surface(name):
 
 
 # ---------------------------------------------------------------------------
+# 3b. Every attribute name, not only the ones that are on a surface
+# ---------------------------------------------------------------------------
+
+# The rule above knows the names that are sharp on the SDK. `gi_frame` and `f_builtins` are sharp and
+# were on no surface: `(n for n in ()).gi_frame.f_builtins['getattr']` is getattr. `eval` is sharp on
+# the DataFrame the adapter holds (`df.eval('@self._mmr.approve(1)')` runs the call) and `system` on
+# `os`. A list of sharp names is never finished, so this is the list of ALL of them: per module, every
+# attribute name it spells. Two kinds are left to other rules - dunders (rule 5 lists them) and the
+# public methods of plain values, which any module may call on a dict, a list, a string, a number or a
+# date (`.values()`, `.upper()`, `.isoformat()`): where one of those is also sharp somewhere (`get` on
+# the SDK, `replace` on a path, `close` on a generator) the per-module list of that surface has it.
+ATTRIBUTES = {
+    '__main__.py': {'ArgumentParser', 'ArgumentTypeError', 'INFO', 'Namespace', 'account_net_liquidation',
+                    'add_argument', 'add_parser', 'add_subparsers', 'as_of', 'band_pct', 'bars_db', 'cmd',
+                    'code', 'complete', 'config', 'connect', 'disable', 'dry_run', 'dumps', 'environ', 'error',
+                    'exit', 'json', 'load', 'manager', 'max_position_size_pct', 'message', 'offline',
+                    'parse_args', 'prices_as_of', 'proposal_ids', 'root', 'sells_only', 'sleeve', 'stderr',
+                    'stdout', 'targets', 'targets_dir', 'targets_file'},
+    'fills.py': {'_exists', 'account_confirmed', 'action', 'broker_status', 'code', 'commission', 'complete',
+                 'cum_qty', 'datetime', 'db', 'duckdb_path', 'exec_id', 'execute', 'execute_atomic',
+                 'execution_evidence', 'executions', 'fetchall', 'fetchone', 'fill_quantity_known', 'filled',
+                 'fills', 'get_instance', 'history_complete', 'holdings', 'id', 'identity_ambiguous',
+                 'isfinite', 'matched', 'matched_by_symbol', 'message', 'metadata', 'observed_at', 'order_id',
+                 'order_ids', 'orders', 'orders_complete', 'price', 'proposal_id', 'proposals_in_group',
+                 'proposals_without_order_ids', 'quantity', 'receipt_only_orders', 'receipts_available',
+                 'record_fills', 'recorded_at', 'replay_scope', 'shares', 'sleeve', 'sleeve_holdings', 'status',
+                 'stock_positions', 'symbol', 'terminal', 'ticker', 'timedelta', 'timezone', 'total_quantity',
+                 'trade_date', 'unfilled', 'unfilled_proposal_ids', 'warnings', 'working'},
+    'offline.py': {'_closes', '_load_closes', 'bars_db', 'close', 'closed', 'connect', 'execute', 'expanduser',
+                   'fetchall', 'is_file', 'isfinite', 'prices_as_of'},
+    'plan.py': {'action', 'as_of', 'capital_usd', 'code', 'delta', 'floor', 'get_calendar', 'held_before',
+                'holdings', 'ib_positions', 'id', 'isfinite', 'limit_flag', 'max_position_size_pct',
+                'max_position_usd', 'message', 'net_liquidation', 'notional', 'open_proposals', 'orders',
+                'price', 'price_many', 'proposals_in_group', 'quantity', 'refusal_reason', 'sessions_in_range',
+                'shares_after', 'sleeve', 'sleeve_holdings', 'status', 'stock_positions', 'symbol', 'timedelta',
+                'unevaluable_reason', 'warning', 'warnings', 'weights'},
+    'ports.py': {'datetime', 'status'},
+    'propose.py': {'action', 'as_of', 'capital_usd', 'class_name', 'ensure_group', 'error', 'family', 'group',
+                   'held_before', 'id', 'limit_flag', 'module', 'orders', 'orders_total', 'params', 'path',
+                   'price', 'proposal_ids', 'proposals_in_group', 'propose', 'quantity', 'sleeve', 'source',
+                   'source_sha256', 'status', 'strategy', 'symbol', 'target_shares', 'target_weight'},
+    'render.py': {'action', 'as_of', 'asdict', 'broker_snapshot_complete', 'broker_status', 'buys',
+                  'capital_usd', 'cash_after', 'cash_before', 'complete', 'delta', 'drift_shares', 'dry_run',
+                  'error', 'evidence_observed_at', 'exec_id', 'family', 'filled', 'gross_drift_value',
+                  'gross_exposure_after', 'group', 'held_before', 'holdings', 'holdings_after', 'ib_positions',
+                  'id', 'inserted', 'limit_flag', 'limit_flags', 'market_value', 'matched', 'matched_by_symbol',
+                  'notional', 'open_proposals', 'order_id', 'orders', 'orders_total', 'path', 'price', 'prices',
+                  'proposal_id', 'proposal_ids', 'proposals_without_order_ids', 'quantity', 'reason',
+                  'replay_scope', 'sells', 'shares', 'skipped', 'sleeve', 'source', 'source_sha256', 'status',
+                  'strategy', 'symbol', 'target_shares', 'target_weight', 'targets', 'targets_path', 'ticker',
+                  'total_quantity', 'trade_date', 'turnover_notional', 'unfilled', 'unfilled_proposals',
+                  'value', 'warnings', 'weight_sum', 'weights', 'working'},
+    'sdk_gateway.py': {'_connected', '_container', '_duckdb_path', '_get_portfolio_state', '_group_store',
+                       '_mmr', '_proposal_store', 'action', 'close', 'config', 'connect', 'create_group',
+                       'created_at', 'cum_qty', 'datetime', 'empty', 'ensure', 'exec_id', 'execution_snapshot',
+                       'float_info', 'get_group', 'group', 'has', 'holdings', 'id', 'isfinite', 'iterrows',
+                       'metadata', 'net_liquidation', 'net_liquidation_evaluable', 'order_id', 'order_ids',
+                       'positions', 'propose', 'quantity', 'query', 'record', 'result', 'snap', 'snapshot',
+                       'snapshots_by_symbol', 'source', 'status', 'symbol', 'timezone', 'warning'},
+    'status.py': {'capital_usd', 'drift_shares', 'holdings', 'open_proposals', 'price', 'shares', 'sleeve',
+                  'target_shares', 'value', 'warnings', 'weights'},
+    'targets.py': {'JSONDecodeError', 'as_of', 'compile', 'datetime', 'environ', 'expanduser', 'fsum', 'glob',
+                   'home', 'is_dir', 'is_file', 'isfinite', 'loads', 'match', 'pattern', 'read_text', 'sleeve',
+                   'stem', 'timezone', 'weights'},
+}
+
+
+@lru_cache(maxsize=None)
+def _plain_values() -> frozenset[str]:
+    """Public members of the plain values the package handles - less `format` and `format_map`, which
+    read the attributes a STRING names (`'{0._mmr}'.format(gateway)`)."""
+    from decimal import Decimal
+    kinds = (dict, list, set, frozenset, tuple, str, bytes, int, float, dt.datetime, dt.date, dt.time, dt.timedelta,
+             dt.timezone, Decimal)
+    return frozenset(member for kind in kinds for member in dir(kind)
+                     if not member.startswith('_')) - {'format', 'format_map'}
+
+
+def _is_dunder(name: str) -> bool:
+    return name.startswith('__') and name.endswith('__')
+
+
+def _listed_kind(names: set[str]) -> set[str]:
+    """The attribute names the tables of this section list: all but dunders and plain-value methods."""
+    return {name for name in names if not _is_dunder(name) and name not in _plain_values()}
+
+
+@pytest.mark.parametrize('name', _modules())
+def test_a_module_spells_exactly_the_attribute_names_listed_for_it(name):
+    found, listed = _listed_kind(_attributes(name)), ATTRIBUTES.get(name, set())
+    assert found == listed, (
+        f'trader/rebalance/{name}: not listed {sorted(found - listed)}; listed but no longer used '
+        f'{sorted(listed - found)}. A name new to a module is added to ATTRIBUTES after a look at what it is '
+        f'read off - and to the list of the surface it is sharp on, if the rule for that surface asks')
+    sharp = {'eval', 'exec', 'pipe', 'apply', 'system', 'popen', 'gi_frame', 'f_builtins', 'f_globals', 'modules',
+             'format', 'format_map', 'approve', 'set_risk_limits'}
+    assert not sharp & (listed | _plain_values())    # the guard on the guard: none is listed, none is "plain"
+
+
+# A frame hands out its builtins and its globals, a traceback its frame, a generator and a coroutine
+# theirs, a code object its constants. Per module: the names it spells that are ALSO members of one of
+# those (the comment says what each is here). The surface is read off the real types.
+INTROSPECTION_NAMES = {
+    'fills.py': {'replace'},                # datetime.replace(tzinfo=...)
+    'offline.py': {'close'},                # the read-only bars connection
+    'sdk_gateway.py': {'close', 'replace'},  # SdkGateway.close / MMR.close; datetime.replace(tzinfo=...)
+}
+
+
+@lru_cache(maxsize=None)
+def _introspection_surface() -> frozenset[str]:
+    import types
+    kinds = (types.FrameType, types.TracebackType, types.CodeType, types.GeneratorType, types.CoroutineType,
+             types.AsyncGeneratorType, types.FunctionType, types.MethodType, types.BuiltinFunctionType,
+             types.ModuleType, type)
+    surface = frozenset(member for kind in kinds for member in dir(kind) if not _is_dunder(member))
+    assert {'gi_frame', 'cr_frame', 'ag_frame', 'tb_frame', 'f_builtins', 'f_globals', 'f_locals', 'f_back',
+            'co_consts', 'mro'} <= surface                           # the guard on the guard
+    return surface
+
+
+@pytest.mark.parametrize('name', _modules())
+def test_a_module_names_no_member_of_a_frame_a_traceback_a_generator_or_a_code_object(name):
+    assert _attributes(name) & _introspection_surface() == INTROSPECTION_NAMES.get(name, set()), (
+        f'trader/rebalance/{name}')
+
+
+# ---------------------------------------------------------------------------
 # 4. The SDK handle and the stores, in the one module that holds them
 # ---------------------------------------------------------------------------
 
@@ -307,6 +613,9 @@ def test_the_sdk_handle_exists_only_in_the_gateway_and_only_as_self_mmr():
             if isinstance(node, ast.Attribute) and node.attr == '_mmr':
                 assert name == GATEWAY and _is_self_attribute(node, '_mmr'), (
                     f'{_where(name, node)}: the SDK handle reached from outside the adapter')
+            # `case Holder(_mmr=handle)` reads it too, off whatever is being matched
+            assert not (isinstance(node, ast.MatchClass) and '_mmr' in node.kwd_attrs), (
+                f'{_where(name, node)}: the SDK handle read by a class pattern')
 
 
 def test_private_members_are_read_only_off_self_except_the_four_sdk_ones():
@@ -319,7 +628,7 @@ def test_private_members_are_read_only_off_self_except_the_four_sdk_ones():
 
 
 def test_the_adapter_uses_exactly_ten_members_of_the_sdk_it_holds_and_never_hands_it_on():
-    parents, used = _parents(GATEWAY), set()
+    parents, used = _parents(GATEWAY), []
     stores = 0
     for node in ast.walk(_tree(GATEWAY)):
         if not _is_self_attribute(node, '_mmr'):
@@ -332,9 +641,16 @@ def test_the_adapter_uses_exactly_ten_members_of_the_sdk_it_holds_and_never_hand
             continue
         assert isinstance(parent, ast.Attribute) and parent.value is node, (
             f'{_where(GATEWAY, node)}: self._mmr used as a value (aliased, passed on or returned)')
-        used.add(parent.attr)
+        used.append(parent.attr)
     assert stores == 1
-    assert used == SDK_MEMBERS - {'connect'}
+    # each of the ten in ONE place: a second `self._mmr.propose(` is a second way to create a proposal
+    assert sorted(used) == sorted(SDK_MEMBERS - {'connect'})
+    # ... and off nothing but the handle: `mmr._proposal_store()` on a parameter called `mmr` is the
+    # same store, reached without the name the rules follow
+    elsewhere = [_where(GATEWAY, node) for node in ast.walk(_tree(GATEWAY))
+                 if isinstance(node, ast.Attribute) and node.attr in SDK_MEMBERS - {'connect'}
+                 and not _is_self_attribute(node.value, '_mmr')]
+    assert elsewhere == [], f'members of the SDK read off something that is not self._mmr: {elsewhere}'
 
 
 def test_the_production_constructor_builds_the_sdk_connects_it_and_wraps_it():
@@ -384,6 +700,50 @@ def test_a_store_is_bound_to_a_local_name_and_only_these_methods_are_called_on_i
                     f'{_where(GATEWAY, use)}: the store handed on')
                 used.add(reader.attr)
     assert bindings == 1 and used == members
+
+
+def test_the_three_store_methods_are_called_on_a_store_and_on_nothing_else():
+    """The rule above follows a store forward to what is called on it. This one goes back from the name:
+    `query` is also what a pandas DataFrame calls its expression evaluator, the adapter holds a DataFrame
+    (the IB book), and `df.query('@self._mmr.approve(1)')` RUNS that call - through a name the adapter
+    is allowed. Each of the three is read once, off the local name its store was bound to."""
+    parents = _parents(GATEWAY)
+    for member, accessor in (('query', '_proposal_store'), ('get_group', '_group_store'),
+                             ('create_group', '_group_store')):
+        reads = [node for node in ast.walk(_tree(GATEWAY)) if isinstance(node, ast.Attribute) and node.attr == member]
+        assert len(reads) == 1, f'{member} is read {len(reads)} times in the adapter'
+        (read,) = reads
+        assert isinstance(read.value, ast.Name), f'{_where(GATEWAY, read)}: {member} read off an expression'
+        bound = [node for node in ast.walk(_enclosing_function(GATEWAY, read)) if isinstance(node, ast.Assign)
+                 and [ast.unparse(target) for target in node.targets] == [read.value.id]]
+        assert [ast.unparse(node.value) for node in bound] == [f'self._mmr.{accessor}()'], (
+            f'{_where(GATEWAY, read)}: {member} called on something that is not the store')
+        assert isinstance(parents[read], ast.Call) and parents[read].func is read
+
+
+# The two writes the ports can express (a PENDING proposal with its group, and the journal), and the
+# adapter's ends of them: every call, in the whole package. A second call site is a second way to create
+# a proposal or to write an inventory row - `gateway.record_fills(...)` typed into the planner would
+# pass every rule about names, because the package owns the name.
+WRITES = {
+    'propose': ['propose.py: proposer.propose', 'sdk_gateway.py: self._mmr.propose'],
+    'ensure_group': ['propose.py: proposer.ensure_group'],
+    'create_group': ['sdk_gateway.py: gs.create_group'],
+    'record_fills': ['fills.py: gateway.record_fills'],
+    'record': ['sdk_gateway.py: SleeveFillsStore(self._duckdb_path()).record'],
+}
+
+
+def test_each_write_the_package_can_make_is_made_from_one_place():
+    for member, expected in WRITES.items():
+        reads = sorted(f'{name}: {ast.unparse(node)}' for name in _modules() for node in ast.walk(_tree(name))
+                       if isinstance(node, ast.Attribute) and node.attr == member)
+        assert reads == expected, member
+    # ... and the journal is written by `reconcile` unless it is a dry run, nowhere else
+    (write,) = [node for node in ast.walk(_tree('fills.py'))
+                if isinstance(node, ast.Call) and ast.unparse(node.func) == 'gateway.record_fills']
+    assert _enclosing_function('fills.py', write).name == 'reconcile_sleeve'
+    assert ast.unparse(_parents('fills.py')[write]) == '0 if dry_run else gateway.record_fills(match.fills)'
 
 
 def test_the_container_is_read_for_one_thing_the_journals_path():
@@ -482,6 +842,107 @@ def test_getattr_only_ever_asks_for_close_and_type_only_ever_for_a_name():
                 reader = parents[call]
                 assert (len(call.args) == 1 and not call.keywords and isinstance(reader, ast.Attribute)
                         and reader.attr == '__name__'), f'{_where(name, node)}: type() used for more than a name'
+
+
+# Whatever turns a string into an attribute - a `getattr` recovered from somewhere, a class pattern,
+# operator.methodcaller, a mapping of members - has to be HANDED the member's name. Per module: the
+# strings it holds that are exactly the name of a member of the trading surface, of the SDK handle, or
+# of a builtin (the comment says what each is here).
+SHARP_STRINGS = {
+    '__main__.py': {'close',                        # getattr(gateway, 'close', None): rule above
+                    'propose', 'reconcile', 'status'},   # the names of three of its own commands
+    'render.py': {'id', 'orders', 'status'},        # keys of the JSON it prints
+    'sdk_gateway.py': {'account', 'close', 'orders', 'status'},   # keys of the execution snapshot ('close': of a quote)
+    'targets.py': {'id'},                           # a key of the targets file's `strategy`
+}
+
+
+@pytest.mark.parametrize('name', _modules())
+def test_the_strings_a_module_holds_that_name_a_trading_member_or_a_builtin_are_the_listed_ones(name):
+    sharp = _trading_surface() | {'_mmr'} | set(dir(builtins))
+    assert {'approve', 'set_risk_limits', 'cancel_all', 'getattr', 'eval', '__import__'} <= sharp
+    held = {text for _, text in _strings(name) if text in sharp}
+    assert held == SHARP_STRINGS.get(name, set()), f'trader/rebalance/{name}'
+
+
+def _annotation_strings(tree: ast.AST) -> set[str]:
+    """Every string inside a type annotation: of a parameter, a return value, or a variable."""
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        notes: list = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            arguments = node.args
+            notes = [a.annotation for a in (*arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs,
+                                            arguments.vararg, arguments.kwarg) if a is not None]
+            notes.append(node.returns)
+        elif isinstance(node, ast.AnnAssign):
+            notes = [node.annotation]
+        for note in notes:
+            if note is not None:
+                found |= {part.value for part in ast.walk(note)
+                          if isinstance(part, ast.Constant) and isinstance(part.value, str)}
+    return found
+
+
+def _has_annotations(tree: ast.AST) -> bool:
+    return any(isinstance(node, ast.AnnAssign)
+               or (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and (node.returns is not None or any(a.annotation is not None for a in ast.walk(node.args)
+                                                        if isinstance(a, ast.arg))))
+               for node in ast.walk(tree))
+
+
+def test_an_annotation_is_never_evaluated_and_only_one_of_them_is_a_string():
+    """An annotation is an expression. Under `from __future__ import annotations` it is never evaluated
+    when the module is imported - so nothing written in one runs - and the only thing that evaluates
+    one later is `typing` (get_type_hints, ForwardRef), refused above. A STRING annotation is code the
+    other rules do not read at all: the one there is, is a class naming itself."""
+    for name in _modules():
+        if _has_annotations(_tree(name)):
+            assert _taken_from(name).get('__future__') == {'annotations'}, (
+                f'trader/rebalance/{name}: annotations without `from __future__ import annotations` are '
+                f'evaluated when the module is imported')
+        expected = {'SdkGateway'} if name == GATEWAY else set()      # def connect(cls, ...) -> 'SdkGateway'
+        assert _annotation_strings(_tree(name)) == expected, f'trader/rebalance/{name}'
+
+
+def test_the_logger_is_asked_for_by_name_and_nothing_else_is_handed_to_what_configures_logging():
+    """`setup_logging(default_path=...)` loads a logging configuration from a YAML file, and a logging
+    configuration names the callables that build its handlers (`'()': 'subprocess.Popen'`): one file
+    anywhere and one call are a command. The package asks for its logger by name. Where that function
+    then looks for its file is the environment's to say (LOG_CFG) - the next rule."""
+    calls = []
+    for name in _modules():
+        for node in ast.walk(_tree(name)):
+            if isinstance(node, ast.Name) and node.id == 'setup_logging' and isinstance(node.ctx, ast.Load):
+                call = _parents(name)[node]
+                assert isinstance(call, ast.Call) and call.func is node, (
+                    f'{_where(name, node)}: setup_logging used as a value (aliased or handed on)')
+                calls.append(f'{name}: {ast.unparse(call)}')
+    assert sorted(calls) == ["plan.py: setup_logging(module_name='rebalance')",
+                             "sdk_gateway.py: setup_logging(module_name='rebalance')"]
+
+
+def _environment_reads(name: str) -> list[str]:
+    """Every use of `<os>.environ` in a file, as the expression that consumes it."""
+    parents, uses = _parents(name), []
+    for node in ast.walk(_tree(name)):
+        if isinstance(node, ast.Attribute) and node.attr == 'environ':
+            user = parents[node]
+            while isinstance(user, ast.Attribute):          # os.environ.get -> the call of it
+                user = parents[user]
+            uses.append(ast.unparse(user))
+    return sorted(uses)
+
+
+def test_the_environment_is_read_for_two_variables_and_never_written():
+    """An environment variable is a setting like any other: LOG_CFG names the logging configuration
+    (above), TRADER_CONFIG the trader.yaml the limits are read from, and the process's environment is
+    what its children would inherit. `os.environ[...] = ...` assigns one through a member the package
+    is allowed (`environ`); so what is done with it is listed, whole."""
+    uses = {name: _environment_reads(name) for name in _modules() if _environment_reads(name)}
+    assert uses == {'__main__.py': ["_os.environ.get('MMR_REBALANCE_DEBUG')"],
+                    'targets.py': ["os.environ.get('MMR_TARGETS_DIR')"]}
 
 
 @pytest.mark.parametrize('name', _modules())
@@ -727,7 +1188,6 @@ def test_the_holdings_clamp_is_the_contracted_kernel_not_an_inline_min():
 # 9. The commands the nightly upkeep job may run
 # ---------------------------------------------------------------------------
 
-UPKEEP = REPO / 'scripts' / 'sleeve_upkeep.py'
 _DAY = r'\d{4}-\d{2}-\d{2}'
 _SLEEVE = r'[a-z][a-z0-9_]*'
 # Every argv after the interpreter matches ONE of these, whole. None creates, approves or cancels an
@@ -744,30 +1204,46 @@ COMMANDS = {
     'plan': rf'-m trader\.rebalance plan --sleeve {_SLEEVE}',
 }
 
-_sleeve_names = st.lists(st.sampled_from(['paper_s2p', 'alpha', 'beta', 's2p_live', 'x9']), unique=True, max_size=4)
+_SLEEVES = ['paper_s2p', 'alpha', 'beta', 's2p_live', 'x9']
+_sleeve_names = st.lists(st.sampled_from(_SLEEVES), unique=True, max_size=4)
 _sessions = st.dates(min_value=dt.date(2026, 1, 1), max_value=dt.date(2027, 12, 31))
+# What a sleeve's newest decision says, PER SLEEVE: until 2026-12-11 every sleeve of an example was
+# written the same capital, candidate and parameters, so a job that sized every sleeve's decision from
+# the first sleeve's file passed. Each sleeve's capital is drawn from its own band, a factor of two
+# from its neighbours': whichever digits the job keeps (six, today: BUG-60), a capital belongs to one
+# sleeve and no other.
+_CAPITAL_BANDS = [(10_000, 20_000), (40_000, 80_000), (160_000, 320_000), (640_000, 1_280_000), (2_560_000, 5_120_000)]
+_decision = st.tuples(st.sampled_from([('equity', 's2p_top_quintile'), ('equity', 'momentum_12_1'), ('fx', 'carry')]),
+                      st.sampled_from([{}, {'quantile': 0.2}, {'quantile': 0.1, 'buffer': 3}, {'lookback': 12}]))
+_decisions = st.tuples(*[st.tuples(st.one_of(st.integers(low, high), st.floats(low, high, allow_nan=False)), _decision)
+                         for low, high in _CAPITAL_BANDS])
+
+
+def _argument(argv, flag: str) -> str:
+    assert list(argv).count(flag) == 1, (flag, argv)
+    return argv[list(argv).index(flag) + 1]
 
 
 @settings(max_examples=150, deadline=None)
 @given(session=_sessions, sleeves=_sleeve_names, first_of_month=st.booleans(), skip_bars=st.booleans(),
-       decided=st.sets(st.sampled_from(['paper_s2p', 'alpha', 'beta', 's2p_live', 'x9'])),
-       capital=st.one_of(st.integers(1_000, 900_000), st.floats(1_000.0, 5e6, allow_nan=False)),
-       params=st.sampled_from([{}, {'quantile': 0.2}, {'quantile': 0.1, 'buffer': 3}]),
-       candidate=st.sampled_from([('equity', 's2p_top_quintile'), ('equity', 'momentum_12_1'), ('fx', 'carry')]))
-def test_every_command_of_every_upkeep_run_is_one_of_the_eight(session, sleeves, first_of_month, skip_bars,
-                                                               decided, capital, params, candidate):
-    """For ALL sessions, sleeve sets, month starts, already-written decisions, capitals and parameters."""
+       decided=st.sets(st.sampled_from(_SLEEVES)), decisions=_decisions)
+def test_every_command_of_every_upkeep_run_is_one_of_the_eight_and_is_about_its_own_sleeve(
+        session, sleeves, first_of_month, skip_bars, decided, decisions):
+    """For ALL sessions, sleeve sets, month starts, already-written decisions, and capitals, candidates
+    and parameters that differ from sleeve to sleeve."""
+    own = {sleeve: decisions[_SLEEVES.index(sleeve)] for sleeve in sleeves}
+    day = session.isoformat()
     with tempfile.TemporaryDirectory() as tmp:
         targets_dir = Path(tmp)
         for sleeve in sleeves:
+            capital, ((family, candidate), params) = own[sleeve]
             folder = targets_dir / sleeve
             folder.mkdir()
             document = {'schema': 'mmr.targets.v1', 'sleeve': sleeve, 'as_of': '2025-12-01', 'capital_usd': capital,
-                        'strategy': {'family': candidate[0], 'id': candidate[1], 'params': params},
-                        'weights': {'AAPL': 0.5}}
+                        'strategy': {'family': family, 'id': candidate, 'params': params}, 'weights': {'AAPL': 0.5}}
             (folder / '2025-12-01.json').write_text(json.dumps(document), encoding='utf-8')
             if sleeve in decided:
-                (folder / f'{session.isoformat()}.json').write_text(json.dumps(document), encoding='utf-8')
+                (folder / f'{day}.json').write_text(json.dumps(document), encoding='utf-8')
         steps = upkeep.plan_steps(session, sleeves, targets_dir, first_of_month=first_of_month, python='python3',
                                   reports_dir=targets_dir / 'reports', skip_bars=skip_bars)
     for step in steps:
@@ -775,43 +1251,194 @@ def test_every_command_of_every_upkeep_run_is_one_of_the_eight(session, sleeves,
         assert step.name in COMMANDS, step
         assert re.fullmatch(COMMANDS[step.name], ' '.join(step.argv[1:])), step.argv
         assert step.sleeve in ('', *sleeves)
+        # a step filed under a sleeve is a command about THAT sleeve, and a shared step names none
+        if step.sleeve:
+            assert _argument(step.argv, '--sleeve') == step.sleeve, step
+        else:
+            assert '--sleeve' not in step.argv, step
     assert {step.name for step in steps} <= ({'reconcile', 'track', 'fundamentals', 'targets', 'plan'}
                                              if skip_bars else set(COMMANDS))
     words = {part for step in steps for part in step.argv}
     assert not words & {'propose', 'approve', 'reject', 'buy', 'sell', 'close', 'cancel', 'cancel-all', 'to-market',
                         'resize-positions', 'protect', 'deploy', 'enable', 'rebuild', '--overwrite', '--yes'}
+    # every sleeve's books are kept once, in the order given; a decision is written for the sleeves that
+    # are due - once each - from the sleeve's OWN newest file, and its dry run is saved under its own name
+    due = [sleeve for sleeve in sleeves if first_of_month and sleeve not in decided]
+    for name, expected in (('reconcile', list(sleeves)), ('track', list(sleeves)), ('targets', due), ('plan', due)):
+        assert [step.sleeve for step in steps if step.name == name] == expected, name
+    for step in steps:
+        if step.name == 'targets':
+            capital, ((family, candidate), params) = own[step.sleeve]
+            assert step.argv[4] == f'{family}/{candidate}', step
+            assert abs(float(_argument(step.argv, '--capital')) - capital) <= 1e-5 * capital, step
+            assert _argument(step.argv, '--as-of') == day
+            if params:
+                assert json.loads(_argument(step.argv, '--params')) == params, step
+            else:
+                assert '--params' not in step.argv, step
+        if step.name == 'plan':
+            assert step.save_output_to.name == f'sleeve_{step.sleeve}_{day}_plan.txt', step
+        else:
+            assert step.save_output_to is None, step
+
+
+# The script that issues those commands, under the same kinds of rule as the package. It holds no SDK
+# handle; what it holds is `subprocess`, and a command line is all it takes to approve a proposal.
+UPKEEP_IMPORTS = {'argparse', 'datetime', 'exchange_calendars', 'json', 'os', 'pandas', 'subprocess', 'sys',
+                  '__future__:annotations', 'dataclasses:dataclass', 'dataclasses:field', 'pathlib:Path',
+                  'typing:Callable', 'typing:List', 'typing:Optional', 'typing:Sequence',
+                  'trader.rebalance.targets:default_targets_dir'}
+UPKEEP_MODULE_MEMBERS = {
+    'argparse': {'ArgumentParser'}, 'datetime': {'date', 'datetime', 'timezone'},
+    'exchange_calendars': {'get_calendar'}, 'json': {'dumps', 'loads'}, 'os': {'environ'},
+    'pandas': {'Timestamp'}, 'subprocess': {'DEVNULL', 'PIPE', 'STDOUT', 'run'},
+    'sys': {'executable', 'exit', 'path', 'stderr'}}
+UPKEEP_SYNTAX = {'AnnAssign', 'Assign', 'Attribute', 'AugAssign', 'BinOp', 'BoolOp', 'Call', 'ClassDef',
+                 'Compare', 'Constant', 'Continue', 'Dict', 'ExceptHandler', 'Expr', 'For', 'FormattedValue',
+                 'FunctionDef', 'GeneratorExp', 'If', 'IfExp', 'Import', 'ImportFrom', 'JoinedStr', 'List',
+                 'ListComp', 'Module', 'Name', 'NamedExpr', 'Raise', 'Return', 'Slice', 'Subscript', 'Try',
+                 'Tuple', 'UnaryOp', 'alias', 'arg', 'arguments', 'comprehension', 'keyword'}
+UPKEEP_ATTRIBUTES = {'ArgumentParser', 'DEVNULL', 'PIPE', 'STDOUT', 'Timestamp', 'add_argument', 'argv',
+                     'candidate', 'capital', 'continue_on', 'date_to_session', 'datetime', 'dry_run', 'dumps',
+                     'environ', 'executable', 'exists', 'exit', 'expanduser', 'get_calendar', 'glob', 'is_dir',
+                     'iterdir', 'loads', 'mkdir', 'name', 'output', 'params', 'parent', 'parse_args', 'path',
+                     'previous_session', 'read_text', 'resolve', 'returncode', 'run', 'save_output_to',
+                     'session', 'session_close', 'skip_bars', 'skipped_because', 'sleeve', 'stderr', 'stdout',
+                     'stem', 'step', 'targets_dir', 'timezone', 'tz', 'tz_convert', 'tz_localize', 'write_text'}
+# The builtins the package may touch, less the ones that reach a member by name or make a new kind of
+# object (the script needs none of them), plus the module docstring it prints as its --help.
+UPKEEP_BUILTINS = (BUILTINS_USED - {'getattr', 'type', 'super', 'callable', 'classmethod', 'staticmethod',
+                                    'property'}) | {'__doc__'}
+
+
+def _every_import(name: str) -> set[str]:
+    """'module' for `import module` and 'module:name' for `from module import name`: all of them."""
+    found: set[str] = set()
+    for node in ast.walk(_tree(name)):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert '.' not in alias.name, f'{_where(name, node)}: `import {alias.name}` (use `from`)'
+            found |= {alias.name for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0, f'{_where(name, node)}: relative import'
+            found |= {f'{node.module}:{alias.name}' for alias in node.names}
+    return found
+
+
+def test_the_upkeep_script_imports_exactly_these_and_reads_its_modules_only_for_these_members():
+    assert _declared_encoding(UPKEEP) == 'utf-8'
+    assert _every_import(UPKEEP_KEY) == UPKEEP_IMPORTS       # no SDK, no importlib, no typing but four names
+    assert _read_off_modules(UPKEEP_KEY) == UPKEEP_MODULE_MEMBERS
 
 
 def test_the_upkeep_script_starts_processes_in_one_place_from_the_planned_steps_and_no_shell():
-    tree = ast.parse(UPKEEP.read_text(encoding='utf-8'))
-    parents = {child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)}
-    imported = set()
+    tree, parents = _tree(UPKEEP_KEY), _parents(UPKEEP_KEY)
+    off_subprocess: dict[str, list] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            imported |= {alias.name for alias in node.names}
-        elif isinstance(node, ast.ImportFrom) and node.module not in ('__future__', 'typing'):
-            imported |= {f'{node.module}:{alias.name}' for alias in node.names}
-    assert imported == {'argparse', 'datetime', 'json', 'os', 'subprocess', 'sys', 'pandas', 'exchange_calendars',
-                        'dataclasses:dataclass', 'dataclasses:field', 'pathlib:Path',
-                        'trader.rebalance.targets:default_targets_dir'}
-    members = {'subprocess': set(), 'os': set()}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name) and node.id in members and isinstance(node.ctx, ast.Load):
-            parent = parents[node]
-            assert isinstance(parent, ast.Attribute) and parent.value is node
-            members[node.id].add(parent.attr)
-    assert members == {'subprocess': {'run', 'PIPE', 'STDOUT', 'DEVNULL'}, 'os': {'environ'}}
-    runs = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == 'subprocess.run']
-    assert len(runs) == 1 and ast.unparse(runs[0].args[0]) == 'list(step.argv)'
-    assert sorted(keyword.arg for keyword in runs[0].keywords) == ['cwd', 'env', 'stderr', 'stdin', 'stdout', 'text']
-    steps_built_in = {_enclosing(parents, node).name for node in ast.walk(tree)
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id == 'subprocess':
+            off_subprocess.setdefault(node.attr, []).append(node)
+    assert {member: len(reads) for member, reads in off_subprocess.items()} == {
+        'run': 1, 'PIPE': 1, 'STDOUT': 1, 'DEVNULL': 1}
+    (run,) = off_subprocess['run']
+    call = parents[run]
+    # called where it stands: `launch = subprocess.run; launch(['mmr', 'approve', '3'])` reads the same
+    # member and is a command that is none of the eight
+    assert isinstance(call, ast.Call) and call.func is run, (
+        f'{_where(UPKEEP_KEY, run)}: subprocess.run used as a value (aliased or handed on)')
+    assert [ast.unparse(argument) for argument in call.args] == ['list(step.argv)']
+    assert {keyword.arg: ast.unparse(keyword.value) for keyword in call.keywords} == {
+        'cwd': 'str(REPO)', 'env': 'environment', 'text': 'True', 'stdout': 'subprocess.PIPE',
+        'stderr': 'subprocess.STDOUT', 'stdin': 'subprocess.DEVNULL'}                       # and no shell=
+    for member in ('PIPE', 'STDOUT', 'DEVNULL'):
+        assert parents[off_subprocess[member][0]] in call.keywords
+    steps_built_in = {_enclosing_function(UPKEEP_KEY, node).name for node in ast.walk(tree)
                       if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'Step'}
     assert steps_built_in == {'plan_steps'}
-    touched = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name)} & set(dir(builtins))
-    assert not touched & {'eval', 'exec', 'compile', '__import__', 'getattr', 'setattr', 'globals', 'vars', 'open'}
+    # ... and the class itself is never handed on: outside annotations it is called, or it is in the one
+    # type alias
+    elsewhere = [node for node in ast.walk(tree)
+                 if isinstance(node, ast.Name) and node.id == 'Step' and isinstance(node.ctx, ast.Load)
+                 and not (isinstance(parents[node], ast.Call) and parents[node].func is node)
+                 and id(node) not in _annotations(UPKEEP_KEY)]
+    assert [ast.unparse(_statement(parents, node)) for node in elsewhere] == [
+        "Runner = Callable[[Step], 'tuple[int, str]']"]
+    # the program every command is run with is the interpreter the job itself runs under: the plan is
+    # asked for in one place, which does not name another
+    assert [ast.unparse(node) for node in ast.walk(tree)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == 'plan_steps'] == [
+        'plan_steps(session, sleeves, targets_dir, first_of_month=first, skip_bars=args.skip_bars)']
+    signature = _function(UPKEEP_KEY, 'plan_steps').args
+    assert [ast.unparse(default) for argument, default in zip(signature.kwonlyargs, signature.kw_defaults)
+            if argument.arg == 'python'] == ['sys.executable']
 
 
-def _enclosing(parents: dict, node: ast.AST) -> ast.FunctionDef:
-    while not isinstance(node, ast.FunctionDef):
+def test_the_commands_inherit_the_jobs_environment_plus_one_setting_and_run_from_the_repository():
+    """A command is its arguments AND its environment: LOG_CFG, PYTHONPATH or TRADER_CONFIG handed to
+    `python -m trader.rebalance plan` make it another program. Every statement that touches the
+    environment the commands are given, whole; and the one change the script makes to where Python
+    looks for modules."""
+    tree, parents = _tree(UPKEEP_KEY), _parents(UPKEEP_KEY)
+    touching = sorted({ast.unparse(_statement(parents, node)) for node in ast.walk(tree)
+                       if isinstance(node, ast.Name) and node.id == 'environment'})
+    assert touching == [
+        'done = subprocess.run(list(step.argv), cwd=str(REPO), env=environment, text=True, stdout=subprocess.PIPE, '
+        'stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)',
+        'environment = dict(os.environ)',
+        "environment.setdefault('LOWFREQ_RESEARCH_CONFIG', os.environ.get('TRADER_CONFIG') or "
+        "str(Path('~/.config/mmr/trader.yaml').expanduser()))",
+        'ok, lines = summarise(run_steps(steps, _subprocess_runner(environment)))']
+    assert _environment_reads(UPKEEP_KEY) == ['dict(os.environ)', "os.environ.get('TRADER_CONFIG')"]
+    assert [ast.unparse(_statement(parents, node)) for node in ast.walk(tree)
+            if isinstance(node, ast.Attribute) and ast.unparse(node) == 'sys.path'] == ['sys.path.insert(0, str(REPO))']
+    assert [ast.unparse(node) for node in tree.body if isinstance(node, ast.Assign)
+            and ast.unparse(node.targets[0]) == 'REPO'] == ['REPO = Path(__file__).resolve().parent.parent']
+
+
+def _statement(parents: dict, node: ast.AST) -> ast.stmt:
+    while not isinstance(node, ast.stmt):
         node = parents[node]
     return node
+
+
+def test_the_upkeep_script_is_written_in_the_listed_constructs_names_builtins_and_strings():
+    tree = _tree(UPKEEP_KEY)
+    assert _constructs(tree) == UPKEEP_SYNTAX and not {'Match', 'MatchClass', 'Await', 'Yield'} & UPKEEP_SYNTAX
+    names = _attributes(UPKEEP_KEY)
+    assert _listed_kind(names) == UPKEEP_ATTRIBUTES, (
+        f'not listed {sorted(_listed_kind(names) - UPKEEP_ATTRIBUTES)}; listed but no longer used '
+        f'{sorted(UPKEEP_ATTRIBUTES - _listed_kind(names))}')
+    assert {name for name in names if _is_dunder(name)} == set()
+    assert names & _introspection_surface() == set()
+    assert names & _trading_surface() == {'add',          # set.add
+                                          'get',          # dict.get, os.environ.get
+                                          'resolve',      # Path.resolve
+                                          'run'}          # subprocess.run: the rule above
+    touched = {node.id for node in _names_used(UPKEEP_KEY)} & set(dir(builtins))
+    assert touched <= UPKEEP_BUILTINS, f'not allowed: {sorted(touched - UPKEEP_BUILTINS)}'
+    assert not UPKEEP_BUILTINS & {'eval', 'exec', 'compile', '__import__', 'getattr', 'setattr', 'delattr', 'globals',
+                                  'locals', 'vars', 'open', 'type', 'dir', 'hasattr', 'object', 'next', 'iter'}
+    assert {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and _is_dunder(node.id)} == {
+        '__doc__', '__file__', '__name__'}
+    assert _taken_from(UPKEEP_KEY).get('__future__') == {'annotations'}
+    assert _annotation_strings(tree) == {'tuple[int, str]', 'tuple[bool, List[str]]'}
+    sharp = _trading_surface() | {'_mmr'} | set(dir(builtins))
+    assert {text for _, text in _strings(UPKEEP_KEY) if text in sharp} == {
+        'id',             # a key of the targets file's `strategy`
+        'reconcile'}      # the name of a step
+
+
+def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
+    """A file is another way to change what trades (rule 7). The job writes one: the plan's output,
+    under the reports directory, named for the sleeve and the day."""
+    import pathlib
+    tree = _tree(UPKEEP_KEY)
+    assert _attributes(UPKEEP_KEY) & {member for member in dir(pathlib.Path) if not _is_dunder(member)} == {
+        'exists', 'expanduser', 'glob', 'is_dir', 'iterdir', 'mkdir', 'name', 'parent', 'read_text', 'resolve',
+        'stem', 'write_text'}
+    writes = sorted(ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Call)
+                    and isinstance(node.func, ast.Attribute) and node.func.attr in ('mkdir', 'write_text'))
+    assert writes == ['step.save_output_to.parent.mkdir(parents=True, exist_ok=True)',
+                      "step.save_output_to.write_text(output, encoding='utf-8')"]
+    assert [ast.unparse(node.value) for node in ast.walk(tree)
+            if isinstance(node, ast.keyword) and node.arg == 'save_output_to'] == [
+        "reports_dir / f'sleeve_{sleeve}_{day}_plan.txt'"]
