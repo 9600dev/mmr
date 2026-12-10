@@ -21,16 +21,25 @@ wait. They run on a virtual clock (``tests/order_lock_harness.py``), so the REAL
 23 s deadline is the one tested and a 60 s stall costs no time.
 
 Plain tests: a placement that ends inside the deadline is answered with its own
-result. Strict xfails: BUG-67 for the direct path, whose deadline exists and never
-fires; the owner's decision 20 for the approve path and the protective path, which
-have no deadline at all.
+result; an exit that queued past the deadline is at the broker in the end, whatever
+its caller was told meanwhile. Strict xfails: BUG-67 for the direct path, whose
+deadline exists and never fires; the owner's decision 20 for an opening order that
+is sent long after it was asked for, and for the approve path and the protective
+path, which have no deadline at all.
+
+A reply is not the end of a placement. A deadline that fires answers the caller
+and may leave the order on its way - that is what its "MAY have been placed"
+says. So what reached the broker is read once every placement is over
+(``placements_over``), not once the replies are in: a fix that answers in time and
+still sends a stale open has not fixed the stale open, and one that answers in
+time by dropping a queued exit has broken the exit.
 """
 import asyncio
 
 import pytest
 import reactivex as rx
 
-from order_lock_harness import (LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, named,
+from order_lock_harness import (LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, named, placements_over,
                                 run_on_virtual_clock, use_virtual_monotonic)
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import executioner as executioner_module
@@ -170,7 +179,16 @@ def test_the_documented_waits_each_inside_its_bound_add_up_to_more_than_the_dead
 ])
 def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quantity):
     """The other half of the stale-open question below: whatever limit is put
-    on the age of an OPENING request, an exit has none."""
+    on the age of an OPENING request, an exit has none. A pin of what happens
+    today, for the owner's decision 20 to keep or to revise.
+
+    The statement is about the ORDER, not about the reply. Today the reply is
+    the placement's own, at 60 s. With a deadline that fires (BUG-67, below)
+    the caller is answered UNKNOWN 23 s into this queue - and that answer is
+    true only if the exit then goes out. So: the exit is at the broker in the
+    end, and nothing told its caller that it was refused. A deadline that
+    gives up ON the exit - cancels it while it queues - fails here.
+    """
     async def main(loop):
         trader = book_trader(BOOK)
         try:
@@ -179,9 +197,14 @@ def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quan
             await asyncio.sleep(0.1)
             closed = await named('exit', _direct_close(trader, contract, action, quantity))
             await ahead
-            assert closed.is_success(), closed.error
+            await placements_over()
+            exits = [order for order in trader.sent if order[2] == contract.conId]
+            assert exits == [(action, float(quantity), contract.conId, 60.0)], (
+                f'the exit that queued for the order lock is not at the broker; its caller was told: {closed.error}')
+            assert trader.sent[-1] == exits[0]
+            assert closed.is_success() or str(closed.error).startswith('UNKNOWN:'), (
+                f'the exit was placed and its caller was told it was not: {closed.error}')
             assert trader.lock.waited_for('exit') == pytest.approx(59.9)
-            assert trader.sent[-1] == (action, float(quantity), contract.conId, 60.0)
         finally:
             close_trader(trader)
 
@@ -241,8 +264,27 @@ def test_a_placement_whose_waits_each_end_inside_their_bound_is_still_answered_w
     run_on_virtual_clock(main)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason=_BUG_67 + '. Measured: the second of two queued closes answers at 30.0 s')
+async def _a_close_queued_behind_another(trader, loop):
+    """Close the long; 0.1 s later cover the short. Returns the second close's
+    reply and the seconds from its request to its answer."""
+    first = named('first', _direct_close(trader))
+    await asyncio.sleep(0.1)
+    sent_at = loop.time()
+    answered = {}
+
+    async def second():
+        result = await _direct_close(trader, SHORT, 'BUY', 40)
+        answered['at'] = loop.time()
+        return result
+
+    results = await asyncio.gather(first, named('second', second()))
+    return results[1], answered['at'] - sent_at
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    _BUG_67 + '. Measured: the second of two queued closes answers at 30.0 s. What stalls here is the quote '
+    'wait of BUG-66 (15.0 s for each close, under the order lock), so this case ALSO passes once BUG-66 is '
+    'fixed with BUG-67 untouched; the next test is the same queue behind a stall BUG-66 has no part in'))
 def test_a_close_queued_behind_another_closes_quote_wait_is_answered_within_the_deadline():
     async def main(loop):
         quotes = Quotes()
@@ -251,20 +293,26 @@ def test_a_close_queued_behind_another_closes_quote_wait_is_answered_within_the_
         quotes.full(UNHELD)
         trader = book_trader(BOOK, quotes=quotes)
         try:
-            first = named('first', _direct_close(trader))
-            await asyncio.sleep(0.1)
-            sent_at = loop.time()
-            answered = {}
-
-            async def second():
-                result = await _direct_close(trader, SHORT, 'BUY', 40)
-                answered['at'] = loop.time()
-                return result
-
-            results = await asyncio.gather(first, named('second', second()))
-            elapsed = answered['at'] - sent_at
+            reply, elapsed = await _a_close_queued_behind_another(trader, loop)
             assert elapsed <= DEADLINE, f'the queued close was answered after {elapsed:g} s'
-            assert results[1].is_success() or str(results[1].error).startswith(('UNKNOWN:', 'DEFERRED:'))
+            assert reply.is_success() or str(reply.error).startswith(('UNKNOWN:', 'DEFERRED:'))
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    _BUG_67 + '. The close ahead is stalled at the broker for a minute; the close queued behind it is '
+    'answered when that one ends, 59.9 s after it was asked for'))
+def test_a_close_queued_behind_a_close_stalled_at_the_broker_is_answered_within_the_deadline():
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            _broker_takes(trader, 60.0, first_only=True)
+            reply, elapsed = await _a_close_queued_behind_another(trader, loop)
+            assert elapsed <= DEADLINE, f'the queued close was answered after {elapsed:g} s'
+            assert reply.is_success() or str(reply.error).startswith(('UNKNOWN:', 'DEFERRED:'))
         finally:
             close_trader(trader)
 
@@ -279,7 +327,13 @@ def test_a_close_queued_behind_another_closes_quote_wait_is_answered_within_the_
     'at 30 s and filed it UNKNOWN and long after the bar that justified it'))
 @pytest.mark.parametrize('path', ['direct path', 'approve path'])
 def test_an_opening_order_is_not_sent_once_its_caller_has_given_up_on_it(path):
-    """The weakest limit there could be: the caller's own 30 s RPC timeout."""
+    """The weakest limit there could be: the caller's own 30 s RPC timeout.
+
+    Answering the caller in time is not the limit. A handler that answers
+    UNKNOWN at its deadline and lets the placement go on has answered, and the
+    opening order is then sent as late as before: what reached the broker is
+    read once every placement is over, not once the replies are in.
+    """
     async def main(loop):
         trader = book_trader(BOOK)
         try:
@@ -293,6 +347,7 @@ def test_an_opening_order_is_not_sent_once_its_caller_has_given_up_on_it(path):
                 opening = named('open', TraderServiceApi(trader).place_expressive_order(
                     UNHELD, 'BUY', 40, {'order_type': 'MARKET'}))
             await asyncio.gather(ahead, opening)
+            await placements_over()
             late = [when - requested_at for _a, _q, conid, when in trader.sent if conid == UNHELD.conId]
             assert all(age <= 30.0 for age in late), f'an opening order was sent {late[0]:g} s after it was asked for'
         finally:
