@@ -397,11 +397,12 @@ def test_the_scenario_a_filled_sell_not_yet_journaled():
 
 def test_without_outside_shares_the_clamp_to_ib_makes_an_unjournaled_sell_harmless():
     """fills.unjournaled_quantities: "A journal that holds more than the executions explain is clamped
-    to IB by the plan". True when IB shows only the sleeve's shares."""
+    to IB by the plan". True when IB shows only the sleeve's shares: nothing is proposed (today because
+    there is nothing to do; a sleeve that asked for `reconcile` first would be as harmless)."""
     sleeve = _sold_not_yet_journaled(outside=0.0)
     try:
         code, created = sleeve.propose()
-        assert (code, created) == (1, []) and 'NOTHING_TO_DO' in sleeve.refusal
+        assert (code, created) == (1, []) and sleeve.refusal
         sleeve.check()
     finally:
         sleeve.close()

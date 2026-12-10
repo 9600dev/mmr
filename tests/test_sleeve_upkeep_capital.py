@@ -124,6 +124,9 @@ def test_a_targets_file_written_for_another_sleeve_is_not_planned_or_proposed_un
     code, out = _run([command, '--sleeve', 's2p', '--targets-dir', str(_mis_filed(tmp_path)),
                       '--today', '2026-09-29'], gateway)
     assert (code != 0, out, gateway.propose_calls) == (True, '', [])
+    # Refused for being another sleeve's file - not for something found while planning from that
+    # sleeve's journal (a broker book the other sleeve's journal does not explain refuses too).
+    assert [call for call in gateway.calls if call[1] in ({'sleeve': 'other'}, {'group': 'sleeve_other'})] == []
 
 
 def test_control_status_refuses_the_same_mis_filed_file(tmp_path, capsys):
