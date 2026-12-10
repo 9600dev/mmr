@@ -25,7 +25,10 @@ BUG-68: a read in a worker thread is enough. That an EXIT queued behind the
 open is placed while the file is still held needs more - the open has to give
 up on its history, or let go of the order lock, before the holder does - and is
 the owner's decision 20. That test times nothing: the file is held until the
-exit has been answered (or, today, until a timer lets go of it).
+exit has been answered (or, today, until a timer lets go of it). Its control:
+with nothing ahead of it, an exit is at the broker while the file is still
+held - an exit does not wait for the database, only for its own submission
+audit to give up on it (five seconds by default).
 """
 import asyncio
 import subprocess
@@ -36,6 +39,7 @@ import duckdb
 import pytest
 
 from order_lock_harness import LONG, SHORT, UNHELD, close_trader, heartbeat, storage_trader
+from trader.messaging.trader_service_api import TraderServiceApi
 
 BOOK = {LONG: 100, SHORT: -40, UNHELD: 0}
 
@@ -165,6 +169,58 @@ async def test_with_nobody_holding_the_file_an_open_leaves_the_loop_beating(tmp_
         close_trader(trader)
 
 
+def _watch_the_exit(trader) -> list:
+    """Each time the cover of the short reaches the broker: is the file still held by the other process?"""
+    still_held = []
+    place = trader.client.subscribe_place_order.side_effect
+
+    async def watching(contract, order):
+        if contract.conId == SHORT.conId:
+            still_held.append(_held_by_someone_else(trader.duckdb_path))
+        return await place(contract, order)
+
+    trader.client.subscribe_place_order.side_effect = watching
+    return still_held
+
+
+def _cover_on_the_approve_path(trader):
+    return trader.place_expressive_order(SHORT, 'BUY', 40, {'order_type': 'MARKET'})
+
+
+def _cover_on_the_direct_path(trader):
+    return TraderServiceApi(trader).place_order_simple(SHORT, 'BUY', None, 40, None, market_order=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', HOLDERS)
+@pytest.mark.parametrize('cover', [_cover_on_the_approve_path, _cover_on_the_direct_path],
+                         ids=['approve path', 'direct path'])
+async def test_with_nothing_ahead_of_it_an_exit_is_placed_while_another_process_still_holds_the_file(
+        tmp_path, cover, how):
+    """The control for the last statement of this file: on its own an exit does
+    not wait for the FILE. What it waits for is its submission audit, which is
+    delivered to the event store before the order is sent and gives up when the
+    store cannot be written. Measured with the default ``AUDIT_TIMEOUT_S``: the
+    exit at the broker after 5.01 s, the file still held, on either order path.
+    The wait is shortened here; its bound is in the census of
+    ``tests/test_placement_await_budget.py``."""
+    trader = storage_trader(tmp_path, BOOK)
+    trader.executioner._audit_timeout = 0.25
+    holder = _Holder(trader.duckdb_path, how)
+    at_the_latest = threading.Timer(10.0, holder.let_go)        # a regression fails; it does not hang
+    still_held = _watch_the_exit(trader)
+    try:
+        await asyncio.to_thread(holder.wait_until_held)
+        at_the_latest.start()
+        placed = await cover(trader)
+        assert placed.is_success(), placed.error
+        assert still_held == [True], 'the exit waited for the other process to let go of the database'
+    finally:
+        at_the_latest.cancel()
+        holder.release()
+        close_trader(trader)
+
+
 # --------------------------------------------------------------------------- BUG-68
 
 _BUG_68 = ('BUG-68: the risk gate reads the order history from DuckDB on trader_service\'s event loop, '
@@ -208,35 +264,25 @@ async def test_an_exit_is_placed_while_another_process_still_holds_the_file(tmp_
     the file was still held when the exit reached the broker does not depend
     on how fast this machine is; only how long today's failure takes does.
 
-    The exit has a wait of its own on the same file: its submission audit is
-    delivered to the event store before it is sent, and gives up after
-    ``AUDIT_TIMEOUT_S`` (5 s, a bound of the census in
-    ``tests/test_placement_await_budget.py``) when the store cannot be
-    written. That wait is shortened here, so that what stands between the exit
-    and the broker is the open ahead of it and nothing else."""
+    The exit has a wait of its own on the same file - its submission audit,
+    five seconds by default (the control above). It is shortened here too, so
+    that what stands between the exit and the broker is the open ahead of it
+    and nothing else."""
     trader = storage_trader(tmp_path, BOOK)
     trader.executioner._audit_timeout = 0.25
     holder = _Holder(trader.duckdb_path, how)
     at_the_latest = threading.Timer(HOLD_S, holder.let_go)
-    still_held_when_the_exit_reached_the_broker = []
-    place = trader.client.subscribe_place_order.side_effect
-
-    async def watching(contract, order):
-        if contract.conId == SHORT.conId:
-            still_held_when_the_exit_reached_the_broker.append(_held_by_someone_else(trader.duckdb_path))
-        return await place(contract, order)
-
-    trader.client.subscribe_place_order.side_effect = watching
+    still_held = _watch_the_exit(trader)
     try:
         await asyncio.to_thread(holder.wait_until_held)
         at_the_latest.start()
         opening = asyncio.ensure_future(_open(trader))
         await asyncio.sleep(0)             # the open is first in the queue for the order lock
-        cover = await trader.place_expressive_order(SHORT, 'BUY', 40, {'order_type': 'MARKET'})
+        cover = await _cover_on_the_approve_path(trader)
         holder.let_go()
         await opening
         assert cover.is_success(), cover.error
-        assert still_held_when_the_exit_reached_the_broker == [True], (
+        assert still_held == [True], (
             'the exit reached the broker only after the other process had let go of the database')
     finally:
         at_the_latest.cancel()
