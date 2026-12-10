@@ -26,8 +26,14 @@ WHAT IS HERE
     * Edge inputs the lattice does not have (a junk port, a mode that is not text, an account
       that is a number, or blank, or has whitespace around it), with the answers of the same
       commit written out.
+    * Files that state only PART of the identity, or more than the rule reads (section 8b):
+      the mode's own account missing - no line, the line with no value, or empty - beside
+      the other mode's; a YAML ``ib_account`` beside the IB_ACCOUNT variable or beside a mode
+      that has no account, and the same for ``ib_server_port``; a per-mode port with no
+      value; a port that is no TCP port. And the lattice again with ``ib_account`` and
+      ``ib_server_port`` in every file: no cell moves.
 
-    Sections 1-8 pass on the unmodified code and are unchanged by the extraction. Section 9
+    Sections 1-8b pass on the unmodified code and are unchanged by the extraction. Section 9
     was added with the extracted module: the pure function against the same recorded table,
     cell by cell, and a property that it and from_yaml can never disagree. The properties
     (and the two that fail today, BUG-86 and BUG-87) are in
@@ -573,8 +579,8 @@ def answer_through_the_real_stack(stack: Stack, path: str) -> str:
             f' | executor paper={stack.executor_paper(runtime)}')
 
 
-def lattice_through_the_real_stack(stack: Stack) -> dict:
-    paths = {label: stack.write(f'lattice_{index}.yaml', tail)
+def lattice_through_the_real_stack(stack: Stack, also_in_the_file: str = '') -> dict:
+    paths = {label: stack.write(f'lattice_{index}.yaml', tail + also_in_the_file)
              for index, (label, tail) in enumerate(YAML_MODE.items())}
     answers = {}
     for labels, yaml_label, env in lattice_cells():
@@ -609,6 +615,23 @@ class TestTheLatticeAgainstTheRecordedAnswers:
         recorded = read_recorded()
         assert list(answers) == list(recorded), 'the lattice and the recorded table have different cells'
         moved = [f'{labels}:\n      recorded {recorded[labels]}\n      today    {answers[labels]}'
+                 for labels in answers if answers[labels] != recorded[labels]]
+        assert not moved, f'{len(moved)} of {len(answers)} cells changed:\n' + '\n'.join(moved[:12])
+
+    @pytest.mark.parametrize('never_the_answer', [
+        pytest.param('ib_account: U_STATED\nib_server_port: 5555\n', id='an account and a port'),
+        pytest.param('ib_account:\nib_server_port:\n', id='both keys with no value'),
+    ])
+    def test_a_yaml_ib_account_and_ib_server_port_in_every_file_move_no_cell(self, stack, never_the_answer):
+        """The table was recorded from files that have neither key. With both in every file
+        all 1,260 cells still resolve as recorded - identity, Trader, runtime, executor: a YAML
+        ``ib_account`` / ``ib_server_port`` is never the answer, beside a non-empty IB_ACCOUNT
+        (half the cells) or IB_SERVER_PORT (two thirds), beside the empty IB_ACCOUNT compose
+        forwards, and with no variable at all."""
+        answers = lattice_through_the_real_stack(stack, also_in_the_file=never_the_answer)
+        recorded = read_recorded()
+        assert list(answers) == list(recorded)
+        moved = [f'{labels}:\n      recorded {recorded[labels]}\n      with it  {answers[labels]}'
                  for labels in answers if answers[labels] != recorded[labels]]
         assert not moved, f'{len(moved)} of {len(answers)} cells changed:\n' + '\n'.join(moved[:12])
 
@@ -696,6 +719,17 @@ EDGES = [
     ('trading_mode: paper\n', {'IB_SERVER_PORT': ' '}, ValueError),
     ('trading_mode: paper\n', {'IB_PAPER_PORT': ' '}, ValueError),
     ('trading_mode: paper\n', {'IB_LIVE_PORT': '\t'}, ValueError),               # the OTHER mode's port
+    # A mode that YAML reads as something falsy - `false`, `off`, `0` - is still a STATED mode:
+    # it refuses like any other word. It is not "nothing names a mode" (which is live, BUG-87).
+    ('trading_mode: false\n', {}, ValueError),
+    ('trading_mode: off\n', {}, ValueError),
+    ('trading_mode: 0\n', {}, ValueError),
+    # a port VARIABLE with a fraction refuses (the same number in the file is cut to 4004: row 13)
+    ('trading_mode: paper\n', {'IB_SERVER_PORT': '4004.0'}, ValueError),
+    ('trading_mode: paper\n', {'IB_PAPER_PORT': '4004.9'}, ValueError),
+    # an account that YAML reads as something falsy is text like any other, not "no account"
+    ('trading_mode: paper\nib_paper_account: false\n', {}, ('paper', 'False', PAPER_PORT, True)),
+    ('trading_mode: live\nib_live_account: 0\n', {}, ('live', '0', LIVE_PORT, False)),
 ]
 EDGE_MESSAGES = {
     8: "invalid literal for int() with base 10: 'abc'",
@@ -720,6 +754,11 @@ EDGE_MESSAGES = {
     42: "invalid literal for int() with base 10: ' '",
     43: "invalid literal for int() with base 10: ' '",
     44: "invalid literal for int() with base 10: '\\t'",
+    45: "trading_mode must be 'paper' or 'live', got 'False' — refusing to guess which account to trade",
+    46: "trading_mode must be 'paper' or 'live', got 'False' — refusing to guess which account to trade",
+    47: "trading_mode must be 'paper' or 'live', got '0' — refusing to guess which account to trade",
+    48: "invalid literal for int() with base 10: '4004.0'",
+    49: "invalid literal for int() with base 10: '4004.9'",
 }
 
 
@@ -758,6 +797,267 @@ class TestEdgeInputs:
         """config.py's own defaults: no account at all (the pin refuses it) and TWS's ports."""
         path = stack.write('trader.yaml', tail, base=_without_the_accounts_and_ports())
         assert written_back(Container(path)) == expected
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# 8b. A file that states only part of the identity, or more than the rule reads
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Every file above configures BOTH per-mode accounts and both ports (BASE_YAML) or neither (the
+# test just above), and the one row that writes an ``ib_account`` key does so without the
+# variable. Three things an ordinary trader.yaml looks like therefore had no example at all:
+#
+#   * the mode's OWN account missing - no line, the line with no value, or the empty text the
+#     shipped template has (``ib_live_account: ''``) - while the other mode's is configured: a
+#     paper-only install is exactly this file for the live mode;
+#   * a YAML ``ib_account`` beside the IB_ACCOUNT variable, or beside a mode with no account;
+#   * a per-mode port with no value, and a port that is no TCP port.
+#
+# A rule that fell back to the OTHER mode's account when the mode's own was missing, one that
+# let the file's ``ib_account`` beat the variable, and a write-back that believed the file's
+# ``ib_account`` when the mode had no account each passed every EXAMPLE. One generated
+# property stood between them and a green suite, and the first two got past it in whole
+# runs: it drew a file that resolves the PAPER mode about four times in four hundred, and one
+# whose paper account is missing less than once.
+#
+# Each row is everything the file says about identity (the base has no account or port line).
+# The answers are a46ee8a's: this section passes on that commit unchanged.
+
+BOTH_ACCOUNTS = f'ib_paper_account: {PAPER_ACCOUNT}\nib_live_account: {LIVE_ACCOUNT}\n'
+# config.py's own defaults, which a file with no port line gets (the host-side ports).
+DEFAULT_PAPER, DEFAULT_LIVE = 7497, 7496
+# Every account any row below names: what a gateway would have to manage for a fallback to
+# ANY of them to start trading.
+EVERY_ACCOUNT_NAMED = [PAPER_ACCOUNT, LIVE_ACCOUNT, 'DU222', 'U888', 'DU_E', 'U_E', 'DU_STATED', 'U_STATED']
+
+NO_ACCOUNT_PAPER = ('paper', '', DEFAULT_PAPER, True)
+NO_ACCOUNT_LIVE = ('live', '', DEFAULT_LIVE, False)
+
+PARTIAL = [
+    # ── the mode's OWN account is not there, the other mode's is: no account - never the other's ──
+    pytest.param(f'trading_mode: paper\nib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='paper, no ib_paper_account line beside the live account'),
+    pytest.param(f'trading_mode: paper\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='paper, ib_paper_account with no value beside the live account'),
+    pytest.param(f'trading_mode: paper\nib_paper_account: ~\nib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='paper, ib_paper_account a tilde'),
+    pytest.param(f'trading_mode: paper\nib_paper_account: null\nib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='paper, ib_paper_account null'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\n', {}, NO_ACCOUNT_LIVE,
+                 id='live, no ib_live_account line beside the paper account'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account:\n', {}, NO_ACCOUNT_LIVE,
+                 id='live, ib_live_account with no value beside the paper account'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account: ~\n', {}, NO_ACCOUNT_LIVE,
+                 id='live, ib_live_account a tilde'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account: null\n', {}, NO_ACCOUNT_LIVE,
+                 id='live, ib_live_account null'),
+    # ... and EMPTY, as config_defaults/trader.yaml ships both and a paper-only install leaves one
+    pytest.param(f"trading_mode: paper\nib_paper_account: ''\nib_live_account: {LIVE_ACCOUNT}\n", {}, NO_ACCOUNT_PAPER,
+                 id='paper, ib_paper_account empty beside the live account'),
+    pytest.param(f"trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account: ''\n", {}, NO_ACCOUNT_LIVE,
+                 id='live, ib_live_account empty beside the paper account'),
+    # ... with the mode named by the variable, as compose and the launcher name it
+    pytest.param(f'trading_mode: live\nib_live_account: {LIVE_ACCOUNT}\n', {'TRADING_MODE': 'paper'}, NO_ACCOUNT_PAPER,
+                 id='TRADING_MODE=paper, the file has only the live account'),
+    pytest.param(f'trading_mode: paper\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account:\n', {'TRADING_MODE': 'live'},
+                 NO_ACCOUNT_LIVE, id='TRADING_MODE=live, the file has only the paper account'),
+    # ... with no mode named anywhere, which is live today (BUG-87)
+    pytest.param(f'ib_paper_account: {PAPER_ACCOUNT}\n', {}, NO_ACCOUNT_LIVE,
+                 id='no mode anywhere (live, BUG-87), the file has only the paper account'),
+    # ... beside the EMPTY IB_ACCOUNT compose forwards
+    pytest.param(f'trading_mode: paper\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {'IB_ACCOUNT': ''},
+                 NO_ACCOUNT_PAPER, id='paper, no paper account, an empty IB_ACCOUNT'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\n', {'IB_ACCOUNT': ''}, NO_ACCOUNT_LIVE,
+                 id='live, no live account, an empty IB_ACCOUNT'),
+    # ... and the VARIABLE of the other mode's account does not stand in either
+    pytest.param('trading_mode: paper\nib_paper_account:\n', {'IB_LIVE_ACCOUNT': 'U_E'}, NO_ACCOUNT_PAPER,
+                 id='paper, no paper account, IB_LIVE_ACCOUNT set'),
+    pytest.param('trading_mode: live\n', {'IB_PAPER_ACCOUNT': 'DU_E'}, NO_ACCOUNT_LIVE,
+                 id='live, no live account, IB_PAPER_ACCOUNT set'),
+    # the OTHER mode's account missing is nothing to a mode that has its own: no refusal
+    pytest.param(f'trading_mode: paper\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account:\n', {},
+                 ('paper', PAPER_ACCOUNT, DEFAULT_PAPER, True), id='paper, the OTHER account with no value'),
+    pytest.param(f'trading_mode: live\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {},
+                 ('live', LIVE_ACCOUNT, DEFAULT_LIVE, False), id='live, the OTHER account with no value'),
+    # what does give such a mode an account: its own variable, or IB_ACCOUNT
+    pytest.param(f'trading_mode: paper\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {'IB_PAPER_ACCOUNT': 'DU_E'},
+                 ('paper', 'DU_E', DEFAULT_PAPER, True), id='paper, no paper account in the file, IB_PAPER_ACCOUNT set'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\n', {'IB_LIVE_ACCOUNT': 'U_E'},
+                 ('live', 'U_E', DEFAULT_LIVE, False), id='live, no live account in the file, IB_LIVE_ACCOUNT set'),
+    pytest.param(f'trading_mode: live\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account:\n', {'IB_ACCOUNT': 'U888'},
+                 ('live', 'U888', DEFAULT_LIVE, False), id='live, no live account in the file, IB_ACCOUNT set'),
+
+    # ── a YAML `ib_account` is never the answer ──
+    # ... beside a non-empty IB_ACCOUNT, which is - in both modes, whichever kind of id either is
+    pytest.param('trading_mode: paper\nib_account: U_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'U888'},
+                 ('paper', 'U888', DEFAULT_PAPER, True), id='paper, ib_account in the file beside IB_ACCOUNT=U888'),
+    pytest.param('trading_mode: live\nib_account: DU_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'U888'},
+                 ('live', 'U888', DEFAULT_LIVE, False), id='live, ib_account in the file beside IB_ACCOUNT=U888'),
+    pytest.param('trading_mode: paper\nib_account: U_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'DU222'},
+                 ('paper', 'DU222', DEFAULT_PAPER, True), id='paper, ib_account in the file beside IB_ACCOUNT=DU222'),
+    pytest.param('trading_mode: live\nib_account: DU_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'DU222'},
+                 ('live', 'DU222', DEFAULT_LIVE, False), id='live, ib_account in the file beside IB_ACCOUNT=DU222'),
+    # ... also when the file's is the one that LOOKS right for the mode and the variable's does not
+    pytest.param('trading_mode: paper\nib_account: DU_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'U888'},
+                 ('paper', 'U888', DEFAULT_PAPER, True),
+                 id='paper, a paper-looking ib_account in the file beside a live-looking IB_ACCOUNT'),
+    pytest.param('trading_mode: live\nib_account: U_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'DU222'},
+                 ('live', 'DU222', DEFAULT_LIVE, False),
+                 id='live, a live-looking ib_account in the file beside a paper-looking IB_ACCOUNT'),
+    pytest.param('trading_mode: paper\nib_account:\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'U888'},
+                 ('paper', 'U888', DEFAULT_PAPER, True), id='paper, ib_account with no value beside IB_ACCOUNT'),
+    pytest.param('trading_mode: live\nib_account: ""\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': 'U888'},
+                 ('live', 'U888', DEFAULT_LIVE, False), id='live, an empty ib_account beside IB_ACCOUNT'),
+    # ... beside the EMPTY IB_ACCOUNT, and with no variable: the mode's own account
+    pytest.param('trading_mode: paper\nib_account: U_STATED\n' + BOTH_ACCOUNTS, {'IB_ACCOUNT': ''},
+                 ('paper', PAPER_ACCOUNT, DEFAULT_PAPER, True), id='paper, ib_account in the file beside an empty IB_ACCOUNT'),
+    pytest.param('trading_mode: live\nib_account: DU_STATED\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, DEFAULT_LIVE, False), id='live, ib_account in the file, no IB_ACCOUNT'),
+    # ... and where the mode has no account of its own: none - the file's ib_account does not stand in
+    pytest.param(f'trading_mode: paper\nib_account: U_STATED\nib_live_account: {LIVE_ACCOUNT}\n', {}, NO_ACCOUNT_PAPER,
+                 id='paper, ib_account in the file and no ib_paper_account line'),
+    pytest.param(f'trading_mode: paper\nib_account: DU_STATED\nib_paper_account:\nib_live_account: {LIVE_ACCOUNT}\n', {},
+                 NO_ACCOUNT_PAPER, id='paper, a paper-looking ib_account in the file and ib_paper_account with no value'),
+    pytest.param(f'trading_mode: live\nib_account: U_STATED\nib_paper_account: {PAPER_ACCOUNT}\n', {}, NO_ACCOUNT_LIVE,
+                 id='live, a live-looking ib_account in the file and no ib_live_account line'),
+    pytest.param(f'trading_mode: live\nib_account: U_STATED\nib_paper_account: {PAPER_ACCOUNT}\nib_live_account:\n',
+                 {'IB_ACCOUNT': ''}, NO_ACCOUNT_LIVE,
+                 id='live, ib_account in the file, ib_live_account with no value, an empty IB_ACCOUNT'),
+    pytest.param('trading_mode: live\nib_account: U_STATED\n', {}, NO_ACCOUNT_LIVE,
+                 id='live, ib_account the only account in the file'),
+    pytest.param('trading_mode: paper\nib_account: DU_STATED\n', {}, NO_ACCOUNT_PAPER,
+                 id='paper, ib_account the only account in the file'),
+
+    # ── a YAML `ib_server_port` is never the answer either: not beside IB_SERVER_PORT, and
+    #    not in place of a per-mode port that is not there ──
+    pytest.param('trading_mode: paper\nib_server_port: 5555\n' + BOTH_ACCOUNTS, {'IB_SERVER_PORT': '4004'},
+                 ('paper', PAPER_ACCOUNT, 4004, True), id='paper, ib_server_port in the file beside IB_SERVER_PORT'),
+    pytest.param('trading_mode: live\nib_server_port: 5555\nib_live_port: 14003\n' + BOTH_ACCOUNTS,
+                 {'IB_SERVER_PORT': '4003'}, ('live', LIVE_ACCOUNT, 4003, False),
+                 id='live, ib_server_port and ib_live_port in the file beside IB_SERVER_PORT'),
+    pytest.param('trading_mode: live\nib_server_port: 5555\nib_paper_port: 14004\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, DEFAULT_LIVE, False), id='live, ib_server_port in the file and no ib_live_port line'),
+    pytest.param('trading_mode: paper\nib_server_port: 5555\nib_paper_port:\nib_live_port: 14003\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, DEFAULT_PAPER, True),
+                 id='paper, ib_server_port in the file and ib_paper_port with no value'),
+    pytest.param('trading_mode: live\nib_account: U_STATED\nib_server_port: 5555\n' + BOTH_ACCOUNTS,
+                 {'IB_ACCOUNT': 'DU222', 'IB_SERVER_PORT': '4004'}, ('live', 'DU222', 4004, False),
+                 id='live, ib_account and ib_server_port in the file beside both variables'),
+
+    # ── a per-mode port that is not there: config.py's default for THAT mode - not the other
+    #    mode's port, and not a refusal ──
+    pytest.param('trading_mode: paper\nib_paper_port:\nib_live_port: 14003\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, DEFAULT_PAPER, True), id='paper, ib_paper_port with no value'),
+    pytest.param('trading_mode: live\nib_paper_port: 14004\nib_live_port: ~\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, DEFAULT_LIVE, False), id='live, ib_live_port a tilde'),
+    pytest.param('trading_mode: paper\nib_live_port: 14003\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, DEFAULT_PAPER, True), id='paper, no ib_paper_port line'),
+    pytest.param('trading_mode: live\nib_paper_port: 14004\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, DEFAULT_LIVE, False), id='live, no ib_live_port line'),
+    pytest.param('trading_mode: paper\nib_paper_port: 14004\nib_live_port:\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, 14004, True), id='paper, the OTHER port with no value'),
+    pytest.param('trading_mode: live\nib_paper_port:\nib_live_port: 14003\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, 14003, False), id='live, the OTHER port with no value'),
+    pytest.param('trading_mode: paper\nib_server_port:\nib_paper_port: 14004\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, 14004, True), id='paper, ib_server_port with no value'),
+    # ── a port that is no TCP port: nothing checks the range, the number is the port as written
+    #    (the connection attempt is what fails). Pinned so that a change is seen. ──
+    pytest.param('trading_mode: paper\nib_paper_port: 0\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, 0, True), id='paper, ib_paper_port 0'),
+    pytest.param('trading_mode: paper\nib_paper_port: -1\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, -1, True), id='paper, ib_paper_port -1'),
+    # ... 0 included, where the file also has an ib_server_port: still never the answer
+    pytest.param('trading_mode: paper\nib_server_port: 5555\nib_paper_port: 0\n' + BOTH_ACCOUNTS, {},
+                 ('paper', PAPER_ACCOUNT, 0, True), id='paper, ib_paper_port 0 and ib_server_port in the file'),
+    pytest.param('trading_mode: live\nib_server_port: 5555\nib_live_port: 0\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, 0, False), id='live, ib_live_port 0 and ib_server_port in the file'),
+    pytest.param('trading_mode: live\nib_live_port: 70000\n' + BOTH_ACCOUNTS, {},
+                 ('live', LIVE_ACCOUNT, 70000, False), id='live, ib_live_port 70000'),
+    pytest.param('trading_mode: paper\n' + BOTH_ACCOUNTS, {'IB_SERVER_PORT': '0'},
+                 ('paper', PAPER_ACCOUNT, 0, True), id='paper, IB_SERVER_PORT=0'),
+    pytest.param('trading_mode: live\n' + BOTH_ACCOUNTS, {'IB_SERVER_PORT': '-4003'},
+                 ('live', LIVE_ACCOUNT, -4003, False), id='live, IB_SERVER_PORT=-4003'),
+    pytest.param('trading_mode: live\n' + BOTH_ACCOUNTS, {'IB_SERVER_PORT': '65536'},
+                 ('live', LIVE_ACCOUNT, 65536, False), id='live, IB_SERVER_PORT=65536'),
+]
+
+
+class TestAFileThatStatesOnlyPartOfTheIdentity:
+    @pytest.mark.parametrize('lines, env, expected', PARTIAL)
+    def test_from_yaml_and_the_container_answer_as_they_did(self, stack, lines, env, expected):
+        path = stack.write('trader.yaml', lines, base=_without_the_accounts_and_ports())
+        stack.env(**env)
+        config = MMRConfig.from_yaml(path)
+        assert (config.trading_mode, config.ib.account, config.ib.server_port, config.paper_trading) == expected
+        assert type(config.ib.server_port) is int and type(config.ib.account) is str
+        container = Container(path)
+        assert written_back(container) == expected
+        assert typed(container) == expected
+
+    @pytest.mark.parametrize('lines, env, expected', PARTIAL)
+    def test_the_trader_is_built_with_that_account_and_port_and_never_starts_without_an_account(
+            self, stack, lines, env, expected):
+        """What ``trader_service.py`` builds from such a file. Where the mode has no account
+        the Trader holds none, and the real pin refuses to start - against a gateway that
+        manages every account any of these files or variables names, so no fallback to the
+        other mode's account, or to the file's ``ib_account``, could have passed it."""
+        path = stack.write('trader.yaml', lines, base=_without_the_accounts_and_ports())
+        stack.env(**env)
+        _, account, port, paper = expected
+        trader = stack.trader(Container(path))
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == (account, port, paper)
+        if account == '':
+            with pytest.raises(AccountNotPinnedError, match='no ib_account configured'):
+                trader._assert_account_pinned(EVERY_ACCOUNT_NAMED)
+
+    def test_the_rows_cover_both_modes_and_both_ways_an_account_is_missing(self):
+        """So that the table cannot shrink to one mode, or to absent-only, unnoticed."""
+        rows = [(param.values[0], param.values[1], param.values[2]) for param in PARTIAL]
+        for mode, own, other in (('paper', 'ib_paper_account', 'ib_live_account'),
+                                 ('live', 'ib_live_account', 'ib_paper_account')):
+            missing = [lines for lines, env, expected in rows
+                       if expected[:2] == (mode, '') and f'{other}: ' in lines and 'TRADING_MODE' not in env]
+            assert any(f'{own}:' not in lines for lines in missing), f'{mode}: own account ABSENT beside the other'
+            assert any(f'{own}:\n' in lines for lines in missing), f'{mode}: own account with NO VALUE beside the other'
+            beside_the_variable = [lines for lines, env, expected in rows
+                                   if expected[0] == mode and env.get('IB_ACCOUNT') and 'ib_account: ' in lines]
+            assert beside_the_variable, f'{mode}: a YAML ib_account beside a non-empty IB_ACCOUNT'
+            assert any(expected[:2] == (mode, '') and 'ib_account: ' in lines for lines, env, expected in rows), \
+                f'{mode}: a YAML ib_account where the mode has no account'
+
+
+class TestWhatFailsBeforeTheRuleIsAsked:
+    """The order of from_yaml: every key is read (and converted) first, the mode judged last.
+    The extracted rule is asked after that loop - not before it, and not instead of it."""
+
+    @pytest.mark.parametrize('lines, env', [
+        pytest.param('trading_mode: papr\n', {'ZMQ_RPC_SERVER_PORT': 'abc'}, id='the variable of a port that is not about identity'),
+        pytest.param('trading_mode: papr\nzmq_messagebus_server_port: abc\n', {}, id='the same in the file'),
+    ])
+    def test_a_junk_value_of_another_key_is_reported_before_a_junk_mode(self, stack, lines, env):
+        path = stack.write('trader.yaml', lines, base=_without_the_accounts_and_ports().replace(
+            'zmq_messagebus_server_port: 1\n', ''))
+        stack.env(**env)
+        for build in (MMRConfig.from_yaml, Container):
+            with pytest.raises(ValueError) as refusal:
+                build(path)
+            assert type(refusal.value) is ValueError
+            assert str(refusal.value) == "invalid literal for int() with base 10: 'abc'"
+
+    @pytest.mark.parametrize('text, kind', [
+        pytest.param('- trading_mode: paper\n- ib_paper_account: DU111\n', 'list', id='a list'),
+        pytest.param('paper\n', 'str', id='a word'),
+        pytest.param('4004\n', 'int', id='a number'),
+    ])
+    def test_a_file_that_is_not_a_mapping_fails_as_it_always_did(self, stack, text, kind):
+        """An AttributeError from the first key lookup - not a different failure raised
+        from inside the rule."""
+        path = stack.tmp_path / 'not_a_mapping.yaml'
+        path.write_text(text)
+        for build in (MMRConfig.from_yaml, Container):
+            with pytest.raises(AttributeError) as failure:
+                build(str(path))
+            assert type(failure.value) is AttributeError
+            assert str(failure.value) == f"'{kind}' object has no attribute 'get'"
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
