@@ -624,15 +624,7 @@ class StrategyRuntime():
             self.storage = TickStorage(self.history_duckdb_path)
             self.universe_accessor = UniverseAccessor(self.duckdb_path, self.universe_library)
             self.event_store = EventStore(self.duckdb_path)
-            # G6: bridges auto_execute strategy signals to orders via the
-            # proposal pipeline. Runs on its own worker thread; submitting
-            # work never blocks the tick feed.
-            self.auto_executor = AutoExecutor(
-                duckdb_path=self.duckdb_path,
-                paper_trading=(self.trading_mode == 'paper'),
-                event_store=self.event_store,
-                authority_check=self._opening_authorized,
-            )
+            self.auto_executor = self._build_auto_executor()
             self.trader_client = RPCClient[TraderServiceApi](
                 zmq_server_address=self.zmq_rpc_server_address,
                 zmq_server_port=self.zmq_rpc_server_port,
@@ -656,6 +648,29 @@ class StrategyRuntime():
                 TraderConnectionException,
                 message='strategy_runtime.connect() exception', inner=ex
             )
+
+    def _build_auto_executor(self) -> AutoExecutor:
+        """The executor this service trades through (composition, no I/O beyond
+        opening its state in the trading database).
+
+        G6: bridges auto_execute strategy signals to orders via the proposal
+        pipeline. Runs on its own worker thread; submitting work never blocks
+        the tick feed.
+
+        Two arguments decide what it may open. ``paper_trading`` is True for
+        exactly the mode ``'paper'``: a live executor refuses every open until
+        ``MMR_AUTO_EXECUTE_LIVE=1``, so any other spelling of the mode lands on
+        the side that needs the second arm. ``authority_check`` is this
+        runtime's own ``_opening_authorized``: a queued BUY is executed only
+        under the deployment generation that is current when the executor
+        reaches it.
+        """
+        return AutoExecutor(
+            duckdb_path=self.duckdb_path,
+            paper_trading=(self.trading_mode == 'paper'),
+            event_store=self.event_store,
+            authority_check=self._opening_authorized,
+        )
 
     @log_method
     def _persist_enabled(self, name: str, enabled: bool) -> None:
