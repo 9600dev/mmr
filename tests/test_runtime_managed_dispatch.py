@@ -294,7 +294,8 @@ class TraderRpc:
         self.boot_id = 'boot-1'
         self.rows = {}                    # asked conId -> rows to answer with
         self.asked, self.published = [], []
-        self.failing = set()
+        self.failing = set()              # conIds it cannot resolve just now
+        self.not_publishing = set()       # conIds it resolves and then fails to publish
 
     def get_status(self):
         return {'boot_id': self.boot_id}
@@ -306,6 +307,8 @@ class TraderRpc:
         return list(self.rows.get(conid, []))
 
     def publish_contract(self, contract, delayed=False):
+        if contract.conId in self.not_publishing:
+            raise TimeoutError('trader_service did not answer the publish request')
         self.published.append(contract.conId)
 
 
@@ -354,6 +357,24 @@ class TestTheExitFeedOfAManagedHolding:
         rpc.rows[9] = [_nasdaq(9)]
         runtime._reconcile_sync()
         assert rpc.published == [9]
+
+    def test_a_feed_request_that_failed_is_made_again_next_time(self, reconciling, caplog):
+        """Resolved, but the publish request itself was not answered. The feed is
+        only "published" once the trader has taken the request: a holding whose
+        strategy is gone has no other way to get its bars back."""
+        runtime, rpc = reconciling
+        rpc.rows[7] = [_nasdaq(7)]
+        rpc.not_publishing.add(7)
+        runtime._managed_contexts = {('gone', 7): object()}
+        with caplog.at_level(logging.ERROR):
+            runtime._reconcile_sync()
+        assert rpc.published == [] and runtime._published_conids == set()
+        assert 'could not restore exit feed for gone conId 7' in caplog.text
+
+        rpc.not_publishing.clear()                       # the trader answers again
+        runtime._reconcile_sync()
+        runtime._reconcile_sync()
+        assert rpc.published == [7] and runtime._published_conids == {7}
 
     def test_one_holding_that_cannot_be_restored_does_not_stop_the_next(self, reconciling):
         runtime, rpc = reconciling
@@ -428,6 +449,7 @@ class HeldBarDelivery(RuleBasedStateMachine):
         self.ticks = {11: [], 22: []}
         self.completed = {}               # (conid, seconds) -> the latest completed bar, by the model
         self.reported = {}                # (owner, conid) -> bar instants reported in this process
+        self.picked_up = set()            # holdings the management loop has seen in this process
 
     # -- the model's own arithmetic -----------------------------------------
 
@@ -440,7 +462,12 @@ class HeldBarDelivery(RuleBasedStateMachine):
         return sorted({stamp.floor(width) for stamp in stamps if stamp.floor(width) < forming})
 
     def _served(self, owner, conid):
-        if (owner, conid) in getattr(self.runtime, '_managed_contexts', {}):
+        """Whether the holding must be told about its bars, by the MODEL's own
+        account and not the runtime's: the management loop has run with the
+        holding open (in this process), or the holding's strategy is deployed on
+        the instrument. Asking the runtime whom it serves would let a runtime
+        that serves nobody pass."""
+        if (owner, conid) in self.picked_up:
             return True
         return owner == 'alpha' and self.alpha is not None and conid in self.alpha.conids
 
@@ -515,6 +542,7 @@ class HeldBarDelivery(RuleBasedStateMachine):
 
     def the_management_loop_runs(self, data):
         self.runtime._refresh_management_contexts()
+        self.picked_up = set(self.executor.holdings)
 
     def _deployed(self):
         return self.alpha is not None and self.alpha in self.runtime.strategy_implementations

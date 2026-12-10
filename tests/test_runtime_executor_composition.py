@@ -33,7 +33,9 @@ import yaml
 from hypothesis import HealthCheck, given, settings, strategies as st
 from ib_async import Contract
 
+import trader.strategy.signal_handoff as handoff_module
 import trader.strategy.strategy_runtime as runtime_module
+import trader.trading.signal_codec as codec_module
 from review.test_review_strategy_contract import FakeResult, LifecycleSDK, _write_strategy
 from trader.objects import Action, BarSize
 from trader.strategy.auto_executor import AutoExecutor, SignalWork
@@ -124,6 +126,11 @@ def service(tmp_path, monkeypatch):
     yield build
     for runtime in built:
         runtime._history_pool.shutdown(wait=False)
+        # connect() opened the executor's intent journal (a SQLite file under
+        # tmp_path); a runtime whose connect() failed has no executor.
+        journal = getattr(getattr(getattr(runtime, 'auto_executor', None), 'intents', None), 'journal', None)
+        if journal is not None:
+            journal.close()
 
 
 def _wire_broker(runtime, monkeypatch):
@@ -666,6 +673,67 @@ def _calls(name):
     return found
 
 
+def _functions_of(module):
+    return {node.name: node for node in ast.parse(Path(module.__file__).read_text()).body
+            if isinstance(node, ast.FunctionDef)}
+
+
+def _carries_a_contract(function):
+    for decorator in function.decorator_list:
+        root = decorator.func if isinstance(decorator, ast.Call) else decorator
+        while isinstance(root, ast.Attribute):
+            root = root.value
+        if isinstance(root, ast.Name) and root.id == 'deal':
+            return True
+    return False
+
+
+def _runs(module, name):
+    """``name`` and every function of its own module its BODY calls, directly or
+    not. (A contract's own expressions, in the decorators, are not the body.)"""
+    functions, reached, waiting = _functions_of(module), set(), [name]
+    while waiting:
+        current = waiting.pop()
+        if current in reached:
+            continue
+        reached.add(current)
+        waiting += [node.func.id for statement in functions[current].body for node in ast.walk(statement)
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in functions]
+    return reached
+
+
+class TestTheLivePathRunsNoContract:
+    """Each scalar decision of the hand-off and of the pipe exists as a plain
+    function and as a ``deal``-contracted one that calls it. A live signal goes
+    through the plain ones only: a contract written for a number turns every
+    other failure of a conversion into an error of its own (pinned against the
+    original code in tests/test_handoff_conversion_failures.py), and a contract
+    that fired inside the hand-off would drop the signal - a SELL included."""
+
+    @pytest.mark.parametrize('module, live, runs_at_least', [
+        (handoff_module, 'build_signal_work',
+         {'_stated_number', '_stated_count', '_declared_conids', '_bar_interval_seconds'}),
+        (codec_module, 'signal_from_wire', {'_first_non_finite', '_is_finite_number'}),
+        (codec_module, 'signal_to_wire', set())])
+    def test_nothing_it_runs_carries_a_contract(self, module, live, runs_at_least):
+        functions = _functions_of(module)
+        contracted = {name for name, function in functions.items() if _carries_a_contract(function)}
+        runs = _runs(module, live)
+        assert runs_at_least <= runs, 'the walk above did follow the calls'
+        assert runs & contracted == set()
+
+    @pytest.mark.parametrize('module, expected', [
+        (handoff_module, {'bar_interval_seconds', 'stated_number', 'stated_count', 'declared_conids'}),
+        (codec_module, {'is_finite_number', 'first_non_finite'})])
+    def test_every_contract_is_on_a_function_that_only_calls_its_plain_twin(self, module, expected):
+        functions = _functions_of(module)
+        contracted = {name for name, function in functions.items() if _carries_a_contract(function)}
+        assert contracted == expected
+        for name in contracted:
+            assert _runs(module, name) - {name} == _runs(module, '_' + name), (
+                f'{name} computes something of its own beside calling _{name}')
+
+
 class TestThereIsOneHandOff:
     """The executor skips its authority check for work that carries an empty
     generation. That is safe only while every ``SignalWork`` is built in one
@@ -698,6 +766,16 @@ class TestThereIsOneHandOff:
         values.update(context)
         assert handed == build_signal_work(signal, StrategyContext(**values), state, 2222, BAR,
                                            name='mapped', bar_size=BarSize.Mins5)
+
+    def test_the_state_the_runtime_reads_for_the_mapping_is_a_plain_attribute(self):
+        """The mapping takes the strategy's state as a value, so the runtime reads
+        ``strategy.state`` BEFORE the mapping reads the signal; the inline code
+        read it after the signal's numbers. That is the same hand-off for as long
+        as the read itself cannot fail - which is what this pins: the state is an
+        instance attribute, set when a strategy is constructed, with no property
+        or descriptor of that name on the class to raise in its place."""
+        assert vars(Strategy())['state'] is StrategyState.NOT_INSTALLED
+        assert not any('state' in vars(klass) for klass in Strategy.__mro__)
 
     def test_a_bar_size_that_cannot_be_read_is_an_unknown_interval(self):
         """The runtime reads the strategy's bar size under a guard, as the inline
@@ -752,15 +830,17 @@ def _row(conid, symbol):
     return Contract(conId=conid, symbol=symbol, secType='STK', exchange='SMART', primaryExchange='ASX')
 
 
-def _started(runtime, tmp_path, monkeypatch, rows, conids):
+def _started(runtime, tmp_path, monkeypatch, rows, conids, universe=None):
     """Run the real startup of a connected service as far as its history backfill
     and stop it there, before any reconcile pass. Returns the strategy, the
     conIds it is routed and the conIds the trader service was asked to publish."""
     _wire_broker(runtime, monkeypatch)                    # no worker thread, and no SDK that could dial anything
     module = _write_strategy(tmp_path / 'strategies', 'watcher', _STRATEGY_SOURCE)
-    Path(runtime.strategy_config_file).write_text(yaml.safe_dump({'strategies': [dict(
-        name='watcher', module=str(module), class_name='Watcher', bar_size='1 min', conids=list(conids),
-        historical_days_prior=0)]}))
+    entry = dict(name='watcher', module=str(module), class_name='Watcher', bar_size='1 min', conids=list(conids),
+                 historical_days_prior=0)
+    if universe:
+        entry['universe'] = universe
+    Path(runtime.strategy_config_file).write_text(yaml.safe_dump({'strategies': [entry]}))
     published = []
     trader = SimpleNamespace(
         get_status=lambda: {'boot_id': 'boot'},
@@ -813,6 +893,27 @@ class TestWhatTheServiceSubscribesAtStartup:
         answers with more, the strategy is routed the instrument it asked for."""
         rows = {2222: [_row(2222, 'BHP'), _row(999, 'OTHER')]}
         _, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows, [2222])
+        assert routed == [2222] and published == [2222]
+
+    def test_the_members_of_a_declared_universe_are_routed_and_published_too(self, service, tmp_path, monkeypatch):
+        """A strategy that names a universe gets its members' bars from the first
+        tick on, not from the first reconcile pass thirty seconds later. Each
+        member is published once, and an instrument that is both listed and a
+        member is not published twice."""
+        runtime = service(trading_mode='paper')
+        members = {'miners': [_row(2222, 'BHP'), _row(3333, 'CSL'), _row(1111, 'WDS')]}
+        runtime.universe_accessor = SimpleNamespace(
+            get=lambda name: SimpleNamespace(security_definitions=list(members[name])))
+        rows = {1111: [_row(1111, 'WDS')]}
+        strategy, routed, published = _started(runtime, tmp_path, monkeypatch, rows, [1111], universe='miners')
+        assert routed == [1111, 2222, 3333] and published == [1111, 2222, 3333]
+        assert strategy.state != StrategyState.ERROR
+
+    def test_a_strategy_that_declares_only_a_universe_is_routed_its_members(self, service, tmp_path, monkeypatch):
+        runtime = service(trading_mode='paper')
+        runtime.universe_accessor = SimpleNamespace(
+            get=lambda name: SimpleNamespace(security_definitions={'miners': [_row(2222, 'BHP')]}[name]))
+        _, routed, published = _started(runtime, tmp_path, monkeypatch, {}, [], universe='miners')
         assert routed == [2222] and published == [2222]
 
     def test_an_instrument_nobody_can_resolve_is_not_routed_and_puts_the_strategy_in_error(
