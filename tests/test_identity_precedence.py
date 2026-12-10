@@ -406,6 +406,17 @@ class TestAnEmptyVariable:
     # Only the EMPTY string is "unset". A variable that holds nothing but whitespace is a
     # value, in both layers - the boundary one step past compose's `${VAR:-}` default.
 
+    def test_from_yaml_a_blank_variable_is_a_value_as_the_empty_one_is(self, stack):
+        """The typed config's own fields, filled by the loop in from_yaml: the blank
+        variable is taken, not skipped in favour of the YAML's value."""
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_PAPER_ACCOUNT=' ', IB_SERVER_ADDRESS='\t', UNIVERSE_LIBRARY=' ')
+        config = MMRConfig.from_yaml(path)
+        assert (config.ib.paper_account, config.ib.account) == (' ', ' ')
+        assert (config.ib.server_address, config.storage.universe_library) == ('\t', ' ')
+        assert config.ib.live_account == LIVE_ACCOUNT           # a key no variable names is still the YAML's
+        # (a blank TRADING_MODE, and a blank port, refuse: the last rows of EDGES, section 8)
+
     @pytest.mark.parametrize('variable, kind', [
         ('PAPER_TRADING', 'bool'), ('REQUIRE_PROPOSAL_APPROVAL', 'bool'),
         ('APPROVER_REQUIRED_ABOVE_USD', 'float'), ('PROPOSAL_TTL_HOURS', 'float'),
@@ -669,6 +680,13 @@ EDGES = [
     ('trading_mode: paper\n', {'IB_PAPER_ACCOUNT': ' DU_E '}, ('paper', ' DU_E ', PAPER_PORT, True)),
     ('trading_mode: live\n', {'IB_LIVE_ACCOUNT': '\tU_E'}, ('live', '\tU_E', LIVE_PORT, False)),
     ('trading_mode: paper\n', {'IB_PAPER_ACCOUNT': ' '}, ('paper', ' ', PAPER_PORT, True)),
+    # ... and so is every other blank variable a value: a blank TRADING_MODE is not a mode and
+    # a blank port is not a whole number. Both refuse; neither falls back to the file's.
+    ('trading_mode: paper\n', {'TRADING_MODE': ' '}, ValueError),
+    ('trading_mode: live\n', {'TRADING_MODE': '\t'}, ValueError),
+    ('trading_mode: paper\n', {'IB_SERVER_PORT': ' '}, ValueError),
+    ('trading_mode: paper\n', {'IB_PAPER_PORT': ' '}, ValueError),
+    ('trading_mode: paper\n', {'IB_LIVE_PORT': '\t'}, ValueError),               # the OTHER mode's port
 ]
 EDGE_MESSAGES = {
     8: "invalid literal for int() with base 10: 'abc'",
@@ -688,6 +706,11 @@ EDGE_MESSAGES = {
     27: "invalid literal for int() with base 10: 'abc'",
     28: "invalid literal for int() with base 10: ''",
     29: "invalid literal for int() with base 10: ''",
+    40: "trading_mode must be 'paper' or 'live', got ' ' — refusing to guess which account to trade",
+    41: "trading_mode must be 'paper' or 'live', got '\\t' — refusing to guess which account to trade",
+    42: "invalid literal for int() with base 10: ' '",
+    43: "invalid literal for int() with base 10: ' '",
+    44: "invalid literal for int() with base 10: '\\t'",
 }
 
 
