@@ -640,6 +640,45 @@ def test_an_exit_cancels_an_entry_that_is_still_working_and_sells_what_it_bought
 
 
 # ---------------------------------------------------------------------------
+# One entry at a time.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('first_entry', ['accepted and resting', 'placed, its reply lost'])
+def test_a_second_buy_beside_an_entry_that_has_not_ended_sends_nothing(harness, first_entry):
+    """The strategy signals BUY again on the next bar while its first entry is still at the
+    broker, unfilled. Nothing may go out: not a second order, and not the first one again -
+    the trader holds an order for that intent, and an approval repeated for it is a second
+    submission of an order whose outcome the executor does not know (review property M0; a
+    wrong implementation that lets the second BUY through was caught by nothing but the
+    lifecycle machine's default run, which is not a fixed set of runs)."""
+    broker = harness.broker
+    broker.fill_next = 0                        # accepted, resting unfilled
+    if first_entry == 'placed, its reply lost':
+        broker.faults['approve'] = 'lose_reply'
+    harness.buy(OWNER, ALPHA.conid, 140)
+    broker.fill_next = None
+    entry, = broker.placed(owner=OWNER, action='BUY')
+    assert entry['status'] == 'Submitted' and harness.holding(OWNER, ALPHA.conid) is None
+    first, = harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='OPEN', active=True)
+    assert first['payload']['order_ids'] == [entry['orderId']], 'premise: the entry is known by its order'
+
+    harness.clock.advance(61)
+    harness.buy(OWNER, ALPHA.conid, 140)        # the next bar says BUY again
+
+    assert broker.placed(owner=OWNER, action='BUY') == [entry], 'a second entry was sent beside the first'
+    assert broker.approve_calls == [(100, False)], 'the first entry was submitted a second time'
+    assert [row['intent_id'] for row in harness.intents(strategy=OWNER, conid=ALPHA.conid, kind='OPEN')] \
+        == [first['intent_id']]
+    assert broker.violations == []
+
+    broker.fill(entry['orderId'])               # the first entry fills: that is the holding, once
+    harness.manage()
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 140 and broker.position(ALPHA.conid) == 140
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    assert broker.remainder(stop) == 140 and broker.violations == []
+
+
+# ---------------------------------------------------------------------------
 # A time exit belongs to the entry it was set for.
 # ---------------------------------------------------------------------------
 
@@ -653,7 +692,7 @@ def test_a_timer_queued_for_an_earlier_entry_never_closes_the_entry_held_now(har
     first = _open_owned(harness, max_hold_bars=2)
     harness.clock.advance(60)
     assert harness.bar(OWNER, ALPHA.conid) is not None          # one bar of the first entry: 1 of 2
-    assert harness.holding(OWNER, ALPHA.conid) is not None
+    assert harness.holding(OWNER, ALPHA.conid) is not None, 'closed after one bar of the two it may be held'
     harness.clock.advance(60)
     harness.sell(OWNER, ALPHA.conid)
     assert _statuses(harness) == ['CLOSED']
@@ -676,7 +715,7 @@ def test_a_timer_queued_for_an_earlier_entry_never_closes_the_entry_held_now(har
     # The entry held now still has its own timer: two bars of ITS OWN close it, and only then.
     harness.clock.advance(60)
     harness.bar(OWNER, ALPHA.conid)
-    assert _statuses(harness) == ['CLOSED', 'OPEN']
+    assert _statuses(harness) == ['CLOSED', 'OPEN'], 'closed after one bar of the two it may be held'
     harness.clock.advance(60)
     harness.bar(OWNER, ALPHA.conid)
     assert _statuses(harness) == ['CLOSED', 'CLOSED'] and broker.position(ALPHA.conid) == 0
