@@ -55,6 +55,10 @@ BUG_30 = ('BUG-30: a failed close never restores the working exits it cancelled,
           'not_submitted flag the restore keys on is lost before the RPC layer reads it')
 BUG_55 = ('BUG-55: the displaced record is reset on every pass through the chokepoint, so the opening '
           'half of a fully submitted flip erases what its reduction cancelled')
+BUG_05_PUT_BACK = (BUG_05 + ' (after a refusal or a broker rejection this cell asks for the cancelled exits to '
+                   'be WORKING again, as `protect` leaves them today: a fix that only NAMES them in the reply - '
+                   'which S05 property 3 and S06 property 5 would accept - leaves it failing, and whether that '
+                   'is enough is then a decision to take, not an oversight)')
 BUG_05_RESTORE = ('BUG-05: (the same record; a consequence the register does not describe) putting a displaced '
                   'exit back is itself a placement, its coordination can cancel a working exit - here the stop it '
                   'has just restored - and nobody reads that record: the reply says both were re-placed, the stop '
@@ -143,6 +147,30 @@ async def test_a_part_filled_stop_is_restored_for_what_was_left_of_it(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('filled, left', [(99, 1.0), (99.5, 0.5)], ids=['one-share-left', 'half-a-share-left'])
+async def test_a_stop_with_a_share_or_less_left_is_restored_for_exactly_that(tmp_path, filled, left):
+    """The same at the small end: 99 of the stop's 100 have filled and ONE share is held. Put
+    back for its original 100 - nothing else is working, so nothing would clamp it - the stop
+    would sell 99 shares that are not there when it triggers. (With 40 filled and 60 left, a
+    restore that took "what was left" only when more than one share was left passed.)"""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _protect(stack)
+        broker.fill(stop_id, filled)
+        assert broker.held(audit()) == left
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', left, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and 're-placed' in result.error
+        assert _reducing(stack) == [('STP', 'SELL', left, 8.25)]
+        assert broker.working_reduction(audit()) <= broker.held(audit())
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('status', ['Inactive', 'Cancelled', 'ApiCancelled'])
 async def test_a_restored_stop_is_a_new_order_with_the_old_terms(tmp_path, status):
     """The rejection is TERMINAL, as ib_async 3 reports a 321 (the pre-existing test of this
@@ -218,6 +246,124 @@ async def test_a_restored_bracket_leg_leaves_its_parent_and_its_oca_group_behind
         (restored,) = broker.working(audit())
         assert (restored.order_type, restored.quantity, restored.aux_price) == ('STP', 100.0, 8.25)
         assert (restored.parent_id, restored.oca_group) == (0, '')
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# What is put back TRADES: the legs of a real bracket
+# ---------------------------------------------------------------------------
+#
+# Every exit displaced in the tests above was itself sent with transmit=True, so a restore
+# that left the flag alone passed all of them (and the whole suite: review of 2026-12-10,
+# seed 'restored_exit_keeps_its_old_transmit_flag'). One working exit is NOT sent that way:
+# the take-profit of a bracket is staged, and the stop - sent last - transmits the group.
+# The Order object the session holds for it says transmit=False for as long as the session
+# lasts. So these tests place a real bracket through the path `approve` takes, and let the
+# exchange fill its entry.
+
+# side of the position -> (the entry's side, the bracket, its take-profit and its stop as
+# _exits() shows them: type, side, quantity, stop price, limit price)
+_BRACKETS = {
+    'long': ('BUY', {'order_type': 'MARKET', 'exit_type': 'BRACKET',
+                     'take_profit_price': 12.5, 'stop_loss_price': 8.25},
+             ('LMT', 'SELL', 100.0, None, 12.5), ('STP', 'SELL', 100.0, 8.25, None)),
+    'short': ('SELL', {'order_type': 'MARKET', 'exit_type': 'BRACKET',
+                       'take_profit_price': 7.5, 'stop_loss_price': 11.75},
+              ('LMT', 'BUY', 100.0, None, 7.5), ('STP', 'BUY', 100.0, 11.75, None)),
+}
+# What the OTHER instrument holds meanwhile: a position the bracket's entry would close.
+# Read for the wrong instrument, the entry is taken for an exit and goes out with no legs.
+_ELSEWHERE = {'long': -50, 'short': 50}
+
+
+async def _a_filled_bracket(stack, side):
+    """An approved bracket for 100 whose entry has filled: the broker ids of its take-profit
+    and of its stop. Both legs are at the exchange and belong to the operator ('proposal')."""
+    entry_side, spec, _target, _stop = _BRACKETS[side]
+    placed = await stack.api.place_expressive_order(
+        audit(), entry_side, 100, dict(spec), algo_name='proposal', client_intent_id='bracket')
+    assert placed.is_success(), placed.error
+    entry, target, stop = stack.broker.sent[-3:]
+    stack.broker.fill(entry.order_id)
+    assert [s.order_id for s in stack.broker.working(audit())] == [target.order_id, stop.order_id]
+    # The premise: the session's order for the take-profit still says "staged". Without this
+    # the tests below would hold for any restore.
+    held_by_the_session = stack.broker.trades[target.order_id].order
+    assert held_by_the_session.transmit is False and held_by_the_session.parentId == entry.order_id
+    return target.order_id, stop.order_id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', list(_BRACKETS))
+async def test_a_take_profit_that_was_staged_when_first_sent_is_put_back_at_the_exchange(tmp_path, side):
+    """The stop of a filled bracket has been cancelled (in TWS, say), which leaves the
+    take-profit as the position's one working exit. A trailing stop replaces it, the broker
+    rejects the trailing stop, and the take-profit goes back - as an order that TRADES.
+
+    Put back with the flag it was first sent with, it is held at the gateway: nothing will
+    ever transmit it, it cannot fill, and the reply says 're-placed as [id]'."""
+    entry_side, _spec, target, _stop = _BRACKETS[side]
+    closing = 'SELL' if entry_side == 'BUY' else 'BUY'
+    stack = staged_stack(tmp_path, held=0, other_held=_ELSEWHERE[side], gate=True)
+    broker = stack.broker
+    try:
+        target_id, stop_id = await _a_filled_bracket(stack, side)
+        stack.trader.client.ib.cancelOrder(broker.trades[stop_id].order)
+        assert _exits(stack) == [target]
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+
+        result = await stack.api.place_standalone_order(audit(), closing, 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and 're-placed' in result.error
+        assert broker.status(target_id) == 'Cancelled'
+        assert broker.staged() == [], (
+            f'put back and held at the gateway, where it can never trade: '
+            f'{[(s.order_type, s.action, s.quantity, s.limit_price) for s in broker.staged()]}')
+        assert _exits(stack) == [target]
+        (restored,) = broker.working(audit())
+        assert restored.order_id != target_id and names_order(result.error, restored.order_id)
+        assert (restored.parent_id, restored.transmit, restored.owner) == (0, True, 'proposal')
+        assert broker.working(other()) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', list(_BRACKETS))
+async def test_both_legs_of_a_filled_bracket_are_put_back_at_the_exchange(tmp_path, side):
+    """100 shares were held before a bracket for 100 more filled. 200 are held, and the
+    bracket's take-profit and stop - 100 each - fit in the position together. A trailing
+    stop for all 200 cancels both and is rejected. Both legs are working again, each an
+    order of its own (no parent, transmitting) on its own terms, and the reply lists both.
+
+    The one of the two that was staged when it was first sent is the one a restore that
+    copied the old flag would leave at the gateway - with a reply that reads the same."""
+    entry_side, _spec, target, stop = _BRACKETS[side]
+    closing = 'SELL' if entry_side == 'BUY' else 'BUY'
+    stack = staged_stack(tmp_path, held=100 if side == 'long' else -100, other_held=_ELSEWHERE[side], gate=True)
+    broker = stack.broker
+    try:
+        target_id, stop_id = await _a_filled_bracket(stack, side)
+        assert abs(broker.held(audit())) == 200 and broker.cancels == []
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+        events_before = len(broker.timeline)
+
+        result = await stack.api.place_standalone_order(audit(), closing, 200, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and 're-placed' in result.error
+        assert sorted(broker.cancels) == sorted([target_id, stop_id])
+        assert _exits(stack) == sorted([target, stop], key=str)
+        restored = broker.working(audit())
+        assert not {s.order_id for s in restored} & {target_id, stop_id}
+        assert {(s.parent_id, s.transmit, s.owner) for s in restored} == {(0, True, 'proposal')}
+        assert all(names_order(result.error, s.order_id) for s in restored)
+        assert 'COULD NOT BE RESTORED' not in result.error
+        assert broker.working_reduction(audit()) == abs(broker.held(audit())) == 200
+        # at no instant of the replacement and the restore was an order held back at the gateway
+        held_back = [(event, order_id, sorted(staged)) for event, order_id, _at_exchange, staged
+                     in broker.timeline[events_before:] if staged]
+        assert held_back == [] and broker.staged() == []
     finally:
         stack.close()
 
@@ -504,7 +650,8 @@ def _lost_silently_cells():
             for book in BOOKS:
                 marks = ()
                 if path in ('approve', 'emergency'):
-                    marks = (pytest.mark.xfail(strict=True, reason=BUG_05),)
+                    # 'lost' asks only that what is gone is NAMED; the other two ask for it back
+                    marks = (pytest.mark.xfail(strict=True, reason=BUG_05 if failure == 'lost' else BUG_05_PUT_BACK),)
                 elif path == 'close' and failure == 'refused':
                     marks = (pytest.mark.xfail(strict=True, reason=BUG_30),)
                 yield pytest.param(path, failure, book, marks=marks, id=f'{path}-{failure}-{book}')
@@ -892,6 +1039,48 @@ async def test_putting_two_exits_back_on_a_smaller_position_reports_only_what_is
                        if broker.status(order_id) in TERMINAL]
         assert not_working == [], (
             f'reported as re-placed and not working: {not_working}; 70 shares are left with '
+            f'{_exits(stack)} and the reply says: {result.error!r}')
+    finally:
+        stack.close()
+
+
+@pytest.mark.xfail(strict=True, reason=BUG_05_RESTORE)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('side', list(_BRACKETS))
+async def test_the_legs_of_a_filled_bracket_reported_as_put_back_are_working(tmp_path, side):
+    """The everyday shape, and no partial fill is needed for it: a bracket for 100 on a flat
+    instrument has filled, and its take-profit and stop are the whole protection of the 100
+    shares. Coordination adds the two up - 200 shares of exits on 100 held - so the legs do
+    not "fit" beside each other by its own arithmetic. A trailing stop replaces them and the
+    broker rejects it.
+
+    Today the take-profit is put back, then the stop's re-placement cancels it to make room
+    for itself, and the reply says 're-placed as [5, 6]': order 5 is Cancelled, the position
+    has its stop and no take-profit, and the cancelled take-profit sits on the record for a
+    later request to find (BUG-05). Found 2026-12-10 while pinning what a restored
+    take-profit is sent as: test_both_legs_of_a_filled_bracket_are_put_back_at_the_exchange
+    needs a second lot of 100 shares in the position for the two legs to fit.
+
+    Stated so that it holds however this is fixed - the two legs of one bracket counted as
+    alternatives, or the loss reported: nothing is left held at the gateway, and the reply
+    does not call an order re-placed that is not working."""
+    entry_side, _spec, _target, _stop = _BRACKETS[side]
+    closing = 'SELL' if entry_side == 'BUY' else 'BUY'
+    stack = staged_stack(tmp_path, held=0, other_held=_ELSEWHERE[side], gate=True)
+    broker = stack.broker
+    try:
+        await _a_filled_bracket(stack, side)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
+
+        result = await stack.api.place_standalone_order(audit(), closing, 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and broker.staged() == []
+        said = re.search(r're-placed as \[([\d, ]+)\]', result.error)
+        re_placed = [int(order_id) for order_id in said.group(1).split(', ')] if said else []
+        not_working = [(broker.record(order_id).order_type, order_id) for order_id in re_placed
+                       if broker.status(order_id) in TERMINAL]
+        assert not_working == [], (
+            f'reported as re-placed and not working: {not_working}; the 100 shares are left with '
             f'{_exits(stack)} and the reply says: {result.error!r}')
     finally:
         stack.close()
