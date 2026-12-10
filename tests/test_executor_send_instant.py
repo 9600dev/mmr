@@ -23,6 +23,22 @@ the order was sent is inside the venue's regular session. The rows that pass
 show the rule as designed still holds and where the window ends. Every bar here
 is timezone-aware and the clock is the send instant itself; none of this
 depends on the naive-timestamp convention of the older executor fixtures.
+
+FOR WHOEVER FIXES BUG-20 - the fixtures come first. Once the send instant is
+judged, the six xfails below expire and 260 other tests of this package fail
+with them (measured 2026-12-11 with a send-instant check seeded into
+``_execute_open``: close_backoff 6, emergency_memory 31, emergency_sizing 49,
+env_switches 16, opening_admission 23, pending_proposal 54, submission_filing
+81), every one refused as "ASX regular session closed at 16:10; a market order
+sent at 20:39 Australia/Sydney". None of them is about the session. Like
+tests/test_auto_executor.py, whose convention they share (97 of its tests, by
+the register's count), they take ``make_work``'s naive bar - 10:39, read by the
+session rule as the venue's wall clock - and a clock showing the same digits in
+UTC, which is 20:39 in Sydney: four of those files set that clock themselves,
+the other three take it from the shared fixtures
+(``test_intent_support.build_executor``, ``test_execution_recovery.recovery``).
+A bar and a clock in ONE zone, as in this file, is what they need before the
+rule can land.
 """
 from types import SimpleNamespace
 

@@ -423,6 +423,7 @@ def test_how_a_refused_stop_is_filed(tmp_path, monkeypatch, error, not_submitted
 # ---------------------------------------------------------------------------
 
 import deal  # noqa: E402
+from hypothesis import strategies as st  # noqa: E402
 
 from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
 from trader.trading import submission_outcome as outcome_module  # noqa: E402
@@ -495,13 +496,148 @@ class TestTheWorkerHandsTheClassifierTheFactsAsTheyAre:
             assert AutoExecutor._deferral_text(text) == deferral_text(text)
 
 
-def _check_on_generated_inputs(function, count):
-    """deal's own Hypothesis run over inputs drawn from the annotations - without
-    Hypothesis' 200 ms deadline: on a loaded machine a slow example is not a finding."""
+def _run_on_generated_calls(function, calls, count, record, seed=20261211):
+    """deal's own Hypothesis run of a contracted function (``deal.cases``), over
+    whole calls drawn from ``calls`` - a strategy of argument dicts.
+    ``record(arguments, answer)`` is shown every call that was made.
+
+    NOT over inputs drawn from the annotations, which is what ``deal.cases``
+    does when left alone. ``kind: str`` is then arbitrary text and never one of
+    the three kinds, and a generated message all but never carries a marker:
+    300 of 300 filings left on the function's first line, and the run passed
+    with the trader's ``not_submitted`` statement ignored, the opening deferral
+    removed or an order seen at the broker filed REJECTED (review, 2026-12-11).
+    A run over generated inputs says something only about what it reaches - so
+    the caller counts that, and asserts it.
+
+    Seeded: the same calls every run, so what is asserted about them is not a
+    matter of luck. No deadline: on a loaded machine a slow example is not a
+    finding."""
+    import inspect
+    import operator
+
     import hypothesis
-    deal.cases(function, count=count, settings=hypothesis.settings(
-        database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
-        suppress_health_check=[hypothesis.HealthCheck.filter_too_much]))()
+    one_call = st.shared(calls, key=f'one call of {function.__name__}')
+
+    @deal.cases(function, count=count, seed=seed,
+                kwargs={name: one_call.map(operator.itemgetter(name))
+                        for name in inspect.signature(function).parameters},
+                settings=hypothesis.settings(
+                    database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
+                    suppress_health_check=[hypothesis.HealthCheck.filter_too_much, hypothesis.HealthCheck.too_slow]))
+    def run(case):
+        record(dict(case.kwargs), case())
+
+    run()
+
+
+_KINDS = ('OPEN', 'CLOSE', 'PROTECTIVE')
+_FACTS_OF_A_FAILURE = ('approve_started', 'raised', 'not_submitted', 'order_ids_recovered', 'deferred', 'ambiguous',
+                       'refused')
+
+
+def _mostly(value):
+    return st.sampled_from([value, value, value, not value])
+
+
+# A failed submission, mostly a plain failed reply (the trader was asked, it
+# answered, no order was found) - where the trader's statement and the wording
+# decide - and now and then a kind of order nobody has heard of.
+_A_KIND = st.sampled_from(_KINDS * 5 + ('SOMETHING_ELSE',))
+_FILINGS = st.fixed_dictionaries(dict(
+    kind=_A_KIND, approve_started=_mostly(True), raised=_mostly(False), not_submitted=_mostly(False),
+    order_ids_recovered=_mostly(False), deferred=st.booleans(), ambiguous=st.booleans(), refused=st.booleans()))
+# The reply as text: built from the markers and from words of both vocabularies.
+_REPLY_PIECES = ['DEFERRED: SELL 140 not placed', 'REJECTED: intent a: DEFERRED: BUY not placed', 'UNKNOWN: reply lost',
+                 'order rejected', 'Refused', 'refused by the risk gate', 'risk gate: blocked', 'timeout',
+                 'request timed out', 'connection lost', 'post-trade leverage exceeds limit', 'No valid quantity', '']
+_REPLIES = st.fixed_dictionaries(dict(
+    kind=_A_KIND, approve_started=_mostly(True), raised=_mostly(False),
+    error_text=st.lists(st.sampled_from(_REPLY_PIECES), min_size=1, max_size=3).map('; '.join),
+    not_submitted=_mostly(False), order_ids_recovered=_mostly(False)))
+# Messages built from the markers themselves (random text almost never holds one).
+_MARKED = st.lists(st.sampled_from(['DEFERRED:', 'UNKNOWN:', ' x ', 'REJECTED: intent a: ', 'deferred:', 'unknown:',
+                                    'DEFERRED', 'UNKNOWN', ':']), max_size=8).map(''.join)
+_MESSAGES = st.fixed_dictionaries(dict(message=st.one_of(_MARKED, _MARKED, st.text(max_size=20), st.none())))
+
+
+def _decided_by(function, arguments, answer, facts):
+    """The facts of ``facts`` that DECIDED this call: negate that one fact and
+    the (bare) function answers something else. Those are the calls on which a
+    function that ignores the fact is wrong."""
+    bare = deal.introspection.unwrap(function)
+    return [fact for fact in facts if bare(**dict(arguments, **{fact: not arguments[fact]})) != answer]
+
+
+def _what_the_generated_filings_reach(seed=20261211, count=2000):
+    """``submission_outcome`` on generated calls: how often each answer was
+    given, and - under (kind, fact) - how often that fact decided the filing of
+    that kind of order."""
+    import collections
+
+    reached = collections.Counter()
+
+    def record(arguments, answer):
+        reached[answer] += 1
+        for fact in _decided_by(submission_outcome, arguments, answer, _FACTS_OF_A_FAILURE):
+            reached[arguments['kind'], fact] += 1
+
+    _run_on_generated_calls(submission_outcome, _FILINGS, count, record, seed)
+    return reached
+
+
+def _what_the_generated_replies_reach(seed=20261211, count=1500):
+    """``classify_submission`` on generated calls: the answers, how often each
+    fact decided the filing of each kind of order - 'error_text' when the same
+    failure with no text at all is filed differently - and the three shapes its
+    own contract speaks about."""
+    import collections
+
+    reached = collections.Counter()
+    bare = deal.introspection.unwrap(classify_submission)
+    facts = ('approve_started', 'raised', 'not_submitted', 'order_ids_recovered')
+
+    def record(arguments, answer):
+        kind = arguments['kind']
+        reached[answer] += 1
+        for fact in _decided_by(classify_submission, arguments, answer, facts):
+            reached[kind, fact] += 1
+        if bare(**dict(arguments, error_text='')) != answer:
+            reached[kind, 'error_text'] += 1
+        if kind not in _KINDS:
+            return
+        if arguments['order_ids_recovered'] and bare(**dict(arguments, order_ids_recovered=False)) == 'REJECTED':
+            reached['a refusal, were it not for the order seen at the broker'] += 1
+        if arguments['raised'] and arguments['approve_started'] and answer == 'UNKNOWN':
+            reached['an exception once approval began'] += 1
+        if 'DEFERRED:' in arguments['error_text'] and answer != 'DEFERRED':
+            reached['a DEFERRED: marker that is not a deferred close'] += 1
+
+    _run_on_generated_calls(classify_submission, _REPLIES, count, record, seed)
+    return reached
+
+
+def _what_the_generated_messages_reach(seed=20261211, count=1200):
+    """``deferral_text`` on generated messages: verdicts read and not read, and
+    the shapes that make the reading hard."""
+    import collections
+
+    reached = collections.Counter()
+
+    def record(arguments, answer):
+        message = arguments['message'] or ''
+        reached['a deferral' if answer is not None else 'no deferral'] += 1
+        if answer is None and 'DEFERRED:' in message:
+            reached['UNKNOWN: before the marker: a lost reply'] += 1
+        if answer is not None and message.count('DEFERRED:') > 1:
+            reached['two markers'] += 1
+        if answer is not None and 'UNKNOWN:' in answer:
+            reached['UNKNOWN: after the marker'] += 1
+        if answer is not None and not message.startswith('DEFERRED:'):
+            reached['a marker behind other text'] += 1
+
+    _run_on_generated_calls(deferral_text, _MESSAGES, count, record, seed)
+    return reached
 
 
 def _objections(function, arguments, result):
@@ -616,9 +752,42 @@ class TestTheContractOnTheFiling:
         assert stopped.value.message == 'an order seen at the broker is never filed as refused'
 
     def test_the_contracts_hold_on_generated_inputs(self):
-        _check_on_generated_inputs(submission_outcome, 300)
-        _check_on_generated_inputs(classify_submission, 300)
-        _check_on_generated_inputs(deferral_text, 300)
+        """deal's own Hypothesis integration, over calls that REACH: the
+        contracts object to none of the real answers - and those answers are
+        all three filings, decided by every fact that can decide them. (Drawn
+        from the annotations the kind was never one of the three, and one
+        message in 300 carried a marker: nothing past the first line of the
+        filing was reached.)"""
+        import itertools
+
+        # The filing, from its eight facts.
+        reached = _what_the_generated_filings_reach()
+        assert min(reached[answer] for answer in ('REJECTED', 'UNKNOWN', 'DEFERRED')) >= 30, reached
+        # Which fact can decide which kind's filing is counted from the function
+        # itself, over all of its combinations - not from the generated calls.
+        can_decide = set()
+        for values in itertools.product(_KINDS, *([(False, True)] * 7)):
+            case = dict(zip(('kind',) + _FACTS_OF_A_FAILURE, values))
+            can_decide |= {(case['kind'], fact) for fact in _decided_by(
+                submission_outcome, case, submission_outcome(**case), _FACTS_OF_A_FAILURE)}
+        assert len(can_decide) == 20 and ('PROTECTIVE', 'deferred') not in can_decide   # a stop is never deferred
+        assert {pair: reached[pair] for pair in can_decide if reached[pair] < 5} == {}, reached
+
+        # The reading of a reply: text built from the markers and from both
+        # vocabularies, so that the wording decides.
+        reached = _what_the_generated_replies_reach()
+        assert min(reached[answer] for answer in ('REJECTED', 'UNKNOWN', 'DEFERRED')) >= 20, reached
+        decides = [(kind, fact) for kind in _KINDS for fact in (
+            'approve_started', 'raised', 'not_submitted', 'order_ids_recovered', 'error_text')]
+        shapes = ['a refusal, were it not for the order seen at the broker', 'an exception once approval began',
+                  'a DEFERRED: marker that is not a deferred close']
+        assert {what: reached[what] for what in decides + shapes if reached[what] < 10} == {}, reached
+
+        # The deferral reader, over messages built from the markers.
+        reached = _what_the_generated_messages_reach()
+        shapes = ['a deferral', 'no deferral', 'UNKNOWN: before the marker: a lost reply', 'two markers',
+                  'UNKNOWN: after the marker', 'a marker behind other text']
+        assert {shape: reached[shape] for shape in shapes if reached[shape] < 15} == {}, reached
 
 
 def test_TODAY_a_stops_vocabulary_is_narrower_than_an_opens_or_a_closes():

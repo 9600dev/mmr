@@ -281,6 +281,75 @@ def test_no_proposal_at_all_is_proof_by_itself(tmp_path, monkeypatch):
     assert 'no proposal was ever created' in intent['payload']['never_submitted_proof']
 
 
+def _opening_that_died_before_its_first_write(tmp_path, monkeypatch):
+    """A BUY whose process died between creating the intent and the SUBMITTING
+    write that follows it - the FIRST window of the crash sequence, before
+    ``propose`` is even called. The intent is CREATED and has no
+    ``submitted_at``: its creation time is the only timestamp it carries."""
+    sdk = SnapshotSDK()
+    executor, path = build_executor(tmp_path, sdk, monkeypatch, protective_pct='0')
+    update = executor.intents.update
+
+    def dies_on_the_first_write(intent, **changes):
+        if changes.get('status') == 'SUBMITTING':
+            raise _ProcessDies()
+        return update(intent, **changes)
+
+    monkeypatch.setattr(executor.intents, 'update', dies_on_the_first_write)
+    with pytest.raises(_ProcessDies):
+        executor._process_signal(make_work(quantity=140))
+    monkeypatch.setattr(executor.intents, 'update', update)
+    stuck, = executor.intents.all(kind='OPEN')
+    assert stuck['status'] == 'CREATED' and 'submitted_at' not in stuck['payload']
+    assert stuck['payload'].get('proposal_id') is None and sdk.propose_calls == []
+    return executor, sdk, path, stuck
+
+
+def test_an_opening_that_died_before_its_first_submission_write_is_retired_by_a_later_process(
+        tmp_path, monkeypatch):
+    """The ladder's first rung, in the window every other scenario here misses:
+    they all die inside ``propose`` or ``approve``, after the SUBMITTING write,
+    so the intent's creation time and its submission time sit milliseconds
+    apart and either would tell a later process the intent is not its own.
+    This intent was never submitted. Told apart by ``submitted_at`` it has no
+    age at all: it is never judged again, and it reserves the instrument - no
+    open, and every exit waiting for its size - until an operator resolves it
+    by hand. (With the guard handed ``submitted_at`` in place of the creation
+    time every test passed, here and in the 189 older files that reach the
+    executor: review, 2026-12-11.)"""
+    _executor, sdk, path, stuck = _opening_that_died_before_its_first_write(tmp_path, monkeypatch)
+
+    restarted = _later_process(path, sdk, stuck)
+    restarted.manage_positions()
+
+    intent = restarted.intents.get(stuck['intent_id'])
+    assert intent['status'] == RESOLVED and intent['payload']['never_submitted'] is True
+    assert 'no proposal was ever created' in intent['payload']['never_submitted_proof']
+    assert restarted.intents.all(strategy=OWNER, conid=CONID, active=True) == []
+    assert sdk.propose_calls == [] and sdk.approve_calls == [] and sdk.broker == {}, 'the ladder sends nothing'
+
+    # ...and the instrument is open for business again.
+    monkeypatch.setattr(AutoExecutor, '_now_utc',
+                        lambda self: (TS.tz_localize('UTC') + pd.Timedelta(seconds=70)).to_pydatetime())
+    restarted._process_signal(make_work(quantity=140, bar_ts=TS + pd.Timedelta(minutes=1)))
+    assert restarted.state.open_position(OWNER, CONID)['quantity'] == 140 and sdk.broker[CONID] == 140
+
+
+def test_the_process_that_created_such_an_opening_does_not_judge_it(tmp_path, monkeypatch):
+    """The control: within the process that created it the same intent may be
+    about to be submitted on another thread. It keeps its reservation."""
+    executor, sdk, _path, stuck = _opening_that_died_before_its_first_write(tmp_path, monkeypatch)
+    executor._started_at = stuck['payload']['intent_created_at'] - 5.0     # this process began before it created it
+
+    executor.manage_positions()
+
+    intent = executor.intents.get(stuck['intent_id'])
+    assert intent['status'] == 'CREATED' and 'never_submitted' not in intent['payload']
+    assert [row['intent_id'] for row in executor.intents.all(strategy=OWNER, conid=CONID, active=True)] == \
+        [stuck['intent_id']]
+    assert sdk.propose_calls == [] and sdk.broker == {}
+
+
 @pytest.mark.parametrize('recorded', [True, False], ids=['id-recorded', 'found-by-lookup'])
 @pytest.mark.parametrize('trader', ['retry-safe', 'no'])
 def test_order_ids_the_proposal_recorded_outrank_the_traders_affirmation(tmp_path, monkeypatch, recorded, trader):
@@ -448,6 +517,7 @@ def test_an_opening_whose_proposal_was_approved_under_the_ladder_stays_reserved(
 # ---------------------------------------------------------------------------
 
 import deal  # noqa: E402
+from hypothesis import strategies as st  # noqa: E402
 
 from trader.strategy import auto_executor as auto_executor_module  # noqa: E402
 from trader.trading.submission_outcome import (  # noqa: E402
@@ -525,14 +595,132 @@ class TestTheExecutorHandsTheLadderTheFactsAsReadSoFar:
         restarted.manage_positions()
         assert asked == []
 
+    def test_the_guard_is_asked_about_the_intents_creation_not_its_submission(self, tmp_path, monkeypatch, asked):
+        """The guard in front of the ladder is handed this process's start and
+        the intent's CREATION time. The two timestamps of a submitted intent
+        are written milliseconds apart, so no process start used elsewhere in
+        this file could tell them apart; here the journal says the submission
+        came half a minute after the creation, and the later process started
+        between the two. The intent was created before this process existed:
+        it is judged, whatever its submission time says."""
+        guarded = []
 
-def _check_on_generated_inputs(function, count):
-    """deal's own Hypothesis run over inputs drawn from the annotations - without
-    Hypothesis' 200 ms deadline: on a loaded machine a slow example is not a finding."""
+        def guard(started_at, created_at):
+            guarded.append((started_at, created_at))
+            return predates_process(started_at, created_at)
+
+        monkeypatch.setattr(auto_executor_module, 'predates_process', guard)
+        executor, sdk, store, path, stuck = _stuck_opening(tmp_path, monkeypatch, died_in='propose')
+        created = stuck['payload']['intent_created_at']
+        executor.intents.update(stuck, submitted_at=created + 30.0)
+        restarted = AutoExecutor(path, paper_trading=True, cooldown_seconds=0, sdk_factory=lambda: sdk)
+        restarted._started_at = created + 10.0
+
+        restarted.manage_positions()
+
+        assert set(guarded) == {(created + 10.0, created)}
+        assert asked == [(False, (), 'never_proposed')], 'and so it reached the ladder'
+        assert restarted.intents.get(stuck['intent_id'])['status'] == RESOLVED
+
+
+def _run_on_generated_calls(function, calls, count, record, seed=20261211):
+    """deal's own Hypothesis run of a contracted function (``deal.cases``), over
+    whole calls drawn from ``calls`` - a strategy of argument dicts.
+    ``record(arguments, answer)`` is shown every call that was made.
+
+    NOT over inputs drawn from the annotations, which is what ``deal.cases``
+    does when left alone: it then generates only the arguments that have no
+    default. For the ladder those are two of six, the statuses are arbitrary
+    text - which reads as "reached approval" - and the trader is never asked:
+    298 of 300 verdicts were ``ask_trader``, and the run passed with an absent
+    affirmation read as one, or the order rows ignored (review, 2026-12-11). A
+    run over generated inputs says something only about what it reaches - so
+    the caller counts that, and asserts it.
+
+    Seeded: the same calls every run, so what is asserted about them is not a
+    matter of luck. No deadline: on a loaded machine a slow example is not a
+    finding."""
+    import inspect
+    import operator
+
     import hypothesis
-    deal.cases(function, count=count, settings=hypothesis.settings(
-        database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
-        suppress_health_check=[hypothesis.HealthCheck.filter_too_much]))()
+    one_call = st.shared(calls, key=f'one call of {function.__name__}')
+
+    @deal.cases(function, count=count, seed=seed,
+                kwargs={name: one_call.map(operator.itemgetter(name))
+                        for name in inspect.signature(function).parameters},
+                settings=hypothesis.settings(
+                    database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
+                    suppress_health_check=[hypothesis.HealthCheck.filter_too_much, hypothesis.HealthCheck.too_slow]))
+    def run(case):
+        record(dict(case.kwargs), case())
+
+    run()
+
+
+_PROPOSAL_STATUSES = ('PENDING', 'REJECTED', 'EXPIRED', 'APPROVED', 'EXECUTED', 'FAILED', 'A_STATUS_NOBODY_KNOWS')
+
+
+def _mostly(value):
+    return st.sampled_from([value, value, value, not value])
+
+
+# What the ladder may be asked: all six facts, the statuses from the seven -
+# and mostly past its first rungs (no order ids on the proposal, the trader
+# asked), where the affirmation and the order rows decide.
+_QUESTIONS = st.fixed_dictionaries(dict(
+    proposal_recorded=st.booleans(),
+    proposal_statuses=st.lists(st.sampled_from(_PROPOSAL_STATUSES), max_size=3).map(tuple),
+    order_ids_recorded=_mostly(False), trader_asked=_mostly(True),
+    retry_safe=st.sampled_from([None, False, True]), order_observed=st.booleans()))
+# Any other value of each fact (the statuses: nothing found, never approved, approved).
+_ANOTHER = dict(
+    proposal_recorded=lambda value: [not value], order_ids_recorded=lambda value: [not value],
+    trader_asked=lambda value: [not value], order_observed=lambda value: [not value],
+    retry_safe=lambda value: [other for other in (None, False, True) if other is not value],
+    proposal_statuses=lambda value: [(), ('PENDING',), ('APPROVED',)])
+_STATUS_TEXTS = st.fixed_dictionaries(dict(status=st.one_of(
+    st.sampled_from(_PROPOSAL_STATUSES), st.sampled_from(('pending', '', ' APPROVED')), st.text(max_size=8))))
+
+
+def _what_the_generated_questions_reach(seed=20261211, count=1800):
+    """``never_submitted_verdict`` on generated calls: how often each verdict
+    was given, how often each fact DECIDED it (give that one fact another value
+    and the bare ladder answers something else), and the two shapes in which a
+    careless ladder retires an opening that may be at the broker."""
+    import collections
+
+    reached = collections.Counter()
+    bare = deal.introspection.unwrap(never_submitted_verdict)
+
+    def record(arguments, answer):
+        reached[answer] += 1
+        for fact, others in _ANOTHER.items():
+            if any(bare(**dict(arguments, **{fact: other})) != answer for other in others(arguments[fact])):
+                reached[f'decided by {fact}'] += 1
+        if answer == 'unproven' and not arguments['order_observed'] and arguments['retry_safe'] is None:
+            reached['no affirmation in the snapshot, and no order shown'] += 1
+        if answer == 'unproven' and arguments['order_observed'] and arguments['retry_safe'] is True:
+            reached['an affirmation contradicted by an order'] += 1
+
+    _run_on_generated_calls(never_submitted_verdict, _QUESTIONS, count, record, seed)
+    return reached
+
+
+def _what_the_generated_statuses_reach(seed=20261211, count=100):
+    """``approval_reached`` on generated statuses: both answers, and which of
+    the seven statuses were asked about."""
+    import collections
+
+    reached = collections.Counter()
+
+    def record(arguments, answer):
+        reached[answer] += 1
+        if arguments['status'] in _PROPOSAL_STATUSES:
+            reached[arguments['status']] += 1
+
+    _run_on_generated_calls(approval_reached, _STATUS_TEXTS, count, record, seed)
+    return reached
 
 
 def _objections(function, arguments, result):
@@ -655,8 +843,22 @@ class TestTheContractOnTheLadder:
         assert never_submitted_verdict(True, ()) == 'proposal_missing'
 
     def test_the_contracts_hold_on_generated_inputs(self):
-        _check_on_generated_inputs(never_submitted_verdict, 300)
-        _check_on_generated_inputs(approval_reached, 100)
+        """deal's own Hypothesis integration, over calls that REACH: the
+        contracts object to none of the real answers - and those answers are
+        all seven verdicts, decided by every one of the six facts. (Drawn from
+        the annotations only two of the six facts were generated: 298 of 300
+        verdicts were ``ask_trader`` and never one that retires an opening.)"""
+        from trader.trading.submission_outcome import VERDICTS
+
+        reached = _what_the_generated_questions_reach()
+        assert {verdict: reached[verdict] for verdict in VERDICTS if reached[verdict] < 10} == {}, reached
+        decided = [f'decided by {fact}' for fact in _ANOTHER]
+        shapes = ['no affirmation in the snapshot, and no order shown', 'an affirmation contradicted by an order']
+        assert {what: reached[what] for what in decided + shapes if reached[what] < 10} == {}, reached
+
+        reached = _what_the_generated_statuses_reach()
+        assert reached[True] >= 4 and reached[False] >= 3, reached
+        assert all(reached[status] >= 1 for status in _PROPOSAL_STATUSES), reached
 
 
 def test_TODAY_a_nan_creation_time_reads_as_an_earlier_process():

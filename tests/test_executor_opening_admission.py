@@ -357,6 +357,33 @@ def test_the_executors_cooldown_reaches_the_decision(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
+# The lots already held
+# ---------------------------------------------------------------------------
+
+def test_the_lots_the_executor_holds_reach_the_decision(tmp_path, monkeypatch):
+    """A strategy that declares ONE add. The opening and the add go out; the
+    third BUY is refused by name before any proposal exists, and the stack
+    stays at two lots. The lot count is the executor's own record of the
+    holding: a worker that told the decision "no lots held" would add a lot
+    for every signal, without bound - and passed every test of this package
+    (it was caught by one test of the older suite)."""
+    executor, sdk = _executor(tmp_path, monkeypatch)
+    for minute in range(2):
+        executor._process_signal(make_work(quantity=10, pyramid_max_adds=1, bar_ts=TS + pd.Timedelta(minutes=minute)))
+    position = executor.state.open_position(OWNER, CONID)
+    assert (position['quantity'], position['lots']) == (20, 2) and sdk.broker[CONID] == 20
+    assert [decision[1:] for decision in _decisions(executor)] == [
+        ('open', 'proposal #100; awaiting fills'), ('open', 'proposal #101; awaiting fills')]
+
+    executor._process_signal(make_work(quantity=10, pyramid_max_adds=1, bar_ts=TS + pd.Timedelta(minutes=2)))
+
+    assert len(sdk.propose_calls) == 2 and sdk.approve_calls == [100, 101], 'nothing was proposed for the third'
+    position = executor.state.open_position(OWNER, CONID)
+    assert (position['quantity'], position['lots']) == (20, 2) and sdk.broker[CONID] == 20
+    assert _decisions(executor)[-1] == ('BUY', 'skip', 'pyramid stack full (2 lots, max_adds=1)')
+
+
+# ---------------------------------------------------------------------------
 # The decision is exactly its gates (the mutation oracle for decide_signal)
 # ---------------------------------------------------------------------------
 
@@ -529,6 +556,15 @@ DIRECTIVES = [
     (dict(action=Action.SELL, held_qty=140.0), ('close', 'SELL while holding', 140.0)),
     (dict(action=Action.SELL, held_qty=0.5, auto_execute=False, cooldown_active=True, bar_age_seconds=None,
           paper_trading=False), ('close', 'SELL while holding', 0.5)),
+    # The two absolute refusals stop the SELL of a holding as they stop a BUY: a bar is executed once, and
+    # the kill switch stops what the executor decides. (No row here said so: with the per-bar dedup applied
+    # to a BUY only, a second SELL for the same bar closed again and every test of this package passed.)
+    (dict(action=Action.SELL, held_qty=140.0, already_executed_bar=True),
+     ('skip', 'already executed for bar 2026-07-06 10:39:00', None)),
+    (dict(action=Action.SELL, held_qty=140.0, kill_switch=True),
+     ('skip', 'kill switch (MMR_AUTO_EXECUTE_DISABLED) is set', None)),
+    (dict(action=Action.SELL, held_qty=140.0, kill_switch=True, auto_execute=False),
+     ('skip', 'kill switch (MMR_AUTO_EXECUTE_DISABLED) is set', None)),
     (dict(action=Action.NEUTRAL), ('skip', 'unsupported action NEUTRAL', None)),
     (dict(action='BUY'), ('skip', 'unsupported action BUY', None)),      # the enum member, not its name
     (dict(action=None), ('skip', 'unsupported action None', None)),
@@ -603,13 +639,139 @@ _CORE_ARGS = dict(action='BUY', auto_execute=True, state_running=True, paper_onl
                   live_armed=False, held_lots=0, bar_label='2026-07-06 10:39:00', action_label='BUY')
 
 
-def _check_on_generated_inputs(function, count):
-    """deal's own Hypothesis run over inputs drawn from the annotations - without
-    Hypothesis' 200 ms deadline: on a loaded machine a slow example is not a finding."""
+def _run_on_generated_calls(function, calls, count, record, seed=20261211):
+    """deal's own Hypothesis run of a contracted function (``deal.cases``), over
+    whole calls drawn from ``calls`` - a strategy of argument dicts, so that the
+    arguments of one call belong together. ``record(arguments, answer)`` is
+    shown every call that was made.
+
+    NOT over inputs drawn from the annotations, which is what ``deal.cases``
+    does when left alone. ``action: str`` is then arbitrary text, never 'BUY'
+    or 'SELL': 300 of 300 generated calls were skipped - not one open, not one
+    close - and the run passed with the cooldown, the RUNNING gate or the lot
+    bound deleted from the body (review, 2026-12-11). A run over generated
+    inputs says something only about what it reaches - so the caller counts
+    that, and asserts it.
+
+    Seeded: the same calls every run, so what is asserted about them is not a
+    matter of luck. No deadline: on a loaded machine a slow example is not a
+    finding."""
+    import inspect
+    import operator
+
     import hypothesis
-    deal.cases(function, count=count, settings=hypothesis.settings(
-        database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
-        suppress_health_check=[hypothesis.HealthCheck.filter_too_much]))()
+    one_call = st.shared(calls, key=f'one call of {function.__name__}')
+
+    @deal.cases(function, count=count, seed=seed,
+                kwargs={name: one_call.map(operator.itemgetter(name))
+                        for name in inspect.signature(function).parameters},
+                settings=hypothesis.settings(
+                    database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
+                    suppress_health_check=[hypothesis.HealthCheck.filter_too_much, hypothesis.HealthCheck.too_slow]))
+    def run(case):
+        record(dict(case.kwargs), case())
+
+    run()
+
+
+# What a call of the decision looks like when it is about to answer something:
+# a BUY while flat (on paper, and on a live armed service), an add inside the
+# lot bound, the SELL of a holding.
+_SITUATIONS = [
+    dict(),
+    dict(paper_trading=False, live_armed=True),
+    dict(held_qty=100.0, pyramid_max_adds=2, held_lots=1),
+    dict(action='SELL', action_label='SELL', held_qty=140.0),
+]
+# ...with ONE gate taken away,
+_ONE_GATE_DOWN = [
+    dict(kill_switch=st.just(True)),
+    dict(auto_execute=st.just(False)),
+    dict(state_running=st.just(False)),
+    dict(paper_only=st.just(True), paper_trading=st.just(False), live_armed=st.just(True)),
+    dict(paper_only=st.just(True), paper_trading=st.just(False), live_armed=st.just(True)),    # (twice: three
+    dict(paper_trading=st.just(False), live_armed=st.just(False)),                             # arguments at once)
+    dict(already_executed_bar=st.just(True)),
+    dict(cooldown_active=st.just(True)),
+    dict(bar_age_seconds=st.sampled_from([None, float('nan'), float('inf'), float('-inf')])),
+    dict(bar_age_seconds=st.floats(min_value=180.001, max_value=1e12)),
+    # No interval, or no multiple, to measure the age against - also for a bar that is
+    # not behind the clock at all, which a threshold of zero would let through.
+    dict(bar_size_seconds=st.sampled_from([0.0, -60.0, float('nan'), float('inf')]),
+         bar_age_seconds=st.sampled_from([10.0, 0.0, -5.0])),
+    dict(stale_bar_multiple=st.sampled_from([0.0, -3.0, float('nan'), float('inf')]),
+         bar_age_seconds=st.sampled_from([10.0, 0.0, -5.0])),
+    dict(bar_size_seconds=st.just(1e200), stale_bar_multiple=st.just(1e200)),      # the threshold overflows
+    dict(held_qty=st.floats(min_value=0.0, max_value=1.0, exclude_min=True), pyramid_max_adds=st.integers(-2, 0)),
+    dict(held_qty=st.floats(min_value=1.0, max_value=1e6, exclude_min=True), pyramid_max_adds=st.integers(-2, 0)),
+    dict(held_qty=st.floats(min_value=0.0, max_value=1e6, exclude_min=True), pyramid_max_adds=st.integers(1, 3),
+         held_lots=st.integers(4, 12)),
+]
+# ...and now and then an argument that is anything at all.
+_ANY_ARGUMENT = dict(
+    action=st.sampled_from(['BUY', 'SELL', '', 'HOLD']),
+    auto_execute=st.booleans(), state_running=st.booleans(), paper_only=st.booleans(),
+    paper_trading=st.booleans(), live_armed=st.booleans(), kill_switch=st.booleans(),
+    already_executed_bar=st.booleans(), cooldown_active=st.booleans(),
+    held_qty=_ANY_FLOAT, held_lots=st.integers(-2, 12), pyramid_max_adds=st.integers(-2, 6),
+    signal_quantity=_ANY_FLOAT, bar_size_seconds=_ANY_FLOAT, stale_bar_multiple=_ANY_FLOAT,
+    bar_age_seconds=st.one_of(st.none(), _ANY_FLOAT), bar_label=st.text(max_size=5), action_label=st.text(max_size=5),
+)
+# A decision that ignores a gate is the real one asked a doctored question
+# (as in tests/invariants/test_open_implies_every_gate.py, over the core's own
+# arguments): the gate's input replaced by one that always satisfies it.
+_A_DECISION_THAT_IGNORES = {
+    'the kill switch': dict(kill_switch=False),
+    'auto_execute': dict(auto_execute=True),
+    'RUNNING': dict(state_running=True),
+    'paper_only on a live service': dict(paper_only=False),
+    'the live arm': dict(live_armed=True),
+    'the per-bar dedup': dict(already_executed_bar=False),
+    'the cooldown': dict(cooldown_active=False),
+    'the age of the bar': dict(bar_age_seconds=0.0),
+    'the interval and the multiple': dict(bar_size_seconds=60.0, stale_bar_multiple=3.0, bar_age_seconds=0.0),
+    'the lot bound': dict(held_qty=0.0),
+}
+
+
+@st.composite
+def _calls_of_the_decision(draw):
+    arguments = dict(_CORE_ARGS, **draw(st.sampled_from(_SITUATIONS)))
+    if draw(st.sampled_from([True, True, False])):
+        for name, value in draw(st.sampled_from(_ONE_GATE_DOWN)).items():
+            arguments[name] = draw(value)
+    for name in draw(st.lists(st.sampled_from(sorted(_ANY_ARGUMENT)), max_size=2, unique=True)):
+        arguments[name] = draw(_ANY_ARGUMENT[name])
+    return arguments
+
+
+def _what_the_generated_calls_of_the_decision_reach(seed=20261211, count=1500):
+    """The contracted decision on ``count`` generated calls: how many opened,
+    closed and were skipped, and - under 'only <gate>' - how many refusals had
+    that one gate as the ONLY thing in the way of an open. Those are the calls
+    on which a decision that ignores the gate opens, and the contract objects."""
+    import collections
+
+    reached = collections.Counter()
+    bare = deal.introspection.unwrap(decide)
+
+    def record(arguments, answer):
+        reached[answer[0]] += 1
+        if answer[0] != 'skip':
+            return
+        for gate, doctored in _A_DECISION_THAT_IGNORES.items():
+            if bare(**dict(arguments, **doctored))[0] == 'open':
+                reached[f'only {gate}'] += 1
+        if bare(**dict(arguments, held_qty=0.0))[0] == 'open':
+            # The lot bound is two rules, and a holding of one share or less is
+            # where "held > 1" would read as flat: counted apart.
+            reached['only a stack over its declared bound' if arguments['pyramid_max_adds'] > 0
+                    else 'only a holding with no adds declared'] += 1
+            if 0 < arguments['held_qty'] <= 1:
+                reached['only a holding of one share or less'] += 1
+
+    _run_on_generated_calls(decide, _calls_of_the_decision(), count, record, seed)
+    return reached
 
 
 def _contract_violations(function, arguments, result):
@@ -709,8 +871,18 @@ class TestTheContractOnTheDecision:
             decide(**dict(_CORE_ARGS, kill_switch=True))
 
     def test_the_contract_holds_on_generated_inputs(self):
-        """deal's own Hypothesis integration: inputs from the annotations."""
-        _check_on_generated_inputs(decide, 300)
+        """deal's own Hypothesis integration, over calls that REACH: the
+        contract objects to none of the real answers - and the answers are
+        opens and closes as well as refusals, with every gate the only thing in
+        the way of an open several times over. (Drawn from the annotations the
+        action was never BUY or SELL: every call was skipped, and the run
+        passed with any gate deleted from the body.)"""
+        reached = _what_the_generated_calls_of_the_decision_reach()
+        assert reached['open'] >= 50 and reached['close'] >= 50 and reached['skip'] >= 300, reached
+        gates = [f'only {gate}' for gate in _A_DECISION_THAT_IGNORES] + [
+            'only a stack over its declared bound', 'only a holding with no adds declared',
+            'only a holding of one share or less']
+        assert {gate: reached[gate] for gate in gates if reached[gate] < 5} == {}, reached
 
     @settings(max_examples=500, deadline=None)
     @given(values=_inputs())

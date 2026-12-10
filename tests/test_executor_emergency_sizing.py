@@ -162,6 +162,51 @@ def test_an_unseen_reducing_fill_is_subtracted_before_the_clamp(retry_owner, bro
     assert ctx.faults == []
 
 
+def test_fills_of_an_adopted_stop_that_are_already_published_are_not_subtracted_again(retry_owner):
+    """Published: 40, and a stop adopted from the broker - known there by its
+    own wire id ('protective:adopted'), not by the id of the intent that tracks
+    it. The stop sells 10 and a management pass publishes them: 30 owned, and
+    the checkpoint says 10 of that stop's fills are in the 30. It then sells 5
+    more that nobody has published: 25 are left to sell.
+
+    What is already published is remembered per INTENT id. Looked up by the
+    wire id the checkpoint is not found, all 15 are taken off the 30, and the
+    emergency exit asks for 15 - ten shares stay behind with no exit. (No
+    other scenario here has published fills on an intent whose wire id differs
+    from its intent id, so that lookup could be swapped with all of them green;
+    one test of the older suite noticed.)"""
+    ctx = retry_owner
+    position = ctx.executor.state.open_position(OWNER, CONID)
+    stop = dict(orderId=991, clientId=7, permId=1991, clientIntentId='protective:adopted', orderRef=OWNER,
+                conId=CONID, action='SELL', orderType='STP', totalQuantity=40, filled=0, avgFillPrice=0.0,
+                status='Submitted', fillQuantityKnown=True,
+                brokerIntentCreatedAt=position['ownership_started_at'] + 1.0)
+    ctx.sdk.accepted.append(stop)
+    ctx.executor._snapshot_cache = None
+    ctx.executor._adopt_observed_protectives(OWNER, CONID)
+    protective, = ctx.executor.intents.all(kind='PROTECTIVE', active=True)
+    assert protective['payload']['broker_intent_id'] == 'protective:adopted'
+    assert protective['intent_id'] != 'protective:adopted', 'the wire id is not the intent id'
+
+    stop.update(filled=10, avgFillPrice=95.0)
+    ctx.sdk.broker[CONID] -= 10
+    ctx.executor._snapshot_cache = None
+    ctx.executor.manage_positions()
+    assert ctx.executor.state.open_position(OWNER, CONID)['quantity'] == 30
+    published, = [row for row in ctx.executor._managed_view if (row['strategy_name'], row['conid']) == (OWNER, CONID)]
+    assert published['quantity'] == 30 and published['fill_checkpoints'][protective['intent_id']] == 10
+    assert 'protective:adopted' not in published['fill_checkpoints']
+
+    remember(ctx, timer=True)
+    stop.update(filled=15)
+    ctx.sdk.broker[CONID] -= 5
+    ctx.executor._snapshot_cache = None
+
+    ctx.executor._retry_emergency_exits()
+
+    assert [call['quantity'] for call in ctx.calls] == [25] and ctx.faults == []
+
+
 def test_an_opening_fill_and_a_reducing_fill_that_could_cross_flat_send_nothing(retry_owner):
     """Published 40; the stop has since sold all 40 AND a later add filled 20.
     Which holding the 20 belong to is not knowable from memory: refuse."""
@@ -425,6 +470,40 @@ def test_a_timer_made_obsolete_by_a_later_entry_is_let_go_not_kept(retry_owner):
     assert ctx.executor.status_metrics()['emergency_exit_intents'] == 0, 'the obsolete request is gone'
     ctx.executor._retry_emergency_exits()
     assert ctx.calls == [] and ctx.executor.state.open_position(OWNER, CONID)['quantity'] == 40
+
+
+def test_TODAY_a_request_already_attempted_is_kept_when_a_later_entry_makes_it_obsolete(retry_owner):
+    """PINNED AS FOUND, not blessed - for the owner, and for the package that
+    owns the holding lifecycle. The other branch of the supersession above.
+
+    The timer's request went out once (40 asked for, the reply lost) while a
+    later add was still unfilled. The trader then proves that attempt sent
+    nothing, and the add fills one share nobody has published: the holding
+    period is the later entry's now, exactly as above. But this request was
+    ATTEMPTED, and an attempted request is not released: it stays in the
+    mailbox, sells nothing, and is sized again on every pass.
+
+    Nothing states what an attempted request must do once it is obsolete.
+    Released like an unattempted one, every test of the suite passed; kept,
+    it goes on reserving the instrument against the next open."""
+    ctx = retry_owner
+    addition, _opening = pending_add(ctx, quantity=1)
+    remember(ctx, timer=True)
+    ctx.executor._retry_emergency_exits()
+    attempt, = ctx.calls
+    assert attempt['quantity'] == 40 and ctx.faults == []
+    ctx.retry_safe_ids.add(attempt['client_intent_id'])
+    addition.update(filled=1, status='Filled')
+    ctx.sdk.broker[CONID] += 1
+    ctx.executor._snapshot_cache = None
+
+    for _ in range(2):
+        ctx.executor._retry_emergency_exits()
+        ctx.executor._snapshot_cache = None
+
+    assert len(ctx.calls) == 1 and ctx.faults == [], 'nothing more is sent, and nothing is refused'
+    assert ctx.executor.status_metrics()['emergency_exit_intents'] == 1, 'the obsolete request is still there'
+    assert ctx.executor.state.open_position(OWNER, CONID)['quantity'] == 40
 
 
 # ---------------------------------------------------------------------------
