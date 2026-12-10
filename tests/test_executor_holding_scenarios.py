@@ -228,6 +228,37 @@ def test_a_position_read_that_does_not_say_it_is_complete_retires_nothing(harnes
     assert broker.position(ALPHA.conid) == 140
 
 
+def test_a_position_read_with_a_quantity_that_is_not_a_number_retires_nothing(harness):
+    """The reply SAYS its position list is complete, and one row of it carries a quantity that
+    is not a number (an unset sentinel through a conversion, a Decimal that did not parse). A
+    list with a hole in it is not evidence that an instrument it does not name is gone - and
+    the holding here is missing from it, an hour after its fill. Believing such a read passed
+    every test of this package (catalogue D25_c, found still standing on 2026-12-10)."""
+    broker = harness.broker
+    _open_owned(harness)
+    stop, = broker.working_stops(OWNER, ALPHA.conid)
+    harness.clock.advance(3600)
+    answer = broker.execution_snapshot
+
+    def with_an_unreadable_row(intent_id='', order_ids=None):
+        reply = answer(intent_id=intent_id, order_ids=order_ids)
+        assert reply['positions_complete'] is True
+        reply['positions'] = [dict(conId=BRAVO.conid, position=float('nan'), avgCost=BRAVO.price,
+                                   account=broker.ACCOUNT)]
+        return reply
+
+    broker.execution_snapshot = with_an_unreadable_row
+    harness.executor._snapshot_cache = None
+    read, complete = harness.executor._position_snapshot()
+    assert set(read) == {BRAVO.conid} and complete is False
+
+    harness.manage()
+
+    assert _statuses(harness) == ['OPEN'] and harness.holding(OWNER, ALPHA.conid)['quantity'] == 140
+    assert broker.cancel_calls == [] and _own_sells(harness) == [stop]
+    assert harness.retirements == [] and broker.position(ALPHA.conid) == 140
+
+
 # ---------------------------------------------------------------------------
 # A retired holding leaves nothing working (reconcile path).
 # ---------------------------------------------------------------------------
@@ -458,6 +489,33 @@ def test_a_later_fill_is_applied_although_an_older_cancelled_intent_has_settled(
     order = [row['intent_id'] for row in harness.intents(strategy=OWNER, conid=ALPHA.conid)]
     assert order.index(settled[0]['intent_id']) < order.index(entry['clientIntentId']), (
         'premise: the settled intent is read before the working entry')
+    broker.fill(entry['orderId'], 60)           # more of it fills later
+    harness.manage()
+
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 100
+    assert sum(broker.remainder(stop) for stop in broker.working_stops(OWNER, ALPHA.conid)) == 100
+    assert broker.violations == []
+
+
+def test_a_later_fill_is_applied_although_an_entry_the_trader_refused_is_read_before_it(harness):
+    """The third kind of intent the sweep must step over, not stop at: one that ended without
+    ever reaching the broker. Yesterday's refused entry stays in the journal and sorts before
+    everything written after it (catalogue D68_d, found still standing on 2026-12-10)."""
+    broker = harness.broker
+    broker.faults['approve'] = 'refuse'
+    harness.buy(OWNER, ALPHA.conid, 140)
+    refused, = harness.intents(strategy=OWNER, conid=ALPHA.conid)
+    assert (refused['kind'], refused['status']) == ('OPEN', 'REJECTED') and harness.holding(OWNER, ALPHA.conid) is None
+    assert broker.placed(owner=OWNER) == []
+
+    harness.clock.advance(61)
+    broker.fill_next = 40                       # the next entry is accepted and partly filled
+    harness.buy(OWNER, ALPHA.conid, 140)
+    broker.fill_next = None
+    assert harness.holding(OWNER, ALPHA.conid)['quantity'] == 40
+    entry, = broker.placed(owner=OWNER, action='BUY')
+    assert [row['intent_id'] for row in harness.intents(strategy=OWNER, conid=ALPHA.conid)][0] == refused['intent_id'], (
+        'premise: the refused intent is read first')
     broker.fill(entry['orderId'], 60)           # more of it fills later
     harness.manage()
 
