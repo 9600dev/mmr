@@ -16,6 +16,10 @@ true, `protect` ignoring the conId it was given, `close-all` passing none.
 `close` is right today and is pinned here. `protect`, `buy` and `sell` are
 not (BUG-33): each is stated as it should be and marked ``xfail(strict)``.
 
+One class asks the neighbouring question: one NAME that is several security
+types (AMD the stock, an option on it, a CFD on it), where the SDK has one of
+them cached under the ticker and the order names another.
+
 The property over all books and all commands is in the spec,
 ``tests/invariants/test_command_to_order.py``.
 """
@@ -24,8 +28,8 @@ import json
 
 import pytest
 
-from command_harness import (AMD, BHP_ADR, BHP_ASX, SHOP, Desk, Holding, no_role_and_no_key, run_cli,
-                             sdk_over)
+from command_harness import (AMD, AMD_CALL, AMD_CFD, BHP_ADR, BHP_ASX, LISTINGS, SHOP, Desk, Holding,
+                             no_role_and_no_key, run_cli, sdk_over)
 from trader.sdk import MMR
 
 BUG_33 = ('BUG-33: protect, buy and sell take the symbol-keyed contract cache (or the first matching '
@@ -221,7 +225,7 @@ class TestProtect:
         assert 'Ambiguous contract' in result.error
         assert rpc.changes() == []
 
-    @pytest.mark.xfail(strict=True, reason=BUG_33)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_33)
     @both_orders
     def test_a_long_lived_sdk_refuses_the_bare_ticker(self, first):
         mmr, rpc = sdk_over(_book(first))
@@ -232,7 +236,7 @@ class TestProtect:
 
         assert rpc.changes() == [], f'protected conId {rpc.orders()[0].con_id} without being told which'
 
-    @pytest.mark.xfail(strict=True, reason=BUG_33)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_33)
     @both_orders
     def test_the_command_line_refuses_the_bare_ticker(self, first):
         """`mmr protect BHP --stop 40`: one stop is placed for one listing, sized
@@ -295,7 +299,7 @@ class TestBuyAndSell:
         assert rpc.changes() == []
         assert 'Ambiguous contract' in json.loads(capsys.readouterr().out)['message']
 
-    @pytest.mark.xfail(strict=True, reason=BUG_33)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_33)
     @both_orders
     @pytest.mark.parametrize('verb', ['buy', 'sell'])
     def test_a_long_lived_sdk_refuses_the_bare_ticker(self, first, verb):
@@ -310,7 +314,7 @@ class TestBuyAndSell:
 
         assert rpc.changes() == [], f'{verb} went to conId {rpc.orders()[0].con_id} without being told which'
 
-    @pytest.mark.xfail(strict=True, reason=BUG_33)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_33)
     @both_orders
     def test_the_repl_refuses_the_bare_ticker_after_showing_the_portfolio(self, first):
         mmr, rpc = sdk_over(_book(first))
@@ -346,6 +350,103 @@ class TestBuyAndSell:
         with pytest.raises(ValueError):
             mmr.sell('BHP', market=True, quantity=10, exchange='ASX', currency='USD')
         assert rpc.changes() == []
+
+
+# --------------------------------------------------------------------------- one name, two security types
+
+class TestOneNameTwoSecurityTypes:
+    """AMD is a stock, an option on it and a CFD on it. The third hint beside
+    the exchange and the currency is the security type, and it is part of what
+    was typed: the SDK keeps the contracts of its last portfolio read under
+    their ticker and uses one in place of a lookup - but only if it IS the
+    instrument the order names. The REPL after `portfolio`, and any script
+    that has read the book, are in that state.
+
+    With the security type left out of that comparison, `buy AMD --sectype
+    OPT` sent the STOCK. The only tests that could notice were two Hypothesis
+    properties of the spec, which meet the combination (an SDK that has read
+    the portfolio, the AMD stock in the book, an order naming the AMD option)
+    in fewer than one example in a hundred: the slip passed every test of this
+    package in 4 runs of 53 (review round 2). These are that case, every time.
+
+    The other direction is the worse one, and no generated book held it: a
+    position that is not the stock but is shown under the stock's name (the
+    CFD) is what the cache has under "AMD", and a plain `buy AMD` - a stock
+    order, by default - must still be the stock."""
+
+    CASES = pytest.mark.parametrize(('sec_type', 'cached', 'listing'), [
+        ('OPT', AMD, AMD_CALL),         # the stock is what the SDK has cached; the option is typed
+        (None, AMD_CFD, AMD),           # the CFD is cached under the stock's name; a stock is typed (the default)
+        ('STK', AMD_CFD, AMD),
+        ('CFD', AMD, AMD_CFD),          # and the other way about
+    ], ids=['the option, stock cached', 'a stock by default, cfd cached', 'the stock, cfd cached',
+            'the cfd, stock cached'])
+
+    @staticmethod
+    def _sdk(cached):
+        """An SDK whose last portfolio read filed ``cached`` under "AMD"."""
+        desk = Desk(holdings=[Holding(cached, 11, 150.0, daily_pnl=5.0), Holding(SHOP, -40, 90.0, daily_pnl=3.0)],
+                    listings=LISTINGS + (AMD_CFD,))
+        mmr, rpc = sdk_over(desk)
+        mmr.portfolio()
+        assert mmr._contract_map['AMD'].conId == cached.con_id
+        return mmr, rpc
+
+    @CASES
+    @pytest.mark.parametrize('verb', ['buy', 'sell'])
+    def test_buy_and_sell_through_the_sdk(self, sec_type, cached, listing, verb):
+        mmr, rpc = self._sdk(cached)
+
+        result = getattr(mmr, verb)('AMD', quantity=3, market=True,
+                                    **({} if sec_type is None else {'sec_type': sec_type}))
+
+        assert result.is_success(), result.error
+        order = rpc.only('place_order_simple')
+        assert rpc.changes() == [order]
+        assert (order.con_id, order['contract'].secType) == (listing.con_id, listing.sec_type)
+        assert (order['action'], order['quantity'], order['market_order']) == (verb.upper(), 3, True)
+
+    @CASES
+    @pytest.mark.parametrize('verb', ['buy', 'sell'])
+    def test_buy_and_sell_in_the_repl_after_portfolio(self, sec_type, cached, listing, verb):
+        desk = Desk(holdings=[Holding(cached, 11, 150.0, daily_pnl=5.0), Holding(SHOP, -40, 90.0, daily_pnl=3.0)],
+                    listings=LISTINGS + (AMD_CFD,))
+        mmr, rpc = sdk_over(desk)
+        run_cli(mmr, ['portfolio'], interactive=True)
+        assert mmr._contract_map['AMD'].conId == cached.con_id
+
+        run_cli(mmr, [verb, 'AMD', '--market', '--quantity', '3']
+                + ([] if sec_type is None else ['--sectype', sec_type]), interactive=True)
+
+        order = rpc.only('place_order_simple')
+        assert rpc.changes() == [order]
+        assert (order.con_id, order['contract'].secType) == (listing.con_id, listing.sec_type)
+        assert (order['action'], order['quantity'], order['market_order']) == (verb.upper(), 3.0, True)
+
+    @CASES
+    def test_a_protective_order_through_the_sdk(self, sec_type, cached, listing):
+        """The same rule at the SDK's other use of that cache."""
+        mmr, rpc = self._sdk(cached)
+
+        result = mmr.place_protective_order('AMD', 'SELL', 5, 'STP', aux_price=120.0,
+                                            **({} if sec_type is None else {'sec_type': sec_type}))
+
+        assert result.is_success(), result.error
+        order = rpc.only('place_standalone_order')
+        assert rpc.changes() == [order]
+        assert (order.con_id, order['contract'].secType, order['quantity']) == (listing.con_id, listing.sec_type, 5)
+
+    @pytest.mark.parametrize('verb', ['buy', 'sell'])
+    def test_control_the_cached_contract_is_what_is_sent_when_it_is_what_was_typed(self, verb):
+        """The tests above fail for the security type, not because the cache is
+        never used: an order that names what is cached is sent as cached, with
+        no lookup."""
+        mmr, rpc = self._sdk(AMD_CFD)
+
+        assert getattr(mmr, verb)('AMD', quantity=3, market=True, sec_type='CFD').is_success()
+
+        assert rpc.only('place_order_simple')['contract'] is mmr._contract_map['AMD']
+        assert rpc.sent('resolve_symbol', 'resolve_contract') == []
 
 
 # --------------------------------------------------------------------------- resize

@@ -99,6 +99,16 @@ TOYOTA = Listing(27270915, '7203', 'TSEJ', 'TSEJ', 'JPY', valid_exchanges='SMART
 
 LISTINGS = (AMD, SHOP, BHP_ASX, BHP_ADR, AMD_CALL, TOYOTA)
 
+# A contract for difference on AMD: not the stock, and - unlike the option - a
+# position row that carries the bare ticker (the fixture's choice; what IB puts
+# in a share CFD's localSymbol was not checked against a gateway). What matters
+# is the case itself: a holding that is not the stock, shown under the stock's
+# name in every table and filed under it in the SDK's symbol-keyed cache.
+# Deliberately NOT in ``LISTINGS``: held beside the stock it would make "AMD"
+# two positions, which is BHP's job. A test that wants it says so:
+# ``Desk(holdings=[...], listings=LISTINGS + (AMD_CFD,))``.
+AMD_CFD = Listing(800002, 'AMD', 'SMART', '', 'USD', sec_type='CFD')
+
 # Base currency per unit of local currency (base -> 1.0). None of them is 1
 # except the base itself, so a conversion that is skipped, inverted or applied
 # twice changes every number below.
