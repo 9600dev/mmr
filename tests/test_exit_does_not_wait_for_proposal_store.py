@@ -182,6 +182,29 @@ def test_an_open_is_refused_whatever_is_wrong_with_the_proposal_it_names(tmp_pat
     run_on_virtual_clock(main)
 
 
+@pytest.mark.parametrize('wrong', ['still pending', 'approved for another instrument'])
+def test_an_open_is_refused_when_its_proposal_is_not_approved_or_is_for_another_instrument(tmp_path, wrong):
+    """The proposal can be read and does not authorise THIS order: it is still
+    pending, or it is approved - same side, size and execution - for another
+    instrument. (Every other way a proposal can fail to match is the match's
+    own test, with the register's G25.)"""
+    async def main(loop):
+        trader = _trader(tmp_path)
+        try:
+            if wrong == 'still pending':
+                proposal_id, spec = _proposal(trader, UNHELD, 'BUY', 40, approved=False)
+            else:
+                proposal_id, spec = _proposal(trader, LONG, 'BUY', 40)
+            result = await _send(trader, UNHELD, 'BUY', 40, proposal_id, spec)
+            assert trader.sent == [], f'a proposal that is {wrong} authorised an open'
+            assert not result.is_success()
+            assert 'Opening authorization refused' in str(result.error)
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
 def test_the_same_open_is_placed_when_its_proposal_can_be_read_and_matches(tmp_path):
     """The control for the refusals above."""
     async def main(loop):
