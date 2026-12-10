@@ -178,9 +178,11 @@ def test_the_wire_record_tells_a_regulatory_snapshot_from_a_quote():
     assert wire.sent() == [('regulatory request', regulatory.reqId, MSFT.conId, True, ''),
                            ('request', ordinary.reqId, AAPL.conId, True, '')]
     assert wire.regulatory() == [('regulatory request', regulatory.reqId, MSFT.conId, True, '')]
-    assert wire.requests() == [('request', ordinary.reqId, AAPL.conId, True, '')]
+    # it IS a market-data request - "nothing was requested" must not be true of it ...
+    assert wire.requests() == wire.sent() and wire.requests(MSFT.conId) == wire.regulatory()
+    # ... and it is not one a test may go on to answer as if it were the quote
     assert wire.request_id(AAPL.conId) == ordinary.reqId
-    with pytest.raises(AssertionError, match='not a regulatory snapshot'):
+    with pytest.raises(AssertionError, match='is a REGULATORY snapshot'):
         wire.request_id(MSFT.conId)
 
 

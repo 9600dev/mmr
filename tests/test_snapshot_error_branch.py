@@ -190,7 +190,8 @@ def test_an_error_on_a_stream_this_call_opened_leaves_no_stream_behind():
         return wire, request, result, ex, waited
 
     wire, request, result, ex, waited = run_virtual(main)
-    assert request[3] is False and request[4] == '236', 'a streaming request for the shortable tick'
+    assert (request[0], request[3], request[4]) == ('request', False, '236'), (
+        'a streaming request for the shortable tick')
     assert _error_of(ex).errorCode == 354 and waited < 0.5
     assert not wire.rx._has_market_data_stream(BHP)
     assert hash(BHP) not in wire.rx._streaming_contracts

@@ -17,9 +17,9 @@ order goes through the real Trader, gates and chokepoint of the review
 harness; the quote it is valued on comes from the real quote path.
 
 "Its own instrument" is the conId, not the ticker. An option and its
-underlying share a symbol; two strikes of one underlying share everything
-but the strike; so do two listings of one company (BHP in Sydney and in New
-York). A lookup that keeps the first Ticker with the order's SYMBOL agrees
+underlying share a symbol, and so do two listings of one company (BHP in
+Sydney and in New York); two strikes of one underlying share everything but
+the strike. A lookup that keeps the first Ticker with the order's SYMBOL agrees
 with the right one whenever every instrument in the cache has a different
 ticker - so the second half of this file puts a NAMESAKE (same symbol,
 another conId, another price) AHEAD of the order's own Ticker, on opens and

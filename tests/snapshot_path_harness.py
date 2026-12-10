@@ -130,11 +130,14 @@ class Wire:
 
     A REGULATORY snapshot is a different thing to ask IBKR for - it is billed
     per request - and nothing in MMR asks for one. It is therefore recorded
-    under a kind of its own, not as a ``'request'`` with one more flag: every
-    comparison with an expected record, ``requests()`` and ``request_id()``
-    (the request a test goes on to answer) see that the quote they expected
-    was not what went out, without having to remember to look at a flag.
-    ``regulatory()`` lists them.
+    under a kind of its own, not as a ``'request'`` with one more flag, so
+    that no test has to remember to look at a flag:
+
+    * a comparison with an expected record differs in the kind;
+    * ``requests()`` lists it with the others, so "nothing was requested"
+      is never true of a request IBKR bills for;
+    * ``request_id()`` - the request a test goes on to answer - refuses it;
+    * ``regulatory()`` lists only these.
 
     Everything else the client writes (the API start, account requests) is
     left out of that list and available through ``frames``.
@@ -231,9 +234,11 @@ class Wire:
         return len(self.frames)
 
     def requests(self, con_id: Optional[int] = None, since: int = 0) -> list:
-        """The market-data requests written (for ``con_id``): quotes and
-        streams. A regulatory snapshot is not one of them (``regulatory()``)."""
-        return [m for m in self.sent(since) if m[0] == 'request' and (con_id is None or m[2] == con_id)]
+        """EVERY market-data request written (for ``con_id``): quotes,
+        streams - and regulatory snapshots, each under its own kind. An empty
+        list means nothing was asked of IBKR, billed or not."""
+        return [m for m in self.sent(since)
+                if m[0] in ('request', 'regulatory request') and (con_id is None or m[2] == con_id)]
 
     def regulatory(self, since: int = 0) -> list:
         """The requests written with the regulatory-snapshot flag: each is
@@ -241,10 +246,14 @@ class Wire:
         return [m for m in self.sent(since) if m[0] == 'regulatory request']
 
     def request_id(self, con_id: int, since: int = 0) -> int:
-        """The id of the newest market-data request written for ``con_id``."""
+        """The id of the newest market-data request written for ``con_id`` -
+        the one a test goes on to answer. A regulatory snapshot is not a
+        request any test here means to answer, and is refused by name."""
         found = self.requests(con_id, since)
-        assert found, (f'no market-data request - a quote or a stream, not a regulatory snapshot - was written '
-                       f'for conId {con_id}: {self.sent(since)}')
+        assert found, f'no market-data request was written for conId {con_id}: {self.sent(since)}'
+        assert found[-1][0] == 'request', (
+            f'the market-data request written for conId {con_id} is a REGULATORY snapshot - billed by IBKR per '
+            f'request, and asked for by no caller of the quote path: {found[-1]}')
         return found[-1][1]
 
     def cancels(self, since: int = 0) -> list:
