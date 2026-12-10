@@ -614,4 +614,8 @@ pytest_add_cli_args_test_selection = [
     "tests/test_executor_send_instant.py",
     "tests/test_executor_submission_filing.py",
     "tests/test_executor_emergency_sizing.py",
+    # WP-11, after review: what the emergency sizing reads from memory, and
+    # what a cell it cannot read does - the oracle for the on-demand hand-off
+    # (auto_executor._emergency_facts, emergency_quantity.OnDemand / AsReached).
+    "tests/test_executor_emergency_memory.py",
 ]
