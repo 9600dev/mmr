@@ -30,6 +30,22 @@ Two things about what "every execution" and "exactly once" are quantified over:
     (``fills.SleeveFillsStore`` on a temporary DuckDB): the store without its exec_id check passed
     every test of this file while it was stated over the fake.
 
+Added after the second review, which found two more things those properties were not quantified over:
+
+  * the broker's evidence does not always NAME the side of an order: an observation can come without
+    an action and a symbol ("the broker never said"), and an order the tracker never observed is
+    resolved by its receipts alone. On both paths the side and the name of a journal row are the
+    proposal's - and every history above gave reconcile one fully named observation per order, so a
+    row signed BUY whenever the broker was silent passed every test: a sale journaled as a purchase.
+    P13 is now also stated over evidence that says less;
+  * every history was of the sleeve called ``s2p``.
+
+  P14  a sleeve's journal is its own. For ALL pairs of sleeves that trade the same names in one
+       account and share one journal table: reconciling one files every execution of ITS orders
+       under ITS name and leaves every other sleeve's journal exactly as it was - and each sleeve's
+       journal check is about its own journal. An execution filed under another sleeve's name is
+       inventory that sleeve never bought, and inventory this one will buy again.
+
   BUG-37 (strict xfail): executions under a FAILED proposal that carries order ids. ``approve`` ends a
        proposal FAILED with the reduction's order id when the reduction of a position-crossing order
        was placed and its opening remainder refused; the journal counts EXECUTED proposals only, so
@@ -482,3 +498,240 @@ def test_bug_37_the_sleeve_never_sells_shares_it_no_longer_owns():
     except Refusal:
         return
     assert sum(order.quantity for order in plan.sells if order.symbol == 'AAPL') <= 10
+
+
+# ---------------------------------------------------------------------------
+# P13, continued - a row is on its PROPOSAL's side when the broker does not say which
+# ---------------------------------------------------------------------------
+
+from rebalance_broker import StoredJournalBrokerGateway    # noqa: E402 - added with the properties below
+
+order_flags = st.lists(st.booleans(), min_size=10, max_size=10)      # one per broker order a history can have
+# Which orders the tracker never observed. An order nobody observed is settled by its receipts alone
+# when they account for everything its proposal submitted - it is its proposal's only order and it
+# filled completely - and by nothing else; so "some orders, at random" would nearly always lose one
+# that cannot be settled, and the history would journal nothing.
+LOST = ['none', 'one that its receipts settle', 'every one that its receipts settle', 'one that they do not settle']
+# ... and histories in which two proposals in three are of that kind: sent as one order, filled whole
+_filled_whole = st.tuples(_names, _sides, _shares, st.sampled_from(['filled', 'filled in two']))
+histories_receipts_often_settle = st.lists(st.one_of(orders_, _filled_whole, _filled_whole), min_size=1, max_size=5)
+# Last month's BUY 25 AAA is journaled; this month AAA left the targets and SELL 25 AAA filled.
+BOUGHT_THEN_SOLD = [('AAA', 'BUY', 25.0, 'filled'), ('AAA', 'SELL', 25.0, 'filled')]
+THE_SALE = [False, True] + [False] * 8                                # the second order: the SELL
+
+
+def _says_less(history: History, unnamed, lost: str, pick: int, shuffle: int):
+    """The broker's evidence for ``history`` with less in it - and whether it still settles what filled.
+
+    ``unnamed[i]``: the observation of the i-th order carries no symbol and no action: "the broker never
+    said" (ports.OrderObservation). ``lost``: which orders the order tracker never saw at all (one of
+    LOST; ``pick`` chooses among the candidates) - the snapshot then says so by calling itself
+    incomplete."""
+    sound = history.evidence_in_some_order(shuffle)
+    ids = sorted(history.broker.orders)
+    orders_of: dict = {}
+    for order in history.broker.orders.values():
+        orders_of.setdefault(order.proposal_id, []).append(order)
+    settled_by_receipts = [oid for oid in ids if history.broker.orders[oid].status == 'Filled'
+                           and len(orders_of[history.broker.orders[oid].proposal_id]) == 1]
+    the_rest = [oid for oid in ids if oid not in settled_by_receipts]
+
+    def one_of(candidates: list) -> list:
+        return [candidates[pick % len(candidates)]] if candidates else []
+
+    gone = set({'none': [], 'one that its receipts settle': one_of(settled_by_receipts),
+                'every one that its receipts settle': settled_by_receipts,
+                'one that they do not settle': one_of(the_rest)}[lost])
+    blank = {oid for oid, flag in zip(ids, unnamed) if flag}
+    observations = [dataclasses.replace(observation, symbol='', action='') if observation.order_id in blank
+                    else observation for observation in sound.orders if observation.order_id not in gone]
+    return evidence(observations, list(sound.executions), complete=not gone), gone <= set(settled_by_receipts)
+
+
+@settings(max_examples=200, deadline=None)
+@example(orders=BOUGHT_THEN_SOLD, journaled=ONLY_THE_FIRST, unnamed=THE_SALE, lost='none', pick=0, shuffle=0)
+@example(orders=BOUGHT_THEN_SOLD, journaled=ONLY_THE_FIRST, unnamed=[False] * 10,
+         lost='one that its receipts settle', pick=1, shuffle=0)                         # the SELL, by receipts alone
+@example(orders=BOUGHT_THEN_SOLD, journaled=[False] * 10, unnamed=[True] * 10, lost='none', pick=0, shuffle=5)
+@example(orders=BOUGHT_THEN_SOLD, journaled=[False] * 10, unnamed=[False] * 10,
+         lost='every one that its receipts settle', pick=0, shuffle=5)
+@example(orders=[('CCC', 'SELL', 12.5, 'filled in two'), ('BBB', 'BUY', 7.0, 'working after a part')],
+         journaled=[False] * 10, unnamed=[True, True] + [False] * 8, lost='none', pick=0, shuffle=2)
+@example(orders=[('CCC', 'SELL', 12.5, 'filled in two'), ('BBB', 'BUY', 7.0, 'working after a part')],
+         journaled=[False] * 10, unnamed=[False] * 10, lost='one that they do not settle', pick=0, shuffle=2)
+@given(orders=histories_receipts_often_settle, journaled=flags, unnamed=order_flags, lost=st.sampled_from(LOST),
+       pick=st.integers(0, 9), shuffle=st.integers(0, 1_000))
+def test_p13_a_row_is_on_its_proposals_side_and_under_its_proposals_name_when_the_broker_gives_neither(
+        orders, journaled, unnamed, lost, pick, shuffle):
+    """Evidence that names less is still evidence: a blank side is not a contradiction, and receipts
+    that account for a whole order settle it. What is journaled then is signed and named by the
+    proposal - a sale is never journaled as a purchase - and evidence that no longer settles an order
+    journals nothing for any."""
+    history = History(orders, journaled)
+    said, settles_every_order = _says_less(history, unnamed, lost, pick, shuffle)
+    gateway = history.with_evidence(said)
+    before = _snapshot(gateway)
+    if not settles_every_order:
+        event('no longer settles every order')
+        assert _refuses(lambda: reconcile_sleeve('s2p', gateway, now=NOW))
+        assert _snapshot(gateway) == before
+        return
+    seen = {observation.order_id: observation for observation in said.orders}
+    for order in history.broker.orders.values():
+        if order.action == 'SELL' and order.receipts:
+            if order.order_id not in seen:
+                event('a sale settled by its receipts alone')
+            elif not seen[order.order_id].action:
+                event('a sale the broker names no side for')
+    reconcile_sleeve('s2p', gateway, now=NOW)
+    _every_execution_is_a_row_under_its_own_order(history, gateway.recorded)
+    for name in NAMES:
+        assert math.isclose(gateway.journal.get('s2p', {}).get(name, 0.0), history.executed(name), abs_tol=1e-9), name
+
+
+@pytest.mark.parametrize('the_broker', ['names no side for the sale', 'never observed the sale'])
+def test_p13_pinned_a_sale_the_broker_did_not_name_leaves_the_sleeve_flat_not_twice_as_long(the_broker):
+    """The sleeve bought 25 AAA and sold 25. Journaled as +25 and +25 it holds 50 where it holds none:
+    with 30 AAA of somebody else's in the account, the next plan sells 30 shares that are not its own."""
+    history = History(BOUGHT_THEN_SOLD, ONLY_THE_FIRST)
+    unnamed, lost = ((THE_SALE, 'none') if the_broker.startswith('names')
+                     else ([False] * 10, 'one that its receipts settle'))
+    said, settles_every_order = _says_less(history, unnamed, lost, pick=1, shuffle=0)      # pick 1: the SELL
+    assert settles_every_order
+    assert [(o.order_id, o.action) for o in said.orders] == (
+        [(901, 'BUY'), (902, '')] if the_broker.startswith('names') else [(901, 'BUY')])
+    gateway = history.with_evidence(said)
+    report = reconcile_sleeve('s2p', gateway, now=NOW)
+    assert [(row.ticker, row.quantity) for row in gateway.recorded] == [('AAA', 25.0), ('AAA', -25.0)]
+    assert report.holdings.get('AAA', 0.0) == 0.0
+    gateway.positions = {'AAA': 30.0}                        # a strategy's, or the operator's
+    targets = validate_targets(make_doc(weights={'BBB': 0.25}))
+    plan = make_plan(targets, gateway, today=TODAY, limits=PositionLimits())
+    assert plan.holdings == {} and plan.sells == []
+
+
+# ---------------------------------------------------------------------------
+# P14 - a sleeve's journal is its own
+# ---------------------------------------------------------------------------
+
+SLEEVES = ['s2p', 's2p_live', 'alpha', 'beta']               # two of them begin alike
+
+
+class SleeveInAnAccount:
+    """One of the sleeves that trade the same names in ONE broker account and share ONE journal table.
+    Its proposals are in its own group, its orders take the account's next order ids, and each order
+    meets its fate exactly as a ``History``'s does."""
+
+    def __init__(self, name: str, orders, account: Broker, gateway, journaled):
+        self.name, self.broker, self.orders = name, account, []
+        operator = Operator(gateway)
+        for symbol, action, total, fate, *second in orders:
+            record = ProposalRecord(id=len(gateway.proposals) + 1, symbol=symbol, action=action, quantity=total,
+                                    status='PENDING', source=f'rebalance:{name}:2026-08-31', group=f'sleeve_{name}')
+            gateway.proposals.append(record)
+            if second:
+                (share, fate_of_the_second), = second
+                placed = operator.approve_in_two(record, total * share)
+                fates = (fate, fate_of_the_second)
+            else:
+                placed, fates = (operator.approve(record),), (fate,)
+            for order, its_fate in zip(placed, fates):
+                History._meets(self, order, its_fate)        # fills and cancels on self.broker, the one account
+                self.orders.append(order)
+        self.receipts = [(order, receipt) for order in self.orders for receipt in order.receipts]
+        rows = [dataclasses.replace(History.row(order, receipt), sleeve=name) for order, receipt in self.receipts]
+        gateway.store.record([row for row, is_journaled in zip(rows, journaled) if is_journaled])
+
+    def executed(self, ticker: str) -> float:
+        """Net shares THIS sleeve's orders executed - not the account's."""
+        return float(sum(order.sign * order.filled for order in self.orders if order.symbol == ticker))
+
+    def short_of(self, rows) -> dict[str, float]:
+        """Per name, what this sleeve's orders executed that ``rows`` - its journal - do not hold."""
+        short = {ticker: self.executed(ticker) - sum(row.quantity for row in rows if row.ticker == ticker)
+                 for ticker in NAMES}
+        return {ticker: quantity for ticker, quantity in short.items() if quantity > 1e-9}
+
+    def settled(self) -> bool:
+        return not any(order.working for order in self.orders)
+
+
+def _every_execution_of_the_sleeve_is_one_row_under_its_name(sleeve: SleeveInAnAccount, rows) -> None:
+    assert sorted(row.exec_id for row in rows) == sorted(receipt.exec_id for _, receipt in sleeve.receipts)
+    by_exec = {row.exec_id: row for row in rows}
+    for order, receipt in sleeve.receipts:
+        row = by_exec[receipt.exec_id]
+        assert row.sleeve == sleeve.name
+        assert row.quantity == order.sign * receipt.shares and row.ticker == order.symbol
+        assert (row.order_id, row.proposal_id) == (str(order.order_id), order.proposal_id)
+
+
+@settings(max_examples=20, deadline=None)
+# the sleeve 'beta' bought 25 AAA; nothing else in the account or the table
+@example(names=('beta', 's2p'), mine=[('AAA', 'BUY', 25.0, 'filled')], theirs=[], journaled=[False] * 20,
+         theirs_journaled=[False] * 20)
+# two sleeves whose names begin alike rotate through the same names; one of them is half journaled
+@example(names=('s2p_live', 's2p'), mine=ROTATION,
+         theirs=[('AAA', 'BUY', 7.0, 'filled'), ('BBB', 'SELL', 7.0, 'filled in two')],
+         journaled=ONLY_THE_FIRST, theirs_journaled=[False, True, False])
+@example(names=('alpha', 'beta'), mine=SOLD_IN_TWO, theirs=BOUGHT_IN_TWO, journaled=[False] * 20,
+         theirs_journaled=[True] * 20)
+@given(names=st.permutations(SLEEVES).map(lambda shuffled: tuple(shuffled[:2])), mine=histories,
+       theirs=st.lists(orders_, max_size=4), journaled=flags, theirs_journaled=flags)
+def test_p14_reconciling_a_sleeve_files_its_executions_under_its_own_name_and_leaves_every_other_journal_alone(
+        names, mine, theirs, journaled, theirs_journaled):
+    """Over the production journal (``SleeveFillsStore`` on a DuckDB file), one table for both sleeves,
+    and one broker account whose order ids the two sleeves' orders share. Which sleeve a row is filed
+    under is read off the table itself (``StoredJournal.journals``), not asked of the code under test."""
+    with tempfile.TemporaryDirectory() as folder:
+        account = Broker()
+        gateway = StoredJournalBrokerGateway(account, duckdb_path=Path(folder) / 'sleeves.duckdb', prices=PRICES)
+        one = SleeveInAnAccount(names[0], mine, account, gateway, journaled)
+        other = SleeveInAnAccount(names[1], theirs, account, gateway, theirs_journaled)
+        after = gateway.journals()
+        for sleeve, neighbour in ((one, other), (other, one)):
+            before = after
+            report = reconcile_sleeve(sleeve.name, gateway, now=NOW)
+            after = gateway.journals()
+            _every_execution_of_the_sleeve_is_one_row_under_its_name(sleeve, after.get(sleeve.name, []))
+            assert report.inserted == len(after.get(sleeve.name, [])) - len(before.get(sleeve.name, []))
+            for ticker in NAMES:                             # what this sleeve's next plan reads as its inventory
+                assert math.isclose(report.holdings.get(ticker, 0.0), sleeve.executed(ticker), abs_tol=1e-9), ticker
+            # nobody else's inventory moved - under any name at all, a sleeve's or not
+            assert ({name: rows for name, rows in after.items() if name != sleeve.name}
+                    == {name: rows for name, rows in before.items() if name != sleeve.name}), (
+                f'reconciling {sleeve.name} changed the journal of another sleeve')
+            # each sleeve's journal check is about its own journal
+            if sleeve.settled():
+                assert not _refuses(lambda: check_journal_current(sleeve.name, gateway, now=NOW))
+            if neighbour.short_of(after.get(neighbour.name, [])):
+                event('the other sleeve is still behind')
+                assert _refuses(lambda: check_journal_current(neighbour.name, gateway, now=NOW))
+        for sleeve in (one, other):                          # again, as the nightly job does: nothing new for either
+            assert reconcile_sleeve(sleeve.name, gateway, now=NOW + dt.timedelta(days=1)).inserted == 0
+        assert gateway.journals() == after and set(after) <= {one.name, other.name}
+        for sleeve in (one, other):                          # ... and what the journal answers for a sleeve is its own
+            assert gateway.store.list_fills(sleeve.name) == after.get(sleeve.name, [])
+            for ticker, quantity in gateway.store.holdings(sleeve.name).items():
+                assert math.isclose(quantity, sleeve.executed(ticker), abs_tol=1e-9), (sleeve.name, ticker)
+
+
+# ---------------------------------------------------------------------------
+# P12 / P13, pinned - each flag of the snapshot by itself
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('journaled', [[False] * 20, [True] * 20],
+                         ids=['nothing journaled yet', 'everything journaled already'])
+@pytest.mark.parametrize('flag', ['receipts_available', 'history_complete', 'orders_complete', 'account_confirmed'])
+def test_p12_p13_pinned_one_flag_that_says_no_stops_everything_whatever_the_snapshot_calls_itself(
+        flag, journaled, targets_file):
+    """The pinned whole-snapshot cases above turn one flag off through ``rebalance_fakes.evidence``, which
+    then turns the snapshot's own verdict to "incomplete" as well - so they cannot tell a reconcile that
+    reads each flag from one that reads only the verdict. Here the verdict says "complete" and one flag
+    says no: receipts that cannot be read, a replay that has not finished, order statuses that may be
+    stale and an account nobody confirmed are each a reason by themselves."""
+    history = History(ONE_AND_A_PAIR, journaled)
+    sound = history.broker.evidence(sorted(history.broker.orders))
+    doctored = evidence(list(sound.orders), list(sound.executions), complete=True, **{flag: False})
+    assert doctored.complete and not getattr(doctored, flag)
+    _nothing_is_planned_and_nothing_is_journaled(history, (doctored, False), flag, targets_file)
