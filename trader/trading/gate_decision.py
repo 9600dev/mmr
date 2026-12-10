@@ -258,6 +258,198 @@ def record_refuses(checks: Dict[str, str]) -> bool:
                for value in checks.values())
 
 
+# --------------------------------------------------------------------------
+# The five checks, in the order the decision applies them.
+#
+# Each takes the limits and the inputs and returns ``(record, reason)``: its
+# tri-state record ('pass' | 'fail' | 'skipped:<why>' | 'unevaluable:<what>')
+# and, when it refuses, why. The reason is empty exactly when the check lets
+# the order through. ``gate_decision`` is the first refusal among them.
+#
+# They are functions of their own so that each can be checked on its own: a
+# symbolic search for an input on which the whole decision approves wrongly
+# spends its budget on the first two checks and never reaches the last three.
+# --------------------------------------------------------------------------
+
+def open_orders_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
+    """Working orders below the cap."""
+    if inputs.open_order_count >= limits.max_open_orders:
+        return ('fail',
+                f'max open orders exceeded: {inputs.open_order_count} >= {limits.max_open_orders}')
+    return ('pass', '')
+
+
+def daily_loss_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
+    """The day's loss within the limit — an unreadable daily PnL is NOT a pass."""
+    if not inputs.daily_pnl_evaluable or not math.isfinite(inputs.daily_pnl):
+        return ('unevaluable:daily-pnl',
+                'daily PnL could not be read — refusing to open new exposure '
+                'without the daily-loss check (fail-closed)')
+    if inputs.daily_pnl < -limits.max_daily_loss:
+        return ('fail',
+                f'daily loss limit exceeded: {inputs.daily_pnl} < -{limits.max_daily_loss}')
+    return ('pass', '')
+
+
+def concentration_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
+    """Position concentration within the cap.
+
+    A forex order (sec_type CASH) is a currency conversion, not position
+    concentration — a EUR buy larger than the whole account is not a
+    more-than-NetLiq stock position. Exempt CASH entirely; everything else
+    keeps the concentration cap.
+    """
+    position_value = inputs.position_value
+    portfolio_value = inputs.portfolio_value
+    if is_forex(inputs.sec_type):
+        return ('skipped:forex-cash', '')
+    elif not inputs.portfolio_value_evaluable or not math.isfinite(portfolio_value):
+        return ('unevaluable:portfolio-value',
+                'portfolio value (NetLiquidation) could not be read — refusing to '
+                'open new exposure without the concentration check (fail-closed)')
+    elif not inputs.position_value_evaluable or not math.isfinite(position_value):
+        return ('unevaluable:position-value',
+                'no price available to value the position — refusing to open new '
+                'exposure without the concentration check (fail-closed)')
+    elif position_value > 0:
+        if portfolio_value <= 0:
+            return ('fail',
+                    f'position concentration too high: position value {position_value:.2f} '
+                    f'against portfolio value {portfolio_value:.2f}')
+        concentration_value = (position_value if inputs.aggregate_position_value is None
+                               else inputs.aggregate_position_value)
+        if not math.isfinite(concentration_value) or concentration_value < 0:
+            return ('unevaluable:aggregate-position', 'aggregate position could not be valued')
+        concentration = concentration_value / portfolio_value
+        if concentration > limits.max_position_size_pct:
+            return ('fail',
+                    f'position concentration too high: {concentration:.2%} > {limits.max_position_size_pct:.2%}')
+        return ('pass', '')
+    else:
+        return ('skipped:zero-notional', '')
+
+
+def order_rate_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
+    """Opening orders by this owner in the last hour below the limit.
+
+    Counts ORDER_SUBMITTED (which the order paths actually write) rather than
+    SIGNAL (which they never did — the old check was dead code). Two
+    corrections over count_since:
+      1. Only exposure-INCREASING submissions count — exit-class orders
+         (closes, protective stops, bracket legs) are stamped exit_class
+         and excluded, so an active session's own exits can't false-trip
+         the open-rate limit.
+      2. Only submissions attributable to the SAME source the pseudo-
+         signal names (signal.source_name == the order's orderRef) count,
+         so two sources don't contaminate each other's bucket.
+    An empty event store is a legitimate count of 0: checked and passed,
+    not "not evaluable". A count that was never READ is the opposite: the
+    check applies and has no input.
+    """
+    if inputs.recent_order_count is None:
+        return ('unevaluable:order-history-not-read',
+                'the last hour\'s order submissions were not read — refusing to open '
+                'new exposure without the order-rate check (fail-closed)')
+    if inputs.recent_order_count >= limits.max_signals_per_hour:
+        return ('fail',
+                f'order rate limit exceeded: {inputs.recent_order_count} >= {limits.max_signals_per_hour}/hour')
+    return ('pass', '')
+
+
+def turnover_check(limits: GateLimits, inputs: GateInputs) -> Tuple[str, str]:
+    """Cumulative OPENING notional for the trading day, per strategy and for
+    the account. The record is EMPTY when no cap applies to the order.
+
+    Bounds what no other limit does: total activity. Every other check is
+    per-order, so open/close/open/close passes all of them forever while
+    bleeding commissions, slippage and market impact.
+
+    Only opens are counted, and that is what makes the cap compatible with
+    "an exit is never refusable": a churn cycle needs an open, so bounding
+    opens bounds the cycle without ever standing in the way of a close.
+    This is only reached on the non-exit path.
+    """
+    account_cap, strategy_cap = turnover_caps(limits)
+    if account_cap <= 0 and strategy_cap <= 0:
+        # Record NOTHING when the feature is off, matching the approver
+        # tier: `checks` describes how THIS order was evaluated, not which
+        # features the deployment has enabled. It is also the difference
+        # between satisfying and revising the human-owned property that an
+        # approved order carries no unexplained skip
+        # (tests/invariants/test_gate_properties.py).
+        return ('', '')
+
+    # Forex is exempt, for the same reason concentration exempts it: a
+    # currency conversion is not a position, and its notional is not
+    # comparable to an equity order's. Turnover in a CASH pair is real, so
+    # this is a known limitation rather than a claim that it does not
+    # matter (recorded in docs/SAFETY_ROADMAP.md).
+    if is_forex(inputs.sec_type):
+        return ('', '')
+
+    turnover = inputs.turnover
+    if turnover is None:
+        return ('unevaluable:turnover-history-not-read',
+                'today\'s opening submissions were not read — refusing to open while a '
+                'turnover cap is active (fail-closed)')
+
+    # No fail-closed branch for an unvaluable order here, deliberately: the
+    # concentration check, which runs first, already refuses a non-evaluable
+    # position_value for every non-CASH order, and CASH is exempt from this
+    # cap, so such an order can never reach this line. A branch that cannot
+    # fire is worse than no branch — it reads as protection while doing
+    # nothing. A zero notional DOES arrive here (concentration records
+    # skipped:zero-notional and allows it); it simply contributes nothing to
+    # the running total.
+    position_value = inputs.position_value
+    this_order = position_value if position_value > 0 else 0.0
+
+    # Two very different reasons a submission cannot be valued, and
+    # collapsing them was a footgun.
+    #
+    # LEGACY: written before order notionals were recorded at all, so the
+    # key is simply absent. Nothing is wrong with the system; there is
+    # history from before the feature existed. Refusing on this turned
+    # "enable the cap" into "no opens for the rest of today", which is how
+    # a safety control gets switched off and left off. It self-clears at
+    # the day boundary, so proceed on the lower bound (RiskGate.evaluate
+    # says so loudly when it reads the history).
+    #
+    # LIVE: the CURRENT build tried to value the order and could not. That
+    # is a real degradation of the input this cap runs on, and it is the
+    # fail-closed case the design wants.
+    spent = turnover.spent
+    if turnover.unvaluable:
+        return ('unevaluable:turnover-history',
+                f'{turnover.unvaluable} of today\'s opening submissions could not be valued '
+                f'by this build, so today\'s turnover (>= ${spent:,.0f}) is only a '
+                f'lower bound — refusing to open while a turnover cap is active '
+                f'(fail-closed). This is a live valuation failure, not old history: '
+                f'check that market data is flowing for the symbols being traded.')
+
+    mine = turnover.spent_by_source
+    if strategy_cap > 0 and mine + this_order > strategy_cap:
+        return ('fail',
+                f'daily turnover cap for {turnover.source_name}: '
+                f'${mine:,.0f} opened today + ${this_order:,.0f} this order '
+                f'> ${strategy_cap:,.0f}')
+    if account_cap > 0 and spent + this_order > account_cap:
+        return ('fail',
+                f'daily account turnover cap: ${spent:,.0f} opened today + '
+                f'${this_order:,.0f} this order > ${account_cap:,.0f}')
+    return ('pass', '')
+
+
+# The decision's own record: one entry per check that applied, in this order.
+_CHECKS = (
+    ('max_open_orders', open_orders_check),
+    ('daily_loss', daily_loss_check),
+    ('concentration', concentration_check),
+    ('order_rate', order_rate_check),
+    ('daily_turnover', turnover_check),
+)
+
+
 @deal.ensure(
     lambda _: not _.result.approved or approval_is_justified(_.limits, _.inputs),
     message='the gate approved an open that breaches a limit or rests on an input that was not read')
@@ -279,210 +471,17 @@ def gate_decision(limits: GateLimits, inputs: GateInputs) -> RiskGateResult:
     history that was not supplied) REFUSES the order naming the missing datum:
     opening exposure blind to daily loss or concentration is exactly the state
     the gate exists to prevent.
+
+    The checks run in order and the first refusal is the decision: its record
+    ends at the check that refused, so a later check's input is never asked
+    for (which is what keeps ``RiskGate.evaluate`` off the event store for an
+    order an account input already refuses).
     """
     checks: Dict[str, str] = {}
-
-    # Max open orders check
-    if inputs.open_order_count >= limits.max_open_orders:
-        checks['max_open_orders'] = 'fail'
-        return RiskGateResult(
-            approved=False,
-            reason=f'max open orders exceeded: {inputs.open_order_count} >= {limits.max_open_orders}',
-            checks=checks,
-        )
-    checks['max_open_orders'] = 'pass'
-
-    # Daily loss check — an unreadable daily PnL is NOT a pass.
-    if not inputs.daily_pnl_evaluable or not math.isfinite(inputs.daily_pnl):
-        checks['daily_loss'] = 'unevaluable:daily-pnl'
-        return RiskGateResult(
-            approved=False,
-            reason='daily PnL could not be read — refusing to open new exposure '
-                   'without the daily-loss check (fail-closed)',
-            checks=checks,
-        )
-    if inputs.daily_pnl < -limits.max_daily_loss:
-        checks['daily_loss'] = 'fail'
-        return RiskGateResult(
-            approved=False,
-            reason=f'daily loss limit exceeded: {inputs.daily_pnl} < -{limits.max_daily_loss}',
-            checks=checks,
-        )
-    checks['daily_loss'] = 'pass'
-
-    # Position concentration check. A forex order (sec_type CASH) is a
-    # currency conversion, not position concentration — a EUR buy larger than
-    # the whole account is not a more-than-NetLiq stock position. Exempt
-    # CASH entirely; everything else keeps the concentration cap.
-    position_value = inputs.position_value
-    portfolio_value = inputs.portfolio_value
-    if is_forex(inputs.sec_type):
-        checks['concentration'] = 'skipped:forex-cash'
-    elif not inputs.portfolio_value_evaluable or not math.isfinite(portfolio_value):
-        checks['concentration'] = 'unevaluable:portfolio-value'
-        return RiskGateResult(
-            approved=False,
-            reason='portfolio value (NetLiquidation) could not be read — refusing to '
-                   'open new exposure without the concentration check (fail-closed)',
-            checks=checks,
-        )
-    elif not inputs.position_value_evaluable or not math.isfinite(position_value):
-        checks['concentration'] = 'unevaluable:position-value'
-        return RiskGateResult(
-            approved=False,
-            reason='no price available to value the position — refusing to open new '
-                   'exposure without the concentration check (fail-closed)',
-            checks=checks,
-        )
-    elif position_value > 0:
-        if portfolio_value <= 0:
-            checks['concentration'] = 'fail'
-            return RiskGateResult(
-                approved=False,
-                reason=f'position concentration too high: position value {position_value:.2f} '
-                       f'against portfolio value {portfolio_value:.2f}',
-                checks=checks,
-            )
-        concentration_value = (position_value if inputs.aggregate_position_value is None
-                               else inputs.aggregate_position_value)
-        if not math.isfinite(concentration_value) or concentration_value < 0:
-            checks['concentration'] = 'unevaluable:aggregate-position'
-            return RiskGateResult(False, 'aggregate position could not be valued', checks)
-        concentration = concentration_value / portfolio_value
-        if concentration > limits.max_position_size_pct:
-            checks['concentration'] = 'fail'
-            return RiskGateResult(
-                approved=False,
-                reason=f'position concentration too high: {concentration:.2%} > {limits.max_position_size_pct:.2%}',
-                checks=checks,
-            )
-        checks['concentration'] = 'pass'
-    else:
-        checks['concentration'] = 'skipped:zero-notional'
-
-    # Order rate limit check. Counts ORDER_SUBMITTED (which the order
-    # paths actually write) rather than SIGNAL (which they never did —
-    # the old check was dead code). Two corrections over count_since:
-    #   1. Only exposure-INCREASING submissions count — exit-class orders
-    #      (closes, protective stops, bracket legs) are stamped exit_class
-    #      and excluded, so an active session's own exits can't false-trip
-    #      the open-rate limit.
-    #   2. Only submissions attributable to the SAME source the pseudo-
-    #      signal names (signal.source_name == the order's orderRef) count,
-    #      so two sources don't contaminate each other's bucket.
-    # An empty event store is a legitimate count of 0: checked and passed,
-    # not "not evaluable". A count that was never READ is the opposite: the
-    # check applies and has no input.
-    if inputs.recent_order_count is None:
-        checks['order_rate'] = 'unevaluable:order-history-not-read'
-        return RiskGateResult(
-            approved=False,
-            reason='the last hour\'s order submissions were not read — refusing to open '
-                   'new exposure without the order-rate check (fail-closed)',
-            checks=checks,
-        )
-    if inputs.recent_order_count >= limits.max_signals_per_hour:
-        checks['order_rate'] = 'fail'
-        return RiskGateResult(
-            approved=False,
-            reason=f'order rate limit exceeded: {inputs.recent_order_count} >= {limits.max_signals_per_hour}/hour',
-            checks=checks,
-        )
-    checks['order_rate'] = 'pass'
-
-    # Cumulative OPENING notional for the trading day, per strategy and for
-    # the account.
-    #
-    # Bounds what no other limit does: total activity. Every other check is
-    # per-order, so open/close/open/close passes all of them forever while
-    # bleeding commissions, slippage and market impact.
-    #
-    # Only opens are counted, and that is what makes the cap compatible with
-    # "an exit is never refusable": a churn cycle needs an open, so bounding
-    # opens bounds the cycle without ever standing in the way of a close.
-    # This is only reached on the non-exit path.
-    account_cap, strategy_cap = turnover_caps(limits)
-    if account_cap <= 0 and strategy_cap <= 0:
-        # Record NOTHING when the feature is off, matching the approver
-        # tier: `checks` describes how THIS order was evaluated, not which
-        # features the deployment has enabled. It is also the difference
-        # between satisfying and revising the human-owned property that an
-        # approved order carries no unexplained skip
-        # (tests/invariants/test_gate_properties.py).
-        return RiskGateResult(approved=True, checks=checks)
-
-    # Forex is exempt, for the same reason concentration exempts it: a
-    # currency conversion is not a position, and its notional is not
-    # comparable to an equity order's. Turnover in a CASH pair is real, so
-    # this is a known limitation rather than a claim that it does not
-    # matter (recorded in docs/SAFETY_ROADMAP.md).
-    if is_forex(inputs.sec_type):
-        return RiskGateResult(approved=True, checks=checks)
-
-    turnover = inputs.turnover
-    if turnover is None:
-        checks['daily_turnover'] = 'unevaluable:turnover-history-not-read'
-        return RiskGateResult(
-            approved=False,
-            reason='today\'s opening submissions were not read — refusing to open while a '
-                   'turnover cap is active (fail-closed)',
-            checks=checks,
-        )
-
-    # No fail-closed branch for an unvaluable order here, deliberately: the
-    # concentration check above already refuses a non-evaluable
-    # position_value for every non-CASH order, and CASH is exempt from this
-    # cap, so such an order can never reach this line. A branch that cannot
-    # fire is worse than no branch — it reads as protection while doing
-    # nothing. A zero notional DOES arrive here (concentration records
-    # skipped:zero-notional and allows it); it simply contributes nothing to
-    # the running total.
-    this_order = position_value if position_value > 0 else 0.0
-
-    # Two very different reasons a submission cannot be valued, and
-    # collapsing them was a footgun.
-    #
-    # LEGACY: written before order notionals were recorded at all, so the
-    # key is simply absent. Nothing is wrong with the system; there is
-    # history from before the feature existed. Refusing on this turned
-    # "enable the cap" into "no opens for the rest of today", which is how
-    # a safety control gets switched off and left off. It self-clears at
-    # the day boundary, so proceed on the lower bound (RiskGate.evaluate
-    # says so loudly when it reads the history).
-    #
-    # LIVE: the CURRENT build tried to value the order and could not. That
-    # is a real degradation of the input this cap runs on, and it is the
-    # fail-closed case the design wants.
-    spent = turnover.spent
-    if turnover.unvaluable:
-        checks['daily_turnover'] = 'unevaluable:turnover-history'
-        return RiskGateResult(
-            approved=False,
-            reason=f'{turnover.unvaluable} of today\'s opening submissions could not be valued '
-                   f'by this build, so today\'s turnover (>= ${spent:,.0f}) is only a '
-                   f'lower bound — refusing to open while a turnover cap is active '
-                   f'(fail-closed). This is a live valuation failure, not old history: '
-                   f'check that market data is flowing for the symbols being traded.',
-            checks=checks,
-        )
-
-    mine = turnover.spent_by_source
-    if strategy_cap > 0 and mine + this_order > strategy_cap:
-        checks['daily_turnover'] = 'fail'
-        return RiskGateResult(
-            approved=False,
-            reason=f'daily turnover cap for {turnover.source_name}: '
-                   f'${mine:,.0f} opened today + ${this_order:,.0f} this order '
-                   f'> ${strategy_cap:,.0f}',
-            checks=checks,
-        )
-    if account_cap > 0 and spent + this_order > account_cap:
-        checks['daily_turnover'] = 'fail'
-        return RiskGateResult(
-            approved=False,
-            reason=f'daily account turnover cap: ${spent:,.0f} opened today + '
-                   f'${this_order:,.0f} this order > ${account_cap:,.0f}',
-            checks=checks,
-        )
-    checks['daily_turnover'] = 'pass'
+    for name, check in _CHECKS:
+        record, reason = check(limits, inputs)
+        if record:
+            checks[name] = record
+        if reason:
+            return RiskGateResult(approved=False, reason=reason, checks=checks)
     return RiskGateResult(approved=True, checks=checks)
