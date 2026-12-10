@@ -19,18 +19,25 @@ loader, the real hand-off and a real ``AutoExecutor`` over temporary databases.
 Only the three network-facing constructors (RPC client, RPC server, message bus)
 and the broker SDK are stand-ins. No socket is opened and nothing is placed.
 """
+import ast
+import asyncio
 import datetime as dt
 import logging
+from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import AsyncMock, MagicMock
 
 import pandas as pd
 import pytest
+import yaml
+from hypothesis import HealthCheck, given, settings, strategies as st
+from ib_async import Contract
 
 import trader.strategy.strategy_runtime as runtime_module
 from review.test_review_strategy_contract import FakeResult, LifecycleSDK, _write_strategy
 from trader.objects import Action, BarSize
 from trader.strategy.auto_executor import AutoExecutor, SignalWork
+from trader.strategy.signal_handoff import build_signal_work
 from trader.strategy.strategy_runtime import StrategyRuntime
 from trader.trading.strategy import Signal, Strategy, StrategyContext, StrategyState
 
@@ -601,3 +608,227 @@ class TestTheHandOffFeedsTheExecutorsGates:
         executor._load_open_view()
         managed, = executor.managed_positions()
         assert (managed['bar_size_seconds'], managed['session_tz']) == (60.0, 'Australia/Sydney')
+
+
+# ---------------------------------------------------------------------------
+# The two extractions, held to what they were extracted from.
+# ---------------------------------------------------------------------------
+
+class TestTheExecutorBuilder:
+    """``connect()`` builds the executor with ``_build_auto_executor`` and nothing else."""
+
+    def test_connect_installs_exactly_what_the_builder_returns(self, service, monkeypatch):
+        built = object()
+        monkeypatch.setattr(StrategyRuntime, '_build_auto_executor', lambda self: built)
+        assert service(trading_mode='live').auto_executor is built
+
+    @settings(max_examples=60, deadline=None, suppress_health_check=list(HealthCheck))
+    @given(mode=st.none() | st.text(max_size=8) | st.sampled_from(['paper', 'live', 'Paper', 'paper ', ' paper']))
+    def test_for_every_mode_the_executor_is_paper_only_for_the_exact_word(self, tmp_path, mode):
+        runtime = StrategyRuntime.__new__(StrategyRuntime)
+        runtime.duckdb_path = str(tmp_path / 'trading.duckdb')
+        runtime.event_store = None
+        runtime.trading_mode = mode
+        executor = runtime._build_auto_executor()
+        try:
+            assert executor.paper_trading is (mode == 'paper')
+            assert executor.authority_check == runtime._opening_authorized
+        finally:
+            executor.intents.journal.close()
+
+    def test_a_failure_to_build_it_is_a_connection_failure_of_the_service(self, service, monkeypatch):
+        """The builder runs inside connect()'s own error handling, as the inline
+        construction did."""
+        from trader.common.exceptions import TraderConnectionException
+
+        def cannot(self):
+            raise OSError('trading database is locked')
+        monkeypatch.setattr(StrategyRuntime, '_build_auto_executor', cannot)
+        with pytest.raises(TraderConnectionException):
+            service(trading_mode='paper')
+
+
+def _calls(name):
+    """Every call of ``name`` (as a function or a method) inside a function under
+    trader/, as (file, enclosing function, call node)."""
+    found = []
+    root = Path(runtime_module.__file__).resolve().parents[1]
+    for path in sorted(root.rglob('*.py')):
+        tree = ast.parse(path.read_text())
+        for function in ast.walk(tree):
+            if not isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for node in ast.walk(function):
+                if isinstance(node, ast.Call):
+                    called = node.func.attr if isinstance(node.func, ast.Attribute) else getattr(node.func, 'id', None)
+                    if called == name:
+                        found.append((str(path.relative_to(root)), function.name, node))
+    return found
+
+
+class TestThereIsOneHandOff:
+    """The executor skips its authority check for work that carries an empty
+    generation. That is safe only while every ``SignalWork`` is built in one
+    place, by one mapping, with the deployment's generation on it."""
+
+    def test_signal_work_is_constructed_in_one_place_with_every_field_stated(self):
+        sites = _calls('SignalWork')
+        assert [(file, function) for file, function, _ in sites] == [('strategy/signal_handoff.py', 'build_signal_work')]
+        stated = {keyword.arg for keyword in sites[0][2].keywords}
+        assert stated == set(SignalWork.__dataclass_fields__), 'a field left to its default is a gate left unfed'
+        assert 'deployment_generation' in stated
+
+    def test_the_mapping_is_called_from_one_place(self):
+        assert [(file, function) for file, function, _ in _calls('build_signal_work')] == [
+            ('strategy/strategy_runtime.py', '_submit_auto_execution')]
+
+    def test_the_executor_is_handed_signals_from_one_place(self):
+        assert [(file, function) for file, function, _ in _calls('submit_signal')] == [
+            ('strategy/strategy_runtime.py', '_submit_auto_execution')]
+
+    @pytest.mark.parametrize('state', list(StrategyState))
+    def test_what_the_runtime_hands_over_is_what_the_mapping_built(self, state):
+        context = dict(paper_only=True, pyramid_max_adds=2, trade_amount=2000.0, manifest_allowed_conids=[1111],
+                       manifest_max_opens_per_day=3, params={'SESSION_TZ': 'Asia/Hong_Kong'})
+        signal = _buy(probability=0.37, risk=0.81, close_by_time=dt.time(15, 45), max_hold_bars=12)
+        handed = _captured_work(context, state, signal)
+        values = dict(name='mapped', bar_size=BarSize.Mins5, conids=[1111, 2222], universe=None,
+                      historical_days_prior=0, paper_only=False, storage=None, universe_accessor=None,
+                      logger=logging, auto_execute=True, deployment_generation='g' * 32)
+        values.update(context)
+        assert handed == build_signal_work(signal, StrategyContext(**values), state, 2222, BAR,
+                                           name='mapped', bar_size=BarSize.Mins5)
+
+    def test_a_bar_size_that_cannot_be_read_is_an_unknown_interval(self):
+        """The runtime reads the strategy's bar size under a guard, as the inline
+        code did: unreadable is unknown, and unknown refuses the open."""
+        class Unreadable(Strategy):
+            @property
+            def bar_size(self):
+                raise RuntimeError('no bar size')
+
+        handed = []
+        runtime = StrategyRuntime.__new__(StrategyRuntime)
+        runtime.auto_executor = SimpleNamespace(submit_signal=handed.append)
+        runtime._submit_auto_execution(Unreadable(), 1111, _buy(), BAR)
+        assert handed[0].bar_size_seconds == 0.0
+
+
+# ---------------------------------------------------------------------------
+# The first subscription of a strategy is made by the service's own startup.
+# ---------------------------------------------------------------------------
+
+class _NoTicks:
+    """Stands in for the ticker subscription: nothing ever arrives."""
+
+    def __class_getitem__(cls, item):
+        return cls
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def subscriber(self, topic):
+        return SimpleNamespace(subscribe=lambda observer: SimpleNamespace(dispose=lambda: None))
+
+    def subscriber_close(self):
+        pass
+
+
+class _NoHistory:
+    """Stands in for the IB history link: connected, and never asked for a bar."""
+    connected = True
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def connect_async(self):
+        pass
+
+    def shutdown(self):
+        pass
+
+
+def _row(conid, symbol):
+    return Contract(conId=conid, symbol=symbol, secType='STK', exchange='SMART', primaryExchange='ASX')
+
+
+def _started(runtime, tmp_path, monkeypatch, rows, conids):
+    """Run the real startup of a connected service as far as its history backfill
+    and stop it there, before any reconcile pass. Returns the strategy, the
+    conIds it is routed and the conIds the trader service was asked to publish."""
+    _wire_broker(runtime, monkeypatch)                    # no worker thread, and no SDK that could dial anything
+    module = _write_strategy(tmp_path / 'strategies', 'watcher', _STRATEGY_SOURCE)
+    Path(runtime.strategy_config_file).write_text(yaml.safe_dump({'strategies': [dict(
+        name='watcher', module=str(module), class_name='Watcher', bar_size='1 min', conids=list(conids),
+        historical_days_prior=0)]}))
+    published = []
+    trader = SimpleNamespace(
+        get_status=lambda: {'boot_id': 'boot'},
+        resolve_symbol=lambda conid: list(rows.get(conid, [])),
+        publish_contract=lambda contract, delayed=False: published.append(contract.conId))
+    runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: trader, connect=AsyncMock(),
+                                            close=lambda: None)
+    runtime.zmq_messagebus_client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock(), write=MagicMock())
+    runtime.zmq_strategy_rpc_server = SimpleNamespace(serve=AsyncMock(), aclose=AsyncMock())
+    monkeypatch.setattr(runtime_module, 'TopicPubSub', _NoTicks)
+    monkeypatch.setattr(runtime_module, 'IBHistoryWorker', _NoHistory)
+
+    async def startup():
+        subscribed = asyncio.Event()
+
+        async def backfill(retry_failed=False):
+            subscribed.set()                              # every startup subscription is behind us
+            await asyncio.Event().wait()                  # and the reconcile loop is never reached
+        runtime.get_historical_data = backfill
+        service_task = asyncio.ensure_future(runtime.run())
+        reached = asyncio.ensure_future(subscribed.wait())
+        await asyncio.wait({service_task, reached}, return_when=asyncio.FIRST_COMPLETED)
+        strategy = runtime.get_strategy('watcher')
+        seen = (strategy,
+                sorted(conid for conid, subscribers in runtime.strategies.items() if strategy in subscribers),
+                list(published))
+        for task in (service_task, reached):
+            task.cancel()
+        outcome, _ = await asyncio.gather(service_task, reached, return_exceptions=True)
+        assert isinstance(outcome, asyncio.CancelledError), f'the service never reached its backfill: {outcome!r}'
+        return seen
+
+    return asyncio.run(startup())
+
+
+class TestWhatTheServiceSubscribesAtStartup:
+    """The reconcile loop repeats every subscription thirty seconds later, with
+    its own copy of the lookup. The first one is made by the startup itself and
+    decides which instrument a strategy's first bars are for."""
+
+    def test_every_declared_instrument_is_routed_and_published_once(self, service, tmp_path, monkeypatch):
+        rows = {1111: [_row(1111, 'WDS')], 2222: [_row(2222, 'BHP')], 3333: [_row(3333, 'CSL')]}
+        strategy, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows,
+                                               [1111, 2222, 3333])
+        assert routed == [1111, 2222, 3333] and published == [1111, 2222, 3333]
+        assert strategy.state != StrategyState.ERROR
+
+    def test_the_row_subscribed_is_the_one_for_the_conid_that_was_asked(self, service, tmp_path, monkeypatch):
+        """The trader answers an integer conId with at most one row. If it ever
+        answers with more, the strategy is routed the instrument it asked for."""
+        rows = {2222: [_row(2222, 'BHP'), _row(999, 'OTHER')]}
+        _, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows, [2222])
+        assert routed == [2222] and published == [2222]
+
+    def test_an_instrument_nobody_can_resolve_is_not_routed_and_puts_the_strategy_in_error(
+            self, service, tmp_path, monkeypatch):
+        """At startup, unlike in the reconcile loop, an unresolvable conId is
+        the strategy's failure and not only a skipped subscription."""
+        rows = {1111: [_row(1111, 'WDS')]}
+        strategy, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows,
+                                               [1111, 404])
+        assert routed == [1111] and published == [1111]
+        assert strategy.state == StrategyState.ERROR
+
+    @pytest.mark.xfail(strict=True, reason=(
+        'BUG-22: at startup too, the first definition resolve_symbol returns is subscribed without '
+        'checking that its conId is the one that was asked for'))
+    def test_a_definition_for_another_conid_is_never_subscribed_in_its_place(self, service, tmp_path, monkeypatch):
+        rows = {2222: [_row(999, 'OTHER')]}
+        _, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows, [2222])
+        assert 999 not in routed and 999 not in published

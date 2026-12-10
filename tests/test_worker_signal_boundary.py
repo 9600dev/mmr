@@ -42,6 +42,7 @@ from hypothesis import HealthCheck, given, settings, strategies as st
 from ib_async import Contract, Ticker
 
 import trader.strategy.callback_worker as callback_worker
+import trader.trading.signal_codec as signal_codec
 from review.test_review_strategy_contract import _make_runtime
 from trader.objects import Action, BarSize
 from trader.strategy.callback_worker import (
@@ -247,6 +248,72 @@ class TestWhatTheParentRefusesToAccept:
         before = json.dumps(payload, sort_keys=True)
         _signal_from_dict(payload)
         assert json.dumps(payload, sort_keys=True) == before
+
+
+def _text(error, function, argument):
+    with pytest.raises(error) as refusal:
+        function(argument)
+    return str(refusal.value)
+
+
+class TestTheWordsOfARefusal:
+    """A refused signal ends in the service log as ``strategy worker <name> failed:
+    <type>: <text>``. These are the texts, word for word: they are what an
+    operator greps for, and the spec under tests/invariants deliberately says
+    only THAT a payload is refused and which number a refusal is about."""
+
+    @pytest.mark.parametrize('returned, kind', [({'action': 'BUY'}, 'dict'), ('BUY', 'str'), (7, 'int'),
+                                                (0.5, 'float'), ([], 'list'), (('BUY',), 'tuple')])
+    def test_a_return_value_that_is_not_a_signal(self, returned, kind):
+        assert _text(TypeError, _signal_dict, returned) == f'on_prices must return Signal or None, got {kind}'
+
+    @pytest.mark.parametrize('payload', [[], 'BUY', 7, {}, {'action': 'BUY'}, {**_wire(), 'order_type': 'MKT'}])
+    def test_a_payload_that_is_not_a_signals_fields(self, payload):
+        assert _text(ValueError, _signal_from_dict, payload) == 'malformed strategy signal response'
+
+    @pytest.mark.parametrize('field', sorted(FIELDS))
+    def test_a_payload_with_one_field_missing(self, field):
+        payload = _wire()
+        del payload[field]
+        assert _text(ValueError, _signal_from_dict, payload) == 'malformed strategy signal response'
+
+    @pytest.mark.parametrize('changes', [dict(source_name=7), dict(source_name=None), dict(metadata=[1]),
+                                         dict(metadata='x'), dict(source_name=None, metadata=None)])
+    def test_a_name_or_metadata_of_the_wrong_type(self, changes):
+        assert _text(ValueError, _signal_from_dict, _wire(**changes)) == (
+            'signal source_name and metadata must be a string and a mapping')
+
+    @pytest.mark.parametrize('field', ['probability', 'risk', 'quantity'])
+    @pytest.mark.parametrize('value', [float('nan'), float('inf'), None, True, '0.5'])
+    def test_a_number_that_cannot_be_used(self, field, value):
+        assert _text(ValueError, _signal_from_dict, _wire(**{field: value})) == (
+            f'signal {field} must be finite numeric data')
+
+    def test_only_the_first_unusable_number_is_named(self):
+        nan = float('nan')
+        assert _text(ValueError, _signal_from_dict, _wire(probability=nan, risk=nan, quantity=nan)) == (
+            'signal probability must be finite numeric data')
+        assert _text(ValueError, _signal_from_dict, _wire(risk=nan, quantity=nan)) == (
+            'signal risk must be finite numeric data')
+        assert _text(ValueError, _signal_from_dict, _wire(quantity=nan)) == (
+            'signal quantity must be finite numeric data')
+
+
+class TestTheContractsSecondOpinion:
+    """The numeric admission carries a contract that compares it, on every call,
+    with a second statement of the same rule (``signal_codec._first_unusable``,
+    written without ``math.isfinite``). The second statement is code as well;
+    this is its table, and the admission's."""
+
+    @pytest.mark.parametrize('numbers, named', [
+        ((0.62, 0.31, 7.0), None), ((0, 1, -3), None), ((-0.0, 1e308, 5e-324), None),
+        ((float('nan'), 0.31, 7.0), 'probability'), ((float('-inf'), float('nan'), 7.0), 'probability'),
+        ((0.62, float('inf'), float('nan')), 'risk'), ((0.62, '0.3', None), 'risk'),
+        ((0.62, 0.31, True), 'quantity'), ((0.62, 0.31, [7.0]), 'quantity'),
+        ((None, None, None), 'probability')])
+    def test_both_statements_name_the_first_number_that_cannot_be_used(self, numbers, named):
+        assert signal_codec._first_unusable(*numbers) == named
+        assert signal_codec.first_non_finite(*numbers) == named
 
 
 _JSON = st.recursive(
