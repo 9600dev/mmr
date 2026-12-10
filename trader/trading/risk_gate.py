@@ -188,15 +188,27 @@ class RiskGate:
                     "order-notional recording, so today's turnover (>= $%s) is a LOWER "
                     "BOUND. Proceeding on it; this clears at the day boundary.",
                     legacy, f'{spent:,.0f}')
-            inputs = replace(inputs, turnover=TurnoverHistory(
-                source_name=signal.source_name,
-                spent=spent,
-                spent_by_source=spent_by_strategy.get(signal.source_name, 0.0),
-                unvaluable=unvaluable))
+            if unvaluable:
+                # A day holding a submission this build could not value is
+                # refused on that count alone: the decision reads neither owner
+                # field then. So the signal is not asked who it is, as it never
+                # was on this path — whatever it would answer.
+                history = TurnoverHistory(
+                    source_name='', spent=spent, spent_by_source=0.0, unvaluable=unvaluable)
+            else:
+                history = TurnoverHistory(
+                    source_name=signal.source_name,
+                    spent=spent,
+                    spent_by_source=spent_by_strategy.get(signal.source_name, 0.0),
+                    unvaluable=unvaluable)
+            inputs = replace(inputs, turnover=history)
             result = gate_decision(self.limits, inputs)
         if result.approved:
             account_cap, strategy_cap = turnover_caps(self.limits)
-            if (account_cap > 0 or strategy_cap > 0) and is_forex(sec_type):
+            # "The caps are on" is the NEGATION of "both are off", not "one is
+            # positive": the two differ for a NaN cap, which is on (it reads
+            # the day and binds nothing) and for which this line was logged.
+            if not (account_cap <= 0 and strategy_cap <= 0) and is_forex(sec_type):
                 logging.debug('daily turnover cap does not apply to a CASH order')
             logging.debug(f'risk gate approved signal from {signal.source_name}')
         return result
