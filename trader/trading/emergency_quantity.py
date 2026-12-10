@@ -26,6 +26,24 @@ WHY THIS MODULE EXISTS
 The two steps stay separate because the executor reads the broker position
 only after step 1 has not refused; nothing here does I/O.
 
+WHAT IS READ, AND WHEN
+    ``emergency_inventory`` reads its observations in order, and of each one
+    only the facts that decide something, in the order the inline loop it
+    replaced read them: nothing more about a close request that was never
+    submitted or an older holding's receipt, no fill before the broker identity
+    is known to be unambiguous, no entry bar unless a later entry could make
+    the request obsolete, and nothing at all past a refusal. For plain
+    ``IntentObservation`` values that order is invisible. The executor goes
+    through ``emergency_inventory_as_reached`` instead, which hands the sizing
+    ``OnDemand`` observations in an ``AsReached`` book: memory is read when -
+    and only when - the sizing asks. It matters when memory is not what it
+    should be. Gathered up front, a payload the sizing has no reason to look at
+    (a never-submitted close whose ``order_ids`` is null) stopped an emergency
+    exit that could be sized, and a default standing in for a fact that could
+    not be read (an opening with no entry bar) sized one that had always been
+    refused - both measured against the inline loop on 2026-12-10, on books no
+    writer produces today.
+
 The contracts are ``deal.ensure`` / ``deal.raises`` only, on purpose:
 ``deal.has()`` / ``deal.pure`` swap ``sys.stdout``, ``sys.stderr`` and
 ``socket.socket`` process-wide for the duration of every call, and these
@@ -35,7 +53,7 @@ event loop.
 
 import functools
 import math
-from typing import NamedTuple, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, Iterator, List, NamedTuple, Optional, Tuple
 
 import deal
 
@@ -68,7 +86,9 @@ class IntentObservation(NamedTuple):
     ``ambiguous``             one of those rows carries an ambiguous broker identity.
     ``checkpoint``            how much of the intent's fills the published quantity already includes.
     ``covered``               (opening) the captured explicit exit authority accepts this opening.
-    ``entry``                 (opening) its entry bar, as canonical text.
+    ``entry``                 (opening) its entry bar, as canonical text. Compared only for an
+                              opening with unseen fills that a request bound to an entry does
+                              not cover; None is no entry, and comparing it is an error.
     """
     opening: bool
     unsubmitted_close: bool
@@ -83,6 +103,68 @@ class IntentObservation(NamedTuple):
     entry: Optional[str]
 
 
+class OnDemand:
+    """An ``IntentObservation`` whose facts are read when the sizing asks for them.
+
+    ``OnDemand(opening=..., fills=..., ...)`` takes one function of no
+    arguments per fact. Asking for a fact calls its function - once; the answer
+    is kept - and a fact nobody asks for is never read. A function that raises
+    is the fact that could not be read: the exception reaches whoever asked,
+    and asking again reads again.
+
+    It is not a tuple: only reading a fact by name works. ``read()`` shows the
+    facts read so far.
+    """
+    __slots__ = ('_sources', '_known')
+
+    def __init__(self, **sources: Callable[[], Any]) -> None:
+        self._sources = sources
+        self._known: Dict[str, Any] = {}
+
+    def __getattr__(self, fact: str) -> Any:
+        # Reached only for names that are not attributes: the facts.
+        if fact.startswith('_') or fact not in self._sources:
+            raise AttributeError(fact)
+        if fact not in self._known:
+            self._known[fact] = self._sources[fact]()
+        return self._known[fact]
+
+    def read(self) -> Dict[str, Any]:
+        """The facts read so far, by name (a copy)."""
+        return dict(self._known)
+
+
+class AsReached:
+    """A book of observations taken from ``source`` only as far as it is read.
+
+    Iterating yields what was already taken and then takes on; iterating again
+    replays (the contract on ``emergency_inventory`` re-reads the book it has
+    just sized). Nothing is taken from ``source`` until the sizing reaches it,
+    so an intent past a refusal is never looked at. ``reached()`` shows the
+    observations taken so far.
+    """
+    __slots__ = ('_source', '_reached')
+
+    def __init__(self, source: Iterable[Any]) -> None:
+        self._source = iter(source)
+        self._reached: List[Any] = []
+
+    def __iter__(self) -> Iterator[Any]:
+        position = 0
+        while True:
+            if position == len(self._reached):
+                try:
+                    self._reached.append(next(self._source))
+                except StopIteration:
+                    return
+            yield self._reached[position]
+            position += 1
+
+    def reached(self) -> Tuple[Any, ...]:
+        """The observations taken so far, in order."""
+        return tuple(self._reached)
+
+
 class EmergencySizing(NamedTuple):
     """``quantity`` is what the holding owns now; it is 0.0 whenever ``refusal``
     says why nothing may be sized or ``superseded`` says the request is obsolete
@@ -92,7 +174,9 @@ class EmergencySizing(NamedTuple):
     superseded: bool
 
 
-@deal.raises(TypeError, ValueError, OverflowError)  # a `filled` cell that is not a number at all
+# A `filled` cell that is not a number at all, and an opening's entry bar that
+# is None where it has to be compared: both raised out of the inline loop too.
+@deal.raises(TypeError, ValueError, OverflowError)
 @deal.ensure(
     lambda _: _.result.refusal is None or _.result.refusal in REFUSALS)
 @deal.ensure(
@@ -125,7 +209,9 @@ def emergency_inventory(
     """What the holding owns now, from the published quantity and unseen fills.
 
     ``owned_quantity``  the last published attributed quantity.
-    ``observations``    one per intent of the (strategy, instrument), in journal order.
+    ``observations``    one per intent of the (strategy, instrument), in journal order:
+                        ``IntentObservation`` values, or anything that answers to the
+                        same names and can be iterated twice (``OnDemand`` in ``AsReached``).
     ``scoped``          the exit request captured an explicit authority (a strategy SELL).
     ``expected_entry``  the entry bar the request is bound to (a timer), or None.
 
@@ -133,6 +219,10 @@ def emergency_inventory(
     them, a reducing order of the CURRENT holding subtracts them. Reducing
     orders of an older holding and close requests that were never submitted
     contribute nothing.
+
+    The order of the reads below is part of the behaviour (see the module
+    header): a fact is read only where it decides something, and none after a
+    refusal or a supersession. The clauses above read nothing the body did not.
     """
     quantity = owned_quantity
     opening_delta = 0.0
@@ -157,14 +247,22 @@ def emergency_inventory(
         if not all(math.isfinite(value) and value >= 0 for value in fills):
             return EmergencySizing(0.0, UNREADABLE_FILLS, False)
         delta = max(0.0, sum(fills) - observation.checkpoint)
-        if delta > 0 and observation.opening and scoped and not observation.covered:
+        # Read for every receipt that counts, with or without unseen fills: an
+        # authority that cannot be read stops the sizing, it is not skipped.
+        covered = observation.covered
+        if delta > 0 and observation.opening and scoped and not covered:
             return EmergencySizing(0.0, OUTSIDE_AUTHORITY, False)
-        if (delta > 0 and observation.opening and not observation.covered and expected_entry is not None
-                and observation.entry is not None and observation.entry > expected_entry):
-            # Storage may still expose the old entry while a fresh broker
-            # receipt proves a later BUY now owns the holding period. Do not
-            # execute its old timer.
-            return EmergencySizing(0.0, None, True)
+        if delta > 0 and observation.opening and not covered and expected_entry is not None:
+            # An opening's entry is text. One that is None is not "no later
+            # entry": the comparison below raises TypeError, as it did inline,
+            # and nothing is sized. (A guard that skipped the comparison
+            # instead sized a reduction the inline loop had refused.)
+            entry: Any = observation.entry
+            if entry > expected_entry:
+                # Storage may still expose the old entry while a fresh broker
+                # receipt proves a later BUY now owns the holding period. Do
+                # not execute its old timer.
+                return EmergencySizing(0.0, None, True)
         if observation.opening:
             opening_delta += delta
         else:
@@ -173,6 +271,33 @@ def emergency_inventory(
     if opening_delta > 0 and reducing_delta >= owned_quantity:
         return EmergencySizing(0.0, CROSSED_FLAT, False)
     return EmergencySizing(quantity, None, False)
+
+
+def emergency_inventory_as_reached(
+    owned_quantity: float,
+    source: Iterable[OnDemand],
+    scoped: bool,
+    expected_entry: Optional[str],
+) -> EmergencySizing:
+    """``emergency_inventory`` over observations that are read as it asks.
+
+    ``source`` yields one ``OnDemand`` per intent, in journal order, and is
+    advanced only as far as the sizing goes (it may be a generator).
+
+    A fact that cannot be read surfaces as the exception its read raised. The
+    ``deal.raises`` declaration on ``emergency_inventory`` is about its own
+    arithmetic over plain values and would re-label anything else as a contract
+    error; a read can fail with anything, and the inline loop let that reach
+    the executor's handler as itself.
+    """
+    # Typed Any: the book answers to the names of an IntentObservation and can
+    # be iterated twice, which is all the sizing and its contract ask of it.
+    book: Any = AsReached(source)
+    try:
+        return emergency_inventory(owned_quantity, book, scoped, expected_entry)
+    except deal.RaisesContractError as undeclared:
+        unreadable: BaseException = undeclared.__cause__ or undeclared
+    raise unreadable
 
 
 @deal.ensure(

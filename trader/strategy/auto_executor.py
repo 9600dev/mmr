@@ -68,7 +68,7 @@ from trader.strategy.execution_intents import IntentStore, TERMINAL, merge_exit_
 # re-exported here because callers and tests import it from this module.
 from trader.strategy.execution_queue import ExecutionWorkQueue, ManagementWork, OperatorWork
 from trader.objects import Action
-from trader.trading.emergency_quantity import IntentObservation, emergency_inventory, emergency_reduction_quantity
+from trader.trading.emergency_quantity import OnDemand, emergency_inventory_as_reached, emergency_reduction_quantity
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
 from trader.trading.signal_decision import decide
@@ -885,6 +885,26 @@ def _naive(ts):
     if hasattr(ts, 'tzinfo') and ts.tzinfo is not None:
         return ts.astimezone(dt.timezone.utc).replace(tzinfo=None)
     return ts
+
+
+class _FilledCells:
+    """The ``filled`` cell of each broker row matched to one intent.
+
+    How many rows matched is known without reading a cell, and a cell is read
+    when it is iterated. The emergency sizing asks in that order - is there a
+    row, is its identity unambiguous, and only then what it filled - so a row
+    with no ``filled`` cell fails at the point the inline loop failed on it.
+    """
+    __slots__ = ('_rows',)
+
+    def __init__(self, rows):
+        self._rows = rows
+
+    def __len__(self):
+        return len(self._rows)
+
+    def __iter__(self):
+        return (row['filled'] for row in self._rows)
 
 
 # ---------------------------------------------------------------------------
@@ -2745,6 +2765,36 @@ class AutoExecutor:
         logging.critical('auto-executor: emergency exit pending for %s/%s; local durability is degraded',
                          strategy, conid)
 
+    def _emergency_facts(self, intent, rows, belongs, owned, checkpoints, scope) -> OnDemand:
+        """One cached intent as the emergency sizing may ask about it.
+
+        Each fact is the expression the inline loop evaluated, kept as it was
+        and evaluated when - and only if - the sizing asks: a cell that cannot
+        be read raises to the sizing at the point the loop would have raised,
+        and a cell the loop never looked at is never looked at. ``matched`` is
+        the broker rows of the intent, found once and shared by the two facts
+        that are read from them.
+        """
+        facts = OnDemand(
+            matched=lambda: [row for row in rows if belongs(row, self._broker_intent_id(intent),
+                                                             intent['payload'].get('order_ids', []))],
+            opening=lambda: intent['kind'] == 'OPEN',
+            unsubmitted_close=lambda: bool(self._unsubmitted_close(intent)),
+            ownership_proven=lambda: not (intent['payload'].get('attribution_unresolved')
+                                          or intent['payload'].get('ownership_epoch') is None),
+            current_holding=lambda: intent['payload']['ownership_epoch'] == owned.get('ownership_epoch'),
+            terminal=lambda: intent['status'] in TERMINAL,
+            unsent_waiting_close=lambda: (intent['kind'] == 'CLOSE' and intent['status'] == 'WAITING'
+                                          and not intent['payload'].get('proposal_id')
+                                          and not intent['payload'].get('order_ids')),
+            fills=lambda: _FilledCells(facts.matched),
+            ambiguous=lambda: any(row.get('identityAmbiguous', False) for row in facts.matched),
+            checkpoint=lambda: checkpoints.get(intent['intent_id'], 0.0),
+            covered=lambda: (intent['kind'] == 'OPEN' and scope is not None
+                             and self._scope_accepts_opening(scope, intent)),
+            entry=lambda: self._entry_text(intent['payload']['bar_ts']))
+        return facts
+
     def _retry_emergency_exits(self):
         with self._view_lock:
             pending = list(self._emergency_exits.values())
@@ -2860,34 +2910,20 @@ class AutoExecutor:
                     continue
                 # The size is decided by the pure, contracted
                 # trader.trading.emergency_quantity from what memory holds
-                # about each intent of this key; here those facts are read.
+                # about each intent of this key. Nothing is read here: the
+                # sizing is handed the intents one at a time, as it reaches
+                # them, and reads each fact when it asks (_emergency_facts) -
+                # as the loop that stood here did. A payload it has no reason
+                # to look at cannot stop the exit, and one it must look at
+                # stops it with the exception the read raised.
+                quantity = float(owned['quantity'])
                 checkpoints = owned.get('fill_checkpoints', {})
-                observations = []
-                for intent in self.intents.cached():
-                    if (intent['strategy'], intent['conid']) != (strategy, conid):
-                        continue
-                    record = intent['payload']
-                    opening = intent['kind'] == 'OPEN'
-                    matched = [row for row in rows if belongs(row, self._broker_intent_id(intent),
-                                                              record.get('order_ids', []))]
-                    observations.append(IntentObservation(
-                        opening=opening,
-                        unsubmitted_close=bool(self._unsubmitted_close(intent)),
-                        ownership_proven=not (record.get('attribution_unresolved')
-                                              or record.get('ownership_epoch') is None),
-                        current_holding=record.get('ownership_epoch') == owned.get('ownership_epoch'),
-                        terminal=intent['status'] in TERMINAL,
-                        unsent_waiting_close=(intent['kind'] == 'CLOSE' and intent['status'] == 'WAITING'
-                                              and not record.get('proposal_id')
-                                              and not record.get('order_ids')),
-                        fills=tuple(row.get('filled') for row in matched),
-                        ambiguous=any(row.get('identityAmbiguous', False) for row in matched),
-                        checkpoint=checkpoints.get(intent['intent_id'], 0.0),
-                        covered=bool(opening and matched and scope is not None
-                                     and self._scope_accepts_opening(scope, intent)),
-                        entry=self._entry_text(record['bar_ts']) if opening and matched else None))
-                sizing = emergency_inventory(
-                    float(owned['quantity']), tuple(observations), scope is not None,
+                sizing = emergency_inventory_as_reached(
+                    quantity,
+                    (self._emergency_facts(intent, rows, belongs, owned, checkpoints, scope)
+                     for intent in self.intents.cached()
+                     if (intent['strategy'], intent['conid']) == (strategy, conid)),
+                    scope is not None,
                     emergency.get('request_entry_bar_ts') or emergency.get('policy_entry_bar_ts'))
                 if sizing.refusal is not None:
                     raise AutoExecutionError(sizing.refusal)
