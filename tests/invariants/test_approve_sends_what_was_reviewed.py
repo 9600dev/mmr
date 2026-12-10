@@ -1,0 +1,535 @@
+"""Invariant of record: what approve sends is what was reviewed.
+
+A proposal is reviewed through its TRUSTED block
+(``MMR.proposal_detail(id)['trusted']``): the instrument, the side, the size
+and the execution spec. Everything else on the row - reasoning, thesis, source
+and the WHOLE metadata dict - is labelled UNTRUSTED: it is supplied by the
+proposer and any writer of the store can merge into it while the row is
+PENDING. The harm this file forbids is an order that differs from the one the
+reviewer approved:
+
+  * a different INSTRUMENT (another conId than the reviewed symbol's);
+  * a different SIDE;
+  * a different SIZE (not the reviewed quantity; more than the reviewed amount);
+  * a different ORDER (limit price, exit legs, time in force);
+
+and, because approval is retried after a lost reply, a retry that sends
+anything other than what the first attempt sent.
+
+Driven through the real ``MMR.propose`` / ``MMR.approve`` / ``proposal_detail``
+and a real ``ProposalStore`` on a temporary DuckDB file; only the RPC transport
+is replaced (``tests/approve_pipeline_fakes.py``), and it records every request
+that leaves the SDK for the trader. The server is deliberately absent: with
+``require_proposal_approval`` off (the code default and the shipped template)
+it consults no proposal at all, so the SDK is the only place these properties
+can hold.
+
+Four statements are FALSE today and are pinned ``xfail(strict=True)``:
+approval reads ``metadata['submission_quantity']`` ahead of the reviewed
+quantity (BUG-06) and ``metadata['con_id']`` instead of the reviewed symbol
+(BUG-07), the review block omits fields the order is built from (BUG-07), and
+a retry is rebuilt from metadata that may have changed since the first attempt
+(found while writing this file; not yet in the register). The counterexamples
+are pinned as explicit examples.
+"""
+from __future__ import annotations
+
+import copy
+import dataclasses
+from fractions import Fraction
+
+import pytest
+from hypothesis import HealthCheck, example, given, settings, strategies as st
+
+from approve_pipeline_fakes import (
+    AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NVDA, SHOP, Quote, RecordingRpc, make_sdk, sent,
+)
+from trader.trading.proposal import ExecutionSpec
+
+LAST = Quote().last            # the quote every instrument trades at in this file
+
+_SETTINGS = settings(max_examples=40, deadline=None,
+                     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+
+
+@pytest.fixture(scope='module')
+def store_path(tmp_path_factory):
+    """One proposal store for the module: every example adds its own rows."""
+    return str(tmp_path_factory.mktemp('reviewed') / 'proposals.duckdb')
+
+
+# --------------------------------------------------------------------------
+# Generators
+# --------------------------------------------------------------------------
+
+instruments = st.sampled_from(CATALOGUE)
+sides = st.sampled_from(['BUY', 'SELL'])
+quantities = st.one_of(
+    st.integers(min_value=1, max_value=50_000).map(float),
+    st.floats(min_value=0.001, max_value=50_000, allow_nan=False, allow_infinity=False))
+
+
+def _cents(value: float) -> float:
+    return round(value, 2)
+
+
+@st.composite
+def execution_specs(draw, side: str) -> ExecutionSpec:
+    """A spec propose accepts: every exit leg on its own side of the entry."""
+    order_type = draw(st.sampled_from(['MARKET', 'LIMIT']))
+    limit = draw(st.floats(min_value=5, max_value=900).map(_cents)) if order_type == 'LIMIT' else None
+    entry = limit if limit is not None else LAST           # a MARKET entry is judged against the quote
+    below = _cents(entry * draw(st.floats(min_value=0.05, max_value=0.9)))
+    above = _cents(entry * draw(st.floats(min_value=1.1, max_value=3.0)))
+    stop, target = (below, above) if side == 'BUY' else (above, below)
+    exits = ['NONE', 'BRACKET', 'STOP_LOSS'] + (['TRAILING_STOP'] if order_type == 'LIMIT' else [])
+    exit_type = draw(st.sampled_from(exits))
+    fields: dict = dict(order_type=order_type, limit_price=limit, exit_type=exit_type)
+    if exit_type == 'BRACKET':
+        fields.update(take_profit_price=target, stop_loss_price=stop)
+    elif exit_type == 'STOP_LOSS':
+        fields.update(stop_loss_price=stop)
+    elif exit_type == 'TRAILING_STOP':
+        if draw(st.booleans()):
+            fields.update(trailing_stop_percent=_cents(draw(st.floats(min_value=0.25, max_value=40))))
+        else:
+            fields.update(trailing_stop_amount=_cents(entry * draw(st.floats(min_value=0.02, max_value=0.5))))
+    tif = draw(st.sampled_from(['DAY', 'GTC', 'GTD']))
+    fields.update(tif=tif, good_till_date='20261231 16:00:00' if tif == 'GTD' else None,
+                  outside_rth=draw(st.booleans()), allow_overnight=draw(st.booleans()))
+    spec = ExecutionSpec(**fields)
+    assert spec.validate(action=side, reference_price=LAST) == [], 'the generator must emit valid specs'
+    return spec
+
+
+# (side, a spec that is valid for that side)
+sided_specs = sides.flatmap(lambda side: st.tuples(st.just(side), execution_specs(side)))
+
+
+# Keys a proposer may legitimately attach. None of them is one approve reads.
+_NOTES = st.dictionaries(
+    st.sampled_from(['note', 'batch', 'ticket', 'screen', 'risk_level', 'bar_ts']),
+    st.one_of(st.text(max_size=12), st.integers(-5, 5), st.floats(-1, 1), st.booleans(),
+              st.lists(st.integers(0, 9), max_size=3)),
+    max_size=3)
+_OWNERS = st.sampled_from(['orb_amd', 'vwap_reclaim', 'rebalance:s2p', 'llm'])
+_INTENTS = st.sampled_from(['orb_amd:open:7c1', 'vwap_reclaim:close:02', 'batch-2026-12-10/3'])
+
+
+@st.composite
+def forged_metadata(draw, *, must_have: str) -> dict:
+    """Any metadata dict a proposer could write, with ``must_have`` among its keys.
+
+    Drawn over the four keys approve reads from the blob today - the quantity
+    to submit, the conId to trade, the owner label and the intent id - plus
+    free-form notes.
+    """
+    metadata = dict(draw(_NOTES))
+    if must_have == 'submission_quantity' or draw(st.booleans()):
+        metadata['submission_quantity'] = draw(quantities)
+    if must_have == 'con_id' or draw(st.booleans()):
+        key = draw(st.sampled_from(['con_id', 'conId']))
+        metadata[key] = draw(instruments).con_id
+    if draw(st.booleans()):
+        metadata['strategy'] = draw(_OWNERS)
+    if draw(st.booleans()):
+        metadata['client_intent_id'] = draw(_INTENTS)
+    return metadata
+
+
+def _base_cost(request: dict, instrument, price: float = LAST) -> Fraction:
+    """What the order sent costs at ``price``, in the account's currency."""
+    return (Fraction(request['quantity']) * Fraction(price) * Fraction(FX[instrument.currency])
+            * Fraction(instrument.unit))
+
+
+_SLACK = 1 + Fraction(1, 10**9)       # binary floating point in the sizing, nothing more
+
+
+def _propose(sdk, instrument, side, *, metadata=None, **size):
+    """propose() for one listing. A refusal at the door is a legitimate fix:
+    then nothing is stored and nothing can be sent."""
+    try:
+        proposal_id, _, _ = sdk.propose(instrument.symbol, side, metadata=metadata, **size, **instrument.hints)
+    except ValueError:
+        return None
+    return proposal_id
+
+
+# --------------------------------------------------------------------------
+# 1. The order sent is the order shown for review (true today)
+# --------------------------------------------------------------------------
+
+# The execution fields the TRUSTED block shows today. (allow_overnight is sent
+# and not shown - the structural property further down pins that as a defect.)
+_SHOWN_EXECUTION_FIELDS = ('order_type', 'limit_price', 'exit_type', 'take_profit_price', 'stop_loss_price',
+                           'trailing_stop_percent', 'trailing_stop_amount', 'tif', 'outside_rth',
+                           'good_till_date')
+
+
+_PINS = ['resolved by propose', 'pinned by the caller', 'pinned by the caller, no venue hints']
+
+
+@_SETTINGS
+@example(instrument=BHP_ADR, sided_spec=('SELL', ExecutionSpec()), quantity=15.0, notes={},
+         pin='pinned by the caller, no venue hints')
+@given(instrument=instruments, sided_spec=sided_specs, quantity=quantities, notes=_NOTES,
+       pin=st.sampled_from(_PINS))
+def test_the_order_sent_is_the_order_shown_for_review(store_path, instrument, sided_spec, quantity, notes, pin):
+    """For ALL instruments, sides, quantities and execution specs: one request
+    leaves the SDK, and its instrument, side, size and execution spec are the
+    ones the TRUSTED block showed before approval.
+
+    The conId is pinned either by propose (resolved from the symbol and its
+    hints) or by the caller with the listing's own conId - the shape the
+    AutoExecutor uses, which must keep working. The third case gives no
+    exchange or currency at all: for the two listings that share the ticker
+    BHP only the pinned conId says which one, and that one is traded.
+    """
+    side, spec = sided_spec
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    metadata = dict(notes)
+    naming = dict(instrument.hints)
+    if pin != 'resolved by propose':
+        metadata['con_id'] = instrument.con_id
+    if pin == 'pinned by the caller, no venue hints':
+        naming = dict(sec_type=instrument.sec_type)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, quantity=quantity, execution=spec,
+                                    metadata=metadata, **naming)
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+
+    reply = sdk.approve(proposal_id)
+
+    assert reply.is_success(), reply.error
+    (request,) = sent(rpc)
+    assert request['contract'].symbol == trusted['symbol'] == instrument.symbol
+    assert request['contract'].conId == instrument.con_id, 'the listing the reviewed symbol and hints name'
+    assert request['contract'].secType == trusted['sec_type']
+    assert request['action'] == trusted['action'] == side
+    assert request['quantity'] == trusted['quantity'] == quantity
+    for name in _SHOWN_EXECUTION_FIELDS:
+        assert request['execution_spec'].get(name) == trusted[name], name
+    assert request['proposal_id'] == proposal_id
+
+
+# --------------------------------------------------------------------------
+# 2. Nothing outside the reviewed fields changes how many (BUG-06)
+# --------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-06: approve sends metadata['submission_quantity'] instead of the reviewed quantity "
+    '(sdk.py:2613); propose stores caller metadata verbatim and update_metadata merges any key'))
+@_SETTINGS
+@example(instrument=AMD, side='BUY', quantity=1.0, metadata={'submission_quantity': 5000}, when='at propose')
+@example(instrument=NVDA, side='SELL', quantity=1.0, metadata={'submission_quantity': 777},
+         when='merged while PENDING')
+@given(instrument=instruments, side=sides, quantity=quantities,
+       metadata=forged_metadata(must_have='submission_quantity'),
+       when=st.sampled_from(['at propose', 'merged while PENDING']))
+def test_no_metadata_changes_the_quantity_that_is_sent(store_path, instrument, side, quantity, metadata, when):
+    """For ALL metadata dicts - supplied at propose or merged while the row is
+    PENDING - the quantity sent is the reviewed quantity.
+
+    Counterexamples (assessment probes B1, B1b): quantity 1 with
+    ``{'submission_quantity': 5000}`` at propose sends 5000; a later
+    ``update_metadata(id, {'submission_quantity': 777})`` sends 777. The TRUSTED
+    block says 1 both times.
+    """
+    metadata = {key: value for key, value in metadata.items() if key not in ('con_id', 'conId')}
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id = _propose(sdk, instrument, side, quantity=quantity,
+                           metadata=copy.deepcopy(metadata) if when == 'at propose' else None)
+    if proposal_id is None:
+        assert sent(rpc) == []
+        return
+    if when == 'merged while PENDING':
+        sdk._proposal_store().update_metadata(proposal_id, copy.deepcopy(metadata))
+    reviewed = sdk.proposal_detail(proposal_id)['trusted']['quantity']
+    assert reviewed == quantity
+
+    sdk.approve(proposal_id)
+
+    assert [request['quantity'] for request in sent(rpc)] in ([], [reviewed])
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-06: an amount proposal carrying metadata['submission_quantity'] is not sized from its "
+    'amount at all - the metadata figure is sent (sdk.py:2613-2614)'))
+@_SETTINGS
+@example(instrument=AMD, side='BUY', amount=1000.0, forged=5000.0, when='at propose')
+@given(instrument=instruments, side=sides,
+       amount=st.floats(min_value=20_000, max_value=2_000_000).map(_cents),
+       forged=st.floats(min_value=1, max_value=1e9, allow_nan=False),
+       when=st.sampled_from(['at propose', 'merged while PENDING']))
+def test_no_metadata_makes_an_amount_proposal_spend_more_than_its_amount(
+        store_path, instrument, side, amount, forged, when):
+    """For ALL amounts and ALL forged quantities: the order sent for an amount
+    proposal costs no more than the reviewed amount in the account's currency.
+    """
+    metadata = {'submission_quantity': forged}
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id = _propose(sdk, instrument, side, amount=amount,
+                           metadata=dict(metadata) if when == 'at propose' else None)
+    if proposal_id is None:
+        assert sent(rpc) == []
+        return
+    if when == 'merged while PENDING':
+        sdk._proposal_store().update_metadata(proposal_id, dict(metadata))
+    assert sdk.proposal_detail(proposal_id)['trusted']['amount'] == amount
+
+    sdk.approve(proposal_id)
+
+    for request in sent(rpc):
+        assert _base_cost(request, instrument) <= Fraction(amount) * _SLACK
+
+
+# --------------------------------------------------------------------------
+# 3. Nothing outside the reviewed fields changes which instrument (BUG-07)
+# --------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-07: approve trades metadata['con_id'] and never compares it with the reviewed symbol "
+    '(sdk.py:2607-2610; propose skips resolution when the caller supplies a conId, sdk.py:2041)'))
+@_SETTINGS
+@example(reviewed=AMD, other=NVDA, side='BUY', key='con_id', when='at propose')
+@example(reviewed=NVDA, other=AMD, side='SELL', key='con_id', when='merged while PENDING')
+@given(reviewed=instruments, other=instruments, side=sides, key=st.sampled_from(['con_id', 'conId']),
+       when=st.sampled_from(['at propose', 'merged while PENDING']))
+def test_no_metadata_changes_the_instrument_that_is_traded(store_path, reviewed, other, side, key, when):
+    """For ALL pairs of listings: a proposal reviewed as one of them never
+    places an order in the other, whatever conId its metadata names.
+
+    Counterexample (assessment probe B2): ``propose('AAPL', 'BUY', quantity=1,
+    metadata={'con_id': 100})`` is shown as AAPL and places BUY 1 in conId 100.
+    Pinned here as AMD reviewed / NVDA traded, both ways the key can arrive.
+    """
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    metadata = {key: other.con_id}
+    proposal_id = _propose(sdk, reviewed, side, quantity=3.0,
+                           metadata=dict(metadata) if when == 'at propose' else None)
+    if proposal_id is None:
+        assert sent(rpc) == []
+        return
+    if when == 'merged while PENDING':
+        sdk._proposal_store().update_metadata(proposal_id, dict(metadata))
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+    assert (trusted['symbol'], trusted['sec_type'], trusted['currency']) == (
+        reviewed.symbol, reviewed.sec_type, reviewed.currency)
+
+    sdk.approve(proposal_id)
+
+    assert [request['contract'].conId for request in sent(rpc)] in ([], [reviewed.con_id])
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "BUG-07: propose writes the resolved conId into the CALLER's metadata dict, so a dict reused "
+    "for a second proposal pins the first proposal's instrument on it and approve trades that"))
+@_SETTINGS
+@example(first=AMD, second=NVDA, notes={'batch': 'monday-rebalance'})
+@given(first=instruments, second=instruments, notes=_NOTES)
+def test_a_metadata_dict_is_not_a_channel_between_two_proposals(store_path, first, second, notes):
+    """For ALL pairs of listings and ALL metadata dicts: proposing the second
+    listing with a dict that was already used for the first stores, and sends,
+    exactly what proposing it with a fresh copy does.
+
+    Counterexample (assessment probe E1, no forgery involved): one dict reused
+    for 'AMD' then 'NVDA' - the NVDA proposal is shown as NVDA and places AMD.
+    """
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    shared = copy.deepcopy(notes)
+    sdk.propose(first.symbol, 'BUY', quantity=2.0, metadata=shared, **first.hints)
+    reused, _, _ = sdk.propose(second.symbol, 'BUY', quantity=2.0, metadata=shared, **second.hints)
+    control, _, _ = sdk.propose(second.symbol, 'BUY', quantity=2.0, metadata=copy.deepcopy(notes),
+                                **second.hints)
+    store = sdk._proposal_store()
+    assert store.get(reused).metadata == store.get(control).metadata
+
+    sdk.approve(reused)
+
+    assert [request['contract'].conId for request in sent(rpc)] == [second.con_id]
+
+
+# --------------------------------------------------------------------------
+# 4. The review block shows every field the order is built from (BUG-07)
+# --------------------------------------------------------------------------
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-07: the TRUSTED block omits allow_overnight - whether an opening limit may trade in '
+    'the thin overnight session - although approve sends it (sdk.py:2461-2482)'))
+@_SETTINGS
+@example(instrument=AMD, sided_spec=('BUY', ExecutionSpec(order_type='LIMIT', limit_price=41.5,
+                                                         allow_overnight=True)))
+@given(instrument=instruments, sided_spec=sided_specs)
+def test_every_execution_field_that_is_sent_was_shown_for_review(store_path, instrument, sided_spec):
+    """For ALL execution specs: each field of the spec the trader receives is in
+    the TRUSTED block with the value that is sent. Today ``allow_overnight``
+    is sent and not shown."""
+    side, spec = sided_spec
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, quantity=5.0, execution=spec, **instrument.hints)
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+
+    sdk.approve(proposal_id)
+
+    (request,) = sent(rpc)
+    assert set(request['execution_spec']) <= {field.name for field in dataclasses.fields(ExecutionSpec)}
+    for name, value in request['execution_spec'].items():
+        assert name in trusted and trusted[name] == value, name
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'BUG-07: the TRUSTED block has no conId field, so a reviewer cannot see which listing '
+    'approval will trade (sdk.py:2461-2482)'))
+@_SETTINGS
+@example(instrument=BHP_ADR, side='SELL')
+@given(instrument=instruments, side=sides)
+def test_the_review_block_names_the_listing_that_is_traded(store_path, instrument, side):
+    """For ALL listings: the conId the trader receives is stated in the TRUSTED
+    block. Two listings share the ticker BHP here; only the conId tells them
+    apart for certain."""
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, quantity=5.0, **instrument.hints)
+    trusted = sdk.proposal_detail(proposal_id)['trusted']
+
+    sdk.approve(proposal_id)
+
+    (request,) = sent(rpc)
+    assert trusted.get('con_id', trusted.get('conId')) == request['contract'].conId
+
+
+# --------------------------------------------------------------------------
+# 5. A retry sends the order the first attempt sent (true today)
+# --------------------------------------------------------------------------
+
+_LOST = st.sampled_from(['the reply is lost after the trader placed', 'the request never arrives'])
+
+
+@_SETTINGS
+@example(instrument=AMD, side='BUY', amount=1200.0, first_last=10.0, move=0.5,
+         lost='the reply is lost after the trader placed')
+@given(instrument=instruments, side=sides,
+       amount=st.floats(min_value=200_000, max_value=5_000_000).map(_cents),
+       first_last=st.floats(min_value=1, max_value=400).map(_cents),
+       move=st.one_of(st.floats(min_value=0.3, max_value=0.7), st.floats(min_value=1.5, max_value=3.0)),
+       lost=_LOST)
+def test_a_retry_after_a_lost_reply_sends_the_order_that_was_first_sent(
+        store_path, instrument, side, amount, first_last, move, lost):
+    """For ALL amounts, prices and price moves: when the first submission is
+    ambiguous (the reply is lost, or the request never arrives) and the market
+    then moves, the retry carries the SAME instrument, side and quantity - an
+    amount is sized once. At most one order reaches the broker.
+
+    Re-sizing on the retry would send a different order under the same intent
+    id: a second order of another size, or - with a trader that refuses the
+    changed payload - a "never sent" record beside the live first order.
+    """
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    rpc.quote = Quote(last=first_last, ask=_cents(first_last * 1.01), bid=_cents(first_last * 0.99))
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, amount=amount, **instrument.hints)
+    if lost == 'the reply is lost after the trader placed':
+        rpc.lose_replies.append(TimeoutError('no reply within the RPC timeout'))
+    else:
+        rpc.faults['place_expressive_order'] = TimeoutError('no reply within the RPC timeout')
+
+    first = sdk.approve(proposal_id)
+
+    assert not first.is_success() and not first.not_submitted
+    (first_request,) = sent(rpc)
+    assert first_request['quantity'] >= 1
+    assert _base_cost(first_request, instrument, first_last) <= Fraction(amount) * _SLACK, (
+        'sized from the amount at the first price')
+
+    rpc.faults.clear()
+    moved = _cents(first_last * move)
+    rpc.quote = Quote(last=moved, ask=_cents(moved * 1.01), bid=_cents(moved * 0.99))
+    sdk.approve(proposal_id, resume=True)
+
+    first_request, retry = sent(rpc)
+    for name in ('action', 'quantity', 'execution_spec', 'client_intent_id', 'proposal_id'):
+        assert retry[name] == first_request[name], name
+    assert retry['contract'].conId == first_request['contract'].conId == instrument.con_id
+    assert len(rpc.trader.orders_for(proposal_id)) == 1
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'UNREGISTERED - found by WP-09, not in the gap register (the root of BUG-06 / BUG-07, on the '
+    'resume path): a RETRY is rebuilt from the metadata blob, which any writer may change while the '
+    'row is APPROVED. A merged client_intent_id makes the retry a NEW intent and the trader places '
+    'a SECOND order; a merged strategy / submission_quantity / con_id makes it a different payload, '
+    'whose refusal is filed FAILED / never sent beside the first order (sdk.py:2607-2613, 2681, 2699)'))
+@_SETTINGS
+@example(instrument=BHP, merged={'client_intent_id': 'orb_bhp:open:other'})
+@example(instrument=BHP, merged={'strategy': 'someone_else'})
+@example(instrument=BHP, merged={'submission_quantity': 99.0})
+@given(instrument=instruments, merged=forged_metadata(must_have='submission_quantity'))
+def test_nothing_merged_into_the_metadata_changes_a_retry(store_path, instrument, merged):
+    """For ALL metadata merged between an ambiguous first attempt and its
+    retry: the retry is the SAME request under the SAME intent id, at most one
+    order reaches the broker, and the proposal is not filed "never sent".
+
+    Counterexamples (this package's probes; the real server behaves the same):
+    the reply to BUY 40 BHP is lost after the trader placed it; ``update_
+    metadata(id, {'client_intent_id': ...})``; ``approve(resume=True)`` -> a
+    second BUY 40 under the new intent id, the row EXECUTED with only the
+    second order id. With ``{'strategy': ...}`` instead -> "intent ID reused
+    with a different account or payload" -> FAILED, flagged never-sent, one
+    order at the broker.
+    """
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, 'BUY', quantity=40.0, **instrument.hints)
+    rpc.lose_replies.append(TimeoutError('no reply within the RPC timeout'))
+    assert not sdk.approve(proposal_id).is_success()
+    assert len(rpc.trader.orders_for(proposal_id)) == 1
+
+    sdk._proposal_store().update_metadata(proposal_id, copy.deepcopy(merged))
+    retry_reply = sdk.approve(proposal_id, resume=True)
+
+    row = sdk._proposal_store().get(proposal_id)
+    assert len(rpc.trader.orders_for(proposal_id)) == 1, 'a second order was placed for one proposal'
+    first, *retries = sent(rpc)
+    for retry in retries:
+        for name in ('action', 'quantity', 'execution_spec', 'algo_name', 'client_intent_id'):
+            assert retry[name] == first[name], name
+        assert retry['contract'].conId == first['contract'].conId
+    assert retry_reply.not_submitted is False
+    assert not (row.status in ('FAILED', 'REJECTED', 'EXPIRED') and not row.order_ids), (
+        f'{row.status} with no order ids beside the order the first attempt placed')
+
+
+@_SETTINGS
+@given(instrument=instruments, side=sides, quantity=quantities,
+       amount=st.floats(min_value=20_000, max_value=2_000_000).map(_cents))
+def test_a_reviewed_quantity_is_sent_even_when_an_amount_is_also_set(
+        store_path, instrument, side, quantity, amount):
+    """For ALL proposals that state both: the reviewed quantity is the size.
+    The amount does not re-size it at approval."""
+    rpc = RecordingRpc()
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(instrument.symbol, side, quantity=quantity, amount=amount,
+                                    **instrument.hints)
+    assert sdk.proposal_detail(proposal_id)['trusted']['quantity'] == quantity
+
+    sdk.approve(proposal_id)
+
+    (request,) = sent(rpc)
+    assert request['quantity'] == quantity
+
+
+def test_the_catalogue_is_not_a_unit_fixture():
+    """The properties above mean little over one USD stock: pin what they run on."""
+    assert len({instrument.con_id for instrument in CATALOGUE}) == len(CATALOGUE) >= 7
+    assert {instrument.unit for instrument in CATALOGUE} == {1.0, 50.0, 100.0}
+    assert {instrument.currency for instrument in CATALOGUE} == {'USD', 'AUD', 'CAD'}
+    assert all(FX[instrument.currency] != 1.0 for instrument in CATALOGUE)
+    assert BHP.symbol == BHP_ADR.symbol and BHP.con_id != BHP_ADR.con_id
+    assert {AAPL_CALL.sec_type, ES_FUTURE.sec_type, SHOP.sec_type} == {'OPT', 'FUT', 'STK'}
+    assert Quote().bid < Quote().last < Quote().ask
