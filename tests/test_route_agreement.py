@@ -492,6 +492,12 @@ class TestTheResolver:
 # The RPC boundary
 # ---------------------------------------------------------------------------
 
+ORDER_ENTRIES = ('place_standalone_order', 'place_expressive_order', 'place_order_simple', 'resize_position')
+# (listing, currency) of a stock that names no exchange and that the chokepoint and the RPC boundary send to
+# two different venues.
+WHERE_THE_RULES_PART = (('PINK', ''), ('NYSENAT', 'CAD'), ('SEHK', 'HKD'))
+
+
 class TestTheRpcBoundary:
     @pytest.mark.parametrize('sec_type', SEC_TYPES)
     def test_it_reroutes_a_blank_exchange_or_a_listing_route_and_returns_anything_else_itself(self, sec_type):
@@ -511,12 +517,10 @@ class TestTheRpcBoundary:
 
     # Every ORDER entry of the RPC API, on the wire. (The only pin of these
     # was a check that the text `_routed(self.trader` occurs in their source.)
-    @pytest.mark.parametrize('shape', ['blank exchange', 'inventory record', 'home listing'])
-    @pytest.mark.parametrize('entry', ['place_standalone_order', 'place_expressive_order', 'place_order_simple', 'resize_position'])
-    @pytest.mark.asyncio
-    async def test_every_order_entry_sends_a_held_us_stock_through_smart(self, tmp_path, entry, shape):
-        contract = {'blank exchange': _contract('STK', '', 'NYSE'), 'inventory record': _contract('STK', 'NYSE', ''),
-                    'home listing': _contract('STK', 'NYSE', 'NYSE')}[shape]
+    @staticmethod
+    async def _through(entry, tmp_path, contract):
+        """The one order frame written when ``contract`` - the 100 shares held -
+        is handed to ``entry`` of the RPC API for an exit."""
         trader, ib, gateway = trader_on_real_ib(tmp_path, held=100)
         gateway.acknowledge_orders('Submitted')
         api = TraderServiceApi(trader)
@@ -533,9 +537,36 @@ class TestTheRpcBoundary:
                 result = await api.resize_position(contract, 60, client_intent_id='route-1')
             assert result.is_success(), result.error
             request, = gateway.place_requests()
-            assert (request.contract.exchange, request.contract.primaryExch, request.contract.conId) == ('SMART', 'NYSE', 100)
+            return request
         finally:
             close_trader(trader)
+
+    @pytest.mark.parametrize('shape', ['blank exchange', 'inventory record', 'home listing'])
+    @pytest.mark.parametrize('entry', ORDER_ENTRIES)
+    @pytest.mark.asyncio
+    async def test_every_order_entry_sends_a_held_us_stock_through_smart(self, tmp_path, entry, shape):
+        contract = {'blank exchange': _contract('STK', '', 'NYSE'), 'inventory record': _contract('STK', 'NYSE', ''),
+                    'home listing': _contract('STK', 'NYSE', 'NYSE')}[shape]
+        request = await self._through(entry, tmp_path, contract)
+        assert (request.contract.exchange, request.contract.primaryExch, request.contract.conId) == ('SMART', 'NYSE', 100)
+
+    # ... and it is the ENTRY that routes, not only the chokepoint behind it. The three shapes above cannot
+    # tell: the chokepoint's own rule sends each of them through SMART as well. A stock that names no exchange,
+    # is listed on a venue the chokepoint's list does not hold and is not in US dollars is where the two rules
+    # part (TestAContractWithNoExchange): left to the chokepoint it would go to that exchange directly.
+    @pytest.mark.parametrize('listing, currency', WHERE_THE_RULES_PART)
+    def test_left_to_the_chokepoint_these_would_go_to_their_listing_exchange(self, listing, currency):
+        contract = _contract('STK', '', listing, currency)
+        assert at_the_chokepoint(contract) == (listing, listing)
+        assert via_the_rpc_boundary(contract) == ('SMART', listing)
+
+    @pytest.mark.parametrize('listing, currency', WHERE_THE_RULES_PART)
+    @pytest.mark.parametrize('entry', ORDER_ENTRIES)
+    @pytest.mark.asyncio
+    async def test_every_order_entry_routes_before_the_chokepoint_does(self, tmp_path, entry, listing, currency):
+        request = await self._through(entry, tmp_path, _contract('STK', '', listing, currency))
+        assert (request.contract.exchange, request.contract.primaryExch) == ('SMART', listing)
+        assert (request.contract.conId, request.contract.currency) == (100, currency)
 
 
 # ---------------------------------------------------------------------------
