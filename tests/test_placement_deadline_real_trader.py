@@ -14,11 +14,17 @@ the whole placement is over, and the observable it returns emits on subscribe: t
 bounded wait starts when there is nothing left to wait for. Nothing bounds a
 placement, on any path.
 
-Every stall below is one production can produce: a broker hand-off that does not
-return, the SQLite sidecar held by the other service, the documented waits each
-ending just inside its own bound, a close queued behind another close's quote
-wait. They run on a virtual clock (``tests/order_lock_harness.py``), so the REAL
-23 s deadline is the one tested and a 60 s stall costs no time.
+The stalls below are ones production can produce: a broker hand-off that does not
+return, the documented waits each ending just inside its own bound, a close queued
+behind another close's quote wait - and time lost to the SQLite sidecar held by
+the other service. That last one is put on a single call here, the intent's claim,
+for 20 s and 30 s. No single sidecar call can take that long (its busy wait is
+five seconds, pinned in ``tests/test_placement_await_budget.py``): the figure
+stands for the SUM a placement can lose over its sidecar calls - the claim, the
+reservations read, the order-id reservation, the row read back, the final write -
+each waiting out its own five seconds. They run on a virtual clock
+(``tests/order_lock_harness.py``), so the REAL 23 s deadline is the one tested and
+a 60 s stall costs no time.
 
 Plain tests: a placement that ends inside the deadline is answered with its own
 result; an exit that queued past the deadline is at the broker in the end, whatever
@@ -71,7 +77,8 @@ def _broker_takes(trader, seconds, first_only=False):
 
 def _sidecar_held(trader, loop, seconds):
     """Another connection holds the sidecar's write lock: the intent claim (a
-    worker-thread call) takes ``seconds``."""
+    worker-thread call) takes ``seconds`` - the time a placement loses to the
+    sidecar over all its calls, put on the first of them."""
     journal = trader.server_order_journal()
     claim = journal.claim
 

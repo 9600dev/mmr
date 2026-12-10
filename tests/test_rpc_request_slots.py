@@ -278,7 +278,14 @@ def test_at_capacity_the_server_reads_nothing_more_until_a_slot_is_free_and_then
 
 
 def test_a_restart_with_requests_in_flight_starts_with_every_slot(rpc):
-    """Requests cancelled by a close are the fourth way a request can end."""
+    """Requests cancelled by a close are the fourth way a request can end.
+
+    What this pins is the outcome, and two things produce it today: a
+    cancelled request gives its slot back, and ``serve()`` starts with a new
+    set of slots. Either alone is enough - a cancelled request that kept its
+    slot passes here as long as the restart replaces the set - so this test
+    fails only when both are gone, which is when a restarted server would come
+    up ten slots short."""
     for _ in range(10):
         rpc.send('held')
     deadline = time.monotonic() + 10
