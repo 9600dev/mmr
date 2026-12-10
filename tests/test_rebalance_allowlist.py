@@ -12,9 +12,10 @@ functional test too, because no test executed it.
 Here every rule is the other way round: what the package MAY import, which members of the trading
 surface it may name (the surface is read off the real classes, so a method added to the SDK tomorrow is
 forbidden without anyone remembering to list it), what it may do with the SDK handle and the two stores,
-which SQL statements it may hold, which builtins and dunders it may touch, and exactly which commands
-``scripts/sleeve_upkeep.py`` may run. Anything else - including a new module - fails until it is added
-here by someone who has looked at it.
+which SQL statements it may hold, which builtins and dunders it may touch, which members of a file path
+it may name (it reads targets files and writes, renames and removes nothing: a YAML file is another way
+to change what trades), and exactly which commands ``scripts/sleeve_upkeep.py`` may run. Anything else -
+including a new module - fails until it is added here by someone who has looked at it.
 
 What a static check on Python cannot do is prove: it reads names, not types. A call made through a
 name the package already uses for its own data (``.append(`` on a DuckDB connection), or SQL assembled
@@ -453,6 +454,16 @@ def test_the_builtins_the_package_touches_are_the_listed_ones():
         assert refused not in BUILTINS_USED
 
 
+def test_the_only_dunder_names_the_package_refers_to_are_its_module_name_and_its_export_list():
+    """`__builtins__['getattr']` is getattr under a name the rule above does not know: __builtins__,
+    __loader__ and __spec__ are module globals, not members of builtins."""
+    allowed = {'__init__.py': {'__all__'}, '__main__.py': {'__name__'}}
+    for name in _modules():
+        dunders = {node.id for node in ast.walk(_tree(name))
+                   if isinstance(node, ast.Name) and node.id.startswith('__') and node.id.endswith('__')}
+        assert dunders == allowed.get(name, set()), f'trader/rebalance/{name}: {sorted(dunders)}'
+
+
 def test_getattr_only_ever_asks_for_close_and_type_only_ever_for_a_name():
     for name in _modules():
         parents = _parents(name)
@@ -599,7 +610,37 @@ def test_the_offline_bars_database_is_opened_read_only_and_the_journal_through_t
 
 
 # ---------------------------------------------------------------------------
-# 7. The holdings clamp is the contracted kernel
+# 7. Files: targets are read; nothing is written, renamed or removed
+# ---------------------------------------------------------------------------
+
+# A file is another way to change what trades: trader.yaml carries the risk limits, the trading
+# filter's YAML is reloaded live, strategy_runtime.yaml deploys a strategy. Per module, the names it
+# uses that are ALSO members of pathlib.Path (the comment says what each is here).
+PATH_MEMBERS = {
+    '__main__.py': {'root'},                             # logging.root
+    'fills.py': {'replace'},                             # datetime.replace(tzinfo=...)
+    'offline.py': {'expanduser', 'is_file'},
+    'propose.py': {'group'},                             # the proposal's position group
+    'render.py': {'group'},
+    'sdk_gateway.py': {'group', 'replace'},
+    'targets.py': {'expanduser', 'glob', 'home', 'is_dir', 'is_file', 'match', 'read_text', 'stem'},
+}
+
+
+@pytest.mark.parametrize('name', _modules())
+def test_a_module_names_only_the_listed_members_of_a_path_and_none_that_writes(name):
+    import pathlib
+    surface = {member for member in dir(pathlib.Path) if not (member.startswith('__') and member.endswith('__'))}
+    assert {'write_text', 'write_bytes', 'unlink', 'rename', 'replace', 'mkdir', 'rmdir', 'touch', 'open', 'chmod',
+            'symlink_to'} <= surface                     # the guard on the guard
+    assert _attributes(name) & surface == PATH_MEMBERS.get(name, set()), f'trader/rebalance/{name}'
+    for node in ast.walk(_tree(name)):                   # .replace(...) is only ever datetime.replace(tzinfo=...)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == 'replace':
+            assert not node.args and [keyword.arg for keyword in node.keywords] == ['tzinfo'], _where(name, node)
+
+
+# ---------------------------------------------------------------------------
+# 8. The holdings clamp is the contracted kernel
 # ---------------------------------------------------------------------------
 
 def test_the_holdings_clamp_is_the_contracted_kernel_not_an_inline_min():
@@ -616,7 +657,7 @@ def test_the_holdings_clamp_is_the_contracted_kernel_not_an_inline_min():
 
 
 # ---------------------------------------------------------------------------
-# 8. The commands the nightly upkeep job may run
+# 9. The commands the nightly upkeep job may run
 # ---------------------------------------------------------------------------
 
 UPKEEP = REPO / 'scripts' / 'sleeve_upkeep.py'
