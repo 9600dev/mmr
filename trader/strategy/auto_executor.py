@@ -71,6 +71,7 @@ from trader.objects import Action
 from trader.trading.emergency_quantity import IntentObservation, emergency_inventory, emergency_reduction_quantity
 from trader.trading.order_math import reducible_quantity
 from trader.trading.protective_stop import protective_stop_plan
+from trader.trading.signal_decision import decide
 from trader.trading.order_reference import split_order_reference
 from trader.trading.submission_outcome import (
     DEFERRED, NEVER_APPROVED, NEVER_PROPOSED, ORDER_IDS_RECORDED, PROPOSAL_MISSING, REJECTED, RETRYABLE,
@@ -224,100 +225,31 @@ def decide_signal(
     (strategy, conid) — NOT the raw broker position, so a manual position in
     the same instrument neither blocks a strategy entry nor gets closed by a
     strategy exit. The risk gate server-side still sees the whole book.
+
+    The decision itself is ``trader.trading.signal_decision.decide``, over
+    plain values and under contract; this reads them off the work item.
     """
-    if kill_switch:
-        return Directive('skip', 'kill switch (MMR_AUTO_EXECUTE_DISABLED) is set')
-    if not work.auto_execute:
-        # Disarming must not strand attributed positions — same principle as
-        # the live double-arm ("closes are never gated"). A disarmed strategy
-        # may still CLOSE what the executor opened for it; it may not open.
-        if not (work.action == Action.SELL and held_qty > 0):
-            return Directive('skip', 'auto_execute is false')
-    if not work.state_running:
-        return Directive('skip', 'strategy is not RUNNING')
-    if work.paper_only and not paper_trading:
-        return Directive('skip', 'paper_only strategy in live trading mode')
-    if already_executed_bar:
-        return Directive('skip', f'already executed for bar {work.bar_ts}')
-
-    if work.action == Action.BUY:
-        # Live double-arm (sibling-project's L2 analog): real-money auto-execution
-        # needs BOTH the live trading mode AND an explicit, strict-'1' arming
-        # knob — a single `--live` flag flip must never arm the whole book by
-        # itself. Code default is DISARMED (`live_armed=False`); the un-armed
-        # first live session records exactly what WOULD have traded via these
-        # skip rows. OPENS ONLY — closes below are never gated, so disarming
-        # with live positions open can't strand them unmanaged.
-        if not paper_trading and not live_armed:
-            return Directive(
-                'skip',
-                'live auto-execute not armed (set MMR_AUTO_EXECUTE_LIVE=1) — '
-                'opens refused, closes unaffected')
-        if held_qty > 0:
-            # Bounded pyramiding: strategies with ``pyramid_max_adds > 0``
-            # may add fixed-size lots until the stack holds 1 + max_adds.
-            # Everything below (stale-bar, cooldown) applies to adds too.
-            if work.pyramid_max_adds <= 0:
-                return Directive('skip', 'already holding — no pyramiding')
-            if held_lots > work.pyramid_max_adds:
-                return Directive(
-                    'skip',
-                    f'pyramid stack full ({held_lots} lots, '
-                    f'max_adds={work.pyramid_max_adds})')
-        # Stale-bar sanity gate (OPENS ONLY — a stale exit still reduces
-        # risk; refusing it would be worse than acting on it). A bar much
-        # older than its interval means the feed stalled, the queue backed
-        # up, or a reconnect flushed old data — opening at CURRENT market
-        # off that bar is trading on garbage (the G3 outage class).
-        # An undatable bar means the gate cannot answer its own question, and
-        # every other gate input in this system refuses an open it cannot
-        # evaluate (daily PnL, NetLiquidation, position value, and the leverage
-        # check since 2026-07-26). This one used to be the exception and let
-        # the open through on a bar of UNKNOWN age, which is the state it
-        # exists to detect. Refusing is the benign direction here: this branch
-        # is OPENS ONLY, so the worst case is no new positions, while existing
-        # ones still exit and the broker-side stops are untouched.
-        if bar_age_seconds is None or not math.isfinite(bar_age_seconds):
-            return Directive(
-                'skip',
-                'stale_bar: bar timestamp not datable — cannot verify bar '
-                'freshness, refusing to open (fail-closed)')
-        if not math.isfinite(work.bar_size_seconds) or work.bar_size_seconds <= 0:
-            return Directive(
-                'skip',
-                'stale_bar: bar interval must be positive and finite — '
-                'cannot verify freshness, refusing to open (fail-closed)')
-        if not math.isfinite(stale_bar_multiple) or stale_bar_multiple <= 0:
-            return Directive(
-                'skip',
-                'stale_bar: age multiplier must be positive and finite — '
-                'cannot verify freshness, refusing to open (fail-closed)')
-        maximum_age = stale_bar_multiple * work.bar_size_seconds
-        if not math.isfinite(maximum_age):
-            return Directive(
-                'skip',
-                'stale_bar: age threshold is not finite — cannot verify '
-                'freshness, refusing to open (fail-closed)')
-        if bar_age_seconds > maximum_age:
-            return Directive(
-                'skip',
-                f'stale_bar: bar age {bar_age_seconds:.0f}s > {stale_bar_multiple:g}x '
-                f'bar_size ({work.bar_size_seconds:.0f}s) — refusing to open on stale data')
-        if cooldown_active:
-            return Directive('skip', 'cooldown active')
-        reason = ('BUY while flat' if held_qty <= 0
-                  else f'pyramid add (lot {held_lots + 1})')
-        return Directive('open', reason,
-                         quantity=work.quantity if work.quantity > 0 else None)
-
-    if work.action == Action.SELL:
-        if held_qty <= 0:
-            return Directive('skip', 'SELL while flat — long-only, no-op')
-        # Closes are never blocked by cooldown: being unable to exit is
-        # strictly more dangerous than exiting twice (dedup prevents that).
-        return Directive('close', 'SELL while holding', quantity=held_qty)
-
-    return Directive('skip', f'unsupported action {work.action}')
+    kind, reason, quantity = decide(
+        action='BUY' if work.action == Action.BUY else 'SELL' if work.action == Action.SELL else '',
+        auto_execute=work.auto_execute,
+        state_running=work.state_running,
+        paper_only=work.paper_only,
+        signal_quantity=work.quantity,
+        pyramid_max_adds=work.pyramid_max_adds,
+        bar_size_seconds=work.bar_size_seconds,
+        kill_switch=kill_switch,
+        paper_trading=paper_trading,
+        held_qty=held_qty,
+        already_executed_bar=already_executed_bar,
+        cooldown_active=cooldown_active,
+        bar_age_seconds=bar_age_seconds,
+        stale_bar_multiple=stale_bar_multiple,
+        live_armed=live_armed,
+        held_lots=held_lots,
+        bar_label=f'{work.bar_ts}',
+        action_label=f'{work.action}',
+    )
+    return Directive(kind, reason, quantity)
 
 
 def accept_empty_broker_read(
