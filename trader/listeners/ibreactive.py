@@ -37,6 +37,27 @@ import reactivex as rx
 logging = setup_logging(module_name="ibreactivex")
 _WARNING = 30  # stdlib logging.WARNING (`logging` here is this module's Logger)
 
+# The three waits of a quote request (``IBAIORx.__get_single_mrkt_data``), in
+# seconds. A direct order asks for its quote under the account order lock, so
+# these bound how long that lock is held for market data.
+#
+# PARTIAL_WAIT: how long to wait for bid, ask AND last before accepting
+# whatever has arrived. 4s is empirically tuned: cold-subscribe to ASX symbols
+# takes ~1.5-2.5s for bid/ask to arrive (vs ~500ms for US during open hours).
+# Once an ib_async ticker is warm the bid/ask is already populated and we hit
+# the fast path with zero wait. 4s gives headroom for the cold case without
+# making snapshot latency painful for human use.
+PARTIAL_WAIT = 4.0
+# EXTRAS_GRACE: once bid/ask/last are in, how long the price server is given
+# for previous close + volume. They ride a different tick batch than last
+# (cold probe 2026-11-06: last at 0.4s, close/volume at 3.0s); returning
+# without them blanked change_pct/volume in a cold `mmr scan`. Warm tickers
+# already have them, so the grace costs nothing there.
+EXTRAS_GRACE = 2.0
+# HARD_WAIT: how long a request that has produced nothing at all is waited on
+# before it is given up as a TimeoutError (the default ``wait_timeout``).
+HARD_WAIT = 15.0
+
 TAny = TypeVar('TAny')
 TKey = TypeVar('TKey')
 TValue = TypeVar('TValue')
@@ -972,7 +993,7 @@ class IBAIORx():
         tick_list: List[TickList] = [],
         snapshot: bool = False,
         delayed: bool = False,
-        wait_timeout: float = 15.0,
+        wait_timeout: float = HARD_WAIT,
     ) -> Ticker:
         # DIAGNOSTIC instrumentation — remove after the snapshot-stalls bug
         # is root-caused. Logs at WARNING level so it shows up even at the
@@ -1037,21 +1058,7 @@ class IBAIORx():
         # bid/ask because the venue isn't quoting one — e.g. PLTR
         # off-hours where IB returns bid/ask=-1 sentinel).
         import math
-        # 4s is empirically tuned: cold-subscribe to ASX symbols takes
-        # ~1.5-2.5s for bid/ask to arrive (vs ~500ms for US during open
-        # hours). Once an ib_async ticker is warm the bid/ask is
-        # already populated and we hit the fast path with zero wait.
-        # 4s gives headroom for the cold case without making snapshot
-        # latency painful for human use.
-        PARTIAL_WAIT = 4.0
-
-        # Once bid/ask/last are in, give the price server up to
-        # EXTRAS_GRACE for previous close + volume. They ride a different
-        # tick batch than last (cold probe 2026-11-06: last at 0.4s,
-        # close/volume at 3.0s); returning without them blanked
-        # change_pct/volume in a cold `mmr scan`. Warm tickers already have
-        # them, so the grace costs nothing there.
-        EXTRAS_GRACE = 2.0
+        # PARTIAL_WAIT and EXTRAS_GRACE are module constants (top of file).
 
         _first_event: asyncio.Event = asyncio.Event()
         _complete_event: asyncio.Event = asyncio.Event()
