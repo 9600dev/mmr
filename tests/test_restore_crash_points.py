@@ -91,6 +91,8 @@ class Filesystem:
         self.calls, self.fail_at, self.active = [], fail_at, True
         try:
             return 'returned', function()
+        except AssertionError:
+            raise                                  # a check of `before_each` failed: that is the finding
         except Exception as ex:
             return 'raised', ex
         finally:
@@ -468,9 +470,27 @@ def test_a_copy_damaged_on_its_way_into_the_target_is_never_published(snapshot, 
     assert [path.name for path in target.iterdir()] == [], 'a damaged copy, or its marker, was left in the target'
 
 
-def test_the_marker_says_which_snapshot_was_restored_and_what_interval_it_covers(snapshot, tmp_path):
+def _clock_reading(monkeypatch, instant: dt.datetime):
+    """The module's clock reads `instant` (UTC) when asked for UTC - and
+    another hour when asked without a time zone, as a local clock would, so
+    that a stamp taken from the wrong one shows."""
+    real = db_backup.dt
+
+    class Clock:
+        timezone = real.timezone
+
+        class datetime:
+            @staticmethod
+            def now(tz=None):
+                return instant if tz is not None else instant.replace(tzinfo=None, hour=(instant.hour + 11) % 24)
+
+    monkeypatch.setattr(db_backup, 'dt', Clock)
+
+
+def test_the_marker_says_which_snapshot_was_restored_and_what_interval_it_covers(snapshot, tmp_path, monkeypatch):
     directory, _ = snapshot
     manifest = json.loads((directory / MANIFEST).read_text())
+    _clock_reading(monkeypatch, dt.datetime(2026, 12, 9, 3, 17, 5, 250000, tzinfo=dt.timezone.utc))
 
     returned = restore_snapshot(directory, tmp_path / 'data')
 
@@ -482,9 +502,7 @@ def test_the_marker_says_which_snapshot_was_restored_and_what_interval_it_covers
     assert written['status'] == 'BROKER_RECONCILIATION_REQUIRED'
     assert written['reason'] == ('Per-database snapshot interval and post-snapshot broker activity must be '
                                  'reconciled.'), 'what the operator is told the marker is waiting for'
-    restored = dt.datetime.fromisoformat(written['restored_at'])
-    assert restored.utcoffset() == dt.timedelta(0) and restored >= dt.datetime.fromisoformat(
-        written['snapshot_completed_at'])
+    assert written['restored_at'] == '2026-12-09T03:17:05.250000+00:00', 'the instant of the restore, in UTC'
 
 
 # ── reading the marker ───────────────────────────────────────────────────────
@@ -631,3 +649,96 @@ def test_an_acknowledgment_without_a_reason_changes_nothing(tmp_path, reason):
         acknowledge_restore_marker(tmp_path, reason)
 
     assert (tmp_path / RESTORE_MARKER).exists() and _acknowledged(tmp_path) == []
+
+
+# ── a power cut ──────────────────────────────────────────────────────────────
+#
+# The crash points above are those of a process that dies: what it wrote is
+# still there. When the machine dies, only what was synced is. A name in the
+# directory whose content never reached the disk comes back empty or not at
+# all, and a removal that was not synced comes back undone. So the ORDER of
+# the syncs is part of the two rules: content before its name, a name before
+# what depends on it. Each sync below can be deleted from the code without any
+# other test noticing.
+
+def _identity(file) -> tuple:
+    """The file or directory itself, whatever it is called (a descriptor or a path)."""
+    status = os.fstat(file) if isinstance(file, int) else os.stat(file)
+    return status.st_dev, status.st_ino
+
+
+@pytest.fixture
+def to_disk(monkeypatch):
+    """Every sync (of which file or directory), rename, link and removal made
+    on this thread, in order."""
+    events, me = [], threading.current_thread()
+    real = {name: getattr(os, name) for name in ('fsync', 'replace', 'link', 'unlink')}
+
+    def fsync(descriptor):
+        if threading.current_thread() is me:
+            events.append(('sync', _identity(descriptor)))
+        return real['fsync'](descriptor)
+
+    def replace(source, destination, *args, **kwargs):
+        if threading.current_thread() is me:
+            events.append(('named', _identity(source), Path(destination).name))
+        return real['replace'](source, destination, *args, **kwargs)
+
+    def link(source, destination, *args, **kwargs):
+        if threading.current_thread() is me:
+            events.append(('named', _identity(source), Path(destination).name))
+        return real['link'](source, destination, *args, **kwargs)
+
+    def unlink(path, *args, **kwargs):
+        if threading.current_thread() is me:
+            events.append(('removed', Path(path).name))
+        return real['unlink'](path, *args, **kwargs)
+
+    for name, replacement in (('fsync', fsync), ('replace', replace), ('link', link), ('unlink', unlink)):
+        monkeypatch.setattr(os, name, replacement)
+    return events
+
+
+def _named(events, name) -> int:
+    return next(index for index, event in enumerate(events) if event[0] == 'named' and event[2] == name)
+
+
+def test_what_a_restore_publishes_is_on_disk_before_it_has_a_name(snapshot, tmp_path, to_disk):
+    """The marker - its content, then its name - before the first database
+    appears; every database's content before its name; and the names
+    themselves before the restore says it is done."""
+    directory, _ = snapshot
+    target = tmp_path / 'data'
+    target.mkdir()
+    directory_synced = ('sync', _identity(target))
+    to_disk.clear()
+
+    restore_snapshot(directory, target)
+
+    events = list(to_disk)
+    marker, published = _named(events, RESTORE_MARKER), [_named(events, name) for name in DATABASES]
+    assert marker < published[0] and published == sorted(published)
+    assert ('sync', events[marker][1]) in events[:marker], 'the marker got its name before its content was synced'
+    assert directory_synced in events[marker:published[0]], (
+        'a database was published before the marker\'s name was on disk')
+    for index, name in zip(published, DATABASES):
+        assert ('sync', events[index][1]) in events[:index], f'{name} got its name before its content was synced'
+    assert directory_synced in events[published[-1]:], 'the restore returned before the names it published were on disk'
+
+
+def test_an_acknowledgment_is_on_disk_before_the_marker_goes_and_so_is_the_removal_before_it_returns(tmp_path,
+                                                                                                 to_disk):
+    """Otherwise a power cut leaves opens re-enabled with no record - or the
+    marker back, and an operator who was told it was cleared."""
+    _marker(tmp_path / RESTORE_MARKER)
+    directory_synced = ('sync', _identity(tmp_path))
+    to_disk.clear()
+
+    record = acknowledge_restore_marker(tmp_path, 'reviewed positions and orders against IB')
+
+    events = list(to_disk)
+    recorded, removed = _named(events, Path(record['path']).name), events.index(('removed', RESTORE_MARKER))
+    assert recorded < removed
+    assert ('sync', events[recorded][1]) in events[:recorded], 'the record got its name before its content was synced'
+    assert directory_synced in events[recorded:removed], 'the marker was removed before the record\'s name was on disk'
+    assert directory_synced in events[removed:], 'the acknowledgment returned before the removal was on disk'
