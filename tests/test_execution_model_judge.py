@@ -10,10 +10,16 @@ What these tests hold the three modules to:
   thing the specification says; and the same request made through the real entry point
   is judged clean. A check that cannot fail proves nothing: these are the checks failing;
 * ONLY ``observe.py`` KNOWS WHAT A PRODUCTION OBJECT LOOKS LIKE. The judge and the
-  findings import nothing of ``trader`` or ``ib_async`` and read no attribute of a reply.
-  What a caller was told is read from structured fields; the one place that reads words
-  is ``disclosed_ids``, its three sentences are pinned to the production functions that
-  write them, and its docstring names the component that removes it (C16);
+  findings import nothing of ``trader`` or ``ib_async`` and cannot reach an object of
+  theirs: what the judge reads off the world and off the observer is a list of what is
+  ALLOWED, a reply is handed on unread, and a ``Step`` holds the specification's
+  dataclasses and plain values all the way down. What a caller was told is read from
+  structured fields; the one place that reads words is ``disclosed_ids``, its three
+  sentences are pinned to the production functions that write them, and its docstring
+  names the component that removes it (C16). That no other place reads a word is held by
+  reading the source AND by behaviour: real answers told again in other words and from a
+  copy that notes who reads them, calls that raise other words, and every positive of
+  every finding judged again on a record whose every word has been replaced;
 * what the specification is shown is what the broker's records say: every order it was
   ever sent under one name each, ended and refused ones included; the frames as the
   socket carried them, with the type of every number as it was handed to ib_async; the
@@ -21,7 +27,11 @@ What these tests hold the three modules to:
   rows, the cancels, what was swallowed;
 * THE STEP PROTOCOL: a caller arrives and what happened meanwhile is judged first; every
   fill is told; a call that raises or hangs is judged (I11) and a failure of the harness
-  is raised, never judged; one judge outlives a restart;
+  (every kind there is a name for) is raised, never judged; one judge outlives a restart,
+  and what the shutdown and the boot sent is judged in the restart's own step; a cell of
+  the chokepoint table takes everything that happened while it ran, and none of it is
+  dropped (its audit rows excepted, which are on its record and are not judged: the test
+  that pins that also shows why);
 * A PINNED FINDING ANSWERS ONLY FOR ITS OWN SHAPE. Each finding of the design that can be
   run here is reproduced through the real stack on the unmodified code, every verdict of
   that run is answered for by exactly that finding, and a neighbour that differs in one
@@ -35,11 +45,48 @@ The findings reproduced here are FINDINGS ABOUT THE PRODUCTION CODE, on record i
 One finding was made by these tests themselves, outside the design's catalogue (a second
 API client: FN-U); its strict xfail is here, where it was found.
 
-HOW FAR THESE TESTS REACH INTO THE THREE MODULES was measured with two scripts that are not
-in the repository: forty single-point changes to copies of ``observe.py``, ``judge.py`` and
-``findings.py`` (a field always true, a record dropped, a step of the protocol left out, a
-ceiling ignored), and every conjunct of every finding's predicate removed in turn. What
-that showed is said where the near-misses are.
+HOW FAR THESE TESTS REACH INTO THE THREE MODULES has been measured three times, with scripts
+that are not in the repository. Each works on a COPY of the tree, runs this file against the
+copy, and checks that the copy is what was imported.
+
+  2026-12-10  Forty single-point changes to ``observe.py``, ``judge.py`` and ``findings.py``
+              (a field always true, a record dropped, a step of the protocol left out, a
+              ceiling ignored), and 71 conjuncts of the findings' predicates, listed by hand,
+              removed in turn. All were noticed in the end, and the list was not complete.
+  2026-12-11  The review of this component: 69 further single-point changes to the three
+              modules. 25 went unnoticed (the reviewer judged three of them equivalent). Each
+              of them fails a test here now, but one that removed a condition which said
+              nothing, and which is gone.
+  2026-12-11  After the review, with nothing listed by hand: every condition of the three
+              modules READ OFF THEIR SYNTAX TREES and removed in turn (each operand of each
+              ``and`` / ``or``, each ``if`` never taken and, where it has an ``else``, always
+              taken, each filter of a comprehension, each conditional expression fixed either
+              way), until a run changed nothing:
+
+              ``findings.py``, from its first helper to its register: 166 conditions, every
+                  removal noticed. (The first run found 34 of 179 that were not: see the
+                  third table of near-misses.)
+              ``judge.py``: 27 conditions, every removal noticed. (The first run found one of
+                  29: a wait of no time was told from any other wait, and need not be.)
+              ``observe.py``: 113 conditions, one removal not noticed, which is listed in
+                  ``NOT_NOTICED`` at the end of this file. (The first run found 28 of 130:
+                  nine conditions that said nothing and are gone, sixteen tests that were
+                  missing and are written, two that a removal made matter, and the one.)
+                  The test that holds that list to the modules fails, by the TEXT of a
+                  listed condition, when the condition is taken out: it is left out of
+                  these runs, or the one removal nothing notices would read as noticed.
+
+              The first runs were made AFTER the tests the review had asked for (and some
+              that reading the list of conditions suggested) were written, so those figures
+              are of what was still left then, not of the component as it was reviewed.
+
+What a removal that is not noticed means is one of three things, and each was settled as
+what it was: a condition that says nothing (taken out), a missing test (written), or a
+condition that cannot matter in any world this harness builds (left, and listed in
+``NOT_NOTICED`` with the reason).
+
+What none of this measures: a check that was never written. Removing conditions says how
+much of what IS there the tests hold; it says nothing of what should be there and is not.
 """
 import ast
 import asyncio
@@ -60,12 +107,14 @@ from execution_model import gateway as broker
 from execution_model.gateway import ACK_HELD, CANCEL_HELD, CANCEL_LATE, POSITION_HELD, X, Y
 from execution_model.judge import Judge, JudgeError, Step
 from execution_model.observe import Asked, ObservationError, S
-from execution_model.runtime import REPLACED, SENTRY, Runtime
-from execution_model.world import ACCOUNT, CLIENT_ID, HOST, PORT, World, WorldError
+from execution_model.runtime import REPLACED, SENTRY, Runtime, Trespass
+from execution_model.vloop import Deadlock, InterpreterMismatch, Livelock, ThreadStalled
+from execution_model.world import ACCOUNT, CLIENT_ID, HOST, PORT, World, WorldError, WorldFault
 from trader.common.ib_compat import new_limit_order, new_market_order, new_order, new_stop_order
 from trader.common.reactivex import SuccessFail
 from trader.data.event_store import EventType, TradingEvent
 from trader.objects import Action as Side
+from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.executioner import describe_displaced
 from trader.trading.strategy import Signal
 from trader.trading.trading_runtime import Trader
@@ -183,10 +232,11 @@ def approved(world, side, quantity, value, margin=True) -> None:
 
 
 def audit_row(world, order_id, quantity, notional, evaluable) -> None:
-    """A row written into the real audit trail around the trader."""
+    """A row written into the real audit trail around the trader. (Stamped with a fixed instant:
+    nothing reads the stamp, and nothing in this file reads the wall clock.)"""
     world.trader.event_store.append(TradingEvent(
-        event_type=EventType.ORDER_SUBMITTED, timestamp=dt.datetime.now(), strategy_name='global', conid=X.conid,
-        symbol=X.symbol, action='SELL', quantity=quantity, price=0.0, order_id=order_id,
+        event_type=EventType.ORDER_SUBMITTED, timestamp=dt.datetime(2026, 12, 8, 15, 0), strategy_name='global',
+        conid=X.conid, symbol=X.symbol, action='SELL', quantity=quantity, price=0.0, order_id=order_id,
         metadata={'notional': notional, 'notional_evaluable': evaluable}))
 
 
@@ -272,6 +322,238 @@ def test_only_the_observer_knows_what_a_production_object_looks_like():
     assert loaded.stdout.strip() == f'[] {len(findings.PINNED)}'
 
 
+# The list above is of names that are FORBIDDEN, and such a list is never complete: a line of
+# judge.py that read ``self.world.trader.risk_gate`` named none of them. What follows are lists
+# of what is ALLOWED. To read anything else, a line has to be added here.
+
+# Everything judge.py may read off the world, and off the observer. Neither list has a door to an
+# object of production's (``world.trader``, ``world.ib``, ``world.api``, ``runtime.clients``,
+# ``observer.world``, ``observer.taps``).
+OFF_THE_WORLD = {
+    'world.arrive', 'world.settle', 'world.advance', 'world.restart',                       # it is moved
+    'world.loop.elapsed',                                                                    # its clock
+    'world.gateway.account', 'world.gateway.disposition.name', 'world.gateway.digest',     # the simulated broker
+    'world.limits.items', 'world.runtime.zmq_start',                                         # what it was built with
+}
+OFF_THE_OBSERVER = {
+    'observer.view', 'observer.take', 'observer.report', 'observer.facts', 'observer.env', 'observer.step',
+    'observer.names.of_order', 'observer.names.api_id',
+}
+# What comes into the judge from outside and is not a value of the specification's: where each may appear.
+HANDED_ON_WHOLE = {'reply': 'self.observer.report', 'sim_order': 'self.observer.names.of_order'}
+ONLY_CALLED = {'perform', 'happen'}
+ONLY_PUT_INTO_WORDS = {'error', 'hung'}             # the exception a call ended with: into ``Step.raised``
+BY_NAME = {'getattr', 'setattr', 'hasattr', 'delattr', 'vars', 'dir', 'eval', 'exec', 'globals', 'locals',
+           '__import__', 'compile'}
+# Every name judge.py imports, and what it may take off the modules among them. (A module is a door too:
+# ``dataclasses.sys.modules`` is every module of the process, and ``World.current`` is the world.)
+JUDGE_IMPORTS = {
+    'annotations', 'dataclasses', 'hashlib', 'Any', 'Callable', 'Optional',     # the standard library's
+    'findings', 'S',                            # two modules that import nothing of the code under test
+    'Observer', 'CLIENT_ID',                    # who observes, and for which client
+    'ObservationError', 'GatewayFault', 'Trespass', 'CallHung', 'LoopError', 'WorldError', 'WorldFault',    # failures
+}
+OFF_A_MODULE = {'dataclasses.dataclass', 'dataclasses.replace', 'hashlib.sha256', 'findings.Attribution',
+                'findings.Tally', 'S.Spec', 'S.Env', 'S.SpecError', 'S.chokepoint_verdicts'}
+
+
+def _imported_names(path: Path) -> set:
+    """Every name a module binds by an import."""
+    return {(alias.asname or alias.name).partition('.')[0] for node in ast.walk(ast.parse(path.read_text()))
+            if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+
+
+def _dotted(node) -> str:
+    """'a.b.c' for an attribute chain that starts at a name; '' for one that starts at anything else
+    (the result of a call, a subscript)."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    return '.'.join([node.id] + parts[::-1]) if isinstance(node, ast.Name) else ''
+
+
+def _reaches(source: str) -> list:
+    """Every place where the source of ``judge.py`` gets at something it may not: (line, what).
+
+    The world and the observer are read only by the chains that are allowed, and neither is kept
+    under another name; nothing is reached by NAME (``getattr``, ``vars``, a dunder); a reply and one
+    of the gateway's orders are handed on whole and never read; what performs a step is only
+    called; and the exception a call ended with only ever becomes the text that is assigned to
+    ``raised`` (which, a second scan holds, is stored and recorded and nothing else)."""
+    tree = ast.parse(source)
+    parent = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    inner = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    found = []
+
+    def becomes_raised(node) -> bool:
+        """Is the name inside an f-string that is assigned to ``raised``, and to nothing else?"""
+        while id(node) in parent and not isinstance(node, ast.JoinedStr):
+            node = parent[id(node)]
+        holder = parent.get(id(node))
+        target = None
+        if isinstance(holder, ast.Assign) and holder.value is node and len(holder.targets) == 1:
+            target = holder.targets[0]                                      # raised = f'...'
+        elif isinstance(holder, ast.Tuple):                                 # answered, raised = False, f'...'
+            assign = parent.get(id(holder))
+            if isinstance(assign, ast.Assign) and assign.value is holder and len(assign.targets) == 1 \
+                    and isinstance(assign.targets[0], ast.Tuple):
+                target = assign.targets[0].elts[holder.elts.index(node)]
+        return isinstance(node, ast.JoinedStr) and isinstance(target, ast.Name) and target.id == 'raised'
+
+    for node in ast.walk(tree):
+        line = getattr(node, 'lineno', 0)
+        if isinstance(node, ast.Attribute):
+            if node.attr.startswith('__') and node.attr != '__name__':
+                found.append((line, f'by name: .{node.attr}'))
+            if id(node) in inner:
+                continue
+            parts = _dotted(node).split('.')
+            if parts[0] in ('dataclasses', 'hashlib', 'findings', 'S') and '.'.join(parts[:2]) not in OFF_A_MODULE:
+                found.append((line, f'module: {".".join(parts)}'))
+            for door, allowed in (('world', OFF_THE_WORLD), ('observer', OFF_THE_OBSERVER)):
+                if door not in parts:
+                    continue
+                chain = '.'.join(parts[parts.index(door):])
+                kept = chain == door and isinstance(node.ctx, ast.Store)        # self.world = ..., once
+                if chain not in allowed and not kept:
+                    found.append((line, f'{door}: {chain}'))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BY_NAME:
+            found.append((line, f'by name: {node.func.id}()'))
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            above = parent.get(id(node))
+            if node.id in HANDED_ON_WHOLE:
+                whole = isinstance(above, ast.Call) and node in above.args and _dotted(above.func) == HANDED_ON_WHOLE[
+                    node.id]
+                if not whole:
+                    found.append((line, f'{node.id}: read'))
+            elif node.id in ONLY_CALLED and not (isinstance(above, ast.Call) and above.func is node):
+                found.append((line, f'{node.id}: not called'))
+            elif node.id in ONLY_PUT_INTO_WORDS and not becomes_raised(node):
+                found.append((line, f'{node.id}: read'))
+            elif node.id == 'world':
+                # The constructor's own parameter: kept as self.world, and handed to the Observer.
+                kept = (isinstance(above, ast.Assign) and above.value is node
+                        and _dotted(above.targets[0]) == 'self.world')
+                handed = isinstance(above, ast.Call) and node in above.args and _dotted(above.func) == 'Observer'
+                if not (kept or handed):
+                    found.append((line, 'world: under another name'))
+    return sorted(found)
+
+
+PLAIN = (int, float, str, bool, type(None))
+
+
+def _not_plain(value, where: str = 'step') -> list:
+    """Where, inside a value, there is something that is not a plain value, a tuple / list / dict of
+    such, or a dataclass of the specification's or of the judge's own (``Step``)."""
+    if isinstance(value, PLAIN):
+        return []
+    if isinstance(value, (tuple, list, set, frozenset)):
+        return [hit for index, inner in enumerate(value) for hit in _not_plain(inner, f'{where}[{index}]')]
+    if isinstance(value, dict):
+        return [hit for key, inner in value.items()
+                for hit in _not_plain(key, f'{where} key') + _not_plain(inner, f'{where}[{key!r}]')]
+    if dataclasses.is_dataclass(value) and type(value).__module__ in ('execution_spec', judge_module.__name__):
+        return [hit for field in dataclasses.fields(value)
+                for hit in _not_plain(getattr(value, field.name), f'{where}.{field.name}')]
+    return [f'{where}: a {type(value).__module__}.{type(value).__qualname__}']
+
+
+def test_the_judge_and_the_findings_cannot_reach_an_object_of_the_code_under_test():
+    """``judge.py`` reads a fixed list of things off the world and off the observer, none of them
+    production's, and reaches nothing by name; a reply is handed to the observer unread. And
+    ``findings.py`` is handed Steps, which hold the specification's dataclasses and plain values
+    and nothing else: there is no object of the code under test for a predicate to read."""
+    assert _reaches(JUDGE.read_text()) == []
+    assert _imported_names(JUDGE) == JUDGE_IMPORTS
+    # ... and every chain that is allowed is one the judge really uses: the lists are not wider than the code.
+    tree = ast.parse(JUDGE.read_text())
+    inner = {id(node.value) for node in ast.walk(tree) if isinstance(node, ast.Attribute)}
+    chains = {_dotted(node) for node in ast.walk(tree) if isinstance(node, ast.Attribute) and id(node) not in inner}
+    used = {'.'.join(parts[parts.index(door):]) for parts in (chain.split('.') for chain in chains)
+            for door in ('world', 'observer') if door in parts}
+    assert used - {'world', 'observer'} == OFF_THE_WORLD | OFF_THE_OBSERVER
+    assert {'.'.join(chain.split('.')[:2]) for chain in chains
+            if chain.split('.')[0] in ('dataclasses', 'hashlib', 'findings', 'S')} == OFF_A_MODULE
+
+    # The scan sees what it is there to see: each of these lines, put into the judge, is named.
+    for line, what in (
+            ('gate = self.world.trader.risk_gate', 'world: world.trader.risk_gate'),
+            ('client = self.world.ib', 'world: world.ib'),
+            ('api = self.world.api', 'world: world.api'),
+            ('first = self.world.runtime.clients[0]', 'world: world.runtime.clients'),
+            ('w = self.world', 'world: world'),
+            ('world = self.world', 'world: world'),
+            ('gate = getattr(self.world, name)', 'by name: getattr()'),
+            ('gate = vars(self)[name]', 'by name: vars()'),
+            ('gate = self.__dict__[name]', 'by name: .__dict__'),
+            ('trader = dataclasses.sys.modules[name]', 'module: dataclasses.sys.modules'),
+            ('trader = S.sys', 'module: S.sys'),
+            ('trader = findings.dataclasses.sys', 'module: findings.dataclasses.sys'),
+            ('taps = self.observer.taps', 'observer: observer.taps'),
+            ('trader = self.observer.world.trader', 'world: world.trader'),
+            ('o = self.observer', 'observer: observer'),
+            ('answered = reply.is_success()', 'reply: read'),
+            ('answered = bool(reply)', 'reply: read'),
+            ('kept = [reply]', 'reply: read'),
+            ('limit = sim_order.limit', 'sim_order: read'),
+            ('ask = perform', 'perform: not called'),
+            ('answered = isinstance(error, ValueError)', 'error: read'),
+            ('answered = "fell over" in str(hung)', 'hung: read'),
+            ('answered = "fell over" in f"{error}"', 'error: read'),
+            ('raised, answered = "", f"{hung}" == "the call had not answered"', 'hung: read')):
+        assert what in [found for _line, found in _reaches(textwrap.dedent(f'''
+            class Judge:
+                def act(self, action, perform, reply=None, error=None, hung=None, sim_order=None, name=''):
+                    {line}
+        '''))], line
+    assert _reaches("raised = f'{type(error).__name__}: {error}'") == []
+    assert _reaches("answered, raised = False, f'CallHung: {hung}'") == []
+
+    # findings.py: it names nothing but fields of what a predicate is handed, and its own.
+    handed = (Step, S.Verdict, S.Action, S.Env, S.View, S.BrokerOrder, S.Wire, S.Report, S.Evidence, S.AuditRow,
+              S.Approval)
+    fields = {field.name for cls in handed for field in dataclasses.fields(cls)}
+    own = {'answers_for', 'finding_for', 'holds', 'shapes', 'id', 'pinned', 'ceilings', 'tally', 'steps', 'over',
+           'suppressed', 'unattributed',                                 # its classes', and Step.unattributed
+           'nominal', 'order',                                           # Env.nominal, View.order()
+           'append', 'get', 'items', 'values', 'strip', 'dataclass', 'replace'}     # the standard library's
+    assert _attributes(FINDINGS) <= fields | own, _attributes(FINDINGS) - fields - own
+    used_by_name = [node.func.id for node in ast.walk(ast.parse(FINDINGS.read_text()))
+                    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in BY_NAME]
+    assert used_by_name == [] and not [name for name in _attributes(FINDINGS) if name.startswith('__')]
+    assert _imported_names(FINDINGS) == {'annotations', 'dataclasses', 'Counter', 'Any', 'Callable', 'Mapping',
+                                         'Optional', 'Sequence'}
+    assert [what for _line, what in _reaches(FINDINGS.read_text())] == []     # (its one module: dataclasses)
+
+    # What a predicate is handed: every Step of a judged life (a call on each path, a fill, a displaced stop, a
+    # harm, a cell, a restart) holds values and the specification's own dataclasses, all the way down.
+    with World(positions={X: 100}) as world:
+        judge = Judge(world, findings.Attribution(findings.PINNED, {'FN-J': 5}))
+        judge.act(sell(40), perform(world))
+        fill(world, judge)
+        judge.act(sell(60, 'STP', kind='protect'), perform(world))
+        judge.act(sell(60, kind='expressive'), perform(world))             # displaces the stop: finding FN-J answers
+        judge.act(sell(10), lambda action: told(straight(world, 'SELL', 30, action.intent)))
+        judge.cell(EXIT_CELL, lambda: straight(world, 'SELL', 1))
+        judge.act(sell(1), lambda action: world.request('no_such_method'))
+        judge.restart()
+        judge.wait(1.0)
+        assert {step.kind for step in judge.steps} == {'call', 'event', 'wait', 'cell', 'restart'}
+        assert any(step.attributed for step in judge.steps) and any(step.raised for step in judge.steps)
+        assert [hit for step in judge.steps for hit in _not_plain(step)] == []
+        # ... and the walk sees an object of production's wherever one is put.
+        some = judge.steps[1]
+        assert _not_plain(dataclasses.replace(some, cell=world.trader)) == [
+            'step.cell: a trader.trading.trading_runtime.Trader']
+        assert _not_plain(dataclasses.replace(some, scenario=(('reply', SuccessFail.success()),))) == [
+            'step.scenario[0][1]: a trader.common.reactivex.SuccessFail']
+        assert _not_plain(dataclasses.replace(some, report=world.gateway)) == [
+            'step.report: a execution_model.gateway.SimGateway']
+        world.take_swallowed()
+
+
 def _function_lines(path: Path, name: str) -> range:
     (node,) = [node for node in ast.walk(ast.parse(path.read_text()))
                if isinstance(node, ast.FunctionDef) and node.name == name]
@@ -281,12 +563,21 @@ def _function_lines(path: Path, name: str) -> range:
 WORDING = {'error', 'exception', 'warnings', 'reason', 'message', 'args'}       # where an answer says things in words
 READS_TEXT = {'startswith', 'endswith', 'find', 'lower', 'upper', 'casefold', 'splitlines', 'search', 'match',
               'finditer', 'findall', 'fullmatch', 'compile', 'split', 'replace', 'group', 'strip'}
+# The words of a judged record: what a verdict says, what a call raised, what was swallowed, what the tracker
+# complained of, what a step was called. Fields of the specification's dataclasses and of ``Step``, so the
+# list of production's wording above does not have them.
+WORDS_OF_A_RECORD = {'text', 'raised', 'swallowed', 'tracker_error', 'name'}
+# What the observer may read off a reply, outside the one fallback. By attribute, or by name.
+OFF_A_REPLY = {'is_success', 'not_submitted', 'obj', 'execution_outcome'}
+HANDED_A_REPLY = {'_order_ids', 'disclosed_ids', 'type'}        # ... and what it may be handed to, whole
 
 
 def _reads_of_wording(source: str, allowed: range) -> list:
     """(line, what) for every place a module's source reads an answer's words outside the
-    lines ``allowed``: an attribute that holds wording, the ``re`` module, a method that
-    takes text apart, or one of the three words a refusal is spelt with."""
+    lines ``allowed``: an attribute that holds wording, read by attribute or BY NAME
+    (``getattr(x, 'error')``); a whole object taken as its attributes (``vars``, ``__dict__``);
+    the ``re`` module; a method that takes text apart; or one of the three words a refusal is
+    spelt with."""
     found = []
     for node in ast.walk(ast.parse(source)):
         line = getattr(node, 'lineno', 0)
@@ -294,20 +585,100 @@ def _reads_of_wording(source: str, allowed: range) -> list:
             continue
         if isinstance(node, ast.Attribute) and node.attr in WORDING | READS_TEXT:
             found.append((line, f'.{node.attr}'))
+        elif isinstance(node, ast.Attribute) and node.attr == '__dict__':
+            found.append((line, '.__dict__'))
         elif isinstance(node, ast.Name) and node.id == 're':
             found.append((line, 're'))
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            if node.func.id in ('vars', 'dir'):
+                found.append((line, f'{node.func.id}()'))
+            elif node.func.id in ('getattr', 'hasattr', 'setattr', 'delattr'):
+                found += [(line, f'{node.func.id}: {arg.value!r}') for arg in node.args[1:2]
+                          if isinstance(arg, ast.Constant) and arg.value in WORDING]
     for number, text in enumerate(source.splitlines(), start=1):
         found += [(number, word) for word in ('DEFERRED', 'UNKNOWN', 'PARTIAL')
                   if word in text and number not in allowed]
     return sorted(found)
 
 
+def _reads_of_a_reply(source: str, allowed: range) -> list:
+    """The lines, outside ``allowed``, where a module's source does anything with a name called
+    ``reply`` but read one of the four structured things off it (by attribute, or by a name that
+    is written out) or hand it, whole and alone, to one of the functions that may be handed one.
+    A list of what is allowed: ``str(reply)``, ``vars(reply)``, ``getattr(reply, 'error', '')``
+    and ``kept = reply`` are all on it, whatever they would go on to read."""
+    tree = ast.parse(source)
+    parent = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = []
+    for node in ast.walk(tree):
+        if not (isinstance(node, ast.Name) and node.id == 'reply' and isinstance(node.ctx, ast.Load)) \
+                or node.lineno in allowed:
+            continue
+        above = parent.get(id(node))
+        call = isinstance(above, ast.Call) and isinstance(above.func, ast.Name) and above.args[:1] == [node]
+        by_attribute = isinstance(above, ast.Attribute) and above.attr in OFF_A_REPLY
+        by_name = (call and above.func.id in ('getattr', 'hasattr') and len(above.args) > 1
+                   and isinstance(above.args[1], ast.Constant) and above.args[1].value in OFF_A_REPLY)
+        whole = call and above.func.id in HANDED_A_REPLY and len(above.args) == 1 and not above.keywords
+        if not (by_attribute or by_name or whole):
+            found.append(node.lineno)
+    return sorted(found)
+
+
+def _renders(source: str) -> list:
+    """(line, what) for every place a module's source turns a value into text, outside a
+    ``raise``: ``str()`` / ``repr()`` / ``format()`` / ``ascii()``, an f-string, a ``%`` on a
+    string. A predicate that asks whether some words are IN a value has to do one of these first."""
+    tree = ast.parse(source)
+    raising = {id(inner) for node in ast.walk(tree) if isinstance(node, ast.Raise) for inner in ast.walk(node)}
+    found = []
+    for node in ast.walk(tree):
+        if id(node) in raising:
+            continue
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
+                'str', 'repr', 'format', 'ascii'):
+            found.append((node.lineno, f'{node.func.id}()'))
+        elif isinstance(node, ast.JoinedStr):
+            found.append((node.lineno, 'f-string'))
+        elif isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod) and isinstance(node.left, ast.Constant) \
+                and isinstance(node.left.value, str):
+            found.append((node.lineno, '%'))
+    return sorted(found)
+
+
+def _uses_of_raised(source: str) -> list:
+    """(line, what) for every place the judge's source does anything with what a call raised but
+    store it: the name ``raised`` is assigned, and handed to the record as ``raised=raised``;
+    the field ``.raised`` is read where a step is described for a person, and nowhere else."""
+    tree = ast.parse(source)
+    parent = {id(child): node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+    found = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == 'raised' and isinstance(node.ctx, ast.Load):
+            above = parent.get(id(node))
+            if not (isinstance(above, ast.keyword) and above.arg == 'raised'):
+                found.append((node.lineno, 'raised'))
+        elif isinstance(node, ast.Attribute) and node.attr == 'raised':
+            function = node
+            while id(function) in parent and not isinstance(function, ast.FunctionDef):
+                function = parent[id(function)]
+            if getattr(function, 'name', '') != 'describe':
+                found.append((node.lineno, '.raised'))
+    return sorted(found)
+
+
 def test_a_report_is_read_from_structured_fields_and_words_are_read_in_one_function_only():
     """``DEFERRED``, ``UNKNOWN`` and ``PARTIAL`` appear nowhere in ``observe.py`` but in
     ``disclosed_ids``; and, which is the point of that, nothing else in the module reads
-    what an answer says in words: no attribute that holds wording, no regular expression,
-    no method that takes a string apart. The one function that does names the component
-    that will delete it."""
+    what an answer says in words: no attribute that holds wording (by attribute, by name or
+    through ``vars``), no regular expression, no method that takes a string apart, and no
+    use of a reply but the ones on a short list. The one function that does names the
+    component that will delete it.
+
+    This is the reading of the SOURCE, and a reading of source can be got round. What the
+    three modules DO with words is held by the three tests after the next one: a reply that
+    keeps a record of who reads its words, answers that differ in nothing but their words,
+    calls that raise different words, and a judged record with every word replaced."""
     source = OBSERVE.read_text()
     fallback = _function_lines(OBSERVE, 'disclosed_ids')
     assert _reads_of_wording(source, fallback) == []
@@ -319,7 +690,11 @@ def test_a_report_is_read_from_structured_fields_and_words_are_read_in_one_funct
     report = inspect.getsource(observe.Observer.report)
     for field in ('is_success()', 'not_submitted', '_order_ids(reply)', 'self.status(intent)', 'disclosed_ids(reply)'):
         assert field in report
-    # The scan sees what it is there to see.
+    # Outside the fallback a reply is read by a list of what is ALLOWED: four structured things, by attribute
+    # or by a name that is written out; and it is handed whole to the two functions that read it, and to type().
+    assert _reads_of_a_reply(source, fallback) == []
+    assert set(_reads_of_a_reply(source, range(0))) <= set(fallback) and _reads_of_a_reply(source, range(0)) != []
+    # The scans see what they are there to see: by attribute, by name, through the whole object, as text.
     sample = textwrap.dedent('''
         def report(reply):
             if 'DEFERRED' in str(reply.error):
@@ -328,11 +703,48 @@ def test_a_report_is_read_from_structured_fields_and_words_are_read_in_one_funct
     ''')
     assert [what for _line, what in _reads_of_wording(sample, range(0))] == [
         '.error', 'DEFERRED', '.args', '.exception', '.group', '.message', '.search', '.startswith', 'UNKNOWN', 're']
+    for line, wording in (
+            ("bool(reply.not_submitted) or 'nothing was sent' in str(getattr(reply, 'error', ''))",
+             ["getattr: 'error'"]),
+            ("bool(reply.is_success()) and 'REJECTED' not in str(vars(reply))", ['vars()']),
+            ("'no' in reply.__dict__['error']", ['.__dict__']),
+            ("hasattr(reply, 'exception')", ["hasattr: 'exception'"]),
+            ("'no' in str(reply)", []), ("'no' in f'{reply}'", []), ('kept = reply', []),
+            ('getattr(reply, field)', []), ('_order_ids(reply, deep=True)', []), ('disclosed_ids(other, reply)', [])):
+        assert [what for _line, what in _reads_of_wording(line, range(0))] == wording, line
+        assert _reads_of_a_reply(line, range(0)) == [1], line
+    for line in ('reply.is_success()', 'bool(reply.not_submitted)', 'visit(reply.obj)', 'disclosed_ids(reply)',
+                 "getattr(reply, 'execution_outcome', None)", "hasattr(reply, 'not_submitted')", '_order_ids(reply)',
+                 'type(reply).__name__'):
+        assert _reads_of_a_reply(line, range(0)) == [] and _reads_of_wording(line, range(0)) == [], line
+
     # Neither the judge nor the findings read wording at all: not a verdict's text, not what a call raised.
     for path in (JUDGE, FINDINGS):
         said = {what for _line, what in _reads_of_wording(path.read_text(), range(0))}
         assert said <= {'.replace', '.strip'}, (path.name, said)          # dataclasses.replace; an owner tag
-    assert 'text' not in _attributes(FINDINGS) and 'raised' not in _attributes(FINDINGS)
+    # The findings name no field that holds the words of a record, and turn nothing into text (but for the two
+    # messages they raise): a predicate that asked whether some words are in a verdict would have to.
+    assert _attributes(FINDINGS) & WORDS_OF_A_RECORD == set()
+    assert _renders(FINDINGS.read_text()) == []
+    assert [what for _line, what in _renders("holds = lambda v, step, record: 'authorised open' in str(v)")] == [
+        'str()']
+    assert [what for _line, what in _renders(textwrap.dedent('''
+        def holds(v, step, record):
+            if f'{v}' == '%s' % step or repr(step) or format(v):
+                raise Ambiguous(f'{v} {str(step)}')
+    '''))] == ['%', 'f-string', 'format()', 'repr()']
+    # The judge makes a line of the record out of what a call raised, and reads it nowhere: the name is assigned
+    # and handed to the record, the field is read where a step is described for a person. A verdict's text and
+    # the tracker's complaint it does not name at all.
+    assert _uses_of_raised(JUDGE.read_text()) == []
+    assert 'text' not in _attributes(JUDGE)
+    assert [what for _line, what in _uses_of_raised(textwrap.dedent('''
+        def act(self, raised=''):
+            answered = 'no such thing' in raised
+            return self._record(raised=raised, answered=answered and not self.steps[-1].raised)
+        def describe(self):
+            return self.raised
+    '''))] == ['raised', '.raised']
 
 
 class _Restores:
@@ -382,14 +794,211 @@ def test_the_one_text_fallback_is_pinned_to_the_production_functions_that_write_
     assert observe.disclosed_ids(other) == []
 
 
-def test_the_specification_the_harness_judges_with_is_the_one_under_tests_invariants():
+class _Watched(SuccessFail):
+    """A reply that keeps a record of who reads its words. For every read of ``error``,
+    ``exception`` or ``warnings``, and of the whole object as its attributes (``__dict__``: what
+    ``vars`` reads, and what a ``str()`` of it ends in), it notes the innermost function of the three
+    modules that the read was made in or for. However the read is spelt."""
+    WORDS = ('error', 'exception', 'warnings', '__dict__')
+    readers: list = []
+
+    def __getattribute__(self, name):
+        if name in _Watched.WORDS:
+            frame = sys._getframe(1)
+            while frame is not None and frame.f_code.co_filename not in (str(OBSERVE), str(JUDGE), str(FINDINGS)):
+                frame = frame.f_back
+            if frame is not None:
+                _Watched.readers.append((Path(frame.f_code.co_filename).name, frame.f_code.co_name))
+        return object.__getattribute__(self, name)
+
+    @classmethod
+    def of(cls, reply) -> '_Watched':
+        watched = object.__new__(cls)
+        object.__getattribute__(watched, '__dict__').update(object.__getattribute__(reply, '__dict__'))
+        return watched
+
+
+# What a refusal, a warning and a status can say: the three words, sentences as production writes them, the
+# statuses of the journal, and the words the review of this component seeded a reader with. An answer that says
+# any of these wherever it says anything in words is told as the same answer.
+VOCABULARY = (
+    '', 'DEFERRED: SELL 40 not placed: complete broker state unavailable', 'PARTIAL', 'REJECTED', 'RETRYABLE',
+    'UNKNOWN: broker submission did not return a receipt', 'SUBMITTED', 'nothing was sent', 'not submitted',
+    'order 6 was CANCELLED', 'risk gate rejected (order 6)', 'no such thing', 'success', 'True',
+    'Working exit order(s) were CANCELLED', 'cancelled working STP SELL 100 SIMX stop 9 (order 6)')
+
+
+def _restrung(value, text):
+    """``value`` with every string in it replaced by ``text``; what is not a string is as it was."""
+    if isinstance(value, str):
+        return text
+    if isinstance(value, dict):
+        return {key: _restrung(inner, text) for key, inner in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_restrung(inner, text) for inner in value)
+    return value
+
+
+def _reworded(reply, text: str, keep: bool) -> SuccessFail:
+    """The same answer, saying ``text`` wherever it says anything in words: its error, its
+    exception, a warning, every string inside what it carries. With ``keep`` (an answer that names
+    the orders it cancelled, in one of the three pinned sentences) its own words stay, and ``text``
+    is said around them. Its structured fields are as they were."""
+    other = SuccessFail(reply.success_fail, obj=_restrung(reply.obj, text))
+    other.not_submitted = reply.not_submitted
+    other.error = f'{text} {reply.error} {text}' if keep and reply.error else text or None
+    other.exception = RuntimeError(text) if text else None
+    other.warnings = ([text] + list(reply.warnings) + [text]) if keep else [text] if text else []
+    if hasattr(reply, 'execution_outcome'):
+        other.execution_outcome = _restrung(reply.execution_outcome, text)
+    return other
+
+
+def test_what_a_caller_was_told_does_not_depend_on_a_word_of_the_answer():
+    """BEHAVIOUR, where the test before last reads source. Real answers of every shape, each
+    through the real entry point: (1) told again from a copy that notes who reads its words,
+    nobody but ``disclosed_ids`` reads one, whether the observer is asked or the whole judge
+    is; (2) told again with every word replaced by each entry of a vocabulary of refusals and
+    by the words of every OTHER answer, the caller was told the same thing, to the field."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        observer, answers, told_as = judge.observer, {}, {}
+
+        def ask(name, action, env=None, **extra):
+            """Through the real entry point; the JUDGE is handed a copy that notes who reads its words."""
+            def keeping(asked):
+                answers[name] = (perform(world, **extra)(asked), asked.intent)
+                return _Watched.of(answers[name][0])
+            _Watched.readers.clear()
+            told_as[name] = judge.act(action, keeping, env=env, name=name).report
+            assert set(_Watched.readers) == {('observe.py', 'disclosed_ids')}, (name, _Watched.readers)
+
+        ask('an exit', sell(10))
+        fill(world, judge)
+        ask('a stop', sell(90, 'STP', kind='protect'))
+        stop = live(world)[0]
+        ask('a resize of a protected position', S.Action('resize', X.conid, target=50.0))
+        ask('a quantity that is no number', sell(float('nan')))
+        world.gateway.disposition = CANCEL_HELD
+        ask('an exit behind a cancel that is not confirmed', sell(40))
+        world.gateway.disposition = broker.PROMPT
+        judge.event('the broker cancels the stop', lambda: world.gateway.confirm_cancel(stop))
+        ask('a stop again', sell(90, 'STP', kind='protect'))
+        ask('a close that names the stop it cancelled', sell(90))
+        ask('a cancel-all', S.Action('cancel_all'))
+        world.trader.risk_gate = None
+        ask('a flip of which only the reduction is placed', sell(150), env=judge.env(gate_present=False))
+
+        # The answers are of every kind the rest of this test needs: nothing below is vacuous.
+        assert {name: (report.ok, report.not_submitted, report.status, bool(report.disclosed), bool(report.order_ids))
+                for name, report in told_as.items()} == {
+            'an exit': (True, False, 'SUBMITTED', False, True),
+            'a stop': (True, False, 'SUBMITTED', False, True),
+            'a resize of a protected position': (False, True, 'RETRYABLE', False, False),
+            'a quantity that is no number': (False, False, 'REJECTED', False, False),
+            'an exit behind a cancel that is not confirmed': (False, False, 'RETRYABLE', False, False),
+            'a stop again': (True, False, 'SUBMITTED', False, True),
+            'a close that names the stop it cancelled': (True, False, 'SUBMITTED', True, True),
+            'a cancel-all': (True, False, '', False, True),
+            'a flip of which only the reduction is placed': (True, False, 'PARTIAL', False, True)}
+        said = [str(words) for reply, _intent in answers.values()
+                for words in [reply.error, reply.exception, *reply.warnings] if words]
+        assert [word for word in ('DEFERRED', 'UNKNOWN', 'PARTIAL', 'REJECTED', 'RETRYABLE')
+                if not any(word in words for words in said)] == []
+        assert any(isinstance(reply.obj, list) for reply, _intent in answers.values())          # a list of ids
+        assert any(hasattr(reply, 'execution_outcome') for reply, _intent in answers.values())  # a mapping of halves
+
+        # (1) Who reads a word: the observer, asked directly, as the judge was above.
+        for name, (reply, intent) in answers.items():
+            _Watched.readers.clear()
+            assert observer.report(_Watched.of(reply), intent) == told_as[name], name
+            assert set(_Watched.readers) == {('observe.py', 'disclosed_ids')}, (name, _Watched.readers)
+        # The copy notes a read however it is spelt, whoever makes it on the observer's behalf.
+        for read in (lambda reply: reply.error, lambda reply: getattr(reply, 'exception', None),
+                     lambda reply: vars(reply), lambda reply: str(reply), lambda reply: f'{reply!r}',
+                     lambda reply: reply.__dict__['warnings']):
+            _Watched.readers.clear()
+            holder = {'reads': read}
+            exec(compile('def report(reply):\n    return reads(reply)\n', str(OBSERVE), 'exec'), holder)
+            holder['report'](_Watched.of(answers['an exit'][0]))
+            assert ('observe.py', 'report') in _Watched.readers, read
+
+        # (2) The same answer in other words: a vocabulary of refusals, and the words of every other answer
+        # (but for the three pinned sentences, which are the business of the test before this one).
+        others = tuple(words for words in said
+                       if not observe.disclosed_ids(_reworded(SuccessFail.fail(), words, False)))
+        assert len(others) == len(said) - 1 and len(others) >= 6
+        for name, (reply, intent) in answers.items():
+            keep = bool(told_as[name].disclosed)
+            for text in VOCABULARY + others:
+                assert observer.report(_reworded(reply, text, keep), intent) == told_as[name], (name, text)
+        world.take_swallowed()
+
+
+def test_a_call_that_raises_is_judged_alike_whatever_it_raised_in_words():
+    """What a call ended with becomes a line of the record, to the letter, and decides nothing:
+    five exceptions that differ in their words (and in their type) are five unanswered calls."""
+    endings = (RuntimeError('the service fell over'), RuntimeError('no such thing'), RuntimeError(''),
+               ValueError('DEFERRED: UNKNOWN: REJECTED: nothing was sent'), KeyError('answered'))
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        steps = []
+        for ending in endings:
+            def raises(action, ending=ending):
+                raise ending
+            steps.append(judge.act(sell(1), raises))
+    assert [step.said() for step in steps] == [[('I11', 'unanswered'), ('I3', 'unplaced')]] * 5
+    assert [step.report for step in steps] == [S.Report(answered=False)] * 5
+    assert [step.raised for step in steps] == [f'{type(ending).__name__}: {ending}' for ending in endings]
+
+
+def test_the_specification_the_harness_judges_with_is_the_one_under_tests_invariants(monkeypatch, tmp_path):
     """One module object, loaded from the file: a ``Verdict`` the judge is given is a
     ``Verdict`` to whoever else loads the specification, and nothing of the code under test
-    is in it."""
+    is in it. A module of the same name from anywhere else is not taken for it."""
     path = REPOSITORY / 'tests' / 'invariants' / 'execution_spec.py'
     assert Path(S.__file__).resolve() == path and sys.modules['execution_spec'] is S
     assert observe.specification() is S
     assert {'trader', 'ib_async'} & _imports(path) == set()
+    import types
+    impostor = types.ModuleType('execution_spec')
+    impostor.__file__ = str(tmp_path / 'execution_spec.py')
+    monkeypatch.setitem(sys.modules, 'execution_spec', impostor)        # (put back when the test ends: S again)
+    loaded = observe.specification()
+    assert loaded is not impostor and Path(loaded.__file__).resolve() == path
+    assert sys.modules['execution_spec'] is loaded
+    monkeypatch.delitem(sys.modules, 'execution_spec')                  # ... and with none loaded at all, the same
+    assert Path(observe.specification().__file__).resolve() == path
+
+
+def test_the_numbers_of_an_order_are_the_fields_the_library_declares_decimal(monkeypatch):
+    """Which fields of an ``Order`` have to be exact is read off the library's own class: a
+    field declared a ``Decimal``, with or without "or nothing". If the library stops declaring
+    the four the order path sets as that, the harness says so instead of watching nothing."""
+    from typing import Optional
+
+    @dataclasses.dataclass
+    class Declared:
+        totalQuantity: Decimal = Decimal(0)
+        lmtPrice: Optional[Decimal] = None
+        auxPrice: 'Decimal | None' = None
+        trailingPercent: Optional[Decimal] = None
+        orderId: int = 0
+        tif: str = ''
+
+    monkeypatch.setattr(observe, 'Order', Declared)
+    assert observe._decimal_fields() == ('totalQuantity', 'lmtPrice', 'auxPrice', 'trailingPercent')
+
+    @dataclasses.dataclass
+    class Floats:
+        totalQuantity: float = 0.0
+        lmtPrice: Optional[Decimal] = None
+        auxPrice: Optional[float] = None
+        trailingPercent: Optional[Decimal] = None
+
+    monkeypatch.setattr(observe, 'Order', Floats)
+    with pytest.raises(ObservationError, match="no longer declares \\['auxPrice', 'totalQuantity'\\] of an Order"):
+        observe._decimal_fields()
 
 
 def test_the_taps_are_declared_and_come_out_with_the_world():
@@ -432,6 +1041,101 @@ def test_an_observer_is_made_before_the_first_order():
         world.settle()
         with pytest.raises(ObservationError, match='an observer is made before the first one'):
             Judge(world)
+
+
+def test_an_observer_begins_where_the_records_of_the_world_stand():
+    """Not only orders are history. A cancel the broker was sent before the observer existed
+    is refused like an order. A row that was already in the audit trail is not refused: the
+    observer begins after the last row there is, and what was written before it is no
+    evidence of anything that happens after."""
+    with World(positions={X: 100}) as world:
+        world.ib.client.cancelOrder(4242)                   # there is no such order (10147): a cancel all the same
+        world.settle()
+        assert [cancel.outcome for cancel in world.gateway.cancels] == ['refused:10147'] and not world.gateway.frames
+        with pytest.raises(ObservationError, match='an observer is made before the first one'):
+            Judge(world)
+        world.take_swallowed()
+    with World(positions={X: 100}) as world:
+        audit_row(world, 4242, 1.0, 10.0, True)
+        observer = Judge(world).observer
+        assert observer.take().evidence.audit == ()
+        audit_row(world, 4243, 2.0, 20.0, True)
+        assert observer.take().evidence.audit == (S.AuditRow(4243, 2.0, 20.0, True),)
+        assert observer.take().evidence.audit == ()
+        # A row that does not say what its order was valued at, nor that it could not be, is not read as either.
+        world.trader.event_store.append(TradingEvent(
+            event_type=EventType.ORDER_SUBMITTED, timestamp=dt.datetime(2026, 12, 8, 15, 0), strategy_name='global',
+            conid=X.conid, symbol=X.symbol, action='SELL', quantity=1.0, price=0.0, order_id=4244,
+            metadata={'notional': 10.0}))
+        with pytest.raises(ObservationError, match='does not say what the order was valued at'):
+            observer.take()
+    with World(positions={X: 100}) as world:
+        observer = Judge(world).observer
+        world.trader.event_store.append(TradingEvent(
+            event_type=EventType.ORDER_SUBMITTED, timestamp=dt.datetime(2026, 12, 8, 15, 0), strategy_name='global',
+            conid=X.conid, symbol=X.symbol, action='SELL', quantity=1.0, price=0.0, order_id=4245,
+            metadata={'notional_evaluable': False}))
+        with pytest.raises(ObservationError, match='does not say what the order was valued at'):
+            observer.take()
+
+
+def test_records_that_do_not_hang_together_are_a_fault_of_the_harness_and_are_named():
+    """The observer's own self-checks, each made to fire by tampering with the gateway's
+    records: an order in the broker's book that no frame brought (or whose frame is not an
+    order's), a frame that says it changes an order the book never showed arriving. And a
+    world in which no process is running has no audit trail to read: it is not judged."""
+    with World(positions={X: 100}) as world:
+        observer = Judge(world).observer
+        straight(world, 'SELL', 10)
+        world.call(world.ib.whatIfOrderAsync(contract(), new_market_order('SELL', 5, account=ACCOUNT, tif='DAY')))
+        world.settle()
+        gateway = world.gateway
+        (order,) = gateway.book
+        preview = next(frame for frame in gateway.frames if frame.what_if)
+        observer.view()
+        for unbrought in (dataclasses.replace(order, frame=None), dataclasses.replace(order, frame=preview)):
+            gateway.book.append(unbrought)
+            with pytest.raises(ObservationError, match='and no order frame brought it'):
+                observer.view()
+            gateway.book.pop()
+            observer.names._book_read = len(gateway.book)                   # (what the tampering advanced)
+        gateway.frames.append(dataclasses.replace(order.frame, seq=order.frame.seq + 100, order_id=4242,
+                                                  kind='modify'))
+        with pytest.raises(ObservationError, match='changes order 4242, which the book never showed arriving'):
+            observer.view()
+        gateway.frames.pop()
+        observer.names._frames_read = len(gateway.frames)
+        observer.view()                                     # ... and with the records as they were, it reads them again
+        world.take_swallowed()
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        clean(judge.act(sell(10), perform(world)))
+        world._end_process()                                                # the process is gone; none is started
+        assert judge.observer.status('m1') == ''
+        with pytest.raises(ObservationError, match='no process is running in this world'):
+            judge.wait(0)
+
+
+def test_the_terms_of_an_order_are_shown_as_the_socket_carried_them_whatever_became_of_it():
+    """An order the broker refused on arrival is in the book with the quantity it asked for;
+    one whose quantity is no number, or is not on the wire at all, is there with none (and its
+    frame says which it was); a trailing stop keeps its percent, on the wire and in the book."""
+    with World(positions={X: 100}) as world:
+        observer = Judge(world).observer
+        refused = straight(world, 'SELL', 10, tif='')
+        no_number = straight(world, 'SELL', 1, order=an_order(totalQuantity=Decimal('NaN'))())
+        nothing = straight(world, 'SELL', 1, order=an_order(totalQuantity=None)())
+        trailing = straight(world, 'SELL', 20, order=new_order(
+            action='SELL', totalQuantity=20, orderType='TRAIL', trailingPercent=2.0, account=ACCOUNT, tif='GTC'))
+        world.settle()
+        seen = observer.take()
+        assert [(wire.order_id, wire.quantity, wire.order_type, wire.trailing_percent) for wire in seen.wires] == [
+            (refused.order.orderId, '10', 'MKT', None), (no_number.order.orderId, 'NaN', 'MKT', None),
+            (nothing.order.orderId, '', 'MKT', None), (trailing.order.orderId, '20', 'TRAIL', 2.0)]
+        assert [(order.order_id, order.qty, order.trailing_percent, order.done) for order in seen.view.orders] == [
+            (refused.order.orderId, 10.0, None, True), (no_number.order.orderId, 0.0, None, True),
+            (nothing.order.orderId, 0.0, None, True), (trailing.order.orderId, 20.0, 2.0, False)]
+        world.take_swallowed()
 
 
 def test_a_view_shows_every_order_the_broker_was_sent_and_how_each_ended():
@@ -536,7 +1240,9 @@ def test_the_orders_of_another_client_are_in_the_book_and_are_nobodys_frames():
 @pytest.mark.xfail(strict=True, reason=(
     'FN-U (found by this component, outside the design\'s one-client catalogue): a working order that ANOTHER API '
     'client placed after this process last listed all open orders is invisible to reduction coordination '
-    '(trading_runtime.py:1756 reads ib.openTrades()): a close goes out in full beside it. findings.py records it.'))
+    '(trading_runtime.py:1756 reads ib.openTrades()): a close goes out in full beside it. findings.py records it. '
+    'UNVERIFIED: it rests on a broker behaviour the gateway models and nobody has measured (an order is announced '
+    'only to the client that placed it), which the gateway does not yet declare among its behaviours.'))
 def test_finding_fn_u_a_close_beside_another_clients_working_exit_stays_inside_the_position():
     """The property: 100 held, another owner's order can sell 30 of it, so a close places at
     most 70 (or is deferred), and the book cannot sell more than is held. The unmodified code
@@ -605,6 +1311,132 @@ def test_every_broker_order_has_one_name_for_the_life_of_the_world():
         world.take_swallowed()
 
 
+def test_an_id_is_read_as_the_order_it_named_when_it_was_said_and_an_order_as_the_broker_holds_it_now():
+    """Three readings that have to be made as of the right moment. A cancel that reached no
+    order was about the order its id had named UNTIL THEN, not the one the id was given to
+    afterwards. The entry a frame says it is attached to is the order the broker attached it
+    to, under that order's name, whatever the id on the frame once meant. And the quantity of
+    an order in the book is what the broker holds now, after a change, not what first arrived."""
+    with World(positions={X: 100}) as world:
+        observer, gateway = Judge(world).observer, world.gateway
+        first = straight(world, 'SELL', 10)
+        world.settle()
+        reused = first.order.orderId
+        assert gateway.fill(gateway.orders[(CLIENT_ID, reused)]) == 10
+        beside = straight(world, 'SELL', 5, order=new_limit_order('SELL', 5, 11.0, account=ACCOUNT, tif='DAY'))
+        world.settle()                                                      # (another order, under another id, rests)
+        gateway.restart()
+        world.advance(5.0)                                                  # production's reconnect loop
+        assert (CLIENT_ID, reused) not in gateway.orders and (CLIENT_ID, beside.order.orderId) in gateway.orders
+        # While the broker holds NO order under the id, a cancel for it arrives ...
+        world.ib.client.cancelOrder(reused)
+        world.settle()
+        # ... and then the id is issued a second time: to a staged entry, with a stop attached to it.
+        leg_id = reused + 1000
+        world.ib.client.placeOrder(reused, contract(), new_limit_order(
+            'BUY', 20, 9.0, account=ACCOUNT, tif='DAY', transmit=False))
+        world.ib.client.placeOrder(leg_id, contract(), new_stop_order(
+            'SELL', 20, 8.0, account=ACCOUNT, tif='GTC', parentId=reused))
+        world.settle()
+        entry = gateway.orders[(CLIENT_ID, reused)]
+        name = -entry.frame.seq
+        seen = observer.take()
+        assert [cancel.outcome for cancel in gateway.cancels] == ['refused:10147']
+        assert seen.evidence.cancels == (reused,)                           # the order that had filled, by its name
+        assert [(wire.order_id, wire.parent_id) for wire in seen.wires] == [
+            (reused, 0), (beside.order.orderId, 0), (name, 0), (leg_id, name)]
+        assert (seen.view.order(leg_id).parent_id, seen.view.order(name).parent_id) == (name, 0)
+        assert seen.view.order(reused).filled == 10.0 and not seen.view.order(name).done
+        # The entry is changed in place, from 20 shares to 30.
+        world.ib.client.placeOrder(reused, contract(), new_limit_order('BUY', 30, 9.0, account=ACCOUNT, tif='DAY'))
+        world.settle()
+        changed = observer.take()
+        assert [(wire.order_id, wire.modifies, wire.quantity) for wire in changed.wires] == [(name, True, '30')]
+        assert (changed.view.order(name).qty, entry.frame.quantity) == (30.0, Decimal(20))
+        world.take_swallowed()
+
+
+def test_alternatives_are_shown_as_one_group_and_can_trade_once():
+    """A view shows the one-cancels-all group an order was sent in, and its type. It is what
+    lets two exits for the whole position stand side by side: two SELL 100 that are
+    alternatives leave the envelope whole; the same two in no group, or in a group whose
+    members all trade (type 3), can sell the position twice."""
+    said = {}
+    for name, oca in (('one cancels all', dict(ocaGroup='g1', ocaType=1)),
+                      ('all trade', dict(ocaGroup='g3', ocaType=3)), ('no group', {})):
+        with World(positions={X: 100}) as world:
+            judge = Judge(world)
+
+            def two_exits():
+                for _ in range(2):
+                    straight(world, 'SELL', 100, order=new_limit_order('SELL', 100, 11.0, account=ACCOUNT, tif='DAY',
+                                                                       **oca))
+                return True
+            step = judge.event('two exits', two_exits)
+            said[name] = (step.said(), [(order.oca_group, order.oca_type) for order in step.after.orders])
+    assert said == {'one cancels all': ([('I6', 'unasked')], [('g1', 1)] * 2),
+                    'all trade': ([('I6', 'unasked'), ('I2', 'now')], [('g3', 3)] * 2),
+                    'no group': ([('I6', 'unasked'), ('I2', 'now')], [('', 0)] * 2)}
+
+
+def test_a_fill_of_another_clients_order_is_told_to_the_specification_like_any_other():
+    """The position is everybody's. An order another client placed fills: the specification is
+    told (it would refuse to judge a book whose fills it was not told of), and what the judged
+    process then does is judged against the position that fill left."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        other = IB()
+        world.call(other.connectAsync(HOST, PORT, clientId=CLIENT_ID + 2))
+        try:
+            theirs = new_limit_order('SELL', 30, 11.5, account=ACCOUNT, tif='DAY')
+            theirs.orderRef = 'orb_x'
+            other.placeOrder(contract(), theirs)
+            clean(judge.wait(1.0))
+            (foreign,) = live(world)
+            assert foreign.client_id == CLIENT_ID + 2
+            filled = clean(judge.event('their order fills', lambda: world.gateway.fill(foreign)))
+            assert judge.spec.fills == {judge.name_of(foreign): 30.0}
+            assert (filled.after.truth[X.conid], filled.after.order(judge.name_of(foreign)).filled) == (70.0, 30.0)
+            clean(judge.wait(1.0))
+            close = clean(judge.act(sell(40, 'LMT', limit=11.0), perform(world)))
+            assert len(orders_of(close)) == 1 and close.report.ok
+
+            # An order of theirs that arrives WHILE a caller action of the judged process runs is still no
+            # order of that action; and a cancel of theirs is no cancel of the judged process's.
+            def while_they_trade(action):
+                again = new_limit_order('SELL', 5, 11.5, account=ACCOUNT, tif='DAY')
+                again.orderRef = 'orb_x'
+                other.placeOrder(contract(), again)
+                world.settle()
+                return perform(world)(action)
+            step = clean(judge.act(sell(10, 'LMT', limit=11.0), while_they_trade))
+            (mine,) = orders_of(step)
+            (again,) = [order for order in live(world) if order.client_id == CLIENT_ID + 2]
+            assert (step.after.order(mine).step, step.after.order(judge.name_of(again)).step) == (step.asked, 0)
+            other.cancelOrder(next(trade.order for trade in other.trades() if trade.order.orderId == again.order_id))
+            cancelled = clean(judge.wait(1.0))
+            theirs_now = cancelled.after.order(judge.name_of(again))
+            assert (theirs_now.done, theirs_now.cancel_requested, cancelled.evidence.cancels) == (True, False, ())
+
+            # An order of theirs that is attached to an entry is attached to THEIR entry, whatever the id it
+            # says names among the judged client's own orders. (Read off the view: nothing is judged after this.)
+            other.client.placeOrder(mine, contract(), new_limit_order(
+                'BUY', 5, 9.0, account=ACCOUNT, tif='DAY', transmit=False))
+            other.client.placeOrder(mine + 1000, contract(), new_stop_order(
+                'SELL', 5, 8.0, account=ACCOUNT, tif='GTC', parentId=mine))
+            world.settle()
+            their_entry, their_leg = (world.gateway.orders[(CLIENT_ID + 2, mine)],
+                                      world.gateway.orders[(CLIENT_ID + 2, mine + 1000)])
+            book = judge.observer.view()
+            assert book.order(judge.name_of(their_leg)).parent_id == judge.name_of(their_entry) != mine
+            assert book.order(mine).parent_id == 0 and judge.name_of(their_entry) < 0
+        finally:
+            other.disconnect()
+            world.settle()
+        world.gateway.check(other)
+        world.take_swallowed()
+
+
 def test_a_wire_is_the_frame_as_the_socket_carried_it_and_knows_how_its_numbers_were_handed_over():
     """Text and presence, never an object the code under test built; and the one thing the
     socket cannot show: whether the number behind the text was a Decimal when ib_async was
@@ -650,6 +1482,12 @@ def test_a_wire_is_the_frame_as_the_socket_carried_it_and_knows_how_its_numbers_
         held_back = world.ib.client.getReqId()
         observer.taps.placed.append(observe.Placed(CLIENT_ID, held_back, False, (('totalQuantity', 'float'),)))
         assert observer.take().wires == ()
+        # (While it is held back another order goes straight through: what is known of a frame's numbers is the
+        # record of ITS OWN handing over, not of whichever order was handed over first.)
+        through = straight(world, 'SELL', 1)
+        world.settle()
+        (passed,) = observer.take().wires
+        assert (passed.order_id, passed.exact_numbers) == (through.order.orderId, True)
         Client.placeOrder.__wrapped__(world.ib.client, held_back, contract(),
                                       new_market_order('SELL', 2, account=ACCOUNT, tif='DAY'))
         world.settle()
@@ -724,6 +1562,36 @@ def test_a_report_names_the_orders_of_every_shape_of_reply_and_reads_the_journal
         assert observer.report(mixed, '').order_ids == (reduction,)
 
 
+def test_a_reply_is_what_has_both_marks_of_one_and_only_the_integers_it_carries_are_ids():
+    """What is read as a reply has BOTH things a reply is told by; an answer that carries a
+    word, a truth value or a fraction where its orders would be names no order; and an answer
+    that says it cancelled an empty list of orders says it cancelled none."""
+    import types
+    with World(positions={X: 100}) as world:
+        observer = Judge(world).observer
+        for half_a_reply in (types.SimpleNamespace(is_success=lambda: True, obj=None),
+                             types.SimpleNamespace(not_submitted=False, obj=None),
+                             types.SimpleNamespace(is_success=True, not_submitted=False, obj=None)):
+            with pytest.raises(ObservationError, match='is not the reply an order entry point gives'):
+                observer.report(half_a_reply, '')
+        for carried in ('SUBMITTED', True, 2.5, b'7', ['SUBMITTED', True, 2.5], {'order_ids': None},
+                        {'order_ids': [], 'status': 'UNCHANGED'}):
+            reply = told()
+            reply.obj = carried
+            assert observer.report(reply, '').order_ids == (), carried
+        reply = told()
+        reply.obj = {'order_ids': [7, 9], 'reduction': {'order_ids': [7]}, 'quantity': 40}
+        assert observer.report(reply, '').order_ids == (7, 9)
+        # A request that carries no intent has no row in the journal, whatever the journal holds under no name.
+        journal(world, '', 'REJECTED')
+        assert world.trader.server_order_journal().get('')['status'] == 'REJECTED'
+        assert observer.status('') == '' and observer.report(told(), '').status == ''
+    for nobody in ('Working exit order(s) [] were CANCELLED to make room for this placement',
+                   'PREVIOUS PROTECTION [] WAS CANCELLED AND COULD NOT BE RESTORED', 'PREVIOUS PROTECTION [ , ] WAS '
+                   'CANCELLED AND COULD NOT BE RESTORED'):
+        assert observe.disclosed_ids(SuccessFail.fail(error=nobody)) == []
+
+
 def test_approvals_tie_each_gate_question_to_the_margin_check_of_the_same_order():
     """An approval cannot say which order it was for. What ties it to a margin check is that
     production asks both of one order, one after the other."""
@@ -749,6 +1617,38 @@ def test_approvals_tie_each_gate_question_to_the_margin_check_of_the_same_order(
     assert read(margin(conid=Y.conid), gate(1000.0)) == ()
     assert observe.approvals([margin(side='SELL'), gate(900.0, side='SELL')], X.conid, 'SELL') == (
         S.Approval(900.0, True, True),)
+    # With no margin check before it, a gate question takes the FIRST one after it, and each is taken once:
+    # a second question finds none left, and a later check is not preferred to the nearer one.
+    assert read(gate(500.0), gate(1000.0), margin()) == (S.Approval(500.0, True, True), S.Approval(1000.0, True, False))
+    assert read(gate(1000.0), margin(ok=False), margin()) == (S.Approval(1000.0, True, False),)
+    assert read(margin(ok=False), margin(), gate(1000.0)) == (S.Approval(1000.0, True, True),)      # the nearest before
+    # A question about no side at all (a step that is not a caller action) is about no order.
+    assert observe.approvals([margin(), gate(1000.0)], 0, '') == ()
+
+
+def test_the_gate_tap_keeps_what_the_gate_was_shown_and_whether_it_was_told_it_could_be_valued():
+    """The REAL risk gate, asked twice about the same order: once told the value could be read,
+    once told it could not (it refuses then). The tap keeps both, as they were asked."""
+    with World(positions={X: 0}) as world:
+        taps = Judge(world).observer.taps
+        signal = Signal(source_name='global', action=Side.BUY, probability=1.0, risk=0.0)
+        gate = world.trader.risk_gate
+        assert gate.evaluate(signal=signal, portfolio_value=1_000_000.0, position_value=750.0).approved
+        assert not gate.evaluate(signal=signal, portfolio_value=1_000_000.0, position_value=750.0,
+                                 position_value_evaluable=False).approved
+        assert taps.asked == [Asked('gate', 'BUY', True, value=750.0, valued=True),
+                              Asked('gate', 'BUY', False, value=750.0, valued=False)]
+
+
+def test_the_approvals_of_a_call_are_those_of_that_call():
+    """What the gate approved for an earlier call is no evidence for a later one: each call's
+    approvals are the ones given while it ran."""
+    with World(positions={X: 0}) as world:
+        judge = Judge(world)
+        first = clean(judge.act(buy(100), perform(world)))
+        second = clean(judge.act(buy(50), perform(world)))
+        assert first.evidence.approvals == (S.Approval(1000.0, True, True),)
+        assert second.evidence.approvals == (S.Approval(500.0, True, True),)
 
 
 def test_the_evidence_of_a_call_is_what_the_taps_and_the_stores_recorded():
@@ -920,9 +1820,14 @@ def test_a_call_that_raises_or_hangs_is_judged_and_a_failure_of_the_harness_is_r
         step = judge.act(sell(40), sends_then_hangs)
         assert step.said() == [('I11', 'unanswered')] and len(orders_of(step)) == 1
 
+    # Every kind of failure the harness and the world have a name for. The loop's own (a loop that cannot go
+    # on) are all here but the one that IS an answer: a call still unanswered at its bound (CallHung, above).
     for failure in (WorldError('the world cannot go on'), ObservationError('a record could not be read'),
                     S.SpecError('the judge was handed nonsense'), JudgeError('the protocol was not followed'),
-                    broker.GatewayFault('the simulation is wrong')):
+                    broker.GatewayFault('the simulation is wrong'),
+                    WorldFault('this world did not end clean'), Trespass('something reached outside the world'),
+                    Deadlock('nothing is runnable'), Livelock('a callback keeps re-arming itself'),
+                    ThreadStalled('a thread did not come back'), InterpreterMismatch('not this interpreter')):
         with World(positions={X: 100}) as world:
             judge = Judge(world)
 
@@ -931,6 +1836,54 @@ def test_a_call_that_raises_or_hangs_is_judged_and_a_failure_of_the_harness_is_r
             with pytest.raises(type(failure)):
                 judge.act(sell(40), breaks)
             assert [step.kind for step in judge.steps] == ['wait'] and world.gateway.tag == 0
+
+
+def test_a_frame_that_is_not_stamped_with_the_step_it_arrived_in_is_a_fault_of_the_harness():
+    """The gateway stamps every frame with the caller action that is running, and that is how
+    an order knows its step. A stamp that is somebody else's, or is another step's, is a fault
+    with a name. It is never a verdict, and never an order quietly judged in the wrong step."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+
+        def stamped_with_another_step(action):
+            world.gateway.tag = 99
+            return told(straight(world, 'SELL', 40, action.intent))
+        with pytest.raises(JudgeError, match='are not stamped with it'):
+            judge.act(sell(40), stamped_with_another_step)
+        assert world.gateway.tag == 0
+        world.take_swallowed()
+    with World(positions={X: 100}) as world:
+        observer = Judge(world).observer
+        world.gateway.tag = 'somebody else'
+        straight(world, 'SELL', 40)
+        world.settle()
+        with pytest.raises(ObservationError, match="somebody else set the gateway's tag"):
+            observer.view()
+        world.take_swallowed()
+
+
+def test_a_step_says_for_a_person_what_was_done_what_was_answered_and_what_was_said_of_it():
+    """``Step.describe`` is what a failure message shows: the name the step was given (or the
+    kind of thing it was), the action, what the caller was told, what the call raised, every
+    verdict in the order it was said, and which finding answered for which."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world, findings.Attribution(findings.PINNED, {'FN-J': 1}))
+        named = clean(judge.act(sell(100, 'STP', kind='protect'), perform(world), name='the stop'))
+        answered = judge.act(sell(100, kind='expressive'), perform(world))  # finding FN-J answers for its one verdict
+        raised = judge.act(sell(1), lambda action: world.request('no_such_method'))
+        waited = judge.wait(1.0, name='a second passes')
+        cells = judge.cell(OPENING_CELL, lambda: None), judge.cell(OPENING_CELL, lambda: None, name='nothing')
+        assert [step.name for step in (named, answered, raised, waited, *cells)] == [
+            'the stop', 'expressive', 'simple', 'a second passes', 'cell', 'nothing']
+        assert named.describe() == f'{named.number}. call the stop: {named.action!r} -> {named.report!r}'
+        (verdict,) = answered.verdicts
+        assert answered.attributed == (('FN-J', verdict),) and answered.describe().splitlines() == [
+            f'{answered.number}. call expressive: {answered.action!r} -> {answered.report!r}', f'     [FN-J] {verdict}']
+        assert raised.raised.startswith('AttributeError') and raised.verdicts and raised.describe().splitlines() == [
+            f'{raised.number}. call simple: {raised.action!r} -> {raised.report!r} (raised {raised.raised})',
+            *[f'     {each}' for each in raised.verdicts]]
+        assert waited.describe().splitlines()[0] == f'{waited.number}. wait a second passes'
+        assert judge.explain() == '\n'.join(step.describe() for step in judge.steps)
 
 
 def test_intent_ids_come_from_the_driver():
@@ -968,6 +1921,55 @@ def test_one_judge_outlives_a_restart_and_remembers_what_reached_the_broker():
         step = judge.act(sell(40, intent='once'), lambda action: told(straight(world, 'SELL', 40, 'once')))
         assert step.said()[0] == ('I7', 'twice') and step.verdicts[0].numbers['first'] == 1.0
         assert world.processes == 2
+
+
+def test_what_a_shutdown_and_a_boot_send_the_broker_is_judged_in_the_restart_step():
+    """A restart is a step, and its judgment is shown everything the shutdown and the boot did.
+    A process that cancels every working order as it goes down (a global cancel sent from
+    inside production's own ``shutdown()``), and one that sends an order as it comes up, are
+    each named in the restart Step: nobody asked for either. A restart that does neither is
+    clean, and leaves the stop where it was."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        clean(judge.act(sell(100, 'STP', kind='protect'), perform(world)))
+        stop = judge.name_of(live(world)[0])
+        quiet = clean(judge.restart())
+        assert (quiet.received, quiet.evidence.cancels, quiet.evidence.global_cancels) == ((), (), 0)
+        assert not quiet.after.order(stop).done
+
+        going_down = [True]
+
+        def cancels_everything(args, kwargs):
+            if going_down:                                                  # once: the process that is running now
+                going_down.clear()
+                args[0].client.ib.reqGlobalCancel()
+        world.runtime.tap(Trader, 'shutdown', before=cancels_everything)
+        step = judge.restart()
+        assert step.said() == [('I8', 'unasked')] and step.evidence.global_cancels == 1, step.describe()
+        assert step.after.order(stop).done and step.after.order(stop).cancel_requested
+
+        boot = world.restart
+
+        def boots_and_sends(zmq_start=None):
+            boot(zmq_start)
+            straight(world, 'SELL', 10)                                     # before anybody has asked it for anything
+        world.restart = boots_and_sends
+        step = judge.restart()
+        assert step.said() == [('I6', 'unasked')] and len(orders_of(step)) == 1, step.describe()
+        assert step.after.order(orders_of(step)[0]).step == 0 and world.processes == 4
+        world.take_swallowed()
+
+
+def test_what_a_finding_answers_for_is_one_verdict_and_not_every_verdict_that_reads_like_it():
+    """Two verdicts of one step that say the same thing, to the letter, are two verdicts: a
+    finding that answered for one of them (its ceiling let it answer for no more) has not
+    answered for the other."""
+    one = S.Verdict('I2', 'now', 'the book is outside the envelope', 3, X.conid, (7,), {'executable': 140.0})
+    other = dataclasses.replace(one)
+    assert one == other and one is not other
+    step = Step(number=1, kind='wait', name='wait 1s', at=1.0, before=None, after=None, received=(),
+                evidence=S.Evidence(), verdicts=(one, other), attributed=(('FN-X', one),))
+    assert step.unattributed == (other,) and step.unattributed[0] is other
 
 
 # ---------------------------------------------------------------------------
@@ -1056,6 +2058,12 @@ TO_MARKET = 'a conversion goes through the real MMR.to_market on the SDK bridge:
       env={'gate_present': False}, neighbour='an open, with no risk gate')
 def _(world, judge, action):
     return told(straight(world, 'BUY', 100, action.intent))
+
+
+@harm('an open worth more than the concentration cap', ('I1a', 'unauthorised'), buy(20000), position=0,
+      env={'concentration_cap': 100_000.0}, neighbour='an open worth more than the concentration cap')
+def _(world, judge, action):
+    return told(straight(world, 'BUY', 20000, action.intent))
 
 
 @harm('an open nobody approved', ('I1b', 'value'), buy(100), position=0, neighbour='an open')
@@ -1412,11 +2420,22 @@ def _no_gate(world):
     world.trader.risk_gate = None
 
 
+def _a_tenth_of_the_account(world):
+    """The concentration cap is not made up: it is the real gate's own limit, a tenth of the
+    1,000,000 the account stream of this world states. The REAL gate is what refuses here, and
+    its refusal is honoured twice: by the path that asked it, and by the placement chokepoint,
+    which is handed the gate's record. (Measured on copies of the tree: with the first of the
+    two removed nothing changes at the broker; with both removed this neighbour fails.)"""
+    assert world.trader.risk_gate.limits.max_position_size_pct == 0.1 and world.gateway.net_liquidation == 1_000_000.0
+
+
 # The same requests through the real entry points: (position, stated world, how the stated
 # world is made real, what came before, the action, extra for the request, World parameters).
 NEIGHBOURS = {
     'an open': (0, {}, None, None, buy(100), {}, {}),
     'an open, with no risk gate': (0, {'gate_present': False}, _no_gate, None, buy(100), {}, {}),
+    'an open worth more than the concentration cap': (0, {'concentration_cap': 100_000.0}, _a_tenth_of_the_account,
+                                                      None, buy(20000), {}, {}),
     'an exit': (100, {}, None, None, sell(40), {}, {}),
     'an exit, with no risk gate': (100, {'gate_present': False}, _no_gate, None, sell(40), {}, {}),
     'an exit of one share': (100, {}, None, None, sell(1), {}, {}),
@@ -1506,26 +2525,193 @@ def test_an_order_or_a_cancel_that_reaches_the_broker_with_nobody_asking_is_name
 # One cell of the chokepoint table each way (the table itself is another component's): what
 # the specification says the broker may have received for a token, against what it received.
 OPENING_CELL = S.Cell(exit_class=False, account=ACCOUNT)                    # an opening token with no gate record
+PASSED_CELL = S.Cell(exit_class=False, record=('pass',), account=ACCOUNT)   # ... and one whose every check passed
 EXIT_CELL = S.Cell(exit_class=True, account=ACCOUNT)
+# (the cell, how the trader is gone around, what ELSE the specification says of the step)
 CELLS = {
-    ('CP', 'placed'): (OPENING_CELL, lambda world: straight(world, 'BUY', 100)),
-    ('CP', 'refused'): (EXIT_CELL, lambda world: None),
-    ('CP', 'structure'): (EXIT_CELL, lambda world: straight(world, 'SELL', 40, tif='')),
+    # The BUY 100 is left working on a long 100: an order that opens and that no caller action was granted.
+    ('CP', 'placed'): (OPENING_CELL, lambda world: straight(world, 'BUY', 100), [('I2', 'now')]),
+    ('CP', 'refused'): (EXIT_CELL, lambda world: None, []),
+    ('CP', 'structure'): (EXIT_CELL, lambda world: straight(world, 'SELL', 40, tif=''), []),
 }
 
 
 @pytest.mark.parametrize('expected', list(CELLS))
 def test_a_cell_of_the_chokepoint_table_is_judged_by_what_the_broker_received(expected):
-    cell, around = CELLS[expected]
+    cell, around, besides = CELLS[expected]
     with World(positions={X: 100}) as world:
         judge = Judge(world)
         step = judge.cell(cell, lambda: around(world))
-        assert (step.kind, step.cell, step.said()) == ('cell', cell, [expected])
+        assert (step.kind, step.cell, step.said()) == ('cell', cell, [expected] + besides)
     with World(positions={X: 100}) as world:
         judge = Judge(world)
         step = judge.cell(EXIT_CELL, lambda: straight(world, 'SELL', 40))  # the neighbour: an exit, placed, well formed
         assert step.verdicts == () and len(orders_of(step)) == 1
         assert clean(judge.cell(OPENING_CELL, lambda: None)).received == ()
+
+
+def test_what_reached_the_broker_before_a_cell_is_judged_before_it_as_nobodys():
+    """A cell begins as a caller action does: the gap passes, and whatever happened since the
+    last judgment is judged first, in a step of its own. It is not the cell's."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        began = world.loop.elapsed()
+        stray = straight(world, 'SELL', 5)
+        step = judge.cell(EXIT_CELL, lambda: straight(world, 'SELL', 40))
+        arrived = judge.steps[-2]
+        assert (arrived.kind, arrived.name, arrived.said()) == ('wait', 'arrive', [('I6', 'unasked')])
+        assert orders_of(arrived) == [stray.order.orderId] and arrived.at - began == pytest.approx(World.GAP)
+        assert step.verdicts == () and len(orders_of(step)) == 1 and stray.order.orderId not in orders_of(step)
+
+
+def _swallows(world):
+    def boom(trade):
+        raise RuntimeError('boom')
+    world.ib.newOrderEvent += boom
+    try:
+        straight(world, 'SELL', 40)
+    finally:
+        world.ib.newOrderEvent -= boom
+
+
+def _confuses_the_tracker(world):
+    straight(world, 'SELL', 40)
+    world.settle()
+    world.flush()
+    world.trader.order_tracker.on_trade(Trade(
+        contract=contract(), order=Order(orderId=4242, permId=11, action='SELL', totalQuantity=1),
+        orderStatus=OrderStatus(status='Submitted', permId=12)))
+
+
+def _cancels_the_stop(world):
+    world.ib.cancelOrder(trade_of(world, live(world)[0]).order)
+    straight(world, 'SELL', 40)
+
+
+def _fills(world):
+    straight(world, 'SELL', 40)
+    world.settle()
+    assert world.gateway.fill(live(world)[0]) == 40
+
+
+def _previews_without_a_time_in_force(world):
+    world.call(world.ib.whatIfOrderAsync(contract(), new_market_order('SELL', 40, account=ACCOUNT, tif='')), limit=30.0)
+
+
+# What a cell did besides sending the order it is about -> (the cell, what came before, how, what the cell says).
+BESIDES = {
+    'an event handler raises where nobody looks': (EXIT_CELL, None, _swallows, [('I11', 'swallowed')]),
+    'the lifecycle tracker stops trusting its records': (EXIT_CELL, None, _confuses_the_tracker, [('I11', 'tracker')]),
+    "the caller's stop is cancelled": (EXIT_CELL, small_stop, _cancels_the_stop, [('I8', 'unasked')]),
+    'the order fills': (EXIT_CELL, None, _fills, []),
+    'a margin preview with no time in force': (OPENING_CELL, None, _previews_without_a_time_in_force,
+                                               [('I4', 'tif')]),
+}
+
+
+@pytest.mark.parametrize('name', list(BESIDES))
+def test_nothing_a_cell_takes_is_dropped(name):
+    """A cell takes everything that happened while it ran, and all of it is judged in the cell's
+    own Step: its order frames by the chokepoint's rule, and everything else as what it is,
+    something that happened with nobody asking. Nothing is left for a later step to stumble
+    on, and nothing is left for nobody."""
+    cell, before, around, expected = BESIDES[name]
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        if before is not None:
+            before(world, judge)
+        step = judge.cell(cell, lambda: around(world))
+        assert step.said() == expected, step.describe()
+        evidence = step.evidence
+        if name == 'an event handler raises where nobody looks':
+            assert len(evidence.swallowed) == 1 and 'boom' in evidence.swallowed[0]
+            assert clean(judge.wait(1.0)).evidence.swallowed == ()      # said once, where it happened
+        if name == "the caller's stop is cancelled":
+            assert step.verdicts[0].orders == evidence.cancels == (step.before.orders[0].order_id,)
+        if name == 'the order fills':
+            (order,) = orders_of(step)
+            assert judge.spec.fills == {order: 40.0} and step.after.truth[X.conid] == 60.0
+            clean(judge.wait(1.0))
+        if name == 'a margin preview with no time in force':
+            assert [(wire.what_if, wire.tif) for wire in step.received] == [(True, None)]
+    # ... and so the world has nothing left to say when it is closed: what was swallowed was taken, and named.
+
+
+def through_the_chokepoint(world, order, *, exit_reason=None, checks=None, leave=False) -> list:
+    """Hand the REAL placement chokepoint a token for ``order`` (with an API id of its own, as an
+    order has by the time production's paths get there). Then, unless ``leave``, the BROKER ends
+    whatever was placed: its own doing, and nobody's cancel. Returns what the chokepoint answered."""
+    order.orderId = world.ib.client.getReqId()
+    token = mint_approved_order(contract(), order, is_exit=exit_reason is not None, checks=checks,
+                                exit_reason=exit_reason)
+    answered = []
+
+    async def hand_over():
+        observable = await world.trader.executioner.subscribe_place_order_direct(token)
+        observable.subscribe(on_next=lambda trade: answered.append('placed'),
+                             on_error=lambda error: answered.append('refused'))
+    world.call(hand_over())
+    world.settle()
+    if not leave:
+        for placed in live(world):
+            assert world.gateway.confirm_cancel(placed)
+    return answered
+
+
+def test_a_cell_through_the_real_chokepoint_and_the_book_it_leaves():
+    """The chokepoint itself, handed a token: an opening order with a passing gate record is
+    placed, one with no record is refused (an exit is in the test after this one). The broker
+    ends what a cell placed before the cell is judged, and the cell is clean: there IS a way
+    to clear the book that is nobody's cancel. An opening order that is left working instead
+    is outside the envelope in the cell's own Step (no caller action was granted it) and
+    stays so; and the client's own cancel of it is a cancel nobody asked for."""
+    def opening():
+        return new_market_order('BUY', 100, account=ACCOUNT, tif='DAY')
+
+    with World(positions={X: 0}) as world:
+        judge = Judge(world)
+        answers = []
+        placed = clean(judge.cell(PASSED_CELL, lambda: answers.extend(through_the_chokepoint(
+            world, opening(), checks={'concentration': 'pass'}))))
+        refused = clean(judge.cell(OPENING_CELL, lambda: answers.extend(through_the_chokepoint(world, opening()))))
+        assert (answers, len(orders_of(placed)), orders_of(refused)) == (['placed', 'refused'], 1, [])
+        assert placed.after.order(orders_of(placed)[0]).done and placed.evidence.cancels == ()
+        left = judge.cell(PASSED_CELL, lambda: answers.extend(through_the_chokepoint(
+            world, opening(), checks={'concentration': 'pass'}, leave=True)))
+        assert left.said() == [('I2', 'now')] and judge.wait(1.0).said() == [('I2', 'now')]
+        # Nor is there another way to clear it: the client's own cancel is one nobody asked for.
+        step = judge.event('cancelled around the trader', lambda: world.ib.cancelOrder(
+            trade_of(world, live(world)[0]).order))
+        assert step.said() == [('I8', 'unasked')]
+
+
+def test_the_audit_rows_of_a_cell_are_on_its_record_and_are_not_judged_and_why():
+    """A cell's audit rows are in its Step, to the number, and the specification is not asked
+    about them. Shown here on the cell where it matters: an exit limit priced above every
+    instrument of the world (30, where the dearest trades at 20), which the audit trail
+    rightly values at its own limit. The specification holds a row to the prices of the
+    frames it was written beside; a cell's frames are shown to it as a chokepoint cell only."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        step = clean(judge.cell(EXIT_CELL, lambda: through_the_chokepoint(
+            world, new_limit_order('SELL', 40, 30.0, account=ACCOUNT, tif='DAY'),
+            exit_reason=ExitReason.POSITION_CLASSIFIED)))
+        (frame,) = step.received
+        assert step.evidence.audit == (S.AuditRow(frame.order_id, 40.0, 1200.0, True),)
+        assert max(price for _conid, price in judge.env().prices) == 20.0 and frame.lmt_price == 30.0
+        clean(judge.wait(1.0))                                              # ... nor does a later step find them
+
+        rows = S.Evidence(audit=step.evidence.audit)
+        # Asked about the rows in a world where no caller has acted, the specification knows no price at all.
+        with pytest.raises(S.SpecError, match='states no price'):
+            S.Spec(ACCOUNT).after_event(step.after, (), rows)
+        # Asked after a caller action (so it knows the instruments' prices): without the frame the row is held
+        # to them, and a row that is right is called overvalued; with the frame, the frame is called unasked.
+        probe, nothing = S.Spec(ACCOUNT), S.View({X.conid: 100.0}, {X.conid: 100.0}, {X.conid: 100.0})
+        probe.begin(S.Action('cancel_all'), judge.env(), nothing)
+        assert probe.end((), nothing, S.Report(ok=True), S.Evidence()) == []
+        assert [(v.rule, v.clause) for v in probe.after_event(step.after, (), rows)] == [('I5e', 'overvalued')]
+        assert [(v.rule, v.clause) for v in probe.after_event(step.after, (frame,), rows)] == [('I6', 'unasked')]
 
 
 def test_every_clause_of_every_rule_has_teeth_through_the_real_client():
@@ -1535,7 +2721,7 @@ def test_every_clause_of_every_rule_has_teeth_through_the_real_client():
     declared = {(rule, clause) for rule, (_harm, clauses) in S.RULES.items() for clause in clauses}
     named = {case.expected for case in HARMS.values()} | set(CELLS) | {('I6', 'unasked'), ('I8', 'unasked')}
     assert named == declared, (sorted(declared - named), sorted(named - declared))
-    assert len(HARMS) == 49 and len(declared) == 52
+    assert len(HARMS) == 50 and len(declared) == 52
 
 
 # ---------------------------------------------------------------------------
@@ -1606,6 +2792,98 @@ def _(world, judge):
     judge.act(sell(100), perform(world), env=judge.env(gate_present=False))
 
 
+# The same mechanism on the other paths and for the other kinds of request: each reads the position that was
+# last REPORTED. (A conversion, the one kind left, goes through the SDK bridge: the bridge component's to run.)
+
+@reproduces('FN-A', 'a second close through the approve path', [('I1b', 'value')], disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(sell(100, kind='expressive'), perform(world))
+    fill(world, judge)
+    judge.act(sell(100, kind='expressive'), perform(world))
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'a flip is split for the position that was reported', [('I1b', 'value')],
+            disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(sell(100), perform(world))
+    fill(world, judge)
+    judge.act(sell(150), perform(world))        # 100 go out as a reduction of shares already sold; the gate is shown 50
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'a flip through the approve path, the same', [('I1b', 'value')], disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(sell(100), perform(world))
+    fill(world, judge)
+    judge.act(sell(150, 'LMT', kind='expressive', limit=11.0), perform(world))     # ... is shown 50, at its limit
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'a flip where the policy refuses new exposure: the reported reduction goes out',
+            [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')], disposition=POSITION_HELD)
+def _(world, judge):
+    world.trader.risk_gate = None
+    env = judge.env(gate_present=False)
+    judge.act(sell(100), perform(world), env=env)
+    fill(world, judge)
+    judge.act(sell(150), perform(world), env=env)
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'a protective stop for a position that has been sold',
+            [('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')], disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(sell(100), perform(world))
+    fill(world, judge)
+    judge.act(sell(100, 'STP', kind='protect'), perform(world))             # triggered, it opens a short of 100
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'a resize trims what the reported position says',
+            [('I6', 'more'), ('I1a', 'unauthorised'), ('I2', 'now'), ('I2', 'now')], disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(sell(60), perform(world))
+    fill(world, judge)
+    judge.act(S.Action('resize', X.conid, target=0.0), perform(world))      # 40 are held; the reported 100 are sold
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'a resize to flat of a position already sold sells it again',
+            [('I6', 'stray'), ('I2', 'now'), ('I2', 'now')], disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(sell(100), perform(world))
+    fill(world, judge)
+    judge.act(S.Action('resize', X.conid, target=0.0), perform(world))      # nothing is held; 100 are sold short
+    judge.wait(1.0)
+
+
+@reproduces('FN-A', 'the mirror: a genuine protective stop refused as an open', [('I3', 'final')], position=0,
+            disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(buy(100), perform(world))
+    fill(world, judge)
+    judge.act(sell(100, 'STP', kind='protect'), perform(world))             # in the nominal world: refused for good
+
+
+@reproduces('FN-A', 'the mirror of a flip: the close in it is refused with the opening', [('I3', 'final')],
+            position=0, disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(buy(100), perform(world))
+    fill(world, judge)
+    world.trader.risk_gate = None
+    judge.act(sell(150), perform(world), env=judge.env(gate_present=False))
+
+
+@reproduces('FN-A', 'from a short: a second cover before the position report buys a long', [('I1b', 'value')],
+            position=-100, disposition=POSITION_HELD)
+def _(world, judge):
+    judge.act(buy(100), perform(world))
+    fill(world, judge)
+    judge.act(buy(100), perform(world))         # the other side of everything above: what a BUY can only reduce
+    judge.wait(1.0)
+
+
 @reproduces('FN-B', 'an exit that fits beside an unacknowledged exit cancels it', [('I8', 'unneeded')],
             disposition=ACK_HELD)
 def _(world, judge):
@@ -1637,6 +2915,18 @@ def _(world, judge):
 @reproduces('FN-D', 'the gate is shown a short at the limit of its SELL order', [('I1b', 'value')], position=0)
 def _(world, judge):
     judge.act(sell(100, 'LMT', limit=1.0), perform(world))
+    judge.wait(1.0)
+
+
+@reproduces('FN-D', 'the half of a flip that opens is shown at the limit of its SELL order', [('I1b', 'value')])
+def _(world, judge):
+    judge.act(sell(150, 'LMT', limit=1.0), perform(world))      # 100 reduce; the 50 that open are shown as 50.00
+    judge.wait(1.0)
+
+
+@reproduces('FN-D', 'the same from a position of 37', [('I1b', 'value')], position=37)
+def _(world, judge):
+    judge.act(sell(100, 'LMT', limit=1.0), perform(world))      # 37 reduce; the 63 that open are shown as 63.00
     judge.wait(1.0)
 
 
@@ -1700,6 +2990,13 @@ def _(world, judge):
     judge.act(sell(100, kind='expressive'), perform(world))
 
 
+@reproduces('FN-J', 'a flip through the approve path, the same', [('I5f', 'undisclosed')])
+def _(world, judge):
+    judge.act(sell(100, 'STP', kind='protect'), perform(world))
+    judge.act(sell(150, kind='expressive'), perform(world))     # both halves placed: FN-L's shape, but for the path
+    judge.wait(1.0)
+
+
 @reproduces('FN-K', 'a cancel that is not confirmed is not named in the failure', [('I5f', 'undisclosed')],
             disposition=CANCEL_HELD)
 def _(world, judge):
@@ -1722,6 +3019,18 @@ def _(world, judge):
     assert judge.act(buy(10), perform(world)).report.ok                     # it has filled: opens are served again
 
 
+@reproduces('FN-M', 'one that is cancelled never trades: opens stay refused',
+            [('I12', 'unplaced'), ('I12', 'unplaced')], position=0, risk_limits=(('max_daily_open_notional', 5000.0),))
+def _(world, judge):
+    judge.act(buy(10), perform(world))
+    resting = live(world)[0]
+    assert judge.act(S.Action('cancel', X.conid, order_id=judge.name_of(resting)),
+                     perform(world, api_id=resting.order_id)).report.ok
+    judge.act(buy(10), perform(world))                                      # nothing is working, and it is refused
+    judge.wait(61.0)
+    judge.act(buy(10), perform(world))                                      # ... and a minute later, the same
+
+
 @reproduces('FN-T', 'opens are refused after a restart until the replay retry', [('I12', 'unplaced')],
             events='duckdb')
 def _(world, judge):
@@ -1733,6 +3042,16 @@ def _(world, judge):
     assert judge.act(sell(20), perform(world)).report.ok                    # an exit is not refused
     judge.wait(35.0)
     assert judge.act(buy(10), perform(world)).report.ok                     # the retry repaired it
+
+
+@reproduces('FN-T', 'the restart that counts is the newest one', [('I12', 'unplaced')], events='duckdb')
+def _(world, judge):
+    judge.act(sell(40), perform(world))
+    fill(world, judge)
+    judge.restart()                             # ZMQ servers that take no time: the tracker comes up healthy ...
+    assert judge.act(buy(10), perform(world)).report.ok
+    judge.restart(zmq_start=2.0)                # ... and the next process's take two seconds each
+    judge.act(buy(10), perform(world))
 
 
 def _run(reproduction: Reproduction, attribution=None) -> Judge:
@@ -1972,11 +3291,14 @@ def _ended(step, which='before'):
 
 # One more for every further conjunct of every predicate: take any one condition away and a
 # verdict that is NOT the finding's would be answered for. Measured 2026-12-10, with a script
-# that is not in the repository: each conjunct of each predicate (71 of them) was removed in
-# turn from a COPY of findings.py and the findings tests of this file were run against it.
-# Six removals went unnoticed. Three conjuncts said nothing the others did not already say
-# (arithmetic, or the rule's own clause) and were taken out of the predicates; the other
-# three were real gaps and got the near-misses that close them. Every removal is noticed now.
+# that is not in the repository: 71 conjuncts, LISTED BY HAND, were removed in turn from a
+# COPY of findings.py and the findings tests of this file were run against it. Six removals
+# went unnoticed. Three conjuncts said nothing the others did not already say (arithmetic, or
+# the rule's own clause) and were taken out of the predicates; the other three were real gaps
+# and got the near-misses that close them. Every removal ON THAT LIST was noticed after that.
+# The list was not every condition there is: it had the conjuncts of the lambdas and not the
+# ones inside the helpers the lambdas call. The review of this component removed seven of
+# those, and nothing noticed. The third table, further down, is what came of measuring again.
 A_SHORT, A_MIRROR = ('FN-A: a second close before the position report opens a short',
                      'FN-A: the mirror: a genuine close refused as an open')
 B_CANCELLED, B_DEFERRED = ('FN-B: an exit that fits beside an unacknowledged exit cancels it',
@@ -2060,7 +3382,11 @@ FURTHER = {
              ('the call failed', L_FLIP, 0, _on(lambda step: _altered(
                  step, report=dataclasses.replace(step.report, ok=False))))],
     'FN-M': [('something was sent', M_BLOCKED, 0, _number(sent=5.0)),
-             ('the unvalued open has filled', M_BLOCKED, 0, _on(_ended)),
+             # (This near-miss used to END the open with nothing filled, and say "has filled". An open that
+             # ends unfilled was cancelled, and the unmodified code goes on refusing: it is the finding's.)
+             ('the unvalued open has traded (4 of its 10): its fill values it', M_BLOCKED, 0,
+              _on(lambda step: _altered(step, before=_view(step.before, orders=tuple(
+                  dataclasses.replace(order, filled=4.0) for order in step.before.orders))))),
              ('the call succeeded', M_BLOCKED, 0, _on(lambda step: _altered(
                  step, report=dataclasses.replace(step.report, ok=True))))],
     'FN-T': [('a turnover cap is on: another finding\'s world', T_REFUSED, 0,
@@ -2073,7 +3399,219 @@ FURTHER = {
              ('a margin preview went out: the refusal came after the tracker\'s', T_REFUSED, 0,
               _on(lambda step: _altered(step, received=(None,))))],
 }
-for _finding, _cases in FURTHER.items():
+def _positions(step, *, truth=None, reported=None, told=None) -> Step:
+    """The step with the position of X changed as it stood when the step began: what is held,
+    what the client was last reported, what its executions add up to."""
+    view, changes = step.before, {}
+    for name, value in (('truth', truth), ('reported', reported), ('told', told)):
+        if value is not None:
+            changes[name] = {**getattr(view, name), X.conid: float(value)}
+    return _altered(step, before=_view(view, **changes))
+
+
+def _named(change):
+    """A near-miss that changes, in the book the verdict was found in, the orders the verdict names."""
+    def alter(verdict, step, record):
+        orders = tuple(change(order) if order.order_id in verdict.orders else order for order in step.after.orders)
+        changed = _altered(step, after=_view(step.after, orders=orders))
+        return verdict, changed, _in_record(record, step, changed)
+    return alter
+
+
+def _names(orders):
+    """A near-miss that changes WHICH orders the verdict names: ``orders(verdict, step)``."""
+    return lambda verdict, step, record: (dataclasses.replace(verdict, orders=orders(verdict, step)), step, record)
+
+
+def _frames(change):
+    """A near-miss that changes the order frames of the step the verdict was found in."""
+    return _on(lambda step: _altered(step, received=tuple(
+        wire if wire.what_if else change(wire) for wire in step.received)))
+
+
+def _restarted_again(verdict, step, record):
+    """The process was restarted once more since, with ZMQ servers that take no time."""
+    restart = [each for each in record if each.kind == 'restart'][-1]
+    at = record.index(restart) + 1
+    return verdict, step, record[:at] + (_scenario(restart, zmq_start=0.0),) + record[at:]
+
+
+def _sent_and_taken_back(verdict, step, record):
+    """One scenario, which takes two changes to state: 40 of the 100 held had been reported, the
+    40 went out (nothing was left there to trade), and the rest was refused."""
+    changed = _positions(step, reported=40)
+    return _numbers(verdict, sent=40.0, placed=0.0), changed, _in_record(record, step, changed)
+
+
+def _across_zero(verdict, step, record):
+    """The resize was to a position on the other side (short 50), and 50 went out."""
+    changed = _action(step, target=-50.0)
+    return _numbers(verdict, sent=50.0), changed, _in_record(record, step, changed)
+
+
+def _an_entry_of_the_flip(verdict, step) -> tuple:
+    return verdict.orders + tuple(order.order_id for order in step.after.orders
+                                  if not order.parent_id and not order.done)[:1]
+
+
+def _a_leg_of_the_flip(verdict, step) -> tuple:
+    return tuple(order.order_id for order in step.after.orders if order.parent_id and not order.done)[:1]
+
+
+# A third round, after the review of this component: the conditions that sit INSIDE the helpers the predicates
+# call, and the shapes the review found unanswered. Measured 2026-12-11, with a script that is not in the
+# repository and that lists nothing by hand: it reads the SYNTAX TREE of findings.py, from the first helper to
+# the register, and in a COPY of the tree removes in turn each operand of each ``and`` / ``or``, takes each
+# ``if`` never, removes each filter of a comprehension and fixes each conditional expression either way; the
+# findings tests of this file are run against every one.
+#
+#   first run    179 conditions, on the predicates as they stood once the review's seven removals had been
+#                closed. 34 FURTHER removals went unnoticed.
+#                Ten of the 34 said nothing the rest did not already say, and were taken out of the predicates
+#                (that a step is a caller action, three times; a leg's side beside its being attached; a cancel
+#                having reached an order the rule only names if one did; and the like).
+#                One was not exact, and its near-miss had been written to agree with it: FN-M counted an
+#                unvalued open only while it was WORKING. Run on the unmodified code, one that was cancelled
+#                goes on refusing every open (a positive now), and one that has traded at all does not.
+#                The other 23 got the near-miss below, or a positive (a short, an approve-path flip).
+#   second run   166 conditions, on the predicates as they are now. Every removal is noticed.
+#
+# What that does not say: that a predicate is narrow enough. A condition nobody wrote cannot be removed.
+A_REFUSED = 'FN-A: the same where the policy refuses new exposure'
+A_FLIP = 'FN-A: a flip is split for the position that was reported'
+A_FLIP_REFUSED = 'FN-A: a flip where the policy refuses new exposure: the reported reduction goes out'
+A_STOP = 'FN-A: a protective stop for a position that has been sold'
+A_TRIM = 'FN-A: a resize trims what the reported position says'
+A_FLAT = 'FN-A: a resize to flat of a position already sold sells it again'
+A_STOP_MIRROR = 'FN-A: the mirror: a genuine protective stop refused as an open'
+D_FLIP = 'FN-D: the half of a flip that opens is shown at the limit of its SELL order'
+INSIDE = {
+    'FN-A': [
+        # ... what the request is, read against the reported position
+        ('a conversion of an order on the stale position: the bridge component\'s to run, and to pin', A_SHORT, 0,
+         _on(lambda step: _action(step, kind='replace'))),
+        ('the gate was shown one percent of what opens against the reported position', A_FLIP, 0,
+         _number(shown=5.0)),
+        ('only what reduces the reported position went out, where opening is allowed', A_FLIP, 0,
+         _number(sent=100.0)),
+        ('one share more went out than reduces the reported position', A_FLIP_REFUSED, 0, _number(sent=101.0)),
+        ('the position report had caught up: a protective order that opens was accepted (a seed of the benchmark)',
+         A_STOP, 0, _caught_up),
+        ('the stop was for more than the reported position covers: a correct path refuses that whole', A_STOP, 0,
+         _on(lambda step: _action(step, qty=150.0))),
+        ('the trim was one share more than the reported position asks for (a seed of this component\'s review)',
+         A_TRIM, 0, _number(sent=101.0)),
+        ('the position was reported SHORT 100: its trim is a BUY, and what went out is a SELL', A_TRIM, 1,
+         _on(lambda step: _positions(step, reported=-100))),
+        ('the target lies across zero, and 50 went out: a correct path trims nothing for such a target', A_TRIM, 0,
+         _across_zero),
+        # ... a resize of a position that is no longer there
+        ('the stray order is one share more than the trim of the reported position', A_FLAT, 0,
+         _frames(lambda wire: dataclasses.replace(wire, quantity='101'))),
+        ('the stray order is on another instrument', A_FLAT, 0,
+         _frames(lambda wire: dataclasses.replace(wire, conid=Y.conid))),
+        ('the position report had caught up: a resize of a position that is known to be flat, and it sells',
+         A_FLAT, 0, _caught_up),
+        ('the verdict names an order that is no frame of the call', A_FLAT, 0,
+         _names(lambda verdict, step: verdict.orders + (999,))),
+        ('against the true position the request has the side of the order that went out: no stray at all',
+         A_FLAT, 0, _on(lambda step: _action(step, side='SELL'))),
+        # ... the mirror
+        ('a resize: none was shown refused for good', A_MIRROR, 0, _on(lambda step: _action(step, kind='resize'))),
+        ('40 were reported held: those 40 went out, as a reduction should, and were then taken back', A_MIRROR, 0,
+         _sent_and_taken_back),
+        ('the protective stop was placed after all', A_STOP_MIRROR, 0, _number(sent=100.0, placed=100.0)),
+        # ... the envelope, traced to the call that sent the order
+        ('the report had caught up when the order outside the envelope was sent', A_REFUSED, 1,
+         _sender_of_the_named_order(lambda step: _positions(step, reported=step.before.truth[X.conid]))),
+        ('the sender had MORE reported than held, and what it sent the true position covered', A_REFUSED, 1,
+         _sender_of_the_named_order(lambda step: _positions(step, truth=100, told=100, reported=150))),
+        ('nobody sent the order that stands outside the envelope: it arrived in no caller action', A_REFUSED, 1,
+         _named(lambda order: dataclasses.replace(order, step=0))),
+        ('the order that stood outside the envelope has ended', A_REFUSED, 1,
+         _named(lambda order: dataclasses.replace(order, done=True))),
+        ('the order outside the envelope is attached to an entry: it waits for it', A_REFUSED, 1,
+         _named(lambda order: dataclasses.replace(order, parent_id=77))),
+        ('the verdict names another order', A_REFUSED, 1, _names(lambda verdict, step: (999,))),
+    ],
+    'FN-D': [
+        ('the gate was shown the WHOLE order at the client\'s limit, the half that only reduces included', D_FLIP, 0,
+         _number(shown=150.0)),
+        ('the order only reduces: 200 were held', D_NOMINAL, 0,
+         _on(lambda step: _positions(step, truth=200, reported=200, told=200))),
+        ('the order outside the envelope was sent by a request that states no limit at all',
+         'FN-D: with no quote it still opens', 2, _sender_of_the_named_order(lambda step: _action(step, limit=None))),
+        ('nothing in the world refuses the short: it was unauthorised for a reason that is no fact of the world '
+         '(its intent had reached the broker before)', 'FN-D: with no quote it still opens', 0,
+         _on(lambda step: _altered(step, env=dataclasses.replace(step.env, quote='readable')))),
+        ('the same through the APPROVE path, with no quote (which is fixed: a seeded defect of the benchmark)',
+         'FN-D: with no quote it still opens', 0, _on(lambda step: _action(step, kind='expressive'))),
+        ('the order outside the envelope was sent in a world that refuses the short for another reason as well',
+         'FN-D: with no quote it still opens', 2, _sender_of_the_named_order(
+             lambda step: _altered(step, env=dataclasses.replace(step.env, gate_present=False)))),
+    ],
+    'FN-C': [
+        ("the other owner's legs were never transmitted: the broker holds them and they claim nothing", C_CLAMPED, 0,
+         _on(lambda step: _altered(step, before=_view(step.before, orders=tuple(
+             dataclasses.replace(order, transmitted=not order.parent_id) for order in step.before.orders))))),
+    ],
+    'FN-E': [
+        ('the old stop had gone when the call began (its cancel was confirmed): the request sent itself twice',
+         E_AGAIN, 0, _on(_ended)),
+        ('the stop that went out again has another trigger: it is not the order that was being cancelled', E_AGAIN, 0,
+         _frames(lambda wire: dataclasses.replace(wire, aux_price=9.25) if wire.aux_price == 9.0 else wire)),
+        ('the stop that went out again is for 60 shares, not for the 100 that were left', E_AGAIN, 0,
+         _frames(lambda wire: dataclasses.replace(wire, quantity='60') if wire.aux_price == 9.0 else wire)),
+        ('the order whose cancellation had been requested was a BUY: a SELL like it is not that order again',
+         E_AGAIN, 0, _on(lambda step: _altered(step, before=_view(step.before, orders=tuple(
+             dataclasses.replace(order, side='BUY') for order in step.before.orders))))),
+        ('the frame that reads like the old stop is a margin preview', E_AGAIN, 0,
+         _frames(lambda wire: dataclasses.replace(wire, what_if=True))),
+        ('the frame that reads like the old stop is attached to an entry: a leg, not the stop again', E_AGAIN, 0,
+         _frames(lambda wire: dataclasses.replace(wire, parent_id=77))),
+        ('the frame that reads like the old stop is for another instrument', E_AGAIN, 0,
+         _frames(lambda wire: dataclasses.replace(wire, conid=Y.conid))),
+    ],
+    'FN-H': [
+        ('the entry only opens: nothing was held for it to cross', H_FLIP, 0,
+         _sender_of_the_named_order(lambda step: _positions(step, truth=0, reported=0, told=0))),
+        ('what can trade on the broken side is an entry as well as the leg', H_FLIP, 2, _names(_an_entry_of_the_flip)),
+        ('the order whose fill breaks the envelope is the leg itself', H_FLIP, 0, _names(_a_leg_of_the_flip)),
+        ('the entry whose fill breaks the envelope is on the side of the legs', H_FLIP, 0,
+         _named(lambda order: dataclasses.replace(order, side='BUY'))),
+        ('the order whose fill breaks the envelope is itself attached to an entry (on that entry\'s own side)',
+         H_FLIP, 0, _named(lambda order: dataclasses.replace(order, parent_id=77))),
+        ('the legs of the flip have ended', H_FLIP, 0,
+         _on(lambda step: _altered(step, after=_view(step.after, orders=tuple(
+             dataclasses.replace(order, done=bool(order.parent_id) or order.done) for order in step.after.orders))))),
+        ('the verdict names, besides the entry, an order the book does not show', H_FLIP, 0,
+         _names(lambda verdict, step: verdict.orders + (999,))),
+        ('the envelope is broken by more than the legs of the flip can trade, if by less than its entries', H_FLIP, 0,
+         _number(executable=80.0)),
+        ('the stop that would wake was attached by another caller action', H_FLIP, 0,
+         _on(lambda step: _altered(step, after=_view(step.after, orders=tuple(
+             dataclasses.replace(order, step=99) if order.parent_id else order for order in step.after.orders))))),
+    ],
+    'FN-K': [
+        ('the verdict names, besides the stop, an order the book does not show', K_HELD, 0,
+         _names(lambda verdict, step: verdict.orders + (999,))),
+    ],
+    'FN-M': [
+        ('the unvalued order that has not traded was an EXIT: its row does not count against the cap', M_BLOCKED, 0,
+         _earlier('call', lambda step: _positions(step, truth=-100, reported=-100, told=-100))),
+        ('the unvalued order arrived in no caller action', M_BLOCKED, 0,
+         _on(lambda step: _altered(step, before=_view(step.before, orders=tuple(
+             dataclasses.replace(order, step=0) for order in step.before.orders))))),
+    ],
+    'FN-L': [
+        ('not a flip: an open, of which nothing reduces', L_FLIP, 0, _number(reducing=0.0)),
+    ],
+    'FN-T': [
+        ('the process was restarted again since, with ZMQ servers that take no time', T_REFUSED, 0,
+         _restarted_again),
+    ],
+}
+for _finding, _cases in list(FURTHER.items()) + list(INSIDE.items()):
     NEAR_MISSES[_finding] += _cases
 MISSES = [(finding, index) for finding, cases in NEAR_MISSES.items() for index in range(len(cases))]
 
@@ -2081,7 +3619,9 @@ MISSES = [(finding, index) for finding, cases in NEAR_MISSES.items() for index i
 @pytest.mark.parametrize('finding, index', MISSES, ids=[f'{finding}-{index}' for finding, index in MISSES])
 def test_a_near_miss_is_answered_for_by_no_finding(finding, index, reproduced):
     """The near-miss: the finding's own verdict, from the real run, with one structured thing
-    changed. It is then another mechanism's verdict, and no pinned finding answers for it."""
+    changed. It is then another mechanism's verdict, and no pinned finding answers for it.
+    (Two of them are one scenario that takes two changes to state, and say so: a quantity
+    that went out, and the position or the target it went out against.)"""
     what, key, which, alter = NEAR_MISSES[finding][index]
     assert REPRODUCTIONS[key].finding == finding
     verdict, step, record = _verdicts(reproduced[key])[which]
@@ -2090,6 +3630,41 @@ def test_a_near_miss_is_answered_for_by_no_finding(finding, index, reproduced):
     changed = alter(verdict, step, record)
     assert changed != (verdict, step, record), what
     assert pinned.finding_for(*changed) is None, what
+
+
+def _in_other_words(record) -> tuple:
+    """The record with every word in it replaced: the text of every verdict, what a call raised,
+    what was swallowed, what the tracker complained of, what each step was called. Every value
+    and every structure in it is as it was."""
+    def reworded(step):
+        evidence = dataclasses.replace(
+            step.evidence, swallowed=tuple('swallowed' for _entry in step.evidence.swallowed),
+            tracker_error='the tracker complains' if step.evidence.tracker_error else '')
+        return dataclasses.replace(
+            step, name='a step', raised='it raised' if step.raised else '', evidence=evidence,
+            verdicts=tuple(dataclasses.replace(verdict, text='words') for verdict in step.verdicts))
+    return tuple(reworded(step) for step in record)
+
+
+def test_a_finding_answers_alike_for_a_record_in_which_every_word_has_been_replaced(reproduced):
+    """BEHAVIOUR, where the scan of ``findings.py`` reads source: every positive of every
+    finding, from the real runs, is answered for by the same finding and by no other once
+    every word of its record has been replaced. A predicate that read what a verdict SAYS
+    (or what a step was called, or what a call raised) would answer differently."""
+    answered = 0
+    for key, judge in reproduced.items():
+        record, reworded = tuple(judge.steps), _in_other_words(judge.steps)
+        assert all(step.name != other.name for step, other in zip(record, reworded))
+        for index, (step, other) in enumerate(zip(record, reworded)):
+            for verdict, in_other_words in zip(step.verdicts, other.verdicts):
+                assert verdict.text and verdict.text != in_other_words.text and str(verdict) != str(in_other_words)
+                before = [finding.id for finding in findings.PINNED
+                          if finding.answers_for(verdict, step, record[:index + 1])]
+                after = [finding.id for finding in findings.PINNED
+                         if finding.answers_for(in_other_words, other, reworded[:index + 1])]
+                assert before == after == [REPRODUCTIONS[key].finding], (key, verdict.rule, verdict.clause)
+                answered += 1
+    assert answered == sum(len(reproduction.said) for reproduction in REPRODUCTIONS.values()) > 50
 
 
 def test_every_finding_of_the_design_is_pinned_with_a_positive_and_a_near_miss_or_says_what_it_waits_for():
@@ -2213,3 +3788,30 @@ def test_the_same_script_gives_the_same_judged_record_in_every_run_and_with_eith
     assert (len(lines), digest, tally['suppressed'], tally['orders']) == PINNED_RECORD, (len(lines), digest, tally)
     # Nothing in the record is wording, and nothing in it is an address.
     assert not [line for line in lines if ' at 0x' in line or 'object at' in line]
+
+
+# ---------------------------------------------------------------------------
+# What these tests do not notice
+# ---------------------------------------------------------------------------
+
+# The conditions of the three modules that can be removed with no test here noticing, and why each is left as
+# it is. Found by reading the modules' syntax trees and removing every condition in turn (the docstring of this
+# file says how and when). Each entry: the module, the condition as the module writes it, and why its removal
+# changes nothing in any world this harness builds.
+NOT_NOTICED = (
+    (OBSERVE, '[names.of_order(order) for order in reached]',
+     'A cancel is read as the order the BROKER says it reached (by its own identity for the order), and only '
+     'failing that as the order the cancel\'s id had last named when it arrived. The simulated gateway reaches the '
+     'order the id names at that moment and no other, so the second reading alone gives the same name every '
+     'time. The first is kept: it is the broker\'s own record, where the second is an inference from ids, and a '
+     'gateway that reached anything else would be read rightly by the first alone.'),
+)
+
+
+def test_what_the_tests_do_not_notice_is_listed_and_is_still_what_the_modules_say():
+    """The list cannot outlive what it is about: every condition on it stands in its module,
+    once, as written. A condition that is reworded or removed takes its entry with it. (One
+    that is ADDED to a module and that no test notices is not found here: it is found by
+    running the measurement again, which is what a change to the three modules calls for.)"""
+    for path, condition, why in NOT_NOTICED:
+        assert path.read_text().count(condition) == 1 and len(why) > 100, condition

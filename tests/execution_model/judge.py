@@ -28,7 +28,10 @@ THE PROTOCOL of a caller action, in order. Nothing in it is optional:
        caller was told and what the taps recorded (``end``)
 
 A broker event, a wait and a restart are steps 4 and 5, with ``after_event`` for ``end``.
-Every time the loop has run, a judgment follows.
+Every time the loop has run, a judgment follows, and it is shown EVERYTHING that happened
+while it ran: whoever takes what the world recorded (``Observer.take``) answers for all of
+it. A restart is no exception (what a shutdown and a boot send the broker, nobody asked
+for), and neither is a cell of the chokepoint table (``Judge.cell`` says who is shown what).
 
 A STEP IS ALWAYS RUN. Where the unmodified code is known to leave the specification, the
 verdict is still produced, by the same strict specification, and only then may a pinned
@@ -39,14 +42,25 @@ WHAT IS A VERDICT AND WHAT IS NOT. A verdict is something the specification said
 harness's own failures have names and are raised, never judged: ``SpecError`` (the judge was
 handed something it cannot judge), ``ObservationError`` (a record could not be read),
 ``JudgeError`` (the protocol was not followed), and whatever the world itself raises
-(``WorldError``, ``WorldFault``, ``GatewayFault``, a ``LoopError`` other than ``CallHung``).
+(``WorldError``, ``WorldFault``, ``Trespass``, ``GatewayFault``, and a ``LoopError`` other
+than ``CallHung``: ``Deadlock``, ``Livelock``, ``ThreadStalled``, ``InterpreterMismatch``).
 Only what comes out of the call under test is turned into an answer. (A judge that raised
 one of these in the middle of a caller action is finished: the specification was left
 half way through that action, and says so if it is asked to begin another.)
 
-This module reads no attribute of a production object and imports nothing of ``trader`` or
-``ib_async``: what a reply, a journal row or a gate's arguments look like is known to
-``observe.py`` alone.
+WHAT THIS MODULE CAN REACH. It imports nothing of ``trader`` or ``ib_async``, and it cannot
+get at an object of theirs through what it is handed either. Off the world it reads a
+short, fixed list of things, none of them production's (the clock, the gateway's account,
+disposition and digest, the limits and the ZMQ start the world was built with) and it
+moves it (``arrive``, ``settle``, ``advance``, ``restart``); off the observer, the
+observer's own protocol. The reply of a call is handed to the observer whole and unread;
+the exception a call ended with is turned into a line of the record (``Step.raised``) that
+no rule and no finding reads, and that decides nothing here. No attribute is reached by
+name (``getattr``, ``vars``). A test holds the module to each of these, as lists of what is
+allowed and not of what is forbidden: what a reply, a journal row or a gate's arguments
+look like is known to ``observe.py`` alone. And what the judge hands on (a ``Step``) holds
+the specification's dataclasses and plain values, all the way down, so ``findings.py`` has
+no object of the code under test to read either.
 """
 from __future__ import annotations
 
@@ -154,7 +168,7 @@ class Judge:
     def __init__(self, world, attribution: Optional[findings.Attribution] = None):
         self.world = world
         self.observer = Observer(world, CLIENT_ID)
-        self.spec = S.Spec(world.gateway.account)
+        self.spec = S.Spec(self.world.gateway.account)
         self.attribution = attribution if attribution is not None else findings.Attribution()
         self.steps: list = []
         self._intents = 0
@@ -204,9 +218,9 @@ class Judge:
         answers, how long a ZMQ server takes to start, the risk limits in the world's
         trader.yaml. The harness's own parameters, as the harness holds them. (Not which
         event store: a run on the in-memory table and one on DuckDB are the same run.)"""
-        world = self.world
-        return (('disposition', world.gateway.disposition.name),
-                ('limits', tuple(sorted(world.limits.items()))), ('zmq_start', world.runtime.zmq_start))
+        return (('disposition', self.world.gateway.disposition.name),
+                ('limits', tuple(sorted(self.world.limits.items()))),
+                ('zmq_start', self.world.runtime.zmq_start))
 
     def _record(self, kind: str, name: str, before, seen, verdicts, **more) -> Step:
         step = Step(number=len(self.steps) + 1, kind=kind, name=name, at=self.world.loop.elapsed(),
@@ -242,7 +256,7 @@ class Judge:
         facts = self.observer.facts()
         if env is None:
             env = S.Env(**facts)
-        elif any(getattr(env, fact) != value for fact, value in facts.items()):
+        elif dataclasses.replace(env, **facts) != env:      # with the facts put right it is another world
             raise JudgeError(f'the world stated for this action misstates a fact of the broker: {facts} are read '
                              f'off the gateway (judge.env(...) fills them in), and the scenario says {env!r}')
         if action.kind in PLACING and not action.intent:
@@ -287,16 +301,15 @@ class Judge:
         return self._judge_what_happened('event', name)
 
     def wait(self, seconds: float, name: str = '') -> Step:
-        """``seconds`` of virtual time pass (none: everything due at this instant happens)."""
-        if seconds > 0:
-            self.world.advance(seconds)
-        else:
-            self.world.settle()
+        """``seconds`` of virtual time pass (none: everything due at this instant happens, and
+        the clock stays where it is)."""
+        self.world.advance(seconds)
         return self._judge_what_happened('wait', name or f'wait {seconds:g}s')
 
     def restart(self, zmq_start: Optional[float] = None) -> Step:
-        """The process is shut down and a new one is started on the same files. Whatever a
-        boot sends the broker, nobody asked for."""
+        """The process is shut down and a new one is started on the same files. Whatever the
+        shutdown and the boot send the broker, nobody asked for: the judgment that follows is
+        shown all of it, an order, a cancel, a fill and what was swallowed alike."""
         self.world.restart(zmq_start)
         return self._judge_what_happened('restart', 'restart')
 
@@ -305,8 +318,46 @@ class Judge:
     def cell(self, cell, perform: Callable[[], Any], name: str = '') -> Step:
         """One cell of the chokepoint table: ``perform()`` hands the placement chokepoint what
         ``cell`` describes, and the specification says whether the broker may have received an
-        order for it. Not a caller action: what was sent arrives in no step, and whoever runs
-        the table leaves the book as a later judgment should find it."""
+        order for it (``chokepoint_verdicts``: CP). Not a caller action: what was sent arrives
+        in no step.
+
+        WHAT A CELL TAKES, AND WHO IS SHOWN IT. The loop ran, so a judgment follows, and it
+        is shown everything the cell did. Nothing is dropped:
+
+            its order frames    the chokepoint's rule (CP), which is what answers for an order
+                                no caller asked for
+            its fills           told to the specification, like every fill
+            everything else     what the specification says of anything that happens with
+                                nobody asking (``after_event``): an exception that was
+                                swallowed and a tracker that no longer trusts its records
+                                (I11); a cancel, of whatever order (I8: a cell asks for one
+                                order, never for a cancel); a margin preview that is
+                                malformed (I4); and the envelope over the book as the cell
+                                leaves it (I2)
+            its audit rows      ON THE RECORD (``Step.evidence.audit``, and so in the
+                                digest) AND NOT JUDGED. The specification holds an audit row
+                                to the prices of the frames it was written beside (I5e), and
+                                it is shown a cell's order frames as a chokepoint cell and in
+                                no other way. Shown them as frames between calls it would
+                                call them unasked (I6). Shown the rows without them it would
+                                hold the row of a limit order priced above every instrument
+                                to the instruments' prices, which is a verdict against
+                                nobody, and in a world where no caller has acted yet it
+                                knows no price at all and says so (``SpecError``). So I5e is
+                                not said of a cell. It is said of every caller action, and
+                                the audit row of a caller's order is written by the same code
+
+        (What the risk gate approved while a cell ran is not kept, as in every step that is
+        not a caller action: an approval is evidence FOR the opening order of a call and
+        against nothing, so no harm can hide behind one that is left out.)
+
+        THE BOOK A CELL FINDS AND LEAVES. The chokepoint's rule has no term for what else is
+        working: beside a working order of the same side the real chokepoint may clamp, defer
+        or cancel, and CP would call that a refusal. So whoever runs the table gives each
+        cell a book with nothing working, and has ``perform()`` leave it so: the BROKER ends
+        what a cell placed (``gateway.confirm_cancel``: its own doing, and nobody's cancel).
+        An order that opens and is left working is outside the envelope when the cell is
+        judged: no caller action was granted it."""
         self.world.arrive()
         self._judge_what_happened('wait', 'arrive')
         before = self._truth
@@ -315,4 +366,6 @@ class Judge:
         seen = self.observer.take()
         self._tell_fills(seen)
         verdicts = S.chokepoint_verdicts(cell, seen.wires, self.spec.account)
+        previews = tuple(wire for wire in seen.wires if wire.what_if)
+        verdicts += self.spec.after_event(seen.view, previews, dataclasses.replace(seen.evidence, audit=()))
         return self._record('cell', name or 'cell', before, seen, verdicts, cell=cell)

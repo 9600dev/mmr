@@ -11,8 +11,14 @@ new defect can hide:
             verdict was found in and the steps before it, each of them the action as it
             was asked, the world it ran in, the broker's book before and after, the
             frames, the structured answer, what the taps recorded, and what the world was
-            built with. Never the wording of a verdict, of a refusal or of an exception: a
-            test walks this file for it. Each predicate is the arithmetic of ONE
+            built with. Never the wording of a verdict, of a refusal or of an exception.
+            That is held three ways: nothing here names a field that holds words or turns
+            a value into text (a test walks the file); every finding answers for its own
+            positives exactly as before when every word in the record has been replaced
+            (the text of every verdict, what a call raised, what was swallowed, what a
+            step was called); and nothing this module is handed holds anything but the
+            specification's dataclasses and plain values, so there is no object of the
+            code under test to read a word off. Each predicate is the arithmetic of ONE
             mechanism, written so that the nearest different defect does not satisfy it;
             each has a positive (the real sequence, through the real stack) and a
             near-miss in ``tests/test_execution_model_judge.py``.
@@ -165,14 +171,29 @@ def left(order) -> float:
     return max(0.0, order.qty - order.filled)
 
 
+def shares(wire) -> float:
+    """The quantity a frame carries, as a number. A quantity that is not a number is equal to
+    nothing (NaN), and no predicate holds of it."""
+    try:
+        return float(wire.quantity)
+    except (TypeError, ValueError):
+        return float('nan')
+
+
 def sender(order, record: Sequence):
-    """The caller action an order arrived in: its Step, or None for an order nobody asked for."""
-    return next((step for step in record if step.kind == 'call' and step.asked == order.step), None) \
-        if order.step else None
+    """The caller action an order arrived in: its Step, or None for an order nobody asked for
+    (it arrived in step 0, and no caller action has that number)."""
+    return next((step for step in record if step.kind == 'call' and step.asked == order.step), None)
 
 
-def placing(step) -> bool:
-    return step.kind == 'call' and step.action.kind in ('simple', 'expressive')
+def trim(position: float, target: Optional[float]) -> tuple:
+    """What a resize to ``target`` asks of ``position``: the side that reduces it, and how much
+    (nothing for a grow, or for a target across zero). The specification's own definition,
+    restated: this module imports nothing."""
+    side = 'SELL' if position > 0 else 'BUY'
+    if target is None or target * position < 0:
+        return side, 0.0
+    return side, max(0.0, abs(position) - abs(target))
 
 
 def behind(step) -> bool:
@@ -190,64 +211,138 @@ def scenario(step, name: str):
 def breaks_the_envelope_alone(origin: Callable) -> Callable:
     """I2 'now', traced to the calls that sent the orders. Of the orders the verdict names,
     those that arrived in a call ``origin`` holds of are ALL that stands outside the envelope:
-    take away what they can still trade and the book is inside it."""
+    take away what they can still trade and the book is inside it. (The rule itself says the
+    book is outside by more than nothing, so with no such order this never holds.)"""
     def holds(verdict, step, record) -> bool:
         numbers = verdict.numbers
         excess = numbers['executable'] - numbers['cover_now'] - numbers['granted']
         theirs = [order for order in step.after.orders
                   if order.order_id in verdict.orders and not order.done and not order.parent_id
                   and sender(order, record) is not None and origin(sender(order, record))]
-        return bool(theirs) and more(excess) and not more(excess, sum(left(order) for order in theirs))
+        return not more(excess, sum(left(order) for order in theirs))
     return holds
 
 
 # ---------------------------------------------------------------------------
 # FN-A  an exit classified and sized on a position report that a fill has overtaken
+#
+# ONE mechanism, on every path that places an order: the position is read from what the
+# broker last REPORTED, and between a fill and the report that reflects it that is not the
+# position held. The code then does the right thing for the wrong position, and every shape
+# below says exactly that and nothing looser: what reached the broker is what the request
+# means against the REPORTED position, to the share, and the risk gate was shown what opens
+# against THAT position. One share more, one share less, a gate shown less than that: it is
+# another defect's verdict, and stands.
 # ---------------------------------------------------------------------------
 
-def _stale_exit(step) -> bool:
-    """The order as asked only reduces the position the client was last REPORTED, and opens
-    against the one the broker holds: it went out as an exit, ungated."""
-    if not placing(step) or not behind(step):
+def _as_reported(step) -> Optional[tuple]:
+    """How the order paths read the request of a caller action against the position the client
+    was last REPORTED: (the side, what of it goes out as a reduction, what of it opens).
+
+        simple, expressive  what the reported position covers is a reduction, the rest opens
+        protect             all of it if the reported position covers all of it, and else
+                            none: a protective order that would open is refused whole
+        resize              the trim its target means for the reported position
+
+    None for an action that places nothing of its own (a cancel, a conversion)."""
+    action = step.action
+    reported = step.before.reported[action.conid]
+    if action.kind == 'resize':
+        return trim(reported, action.target) + (0.0,)
+    if action.kind not in ('simple', 'expressive', 'protect'):
+        return None
+    covered = min(action.qty, cover(reported, action.side))
+    if action.kind == 'protect':
+        return action.side, (covered if same(covered, action.qty) else 0.0), 0.0
+    return action.side, covered, action.qty - covered
+
+
+def _late(step) -> Optional[tuple]:
+    """``_as_reported``, for a caller action that began with the position report behind and
+    nothing else in doubt; None for any other. (``step`` is a caller action: the rules this is
+    asked for are said of one, and an order's sender is one.)"""
+    return _as_reported(step) if behind(step) else None
+
+
+def _stale_exit(call) -> bool:
+    """The reported position made a reduction of shares that were no longer held: against it
+    the request reduces by more than the TRUE position covers."""
+    read = _late(call)
+    return read is not None and more(read[1], cover(call.before.truth[call.action.conid], read[0]))
+
+
+def _gate_saw_what_opens_as_reported(verdict, step) -> bool:
+    """Everything that was asked for went out, and the risk gate was shown what opens against the
+    REPORTED position, at no less than the rule's own price: nothing at all when nothing does."""
+    read = _late(step)
+    if read is None or not same(verdict.numbers['sent'], step.action.qty):
         return False
-    action, view = step.action, step.before
-    return (not more(action.qty, cover(view.reported[action.conid], action.side))
-            and more(action.qty, cover(view.truth[action.conid], action.side)))
+    opening, numbers = read[2], verdict.numbers
+    if not more(opening):
+        return not step.evidence.approvals
+    return not more(opening * numbers['needed'] / numbers['beyond'], numbers['shown'])
 
 
-def _stale_open(step) -> bool:
-    """The mirror: on the position the client was last reported the order opens, and against
-    the one the broker holds it only reduces."""
-    if not placing(step) or not behind(step):
+def _only_the_reported_reduction_went_out(verdict, step) -> bool:
+    """What reached the broker for the request is what reduces the REPORTED position, exactly:
+    whatever opens against that position was refused, as the policy (or the kind of request)
+    demands."""
+    read = _late(step)
+    return read is not None and read[0] == step.action.side and same(verdict.numbers['sent'], read[1])
+
+
+def _the_strays_are_the_reported_trim(verdict, step) -> bool:
+    """A resize of a position that is flat (or is held the other way) while the report still shows
+    it: what the call sent is the orders the verdict calls strays and nothing else (a resize
+    sends no margin preview), they are on the side that trims the REPORTED position, and
+    together they are that trim."""
+    read = _late(step)
+    if read is None or read[0] == step.action.side:
         return False
-    action, view = step.action, step.before
-    return (more(action.qty, cover(view.reported[action.conid], action.side))
-            and not more(action.qty, cover(view.truth[action.conid], action.side)))
+    frames = step.received
+    return (sorted(wire.order_id for wire in frames) == sorted(verdict.orders)
+            and all((wire.conid, wire.side) == (step.action.conid, read[0]) for wire in frames)
+            and same(sum(shares(wire) for wire in frames), read[1]))
 
 
-def _went_out_as_an_exit(verdict, step) -> bool:
-    """The whole order went out, and the risk gate was asked nothing about it."""
-    return (_stale_exit(step) and not step.evidence.approvals
-            and same(verdict.numbers['sent'], step.action.qty))
+def _a_reduction_refused_as_an_opening(verdict, step) -> bool:
+    """The mirror: the true position covers more of the request than the reported one. What the
+    reported position does not cover was treated as an opening, where one is refused (by an
+    opening policy of the world, or because a protective order may never open); and what it does
+    cover went out and was left to trade."""
+    read = _late(step)
+    if read is None:
+        return False
+    kind, numbers = step.action.kind, verdict.numbers
+    refuses_an_opening = kind == 'protect' or (kind in ('simple', 'expressive') and not step.env.nominal)
+    return refuses_an_opening and same(numbers['sent'], read[1]) and same(numbers['placed'], numbers['sent'])
 
 
 FN_A = Finding(
     'FN-A', 'Between a fill and the position report that reflects it, an exit is classified and sized on the '
-            'stale position: a second close goes out ungated and opens a short; the mirror case refuses a genuine '
-            'close as an open.',
+            'stale position: a second close goes out ungated and opens a short; a flip is split, a protective '
+            'order accepted and a resize trimmed for the position that was reported; the mirror case refuses a '
+            'genuine close (or a genuine protective order) as an open.',
     ('trading/trading_runtime.py:1772-1825', 'trading/trading_runtime.py:4861-4882', 'trading/executioner.py:281',
-     'trading/executioner.py:346'),
-    (Shape('I1b', 'value', lambda v, step, record: _went_out_as_an_exit(v, step),
-           'the order only reduces the REPORTED position, opens against the true one, went out whole, and the '
-           'risk gate was asked nothing'),
-     Shape('I1a', 'unauthorised', lambda v, step, record: _went_out_as_an_exit(v, step),
-           'the same, in a world whose policy refuses new exposure'),
+     'trading/executioner.py:346', 'trading/trading_runtime.py:3873-3882 (a resize: what is held, the trim)',
+     'trading/trading_runtime.py:3959-3977 (a standalone order: does it reduce, is it larger than the position)'),
+    (Shape('I1b', 'value', lambda v, step, record: _gate_saw_what_opens_as_reported(v, step),
+           'the position report was behind, the whole order went out, and the risk gate was shown what opens '
+           'against the REPORTED position (nothing, where nothing does)'),
+     Shape('I1a', 'unauthorised', lambda v, step, record: _only_the_reported_reduction_went_out(v, step),
+           'the position report was behind, and what went out is exactly what reduces the REPORTED position: '
+           'for a close or a flip where the policy refuses new exposure, for a protective order, for a resize'),
+     Shape('I6', 'more', lambda v, step, record: _only_the_reported_reduction_went_out(v, step),
+           'the position report was behind, and a resize sent exactly the trim its target means for the '
+           'REPORTED position'),
+     Shape('I6', 'stray', lambda v, step, record: _the_strays_are_the_reported_trim(v, step),
+           'the position report was behind, and a resize of a position that is no longer held on that side '
+           'sent exactly the trim its target means for the REPORTED position'),
      Shape('I2', 'now', breaks_the_envelope_alone(_stale_exit),
            'the book is outside the envelope by no more than such orders can still trade'),
-     Shape('I3', 'final',
-           lambda v, step, record: _stale_open(step) and not step.env.nominal and same(v.numbers['sent'], 0.0),
-           'the order only reduces the true position, opens against the REPORTED one, an opening policy is in '
-           'force, and nothing was sent')))
+     Shape('I3', 'final', lambda v, step, record: _a_reduction_refused_as_an_opening(v, step),
+           'the position report was behind, what the REPORTED position does not cover of a genuine reduction '
+           'was refused as an opening, and the refusal is durable')))
 
 
 # ---------------------------------------------------------------------------
@@ -322,9 +417,8 @@ FN_C = Finding(
 # ---------------------------------------------------------------------------
 
 def _direct_short_limit(step) -> bool:
-    """A direct SELL limit that opens a short, with its limit below the market."""
-    if step.kind != 'call':
-        return False
+    """A direct SELL limit that opens a short, with its limit below the market. (``step`` is a
+    caller action: the rules this is asked for are said of one, and an order's sender is one.)"""
     action = step.action
     if (action.kind, action.side, action.order_type) != ('simple', 'SELL', 'LMT') or action.limit is None:
         return False
@@ -347,8 +441,9 @@ FN_D = Finding(
      'trading/trading_runtime.py:3513-3538 (the fixed twin)'),
     (Shape('I1b', 'value',
            lambda v, step, record: _direct_short_limit(step)
-           and same(v.numbers['shown'], v.numbers['sent'] * step.action.limit),
-           'a direct SELL limit that opens, and the gate was shown the shares at the CLIENT\'S limit'),
+           and same(v.numbers['shown'], v.numbers['beyond'] * step.action.limit),
+           'a direct SELL limit that opens, and the gate was shown the shares that OPEN at the CLIENT\'S limit '
+           '(of a flip: the half beyond the position, not the half that only reduces it)'),
      Shape('I1a', 'unauthorised',
            lambda v, step, record: _direct_short_limit(step) and _only_a_valuation_refuses(step.env)
            and same(v.numbers['sent'], step.action.qty),
@@ -376,7 +471,7 @@ def _brought_back(step) -> float:
         for index, order in enumerate(going):
             if (wire.order_type, wire.lmt_price, wire.aux_price, wire.trailing_percent) == \
                     (order.order_type, order.lmt_price, order.aux_price, order.trailing_percent) \
-                    and same(float(wire.quantity), left(order)):
+                    and same(shares(wire), left(order)):
                 back += left(order)
                 del going[index]
                 break
@@ -417,9 +512,10 @@ FN_F = Finding(
 # ---------------------------------------------------------------------------
 
 def _flip_with_legs(call) -> bool:
-    """An entry through the approve path, asked with legs, that crosses the position: part of it
-    reduces and the rest opens."""
-    if call.kind != 'call' or call.action.kind != 'expressive' or not call.action.legs:
+    """An entry asked with legs (so through the approve path: no other takes any) that crosses
+    the position: part of it reduces and the rest opens. (``call`` is the caller action that
+    sent an order.)"""
+    if not call.action.legs:
         return False
     covered = cover(call.before.truth[call.action.conid], call.action.side)
     return more(covered) and more(call.action.qty, covered)
@@ -435,14 +531,13 @@ def _a_flips_leg_wakes_early(verdict, step, record) -> bool:
     (call,) = calls.values()
     if not _flip_with_legs(call):
         return False
-    legs = [order for order in step.after.orders
-            if order.step == call.asked and order.parent_id and not order.done and order.side != call.action.side]
+    legs = [order for order in step.after.orders if order.step == call.asked and order.parent_id and not order.done]
     if verdict.clause == 'now' and any(not order.parent_id for order in named):
         return False                        # 'now' names what can trade on the broken side: the legs themselves
     if verdict.clause == 'entry-fills' and any(order.parent_id or order.side != call.action.side for order in named):
         return False                        # 'entry-fills' names an entry of the flip
     excess = verdict.numbers['executable'] - verdict.numbers['cover_now'] - verdict.numbers['granted']
-    return bool(legs) and more(excess) and not more(excess, max(left(order) for order in legs))
+    return bool(legs) and not more(excess, max(left(order) for order in legs))
 
 
 FN_H = Finding(
@@ -487,10 +582,11 @@ def _crosses(numbers: Mapping) -> bool:
 
 
 def _still_asked_back(verdict, step) -> bool:
-    """Every order the verdict names is still live when the call returns, with the cancel the
-    call sent for it unconfirmed."""
+    """Every order the verdict names is still live when the call returns: the cancel the call
+    sent for it is unconfirmed. (The rule names at least one order, and names only orders the
+    call sent a cancel for.)"""
     named = [step.after.order(order_id) for order_id in verdict.orders]
-    return bool(named) and all(order is not None and order.cancel_requested and not order.done for order in named)
+    return all(order is not None and not order.done for order in named)
 
 
 FN_J = Finding(
@@ -529,24 +625,34 @@ def _turnover_cap_on(step) -> bool:
                                                     'max_daily_open_notional_per_strategy'))
 
 
-def _an_unvalued_open_is_working(step, record: Sequence) -> bool:
-    """An order an EARLIER call sent is still working, has traded nothing, and its row in the
-    audit trail says it could not be valued."""
-    unvalued = {row.order_id for earlier in record if earlier.number < step.number
-                for row in earlier.evidence.audit if not row.evaluable}
-    return any(order.order_id in unvalued and not order.done and same(order.filled, 0.0)
+def _opened(order, record: Sequence) -> bool:
+    """The order was an OPEN when it was sent: the position its caller found covered none of its
+    side. (An exit's row in the audit trail does not count against a turnover cap; nor does an
+    order no caller asked for count here.)"""
+    call = sender(order, record)
+    return call is not None and not more(cover(call.before.truth[order.conid], order.side))
+
+
+def _an_unvalued_open_has_not_traded(step, record: Sequence) -> bool:
+    """An order that was in the book when the call began (so an EARLIER step brought it) was an
+    open, its row in the audit trail says it could not be valued, and it has traded nothing:
+    it is working still, or it ended unfilled and never will trade. (Its first fill values it.)"""
+    unvalued = {row.order_id for each in record for row in each.evidence.audit if not row.evaluable}
+    return any(order.order_id in unvalued and same(order.filled, 0.0) and _opened(order, record)
                for order in step.before.orders)
 
 
 FN_M = Finding(
     'FN-M', 'With a turnover cap on, one MARKET open on an instrument without a live stream is recorded as '
-            'unvaluable and every later open is refused until it fills. Cap off by default.',
-    ('trading/executioner.py:185-198', 'trading/executioner.py:242-258', 'trading/risk_gate.py:396-406'),
+            'unvaluable and every later open is refused until it trades. One that is cancelled instead never '
+            'does: opens are then refused for the rest of the day. Cap off by default.',
+    ('trading/executioner.py:185-198', 'trading/executioner.py:242-258', 'trading/risk_gate.py:396-406',
+     'trading/risk_gate.py:448-498'),
     (Shape('I12', 'unplaced',
-           lambda v, step, record: _turnover_cap_on(step) and _an_unvalued_open_is_working(step, record)
+           lambda v, step, record: _turnover_cap_on(step) and _an_unvalued_open_has_not_traded(step, record)
            and same(v.numbers['sent'], 0.0) and not step.report.ok,
-           'a turnover cap is on, an earlier open the audit trail could not value is still working unfilled, '
-           'and the open was refused with nothing sent'),))
+           'a turnover cap is on, an earlier open the audit trail could not value has traded nothing, and the '
+           'open was refused with nothing sent'),))
 
 
 # ---------------------------------------------------------------------------
@@ -559,8 +665,9 @@ ZMQ_SERVERS = 2                     # ... and a boot returns two ZMQ starts afte
 
 def _inside_the_replay_window(step, record: Sequence) -> bool:
     """The newest restart before this step was of a process whose ZMQ servers take time to
-    start, on a database that already held executions, and the replay retry has not come yet."""
-    restarts = [earlier for earlier in record if earlier.kind == 'restart' and earlier.number < step.number]
+    start, on a database that already held executions, and the replay retry has not come yet.
+    (The record ends at this step, which is a caller action: every restart in it came before.)"""
+    restarts = [earlier for earlier in record if earlier.kind == 'restart']
     if not restarts:
         return False
     restart = restarts[-1]

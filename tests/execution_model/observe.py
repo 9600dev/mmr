@@ -94,7 +94,7 @@ def specification():
     same module: a ``Verdict`` made by one is a ``Verdict`` to the other."""
     path = pathlib.Path(__file__).resolve().parent.parent / 'invariants' / 'execution_spec.py'
     loaded = sys.modules.get('execution_spec')
-    if loaded is not None and pathlib.Path(getattr(loaded, '__file__', None) or '.').resolve() == path:
+    if pathlib.Path(getattr(loaded, '__file__', None) or '.').resolve() == path:      # (None has no file)
         return loaded
     spec = importlib.util.spec_from_file_location('execution_spec', path)
     module = importlib.util.module_from_spec(spec)
@@ -193,7 +193,7 @@ class Taps:
     def _margin_checked(self, args: tuple, kwargs: dict, result) -> None:
         call = _bound(_MARGIN_CHECKS, args, kwargs)
         self.asked.append(Asked('margin', str(call['order'].action), bool(result.approved),
-                                conid=int(call['contract'].conId or 0)))
+                                conid=int(call['contract'].conId)))
 
 
 def approvals(asked: Sequence[Asked], conid: int, side: str) -> tuple:
@@ -213,9 +213,9 @@ def approvals(asked: Sequence[Asked], conid: int, side: str) -> tuple:
     for index, each in enumerate(asked):
         if each.what != 'gate':
             continue
-        earlier = [m for m in margins if m < index and m not in taken]
-        later = [m for m in margins if m > index and m not in taken]
-        partner = earlier[-1] if earlier else later[0] if later else None
+        free = [m for m in margins if m not in taken]
+        earlier = [m for m in free if m < index]
+        partner = earlier[-1] if earlier else free[0] if free else None     # (with none before it, the first after)
         if partner is not None:
             taken.add(partner)
         margin = asked[partner] if partner is not None else None
@@ -306,7 +306,7 @@ class Names:
         if not frame.parent_id:
             return 0
         held = self._held.get(frame.seq)
-        if held is not None and held.parent is not None:
+        if held is not None:                                # (the broker holds no attached order without its entry)
             return self._name[held.parent.frame.seq]        # the ORDER the broker attached it to
         return self.of_id(frame.parent_id, before=frame.seq)
 
@@ -353,9 +353,9 @@ class Observer:
 
     def __init__(self, world, client_id: int):
         gateway = world.gateway
-        if gateway.frames or gateway.cancels or gateway.executions:
-            raise ObservationError('the broker has already been sent orders: an observer is made before the '
-                                   'first one, or it would judge a world whose history it was never shown')
+        if gateway.frames or gateway.cancels:           # (nothing has traded that no frame brought)
+            raise ObservationError('the broker has already been sent orders or cancels: an observer is made before '
+                                   'the first one, or it would judge a world whose history it was never shown')
         self.world = world
         self.gateway = gateway
         self.client_id = client_id
@@ -429,11 +429,11 @@ class Observer:
                 aux_price=order.aux,
                 trailing_percent=terms.trailingPercent if terms.HasField('trailingPercent') else None))
         conids = list(gateway.instruments)
-        session = gateway.session_of(client)
         return S.View(truth={conid: float(gateway.truth(conid)) for conid in conids},
                       told={conid: float(gateway.told(conid, client)) for conid in conids},
                       reported={conid: float(gateway.reported(conid, client)) for conid in conids},
-                      orders=tuple(orders), session_up=session is not None and session.up)
+                      orders=tuple(orders),
+                      session_up=gateway.session_of(client).up)     # (the judged client has had a session: it booted)
 
     # -- what happened since the observer was last asked ------------------------------------------
 
@@ -480,7 +480,7 @@ class Observer:
             exchange=frame.exchange, primary_exchange=frame.primary_exchange, side=frame.action,
             quantity=frame.quantity_text if frame.quantity_text is not None else '', order_type=frame.order_type,
             lmt_price=frame.limit, aux_price=frame.aux, trailing_percent=frame.trail_percent,
-            tif=frame.tif or None, parent_id=frame.parent_id if frame.what_if else names.parent_of(frame),
+            tif=frame.tif or None, parent_id=names.parent_of(frame),
             order_ref=frame.order_ref, what_if=frame.what_if, exact_numbers=not inexact,
             modifies=frame.kind in ('modify', 'duplicate'))
 
@@ -498,8 +498,9 @@ class Observer:
         approvals are read for its opening order."""
         gateway, taps, names, client = self.gateway, self.taps, self.names, self.client_id
         frames = [frame for frame in gateway.frames[self._frames:] if frame.client_id == client]
-        exactness = self._exactness(frames, [each for each in taps.placed[self._placed:]
-                                             if each.client_id == client])
+        # (Every client's handing over is on the taps' record. Another client's answers for no frame of the
+        # judged client: it is told by its client id, and waits for ever.)
+        exactness = self._exactness(frames, taps.placed[self._placed:])
         view = self.view()
         book = {order.order_id: order for order in view.orders}
         fills = []
@@ -519,7 +520,7 @@ class Observer:
                           or [names.of_id(cancel.order_id, before=cancel.seq)])
         rows = self._audit_rows()
         evidence = S.Evidence(
-            approvals=approvals(taps.asked[self._asked:], conid, side) if side else (),
+            approvals=approvals(taps.asked[self._asked:], conid, side),     # (no side: no question is about it)
             audit=tuple(self._audit(row) for row in rows if row.id > self._audit_id),
             swallowed=tuple(str(entry) for entry in self.world.take_swallowed()),
             tracker_error=str(self.world.trader.order_tracker.health['error']),
@@ -633,8 +634,11 @@ def disclosed_ids(reply: Any) -> list:
 
     A test pins each sentence to the production function that writes it, so a change of
     wording fails there and not as a verdict. Nothing else in this module reads what an
-    answer says in words, and a test holds the module to that. When C16 lands this function
-    reads the field and the patterns go."""
+    answer says in words, and the module is held to that twice over: its source is read
+    for it (outside this function a reply is read by a list of what is ALLOWED: four
+    structured things), and real answers of every shape are told again with every word in
+    them replaced, and from a copy that notes who reads its words. When C16 lands this
+    function reads the field and the patterns go."""
     on_success = re.compile(r'^cancelled working .* \(order (\d+)\) — reducing orders may not exceed the position$')
     on_failure = (
         re.compile(r'Working exit order\(s\) \[([\d, ]*)\] were CANCELLED to make room for this placement'),
@@ -645,7 +649,7 @@ def disclosed_ids(reply: Any) -> list:
         match = on_success.search(str(line))
         if match:
             found.append(int(match.group(1)))
-    said = str(reply.error or '')
+    said = str(reply.error)                         # (an answer with no error says 'None', which is no sentence)
     for pattern in on_failure:
         for match in pattern.finditer(said):
             found += [int(number) for number in match.group(1).replace(' ', '').split(',') if number]
