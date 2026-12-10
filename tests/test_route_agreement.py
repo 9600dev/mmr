@@ -56,6 +56,7 @@ cell by cell over security type x listing x currency
 """
 import asyncio
 import copy
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -570,6 +571,16 @@ def _cells(cells, disagreeing=()):
                          marks=[disagreement] if cell in disagreeing else []) for cell in cells]
 
 
+# Kept out of the mutation oracle. The grid varies only what the routing rules read - code in executioner.py,
+# trading_runtime.py and trader_service_api.py, none of it in the mutation scope - by the same sends the tests
+# above make: of the 35 mutated functions it reaches (order_lifecycle, order_structure, ib_compat) none is
+# reached through it alone, and ib_compat scores the same with it and without it. In the oracle it would only
+# add its 19 s to the tests behind every surviving mutant of those modules.
+not_in_the_mutation_oracle = pytest.mark.skipif(
+    'MUTANT_UNDER_TEST' in os.environ, reason='routing rules outside the mutation scope; not under mutmut')
+
+
+@not_in_the_mutation_oracle
 class TestAContractWithNoExchange:
     """The one region where the chokepoint, the RPC boundary and the resolver
     decide with different code: the four classes of the module docstring, each
