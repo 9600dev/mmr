@@ -206,6 +206,15 @@ TARGETS = [
     "trader.trading.gate_decision.concentration_check",
     "trader.trading.gate_decision.order_rate_check",
     "trader.trading.gate_decision.turnover_check",
+    # WP-14. What this run covers is narrow, and worth knowing: the parameters
+    # are unannotated and the body tests `action not in {'BUY', 'SELL'}`, a
+    # set, which CrossHair cannot solve a symbolic string through. It explores
+    # the refusals (and would report an undeclared exception type); it never
+    # reaches the ACCEPTING path. That path is covered exhaustively instead
+    # (tests/test_reservation_write_failure.py: a 47,520-point grid against an
+    # independent statement of the rule, and every clause of the contract
+    # against the wrong result it names).
+    ("trader.data.server_order_journal._reservation_metadata", 10),
 ]
 
 

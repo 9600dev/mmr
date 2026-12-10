@@ -346,6 +346,12 @@ only_mutate = [
     # measured once by hand with mutmut's operators on the same source with the
     # decorator written as a call after the class (224 mutants; WP-15 report).
     "trader/trading/trading_filter.py",
+    # WP-14: the intent and reservation journals. The claim is what makes a
+    # retried request recognisable; the reservation is what keeps an order's
+    # shares spoken for until the broker proves it finished. A wrong answer
+    # here sends an order twice, or lets a second close go out beside one that
+    # may still be working.
+    "trader/data/server_order_journal.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -695,4 +701,12 @@ pytest_add_cli_args_test_selection = [
     "tests/test_filter_venue_order_paths.py",
     "tests/test_trading_filter.py",
     "tests/test_trading_filter_kills.py",
+    # WP-14: the journals against their model (spec), their rule refusals and
+    # the reservation-write failure branch, the intent replay rules, the
+    # phantom-settlement audit and the order-id floor.
+    "tests/invariants/test_order_journal_model.py",
+    "tests/test_reservation_write_failure.py",
+    "tests/test_intent_replay_rules.py",
+    "tests/test_phantom_settlement_audit.py",
+    "tests/test_order_id_floor_property.py",
 ]
