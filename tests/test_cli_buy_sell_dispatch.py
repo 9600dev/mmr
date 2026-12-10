@@ -26,12 +26,13 @@ The universally quantified form of the same statements is the spec:
 import datetime as dt
 import json
 import math
+import sys
 
 import pandas as pd
 import pytest
 
-from command_harness import (ACCOUNT, AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, Desk, Holding, Listing, catalogue,
-                             no_role_and_no_key, run_cli, sdk_over)
+from command_harness import (ACCOUNT, AMD, AMD_CALL, BHP_ADR, BHP_ASX, SHOP, TOYOTA, Desk, Holding, Listing,
+                             catalogue, no_role_and_no_key, run_cli, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 
@@ -263,6 +264,33 @@ class TestCloseSendsTheReducingOrder:
         order = _order(rpc)
         assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
 
+    def test_today_a_conid_decides_even_against_the_ticker_typed_beside_it(self, capsys):
+        """`close AMD --conid 100003`, and 100003 is SHOP. The row is looked up
+        by the conId and the ticker is not compared with it: the SHOP short is
+        closed, and the reply says SHOP. Recorded for the owner - whether a
+        ticker that contradicts the conId beside it should be a refusal is
+        not decided anywhere - and pinned as it stands, so that a change is
+        made on purpose."""
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'close AMD --conid 100003 --yes'.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
+        assert json.loads(capsys.readouterr().out)['symbol'] == 'SHOP'
+
+    @pytest.mark.parametrize('row', ['4', '9', '0'])
+    def test_a_row_number_the_table_does_not_have_closes_nothing(self, row, capsys):
+        mmr, rpc = sdk_over(_book())
+        run_cli(mmr, ['portfolio'], interactive=True)       # three rows
+        capsys.readouterr()
+
+        run_cli(mmr, ['close', row, '--yes'], interactive=True)
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and f'Row #{row} not found' in reply['message']
+
     def test_a_row_number_is_the_row_of_the_table_that_was_shown(self, capsys):
         """The operator reads a number off the `portfolio` table and types
         `close N`. The table and the map `close N` looks the number up in are
@@ -288,6 +316,36 @@ class TestCloseSendsTheReducingOrder:
         assert reply['success'] is True and reply['symbol'] == 'SHOP' and reply['quantity'] == 40.0
         assert _order(rpc)['quantity'] == 40.0
         assert reply['order_id'] == 9001                    # the receipt of the order that was sent
+
+    @pytest.mark.parametrize(('symbol', 'held', 'action', 'listing'), [
+        ('SHOP', -40.0, 'BUY', SHOP),
+        (AMD_CALL.local_symbol, 2.0, 'SELL', AMD_CALL),
+        ('AMD', 11.0, 'SELL', AMD),
+    ], ids=['the short', 'the option', 'the long'])
+    def test_the_sdk_handed_a_size_and_no_conid_closes_the_position_the_ticker_names(
+            self, symbol, held, action, listing):
+        """A caller that has read the portfolio and passes a row's size on
+        without its conId (`close` and `close-all` do when a row carries none).
+        The contract is then the one the SDK has under that ticker - not the
+        first one it happens to hold: with that slip every test passed, none
+        had ever found a contract there (review round 2). AMD is the first
+        position of this book, so the other two are what tell."""
+        mmr, rpc = sdk_over(_book())
+        mmr.portfolio()
+
+        assert mmr.close_position(symbol, _pos_size=held).is_success()
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == (action, abs(held), listing.con_id)
+
+    def test_the_same_without_a_portfolio_read_is_resolved_by_the_ticker(self):
+        mmr, rpc = sdk_over(_book())
+
+        assert mmr.close_position('SHOP', quantity=15, _pos_size=-40.0).is_success()
+
+        assert rpc.sent('get_portfolio_summary') == []
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 15, SHOP.con_id)
 
 
 class TestASizeAskedForWithAMinusSign:
@@ -466,6 +524,62 @@ class TestACloseOfWhatAStrategyHolds:
         assert reply['success'] is True
         assert [report['strategy'] for report in reply['strategy_closes']] == ['orb_amd']
 
+    @pytest.mark.parametrize('route', ['sdk', 'command line'])
+    def test_an_executor_that_does_not_take_the_close_stops_it_there(self, route, capsys):
+        """The strategy's executor refuses. Its 4 shares stay where they are,
+        with their stop - and the direct order is not sent either: for the
+        whole 11 it would sell the strategy's shares from under it, and for 7
+        the operator would not know the position is still open. The reply is
+        a failure that names the strategy. (An SDK that ignored the refusal
+        and sent the order passed every test of this package; one older test
+        caught it, against a mock.)"""
+        desk = self._desk(4)
+        desk.close_strategy_holding = lambda strategy, conid, reason='': SuccessFail.fail(
+            error='executor is paused')
+        mmr, rpc = sdk_over(desk)
+
+        if route == 'sdk':
+            result = mmr.close_position('AMD')
+            assert not result.is_success()
+            message = result.error
+        else:
+            run_cli(mmr, 'close AMD --yes'.split())
+            reply = json.loads(capsys.readouterr().out)
+            assert reply['success'] is False
+            message = reply['message']
+
+        assert 'orb_amd' in message and 'executor is paused' in message
+        assert [call.method for call in rpc.changes()] == ['close_strategy_holding']
+
+    def test_an_executor_whose_answer_is_lost_stops_it_too(self):
+        desk = self._desk(4)
+
+        def lost(strategy, conid, reason=''):
+            raise TimeoutError('close_strategy_holding timed out')
+        desk.close_strategy_holding = lost
+        mmr, rpc = sdk_over(desk)
+
+        with pytest.raises(TimeoutError):
+            mmr.close_position('AMD')
+
+        assert rpc.orders() == []
+
+    def test_a_strategy_service_that_cannot_be_asked_does_not_hold_the_close_back(self):
+        """Not knowing who holds the shares is no reason to refuse an exit: the
+        direct close goes out for the whole position, and the server still
+        defers it if a strategy's stop has the shares reserved."""
+        desk = self._desk(4)
+
+        def unreachable(conid=None):
+            raise ConnectionError('strategy_service unreachable')
+        desk.list_strategy_holdings = unreachable
+        mmr, rpc = sdk_over(desk)
+
+        assert mmr.close_position('AMD').is_success()
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('SELL', 11.0, AMD.con_id)
+
 
 BUG_24 =('BUG-24: close decides the side with `pos_size > 0` and guards only `pos_size == 0`, so a '
           'position whose size is NaN is closed with a BUY')
@@ -526,7 +640,7 @@ class TestAPositionOfUnknownSizeIsNotClosed:
         row = mmr.portfolio().iloc[0]                       # ... and the server serves it from its cache
         assert row['symbol'] == 'AMD' and math.isnan(row['position'])
 
-    @pytest.mark.xfail(strict=True, reason=BUG_24)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_24)
     @pytest.mark.parametrize('argv', ['close AMD --quantity 5 --yes', 'close AMD --yes',
                                       'close --conid 4391 --quantity 5 --yes'])
     def test_the_command_line_sends_nothing(self, argv):
@@ -626,6 +740,454 @@ class TestAPositionOfAnotherAccountIsNotClosed:
         assert (order['action'], order['quantity'], order.con_id) == ('SELL', 11.0, AMD.con_id)
 
 
+def _half_reported_book():
+    """The book at the moment `mmr close` has its second read for.
+
+    IB reports a holding twice, on two feeds: as a position, and as the
+    portfolio item that carries its price and value. The two do not arrive
+    together. Here IB has reported all three positions and has valued AMD
+    only, so the positions read lists the SHOP short and the Toyota long while
+    the portfolio summary, the table `close` looks in first, has no row for
+    either."""
+    return Desk(holdings=[Holding(AMD, 11, 150.0, daily_pnl=5.0),
+                          Holding(SHOP, -40, 90.0, in_summary=False),           # a short, in the base currency
+                          Holding(TOYOTA, 300, 2500.0, in_summary=False)])      # a long in yen; its ticker is a number
+
+
+class TestCloseOfAPositionOnlyThePositionsReadLists:
+    """`mmr close` resolves the position from the portfolio summary and, when
+    that has no row for what was typed, from the positions read. What is said
+    of a close above holds on that second route as well: the reducing side,
+    never more than is held, the position's own contract, nothing for a flat
+    row, a refusal for a ticker that names two.
+
+    No test took the route. Every book answered the two reads with the same
+    holdings, so with the second read deleted from the handler, or with the
+    sign of a position read through it lost - `close SHOP` on a short of 40
+    sending SELL 40 - all 785 tests of this package passed, and so did the
+    2,077 tests of the older files that import the command line or use the
+    SDK's contract cache (review round 2). The property over all books is in
+    the spec."""
+
+    @pytest.mark.parametrize(('argv', 'action', 'quantity', 'listing'), [
+        ('close SHOP --yes', 'BUY', 40.0, SHOP),                            # a short is closed by BUYING
+        ('close SHOP --quantity 4 --yes', 'BUY', 4.0, SHOP),                # part of it
+        ('close SHOP --quantity 50 --yes', 'BUY', 40.0, SHOP),              # never more than is held
+        ('close SHOP --quantity -4 --yes', 'BUY', 4.0, SHOP),               # a size with a minus sign is that size
+        ('close SHOP --quantity=-40 --yes', 'BUY', 40.0, SHOP),             # the short's own signed size
+        ('close SHOP --quantity inf --yes', 'BUY', 40.0, SHOP),
+        ('close shop --yes', 'BUY', 40.0, SHOP),                            # typed in lower case
+        ('c SHOP -y', 'BUY', 40.0, SHOP),                                   # the alias
+        ('close --conid 100003 --yes', 'BUY', 40.0, SHOP),                  # by exact conId
+        ('close --conid 100003 --quantity 4 --yes', 'BUY', 4.0, SHOP),
+        ('close SHOP --conid 100003 --quantity 50 --yes', 'BUY', 40.0, SHOP),
+        ('close --conid 27270915 --yes', 'SELL', 300.0, TOYOTA),            # a long is closed by selling
+        ('close --conid 27270915 --quantity 120 --yes', 'SELL', 120.0, TOYOTA),
+        ('close --conid 27270915 --quantity 1000 --yes', 'SELL', 300.0, TOYOTA),
+    ])
+    def test_side_size_and_contract(self, argv, action, quantity, listing):
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        run_cli(mmr, argv.split())
+
+        order = _order(rpc)                                 # one order, and nothing else placed or cancelled
+        assert (order['action'], order['quantity'], order.con_id) == (action, quantity, listing.con_id)
+        assert order['contract'].currency == listing.currency and order['contract'].secType == 'STK'
+        assert order['market_order'] is True
+        assert order['limit_price'] is None
+        assert order['equity_amount'] is None
+        assert order['stop_loss_percentage'] == 0.0 and order['debug'] is False
+
+    @pytest.mark.parametrize(('argv', 'action', 'quantity', 'listing'), [
+        ('close AMD --yes', 'SELL', 11.0, AMD),
+        ('close SHOP --quantity 4 --yes', 'BUY', 4.0, SHOP),
+        ('close --conid 700001 --yes', 'SELL', 2.0, AMD_CALL),
+    ])
+    def test_the_position_the_summary_does_list_is_closed_as_before(self, argv, action, quantity, listing):
+        """The same book as everywhere else in this file with one more position
+        beside it that only the positions read lists: nothing changes for the
+        rows the summary has."""
+        desk = _book()
+        desk.holdings.append(Holding(TOYOTA, 300, 2500.0, in_summary=False))
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, argv.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == (action, quantity, listing.con_id)
+
+    @pytest.mark.parametrize(('argv', 'action', 'quantity', 'listing'), [
+        ('close AMD --yes', 'SELL', 11.0, AMD),
+        ('close SHOP --quantity 4 --yes', 'BUY', 4.0, SHOP),
+        ('close --conid 100003 --quantity 50 --yes', 'BUY', 40.0, SHOP),
+    ])
+    def test_a_summary_that_lists_nothing_at_all(self, argv, action, quantity, listing):
+        """IB has valued nothing yet (the first moments of a connection; a
+        connect at which the account-updates request timed out, which
+        ``IBAIORx.connect`` notes for a busy gateway). The table `close` reads
+        first is empty, not merely short of a row."""
+        desk = _half_reported_book()
+        for holding in desk.holdings:
+            holding.in_summary = False
+        mmr, rpc = sdk_over(desk)
+        assert mmr.portfolio().empty
+
+        run_cli(mmr, argv.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == (action, quantity, listing.con_id)
+
+    def test_the_reply_says_what_was_closed(self, capsys):
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        run_cli(mmr, 'close shop --quantity 50 --yes'.split())
+
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is True and reply['symbol'] == 'SHOP' and reply['quantity'] == 40.0
+        assert reply['order_id'] == 9001                    # the receipt of the order that was sent
+        assert _order(rpc)['quantity'] == 40.0
+
+    @pytest.mark.parametrize('flat', [0.0, -0.0])
+    @pytest.mark.parametrize('argv', ['close SHOP --yes', 'close SHOP --quantity 5 --yes',
+                                      'close --conid 100003 --yes'])
+    def test_a_flat_row_sends_nothing(self, argv, flat, capsys):
+        desk = _half_reported_book()
+        desk.holdings[1].position = flat
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'nothing to close' in reply['message']
+
+    @pytest.mark.parametrize('argv', ['close NOSUCH --yes', 'close --conid 4036812 --yes', 'close AMDX --yes'])
+    def test_a_name_neither_read_lists_sends_nothing(self, argv, capsys):
+        """The second read is a second place to look for what was typed; it is
+        not a list to pick from."""
+        mmr, rpc = sdk_over(_half_reported_book())
+        run_cli(mmr, argv.split())
+        assert rpc.changes() == []
+        assert json.loads(capsys.readouterr().out)['success'] is False
+
+    # -- one ticker, two listings, neither valued yet ---------------------------
+
+    @staticmethod
+    def _two_listings(first=BHP_ASX):
+        """BHP twice - long 300 on the ASX, SHORT 20 of the New York ADR - and
+        only the positions read lists them, in either order."""
+        held = {BHP_ASX: Holding(BHP_ASX, 300, 45.0, in_summary=False),
+                BHP_ADR: Holding(BHP_ADR, -20, 60.0, in_summary=False)}
+        second = BHP_ADR if first is BHP_ASX else BHP_ASX
+        return Desk(holdings=[held[first], Holding(AMD, 11, 150.0, daily_pnl=5.0), held[second]])
+
+    @pytest.mark.parametrize('first', [BHP_ASX, BHP_ADR], ids=['asx-reported-first', 'adr-reported-first'])
+    @pytest.mark.parametrize('argv', ['close BHP --yes', 'close BHP --quantity 5 --yes', 'close bhp --yes'])
+    def test_two_listings_are_refused_by_their_ticker_and_both_are_named(self, argv, first, capsys):
+        mmr, rpc = sdk_over(self._two_listings(first))
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        message = json.loads(capsys.readouterr().out)['message']
+        assert 'more than one open position' in message
+        assert str(BHP_ASX.con_id) in message and str(BHP_ADR.con_id) in message
+
+    @pytest.mark.parametrize('first', [BHP_ASX, BHP_ADR], ids=['asx-reported-first', 'adr-reported-first'])
+    @pytest.mark.parametrize(('argv', 'action', 'quantity', 'listing'), [
+        (f'close BHP --conid {BHP_ASX.con_id} --yes', 'SELL', 300.0, BHP_ASX),
+        (f'close BHP --conid {BHP_ADR.con_id} --yes', 'BUY', 20.0, BHP_ADR),
+        (f'close --conid {BHP_ASX.con_id} --quantity 25 --yes', 'SELL', 25.0, BHP_ASX),
+        (f'close --conid {BHP_ADR.con_id} --quantity 25 --yes', 'BUY', 20.0, BHP_ADR),    # THAT listing's size and side
+    ])
+    def test_a_conid_closes_that_listing(self, argv, action, quantity, listing, first):
+        mmr, rpc = sdk_over(self._two_listings(first))
+
+        run_cli(mmr, argv.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == (action, quantity, listing.con_id)
+        assert order['contract'].currency == listing.currency
+
+    @pytest.mark.parametrize(('held', 'action'), [(Holding(BHP_ADR, -20, 60.0, in_summary=False), 'BUY'),
+                                                  (Holding(BHP_ASX, 300, 45.0, in_summary=False), 'SELL')],
+                             ids=['the adr alone', 'the asx listing alone'])
+    def test_one_listing_held_alone_is_closed_by_its_ticker_on_its_own_conid(self, held, action):
+        """BHP names two instruments in the catalogue and ONE position in this
+        book. The order is for the conId of the row that was found: the ticker
+        alone could not say which instrument, and a lookup by it would refuse."""
+        mmr, rpc = sdk_over(Desk(holdings=[Holding(AMD, 11, 150.0, daily_pnl=5.0), held]))
+
+        run_cli(mmr, 'close BHP --yes'.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == (action, abs(held.position), held.listing.con_id)
+
+    def test_a_row_number_of_the_positions_table_closes_that_row(self, capsys):
+        """In the REPL the `positions` table lists every position, valued or
+        not, and numbers its rows. `close N` typed after it closes the row
+        that table shows as N - a row the summary does not have, and one whose
+        ticker is a number, included."""
+        mmr, _ = sdk_over(_half_reported_book())
+        run_cli(mmr, ['positions'], interactive=True)
+        shown = {row['#']: row for row in json.loads(capsys.readouterr().out)['data']}
+        assert sorted(row['conId'] for row in shown.values()) == sorted([AMD.con_id, SHOP.con_id, TOYOTA.con_id])
+
+        for number, row in shown.items():
+            mmr, rpc = sdk_over(_half_reported_book())
+            run_cli(mmr, ['positions'], interactive=True)
+            run_cli(mmr, ['close', str(number), '--yes'], interactive=True)
+            order = _order(rpc)
+            assert (order.con_id, order['quantity']) == (row['conId'], abs(row['position'])), f'close {number}'
+            assert order['action'] == ('SELL' if row['position'] > 0 else 'BUY')
+
+    # -- the same state, as the server's own reads produce it --------------------
+
+    @staticmethod
+    def _server(synced=False):
+        """The real ``Trader`` reads over a real, never connected ib_async
+        client. Returns ``(ib, desk)``: a desk whose two reads are the
+        server's own. ``synced``: the server regards the connection as up and
+        its positions as synced - the state of a service that has been running
+        for a while (neither read asks today; ``get_positions`` does when IB
+        lists nothing)."""
+        from types import SimpleNamespace
+        from ib_async import IB
+        from trader.trading.portfolio import Portfolio
+        from trader.trading.trading_runtime import Trader
+        ib = IB()
+        server = object.__new__(Trader)
+        server.ib_account = ACCOUNT
+        server.pnl = SimpleNamespace(cache={})
+        server.portfolio = Portfolio()                      # as Trader.__init__ builds it
+        server.client = SimpleNamespace(ib=ib)
+        ib.updatePortfolioEvent += server.portfolio.add_portfolio_item      # Trader.__update_portfolio's first act
+        if synced:
+            server._positions_synced_ib = ib                # what setup_subscriptions records
+            ib.isConnected = lambda: True
+        desk = Desk()
+        desk.get_portfolio_summary = server._get_portfolio_summary_sync
+        desk.get_positions = server.get_positions
+        return ib, desk
+
+    def test_ib_has_reported_the_position_and_no_portfolio_item_yet(self):
+        """How the state arises with the ib_async this stack runs. IB answers
+        the positions request (``position``) and sends portfolio items on
+        another feed (``updatePortfolio``). Between the two the server's
+        positions read lists the short and its portfolio summary has no row
+        for it. `close SHOP` then closes it from the positions read - sizes as
+        ib_async 3 holds them, Decimal."""
+        from decimal import Decimal
+        ib, desk = self._server()
+        ib.wrapper.updatePortfolio(AMD.held_contract(), Decimal(11), Decimal(150), Decimal(1650), Decimal(150),
+                                   Decimal(0), Decimal(0), ACCOUNT)
+        ib.wrapper.position(ACCOUNT, AMD.held_contract(), Decimal(11), Decimal(150))
+        ib.wrapper.position(ACCOUNT, SHOP.held_contract(), Decimal(-40), Decimal(90))       # no portfolio item yet
+        mmr, rpc = sdk_over(desk)
+        assert list(mmr.portfolio()['symbol']) == ['AMD']                   # the table `close` reads first
+        assert sorted(mmr.positions()['symbol']) == ['AMD', 'SHOP']
+
+        run_cli(mmr, 'close SHOP --yes'.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
+
+    def test_ib_has_sent_no_portfolio_item_at_all(self):
+        from decimal import Decimal
+        ib, desk = self._server()
+        ib.wrapper.position(ACCOUNT, SHOP.held_contract(), Decimal(-40), Decimal(90))
+        mmr, rpc = sdk_over(desk)
+        assert ib.portfolio(ACCOUNT) == [] and mmr.portfolio().empty
+
+        run_cli(mmr, 'close SHOP --quantity 15 --yes'.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 15.0, SHOP.con_id)
+
+    @pytest.mark.parametrize('argv', ['close AMD --yes', 'close --conid 4391 --yes'])
+    @pytest.mark.parametrize('theirs', [500, -500])
+    def test_another_accounts_position_in_ibs_position_feed_is_not_closed(self, theirs, argv, capsys):
+        """The login sees more than one account and IB's position feed carries
+        all of them. The server's positions read keeps the trading account's
+        (unlike its portfolio summary when IB lists nothing: BUG-23, above),
+        so another account's AMD is in neither read and nothing is sent for
+        it - while our own short, in the same feed, is found."""
+        from decimal import Decimal
+        ib, desk = self._server()
+        ib.wrapper.position(ACCOUNT, SHOP.held_contract(), Decimal(-40), Decimal(90))
+        ib.wrapper.position('DU_SOMEONE_ELSE', AMD.held_contract(), Decimal(theirs), Decimal(150))
+        mmr, rpc = sdk_over(desk)
+        assert len(ib.positions()) == 2 and list(mmr.positions()['symbol']) == ['SHOP']
+
+        run_cli(mmr, argv.split())
+
+        assert rpc.changes() == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+        run_cli(mmr, 'close SHOP --yes'.split())            # control: the same reads do find what is ours
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_23)
+    def test_a_flat_row_the_servers_cache_still_holds_does_not_hide_the_position(self):
+        """BUG-23 from the other side. AMD was held and closed; IB's last
+        portfolio update for it said zero, ib_async dropped the item and the
+        server's cache kept it. AMD is bought again and so far only IB's
+        position feed says so. IB lists no portfolio item, so the summary is
+        answered from the cache: one row, AMD, flat. `close AMD` finds that
+        row first, reads "nothing to close" and never looks at the positions -
+        an exit refused for a position IB reports."""
+        from decimal import Decimal
+        ib, desk = self._server(synced=True)
+        ib.wrapper.updatePortfolio(AMD.held_contract(), Decimal(11), Decimal(150), Decimal(1650), Decimal(150),
+                                   Decimal(0), Decimal(0), ACCOUNT)
+        ib.wrapper.updatePortfolio(AMD.held_contract(), Decimal(0), Decimal(150), Decimal(0), Decimal(0),
+                                   Decimal(0), Decimal(25), ACCOUNT)                # closed
+        ib.wrapper.position(ACCOUNT, AMD.held_contract(), Decimal(11), Decimal(151))    # bought again
+        mmr, rpc = sdk_over(desk)
+        assert ib.portfolio(ACCOUNT) == [] and list(mmr.positions()['position']) == [11.0]
+
+        run_cli(mmr, 'close AMD --yes'.split())
+
+        assert [(call.method, call['action'], call['quantity']) for call in rpc.changes()] == [
+            ('place_order_simple', 'SELL', 11.0)]
+
+    def test_control_without_the_stale_row_the_same_position_is_closed(self):
+        """The xfail above fails for the row in the cache, not for the reads."""
+        from decimal import Decimal
+        ib, desk = self._server(synced=True)
+        ib.wrapper.position(ACCOUNT, AMD.held_contract(), Decimal(11), Decimal(151))
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, 'close AMD --yes'.split())
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('SELL', 11.0, AMD.con_id)
+
+
+class TestWhatElseHappensTodayToAPositionOnlyThePositionsReadLists:
+    """Recorded for the owner. None of this is in the register; all of it was
+    found while the class above was written, by asking the same of the
+    neighbouring commands and of the other security types. Each is pinned as
+    it stands today, so that the day it changes it changes on purpose, and in
+    each the harm is asserted as well: nothing is sent that could add to a
+    position or act on one that was not named.
+
+        close <a derivative>   refused, loudly: ``MMR.close_position`` looks
+                               up a conId it has not cached as a STOCK
+        close BHP              one BHP listing in the summary, the other only
+                               in the positions read: the listed one is closed
+                               and nothing is said of the other
+        close-all-positions    closes what the summary lists; of the rest it
+                               says nothing, or "No positions to close"
+        protect                "no open position found"
+        MMR.close_position     "No position for ...": the second read is the
+                               command line's, not the SDK's
+    """
+
+    def test_a_derivative_is_refused_and_says_so(self, capsys):
+        """The option is held (2 contracts) and only the positions read lists
+        it. The row is found; the contract is not: the SDK has cached nothing
+        for conId 700001 and resolves it as security type STK, which it is
+        not. Nothing is sent and the reply is a failure. (A stock on the same
+        route is closed: the class above.)"""
+        desk = Desk(holdings=[Holding(AMD, 11, 150.0, daily_pnl=5.0), Holding(AMD_CALL, 2, 5.0, in_summary=False)])
+        for argv in (['close', '--conid', '700001', '--yes'], ['close', AMD_CALL.local_symbol, '--yes']):
+            mmr, rpc = sdk_over(desk)
+
+            run_cli(mmr, argv)
+
+            assert rpc.changes() == []
+            reply = json.loads(capsys.readouterr().out)
+            assert reply['success'] is False and 'Could not resolve conId 700001' in reply['message']
+
+    def test_control_the_same_derivative_is_closed_once_the_summary_lists_it(self):
+        desk = Desk(holdings=[Holding(AMD, 11, 150.0, daily_pnl=5.0), Holding(AMD_CALL, 2, 5.0)])
+        mmr, rpc = sdk_over(desk)
+        run_cli(mmr, ['close', '--conid', '700001', '--yes'])
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('SELL', 2.0, AMD_CALL.con_id)
+
+    @pytest.mark.parametrize('listed', [BHP_ASX, BHP_ADR], ids=['asx-in-the-summary', 'adr-in-the-summary'])
+    def test_a_ticker_with_one_listing_in_each_read_closes_the_one_in_the_summary(self, listed, capsys):
+        """Long 300 on the ASX and short 20 of the ADR; IB has valued one of
+        them. `close BHP` finds ONE row in the table it reads first and looks
+        no further, so the ambiguity that `close` otherwise refuses (both in
+        the summary: tests/test_two_listing_book.py; both only in the
+        positions read: the class above) is not seen. What is sent is the
+        reducing order of the listing in the summary, in full, and the reply
+        does not mention the other."""
+        held = {BHP_ASX: Holding(BHP_ASX, 300, 45.0), BHP_ADR: Holding(BHP_ADR, -20, 60.0)}
+        other = BHP_ADR if listed is BHP_ASX else BHP_ASX
+        held[other].in_summary = False
+        mmr, rpc = sdk_over(Desk(holdings=[held[BHP_ASX], Holding(AMD, 11, 150.0), held[BHP_ADR]]))
+
+        run_cli(mmr, 'close BHP --yes'.split())
+
+        order = _order(rpc)
+        assert (order.con_id, order['quantity']) == (listed.con_id, abs(held[listed].position))
+        assert order['action'] == ('SELL' if held[listed].position > 0 else 'BUY')      # reducing, for that listing
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is True and str(other.con_id) not in json.dumps(reply)
+
+    def test_control_the_conid_still_reaches_the_listing_the_summary_does_not_show(self):
+        held = [Holding(BHP_ASX, 300, 45.0), Holding(AMD, 11, 150.0), Holding(BHP_ADR, -20, 60.0, in_summary=False)]
+        mmr, rpc = sdk_over(Desk(holdings=held))
+        run_cli(mmr, f'close BHP --conid {BHP_ADR.con_id} --yes'.split())
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 20.0, BHP_ADR.con_id)
+
+    def test_close_all_closes_what_the_summary_lists(self, capsys):
+        mmr, rpc = sdk_over(_half_reported_book())          # AMD valued; SHOP and Toyota not
+
+        run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False)
+
+        changes = rpc.changes()
+        assert [call.method for call in changes] == ['cancel_all', 'place_order_simple']
+        assert (changes[1].con_id, changes[1]['action'], changes[1]['quantity']) == (AMD.con_id, 'SELL', 11.0)
+        assert 'Positions to close (1)' in capsys.readouterr().out
+
+    def test_close_all_says_there_is_nothing_when_the_summary_is_empty(self, capsys):
+        """Two positions are open, IB has valued neither, and the liquidation
+        command neither cancels nor closes anything: it reads the summary and
+        nothing else."""
+        desk = Desk(holdings=[Holding(AMD, 11, 150.0, in_summary=False), Holding(SHOP, -40, 90.0, in_summary=False)])
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False)
+
+        assert rpc.changes() == []
+        assert 'No positions to close' in capsys.readouterr().out
+
+    def test_protect_does_not_find_it(self, capsys):
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        run_cli(mmr, 'protect SHOP --stop 99 --action BUY'.split())
+
+        assert rpc.changes() == []
+        reply = json.loads(capsys.readouterr().out)
+        assert reply['success'] is False and 'no open position found' in reply['message']
+
+    @pytest.mark.parametrize('how', ['by ticker', 'by conId'])
+    def test_the_sdk_by_itself_does_not_find_it(self, how):
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        result = (mmr.close_position('SHOP') if how == 'by ticker'
+                  else mmr.close_position('SHOP', con_id=SHOP.con_id))
+
+        assert not result.is_success() and 'No position for' in result.error
+        assert rpc.changes() == [] and rpc.sent('get_positions') == []
+
+    def test_the_sdk_closes_it_when_the_caller_brings_the_size_and_the_conid(self):
+        """Which is what the command line does after its second read."""
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        assert mmr.close_position('SHOP', quantity=4, con_id=SHOP.con_id, _pos_size=-40.0).is_success()
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 4, SHOP.con_id)
+
+
 class TestTheCloseHandlerItself:
     """The handler's own decisions, against an SDK that only records. Behind the
     real SDK two of them are invisible at the RPC (the SDK clamps and refuses a
@@ -678,6 +1240,264 @@ class TestTheCloseHandlerItself:
         assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
 
 
+class TestTheCloseHandlerOnItsSecondRead:
+    """The same decisions when the row comes from the positions read. Behind the
+    real SDK a missing clamp or a flat row handed on is masked (the SDK clamps
+    and refuses again); here what the handler hands over is read as it is."""
+
+    class _Sdk(TestTheCloseHandlerItself._Sdk):
+        def __init__(self, summary, positions):
+            super().__init__(summary)
+            self.position_rows = positions
+
+        def positions(self):
+            return pd.DataFrame(self.position_rows)
+
+    SUMMARY = [{'symbol': 'AMD', 'conId': 4391, 'position': 11.0, 'currency': 'USD', 'mktPrice': 150.0}]
+    # The frame ``MMR.positions`` builds: no price, a cost instead.
+    POSITIONS = [
+        {'account': ACCOUNT, 'conId': 4391, 'symbol': 'AMD', 'secType': 'STK', 'position': 11.0,
+         'avgCost': 150.0, 'currency': 'USD', 'total': 1650.0},
+        {'account': ACCOUNT, 'conId': 100003, 'symbol': 'SHOP', 'secType': 'STK', 'position': -40.0,
+         'avgCost': 90.0, 'currency': 'CAD', 'total': -3600.0},
+        {'account': ACCOUNT, 'conId': 555, 'symbol': 'FLAT', 'secType': 'STK', 'position': 0.0,
+         'avgCost': 1.0, 'currency': 'USD', 'total': 0.0},
+    ]
+
+    @pytest.mark.parametrize('summary', [SUMMARY, []], ids=['a summary without the row', 'an empty summary'])
+    def test_the_signed_size_and_the_conid_of_the_row_are_handed_to_the_sdk(self, summary):
+        """The size goes over with its sign - it is what tells the SDK which
+        side closes - and the conId is the row's."""
+        sdk = self._Sdk(summary, self.POSITIONS)
+        run_cli(sdk, 'close SHOP --quantity 4 --yes'.split())
+        assert sdk.closes == [('SHOP', dict(quantity=4.0, con_id=100003, _pos_size=-40.0))]
+
+    def test_a_conid_finds_the_row_and_its_ticker(self):
+        sdk = self._Sdk(self.SUMMARY, self.POSITIONS)
+        run_cli(sdk, 'close --conid 100003 --yes'.split())
+        assert sdk.closes == [('SHOP', dict(quantity=40.0, con_id=100003, _pos_size=-40.0))]
+
+    @pytest.mark.parametrize(('argv', 'quantity'), [
+        ('close SHOP --quantity 50 --yes', 40.0),
+        ('close SHOP --quantity -50 --yes', 40.0),
+        ('close SHOP --quantity inf --yes', 40.0),
+        ('close SHOP --yes', 40.0),
+    ])
+    def test_the_handler_never_asks_for_more_than_the_position(self, argv, quantity):
+        sdk = self._Sdk(self.SUMMARY, self.POSITIONS)
+        run_cli(sdk, argv.split())
+        (_, kwargs), = sdk.closes
+        assert kwargs['quantity'] == quantity
+
+    def test_a_flat_row_never_reaches_the_sdk(self, capsys):
+        sdk = self._Sdk(self.SUMMARY, self.POSITIONS)
+        run_cli(sdk, 'close FLAT --quantity 5 --yes'.split())
+        assert sdk.closes == []
+        assert 'nothing to close' in json.loads(capsys.readouterr().out)['message']
+
+    def test_today_the_row_of_the_summary_is_the_one_used_when_both_reads_have_one(self):
+        """The second read is a fallback: with AMD in both, the size handed
+        over is the summary's, whatever the positions read says. The two feeds
+        can disagree for a moment, and which of them should size a close then
+        is not decided anywhere (register G16 is the neighbouring question).
+        Pinned as it stands, so that a change of precedence is made on
+        purpose."""
+        positions = [dict(row, position=row['position'] * 2) for row in self.POSITIONS]
+        sdk = self._Sdk(self.SUMMARY, positions)
+        run_cli(sdk, 'close AMD --yes'.split())
+        assert sdk.closes == [('AMD', dict(quantity=11.0, con_id=4391, _pos_size=11.0))]
+
+
+class TestWhatIsAnsweredAtThePrompt:
+    """Without --yes, at a terminal, `close`, `close-all-positions` and
+    `resize-positions` say what they are about to do and ask. The answer is
+    the last thing the operator types before an order goes out, and until this
+    class no test in the repository had ever given one: the reading of the
+    answer had never run, and neither had what `close` and
+    `close-all-positions` do with a "no" (`resize-positions` was tested with
+    the question itself replaced). A "no" that closes or liquidates anyway,
+    or anything-but-"n" read as a yes, passed every test."""
+
+    YES = ['y', 'Y', ' y ', 'y\t']
+    NOT_A_YES = ['n', 'N', '', ' ', 'no', 'yes', 'ok', 'yy', 'y n', '1', 'true', 'q']
+
+    @pytest.fixture
+    def terminal(self, monkeypatch):
+        """``terminal(answer, ...)``: stdin is a terminal and the operator
+        types the answers, one for each prompt (an exception instance: what
+        ``input`` raises). Returns the list the prompts shown are added to."""
+        def install(*answers):
+            prompts, pending = [], list(answers)
+
+            class _Stdin:
+                @staticmethod
+                def isatty():
+                    return True
+
+            def typed(prompt=''):
+                prompts.append(prompt)
+                assert pending, f'asked more often than expected: {prompts}'
+                answer = pending.pop(0)
+                if isinstance(answer, BaseException):
+                    raise answer
+                return answer
+
+            monkeypatch.setattr(sys, 'stdin', _Stdin())
+            monkeypatch.setattr('builtins.input', typed)
+            return prompts
+        return install
+
+    # -- close -------------------------------------------------------------------
+
+    @pytest.mark.parametrize('answer', YES)
+    def test_a_yes_closes(self, answer, terminal):
+        prompts = terminal(answer)
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'close SHOP'.split(), json_mode=False)
+
+        order = _order(rpc)
+        assert (order['action'], order['quantity'], order.con_id) == ('BUY', 40.0, SHOP.con_id)
+        assert len(prompts) == 1
+
+    @pytest.mark.parametrize('answer', NOT_A_YES)
+    def test_anything_else_closes_nothing(self, answer, terminal, capsys):
+        """Only "y" is a yes. "yes" is not - odd, and on the side that sends
+        nothing."""
+        prompts = terminal(answer)
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'close SHOP'.split(), json_mode=False)
+
+        assert rpc.changes() == []
+        assert len(prompts) == 1 and 'Cancelled' in capsys.readouterr().out
+
+    @pytest.mark.parametrize(('argv', 'shown', 'quantity'), [
+        ('close SHOP', 'Close SHOP (40 shares) at market?', 40.0),
+        ('close SHOP --quantity 4', 'Close SHOP (4 shares) at market?', 4.0),
+        ('close SHOP --quantity 50', 'Close SHOP (40 shares) at market?', 40.0),         # what will be sent,
+        ('close SHOP --quantity -4', 'Close SHOP (4 shares) at market?', 4.0),           # not what was typed
+        ('close --conid 100003', 'Close SHOP (40 shares) at market?', 40.0),
+        ('close AMD --quantity 2.5', 'Close AMD (2.5 shares) at market?', 2.5),
+    ])
+    def test_what_is_confirmed_is_what_is_sent(self, argv, shown, quantity, terminal):
+        """The question names the position and the size AFTER the clamp, so a
+        yes is a yes to the order that goes out."""
+        prompts = terminal('y')
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, argv.split(), json_mode=False)
+
+        assert len(prompts) == 1 and shown in prompts[0]
+        assert _order(rpc)['quantity'] == quantity
+
+    def test_the_question_is_asked_of_a_position_only_the_positions_read_lists_too(self, terminal):
+        prompts = terminal('n', 'y')
+        mmr, rpc = sdk_over(_half_reported_book())
+
+        run_cli(mmr, 'close SHOP --quantity 50'.split(), json_mode=False)
+        assert rpc.changes() == []
+
+        run_cli(mmr, 'close SHOP --quantity 50'.split(), json_mode=False)
+        assert len(prompts) == 2 and 'Close SHOP (40 shares)' in prompts[1]
+        order = _order(rpc)
+        assert (order['action'], order['quantity']) == ('BUY', 40.0)
+
+    def test_an_input_that_ends_closes_nothing(self, terminal, capsys):
+        """Ctrl-D at the prompt, or a pipe that closes: not an answer."""
+        terminal(EOFError())
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'close SHOP'.split(), json_mode=False)
+
+        assert rpc.changes() == []
+        assert 'confirmation required' in capsys.readouterr().out
+
+    def test_nothing_is_asked_when_yes_was_typed(self, terminal):
+        prompts = terminal()
+        mmr, rpc = sdk_over(_book())
+        run_cli(mmr, 'close SHOP --yes'.split(), json_mode=False)
+        assert prompts == [] and _order(rpc)['quantity'] == 40.0
+
+    def test_nothing_is_asked_and_nothing_is_closed_in_json_mode(self, terminal, capsys):
+        """A caller that asked for JSON is a program: a prompt would block it.
+        It gets a refusal that says what to pass instead."""
+        prompts = terminal()
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'close SHOP'.split())
+
+        assert prompts == [] and rpc.changes() == []
+        assert '--yes' in json.loads(capsys.readouterr().out)['message']
+
+    def test_nothing_is_asked_and_nothing_is_closed_when_stdin_is_not_a_terminal(self, monkeypatch, capsys):
+        """A script, cron, a pipe: ``input`` would read whatever comes next on
+        stdin as the answer."""
+        class _Pipe:
+            @staticmethod
+            def isatty():
+                return False
+
+        def not_asked(prompt=''):
+            raise AssertionError(f'asked a pipe: {prompt!r}')
+        monkeypatch.setattr(sys, 'stdin', _Pipe())
+        monkeypatch.setattr('builtins.input', not_asked)
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'close SHOP'.split(), json_mode=False)
+
+        assert rpc.changes() == []
+        assert 'confirmation required' in capsys.readouterr().out
+
+    # -- close-all-positions -----------------------------------------------------
+
+    def test_close_all_asks_once_for_everything_and_a_yes_does_it(self, terminal):
+        prompts = terminal('y')
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, ['close-all-positions'], json_mode=False)
+
+        assert len(prompts) == 1 and 'Close all 3 positions at market?' in prompts[0]
+        assert 'cancel all open orders first' in prompts[0]
+        changes = rpc.changes()
+        assert changes[0].method == 'cancel_all'
+        assert sorted((call.con_id, call['action'], call['quantity']) for call in changes[1:]) == sorted([
+            (AMD.con_id, 'SELL', 11.0), (SHOP.con_id, 'BUY', 40.0), (AMD_CALL.con_id, 'SELL', 2.0)])
+
+    @pytest.mark.parametrize('answer', NOT_A_YES + [EOFError()], ids=repr)
+    def test_close_all_without_a_yes_cancels_nothing_and_closes_nothing(self, answer, terminal):
+        prompts = terminal(answer)
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, ['close-all-positions'], json_mode=False)
+
+        assert len(prompts) == 1 and rpc.changes() == []
+
+    # -- resize-positions --------------------------------------------------------
+
+    def test_resize_shows_the_plan_asks_and_a_yes_sends_it(self, terminal, capsys):
+        prompts = terminal('y')
+        mmr, rpc = sdk_over(_book())
+        plan = mmr.compute_resize_plan(max_bound=2350.0)
+        assert plan['adjustments']
+
+        run_cli(mmr, 'resize-positions --max-bound 2350'.split(), json_mode=False)
+
+        assert len(prompts) == 1 and 'Proceed?' in prompts[0]
+        sent = sorted((call.con_id, call['target_quantity']) for call in rpc.sent('resize_position'))
+        assert sent == sorted((adj['conId'], adj['target_qty']) for adj in plan['adjustments'])
+        assert rpc.changes() == rpc.sent('resize_position')
+
+    @pytest.mark.parametrize('answer', NOT_A_YES + [EOFError()], ids=repr)
+    def test_resize_without_a_yes_sends_nothing(self, answer, terminal):
+        prompts = terminal(answer)
+        mmr, rpc = sdk_over(_book())
+
+        run_cli(mmr, 'resize-positions --max-bound 2350'.split(), json_mode=False)
+
+        assert len(prompts) == 1 and rpc.changes() == []
+
+
 class TestCloseAllPositions:
 
     def test_every_position_is_closed_on_its_own_side_and_contract_after_the_cancels(self):
@@ -707,6 +1527,52 @@ class TestCloseAllPositions:
         mmr, rpc = sdk_over(desk)
         run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False)
         assert sorted(call.con_id for call in rpc.orders()) == sorted([SHOP.con_id, AMD_CALL.con_id])
+
+    def test_a_book_of_flat_rows_cancels_nothing_and_closes_nothing(self, capsys):
+        """Nothing is held, so nothing is to be closed - and the working orders
+        are not cancelled on the way to finding that out."""
+        desk = _book()
+        for holding in desk.holdings:
+            holding.position = 0.0
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False)
+
+        assert rpc.changes() == []
+        assert 'already flat' in capsys.readouterr().out
+
+    def test_a_close_that_is_refused_does_not_stop_the_others(self, capsys):
+        desk = _book()
+        receipt = desk.place_order_simple
+
+        def refuse_shop(contract, **arguments):
+            if contract.conId == SHOP.con_id:
+                return SuccessFail.fail(error='REJECTED: not today')
+            return receipt(contract=contract, **arguments)
+        desk.place_order_simple = refuse_shop
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False)
+
+        assert sorted((call.con_id, call['action'], call['quantity']) for call in rpc.orders()) == sorted([
+            (AMD.con_id, 'SELL', 11.0), (SHOP.con_id, 'BUY', 40.0), (AMD_CALL.con_id, 'SELL', 2.0)])
+        assert 'Close SHOP: failed' in capsys.readouterr().out             # and the operator is told which
+
+    def test_a_cancel_all_that_is_refused_does_not_hold_the_closes_back(self, capsys):
+        """The liquidation goes on, and says that the working orders may still
+        be there. (Held back, every position would stay open behind a cancel
+        that failed.)"""
+        desk = _book()
+        desk.cancel_all = lambda: SuccessFail.fail(error='Failed to cancel: [3]')
+        mmr, rpc = sdk_over(desk)
+
+        run_cli(mmr, 'close-all-positions --yes'.split(), json_mode=False)
+
+        changes = rpc.changes()
+        assert changes[0].method == 'cancel_all'
+        assert sorted((call.con_id, call['action'], call['quantity']) for call in changes[1:]) == sorted([
+            (AMD.con_id, 'SELL', 11.0), (SHOP.con_id, 'BUY', 40.0), (AMD_CALL.con_id, 'SELL', 2.0)])
+        assert 'cancel-all failed' in capsys.readouterr().out
 
 
 # --------------------------------------------------------------------------- the other order commands
@@ -775,6 +1641,21 @@ class TestProtectSendsTheStopThatWasTyped:
         run_cli(mmr, 'protect AMD --stop 151 --force'.split())
         order = rpc.only('place_standalone_order')
         assert (order['order_type'], order['aux_price'], order['quantity']) == ('STP', 151.0, 11.0)
+
+    def test_the_sdk_protects_a_derivative_when_it_is_told_the_security_type(self):
+        """An option position, its conId and its security type: the stop is for
+        the option. (Left at the default type, STK, the SDK sets the cached
+        option aside and looks the conId up as a stock.)"""
+        mmr, rpc = sdk_over(_book())                        # long 2 of the AMD call
+        mmr.portfolio()
+
+        result = mmr.place_protective_order(AMD_CALL.local_symbol, 'SELL', 2, 'STP', aux_price=3.0,
+                                            sec_type='OPT', con_id=AMD_CALL.con_id)
+
+        assert result.is_success(), result.error
+        order = rpc.only('place_standalone_order')
+        assert rpc.changes() == [order]
+        assert (order.con_id, order['quantity'], order['aux_price']) == (AMD_CALL.con_id, 2, 3.0)
 
 
 # --------------------------------------------------------------------------- end to end
@@ -887,7 +1768,7 @@ class TestTheTypedOrderIsTheBrokerOrder:
         assert not result.is_success() and str(result.error).startswith('REJECTED')
         assert _at_the_broker(trader) == []
 
-    @pytest.mark.xfail(strict=True, reason=BUG_24)
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_24)
     def test_a_close_never_adds_to_the_position(self, live):
         """Long 100 at the broker, the SDK's row says NaN: `close --quantity 5`
         arrives as BUY 5 and the server places it as an open beside the long."""

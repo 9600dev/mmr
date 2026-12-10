@@ -18,6 +18,13 @@ The fixtures are deliberately not unit: a CAD-base account, three foreign
 currencies at rates of 1.40, 0.90 and 0.0095, an option with a multiplier of
 100, a ticker that is a number, short positions, and one ticker (BHP) held as
 two different listings.
+
+A book has two reads, as the server has: the portfolio summary and the
+positions. They are answered from the same holdings and need not list the
+same ones (``Holding.in_summary``): IB reports a holding as a position and,
+on another feed, as the portfolio item that values it, the two do not
+arrive together, and `mmr close` looks in the positions when the summary has
+no row for what was typed.
 """
 from __future__ import annotations
 
@@ -105,6 +112,13 @@ class Holding:
     price: float
     daily_pnl: float = 0.0
     account: str = ACCOUNT
+    # IB reports a holding on two feeds: as a position (size and cost) and as a
+    # portfolio item (the same with a price, a value and P&L). The server's
+    # positions read answers from the first, its portfolio summary from the
+    # second. False is the state in between - the position has been reported
+    # and the portfolio item has not: the positions read lists the holding and
+    # the portfolio summary does not.
+    in_summary: bool = True
 
     @property
     def market_value(self) -> float:
@@ -201,9 +215,10 @@ class Desk:
         return [listing.definition() for listing in self.listings if matches(listing)]
 
     def get_portfolio_summary(self):
-        return [holding.summary() for holding in self.holdings]
+        return [holding.summary() for holding in self.holdings if holding.in_summary]
 
     def get_positions(self):
+        # Every holding, whether or not IB has sent a portfolio item for it yet.
         return [Position(holding.account, holding.listing.held_contract(), holding.position, holding.price)
                 for holding in self.holdings]
 
@@ -330,6 +345,11 @@ def sdk_over(server) -> tuple:
     mmr._ambiguous_symbols = set()
     mmr._container = MagicMock()
     return mmr, rpc
+
+
+def book_of(mmr) -> list:
+    """The holdings behind an SDK that ``sdk_over(Desk(...))`` built."""
+    return mmr._client.server.holdings
 
 
 _PARSER = None
