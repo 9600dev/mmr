@@ -244,6 +244,10 @@ APPROVE_AMOUNT = 1_000_000.0                     # covers at least two units of 
 @example(instrument='an option x100', side='BUY', kinds=dict(last='-1', ask='-1', bid='-1'))
 @example(instrument='a stock', side='SELL', kinds=dict(last='0', ask='-1', bid='NaN'))
 @example(instrument='a stock', side='BUY', kinds=dict(last='None', ask='unset', bid='0'))
+# A zero AHEAD of a real price. It is not a price ("at or above zero" is not the test), and it does not hide the
+# real one behind it: the amount is sized on that, not refused for want of a price.
+@example(instrument='a stock', side='BUY', kinds=dict(last='0', ask='low', bid='low'))
+@example(instrument='an option x100', side='SELL', kinds=dict(last='0', ask='0', bid='high'))
 def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not_hold(instrument, side, kinds):
     """``MMR.approve`` of a proposal that carries an amount: the quantity it
     sends is sized from the server's quote. The transport is replaced; the

@@ -113,6 +113,27 @@ def test_a_live_stream_answers_at_once_exactly_when_ibkr_has_spoken_for_bid_ask_
         assert waited < ibreactive.HARD_WAIT, 'the stream had data: it is returned, not timed out'
 
 
+def test_a_live_stream_that_holds_a_bid_an_ask_and_a_last_and_nothing_else_answers_at_once():
+    """Bid, ask and last are ALL it takes. Every stream of the table above
+    also holds a previous close and a volume; this one holds neither - a name
+    in its first session, a pair that reports no volume - and it is a quote
+    all the same. A request that held out for the close as well would make
+    every order on such an instrument wait out the partial wait, under the
+    order lock, for a field that is not coming."""
+    async def main():
+        wire = Wire()
+        wire.quote(wire.open_stream(AAPL), **PRICES)
+        live = wire.ib.ticker(AAPL)
+        assert all(math.isnan(extra) for extra in (live.close, live.volume)), 'the fixture: no close, no volume'
+        mark, started = wire.mark(), now()
+        ticker = await wire.rx.get_snapshot(AAPL)
+        return ticker, wire.sent(mark), now() - started
+
+    ticker, sent, waited = run_virtual(main)
+    assert waited == 0.0 and sent == [], f'it took {waited}s and sent {sent}'
+    assert (ticker.bid, ticker.ask, ticker.last) == (PRICES['bid'], PRICES['ask'], PRICES['last'])
+
+
 @pytest.mark.parametrize('combination', _table(SILENT_ON_THE_WIRE), ids=lambda c: ' / '.join(c))
 def test_a_one_time_snapshot_returns_without_waiting_out_the_partial_wait_exactly_when_ibkr_has_spoken(combination):
     """No stream: the quote is a request of its own, answered by ticks. One
