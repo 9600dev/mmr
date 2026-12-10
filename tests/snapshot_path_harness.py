@@ -6,11 +6,12 @@ Nothing here decides anything. ``IBAIORx``, ib_async's ``IB``, its decoder,
 wrapper, request ids and stream registry are the real ones (made API-ready by
 ``tests/ib3_harness.py``); what is replaced is the socket. Outbound, every
 frame the client writes is kept and decoded, so a test reads what IBKR would
-have been sent: the protobuf ``MarketDataRequest`` with its snapshot flag, the
-cancel, the market-data type. Inbound, ticks, market-data types, halts and
-errors are protobuf frames pushed through ``Client._onSocketHasData`` - the
-function the socket calls - so a Ticker is filled by ib_async's own code and
-an error reaches ``IBAIORx`` the way it does in production.
+have been sent: the protobuf ``MarketDataRequest`` with its snapshot flag and
+its regulatory-snapshot flag, the cancel, the market-data type. Inbound,
+ticks, market-data types, halts and errors are protobuf frames pushed through
+``Client._onSocketHasData`` - the function the socket calls - so a Ticker is
+filled by ib_async's own code and an error reaches ``IBAIORx`` the way it does
+in production.
 
 The waits of the snapshot path are 4 s, 2 s and 15 s. ``run_virtual`` runs a
 coroutine on an event loop whose clock jumps to the next timer instead of
@@ -123,7 +124,17 @@ class Wire:
 
         ('type', 1)                                    reqMarketDataType
         ('request', req_id, con_id, snapshot, ticks)   reqMktData; ``ticks`` is the generic tick list
+        ('regulatory request', req_id, con_id, snapshot, ticks)
+                                                       reqMktData with ``regulatorySnapshot`` set
         ('cancel', req_id)                             cancelMktData
+
+    A REGULATORY snapshot is a different thing to ask IBKR for - it is billed
+    per request - and nothing in MMR asks for one. It is therefore recorded
+    under a kind of its own, not as a ``'request'`` with one more flag: every
+    comparison with an expected record, ``requests()`` and ``request_id()``
+    (the request a test goes on to answer) see that the quote they expected
+    was not what went out, without having to remember to look at a flag.
+    ``regulatory()`` lists them.
 
     Everything else the client writes (the API start, account requests) is
     left out of that list and available through ``frames``.
@@ -207,7 +218,8 @@ class Wire:
             elif message_id == OUT_MKT_DATA:
                 from ib_async._pb import MarketDataRequest_pb2
                 request = MarketDataRequest_pb2.MarketDataRequest.FromString(payload)
-                out.append(('request', request.reqId, request.contract.conId, bool(request.snapshot),
+                kind = 'regulatory request' if request.regulatorySnapshot else 'request'
+                out.append((kind, request.reqId, request.contract.conId, bool(request.snapshot),
                             request.genericTickList))
             elif message_id == OUT_CANCEL_MKT_DATA:
                 from ib_async._pb import CancelMarketData_pb2
@@ -219,12 +231,20 @@ class Wire:
         return len(self.frames)
 
     def requests(self, con_id: Optional[int] = None, since: int = 0) -> list:
+        """The market-data requests written (for ``con_id``): quotes and
+        streams. A regulatory snapshot is not one of them (``regulatory()``)."""
         return [m for m in self.sent(since) if m[0] == 'request' and (con_id is None or m[2] == con_id)]
+
+    def regulatory(self, since: int = 0) -> list:
+        """The requests written with the regulatory-snapshot flag: each is
+        billed by IBKR, and no caller of the quote path asks for one."""
+        return [m for m in self.sent(since) if m[0] == 'regulatory request']
 
     def request_id(self, con_id: int, since: int = 0) -> int:
         """The id of the newest market-data request written for ``con_id``."""
         found = self.requests(con_id, since)
-        assert found, f'no market-data request was written for conId {con_id}: {self.sent(since)}'
+        assert found, (f'no market-data request - a quote or a stream, not a regulatory snapshot - was written '
+                       f'for conId {con_id}: {self.sent(since)}')
         return found[-1][1]
 
     def cancels(self, since: int = 0) -> list:

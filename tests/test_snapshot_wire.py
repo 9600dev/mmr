@@ -5,8 +5,9 @@ leaves behind.
 sizing, the concentration value, the approver tier, ``approve``, the
 rebalancer. Before this file no test of the suite executed it - every consumer
 test replaces it - so it could ask for a stream instead of a one-time
-snapshot, ask for delayed data, or forget the live type, and nothing failed
-(gap G90 / G91 of the verification plan).
+snapshot, ask for delayed data, forget the live type, or ask for a regulatory
+snapshot (billed per request), and nothing failed (gap G90 / G91 of the
+verification plan).
 
 Both directions of the wire are real (``tests/snapshot_path_harness.py``):
 what is asserted about a request is the protobuf message ib_async wrote, and
@@ -19,7 +20,7 @@ import datetime as dt
 
 import pytest
 
-from snapshot_path_harness import Wire, now, run_virtual, stock
+from snapshot_path_harness import OUT_MKT_DATA, Wire, now, run_virtual, stock
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.objects import TickList
 from trader.trading.trading_runtime import Trader
@@ -110,6 +111,79 @@ def test_a_fully_quoted_live_stream_is_the_answer_and_nothing_is_sent():
     assert wire.stream_is_live(AAPL)
 
 
+# --------------------------------------------------------------------------- never a regulatory snapshot
+def _market_data_requests(wire: Wire) -> list:
+    """Every ``reqMktData`` the client wrote, decoded HERE from the raw
+    frames - not through ``Wire.sent()``, whose reading of the flag the test
+    below is also a check of."""
+    from ib_async._pb import MarketDataRequest_pb2
+    written = filter(None, map(wire._decode, wire.frames))
+    return [MarketDataRequest_pb2.MarketDataRequest.FromString(payload)
+            for message_id, payload in written if message_id == OUT_MKT_DATA]
+
+
+async def _stream(wire: Wire, contract, delayed: bool = False) -> None:
+    wire.rx.subscribe_contract_direct(contract, delayed=delayed)        # what Trader.publish_contract calls
+
+
+# kind of request -> (how it is made, how many market-data requests it writes)
+_EVERY_KIND_OF_REQUEST = {
+    'a cold quote': (lambda wire: wire.rx.get_snapshot(MSFT), 1),
+    'a delayed quote': (lambda wire: wire.rx.get_snapshot(BHP, delayed=True), 1),
+    'a quote through the RPC': (lambda wire: _api(wire).get_snapshot(MSFT, False), 1),
+    'a batch': (lambda wire: _api(wire).get_snapshots_batch([AAPL, MSFT, BHP], False), 3),
+    'a delayed batch': (lambda wire: _api(wire).get_snapshots_batch([AAPL, BHP], True), 2),
+    'a generic-tick request': (lambda wire: wire.rx.get_shortable_shares(MSFT), 1),
+    'a strategy stream': (lambda wire: _stream(wire, AAPL), 1),
+    'a delayed strategy stream': (lambda wire: _stream(wire, BHP, delayed=True), 1),
+}
+
+
+@pytest.mark.parametrize('kind', sorted(_EVERY_KIND_OF_REQUEST))
+def test_no_request_for_market_data_is_a_regulatory_snapshot(kind):
+    """A REGULATORY snapshot is a request IBKR charges the account for, one
+    by one. A quote, a batch of them, a generic-tick request and a stream are
+    none of them that: the flag is off on every market-data request this
+    path writes."""
+    ask, expected = _EVERY_KIND_OF_REQUEST[kind]
+
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(ask(wire))
+        await asyncio.sleep(0.05)                                    # the request(s) go out
+        written = _market_data_requests(wire)
+        await asyncio.gather(pending, return_exceptions=True)        # nobody answers: each runs out its wait
+        return wire, written
+
+    wire, written = run_virtual(main)
+    assert len(written) == expected, 'the fixture: this kind of request writes this many market-data requests'
+    assert [request.regulatorySnapshot for request in written] == [False] * expected, (
+        f'{kind} went out as a REGULATORY snapshot: IBKR bills each one')
+    assert wire.regulatory() == [] and len(wire.requests()) == expected
+
+
+def test_the_wire_record_tells_a_regulatory_snapshot_from_a_quote():
+    """The control for the test above and for every other assertion about a
+    request: written through ib_async with the flag ON, a snapshot is recorded
+    as what it is - and is not the request a test would go on to answer."""
+    async def main():
+        wire = Wire()
+        wire.ib.reqMktData(MSFT, '', True, True)                     # snapshot=True, regulatorySnapshot=True
+        wire.ib.reqMktData(AAPL, '', True, False)                    # an ordinary one-time snapshot
+        return wire
+
+    wire = run_virtual(main)
+    (regulatory, ordinary) = _market_data_requests(wire)
+    assert regulatory.regulatorySnapshot is True and ordinary.regulatorySnapshot is False
+    assert wire.sent() == [('regulatory request', regulatory.reqId, MSFT.conId, True, ''),
+                           ('request', ordinary.reqId, AAPL.conId, True, '')]
+    assert wire.regulatory() == [('regulatory request', regulatory.reqId, MSFT.conId, True, '')]
+    assert wire.requests() == [('request', ordinary.reqId, AAPL.conId, True, '')]
+    assert wire.request_id(AAPL.conId) == ordinary.reqId
+    with pytest.raises(AssertionError, match='not a regulatory snapshot'):
+        wire.request_id(MSFT.conId)
+
+
 # --------------------------------------------------------------------------- the layers above
 @pytest.mark.parametrize('delayed, expected_types', [(False, [1]), (True, [3, 1])])
 def test_the_rpc_quote_reaches_ib_as_the_snapshot_the_caller_asked_for(delayed, expected_types):
@@ -195,10 +269,13 @@ def test_a_request_for_generic_ticks_is_never_answered_from_the_live_ticker_with
     wire, same, sent, elapsed = run_virtual(main)
     assert same
     # ib_async answers the second request for a streamed instrument with the
-    # stream's Ticker and sends nothing, so the request shows as the live-type
-    # switch that precedes it and the wait for its answer to settle.
-    assert sent == [('type', 1)]
-    assert elapsed > 0.0
+    # stream's Ticker and sends nothing, so on the wire the request shows only
+    # as the wait for its answer to settle: time passed, and neither a request
+    # nor a cancel was written. (Which market-data type the quote path
+    # switches to on the way is tests/test_market_data_type_calls.py's
+    # subject, not this test's.)
+    assert elapsed > 0.0, 'answered from the live Ticker at once, as if the generic tick had been asked for'
+    assert [message for message in sent if message[0] != 'type'] == []
     assert wire.stream_is_live(AAPL) and wire.cancels() == []
 
 
@@ -228,11 +305,11 @@ def test_today_a_live_streams_ticker_is_the_quote_whatever_its_age_halt_or_recor
         recorded = wire.rx._md_retry_action()
         mark, started = wire.mark(), now()
         ticker = await wire.rx.get_snapshot(AAPL)
-        return live, ticker, recorded, wire.sent(mark), now() - started
+        return live, ticker, received, recorded, wire.sent(mark), now() - started
 
-    live, ticker, recorded, sent, elapsed = run_virtual(main)
+    live, ticker, received, recorded, sent, elapsed = run_virtual(main)
     assert recorded == 'resubscribe', 'the loss is on record and no tick has arrived since'
     assert ticker is live and sent == [] and elapsed == 0.0
     assert int(ticker.halted) == 1 and int(ticker.marketDataType) == 1
     assert (ticker.bid, ticker.ask, ticker.last) == (4.99, 5.00, 5.01)
-    assert (dt.datetime.now(dt.timezone.utc) - ticker.time) >= dt.timedelta(hours=6)
+    assert ticker.time == received, 'handed back with the receive stamp it had: six hours before this test began'
