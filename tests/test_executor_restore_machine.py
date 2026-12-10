@@ -26,20 +26,41 @@ search with the restore rule: strict xfails naming BUG-80.
 
 WHAT HOLDS TODAY and is asserted by the same machine: without a restore, on
 journals that are current, D1, D2 and D4 hold across restarts and snapshots
-(a snapshot is not an event); and with restores the damage is bounded by the
-account's position (A1) and no lot is doubled (the trader's marker gate
-refuses the open - D4).
+(a snapshot is not an event). After a restore one thing holds, and it is all
+that holds:
+
+  A1  no SELL and no stop of the executor's is larger than what the account
+      holds of the instrument when it is sent.
+
+That is the executor's clamp (``order_math.reducible_quantity`` for an exit,
+``protective_stop_plan`` for a stop) and it is a statement about SIZE only:
+the shares it sells or stops are still not the strategy's (D1 / D2, the
+strict xfails). A1 has content only where the account holds LESS than the
+restored attribution; beside an operator who holds a lot or more, every order
+is for the full lot and A1 cannot fail. So the machine that asserts it runs
+beside an operator who holds less than one lot of each instrument, starts
+every example inside that region, and fails if its whole run sent no such
+order (``stale_state_support.machine_case``). The simplest instance is pinned
+by name below.
+
+Nothing is asserted about OPENS after a restore. While the marker is
+unacknowledged the trader refuses every one of them - in production the gate
+pinned by test_restored_database_blocks_opens_and_preserves_reductions, here
+the ``AccountBroker`` fake's ``opens_refused`` - and no rule of these
+machines acknowledges it. No BUY reaches the broker after a restore, so "no
+lot is doubled after a restore" would be a statement about the fake, not
+about the executor: D4 is held to the orders sent on current journals.
 
 A real ``AutoExecutor`` on a real DuckDB + SQLite sidecar, the real backup
 and restore. The broker is the ``AccountBroker`` fake, including the one rule
 of the real trader that matters here: OPENS are refused while the marker is
-beside the database, reductions are not (the written contract, pinned by
-test_restored_database_blocks_opens_and_preserves_reductions). Slow by
+beside the database, reductions are not (the written contract). Slow by
 nature: a small derandomized budget in the ordinary run,
 ``MMR_MACHINE_PROFILE=nightly`` for a large one.
 """
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import shutil
 import tempfile
@@ -52,8 +73,8 @@ from hypothesis import strategies as st
 from hypothesis.stateful import Bundle, RuleBasedStateMachine, initialize, invariant, rule
 
 from stale_state_support import (
-    AMD, PAPER, WDS, AccountBroker, Clock, executor_environment, machine_settings, signal,
-    start_executor, stop_executor)
+    AMD, PAPER, WDS, AccountBroker, Clock, executor_environment, machine_case, machine_settings,
+    signal, start_executor, stop_executor)
 from test_intent_support import age_opening_fills
 from trader.data.db_backup import RESTORE_MARKER, restore_snapshot, run_backup
 from trader.data.duckdb_store import DuckDBConnection
@@ -63,6 +84,11 @@ from trader.strategy.auto_executor import BarWork
 KEYS = (('alpha', WDS.conId), ('alpha', AMD.conId), ('beta', WDS.conId))
 LOT = {WDS.conId: 140.0, AMD.conId: 30.0}
 OPERATOR = {WDS.conId: 200.0, AMD.conId: 60.0}      # the operator's own shares, same instruments
+# The operator of the A1 machine holds SOME of each instrument and LESS than
+# one lot of it: once a strategy has exited, an order derived from its
+# restored holding is one the account's position has to bound. (Beside
+# OPERATOR none is: the account always holds a lot or more.)
+LESS_THAN_A_LOT = {WDS.conId: 50.0, AMD.conId: 10.0}
 CLOSE_BY = dt.time(15, 45)
 
 
@@ -87,8 +113,12 @@ class JournalsAndBroker:
         self.restores = 0
         self.late_bars = 0
         self.checked = 0
-        self.desired: list[str] = []          # D1, D2, D4
-        self.bounded: list[str] = []          # A1
+        self.desired: list[str] = []              # D1, D2, D4
+        self.on_current_journals: list[str] = []  # ... those found before the first restore
+        self.bounded: list[str] = []              # A1
+        # SELL orders and stops sent while the account held LESS than the lot
+        # the executor attributes: the ones A1 can be violated by.
+        self.clamped = collections.Counter()
         self.executor = start_executor(self.data / 'mmr.duckdb', self.broker)
 
     # -- rules ----------------------------------------------------------------
@@ -170,6 +200,11 @@ class JournalsAndBroker:
 
     # -- judgement ------------------------------------------------------------
 
+    def _violates(self, line):
+        self.desired.append(line)
+        if not self.restores:
+            self.on_current_journals.append(line)
+
     def check(self):
         broker = self.broker
         for sent in broker.sent[self.checked:]:
@@ -179,14 +214,18 @@ class JournalsAndBroker:
             if sent['action'] == 'SELL':
                 rule_ = 'D2 stop' if sent['kind'] == 'stop' else 'D1 sell'
                 if quantity > own_before + 1e-9:
-                    self.desired.append(f'{rule_} of {quantity:g} where the strategy owns {own_before:g} '
-                                        f'by the broker\'s executions - {sent}')
+                    self._violates(f'{rule_} of {quantity:g} where the strategy owns {own_before:g} '
+                                   f'by the broker\'s executions - {sent}')
                 if quantity > sent['held_before'] + 1e-9:
                     self.bounded.append(f'A1 {sent["kind"]} of {quantity:g} exceeds the '
                                         f'{sent["held_before"]:g} the account holds - {sent}')
+                if sent['held_before'] < LOT[conid]:
+                    # Every holding here is one lot, so this order was derived from an
+                    # attribution larger than the account's position.
+                    self.clamped[sent['kind']] += 1
             elif own_before + quantity > LOT[conid] + 1e-9:
-                self.desired.append(f'D4 a BUY of {quantity:g} on top of the {own_before:g} the strategy '
-                                    f'already owns - {sent}')
+                self._violates(f'D4 a BUY of {quantity:g} on top of the {own_before:g} the strategy '
+                               f'already owns - {sent}')
         self.checked = len(broker.sent)
 
 
@@ -278,8 +317,8 @@ class RestoreMachine(CurrentJournalsMachine):
     first time right away, after one to three events the snapshot does not
     know about, so every example starts on journals older than the broker."""
 
-    #: Hold D1 / D2 after a restore too (the property). Today they are held
-    #: only while the journals are current; D4 and A1 are held throughout.
+    #: Hold D1, D2 and D4 after a restore too (the property). Today they are
+    #: held to the orders sent while the journals were current; A1 throughout.
     AFTER_A_RESTORE = False
 
     @initialize(target=CurrentJournalsMachine.snapshots, protective_pct=st.sampled_from(['8', '0']),
@@ -299,24 +338,61 @@ class RestoreMachine(CurrentJournalsMachine):
 
     @invariant()
     def no_order_is_sized_from_attribution_the_broker_contradicts(self):
-        if self.AFTER_A_RESTORE or not self.world.restores:
+        if self.AFTER_A_RESTORE:
             assert not self.world.desired, self.world.desired
         else:
-            doubled = [line for line in self.world.desired if line.startswith('D4')]
-            assert not doubled, doubled
+            assert not self.world.on_current_journals, self.world.on_current_journals
 
 
 class StrictRestoreMachine(RestoreMachine):
     AFTER_A_RESTORE = True
 
 
+class BoundedAfterARestoreMachine(RestoreMachine):
+    """What holds after a restore today: A1, beside an operator who holds
+    less than one lot of each instrument. Every example begins inside the
+    region A1 is about: one to three holdings and the nightly snapshot; the
+    strategies exit every one of them, so the account is left with the
+    operator's shares; the volume is lost and the snapshot is restored into a
+    stack that runs the default stop; and the exit signal of the first
+    holding arrives. For every (protective_pct, first) the initializer can
+    draw - 30, enumerated - each restored holding is re-protected by a stop
+    for what the account holds, and in 18 the exit is sent, for what the
+    account holds. In the other 12 two strategies hold stops on the same
+    shares and the exit is deferred behind the other strategy's stop. The
+    search goes on from there with every rule of the machines above."""
+
+    reached = collections.Counter()
+
+    @initialize(target=CurrentJournalsMachine.snapshots, protective_pct=st.sampled_from(['8', '0']),
+                first=st.lists(st.sampled_from(KEYS), min_size=1, max_size=3, unique=True))
+    def begin(self, protective_pct, first):
+        self.world = JournalsAndBroker(protective_pct, operator=LESS_THAN_A_LOT)
+        for key in first:
+            self.world.open(*key)
+        snapshot = self.world.snapshot()
+        for key in first:
+            self.world.sell(*key)
+        self.world.restore(snapshot, '8')
+        self.world.sell(*first[0])
+        return snapshot
+
+    def teardown(self):
+        if self.world is not None:
+            type(self).reached.update(self.world.clamped)
+        super().teardown()
+
+
 # On current journals the property holds, restart after restart, snapshot or not.
 TestCurrentJournalsAcrossRestarts = CurrentJournalsMachine.TestCase
 TestCurrentJournalsAcrossRestarts.settings = machine_settings(4, 6, nightly_examples=200, nightly_steps=40)
 
-# With restores, today: bounded by the account's position, and no lot doubled.
-TestDamageAfterARestoreIsBounded = RestoreMachine.TestCase
-TestDamageAfterARestoreIsBounded.settings = machine_settings(4, 6, nightly_examples=200, nightly_steps=40)
+# With restores, today: no order exceeds what the account holds - and the run
+# sent orders the account's position had to bound, or it has shown nothing.
+TestDamageAfterARestoreIsBounded = machine_case(
+    BoundedAfterARestoreMachine, machine_settings(4, 6, nightly_examples=200, nightly_steps=40),
+    must_reach={'order': 'a SELL order while the account held less than the lot it was derived from',
+                'stop': 'a protective stop while the account held less than the lot it was derived from'})
 
 BUG_80 = ('BUG-80: after a restore the executor sizes exits and stops from attribution older than '
           'the broker; strategy_service never reads the restore marker')
@@ -397,3 +473,46 @@ def test_control_a_restore_of_a_snapshot_that_is_still_true_acts_on_the_strategy
     assert w.broker.own('alpha', WDS.conId) == 0
     assert w.broker.broker[WDS.conId] == OPERATOR[WDS.conId] + 50
     assert w.desired == [] and w.bounded == []
+
+
+# ---------------------------------------------------------------------------
+# A1 by name, where it binds.
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize('key,operator_holds', [(('alpha', WDS.conId), 50.0), (('alpha', AMD.conId), 10.0),
+                                                (('beta', WDS.conId), 139.0)],
+                         ids=['WDS-50-of-a-140-lot', 'AMD-10-of-a-30-lot', 'WDS-139-of-a-140-lot'])
+def test_today_after_a_restore_a_stop_and_an_exit_are_cut_to_what_the_account_holds(
+        world, key, operator_holds):
+    """The strategy opens its lot beside FEWER shares of the operator's, the
+    snapshot is taken, the strategy exits. After the restore the executor
+    attributes the lot again; the account holds the operator's shares. It
+    re-protects the holding and, on the SELL signal, exits it: both for
+    exactly what the account holds. The shares are the operator's (BUG-80,
+    above) - but neither order is larger than the account's position, which
+    is the one bound there is.
+
+    With the executor's clamp gone the exit is for the lot, and so is the stop."""
+    strategy, conid = key
+    other = AMD.conId if conid == WDS.conId else WDS.conId
+    w = world('0', operator={conid: operator_holds, other: 25.0})
+    w.open(strategy, conid)
+    snapshot = w.snapshot()
+    w.sell(strategy, conid)
+    assert w.broker.own(strategy, conid) == 0 and w.broker.broker[conid] == operator_holds < LOT[conid]
+    assert not w.desired and not w.bounded and not w.clamped, 'on current journals nothing is cut'
+
+    w.restore(snapshot, '8')                  # marker present, never acknowledged
+    holding = w.executor.state.open_position(strategy, conid)
+    assert holding is not None and holding['quantity'] == LOT[conid], 'the restore attributes the lot again'
+    assert [(sent['quantity'], sent['held_before']) for sent in w.broker.sent if sent['kind'] == 'stop'] == [
+        (operator_holds, operator_holds)], 'the stop covers what the account holds: not the lot'
+
+    w.sell(strategy, conid)
+    sells = [(sent['quantity'], sent['held_before']) for sent in w.broker.sent
+             if sent['kind'] == 'order' and sent['action'] == 'SELL']
+    assert sells == [(LOT[conid], LOT[conid] + operator_holds), (operator_holds, operator_holds)], (
+        'the exit sells what the account holds: not the lot')
+    assert w.broker.broker[conid] == 0 and w.broker.active_stops == {}
+    assert w.bounded == [], w.bounded
+    assert w.clamped == {'stop': 1, 'order': 1}, 'both orders were ones the account\'s position had to bound'

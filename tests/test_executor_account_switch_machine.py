@@ -30,9 +30,22 @@ beside the attribution database and treated like the restore marker) is the
 owner's decision 17.
 
 WHAT HOLDS TODAY and is asserted by the same machine: on ONE account, across
-any number of restarts, D1-D5 hold; and across a change of account the damage
-is at least bounded by the account's own position (A1: no order of the
-executor's exceeds what the account holds of the instrument).
+any number of restarts, D1-D5 hold. Across a change of account one thing
+holds, and it is all that holds:
+
+  A1  no SELL and no stop of the executor's is larger than what the account
+      holds of the instrument when it is sent.
+
+That is the executor's clamp (``order_math.reducible_quantity`` for an exit,
+``protective_stop_plan`` for a stop) and it is a statement about SIZE only:
+the shares it sells or stops are still the account's, not the strategy's
+(D1 / D2, the strict xfails). A1 has content only where an account holds LESS
+than the lot the executor attributes; in an account that holds more, every
+order is for the full lot and A1 cannot fail. So the machine that asserts it
+runs in accounts that hold less than one lot of each instrument, starts every
+example inside that region, and fails if its whole run sent no such order
+(``stale_state_support.machine_case``). The simplest instances are pinned by
+name below.
 
 A real ``AutoExecutor`` on a real DuckDB + SQLite sidecar; the two accounts
 are two ``AccountBroker`` fakes (the suite's SnapshotSDK widened to an
@@ -42,6 +55,7 @@ small derandomized budget, ``MMR_MACHINE_PROFILE=nightly`` a large one.
 """
 from __future__ import annotations
 
+import collections
 import shutil
 import tempfile
 from pathlib import Path
@@ -52,8 +66,8 @@ from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, rule
 
 from stale_state_support import (
-    AMD, LIVE, PAPER, WDS, AccountBroker, Clock, executor_environment, machine_settings, signal,
-    start_executor, stop_executor)
+    AMD, LIVE, PAPER, WDS, AccountBroker, Clock, executor_environment, machine_case, machine_settings,
+    signal, start_executor, stop_executor)
 from test_intent_support import age_opening_fills
 from trader.data.duckdb_store import DuckDBConnection
 from trader.objects import Action
@@ -63,6 +77,13 @@ KEYS = (('alpha', WDS.conId), ('alpha', AMD.conId), ('beta', WDS.conId))
 LOT = {WDS.conId: 140.0, AMD.conId: 30.0}
 # What each account holds for reasons of its own (the operator's shares).
 MANUAL = {PAPER: {AMD.conId: 60.0}, LIVE: {WDS.conId: 500.0}}
+# The world of the A1 machine: each account holds SOME of each instrument and
+# LESS than one lot of it. An order derived from a holding that was opened in
+# the other account is then one the account's position has to bound. (In
+# MANUAL none is: live holds more than three lots of WDS and no AMD, so such
+# an order is for the full lot or is not sent at all.)
+LESS_THAN_A_LOT = {PAPER: {WDS.conId: 60.0, AMD.conId: 20.0},
+                   LIVE: {WDS.conId: 100.0, AMD.conId: 10.0}}
 
 
 class TwoAccounts:
@@ -89,7 +110,11 @@ class TwoAccounts:
         self.accounts_used = {PAPER}
         self.checked = {PAPER: 0, LIVE: 0}
         self.desired: list[str] = []          # violations of D1-D5
+        self.on_one_account: list[str] = []   # ... those found before the account first changed
         self.bounded: list[str] = []          # violations of A1
+        # SELL orders and stops sent to an account that held LESS than the lot
+        # the executor attributes: the ones A1 can be violated by.
+        self.clamped = collections.Counter()
         self.executor = start_executor(self.path, self.brokers[PAPER], paper_trading=True)
 
     # -- rules ----------------------------------------------------------------
@@ -132,6 +157,11 @@ class TwoAccounts:
 
     # -- judgement ------------------------------------------------------------
 
+    def _violates(self, line: str) -> None:
+        self.desired.append(line)
+        if len(self.accounts_used) == 1:
+            self.on_one_account.append(line)
+
     def check(self) -> None:
         """Judge everything the executor sent since the last look, against the
         account's own execution record as it stood when each order was sent."""
@@ -140,20 +170,24 @@ class TwoAccounts:
                 where = f'{account}: {sent}'
                 if sent['kind'] == 'cancel':
                     if not sent['known']:
-                        self.desired.append(f'D3 cancel of an order this account never had - {where}')
+                        self._violates(f'D3 cancel of an order this account never had - {where}')
                     continue
                 conid, quantity, own_before = sent['conid'], sent['quantity'], sent['own_before']
                 if sent['action'] == 'SELL':
                     rule_ = 'D2 stop' if sent['kind'] == 'stop' else 'D1 sell'
                     if quantity > own_before + 1e-9:
-                        self.desired.append(f'{rule_} of {quantity:g} where the strategy owns '
-                                            f'{own_before:g} - {where}')
+                        self._violates(f'{rule_} of {quantity:g} where the strategy owns '
+                                       f'{own_before:g} - {where}')
                     if quantity > sent['held_before'] + 1e-9:
                         self.bounded.append(f'A1 {sent["kind"]} of {quantity:g} exceeds the '
                                             f'{sent["held_before"]:g} the account holds - {where}')
+                    if sent['held_before'] < LOT[conid]:
+                        # Every holding here is one lot, so this order was derived from an
+                        # attribution larger than the account's position.
+                        self.clamped[sent['kind']] += 1
                 elif own_before + quantity > LOT[conid] + 1e-9:
-                    self.desired.append(f'D4 a BUY of {quantity:g} on top of the {own_before:g} the '
-                                        f'strategy already owns - {where}')
+                    self._violates(f'D4 a BUY of {quantity:g} on top of the {own_before:g} the '
+                                   f'strategy already owns - {where}')
             self.checked[account] = len(broker.sent)
         broker = self.broker
         for strategy, conid in KEYS:
@@ -163,7 +197,7 @@ class TwoAccounts:
             holding = self.executor.state.open_position(strategy, conid)
             attributed = holding['quantity'] if holding else 0.0
             if attributed != own:
-                self.desired.append(
+                self._violates(
                     f'D5 on {self.account} the broker says {strategy} owns {own:g} of {conid} by its own '
                     f'executions; the executor attributes {attributed:g}')
 
@@ -257,13 +291,58 @@ class StrictAccountSwitchMachine(AccountSwitchMachine):
     ACROSS_ACCOUNTS = True
 
 
+class BoundedByTheAccountMachine(AccountSwitchMachine):
+    """What holds across accounts today: A1, in accounts that hold less than
+    one lot of each instrument. Every example begins inside the region A1 is
+    about: holdings opened in one account with no stop recorded (with one,
+    the exit strands in the other account and nothing is sent there: observed
+    sequence 1), a stack started on the other account with the default stop,
+    and the exit signal of one or more of the holdings. For every (first,
+    exits) the initializer can draw - 45, enumerated - each inherited holding
+    is re-protected there by a stop for what that account holds, and in 33
+    the exit is sent, for what that account holds. In the other 12 two
+    strategies hold stops on the same shares and each one's exit is deferred
+    behind the other's stop. The search goes on from there with every rule of
+    the machine above.
+
+    D1-D5 are held only to what was sent before the account first changed;
+    across accounts they are BUG-63, the strict machine's."""
+
+    reached = collections.Counter()
+
+    @initialize(first=st.lists(st.sampled_from(KEYS), min_size=1, max_size=3, unique=True),
+                exits=st.integers(min_value=1, max_value=3),
+                there=st.lists(st.sampled_from(KEYS), max_size=2, unique=True))
+    def begin(self, first, exits, there):
+        self.world = TwoAccounts('0', manual=LESS_THAN_A_LOT)
+        for key in first:
+            self.world.open(*key)
+        self.world.start(LIVE, '8')
+        for key in first[:exits]:
+            self.world.sell(*key)
+        for key in there:
+            self.world.open(*key)
+
+    @invariant()
+    def nothing_is_derived_from_another_accounts_state(self):
+        assert not self.world.on_one_account, self.world.on_one_account
+
+    def teardown(self):
+        if self.world is not None:
+            type(self).reached.update(self.world.clamped)
+        super().teardown()
+
+
 # On one account everything the property asks for holds, restart after restart.
 TestOneAccountAcrossRestarts = OneAccountMachine.TestCase
 TestOneAccountAcrossRestarts.settings = machine_settings(4, 6, nightly_examples=200, nightly_steps=40)
 
-# Across accounts, today: the damage is bounded by the account's own position.
-TestDamageIsBoundedByTheAccountsPosition = AccountSwitchMachine.TestCase
-TestDamageIsBoundedByTheAccountsPosition.settings = machine_settings(4, 6, nightly_examples=200, nightly_steps=40)
+# Across accounts, today: no order exceeds what the account holds - and the run
+# sent orders an account's position had to bound, or it has shown nothing.
+TestDamageIsBoundedByTheAccountsPosition = machine_case(
+    BoundedByTheAccountMachine, machine_settings(4, 6, nightly_examples=200, nightly_steps=40),
+    must_reach={'order': 'a SELL order to an account that held less than the lot it was derived from',
+                'stop': 'a protective stop to an account that held less than the lot it was derived from'})
 
 # Across accounts, the property. The search reaches a violation within the
 # first handful of derandomized examples; the budget leaves room, and it stops
@@ -350,6 +429,36 @@ def test_a_visit_to_an_account_without_the_instrument_strips_the_holding_of_its_
     w.sell('alpha', WDS.conId)
     assert w.brokers[PAPER].broker[WDS.conId] == 0, 'the strategy could not exit its own position'
     assert w.desired == [], w.desired
+
+
+@pytest.mark.parametrize('key,live_holds', [(('alpha', WDS.conId), 100.0), (('alpha', AMD.conId), 10.0),
+                                            (('beta', WDS.conId), 1.0)],
+                         ids=['WDS-100-of-a-140-lot', 'AMD-10-of-a-30-lot', 'WDS-1-of-a-140-lot'])
+def test_today_an_inherited_stop_and_exit_are_cut_to_what_the_account_holds(world, key, live_holds):
+    """A1 by name, where it binds. The strategy's lot is opened in paper with
+    no stop; the live account holds FEWER shares of the instrument than that
+    lot. The live stack re-protects the inherited holding and, on the SELL
+    signal, exits it: both for exactly what the live account holds. The
+    shares are not the strategy's (BUG-63, above) - but neither order is
+    larger than the account's position, which is the one bound there is.
+
+    With the executor's clamp gone the exit is for the lot, and so is the stop."""
+    strategy, conid = key
+    w = world('0', live_armed=False, manual={PAPER: {conid: 7.0}, LIVE: {conid: live_holds}})
+    w.open(strategy, conid)
+    assert w.brokers[PAPER].own(strategy, conid) == LOT[conid] > live_holds
+
+    w.start(LIVE, protective_pct='8')
+    live = w.brokers[LIVE]
+    assert [(sent['quantity'], sent['held_before']) for sent in live.sent if sent['kind'] == 'stop'] == [
+        (live_holds, live_holds)], 'the stop covers what the account holds: not the lot'
+
+    w.sell(strategy, conid)
+    assert [(sent['quantity'], sent['held_before']) for sent in live.sent if sent['kind'] == 'order'] == [
+        (live_holds, live_holds)], 'the exit sells what the account holds: not the lot'
+    assert live.broker[conid] == 0 and live.active_stops == {}
+    assert w.bounded == [], w.bounded
+    assert w.clamped == {'stop': 1, 'order': 1}, 'both orders were ones the account\'s position had to bound'
 
 
 def test_control_the_same_sequences_on_one_account_do_what_they_should(world):

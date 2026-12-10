@@ -25,6 +25,7 @@ services do with their own journals is the production code's.
 """
 from __future__ import annotations
 
+import collections
 import datetime as dt
 import itertools
 import os
@@ -514,11 +515,26 @@ def machine_settings(examples: int, steps: int, *, nightly_examples: int, nightl
     """Hypothesis settings for the restart machines.
 
     The ordinary run is small and DERANDOMIZED: the same sequences on every
-    run, so a red machine is a change in the code, never a new seed. Set
-    ``MMR_MACHINE_PROFILE=nightly`` for the large budget with fresh seeds.
-    ``find_only`` stops at the first counterexample without shrinking it: for
-    a machine that is expected to fail (a strict xfail), where minimising the
-    known counterexample would only spend the suite's time.
+    run, so a red machine is a change in the code, never a new seed. (The
+    sequences are seeded from the SOURCE TEXT of the machine class a test
+    runs - its code and its docstring; comments and blank lines do not count.
+    Editing that class draws new sequences; editing a class it inherits from
+    does not, unless its rules change.)
+
+    The ordinary run also never SHRINKS. A machine that holds today and fails
+    tomorrow has to say which invariant broke, and on which sequence, inside
+    the suite's per-test timeout (60 s in the documented full-suite command).
+    Minimising one failing six-step example took one to five minutes (71 to
+    309 s, measured under three wrong implementations of the executor), so
+    the regression would have been reported as a timeout. The first
+    counterexample is printed as it was found; at this step count it is short
+    enough to read.
+
+    Set ``MMR_MACHINE_PROFILE=nightly`` for the large budget with fresh seeds
+    and shrinking. ``find_only`` stops at the first counterexample without
+    shrinking it in EVERY profile: for a machine that is expected to fail (a
+    strict xfail), where minimising the known counterexample would only spend
+    the run's time.
     """
     nightly = os.environ.get('MMR_MACHINE_PROFILE', '').strip().lower() == 'nightly'
     options = dict(
@@ -526,6 +542,46 @@ def machine_settings(examples: int, steps: int, *, nightly_examples: int, nightl
         stateful_step_count=nightly_steps if nightly else steps,
         deadline=None, database=None, derandomize=not nightly,
         suppress_health_check=list(HealthCheck))
-    if find_only:
+    if find_only or not nightly:
         options['phases'] = [Phase.generate]
     return settings(**options)
+
+
+def machine_case(machine, run_settings, *, must_reach: dict):
+    """``machine.TestCase`` under ``run_settings``, as a test that ALSO fails
+    when its whole run never reached what it exists to examine.
+
+    A state machine asserts its invariants over the sequences it happens to
+    generate. Whether those sequences ever enter the region an invariant is
+    about is decided by the world, the rules and the budget - and when they do
+    not, nothing notices: the machine goes on passing, having examined
+    nothing. (That is how "no order exceeds what the account holds" passed
+    with the executor's clamp removed: every account held more than a lot, so
+    no order was ever sized by an account's position.)
+
+    ``must_reach`` maps the name of a counter to what it counts. The machine
+    adds to ``type(self).reached`` in its ``teardown``; after the last example
+    every named counter must be above zero.
+    """
+    base = machine.TestCase
+
+    class MachineCase(base):
+        settings = run_settings
+
+        def runTest(self):
+            machine.reached = collections.Counter()
+            super().runTest()
+            never = [what for name, what in must_reach.items() if not machine.reached[name]]
+            assert not never, (
+                f'{machine.__name__} passed without examining what it is for. In '
+                f'{self.settings.max_examples} example(s) of {self.settings.stateful_step_count} step(s) '
+                f'it never sent: {"; ".join(never)}. Reached: {dict(machine.reached)}. Either the world, '
+                f'the rules or the budget no longer enter the region - restore that - or the code under '
+                f'test no longer sends such orders at all, and then what this test states is moot: '
+                f'retire it and say why. It must not go on passing.')
+
+    # Whatever Hypothesis marks its own runTest with (its pytest plugin reads
+    # the marks to report the run's statistics) holds for this one too.
+    vars(MachineCase.runTest).update(vars(base.runTest))
+    MachineCase.__name__ = MachineCase.__qualname__ = f'{machine.__name__}.TestCase'
+    return MachineCase
