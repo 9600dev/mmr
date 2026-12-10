@@ -17,14 +17,24 @@ WHAT IS HERE
       values. ``RiskGate.evaluate`` gathers the inputs (the account figures its
       caller hands it, the event-store counts it reads itself) and calls this.
 
-    This module imports nothing that does I/O, so the functions here can
-    carry ``deal`` contracts and be CrossHair targets. Everything that reads
-    the world stays in risk_gate.py.
+    This module imports nothing that does I/O, so the functions here are
+    ``deal``-contracted, CrossHair targets (scripts/crosshair_check.py) and in
+    the mutation scope. Everything that reads the world stays in risk_gate.py.
+
+WHAT THE CONTRACTS SAY
+    ``coerce_limit``: a limit that got through is finite, not negative, at
+    most 1 when it is a fraction of the account, and has its field's type.
+    ``gate_decision``: an approval implies every limit the order was subject
+    to held, on inputs that were read and are finite (``approval_is_justified``
+    states it as facts); the verdict agrees with its own tri-state record; a
+    refusal says why.
 """
 
 import math
 from dataclasses import dataclass, field, fields
 from typing import Dict, Optional, Tuple, Union
+
+import deal
 
 
 @dataclass
@@ -51,7 +61,28 @@ class GateLimits:
     max_daily_open_notional_per_strategy: float = 0.0  # one runaway strategy
 
 
-def coerce_limit(key: str, value) -> Union[int, float]:
+# The contracts state what a limit that got through looks like. They are what
+# lets ``gate_decision`` compare against a limit without re-checking it: every
+# limit that reaches the gate from YAML or from the set_risk_limits RPC came
+# through here.
+#
+# No @deal.has() / @deal.pure on anything in this module, deliberately: at
+# runtime those swap sys.stdout, sys.stderr and socket.socket process-wide for
+# the duration of the call, and these functions run in a multi-threaded service.
+@deal.raises(ValueError, TypeError, OverflowError)
+@deal.ensure(
+    lambda _: type(_.result) is type(getattr(GateLimits, _.key)),
+    message='a coerced limit must have the type of its field')
+@deal.ensure(
+    lambda _: math.isfinite(_.result) and _.result >= 0,
+    message='a limit must be finite and not negative: a NaN limit switches its check off')
+@deal.ensure(
+    lambda _: _.key not in _FRACTION_LIMITS or _.result <= 1,
+    message='a limit that is a fraction of the account must not exceed 1')
+@deal.ensure(
+    lambda _: _.result == float(_.value),
+    message='coercion may change the type of a limit, never its value')
+def coerce_limit(key: str, value: Union[int, float, str]) -> Union[int, float]:
     """``value`` as the type of ``RiskLimits.<key>``, refusing nonsense.
 
     Raises ``ValueError`` for an unknown key, a non-finite value, a negative
@@ -161,6 +192,82 @@ def turnover_caps(limits: GateLimits) -> Tuple[float, float]:
             float(limits.max_daily_open_notional_per_strategy or 0.0))
 
 
+def approval_is_justified(limits: GateLimits, inputs: GateInputs) -> bool:
+    """Whether an open with these inputs breaches nothing: every limit it is
+    subject to holds, on inputs that were read and are finite.
+
+    This is the postcondition of ``gate_decision``, written as a list of facts
+    about the inputs instead of a sequence of refusals with reasons and
+    records, so that the two can disagree and a contract can catch it.
+
+    Each limit is stated as the NEGATION of its breach (``not (count >= cap)``
+    and not ``count < cap``). For numbers the two say the same thing. They
+    differ for NaN, where every comparison is False: a NaN *limit* breaches
+    nothing today, which is why ``coerce_limit`` refuses to produce one, and
+    this predicate says what the decision does for the limits it is given
+    rather than what one would wish for limits it should never see.
+    """
+    # Open orders below the cap.
+    if inputs.open_order_count >= limits.max_open_orders:
+        return False
+    # Daily loss within the limit, on a daily PnL that was read.
+    if not inputs.daily_pnl_evaluable or not math.isfinite(inputs.daily_pnl):
+        return False
+    if inputs.daily_pnl < -limits.max_daily_loss:
+        return False
+    forex = is_forex(inputs.sec_type)
+    if not forex:
+        # Concentration within the cap, on a NetLiquidation and an order value
+        # that were read. An order worth nothing concentrates nothing.
+        if not inputs.portfolio_value_evaluable or not math.isfinite(inputs.portfolio_value):
+            return False
+        if not inputs.position_value_evaluable or not math.isfinite(inputs.position_value):
+            return False
+        if inputs.position_value > 0:
+            if inputs.portfolio_value <= 0:
+                return False
+            exposure = (inputs.position_value if inputs.aggregate_position_value is None
+                        else inputs.aggregate_position_value)
+            if not math.isfinite(exposure) or exposure < 0:
+                return False
+            if exposure / inputs.portfolio_value > limits.max_position_size_pct:
+                return False
+    # Order rate below the limit, on a count that was read.
+    if inputs.recent_order_count is None:
+        return False
+    if inputs.recent_order_count >= limits.max_signals_per_hour:
+        return False
+    account_cap, strategy_cap = turnover_caps(limits)
+    if (account_cap > 0 or strategy_cap > 0) and not forex:
+        # The day's opening notional within each cap that is on, counting this
+        # order, on a history that was read and holds nothing unvalued.
+        turnover = inputs.turnover
+        if turnover is None or turnover.unvaluable:
+            return False
+        this_order = inputs.position_value if inputs.position_value > 0 else 0.0
+        if strategy_cap > 0 and turnover.spent_by_source + this_order > strategy_cap:
+            return False
+        if account_cap > 0 and turnover.spent + this_order > account_cap:
+            return False
+    return True
+
+
+def record_refuses(checks: Dict[str, str]) -> bool:
+    """A tri-state record refuses when a check failed or could not be read."""
+    return any(str(value) == 'fail' or str(value).startswith('unevaluable:')
+               for value in checks.values())
+
+
+@deal.ensure(
+    lambda _: not _.result.approved or approval_is_justified(_.limits, _.inputs),
+    message='the gate approved an open that breaches a limit or rests on an input that was not read')
+@deal.ensure(
+    lambda _: _.result.approved is (bool(_.result.checks) and not record_refuses(_.result.checks)),
+    message='a verdict and its record must agree: approved exactly when the record is '
+            'non-empty and holds no failed or unevaluable check')
+@deal.ensure(
+    lambda _: _.result.approved or bool(_.result.reason),
+    message='a refusal must say why')
 def gate_decision(limits: GateLimits, inputs: GateInputs) -> RiskGateResult:
     """The risk gate's decision for one exposure-increasing order, as a pure
     function of the limits and the inputs: no event store, no clock, no log.
