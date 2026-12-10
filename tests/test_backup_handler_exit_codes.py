@@ -33,6 +33,7 @@ import ast
 import datetime as dt
 import json
 import logging
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -389,11 +390,35 @@ def test_a_database_that_appears_or_disappears_during_the_run_makes_the_snapshot
     assert not _restorable(Path(summary['manifest']).parent, tmp_path / 'volume')
 
 
-def test_the_manifest_says_what_was_copied_when_and_that_reconciliation_is_required(tmp_path):
+def _ticking_clock(monkeypatch) -> list:
+    """The module's clock, injected: each reading is one second after the one
+    before. A reading taken without a time zone is another hour - what a local
+    clock would say - so a stamp taken from it shows. Returns the UTC readings
+    as they are taken."""
+    real = db_backup.dt
+    start = real.datetime(2026, 12, 9, 3, 17, 5, 250000, tzinfo=real.timezone.utc)
+    readings: list = []
+
+    class Clock:
+        timezone = real.timezone
+
+        class datetime:
+            @staticmethod
+            def now(tz=None):
+                instant = start + real.timedelta(seconds=len(readings))
+                readings.append(instant)
+                return instant if tz is not None else instant.replace(tzinfo=None, hour=14)
+
+    monkeypatch.setattr(db_backup, 'dt', Clock)
+    return readings
+
+
+def test_the_manifest_says_what_was_copied_when_and_that_reconciliation_is_required(tmp_path, monkeypatch):
     data, backups = tmp_path / 'data', tmp_path / 'backups'
     data.mkdir()
     _database(data / 'mmr.duckdb')
     _journal(data / 'mmr.duckdb.execution.sqlite3')
+    readings = _ticking_clock(monkeypatch)
 
     summary = _nightly(data, backups, 1)
 
@@ -401,13 +426,21 @@ def test_the_manifest_says_what_was_copied_when_and_that_reconciliation_is_requi
     assert manifest['version'] == 1 and manifest['snapshot_id'] == '2026-12-01T03-17-00_clean'
     assert manifest['complete'] is True and manifest['inventory_stable'] is True and manifest['manual'] is False
     assert manifest['broker_reconciliation_required'] is True and manifest['consistency'] == 'per_database'
-    assert manifest['started_at'] <= manifest['completed_at']
     assert [(item['db'], item['engine'], item['ok']) for item in manifest['databases']] == [
         ('mmr.duckdb', 'duckdb', True), ('mmr.duckdb.execution.sqlite3', 'sqlite', True)]
+    stamps = [manifest['started_at']]
     for item in manifest['databases']:
         copy = Path(summary['dir']) / item['db']
         assert item['bytes'] == copy.stat().st_size and item['sha256'] == db_backup._sha256(copy)
-        assert item['started_at'] <= item['completed_at']
+        stamps += [item['started_at'], item['completed_at']]
+    stamps.append(manifest['completed_at'])
+    # The interval the operator reconciles against the broker's records. The
+    # stamps are readings of the injected clock, in UTC, so their order is the
+    # order they were taken in: the manifest's first, each copy's own interval
+    # after the one before, the manifest's end after the last copy.
+    assert manifest['started_at'] == readings[0].isoformat() == '2026-12-09T03:17:05.250000+00:00'
+    assert set(stamps) <= {instant.isoformat() for instant in readings}
+    assert all(earlier < later for earlier, later in zip(stamps, stamps[1:])), stamps
     assert summary['databases'] == manifest['databases'] and summary['ok'] and summary['kept'] == 7
 
 
@@ -687,6 +720,45 @@ def test_when_latest_cannot_be_moved_nothing_is_pruned_and_the_log_says_why(tmp_
     assert warning == 'db-backup: latest symlink update failed: read-only directory entry'
 
 
+def test_an_older_recovery_point_is_deleted_only_after_the_new_latest_is_on_disk(tmp_path, monkeypatch):
+    """`latest` is renamed into place and the older snapshots are deleted
+    straight after. With no sync between the two, a power cut can keep the
+    deletions and lose the rename: `latest` then names a directory that is
+    gone, and that is what a lost volume is seeded from."""
+    data, backups = tmp_path / 'data', tmp_path / 'backups'
+    data.mkdir()
+    _database(data / 'mmr.duckdb')
+    first = _nightly(data, backups, 1, keep=1)
+    directory = os.stat(backups)
+    events = []
+    real_fsync, real_replace, real_rmtree = os.fsync, os.replace, shutil.rmtree
+
+    def fsync(descriptor):
+        synced = os.fstat(descriptor)
+        if (synced.st_dev, synced.st_ino) == (directory.st_dev, directory.st_ino):
+            events.append('the backups directory synced')
+        return real_fsync(descriptor)
+
+    def replace(source, destination, *args, **kwargs):
+        if Path(destination).name == 'latest':
+            events.append('latest moved')
+        return real_replace(source, destination, *args, **kwargs)
+
+    def rmtree(path, *args, **kwargs):
+        if Path(path).parent == backups:
+            events.append(f'{Path(path).name} deleted')
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(db_backup.os, 'fsync', fsync)
+    monkeypatch.setattr(db_backup.os, 'replace', replace)
+    monkeypatch.setattr(db_backup.shutil, 'rmtree', rmtree)
+
+    second = _nightly(data, backups, 2, keep=1)
+
+    assert second['pruned'] == [Path(first['dir']).name] and (backups / 'latest').resolve() == Path(second['dir'])
+    assert events == ['latest moved', 'the backups directory synced', f'{Path(first["dir"]).name} deleted'], events
+
+
 def test_keep_zero_prunes_nothing(tmp_path):
     data, backups = tmp_path / 'data', tmp_path / 'backups'
     data.mkdir()
@@ -705,6 +777,7 @@ def test_an_automatic_snapshot_is_named_by_the_utc_instant_it_was_taken_at(tmp_p
     monkeypatch.setenv('HOME', str(tmp_path))
     (tmp_path / 'data').mkdir()
     _database(tmp_path / 'data' / 'mmr.duckdb')
+    readings = _ticking_clock(monkeypatch)
 
     summary = run_backup('~/data', '~/backups')
 
@@ -714,10 +787,12 @@ def test_an_automatic_snapshot_is_named_by_the_utc_instant_it_was_taken_at(tmp_p
     manifest = json.loads(Path(summary['manifest']).read_text())
     started, completed = (dt.datetime.fromisoformat(manifest[key]) for key in ('started_at', 'completed_at'))
     assert started.utcoffset() == completed.utcoffset() == dt.timedelta(0)
-    assert started <= stamp <= completed
+    # Readings of the injected clock, so their order is the order they were taken in.
+    assert stamp in readings, 'the name is not a reading of the UTC clock'
+    assert started < stamp < completed
     for item in manifest['databases']:
-        assert started <= dt.datetime.fromisoformat(item['started_at']) <= dt.datetime.fromisoformat(
-            item['completed_at']) <= completed
+        assert stamp < dt.datetime.fromisoformat(item['started_at']) < dt.datetime.fromisoformat(
+            item['completed_at']) < completed
 
 
 def test_a_run_that_copied_nothing_names_no_directory(tmp_path):

@@ -19,6 +19,13 @@ show: each backticked `mmr ...` is given to the CLI's own parser
 (`build_parser()`), with placeholders (`<id>`, `...`, NAME, an f-string field)
 filled in. The two known offenders are pinned as strict expected failures
 through the real paths that produce them.
+
+A command can exist and still not be followable as written: four commands
+act only with `--attest`. The same scan found one instruction that leaves it
+out - the DEFERRED reason of an exit says to release an unconfirmed send with
+`mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."`,
+which the handler turns away. It has no BUG id yet; it is pinned as a strict
+expected failure, and the corrected BUG-107 text is held to the same rule.
 """
 import ast
 import contextlib
@@ -161,13 +168,16 @@ SHOWN = _shown_commands()
 
 
 def test_the_scan_sees_the_instructions_it_is_about():
+    """Sightings that must stay, none of them a defect: the scan is checked
+    against instructions that are right, so that correcting a wrong one does
+    not fail it."""
     modules = {module for module, _ in SHOWN}
     assert len(SHOWN) >= 60 and len(modules) >= 8, (len(SHOWN), sorted(modules))
     for module, command in [
         ('trader/trading/executioner.py', 'mmr reservations'),
         ('trader/strategy/auto_executor.py', 'mmr strategies resolve-intent %s --reason "..." --attest'),
-        ('trader/trading/trading_runtime.py', 'mmr restore-marker ack --reason "..."'),
-        ('trader/messaging/trader_service_api.py', 'mmr execution-snapshot'),
+        ('trader/trading/trading_runtime.py', 'mmr strategies intents --strategy {X}'),
+        ('trader/messaging/trader_service_api.py', 'mmr reservations'),
         ('trader/sdk.py', 'mmr reconcile'),
     ]:
         assert (module, command) in SHOWN, f'{module} no longer shows `{command}`: update this list'
@@ -181,15 +191,79 @@ def test_every_command_a_message_names_exists_in_the_cli():
         f'  {module}: `{command}` -> {said}' for module, command, said in wrong)
 
 
-def test_the_two_known_wrong_commands_are_shown_by_exactly_the_two_documented_messages():
-    """So that a THIRD message naming them, or a new wrong command, is not
-    absorbed by the exception above."""
-    offenders = sorted((module, command) for module, command in SHOWN if command in KNOWN_BUG_107)
-    assert offenders == [
+def test_the_known_wrong_commands_are_shown_by_no_message_but_the_documented_ones():
+    """So that a THIRD message naming them is not absorbed by the exception
+    above. A subset, not an equality: when BUG-107 is corrected the list is
+    empty and this still holds - only the strict expected failures below
+    change."""
+    offenders = {(module, command) for module, command in SHOWN if command in KNOWN_BUG_107}
+    assert offenders <= {
         ('trader/messaging/trader_service_api.py', 'mmr execution-snapshot'),
         ('trader/trading/trading_runtime.py', 'mmr execution-snapshot'),
         ('trader/trading/trading_runtime.py', 'mmr restore-marker ack --reason "..."'),
-    ]
+    }, sorted(offenders)
+
+
+# ── a command that exists, named without what its handler demands ────────────
+#
+# Four commands change state only with `--attest` (the operator states that
+# IB was checked); without it the handler says so and does nothing. An
+# instruction that names one of them without the flag parses - and cannot be
+# followed as written either.
+
+ATTESTED = {      # the command without its attestation -> the SDK call its handler makes when it acts
+    'reservations settle close-1 7 1901 --reason "no order 1901 at IB"': 'settle_order_reservation',
+    'restore-ack --reason "positions and orders reconciled against IB"': 'acknowledge_restore_marker',
+    'strategies resolve-intent auto-5f3a --reason "no order at IB"': 'resolve_execution_intent',
+    'strategies adopt orb_amd 4391': 'adopt_legacy_holding',
+}
+UNATTESTED_SETTLE = ('new finding of WP-25, no BUG id yet (the class of BUG-107): the DEFERRED reason of an exit names '
+                     '`mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."` without --attest, '
+                     'which the handler turns away')
+KNOWN_UNATTESTED = {('trader/trading/executioner.py',
+                     'mmr reservations settle <intent_id> <client_id> <order_id> --reason "..."')}
+
+
+def lacks_its_attestation(command: str) -> bool:
+    """The CLI has the command, its handler asks for `--attest`, and the text
+    does not carry it. (A `--status` query asks for none.)"""
+    argv = ['1' if _PLACEHOLDER.match(word) else word for word in shlex.split(command)[1:]]
+    try:
+        with contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+            parsed = _PARSER.parse_args(argv)
+    except SystemExit:
+        return False
+    return getattr(parsed, 'attest', None) is False and not getattr(parsed, 'status', False)
+
+
+@pytest.mark.parametrize('command', sorted(ATTESTED))
+def test_a_command_that_needs_an_attestation_does_nothing_without_it(command, capsys):
+    """Through the real handlers: this is what the rule below rests on."""
+    for attested in (False, True):
+        sdk = MagicMock()
+        argv = shlex.split(command) + (['--attest'] if attested else [])
+
+        cli._dispatch(sdk, _PARSER.parse_args(argv))
+
+        assert getattr(sdk, ATTESTED[command]).called is attested, (
+            f'`{" ".join(argv)}`: the handler {"did not act" if attested else "acted without its attestation"}')
+        assert lacks_its_attestation('mmr ' + command + (' --attest' if attested else '')) is not attested
+        said = capsys.readouterr().out
+        assert ('--attest' in said) is not attested, said
+    assert lacks_its_attestation('mmr restore-ack --status') is False
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=UNATTESTED_SETTLE)
+def test_every_command_a_message_names_carries_the_attestation_its_handler_demands():
+    wrong = sorted({(module, command) for module, command in SHOWN if lacks_its_attestation(command)})
+    assert wrong == [], 'a message names a command its handler turns away for want of --attest:\n' + '\n'.join(
+        f'  {module}: `{command}`' for module, command in wrong)
+
+
+def test_the_one_instruction_known_to_lack_its_attestation_is_the_only_one():
+    """So that a second one is not absorbed by the expected failure above."""
+    wrong = {(module, command) for module, command in SHOWN if lacks_its_attestation(command)}
+    assert wrong <= KNOWN_UNATTESTED, sorted(wrong - KNOWN_UNATTESTED)
 
 
 # ── BUG-107, through the paths that say it ───────────────────────────────────
@@ -211,6 +285,8 @@ async def test_an_open_refused_behind_a_restore_marker_names_commands_that_exist
     named = commands_in(blocked.error) + commands_in(reason)
     assert named, 'the refusal no longer names a command at all'
     assert [(command, complaint(command)) for command in named if complaint(command)] == []
+    assert [command for command in named if lacks_its_attestation(command)] == [], (
+        'the acknowledgment the refusal names is one the handler turns away: it needs --attest')
 
 
 @pytest.mark.asyncio
@@ -229,6 +305,7 @@ async def test_a_placement_that_outlived_its_deadline_names_commands_that_exist(
     named = commands_in(result.error)
     assert 'mmr reservations' in named
     assert [(command, complaint(command)) for command in named if complaint(command)] == []
+    assert [command for command in named if lacks_its_attestation(command)] == []
 
 
 def test_the_acknowledgment_the_marker_refusal_means_needs_its_attestation():

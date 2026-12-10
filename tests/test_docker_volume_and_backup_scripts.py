@@ -533,6 +533,30 @@ def test_up_on_a_populated_volume_leaves_it_alone(host):
     assert host.files(host.volume) == before and _restores(host) == []
 
 
+@pytest.mark.parametrize('action', ['seed_db_if_empty', 'up'])
+def test_a_seed_that_fails_is_not_reported_as_done_and_no_service_is_started_after_it(host, action):
+    """The snapshot `latest` names no longer verifies - one database was
+    damaged after it was taken - so the restore refuses it. A stack started
+    after that runs on a volume with no database and no marker: empty
+    journals, the book read as flat, nothing to say that reconciliation is
+    owed."""
+    _recovery_point(host)
+    with ((host.backups / 'latest').resolve() / 'mmr.duckdb').open('r+b') as damaged:
+        damaged.seek(100)
+        damaged.write(b'\xff\xfe\xfd')
+
+    status, output = host.run(action)
+
+    assert status != 0, output
+    assert 'backup checksum mismatch: mmr.duckdb' in output
+    assert 'Seed complete' not in output and 'Containers started' not in output
+    assert len(_restores(host)) == 1
+    assert not [call for call in host.calls() if call[:1] == ['compose'] and call[-2:] == ['up', '-d']], (
+        'the services were started on a volume the seed could not fill')
+    assert [path.name for path in host.volume.iterdir() if not path.name.startswith('.')] == [], (
+        'a failed seed left something in the volume')
+
+
 # ── the job that takes the nightly snapshot ──────────────────────────────────
 
 @pytest.mark.parametrize('template', ['pycron.yaml', 'no_docker_pycron.yaml'])
