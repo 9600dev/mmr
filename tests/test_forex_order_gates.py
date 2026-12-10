@@ -1,0 +1,272 @@
+"""A currency-pair order at the real gates: the figures of the assessment's probes.
+
+No test placed an order on a CASH contract before this wave. The universal
+statements are in ``tests/invariants/test_gates_by_security_type.py``; this
+file is the examples behind them, each with its numbers and with the REASON a
+refusal gives:
+
+  * what bounds a forex open under the shipped defaults (today: nothing in
+    MMR - pinned by name, and stated the other way as a decision-needed
+    xfail in the invariants file);
+  * which gates a flat pair does meet, and what each one says;
+  * that the approver tier values a pair through its QUOTE currency;
+  * that "held" for a pair is IB's position in that pair - both directions of
+    which need an owner decision (decision 18) and are written here as strict
+    xfails of the alternative reading;
+  * the amount-sized twin of the proposal gate at a rate that is not 1.
+
+The pair is EUR.GBP on a USD account (GBP = 1.25 USD), quoted 0.8599 / 0.8601
+with no last trade.
+"""
+from types import SimpleNamespace
+
+import pytest
+from ib_async import Forex
+
+from non_stock_harness import (
+    FX_TO_BASE, GATE_STATES, floor_value, pair, placed_orders, run, send, started_trader, stock,
+)
+from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
+from trader.messaging.trader_service_api import TraderServiceApi
+
+PATHS = ('direct', 'expressive')
+BID, ASK = 0.8599, 0.8601
+
+
+# --------------------------------------------------------------------------
+# What bounds the size today
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('path', PATHS)
+def test_today_a_pair_open_500_times_the_account_is_placed_and_no_margin_preview_is_asked_for(path):
+    """Pin of today's behaviour (owner decision 18). SELL 5,000,000 EUR on a
+    10,000 account under the default limits: placed, with no whatIf."""
+    contract = pair()
+    trader = started_trader(contract, held=0, portfolio_value=10_000)
+    result = run(send(trader, path, contract, 'SELL', 5_000_000))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [('SELL', 5_000_000.0, 'MKT')]
+    assert trader.check_order_margin.await_count == 0
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_the_same_notional_in_a_stock_is_refused_for_size(path):
+    shares = 537_500                                         # x 10.00 = the pair order's 5,375,000 USD
+    trader = started_trader(stock(), held=0, portfolio_value=10_000)
+    trader.check_order_margin.return_value = {'initMarginAfter': 100.0, 'equityWithLoanAfter': 10_000.0}
+    result = run(send(trader, path, stock(), 'SELL', shares))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert 'concentration' in str(result.error)
+
+
+def test_today_a_pair_open_spends_the_turnover_budget_it_is_itself_exempt_from():
+    """Pin of today's behaviour, reported as a finding. With a daily turnover
+    cap of 12,000 a 21,502.50 pair open is placed (CASH is exempt from the cap)
+    - and its notional is then counted against the account's budget, so a 100
+    USD stock open that follows is refused for turnover."""
+    contract = pair()
+    trader = started_trader(contract, held=0, portfolio_value=1_000_000)
+    trader.risk_gate.limits.max_daily_open_notional = 12_000.0
+    assert run(send(trader, 'direct', contract, 'BUY', 20_000)).is_success()
+
+    share = stock()
+    quote = SimpleNamespace(contract=share, bid=9.98, ask=10.02, last=10.0, close=10.0)
+    trader.contracts[share.conId] = share
+    trader.client.ib.tickers = lambda: [quote]
+    trader.client.get_snapshot.return_value = quote
+    after = run(send(trader, 'direct', share, 'BUY', 10))
+    assert not after.is_success()
+    assert 'daily account turnover cap: $21,502 opened today + $100 this order > $12,000' in str(after.error)
+    assert placed_orders(trader) == [('BUY', 20_000.0, 'MKT')]
+
+
+# --------------------------------------------------------------------------
+# The gates a flat pair does meet, and what each says
+# --------------------------------------------------------------------------
+
+SAYS = {
+    'no risk gate object': 'risk gate unavailable',
+    'trading filter denies the type': 'sec_type CASH is denied',
+    'daily PnL unreadable': 'daily PnL could not be read',
+    'daily loss limit hit': 'daily loss limit exceeded',
+    'open-order limit hit': 'max open orders exceeded',
+    'approver tier above the threshold, no key': 'exceeds the approver threshold',
+}
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+@pytest.mark.parametrize('state', sorted(SAYS))
+def test_an_open_on_a_flat_pair_is_refused_and_the_refusal_names_the_gate(state, action, path):
+    contract = pair()
+    trader = started_trader(contract, held=0)
+    GATE_STATES[state](trader, contract, floor_value(contract, 20_000))
+    result = run(send(trader, path, contract, action, 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert SAYS[state] in str(result.error)
+
+
+@pytest.mark.parametrize('path, says', [('direct', 'require_proposal_approval is true'),
+                                        ('expressive', 'an approved proposal ID is required')])
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+def test_with_approval_required_an_open_on_a_flat_pair_needs_a_proposal(path, says, action):
+    contract = pair()
+    trader = started_trader(contract, held=0)
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, action, 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert says in str(result.error)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', [(20_000, 'SELL'), (-20_000, 'BUY')])
+def test_a_reduction_of_a_pair_position_is_placed_with_no_gate_object_and_approval_required(path, held, action):
+    contract = pair()
+    trader = started_trader(contract, held=held, gate_enabled=False)
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, action, 20_000))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+
+
+# --------------------------------------------------------------------------
+# The approver tier: a pair is valued through its quote currency, in USD
+# --------------------------------------------------------------------------
+
+def _tier(threshold):
+    contract = pair()
+    trader = started_trader(contract, held=0)
+    trader.approver_required_above_usd = threshold
+    trader.approver_key = 'held-by-the-approver-only'
+    return contract, trader
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('action, price', [('SELL', BID), ('BUY', ASK)])
+def test_the_tier_values_a_pair_at_units_times_price_times_the_quote_currency_s_rate(path, action, price):
+    """20,000 EUR at 0.8599 GBP = 17,198 GBP = 21,497.50 USD; a BUY is valued
+    at the ask. One dollar under that the tier refuses; one over, it does not."""
+    notional = 20_000 * price * FX_TO_BASE['GBP']
+    assert round(notional, 2) == {'SELL': 21_497.50, 'BUY': 21_502.50}[action]
+
+    contract, trader = _tier(notional - 1)
+    refused = run(send(trader, path, contract, action, 20_000))
+    assert not refused.is_success() and placed_orders(trader) == []
+    assert f'${notional:,.2f}' in str(refused.error)
+
+    contract, trader = _tier(notional + 1)
+    placed = run(send(trader, path, contract, action, 20_000))
+    assert placed.is_success(), placed.error
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_the_right_key_admits_a_pair_open_above_the_threshold_and_a_wrong_one_does_not(path):
+    contract, trader = _tier(1_000.0)
+    wrong = run(send(trader, path, contract, 'SELL', 20_000, approver_key='not-the-key'))
+    assert not wrong.is_success() and placed_orders(trader) == []
+    right = run(send(trader, path, contract, 'SELL', 20_000, approver_key='held-by-the-approver-only'))
+    assert right.is_success(), right.error
+    assert placed_orders(trader) == [('SELL', 20_000.0, 'MKT')]
+
+
+@pytest.mark.parametrize('path', PATHS)
+def test_the_tier_refuses_a_pair_whose_quote_currency_has_no_rate(path):
+    """EUR.JPY on an account with no JPY rate: the notional cannot be put in
+    USD, and an unvalued open is refused, not waved through."""
+    contract = Forex('EURJPY', conId=14321016)
+    trader = started_trader(contract, held=0, quote=(170.10, 170.14, float('nan')))
+    trader.approver_required_above_usd = 1_000.0
+    trader.approver_key = 'held-by-the-approver-only'
+    result = run(send(trader, path, contract, 'BUY', 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert 'could not be valued' in str(result.error)
+
+
+# --------------------------------------------------------------------------
+# An amount is in the ACCOUNT's currency: the proposal gate's own sizing
+# --------------------------------------------------------------------------
+
+def _amount_order(trader, action, amount):
+    return run(TraderServiceApi(trader).place_order_simple(pair(), action, amount, None, None, True, 0.0))
+
+
+@pytest.mark.parametrize('held, action, price', [(20_000, 'SELL', BID), (-20_000, 'BUY', ASK)])
+def test_with_approval_required_an_amount_is_sized_through_the_quote_currency_s_rate(held, action, price):
+    """1,000 USD is 800 GBP, and 800 GBP is 930 EUR at either side of this
+    quote. Sized without the rate it would be 1,162 - a different order."""
+    trader = started_trader(pair(), held=held, gate_enabled=False)
+    trader.require_proposal_approval = True
+    result = _amount_order(trader, action, 1_000.0)
+    assert result.is_success(), result.error
+    assert int(1_000.0 / FX_TO_BASE['GBP'] / price) == 930
+    assert placed_orders(trader) == [(action, 930.0, 'MKT')]
+
+
+def test_the_same_amount_without_the_approval_requirement_is_the_same_order():
+    trader = started_trader(pair(), held=0)
+    result = _amount_order(trader, 'BUY', 1_000.0)
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [('BUY', 930.0, 'MKT')]
+
+
+def test_with_approval_required_an_amount_on_a_flat_pair_is_an_open_and_is_refused():
+    trader = started_trader(pair(), held=0)
+    trader.require_proposal_approval = True
+    result = _amount_order(trader, 'BUY', 1_000.0)
+    assert not result.is_success() and placed_orders(trader) == []
+    assert 'require_proposal_approval is true' in str(result.error)
+
+
+@pytest.mark.parametrize('approval', [True, False])
+def test_an_amount_in_a_pair_whose_quote_currency_has_no_rate_is_refused(approval):
+    contract = Forex('EURJPY', conId=14321016)
+    trader = started_trader(contract, held=20_000, quote=(170.10, 170.14, float('nan')))
+    trader.require_proposal_approval = approval
+    result = run(TraderServiceApi(trader).place_order_simple(contract, 'SELL', 1_000.0, None, None, True, 0.0))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert 'FX rate unavailable' in str(result.error)
+
+
+# --------------------------------------------------------------------------
+# What "reduces exposure" means for a pair (owner decision 18)
+# --------------------------------------------------------------------------
+
+def _with_cash(trader, **balances):
+    """Add the per-currency cash ledger IB reports beside the account values."""
+    rows = trader.client.ib.accountValues()
+    ledger = [SimpleNamespace(tag='$LEDGER-CashBalance', currency=currency, account=trader.ib_account,
+                              value=str(amount)) for currency, amount in balances.items()]
+    trader.client.ib.accountValues = lambda: rows + ledger
+    return trader
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - "held" for a pair is IB\'s position in the pair, '
+                                       'not the currency balance: a SELL against a pair position whose currency '
+                                       'has been spent is exit-class and meets no gate')
+@pytest.mark.parametrize('path', PATHS)
+def test_a_sale_against_a_pair_position_whose_currency_was_spent_is_gated_as_an_open(path):
+    """EUR was bought as EUR.GBP and then spent on European stock: IB still
+    shows +20,000 in the pair, the account holds no EUR. Selling 20,000 EUR
+    now creates a short EUR balance - new exposure - and with no risk gate
+    object at all nothing that opens exposure may be placed."""
+    contract = pair()
+    trader = _with_cash(started_trader(contract, held=20_000, gate_enabled=False), EUR=0.0, GBP=0.0, USD=10_000.0)
+    result = run(send(trader, path, contract, 'SELL', 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - converting a balance the account really holds is '
+                                       'an open when IB shows no position in that pair, and is refused until '
+                                       'proposed')
+@pytest.mark.parametrize('path', PATHS)
+def test_converting_a_balance_the_account_holds_is_not_refused_as_an_open(path):
+    """50,000 EUR sits in the account (the proceeds of a stock sale), never
+    traded as EUR.GBP. Converting 20,000 of it to GBP reduces the account's
+    foreign exposure; it is refused for want of a proposal."""
+    contract = pair()
+    trader = _with_cash(started_trader(contract, held=0), EUR=50_000.0, GBP=0.0, USD=10_000.0)
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, 'SELL', 20_000))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [('SELL', 20_000.0, 'MKT')]
