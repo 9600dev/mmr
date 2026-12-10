@@ -17,7 +17,10 @@ temporary files and a temporary DuckDB. No broker, no socket, no child process.
 Two regressions are pinned as ``xfail(strict)`` and name their defect: BUG-14 (a
 disable whose persistence write fails is reported as done and undone by a
 restart) and BUG-15 (one malformed entry stops every later entry, including a
-disarm; an emptied file is a silent no-op).
+disarm; an emptied file is a silent no-op). BUG-15 is about an entry that RAISES
+out of the loader. An entry that fails inside it is recorded and the pass goes
+on; that the entries behind such an entry are applied is pinned here as working
+behaviour, for every way the loader can fail.
 """
 import asyncio
 import logging
@@ -503,6 +506,110 @@ class TestAConfigurationFileIsAppliedWhole:
         runtime._reconcile_sync()
         assert runtime.get_strategy('review').ctx.auto_execute is False
         _holds_no_authority(runtime, strategy, generation)
+
+    # An entry can fail in two places. One without module / class_name RAISES out
+    # of the loader and stops the pass: BUG-15, below. Every other failure
+    # happens INSIDE the loader, which records it for a bounded retry and
+    # returns - and then the only thing between that entry and BUG-15's outcome
+    # is that the pass goes on to the entries behind it.
+    FAILS_INSIDE_THE_LOADER = {**BEFORE_THE_PRE_VALIDATION_RETIRE, **AFTER_THE_PRE_VALIDATION_RETIRE}
+
+    @pytest.mark.parametrize('breakage', sorted(FAILS_INSIDE_THE_LOADER))
+    def test_a_disarm_lands_when_an_earlier_entry_fails_inside_the_loader(self, service, breakage):
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(name='broken', **self.FAILS_INSIDE_THE_LOADER[breakage]),
+                       service.entry(auto_execute=False)])
+
+        runtime._reconcile_sync()
+
+        assert runtime.get_strategy('broken') is None and 'broken' in runtime._load_failures, 'it did fail to load'
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.ctx.auto_execute is False, 'the disarm behind it was applied'
+        assert not runtime._opening_authorized('review', current.ctx.deployment_generation)
+        _holds_no_authority(runtime, strategy, generation)
+
+    AHEAD = ['one entry that cannot load', 'a sound entry and one that cannot load', 'two entries that cannot load']
+    TAKES_AUTHORITY_AWAY = {
+        'a disarm': dict(auto_execute=False),
+        'an edit': dict(params={'THRESHOLD': 6}),
+        'an edit that does not load': dict(bar_size='7 parsecs'),
+        'a paper_only flag on a live service': dict(paper_only=True),
+    }
+
+    @pytest.mark.parametrize('ahead', AHEAD)
+    @pytest.mark.parametrize('instruction', sorted(TAKES_AUTHORITY_AWAY))
+    @pytest.mark.parametrize('breakage', ['weekly bars', 'a class the module does not define'])
+    def test_whatever_takes_authority_away_lands_wherever_the_failing_entries_stand(
+            self, service, ahead, instruction, breakage):
+        """One breakage from each side of the loader's own retire; the entry that
+        takes authority away is always the LAST of the file."""
+        runtime, strategy, generation = _armed(service)
+        runtime.paper_trading = instruction != 'a paper_only flag on a live service'
+        broken = service.entry(name='broken', **self.FAILS_INSIDE_THE_LOADER[breakage])
+        entries = {
+            'one entry that cannot load': [broken],
+            'a sound entry and one that cannot load': [service.entry(name='sound'), broken],
+            'two entries that cannot load': [broken, service.entry(name='gone', module='deleted.py')],
+        }[ahead]
+        service.write(entries + [service.entry(**self.TAKES_AUTHORITY_AWAY[instruction])])
+
+        runtime._reconcile_sync()
+
+        _holds_no_authority(runtime, strategy, generation)
+        current = runtime.get_strategy('review')
+        if instruction == 'a disarm':
+            assert current is not strategy and current.ctx.auto_execute is False
+            assert not runtime._opening_authorized('review', current.ctx.deployment_generation)
+        elif instruction == 'an edit':
+            assert current is not strategy and current.THRESHOLD == 6
+            assert runtime._opening_authorized('review', current.ctx.deployment_generation), (
+                'the operator enabled it: it trades on, under the new generation only')
+        else:
+            assert current is None and strategy in runtime._retired_strategies
+        assert runtime.get_strategy('broken') is None and runtime.get_strategy('gone') is None
+        assert (runtime.get_strategy('sound') is not None) == ('sound' in ahead)
+
+    def test_the_retries_of_the_failing_entry_never_undo_what_was_applied_behind_it(self, service):
+        """The failing entry is offered to the loader again on the following
+        passes, a bounded number of times. Each of those passes reads the whole
+        file again."""
+        runtime, strategy, generation = _armed(service)
+        service.write([service.entry(name='broken', bar_size='1 week'), service.entry(auto_execute=False)])
+        for _ in range(6):                               # the first pass, every retry, and two passes beyond
+            runtime._reconcile_sync()
+            current = runtime.get_strategy('review')
+            assert current is not None and current.ctx.auto_execute is False
+            assert not runtime._opening_authorized('review', current.ctx.deployment_generation)
+            _holds_no_authority(runtime, strategy, generation)
+            assert runtime.get_strategy('broken') is None
+
+    @pytest.mark.parametrize('breakage', ['weekly bars', 'a class the module does not define'])
+    def test_an_instruction_given_later_lands_behind_an_entry_the_loader_gave_up_on(self, service, breakage):
+        """The failing entry has stood in the file through all of its retries.
+        The loader has given up on it; it has not given up on the file."""
+        runtime, strategy, generation = _armed(service)
+        broken = service.entry(name='broken', **self.FAILS_INSIDE_THE_LOADER[breakage])
+        service.write([broken, service.entry()])
+        for _ in range(6):
+            runtime._reconcile_sync()
+        assert runtime.get_strategy('review') is strategy, 'an unchanged entry is not reloaded by its neighbour\'s retries'
+        assert runtime._opening_authorized('review', generation)
+
+        service.write([broken, service.entry(auto_execute=False)])     # days later, the operator disarms 'review'
+        runtime._reconcile_sync()
+
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.ctx.auto_execute is False
+        assert not runtime._opening_authorized('review', current.ctx.deployment_generation)
+        _holds_no_authority(runtime, strategy, generation)
+
+    def test_a_deployment_behind_an_entry_that_cannot_load_is_loaded(self, service):
+        service.write([service.entry(name='broken', class_name='Missing'), service.entry(name='second'),
+                       service.entry(name='third', auto_execute=False)])
+        runtime = service.start()
+        loaded = {s.name: s for s in runtime.strategy_implementations}
+        assert sorted(loaded) == ['second', 'third']
+        assert [loaded[name].ctx.auto_execute for name in ('second', 'third')] == [True, False]
 
     @pytest.mark.xfail(strict=True, reason=(
         'BUG-15: load_strategy raises for an entry without module / class_name before its try, '
