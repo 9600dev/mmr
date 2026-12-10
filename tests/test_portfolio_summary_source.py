@@ -43,6 +43,9 @@ BHP = Stock('BHP', 'ASX', 'AUD', conId=4036812)
 
 BUG_23 = ('BUG-23: when ib.portfolio() is empty the portfolio summary answers from a cache that never '
           'removes an entry and has no account filter')
+UNKNOWN_READ_AS_FLAT = ('G16 (2026-12 gap register; latent, no BUG id): a remembered position whose size the '
+                        'broker did not state reads 0.0 (flat) to the exit classifier, NaN to the executor\'s '
+                        'snapshot')
 
 
 def _rows(summary):
@@ -216,6 +219,25 @@ class TestThePositionsReader:
         assert sorted((p.contract.symbol, p.position) for p in trader.get_positions()) == [
             ('AIG', Decimal('11')), ('BHP', Decimal('-40.5'))]
 
+    @pytest.mark.parametrize('synced', [True, False])
+    def test_with_no_account_configured_no_holding_is_believed(self, synced):
+        # TODAY'S BEHAVIOUR, and the opposite of the summary's (which lists every account when none is
+        # pinned): the reader the exit classifier asks believes no row at all - live or remembered - so no
+        # order is an exit on the strength of whichever account happens to hold the instrument. While an
+        # account IS pinned, ib_async's own per-account table makes the reader's account filter on live
+        # rows redundant; here it is the only thing between another account's long and an ungated SELL.
+        ib, gateway = real_ib()
+        trader = _trader(ib, synced=synced)
+        trader.ib_account = ''
+        gateway.position(ACCOUNT, AIG, '11')
+        gateway.position(OTHER_ACCOUNT, XOM, '5000')
+        assert len(ib.positions()) == 2 and len(trader.portfolio.get_positions()) == 2
+        assert trader.get_positions() == []
+        for contract in (AIG, XOM):
+            assert trader.order_reduces_exposure(contract, 'SELL', 5) is False
+            plan = trader.split_for_order(contract, 'SELL', 5)
+            assert (plan.reduce_qty, plan.open_qty) == (0.0, 5.0)
+
     def test_empty_on_a_synced_connection_is_flat_whatever_the_cache_remembers(self):
         old, old_gateway = real_ib()
         trader = _trader(old)
@@ -290,3 +312,17 @@ class TestThePositionsReader:
         assert [(p.contract.conId, p.position) for p in trader.get_positions()] == [(AIG.conId, None)]
         assert trader._signed_position(AIG.conId) == 0.0
         assert trader.order_reduces_exposure(AIG, 'SELL', 5) is False    # flat: a SELL is an open, and gated as one
+
+    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=UNKNOWN_READ_AS_FLAT)
+    def test_every_reader_calls_a_size_the_broker_did_not_state_unknown(self):
+        # What it should say. The same record is NaN in the executor's snapshot and refused by the emergency
+        # close; the exit classifier's reader alone has an answer for it, and the answer is "flat". No order
+        # is excused by it (the spec, tests/invariants/test_position_readers.py, holds that through the
+        # resolvers), so this is a reader that disagrees with its neighbours, not a harm - which is why it
+        # is pinned here, beside the reader, by its private name.
+        ib, gateway = real_ib()
+        trader = _trader(ib, synced=False)
+        gateway.position(ACCOUNT, AIG, None)
+        assert [(p.contract.conId, p.position) for p in trader.get_positions()] == [(AIG.conId, None)]
+        signed = trader._signed_position(AIG.conId)
+        assert signed is None or math.isnan(signed), f'unknown size read as {signed!r}'

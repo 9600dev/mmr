@@ -307,6 +307,14 @@ def reader_on(ib: Any, *, account: str = ACCOUNT, synced: bool = True):
     return trader
 
 
+def positions_synced(trader: Any) -> None:
+    """The connection ``trader`` is on has completed its positions sync: the
+    marker ``Trader.setup_subscriptions`` sets after the round trip. The one
+    place a test states it, so that a test reads "the sync completed" and not
+    the name of the attribute that records it."""
+    trader._positions_synced_ib = trader.client.ib
+
+
 def feed_cache(trader: Any, ib: Any) -> None:
     """Wire ``trader``'s cache to ``ib``'s position and portfolio events
     (``Trader.__update_positions`` / ``Trader.__update_portfolio``)."""
