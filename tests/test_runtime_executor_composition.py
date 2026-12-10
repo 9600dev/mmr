@@ -791,6 +791,37 @@ class TestThereIsOneHandOff:
         runtime._submit_auto_execution(Unreadable(), 1111, _buy(), BAR)
         assert handed[0].bar_size_seconds == 0.0
 
+    @pytest.mark.parametrize('params', [None, {}, {'SESSION_TZ': 'Australia/Sydney'}, {'SESSION_TZ': 'Asia/Hong_Kong'}],
+                             ids=['no params', 'no SESSION_TZ', 'Sydney', 'Hong Kong'])
+    def test_an_open_and_its_time_exit_are_stamped_on_one_session_clock(self, params):
+        """The bar an open is recorded under comes from the hand-off. The bar its
+        ``close_by_time`` is compared on comes from the runtime's time-exit
+        dispatch. Each has a default clock of its own for a deployment that
+        declares none (``signal_handoff.DEFAULT_SESSION_TZ``, the default of
+        ``_session_bar_ts``), and both sit on a third (``parameters``). For one
+        bar they must name one wall time, or a flatten-by-time fires hours from
+        where it was written - on 2026-07-20 a 15:45 New York exit fired at
+        15:45 UTC."""
+        offered = []
+        runtime = StrategyRuntime.__new__(StrategyRuntime)
+        runtime.auto_executor = SimpleNamespace(
+            submit_signal=offered.append,
+            open_entry_bar=lambda name, conid: BAR - pd.Timedelta(minutes=5),
+            submit_bar=lambda name, conid, bar_ts, bars_held, **details: offered.append(bar_ts))
+        strategy = Strategy()
+        strategy.install(StrategyContext(
+            name='mapped', bar_size=BarSize.Mins1, conids=[2222], universe=None, historical_days_prior=0,
+            paper_only=False, storage=None, universe_accessor=None, logger=logging, params=params))
+        frame = pd.DataFrame({'close': [100.0, 100.5]}, index=pd.DatetimeIndex([BAR - pd.Timedelta(minutes=1), BAR]))
+
+        runtime._submit_auto_execution(strategy, 2222, _buy(close_by_time=dt.time(15, 45)), BAR)
+        assert runtime._check_time_exit(strategy, 2222, frame, BAR) is True
+
+        work, exit_bar = offered
+        assert exit_bar == work.bar_ts == BAR, 'one instant'
+        assert str(exit_bar.tz) == str(work.bar_ts.tz) == (params or {}).get('SESSION_TZ', 'America/New_York')
+        assert exit_bar.time() == work.bar_ts.time(), 'and one wall time for a close_by_time to be compared with'
+
 
 # ---------------------------------------------------------------------------
 # The first subscription of a strategy is made by the service's own startup.
