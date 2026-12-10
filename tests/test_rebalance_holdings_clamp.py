@@ -47,12 +47,14 @@ def _reconcile(journal, ib):
 # clamp was handed to the contracted kernel under them and had to come out the same. A fix of BUG-18
 # that refuses such a book (reconcile_holdings raising for a NaN / +-inf size, or for an empty book
 # beside a journal) is EXPECTED to fail the NaN / +-inf / absent rows here and `_rule` below: change
-# them with the fix. They are a characterization of today, not spec. The same goes for the two "IB
-# shows more: the sleeve's 25" rows of the next table if IB at a multiple of the journal is ever made
-# a refusal (BUG-19; the owner's decision, because the spec's P4 pins "outside shares" today).
+# them with the fix. They are a characterization of today, not spec - and are NAMED "today" for that
+# reason: a red test of that name after a fix of BUG-18 is the fix showing, not a regression. The same
+# goes for the two "IB shows more: the sleeve's 25" rows of the next table if IB at a multiple of the
+# journal is ever made a refusal (BUG-19; the owner's decision, because the spec's P4 pins "outside
+# shares" today).
 
 @pytest.mark.parametrize('ib', [NAN, INF, -INF, 0.0, -0.0, -3.0, ABSENT])
-def test_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):
+def test_today_a_broker_size_that_is_not_a_positive_finite_number_is_ib_shows_none(ib):
     """NaN is what MMR.positions() holds for a position reported without a size; +inf is no size either."""
     assert _reconcile(25.0, ib) == ({}, [f'AAPL: {FLAT}'])
 
@@ -111,7 +113,7 @@ _ib_qty = st.one_of(st.floats(-20.0, 800.0, allow_nan=False, allow_infinity=Fals
 @example(journal={'AAA': 25.0, 'BBB': 7.0}, ib={})
 @given(journal=st.dictionaries(st.sampled_from(NAMES), _journal_qty, max_size=3),
        ib=st.dictionaries(st.sampled_from(NAMES), _ib_qty, max_size=3))
-def test_holdings_follow_the_rule_for_every_journal_and_every_broker_book(journal, ib):
+def test_today_holdings_follow_the_rule_for_every_journal_and_every_broker_book(journal, ib):
     holdings, warnings = reconcile_holdings(journal, ib)
     expected = {name: _rule(journal[name], ib.get(name, ABSENT)) for name in journal}
     assert holdings == {name: shares for name, shares in expected.items() if shares > 0}

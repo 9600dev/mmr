@@ -46,6 +46,28 @@ def test_the_function_carries_four_postconditions_and_is_marked_free_of_side_eff
     assert len(contracts) == 5                       # no precondition and no `raises`: no input is refused
 
 
+def test_the_no_side_effects_marker_is_enforced_while_the_function_runs():
+    """``deal.has()`` is not a comment: for the duration of a call it swaps standard output, standard
+    error and the socket class, and a write to one of them raises. The one input for which that makes
+    the decorated function differ from the undecorated one is a snapshot field whose own conversion to
+    a number writes to a stream - it raises where it used to be priced. ``MMR.snapshot`` and
+    ``snapshots_by_symbol`` hand the adapter floats and None, so nothing the rebalancer receives is
+    such a value; this pins the behaviour so that it is on record."""
+
+    class Converts:
+        def __init__(self, noisily: bool):
+            self.noisily = noisily
+
+        def __float__(self) -> float:
+            if self.noisily:
+                print('converting')
+            return 101.0
+
+    assert price_from_snapshot({'last': Converts(noisily=False), 'close': 90.0}) == 101.0
+    with pytest.raises(deal.SilentContractError):
+        price_from_snapshot({'last': Converts(noisily=True), 'close': 90.0})
+
+
 ALL_THREE = {'last': 101.0, 'bid': 99.0, 'ask': 100.0, 'close': 90.0}
 
 
