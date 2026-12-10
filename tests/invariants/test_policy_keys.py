@@ -322,3 +322,59 @@ class TestWrittenWronglyAndSilentlyNotInForce:
         constructed holding one (the risk limits already refuse all three: coerce_limit)."""
         trader = start(site, {TIER: written})
         assert trader is REFUSED, f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
+
+    # ── the last two statements again, for a fix that lands somewhere else ──────────────────────
+    # A strict xfail is also a message to whoever fixes the defect: it turns XPASS and says
+    # "remove me". The two markers above say it for a fix that makes START-UP refuse: an
+    # unknown top-level key refused by the Container, and the threshold validated in the
+    # constructor so that NO text is a threshold. Two other reasonable fixes leave them silent,
+    # so each statement is made once more in the form that fix satisfies.
+    #
+    #   * The misspelt SECTION refused where the limits are READ (RiskLimits.load raising, which
+    #     ends Trader.connect()). In the test above that refusal is raised by the test's own
+    #     call and fails it, so the marker would never expire.
+    #
+    #   * The threshold COERCED the way a risk limit is. A correction to the sentence in the
+    #     docstring above: coerce_limit refuses a negative amount and a boolean, and text that
+    #     is not a number - but numeric TEXT it accepts ('5000' is 5000.0, ' 12 ' is 12.0).
+    #     "The risk limits already refuse all three" is true of two of the three. With such a
+    #     fix `'5000'` is in force as written, and the sample '5000' keeps the marker above
+    #     failing. (That fix also reads the text '0' as a threshold of zero - tier off, as
+    #     written - which test_text_where_the_threshold_should_be_is_never_read_as_tier_off, a
+    #     pin of today's accident, does not allow: the owner's to revise with the fix,
+    #     decision 15.)
+
+    @pytest.mark.xfail(strict=True, reason='BUG-90: a misspelt risk_limits SECTION name (`risk_limit:`) loads the code '
+                                           'defaults with no log record at any level - neither start-up nor the '
+                                           'reader of the limits refuses it')
+    @given(data=st.data())
+    @_UNSHRUNK
+    def test_a_misspelt_risk_limits_section_is_refused_wherever_it_is_read_or_is_in_force(self, site, data):
+        """The section statement, with a refusal by the READER of the limits counted as the
+        refusal it is: Trader.connect() calls RiskLimits.load and startup ends there."""
+        template, path = site
+        misspelt = data.draw(one_slip_of_the_hand(SECTION, frozenset(template) | {SECTION}))
+        written = {'max_open_orders': 1, 'max_daily_loss': 50.0}        # stricter than the defaults (15 / 1000.0)
+        trader = start(site, {misspelt: written})
+        try:
+            loaded = RiskLimits.load(str(path))
+        except Exception:       # noqa: BLE001 - refused where the limits are read
+            return
+        assert trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0), \
+            f'`{misspelt}:` started on max_open_orders={loaded.max_open_orders}, max_daily_loss={loaded.max_daily_loss}'
+
+    @pytest.mark.xfail(strict=True, reason='BUG-90: approver_required_above_usd is stored with no validation: a negative '
+                                           'threshold switches the tier off, and a boolean or text that is not a number '
+                                           'is kept as written')
+    @given(written=st.one_of(
+        st.integers(min_value=-10 ** 9, max_value=-1),
+        st.floats(max_value=-0.01, min_value=-1e9, allow_nan=False, allow_infinity=False),
+        st.sampled_from(['5,000', '$5000', '5k', '5 000', 'five thousand']),
+        st.just(True)))
+    @_UNSHRUNK
+    def test_a_threshold_that_no_reading_makes_an_amount_refuses_to_start(self, site, written):
+        """Negative, a boolean, text that is not a number: whatever a fix decides about
+        numeric text, none of these is an amount, and the Trader must not be constructed
+        holding one."""
+        trader = start(site, {TIER: written})
+        assert trader is REFUSED, f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
