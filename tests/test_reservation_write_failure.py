@@ -30,6 +30,7 @@ import itertools
 import math
 import sqlite3
 import sys
+import time
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -37,6 +38,7 @@ import deal
 import pytest
 from ib_async import Position, Stock
 
+import trader.data.server_order_journal as journal_module
 from review.test_review_order_contract import _coordinated_trader, _stock
 from trader.data.server_order_journal import EmergencyOrderJournal, ServerOrderJournal, _reservation_metadata
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -194,21 +196,51 @@ async def test_asking_again_for_that_exit_sends_nothing(servers, path, held, act
     assert _sent(server) == [(action, 40.0)]
 
 
+# The three order paths, and whether the send reported back. One cell does not
+# hold today and is pinned as such.
+_SENT_AGAIN_ON_THE_DIRECT_PATH = (
+    'WP-14 finding (no register id yet): a direct order (mmr buy / sell / close) whose send fails leaves '
+    '_run_order_intent through its except branch, which reads and finishes the journal the intent STARTED '
+    'with, not the one in force. With the reservation held in memory, the durable claim is filed RETRYABLE '
+    'with no order, and after a restart the same exit is granted and sent a second time')
+AFTER_A_RESTART = [
+    pytest.param(path, reported_back, id=f'{path}-{"acknowledged" if reported_back else "no-receipt"}',
+                 marks=([pytest.mark.xfail(strict=True, reason=_SENT_AGAIN_ON_THE_DIRECT_PATH)]
+                        if (path, reported_back) == ('simple', False) else []))
+    for path in ('expressive', 'simple', 'standalone') for reported_back in (True, False)]
+
+
 @pytest.mark.asyncio
+@pytest.mark.parametrize('path,reported_back', AFTER_A_RESTART)
 @pytest.mark.parametrize('held,action', SIDES)
-async def test_the_durable_claim_still_stops_a_replay_after_a_restart(servers, held, action):
+async def test_the_durable_claim_still_stops_a_replay_after_a_restart(servers, held, action, path, reported_back):
     """The in-memory record dies with the process. The claim made before the
-    failed write does not, and it is what refuses the same intent afterwards."""
+    failed write does not, and it is what refuses the same intent afterwards:
+    on every order path, and whether or not the send reported back - an order
+    that was reserved may be at the broker either way."""
     first = servers(held=held)
     _reservations_cannot_be_written(first, OSError('database or disk is full'))
-    assert (await _send(first, 'expressive', action, 40, 'exit-1')).is_success()
+    acknowledged = first.client.subscribe_place_order.side_effect
+    went_to_the_wire = []
+
+    async def send(contract, order):
+        went_to_the_wire.append((order.action, float(order.totalQuantity)))
+        if not reported_back:
+            raise ConnectionError('the send did not report back')
+        return await acknowledged(contract, order)
+
+    first.client.subscribe_place_order.side_effect = send
+    result = await _send(first, path, action, 40, 'exit-1')
+    assert result.is_success() is reported_back and went_to_the_wire == [(action, 40.0)]
+    assert not getattr(result, 'not_submitted', False)
     first.order_tracker.close(timeout=1)
     first._server_order_journal.journal.close()
 
     restarted = servers(held=held)              # same journal file, healthy storage, no memory
-    again = await _send(restarted, 'expressive', action, 40, 'exit-1')
+    again = await _send(restarted, path, action, 40, 'exit-1')
 
-    assert not again.is_success() and restarted.placed == []
+    assert restarted.placed == [], 'the same intent went to the broker a second time'
+    assert not again.is_success()
     assert not getattr(again, 'not_submitted', False)
 
 
@@ -645,13 +677,33 @@ def test_an_unscoped_reservation_cannot_be_given_a_scope_afterwards(journal):
     assert row['conid'] is row['action'] is row['quantity'] is row['is_exit'] is None
 
 
+class _Clock:
+    """Stands in for the ``time`` module where the journals stamp their rows:
+    the test says what time it is. Everything else is the real module."""
+
+    def __init__(self, now):
+        self.now = now
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
+
+
 @pytest.mark.parametrize('again', [EXACT, dict(EXACT, quantity=40), {}], ids=['same-scope', 'same-as-int', 'unscoped'])
-def test_reserving_the_same_order_again_changes_nothing_on_the_books(journal, again):
+def test_reserving_the_same_order_again_changes_nothing_on_the_books(journal, again, monkeypatch):
+    """Not its scope, and not the instant it was made: "reserved since" is
+    what decides whether silence about an order means anything."""
+    clock = _Clock(1_800_000_000.0)
+    monkeypatch.setattr(journal_module, 'time', clock)
     journal.claim('the-intent', 'payload', 'DU_FAKE')
     journal.reserve_order('the-intent', 17, 7, **EXACT)
     journal.finish('the-intent', 'UNKNOWN', 'no receipt')
     before, = journal.reservations('DU_FAKE')
+    assert before['reserved_at'] == 1_800_000_000.0
 
+    clock.now += 60.0                                       # a minute later
     journal.reserve_order('the-intent', 17, 7, **again)
 
     after, = journal.reservations('DU_FAKE')

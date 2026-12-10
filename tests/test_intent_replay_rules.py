@@ -161,16 +161,22 @@ class _CountingReads:
 def test_claims_are_read_back_in_bulk_exactly_as_they_were_made(tmp_path):
     """``get_many`` answers "which of these broker order references are
     intents of mine, whose, and since when" for a whole open-order listing at
-    once. 1,201 references here, so the read spans three of its chunks."""
+    once. 1,201 references here, so the read is made in several statements;
+    a claim is found wherever it sits in the listing - the first reference,
+    the last, and either side of every place the listing is cut."""
     journal = ServerOrderJournal(str(tmp_path / 'orders.duckdb'))
     try:
-        for intent, account in (('first', 'DU_FAKE'), ('middle', 'DU_OTHER'), ('last', 'DU_FAKE')):
-            journal.claim(intent, 'payload', account)
+        # Where the claimed intents sit among 1,201 references. The read is
+        # cut after every 500th: 499 | 500 and 999 | 1000 straddle the cuts.
+        claimed = {0: 'first', 499: 'before-the-first-cut', 500: 'middle', 999: 'before-the-second-cut',
+                   1000: 'after-the-second-cut', 1200: 'last'}
+        strangers = iter([f'not-an-intent-{index}' for index in range(1201 - len(claimed))])
+        asked = [claimed.get(index) or next(strangers) for index in range(1201)] + ['first']
+        assert len(asked) == 1202 and len(set(asked)) == 1201
+        for intent in claimed.values():
+            journal.claim(intent, 'payload', 'DU_OTHER' if intent == 'middle' else 'DU_FAKE')
         journal.reserve_order('middle', 17, 7, **SCOPE)
         journal.reserve_order('middle', 18, 8, **dict(SCOPE, quantity=15))
-        strangers = [f'not-an-intent-{index}' for index in range(1198)]
-        asked = ['first'] + strangers[:499] + ['middle'] + strangers[499:] + ['last', 'first']
-        assert len(asked) == 1202 and asked[500] == 'middle'
 
         connection = journal.journal._connection
         counting = journal.journal._connection = _CountingReads(connection)
@@ -183,12 +189,16 @@ def test_claims_are_read_back_in_bulk_exactly_as_they_were_made(tmp_path):
         # SQLite build (999 parameters was the limit for years): not one
         # statement per reference, and not one statement for all of them.
         assert len(counting.reads) == 3 and max(counting.reads) <= 999
-        assert sorted(found) == ['first', 'last', 'middle']
+        assert sorted(found) == sorted(claimed.values()), 'a claim in the listing was not found'
         assert found['middle'] == dict(intent_id='middle', account='DU_OTHER',
                                        created_at=journal.get('middle')['created_at'],
                                        orders=[{'orderId': 17, 'clientId': 7}, {'orderId': 18, 'clientId': 8}])
-        assert (found['first']['account'], found['first']['orders']) == ('DU_FAKE', [])
-        assert journal.get_many([]) == {} and journal.get_many(strangers[:3]) == {}
+        for intent in claimed.values():
+            if intent != 'middle':
+                assert found[intent] == dict(intent_id=intent, account='DU_FAKE', orders=[],
+                                             created_at=journal.get(intent)['created_at'])
+        assert journal.get_many([]) == {}
+        assert journal.get_many([reference for reference in asked if reference not in found]) == {}
     finally:
         journal.journal.close()
 
@@ -414,6 +424,48 @@ async def test_a_failure_after_an_order_was_reserved_never_says_nothing_was_sent
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'simple', 'standalone'])
+async def test_a_send_that_did_not_report_back_is_an_unknown_outcome_on_every_order_path(servers, path):
+    """The order paths end a failed attempt in two different places. approve,
+    the auto-executor and a protective order hand the failed send back as a
+    result; the direct path (mmr buy / sell / close) raises it, and the
+    attempt is filed by another branch. Wherever it lands, an order was
+    reserved and may be at the broker: the claim is UNKNOWN (not a refusal
+    that frees the id), the caller is not told that nothing was sent, the
+    shares stay spoken for, and the id is spent - in this process and in the
+    one that comes after it."""
+    server = servers(held=100)
+    acknowledged = server.client.subscribe_place_order.side_effect
+    attempts = []
+
+    async def no_receipt(contract, order):
+        attempts.append((order.action, float(order.totalQuantity)))
+        raise ConnectionError('the send did not report back')
+
+    server.client.subscribe_place_order.side_effect = no_receipt
+    result = await _send(server, path, 'SELL', 40, 'the-intent')
+    server.client.subscribe_place_order.side_effect = acknowledged
+
+    assert attempts == [('SELL', 40.0)] and server.placed == []
+    assert not result.is_success() and result.not_submitted is False
+    assert _claim(server, 'the-intent') == ('UNKNOWN', 1)
+    assert str(result.error).startswith('UNKNOWN: intent the-intent')
+    assert await server.unobserved_reduction_quantity(_stock(), 'SELL') == 40
+    again = await _send(server, path, 'SELL', 40, 'the-intent')
+    assert not again.is_success() and again.not_submitted is False
+    assert server.placed == [] and _claim(server, 'the-intent') == ('UNKNOWN', 1)
+
+    server.order_tracker.close(timeout=1)
+    server._server_order_journal.journal.close()
+    restarted = servers(held=100)                       # same journal file, nothing else
+    later = await _send(restarted, path, 'SELL', 40, 'the-intent')
+
+    assert not later.is_success() and later.not_submitted is False
+    assert restarted.placed == [], 'an intent whose order may be at the broker was sent again'
+    assert _claim(restarted, 'the-intent') == ('UNKNOWN', 1)
+
+
+@pytest.mark.asyncio
 async def test_a_placed_order_is_not_a_refusal(servers):
     server = servers(held=100)
     result = await _send(server, 'expressive', 'SELL', 40, 'the-intent')
@@ -496,14 +548,17 @@ async def test_a_deferred_exit_is_evaluated_again_under_the_same_intent_and_sent
 
 # -- one id, one request ------------------------------------------------------
 
+ANOTHER_REQUEST = [
+    pytest.param(dict(contract=Stock('OTHER', 'SMART', 'USD', conId=200)), id='another-instrument'),
+    pytest.param(dict(action='BUY'), id='the-other-side'),
+    pytest.param(dict(quantity=21), id='another-size'),
+    pytest.param(dict(spec={'order_type': 'LIMIT', 'limit_price': 9.5}), id='another-order-type'),
+    pytest.param(dict(owner='orb_other'), id='another-owner'),
+]
+
+
 @pytest.mark.asyncio
-@pytest.mark.parametrize('change', [
-    dict(contract=Stock('OTHER', 'SMART', 'USD', conId=200)),
-    dict(action='BUY'),
-    dict(quantity=21),
-    dict(spec={'order_type': 'LIMIT', 'limit_price': 9.5}),
-    dict(owner='orb_other'),
-], ids=['another-instrument', 'the-other-side', 'another-size', 'another-order-type', 'another-owner'])
+@pytest.mark.parametrize('change', ANOTHER_REQUEST)
 async def test_a_different_request_cannot_ride_on_an_id_that_already_sent_an_order(servers, change):
     server = servers(held=100)
     request = dict(action='SELL', quantity=20, intent='one-request')
@@ -515,6 +570,36 @@ async def test_a_different_request_cannot_ride_on_an_id_that_already_sent_an_ord
     assert not result.is_success() and result.not_submitted is False
     assert _sent(server) == [('MKT', 'SELL', 20.0)]
     assert server.server_order_journal().get('one-request') == before
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('change', ANOTHER_REQUEST)
+async def test_a_different_request_cannot_ride_on_an_id_that_is_free_to_be_asked_again(servers, change):
+    """Above, the id was spent, and a spent id refuses everything. Here it is
+    not: the first request was DEFERRED, reserved nothing and may be asked
+    again, and what was in its way has gone. The only thing that stops
+    ANOTHER request going out under that id is that it is another request:
+    the instrument, the side, the size, the order type and the owner are each
+    part of what was asked."""
+    server = servers(held=100)
+    assert (await _send(server, 'standalone', 'SELL', 100, 'their-stop', owner='orb_other')).is_success()
+    their_stop = server.placed[0]
+    request = dict(action='SELL', quantity=100, intent='one-request')
+    first = await _send(server, 'expressive', **request)
+    assert 'DEFERRED' in first.error and _claim(server, 'one-request') == ('RETRYABLE', 0)
+    server.client.ib.cancelOrder(their_stop.order)       # the other owner retires its stop
+    before = server.server_order_journal().get('one-request')
+
+    result = await _send(server, 'expressive', **dict(request, **change))
+
+    assert not result.is_success()
+    assert 'intent ID reused with a different account or payload' in result.error
+    assert _sent(server) == [('STP', 'SELL', 100.0)], 'another request went out under the id of the first'
+    assert server.server_order_journal().get('one-request') == before
+    # ...while the request the id was given to is evaluated again, and sent.
+    again = await _send(server, 'expressive', **request)
+    assert again.is_success(), again.error
+    assert _sent(server) == [('STP', 'SELL', 100.0), ('MKT', 'SELL', 100.0)]
 
 
 @pytest.mark.asyncio
