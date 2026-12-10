@@ -53,9 +53,23 @@ cell by cell over security type x listing x currency
   ``route(contract)`` will change it.
 * REFUSED BY ALL THREE. A future, an index or crypto with neither an exchange
   nor a listing.
+
+Routing changes the ROUTE: the instrument that leaves is the one that came
+in. Two things make that claim easy to state and not check, and both are
+pinned here (``TestWhatTheseTestsCanSee``):
+
+* ib_async 3 calls two ``Contract`` objects equal when they share a conId,
+  whatever else they hold - so ``routed == contract`` is true of a stock and
+  an option on it. Two contracts are compared field by field (``_fields``).
+* a contract whose multiplier, strike, right and expiry are all blank says
+  nothing about what routing does to them. Every derivative built here
+  carries its terms (``DERIVATIVE_TERMS``), and they are read back off the
+  wire: the server values an order by ``Contract.multiplier``.
 """
 import asyncio
 import copy
+import dataclasses
+import itertools
 import os
 import tempfile
 from pathlib import Path
@@ -63,7 +77,7 @@ from types import SimpleNamespace
 
 import pytest
 from hypothesis import given, settings, strategies as st
-from ib_async import Contract
+from ib_async import ComboLeg, Contract, DeltaNeutralContract
 
 from ib_boundary_harness import close_trader, trader_on_real_ib
 from trader.common import ib_compat
@@ -96,29 +110,81 @@ ROUTING_DISAGREEMENT = (
     'the chokepoint and through SMART from Trader.routable_contract and the RPC boundary')
 
 
+# What a derivative carries beside its route, none of it at a value that reads as "not stated": the multiplier
+# the server values an order by (never '' and never 1), the expiry, and for an option and a warrant the strike
+# and the right. A contract that lost one of them on the way to the wire is another instrument, or the same
+# one valued a hundred times too small.
+DERIVATIVE_TERMS = {
+    'OPT': dict(multiplier='100', strike=250.0, right='C', lastTradeDateOrContractMonth='20270115',
+                localSymbol='AUDIT 270115C00250000', tradingClass='AUDIT'),
+    'FUT': dict(multiplier='50', lastTradeDateOrContractMonth='20270319', localSymbol='AUDH7', tradingClass='AUD'),
+    'WAR': dict(multiplier='10', strike=12.5, right='P', lastTradeDateOrContractMonth='20271217',
+                localSymbol='AUDITWP', tradingClass='AUDITW'),
+    'CFD': dict(multiplier='5', localSymbol='AUDITn', tradingClass='AUDITn'),
+}
+ROUTE_FIELDS = ('exchange', 'primaryExchange')
+CONTRACT_FIELDS = tuple(field.name for field in dataclasses.fields(Contract))
+
+
+def _every_other_field():
+    """Every field a Contract has beside the instrument's name and its route,
+    none at its default: what a rule that "only changes the route" hands back
+    untouched, whichever of them the caller filled in. A fresh set on every
+    call - two contracts built from two calls share nothing."""
+    return dict(
+        lastTradeDateOrContractMonth='20270115', lastTradeDate='20270115', strike=250.0, right='C', multiplier='100',
+        localSymbol='AUDIT 270115C00250000', tradingClass='AUDIT', includeExpired=True, secIdType='ISIN',
+        secId='US0000001000', description='AUDIT CORP', issuerId='e1000', comboLegsDescrip='one leg',
+        comboLegs=[ComboLeg(conId=101, ratio=1, action='BUY', exchange='SMART')],
+        deltaNeutralContract=DeltaNeutralContract(conId=102, delta=0.5, price=12.5))
+
+
 def _contract(sec_type='STK', exchange='', primary='', currency='USD', **more):
+    """A contract of ``sec_type`` as such an instrument is described: a
+    derivative with its terms (``DERIVATIVE_TERMS``)."""
     fields = dict(secType=sec_type, conId=100, symbol='AUDIT', exchange=exchange, primaryExchange=primary,
                   currency=currency, localSymbol='AUDIT', tradingClass='NMS')
+    fields.update(DERIVATIVE_TERMS.get(sec_type.strip().upper(), {}))
     fields.update(more)
     return Contract(**fields)
 
 
-def _identity(contract):
-    return (contract.conId, contract.symbol, contract.secType, contract.currency,
-            contract.localSymbol, contract.tradingClass, contract.multiplier)
+def _fields(contract):
+    """Every field of a contract, by name. Two contracts are compared through
+    this and never with ``==``: ib_async 3 calls two ``Contract`` objects equal
+    when they share a conId, whatever else they hold."""
+    return {name: getattr(contract, name) for name in CONTRACT_FIELDS}
+
+
+def _beside_the_route(contract):
+    """The instrument: every field but the two that say where an order goes."""
+    return {name: value for name, value in _fields(contract).items() if name not in ROUTE_FIELDS}
+
+
+def _instrument(contract):
+    """What names the instrument in an order frame, and what the server
+    values the order by: everything a ``PlaceOrderRequest`` says about a
+    contract's identity but its route. Read off a ``Contract`` or off the
+    frame's own contract (protobuf: the multiplier travels as a number, and a
+    field left off the wire reads as its zero value)."""
+    return (contract.conId, contract.symbol, contract.secType, contract.currency, contract.localSymbol,
+            contract.tradingClass, float(contract.multiplier or 0), contract.strike, contract.right,
+            contract.lastTradeDateOrContractMonth)
 
 
 REFUSED = 'REFUSED'
 
 
-async def _send_each(tmp, contracts):
-    """Hand each of ``contracts`` to the real chokepoint of one trader, as an
-    exit of 10 of the 100 shares it holds, and read the socket after each."""
+async def _send_each(tmp, instrument, routes):
+    """Hand each of ``routes`` - contracts for ONE ``instrument``, as one path
+    or another routed it - to the real chokepoint of one trader, as an exit of
+    10 of the 100 shares it holds, and read the socket after each: where the
+    order went, and that it is an order for that instrument."""
     trader, ib, gateway = trader_on_real_ib(tmp, held=100)
     gateway.acknowledge_orders('Submitted')
     outcomes = []
     try:
-        for contract in contracts:
+        for contract in routes:
             written = len(gateway.place_requests())
             order = new_market_order('SELL', 10, account=trader.ib_account, tif='DAY')
             observable = await trader.executioner.subscribe_place_order_direct(mint_approved_order(
@@ -132,8 +198,7 @@ async def _send_each(tmp, contracts):
                 outcomes.append(REFUSED)
                 continue
             request, = requests
-            assert (request.contract.conId, request.contract.symbol, request.contract.secType,
-                    request.contract.currency) == (contract.conId, contract.symbol, contract.secType, contract.currency)
+            assert _instrument(request.contract) == instrument, 'the order that left is for another instrument'
             outcomes.append((request.contract.exchange, request.contract.primaryExch))
             await asyncio.sleep(0)          # the gateway takes the order before the next one is handed over
         return outcomes
@@ -141,19 +206,30 @@ async def _send_each(tmp, contracts):
         close_trader(trader)
 
 
+def _sent(instrument, *routes):
+    """Where each of ``routes`` goes from the real chokepoint: ``(exchange,
+    primaryExchange)`` on the wire, or ``REFUSED`` (and nothing written).
+
+    ``instrument`` is read off the contract BEFORE any path has seen it (the
+    callers below state it first), so whatever a path did to the contract on
+    the way - to its own copy or to the caller's record - what leaves must
+    still be an order for that instrument."""
+    with tempfile.TemporaryDirectory() as tmp:
+        return tuple(asyncio.run(_send_each(Path(tmp), instrument, list(routes))))
+
+
 def at_the_chokepoint(contract):
     """``(exchange, primaryExchange)`` on the wire when the real chokepoint is
     handed ``contract`` for an exit, or ``REFUSED`` (and nothing written)."""
-    with tempfile.TemporaryDirectory() as tmp:
-        return asyncio.run(_send_each(Path(tmp), [copy.copy(contract)]))[0]
+    return _sent(_instrument(contract), copy.copy(contract))[0]
 
 
 def via_the_rpc_boundary(contract):
-    return at_the_chokepoint(_routed(Trader, copy.copy(contract)))
+    return _sent(_instrument(contract), copy.copy(_routed(Trader, copy.copy(contract))))[0]
 
 
 def via_the_resolver(contract):
-    return at_the_chokepoint(Trader.routable_contract(contract))
+    return _sent(_instrument(contract), Trader.routable_contract(contract))[0]
 
 
 def via_the_sdk(contract):
@@ -163,9 +239,86 @@ def via_the_sdk(contract):
 def by_every_server_path(contract):
     """``(at_the_chokepoint, via_the_rpc_boundary, via_the_resolver)`` of one
     contract, the three orders handed to one trader instead of three."""
-    with tempfile.TemporaryDirectory() as tmp:
-        return tuple(asyncio.run(_send_each(Path(tmp), [
-            copy.copy(contract), copy.copy(_routed(Trader, copy.copy(contract))), Trader.routable_contract(contract)])))
+    return _sent(_instrument(contract), copy.copy(contract), copy.copy(_routed(Trader, copy.copy(contract))),
+                 Trader.routable_contract(contract))
+
+
+# ---------------------------------------------------------------------------
+# What these tests can see
+# ---------------------------------------------------------------------------
+
+def _another(value):
+    """A value of the same kind as ``value`` that is not it."""
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, (int, float)):
+        return value + 1
+    if isinstance(value, str):
+        return value + 'X'
+    if isinstance(value, list):
+        return value + [ComboLeg(conId=7)]
+    assert value is None, value
+    return DeltaNeutralContract(conId=7)
+
+
+class TestWhatTheseTestsCanSee:
+    """The two ways a routing test says "the same instrument" and checks
+    nothing: comparing two contracts with ``==``, and drawing contracts whose
+    terms are all blank."""
+
+    def test_ib_async_calls_two_contracts_equal_when_they_share_a_conid(self):
+        # A stock and an option on it, in two currencies, on two routes. Were conId 100 their only link they
+        # would still be "equal": `routed == contract` says the conId survived and nothing more.
+        stock = _contract('STK', '', 'NYSE', 'USD')
+        option = _contract('OPT', 'SMART', 'CBOE', 'HKD', symbol='ZZZ')
+        assert stock == option and not stock != option
+        assert _fields(stock) != _fields(option) and _beside_the_route(stock) != _beside_the_route(option)
+        assert _instrument(stock) != _instrument(option)
+
+    def test_the_fields_compared_are_the_ones_ib_async_declares(self):
+        assert CONTRACT_FIELDS == tuple(field.name for field in dataclasses.fields(_contract('OPT')))
+        assert set(ROUTE_FIELDS) < set(CONTRACT_FIELDS) and len(CONTRACT_FIELDS) == 21
+
+    @pytest.mark.parametrize('name', CONTRACT_FIELDS)
+    def test_the_comparison_used_here_reads_every_field(self, name):
+        contract = _contract('OPT', 'SMART', 'CBOE')
+        other = copy.deepcopy(contract)
+        setattr(other, name, _another(getattr(contract, name)))
+        assert _fields(other) != _fields(contract)
+        assert (_beside_the_route(other) != _beside_the_route(contract)) is (name not in ROUTE_FIELDS)
+        assert _fields(copy.deepcopy(contract)) == _fields(contract)
+
+    def test_one_of_the_shapes_drawn_fills_every_field_beside_the_route(self):
+        # ... so that a rule which CLEARS a field is seen as well as one which sets it. A field ib_async adds
+        # to Contract lands here until _every_other_field names it.
+        blank = Contract()
+        filled = _contract('OPT', 'SMART', 'CBOE', **_every_other_field())
+        assert [name for name, value in _beside_the_route(filled).items() if value == getattr(blank, name)] == []
+        # ... and two of them share nothing a rule could reach through one to change the other
+        twin = _contract('OPT', 'SMART', 'CBOE', **_every_other_field())
+        assert _fields(twin) == _fields(filled)
+        assert twin.comboLegs is not filled.comboLegs and twin.comboLegs[0] is not filled.comboLegs[0]
+        assert twin.deltaNeutralContract is not filled.deltaNeutralContract
+
+    @pytest.mark.parametrize('sec_type', sorted(DERIVATIVE_TERMS))
+    def test_a_derivative_built_here_carries_its_terms(self, sec_type):
+        contract = _contract(sec_type)
+        assert float(contract.multiplier) not in (0.0, 1.0)
+        assert (contract.localSymbol, contract.tradingClass) != ('AUDIT', 'NMS')
+        if sec_type != 'CFD':
+            assert contract.lastTradeDateOrContractMonth
+        if sec_type in ('OPT', 'WAR'):
+            assert contract.strike > 0 and contract.right in ('C', 'P')
+        # ... and they are part of what is read off the wire
+        stripped = _contract(sec_type, multiplier='', strike=0.0, right='', lastTradeDateOrContractMonth='')
+        assert _instrument(contract) != _instrument(stripped)
+        assert _contract(sec_type.lower()).multiplier == contract.multiplier
+
+    @pytest.mark.parametrize('sec_type', [s for s in SEC_TYPES if s not in DERIVATIVE_TERMS])
+    def test_nothing_else_does(self, sec_type):
+        contract = _contract(sec_type)
+        assert (contract.multiplier, contract.strike, contract.right, contract.lastTradeDateOrContractMonth) == (
+            '', 0.0, '', '')
 
 
 # ---------------------------------------------------------------------------
@@ -224,10 +377,13 @@ class TestTheListingLookup:
     @pytest.mark.parametrize('con_id', [1, 100, 61319701])
     def test_it_names_the_instrument_and_no_route(self, con_id):
         from types import SimpleNamespace
-        for record in (_contract('STK', 'NYSE', 'NYSE', conId=con_id), SimpleNamespace(conId=con_id, exchange='ASX')):
+        for record in (_contract('STK', 'NYSE', 'NYSE', conId=con_id), SimpleNamespace(conId=con_id, exchange='ASX'),
+                       _contract('OPT', 'CBOE', 'CBOE', conId=con_id, **_every_other_field())):
+            before = copy.deepcopy(vars(record))
             lookup = ib_compat.listing_lookup(record)
-            assert lookup == Contract(conId=con_id)
-            assert (lookup.exchange, lookup.primaryExchange, lookup.symbol, lookup.currency) == ('', '', '', '')
+            # The conId and NOTHING else: no route, and no symbol, type, currency or terms either.
+            assert _fields(lookup) == _fields(Contract(conId=con_id))
+            assert lookup is not record and vars(record) == before
 
     @pytest.mark.parametrize('record', [
         Contract(symbol='AIG', secType='STK', exchange='NYSE'), Contract(conId=0), Contract(conId=-5), None],
@@ -248,10 +404,41 @@ class TestTheListingLookup:
 # The server-side resolver
 # ---------------------------------------------------------------------------
 
-_VENUE = st.sampled_from(US_LISTING_VENUES + NON_US_VENUES + OTHER_ROUTES)
-_ANY_CONTRACT = st.builds(
-    _contract, sec_type=st.sampled_from(SEC_TYPES), exchange=st.one_of(st.just(''), _VENUE),
-    primary=st.one_of(st.just(''), _VENUE), currency=st.sampled_from(CURRENCIES))
+EVERY_VENUE = US_LISTING_VENUES + NON_US_VENUES + OTHER_ROUTES
+_VENUE = st.sampled_from(EVERY_VENUE)
+
+
+def _every_contract(sec_type):
+    """Every contract of ``sec_type`` over route x listing x currency - each
+    one of the venues above or none - once as such an instrument is described
+    and once with every other field filled in: 16,384 contracts. The rules
+    under test are pure and the space is small, so it is walked whole, not
+    sampled: a wrong rule fails here on every run, not on most.
+
+    Yields ``(contract, twin)``: two contracts built alike that share
+    nothing, so the twin says what the contract was before a rule saw it."""
+    for exchange, primary, currency in itertools.product(('',) + EVERY_VENUE, ('',) + EVERY_VENUE, CURRENCIES):
+        yield _contract(sec_type, exchange, primary, currency), _contract(sec_type, exchange, primary, currency)
+        yield (_contract(sec_type, exchange, primary, currency, **_every_other_field()),
+               _contract(sec_type, exchange, primary, currency, **_every_other_field()))
+
+
+def _said(contract, routed):
+    return f'{contract!r} -> {routed!r}'
+
+
+def _resolvers_route(sec_type, exchange, primary):
+    """TODAY's table for ``Trader.routable_contract``, written out: the
+    ``(exchange, primaryExchange)`` it answers with."""
+    if sec_type in ('STK', 'ETF') and exchange in US_LISTING_VENUES and primary in ('', exchange):
+        return 'SMART', exchange                  # a US stock whose route is its listing exchange
+    if exchange:
+        return exchange, primary                  # a route somebody named, two venues included: left as stated
+    if sec_type == 'CASH':
+        return 'IDEALPRO', primary
+    if sec_type in SMART_WHEN_BLANK:
+        return 'SMART', primary                   # whatever the listing or the currency
+    return primary, primary                       # a future, an index, crypto: its own venue, or still none
 
 
 class TestTheResolver:
@@ -271,23 +458,34 @@ class TestTheResolver:
         assert Trader.routable_contract(_contract('cash', '', '', 'USD')).exchange == 'IDEALPRO'
         assert Trader.routable_contract(_contract('opt', '', 'CBOE', 'USD')).exchange == 'SMART'
 
-    @settings(max_examples=300, deadline=None)
-    @given(contract=_ANY_CONTRACT)
-    def test_it_changes_the_route_and_nothing_else_and_only_once(self, contract):
-        before = copy.copy(contract)
-        routed = Trader.routable_contract(contract)
-        assert contract == before and routed is not contract            # the caller's record is not touched
-        assert _identity(routed) == _identity(contract)                 # the instrument is the same instrument
-        again = Trader.routable_contract(routed)
-        assert (again.exchange, again.primaryExchange) == (routed.exchange, routed.primaryExchange)
-        if contract.exchange and contract.primaryExchange and contract.exchange != contract.primaryExchange:
-            assert routed == contract                                   # two venues named: left as stated
-        if contract.exchange and not is_inventory_listing_route(contract):
-            assert routed == contract                                   # already a route: left alone
-        if contract.secType in ('STK', 'ETF'):
-            assert routed.exchange, 'a stock left the resolver with no exchange'
-        if is_inventory_listing_route(contract):
-            assert (routed.exchange, routed.primaryExchange) == ('SMART', contract.exchange)
+    @pytest.mark.parametrize('sec_type', SEC_TYPES)
+    def test_it_changes_the_route_and_nothing_else_and_only_once(self, sec_type):
+        for contract, twin in _every_contract(sec_type):
+            before = _fields(twin)
+            routed = Trader.routable_contract(contract)
+            # the caller's record is not touched
+            assert routed is not contract and _fields(contract) == before, _said(twin, contract)
+            # the instrument is the same instrument, field by field
+            assert _beside_the_route(routed) == _beside_the_route(twin), _said(twin, routed)
+            # routing what is routed changes nothing
+            assert _fields(Trader.routable_contract(routed)) == _fields(routed), _said(twin, routed)
+            if twin.exchange and twin.primaryExchange and twin.exchange != twin.primaryExchange:
+                assert _fields(routed) == before, _said(twin, routed)            # two venues named: left as stated
+            if twin.exchange and not is_inventory_listing_route(twin):
+                assert _fields(routed) == before, _said(twin, routed)            # already a route: left alone
+            if sec_type in ('STK', 'ETF'):
+                assert routed.exchange, f'a stock left the resolver with no exchange: {_said(twin, routed)}'
+            if is_inventory_listing_route(twin):
+                assert (routed.exchange, routed.primaryExchange) == ('SMART', twin.exchange), _said(twin, routed)
+
+    @pytest.mark.parametrize('sec_type', SEC_TYPES)
+    def test_the_route_it_answers_with_is_the_table_above(self, sec_type):
+        # Every cell, not a sample of them: route x listing for this security type, in every currency (which
+        # it does not read) and with every other field blank or filled (which it does not read either).
+        for contract, twin in _every_contract(sec_type):
+            routed = Trader.routable_contract(contract)
+            assert (routed.exchange, routed.primaryExchange) == _resolvers_route(
+                sec_type, twin.exchange, twin.primaryExchange), _said(twin, routed)
 
 
 # ---------------------------------------------------------------------------
@@ -295,16 +493,17 @@ class TestTheResolver:
 # ---------------------------------------------------------------------------
 
 class TestTheRpcBoundary:
-    @settings(max_examples=300, deadline=None)
-    @given(contract=_ANY_CONTRACT)
-    def test_it_reroutes_a_blank_exchange_or_a_listing_route_and_returns_anything_else_itself(self, contract):
-        before = copy.copy(contract)
-        routed = _routed(Trader, contract)
-        assert contract == before
-        if contract.exchange and not is_inventory_listing_route(contract):
-            assert routed is contract
-        else:
-            assert routed is not contract and routed == Trader.routable_contract(contract)
+    @pytest.mark.parametrize('sec_type', SEC_TYPES)
+    def test_it_reroutes_a_blank_exchange_or_a_listing_route_and_returns_anything_else_itself(self, sec_type):
+        for contract, twin in _every_contract(sec_type):
+            routed = _routed(Trader, contract)
+            assert _fields(contract) == _fields(twin), _said(twin, contract)     # the caller's record is not touched
+            if twin.exchange and not is_inventory_listing_route(twin):
+                assert routed is contract, _said(twin, routed)
+            else:
+                # ... and what it hands back is what the resolver answers, field by field
+                assert routed is not contract, _said(twin, routed)
+                assert _fields(routed) == _fields(Trader.routable_contract(twin)), _said(twin, routed)
 
     def test_what_is_not_a_contract_passes_through(self):
         as_dict = {'conId': 100, 'exchange': ''}
@@ -431,12 +630,36 @@ class TestTheSdk:
         direct = MMR._to_contract(record('SEHK', 'SEHK'))
         assert (direct.exchange, direct.primaryExchange) == ('SEHK', '')
 
+    # The contract the SDK builds is the one the server values the order by: a derivative that reached the
+    # RPC boundary without its multiplier is sized and capped at a fraction of what it is.
+    @pytest.mark.parametrize('sec_type', sorted(DERIVATIVE_TERMS))
+    @pytest.mark.parametrize('route', ['SMART', 'CBOE', ''])
+    def test_a_derivative_keeps_its_multiplier(self, sec_type, route):
+        contract = _contract(sec_type, route, 'CBOE')
+        row = dict(conId=100, symbol='AUDIT', secType=sec_type, exchange=route, primaryExchange='CBOE',
+                   currency='USD', multiplier=contract.multiplier, validExchanges='SMART,CBOE')
+        for source in (contract, row, SimpleNamespace(**row)):
+            built = MMR._to_contract(source)
+            assert (built.conId, built.symbol, built.secType, built.currency, built.multiplier) == (
+                100, 'AUDIT', sec_type, 'USD', contract.multiplier), source
+            assert float(built.multiplier) not in (0.0, 1.0)
 
-def _resolved(exchange, primary='', valid='', sec_type='STK', currency='USD'):
+    @pytest.mark.parametrize('stated, carried', [('100', '100'), (100, '100'), ('0.01', '0.01'), ('', ''), (None, '')])
+    def test_the_multiplier_travels_as_text_and_a_missing_one_as_none_stated(self, stated, carried):
+        row = dict(conId=100, symbol='AUDIT', secType='OPT', exchange='SMART', primaryExchange='CBOE',
+                   currency='USD', multiplier=stated)
+        assert MMR._to_contract(row).multiplier == carried
+        assert MMR._to_contract(SimpleNamespace(**row)).multiplier == carried
+        del row['multiplier']
+        assert MMR._to_contract(row).multiplier == '' and MMR._to_contract(SimpleNamespace(**row)).multiplier == ''
+
+
+def _resolved(exchange, primary='', valid='', sec_type='STK', currency='USD', multiplier=''):
     """What ``MMR._resolve_contract`` - the resolver behind buy / sell / approve -
     builds from the one definition a symbol resolved to."""
     definition = SimpleNamespace(conId=100, symbol='AUDIT', secType=sec_type, exchange=exchange,
-                                 primaryExchange=primary, currency=currency, multiplier='', validExchanges=valid)
+                                 primaryExchange=primary, currency=currency, multiplier=multiplier,
+                                 validExchanges=valid)
     sdk = MMR.__new__(MMR)
     sdk.resolve = lambda *args, **kwargs: [definition]
     return sdk._resolve_contract('AUDIT', sec_type=sec_type)
@@ -473,6 +696,21 @@ class TestTheSdkResolver:
     def test_forex_is_idealpro_whatever_the_definition_says(self, exchange, primary, valid):
         built = _resolved(exchange, primary, valid, sec_type='CASH')
         assert (built.exchange, built.primaryExchange, built.secType) == ('IDEALPRO', '', 'CASH')
+
+    @pytest.mark.parametrize('sec_type, exchange, primary, valid, route', [
+        ('OPT', 'SMART', 'CBOE', 'SMART,CBOE', ('SMART', 'CBOE')),
+        ('OPT', 'CBOE', '', 'SMART,CBOE', ('SMART', 'CBOE')),
+        ('FUT', 'CME', '', 'CME', ('CME', '')),
+        ('WAR', 'SEHK', 'SEHK', 'SEHK', ('SEHK', 'SEHK')),
+    ])
+    @pytest.mark.parametrize('stated, carried', [('100', '100'), (50, '50'), ('0.01', '0.01'), ('', ''), (None, '')])
+    def test_a_derivative_keeps_its_multiplier_on_whichever_route(self, sec_type, exchange, primary, valid, route,
+                                                                  stated, carried):
+        # approve sizes an amount, and the server values the order, by price x this multiplier.
+        built = _resolved(exchange, primary, valid, sec_type=sec_type, multiplier=stated)
+        assert (built.exchange, built.primaryExchange) == route
+        assert (built.conId, built.symbol, built.secType, built.currency, built.multiplier) == (
+            100, 'AUDIT', sec_type, 'USD', carried)
 
 
 # ---------------------------------------------------------------------------
@@ -655,5 +893,6 @@ class TestAContractWithNoExchange:
         # The fourth path adds nothing here: a Contract carries no list of valid exchanges for the SDK to go by.
         contract = _contract(sec_type, '', listing, currency)
         built = MMR._to_contract(contract)
-        assert (built.exchange, built.primaryExchange, built.conId, built.currency) == ('', listing, 100, currency)
+        assert (built.exchange, built.primaryExchange, built.conId, built.currency, built.multiplier) == (
+            '', listing, 100, currency, contract.multiplier)
         assert via_the_sdk(contract) == via_the_rpc_boundary(contract)
