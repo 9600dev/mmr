@@ -573,3 +573,62 @@ def test_pinned_a_broken_code_that_arrives_with_no_text_is_still_a_broken_farm(t
     assert farms.by_code() == {2105: ''}
     assert farms.note(2106, text, 1.0) is True              # an OK with no text speaks for its class
     assert farms.down() == [] and farms.by_code() == {}
+
+
+def test_pinned_an_outage_that_lasts_a_day_is_announced_once_in_the_whole_of_it():
+    """(Wrong implementation, found by seeding it: a reminder - 'lost' said a
+    second time once the same outage is ten minutes old. The machine alone
+    saw it in two runs of five, and no example did: every one of them ends
+    its outage within five minutes.) Nothing arrives and nothing recovers;
+    the pulse asks every thirty seconds for a day. It is told 'lost' once, at
+    the first beat on which every class has been down for a minute - and the
+    recovery, a day later, is still 'back', once."""
+    farms = FarmStatus()
+    farms.note(2105, 'HMDS data farm connection is broken:apachmds', 37.0)
+    farms.note(2103, 'Market data farm connection is broken:afarm', 44.0)
+    farms.note(2157, 'Sec-def data farm connection is broken:secdefil', 50.0)
+    a_day_of_beats = 24 * 60 * 2
+    said = [farms.alert(50.0 + 30.0 * beat) for beat in range(1, a_day_of_beats + 1)]
+    assert said[:2] == [None, 'lost']
+    again = [beat for beat, announcement in enumerate(said[2:], start=3) if announcement is not None]
+    assert again == [], f'the same outage was announced again {30 * again[0]} s after it began'
+    assert farms.every_class_down_for(50.0 + 86_400.0) == 86_400.0
+    assert farms.down() == ['afarm', 'apachmds', 'secdefil']
+    farms.note(2106, 'HMDS data farm connection is OK:apachmds', 86_460.0)
+    assert farms.alert(86_460.0) == 'back'
+    assert farms.alert(86_490.0) is None
+
+
+def test_pinned_an_ok_that_names_a_farm_does_not_speak_for_a_broken_farm_that_was_not_named():
+    """(Wrong implementation, found by seeding it: an OK that names a farm
+    also ends its class's un-named entry. Only the two generated tests saw
+    it.) A broken message that named no farm is a broken farm whose name is
+    not known; another farm of its class coming back says nothing about it."""
+    farms = FarmStatus()
+    farms.note(2103, 'Market data farm connection is broken', 0.0)          # names no farm
+    farms.note(2103, 'Market data farm connection is broken:usfarm', 1.0)
+    assert farms.down() == ['code 2103', 'usfarm']
+    farms.note(2104, 'Market data farm connection is OK:usfarm', 2.0)
+    assert farms.down() == ['code 2103'], 'usfarm is back; the farm that was not named has not said so'
+    assert farms.by_code() == {2103: 'Market data farm connection is broken'}
+    farms.note(2104, 'Market data farm connection is OK', 3.0)              # names no farm: speaks for its class
+    assert farms.down() == []
+
+
+def test_pinned_a_broken_message_that_names_no_farm_is_kept_beside_a_named_farm_of_its_class():
+    """(Wrong implementation, found by seeding it: a broken message that
+    names no farm is dropped when a named farm of its class is already down.
+    Only the two generated tests saw it.) The class would then read healthy
+    the moment the named farm reported OK - a broken farm gone from the list
+    without the gateway having said it is OK - and the outage that class is
+    part of would never be counted."""
+    farms = FarmStatus()
+    farms.note(2105, 'HMDS data farm connection is broken:ushmds', 0.0)
+    farms.note(2105, 'HMDS data farm connection is broken', 1.0)            # names no farm
+    assert farms.down() == ['code 2105', 'ushmds']
+    farms.note(2106, 'HMDS data farm connection is OK:ushmds', 2.0)
+    assert farms.down() == ['code 2105']
+    farms.note(2103, 'Market data farm connection is broken:usfarm', 3.0)
+    farms.note(2157, 'Sec-def data farm connection is broken:secdefil', 3.0)
+    assert farms.every_class_down_for(63.0) == 60.0
+    assert farms.alert(63.0) == 'lost'
