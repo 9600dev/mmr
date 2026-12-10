@@ -704,9 +704,21 @@ class TestTheExecutorsOrderRows:
         verdict = AutoExecutor._foreign_reservation_covering(None, 'orb_x', 100, 100.0, [_row(status, field=field)])
         assert verdict is not None and verdict.startswith('DEFERRED: SELL 100 not placed') and '41 (owner orb_other)' in verdict
 
-    @pytest.mark.parametrize('status', sorted(DONE | UNCERTAIN) + ['', 'Unknown'])
+    @pytest.mark.parametrize('status', sorted(DONE) + ['', 'Unknown'])
     def test_a_finished_or_unknown_order_predicts_nothing(self, status):
         assert AutoExecutor._foreign_reservation_covering(None, 'orb_x', 100, 100.0, [_row(status)]) is None
+
+    # `Disconnected` is not a finished order. It says this process lost its socket; the order may be working
+    # at the broker for all anybody here knows. TODAY neither of the executor's readers counts such a row
+    # (the two tests so named, here and below), while the trader's own working set and the book do count it.
+    # What an order nobody can see should be taken for is the owner's decision (register G16 / G65, "what an
+    # emptied ib_async wrapper means after a socket drop"); this pins today's reading so that it changes on
+    # purpose.
+    @pytest.mark.parametrize('field', ['status', 'brokerStatus'])
+    def test_today_an_order_whose_socket_dropped_predicts_nothing_either(self, field):
+        assert UNCERTAIN == {'Disconnected'}
+        row = _row('Disconnected', field=field)
+        assert AutoExecutor._foreign_reservation_covering(None, 'orb_x', 100, 100.0, [row]) is None
 
     def test_the_strategys_own_order_and_a_smaller_one_predict_nothing(self):
         covering = AutoExecutor._foreign_reservation_covering
@@ -720,6 +732,10 @@ class TestTheExecutorsOrderRows:
         rows = [_row(status, owner='orb_x')]
         assert AutoExecutor._protective_rows(rows, 'orb_x', 100) == rows
 
-    @pytest.mark.parametrize('status', sorted(DONE | UNCERTAIN))
+    @pytest.mark.parametrize('status', sorted(DONE))
     def test_a_finished_stop_is_not(self, status):
         assert AutoExecutor._protective_rows([_row(status, owner='orb_x')], 'orb_x', 100) == []
+
+    def test_today_a_stop_whose_socket_dropped_is_not_counted_as_protection_either(self):
+        # Not finished - unknown (see above). Not counting it errs towards placing a stop again.
+        assert AutoExecutor._protective_rows([_row('Disconnected', owner='orb_x')], 'orb_x', 100) == []
