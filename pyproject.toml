@@ -294,6 +294,10 @@ only_mutate = [
     # was MMR._to_base in sdk.py (outside this scope), and its guard against a
     # zero, negative or non-finite rate could be deleted with the suite green.
     "trader/trading/base_currency.py",
+    # The age rule for PENDING proposals (WP-09). A TTL parsed as "disabled", or
+    # an expiry test that is off by its boundary or blind to a missing
+    # timestamp, lets a proposal sized on last month's prices be approved.
+    "trader/data/proposal_expiry.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -557,4 +561,12 @@ pytest_add_cli_args_test_selection = [
     "tests/invariants/test_base_currency.py",
     "tests/test_base_currency_contract.py",
     "tests/test_sdk_to_base.py",
+    # WP-09: the proposal age rule (pure properties, then the rule through the
+    # store sweep, sdk.approve and the server authorization), and the two
+    # approve-pipeline specs, which drive order_math, proposal_transitions and
+    # proposal_expiry through the real MMR.approve.
+    "tests/invariants/test_proposal_expiry_rule.py",
+    "tests/test_proposal_expiry.py",
+    "tests/invariants/test_approve_sends_what_was_reviewed.py",
+    "tests/invariants/test_approve_amount_sizing.py",
 ]

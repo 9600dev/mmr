@@ -129,6 +129,8 @@ TARGETS = [
     ("trader.trading.proposal.exit_geometry_errors", 10),
     ("trader.trading.proposal.protective_trigger_error", 10),
     "trader.trading.base_currency.to_base",
+    "trader.data.proposal_expiry.proposal_ttl",
+    "trader.data.proposal_expiry.is_expired",
 ]
 
 
