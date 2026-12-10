@@ -20,9 +20,27 @@ Pure: no I/O. ``ProposalStore.expire_stale`` and the approve path use these.
 import datetime as dt
 from typing import Any, Mapping, Optional
 
+import deal
+
 DEFAULT_PROPOSAL_TTL_HOURS = 24.0
 
 
+@deal.has()  # side-effect free: no I/O, no global mutation
+# ValueError is the documented refusal of a malformed setting. OverflowError is
+# what a number too large for a timedelta (>= 2.4e10 hours) or for a float
+# raises today: still loud, and stated here rather than left to be discovered.
+@deal.raises(ValueError, OverflowError)
+@deal.ensure(
+    lambda _: _.result is None or _.result >= dt.timedelta(0),
+    message='a TTL is a non-negative duration, or None for "expiry disabled"')
+@deal.ensure(
+    lambda _: (not (_.hours is None or _.hours == '')
+               or _.result == dt.timedelta(hours=DEFAULT_PROPOSAL_TTL_HOURS)),
+    message='a missing TTL means the default, never "expiry disabled"')
+@deal.ensure(
+    lambda _: (not isinstance(_.hours, (int, float))
+               or (_.result is None) == (_.hours <= 0)),
+    message='a number disables expiry if and only if it is not positive')
 def proposal_ttl(hours: Any) -> Optional[dt.timedelta]:
     """Normalise a configured TTL in hours to a timedelta.
 
@@ -58,6 +76,23 @@ def _naive(ts: dt.datetime) -> dt.datetime:
     return ts
 
 
+@deal.has()  # side-effect free: no I/O, no global mutation
+# The one way it can raise today: a tz-AWARE timestamp at the very edge of the
+# representable range (year 1 or 9999) cannot be moved to local time by
+# _naive(). The C datetime reports that as OverflowError, the pure-Python one
+# (PyPy; CrossHair's symbolic execution) as ValueError.
+@deal.raises(OverflowError, ValueError)
+@deal.ensure(
+    lambda _: _.ttl is not None or _.result is False,
+    message='with expiry disabled nothing is expired')
+@deal.ensure(
+    lambda _: _.ttl is None or _.created_at is not None or _.result is True,
+    message='an undatable proposal is expired, never assumed fresh')
+@deal.ensure(
+    lambda _: (_.ttl is None or _.created_at is None
+               or _.created_at.tzinfo is not None or _.now.tzinfo is not None
+               or _.result == (_.now - _.created_at > _.ttl)),
+    message='expired if and only if STRICTLY older than the TTL')
 def is_expired(created_at: Optional[dt.datetime], now: dt.datetime,
                ttl: Optional[dt.timedelta]) -> bool:
     """True iff a proposal created at ``created_at`` is older than ``ttl`` at ``now``.
