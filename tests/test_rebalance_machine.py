@@ -19,10 +19,27 @@ not on the journal:
     broker, plus what sits in PENDING / APPROVED proposals, stays between what it holds and its target.
 
 It is checked after every step of a Hypothesis state machine and on pinned sequences. The pinned BUG-09
-sequences are strict xfails. The random machine does not walk into `propose` while orders are working
-for as long as that pinned sequence still reproduces - it would only rediscover BUG-09 on every run -
-and walks the whole space the moment it stops reproducing (MMR_REBALANCE_MACHINE_UNNARROWED=1 makes it
-walk there today, to watch it find the defect by itself).
+sequences are strict xfails.
+
+The machine is a random SEARCH - 250 sleeves a run, up to 30 steps each - and what a search finds it
+finds with a probability, not for certain. Measured on 2026-12-11 over fresh example databases, each
+against a wrong implementation written into a scratch copy: BUG-09 with the machine let into it (12 of
+12 runs), an APPROVED proposal that does not block a new batch (20 of 20), `propose` ignoring
+--sells-only (12 of 12), an open SELL proposal that does not block a new batch (12 of 12), only the
+first - or only the last - broker order of a proposal read as inventory evidence (12 of 12 each). Each
+of them also fails a pinned sequence of this file or the spec, and that - not the search - is what
+catches a defect every time.
+
+The machine stays out of `propose` while orders are working for as long as the pinned BUG-09 sequence
+still reproduces - it would only rediscover BUG-09 on every run - and searches there from the moment
+it stops reproducing (MMR_REBALANCE_MACHINE_UNNARROWED=1 lets it in today, to watch it find the defect
+by itself). When it does find something it spends a minute or more shrinking the sequence: under the
+suite's 60-second timeout that is reported as a timeout, so run it alone (`--timeout=600`) to read
+the sequence.
+
+Its journal is the fake's, which drops a repeated execution by itself: that the REBALANCER journals
+an execution once is shown over the production journal, by the pinned sequences further down and by
+P13 of tests/invariants/test_rebalance_journal_current.py.
 """
 from __future__ import annotations
 
@@ -38,7 +55,7 @@ import pytest
 from hypothesis import HealthCheck, settings, strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
-from rebalance_broker import Broker, BrokerGateway, Operator
+from rebalance_broker import Broker, BrokerGateway, Operator, StoredJournalBrokerGateway
 from rebalance_fakes import make_doc, write_targets
 from trader.rebalance.__main__ import main
 from trader.rebalance.plan import PositionLimits
@@ -61,16 +78,23 @@ READS = {'proposals_in_group', 'sleeve_holdings', 'stock_positions', 'execution_
 
 
 class Sleeve:
-    """One sleeve, its operator and its broker."""
+    """One sleeve, its operator and its broker.
 
-    def __init__(self, weights, seed=None, band: str = '0.25', outside: float = 0.0):
+    Its journal is the fake's (fast: what the state machine needs) or, with ``stored_journal``, the
+    production ``SleeveFillsStore`` in a DuckDB file of its own - the only journal over which "an
+    execution is journaled once" says anything about the rebalancer rather than about the fake.
+    """
+
+    def __init__(self, weights, seed=None, band: str = '0.25', outside: float = 0.0, stored_journal: bool = False):
         self._tmp = tempfile.TemporaryDirectory()
         self.path = write_targets(Path(self._tmp.name), make_doc(weights=weights, capital_usd=CAPITAL))
         self.targets = load_targets(self.path)
         self.target = {name: int(weights.get(name, 0.0) * CAPITAL // price) for name, price in PRICES.items()}
         self.band = band
         self.broker = Broker()
-        self.gateway = BrokerGateway(self.broker, prices=PRICES)
+        self.gateway = (StoredJournalBrokerGateway(self.broker, prices=PRICES,
+                                                   duckdb_path=Path(self._tmp.name) / 'sleeve.duckdb')
+                        if stored_journal else BrokerGateway(self.broker, prices=PRICES))
         self.operator = Operator(self.gateway)
         self.refusal = ''
         if outside:
@@ -117,6 +141,11 @@ class Sleeve:
 
     def reconcile(self) -> int:
         return self._run(['reconcile', '--sleeve', 's2p'])[0]
+
+    def newly_journaled(self) -> int | None:
+        """`reconcile --json`: how many executions it reports as new to the journal - None when it fails."""
+        code, out = self._run(['reconcile', '--sleeve', 's2p', '--json'])
+        return int(json.loads(out)['inserted']) if code == 0 else None
 
     # -- broker truth ----------------------------------------------------------------------------
     def held(self, name: str) -> float:
@@ -274,6 +303,27 @@ def test_a_cancelled_remainder_is_what_the_next_batch_asks_for_and_no_more():
         sleeve.close()
 
 
+@pytest.mark.parametrize('held_as', ['PENDING', 'APPROVED'])
+def test_an_open_sell_proposal_blocks_the_next_batch_like_any_other(held_as):
+    """The sleeve holds 100 AAA and AAA has left the targets. `propose --sells-only` creates SELL 100 AAA
+    and nothing else; while that proposal is open - PENDING, or claimed by an approval in flight - typing
+    `propose` again creates neither the SELL a second time nor the BUYs it was to fund. (Until this, the
+    state machine was the only test in the repository that failed when an open SELL did not block, or
+    when `propose` ignored --sells-only.)"""
+    sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0')              # targets: BBB, CCC, DDD
+    try:
+        code, batch = sleeve.propose(sells_only=True)
+        assert code == 0 and [(r.action, r.quantity, r.symbol) for r in batch] == [('SELL', 100.0, 'AAA')]
+        if held_as == 'APPROVED':
+            sleeve.operator.claim(batch[0])
+        for sells_only in (True, False):
+            code, created = sleeve.propose(sells_only)
+            assert (code, created) == (1, []) and 'DUPLICATE_BATCH' in sleeve.refusal
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
 def test_the_models_working_order_is_what_the_real_order_tracker_reports_for_one():
     """The broker model's observation of a just-approved order, against a row built by the real
     OrderLifecycleTracker from real ib_async objects for a MARKET DAY order IB is holding (ib_async 3:
@@ -300,6 +350,74 @@ def test_the_models_working_order_is_what_the_real_order_tracker_reports_for_one
             tracker.close(timeout=0)
         real = evidence_from_snapshot(snapshot_reply(orders=rows), list(modelled))
         assert {observation.order_id: observation for observation in real.orders} == modelled
+    finally:
+        sleeve.close()
+
+
+# ---------------------------------------------------------------------------
+# Over the production journal: each execution once, however it arrives and however often it is asked
+# ---------------------------------------------------------------------------
+
+def _receipts(sleeve: Sleeve) -> list[str]:
+    """The id of every execution the broker has reported for the sleeve's orders."""
+    return sorted(receipt.exec_id for order in sleeve.broker.orders.values() for receipt in order.receipts)
+
+
+def test_over_the_production_journal_executions_that_arrive_in_pieces_are_each_journaled_once():
+    """The fake journal drops a repeated execution by itself, so nothing else in this file - the machine
+    included - shows that the REBALANCER journals an execution once: with the store's exec_id check
+    deleted, every test here passed. This is the same command line over the real ``SleeveFillsStore``:
+    one order fills in three pieces across three reconciles, one proposal is at the broker as two
+    orders, and reconcile is run again each time with nothing new to find."""
+    sleeve = Sleeve(WEIGHTS[0], stored_journal=True)         # targets: 100 AAA, 125 BBB
+    try:
+        _, batch = sleeve.propose()
+        aaa_record, bbb_record = sorted(batch, key=lambda record: record.symbol)
+        aaa = sleeve.operator.approve(aaa_record)                                    # order 901
+        bbb_first, bbb_second = sleeve.operator.approve_in_two(bbb_record, 100)      # orders 902 (100) and 903 (25)
+        assert sleeve.newly_journaled() == 0                 # nothing has executed
+
+        sleeve.broker.fill(aaa.order_id, 30)
+        assert sleeve.newly_journaled() == 1
+        sleeve.broker.fill(aaa.order_id, 50)
+        sleeve.broker.fill(bbb_first.order_id, 100)
+        assert sleeve.newly_journaled() == 2                 # the two new ones: the first 30 are not journaled again
+        assert sleeve.newly_journaled() == 0
+        sleeve.broker.fill(aaa.order_id, 20)
+        sleeve.broker.fill(bbb_second.order_id, 25)
+        assert sleeve.newly_journaled() == 2
+        assert sleeve.newly_journaled() == 0
+
+        rows = sleeve.gateway.store.list_fills('s2p')
+        assert sorted(row.exec_id for row in rows) == _receipts(sleeve)
+        assert sorted((row.ticker, row.quantity, row.order_id) for row in rows) == [
+            ('AAA', 20.0, '901'), ('AAA', 30.0, '901'), ('AAA', 50.0, '901'),
+            ('BBB', 25.0, '903'), ('BBB', 100.0, '902')]
+        assert sleeve.gateway.store.holdings('s2p') == {'AAA': 100.0, 'BBB': 125.0}
+        code, created = sleeve.propose()
+        assert (code, created) == (1, []) and 'NOTHING_TO_DO' in sleeve.refusal
+        sleeve.check()
+    finally:
+        sleeve.close()
+
+
+def test_over_the_production_journal_a_sale_sent_as_two_orders_leaves_the_sleeve_flat():
+    """The sleeve holds 100 AAA and AAA has left the targets. SELL 100 goes out as a reduction of 60 and a
+    remainder of 40 (both order ids on the proposal) and both fill: the journal is 100 - 60 - 40, not
+    100 - 60 with forty sold shares still counted as held."""
+    sleeve = Sleeve(WEIGHTS[2], seed={'AAA': 100}, band='0', stored_journal=True)     # targets: BBB, CCC, DDD
+    try:
+        _, batch = sleeve.propose(sells_only=True)
+        (sale,) = batch
+        assert (sale.action, sale.quantity, sale.symbol) == ('SELL', 100.0, 'AAA')
+        reduction, remainder = sleeve.operator.approve_in_two(sale, 60)
+        sleeve.broker.fill(reduction.order_id, 60)
+        sleeve.broker.fill(remainder.order_id, 40)
+        assert sleeve.newly_journaled() == 2 and sleeve.newly_journaled() == 0
+        assert sleeve.gateway.store.holdings('s2p') == {'AAA': 0.0}
+        assert (sleeve.held('AAA'), sleeve.journal('AAA'), sleeve.broker.positions['AAA']) == (0.0, 0.0, 0.0)
+        assert all(action == 'BUY' and name != 'AAA' for action, _, name in sleeve.planned())
+        sleeve.check()
     finally:
         sleeve.close()
 
@@ -446,15 +564,32 @@ def _walks_everything() -> bool:
 
 
 class SleeveMachine(RuleBasedStateMachine):
-    """propose / plan / approve / claim / reject / fill / cancel / reconcile / outside trades, in any order."""
+    """propose / plan / approve (as one broker order or as two) / claim / reject / fill / cancel /
+    reconcile / outside trades, in any order."""
 
     def __init__(self):
         super().__init__()
         self.sleeve: Sleeve | None = None
+        self._planned_in = self._reconciled_in = None
+        self._outside_trades = 0
 
     def teardown(self):
         if self.sleeve is not None:
             self.sleeve.close()
+
+    # The steps are what the search is made of. A dry run in a state one has already been made in, and
+    # a reconcile when the broker has done nothing since the last one, repeat a deterministic answer;
+    # and the account's other name moves at most twice. Left unconditioned, those three rules took four
+    # steps in five (measured: 81%, against 2% for fills and cancels; now 38% and 8%). `propose` is
+    # never conditioned that way: with no order working it can always be typed again, so there is
+    # always a step to take.
+    def _at_the_broker(self) -> tuple:
+        return tuple((order.order_id, order.status, order.filled) for order in self.sleeve.broker.orders.values())
+
+    def _what_a_plan_reads(self) -> tuple:
+        sleeve = self.sleeve
+        return (tuple((record.id, record.status) for record in sleeve.gateway.proposals), len(sleeve.gateway.recorded),
+                self._at_the_broker(), tuple(sorted(sleeve.broker.positions.items())))
 
     @initialize(weights=st.sampled_from(WEIGHTS),
                 seed=st.dictionaries(st.sampled_from(sorted(PRICES)), st.sampled_from([10, 60, 130]), max_size=3),
@@ -463,6 +598,7 @@ class SleeveMachine(RuleBasedStateMachine):
         self.sleeve = Sleeve(weights, seed=seed, band=band, outside=outside)
 
     # -- the rebalancer --------------------------------------------------------------------------
+    @precondition(lambda self: self._what_a_plan_reads() != self._planned_in)
     @rule()
     def plan(self):
         sleeve = self.sleeve
@@ -473,6 +609,7 @@ class SleeveMachine(RuleBasedStateMachine):
         assert (list(sleeve.gateway.proposals), list(sleeve.gateway.recorded), json.dumps(sleeve.gateway.journal),
                 dict(sleeve.gateway.groups)) == before                    # a dry run creates nothing
         assert {name for name, _ in sleeve.gateway.calls[calls:]} <= READS
+        self._planned_in = self._what_a_plan_reads()
 
     @precondition(lambda self: _walks_everything() or not self.sleeve.broker.working_orders())
     @rule(sells_only=st.booleans())
@@ -496,17 +633,19 @@ class SleeveMachine(RuleBasedStateMachine):
             assert actions == sorted(actions, key=lambda action: action != 'SELL')   # SELLs first
         assert json.dumps(sleeve.gateway.journal) == journal              # propose never journals
 
+    @precondition(lambda self: self._at_the_broker() != self._reconciled_in)
     @rule()
     def reconcile(self):
         sleeve = self.sleeve
         assert sleeve.reconcile() == 0, sleeve.refusal                    # healthy evidence always settles
         for name in PRICES:
-            assert sleeve.journal(name) == sleeve.held(name), name       # every execution, once
-        receipts = [receipt.exec_id for order in sleeve.broker.orders.values() for receipt in order.receipts]
-        assert sorted(fill.exec_id for fill in sleeve.gateway.recorded) == sorted(receipts)
-        assert sleeve.reconcile() == 0
-        assert sorted(fill.exec_id for fill in sleeve.gateway.recorded) == sorted(receipts)     # again: nothing new
+            assert sleeve.journal(name) == sleeve.held(name), name       # every execution is in the journal
+        assert sorted(fill.exec_id for fill in sleeve.gateway.recorded) == _receipts(sleeve)
+        # That none is there TWICE is not this journal's to show - it is the fake's, which drops a
+        # repeated execution by itself. Over the production journal: the two pinned sequences above and
+        # P13 of tests/invariants/test_rebalance_journal_current.py.
         assert not sleeve.journal_is_behind()
+        self._reconciled_in = self._at_the_broker()
 
     # -- the operator ----------------------------------------------------------------------------
     @precondition(lambda self: self.sleeve.operator.proposals('PENDING', 'APPROVED'))
@@ -514,6 +653,15 @@ class SleeveMachine(RuleBasedStateMachine):
     def approve(self, data):
         record = data.draw(st.sampled_from(self.sleeve.operator.proposals('PENDING', 'APPROVED')))
         self.sleeve.operator.approve(record)
+
+    @precondition(lambda self: [record for record in self.sleeve.operator.proposals('PENDING', 'APPROVED')
+                                if float(record.quantity or 0) >= 2])
+    @rule(data=st.data())
+    def approve_as_two_orders(self, data):
+        """The server sends the proposal as two broker orders; both order ids are on the proposal."""
+        record = data.draw(st.sampled_from([record for record in self.sleeve.operator.proposals('PENDING', 'APPROVED')
+                                            if float(record.quantity or 0) >= 2]))
+        self.sleeve.operator.approve_in_two(record, data.draw(st.integers(1, int(record.quantity) - 1)))
 
     @precondition(lambda self: self.sleeve.operator.proposals('PENDING'))
     @rule(data=st.data())
@@ -539,9 +687,11 @@ class SleeveMachine(RuleBasedStateMachine):
     def cancel(self, data):
         self.sleeve.broker.cancel(data.draw(st.sampled_from(self.sleeve.broker.working_orders())).order_id)
 
+    @precondition(lambda self: self._outside_trades < 2)
     @rule(shares=st.sampled_from([15.0, 40.0, -15.0, -40.0]))
     def someone_else_trades_another_name(self, shares):
         broker = self.sleeve.broker
+        self._outside_trades += 1
         if broker.positions.get(OUTSIDE_ONLY, 0.0) + shares >= 0:
             broker.trade_outside_the_sleeve(OUTSIDE_ONLY, shares)
 
@@ -553,6 +703,6 @@ class SleeveMachine(RuleBasedStateMachine):
 
 
 SleeveMachine.TestCase.settings = settings(
-    max_examples=100, stateful_step_count=30, deadline=None,
+    max_examples=250, stateful_step_count=30, deadline=None,
     suppress_health_check=[HealthCheck.too_slow, HealthCheck.filter_too_much, HealthCheck.data_too_large])
 TestSleeveMachine = SleeveMachine.TestCase
