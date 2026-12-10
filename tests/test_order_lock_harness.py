@@ -15,7 +15,11 @@ was found by applying a plausible fix and watching a test say the wrong thing:
   append held for 60 s ended the run with an error instead);
 * a hold on the order lock is filed under the PLACEMENT, whichever of its
   tasks takes the lock, and ``placements_over`` waits for all of them (a
-  handler that answers and lets the placement go on runs it in another task).
+  handler that answers and lets the placement go on runs it in another task);
+* a thread the loop did not start can wait out a virtual wait, and the clock
+  still stands still while a job of the loop's is at work (a gate that gave up
+  on a read made in a thread pool of its own sent an order at 0 s that was
+  reported sent at 3600 s).
 """
 import asyncio
 import threading
@@ -100,6 +104,45 @@ def test_a_job_that_ends_before_the_run_does_is_not_cut_short():
         return seen
 
     assert run_on_virtual_clock(main) == [60.0]
+
+
+def test_a_thread_the_loop_did_not_start_waits_out_its_wait_without_moving_the_clock_under_a_job():
+    """Code under test may read in a thread pool of its own - a synchronous
+    function can only give up on a read that way. Such a thread waiting an hour
+    is a timer and nothing else. Counted like a job of the loop's, it cancelled
+    out one job that was really at work, and the clock ran to the end of the
+    hour in the middle of that job: an order sent at 0 s was reported sent at
+    3600 s, and "sent before the read had answered" could not be seen."""
+    woken_at = []
+
+    async def main(loop):
+        def reads_for_an_hour():
+            loop.takes(3600.0)
+            woken_at.append(loop.time())
+
+        reader = threading.Thread(target=reads_for_an_hour)
+        reader.start()
+        for _ in range(1000):                               # until the reader is waiting out its hour
+            if loop._parked or woken_at:
+                break
+            await asyncio.to_thread(time.sleep, 0.005)      # each of these is a job of the loop's at work
+        moved = 'the clock ran to the end of the thread\'s wait under a job that was at work'
+        assert loop.time() == 0.0 and not woken_at, moved
+        assert loop._parked, 'the thread never began its wait'
+
+        def at_work():
+            time.sleep(0.05)
+            return loop.time()
+
+        seen_by_the_job = await asyncio.to_thread(at_work)
+        assert (seen_by_the_job, loop.time()) == (0.0, 0.0) and not woken_at, moved
+        await asyncio.sleep(3600.0)
+        await asyncio.to_thread(reader.join, 10.0)
+        assert not reader.is_alive()
+        return loop.time()
+
+    assert run_on_virtual_clock(main) == 3600.0
+    assert woken_at == [3600.0]
 
 
 # --------------------------------------------------------------------------- the lock and its placements

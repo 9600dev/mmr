@@ -16,7 +16,9 @@ the CLOCK, and the edges at which the clock is read:
     for it any more. A job that should TAKE virtual time says so with
     ``sleep_in_thread``; a call that blocks the loop thread itself says so
     with ``stall`` - the clock moves and nothing else runs, which is what a
-    blocked event loop is.
+    blocked event loop is. A thread the loop did not start (code under test
+    that reads in a pool of its own) can wait out virtual time the same way;
+    it is not one of the loop's jobs and is not counted as one.
 
 ``LockLedger``
     The account order lock, recording when each placement asked for it, got
@@ -70,7 +72,9 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
         self._virtual_now = 0.0
         self._jobs_running = 0
         self._jobs_parked = 0
-        #: token -> the release of a job that is waiting out a virtual wait
+        #: the threads that are, right now, inside a job this loop handed over
+        self._job_threads: set = set()
+        #: token -> the release of a thread that is waiting out a virtual wait
         self._parked: dict = {}
         self._run_over = False
         self._waiting_since: Optional[float] = None
@@ -88,12 +92,21 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
     def run_in_executor(self, executor, func, *args):  # type: ignore[override]
         pool = executor or self._pool
         handed_over: list = []
+        job_threads = self._job_threads
 
         class _Pool:
             """Hands the job to the real pool and keeps the pool's own future for it."""
 
             def submit(self, function, *arguments):
-                handed_over.append(pool.submit(function, *arguments))
+                def in_a_thread_of_the_loop(*given):
+                    thread = threading.get_ident()
+                    job_threads.add(thread)
+                    try:
+                        return function(*given)
+                    finally:
+                        job_threads.discard(thread)
+
+                handed_over.append(pool.submit(in_a_thread_of_the_loop, *arguments))
                 return handed_over[0]
 
         self._jobs_running += 1
@@ -176,25 +189,38 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
         self._virtual_now += seconds
 
     def sleep_in_thread(self, seconds: float) -> None:
-        """Called inside a worker-thread job: that job takes ``seconds`` of virtual time."""
+        """Called off the loop thread: the calling thread waits ``seconds`` of virtual time.
+
+        Usually the caller is a job this loop handed to a worker thread: that
+        job then takes ``seconds``. It may also be a thread the loop knows
+        nothing about - code under test that reads in a thread pool of its
+        own. Such a thread was never counted as a running job, so it is not
+        counted as a parked one either: its wait is a timer and nothing else,
+        and the clock still stands still while a job of the loop's is at work.
+        (Counted as parked, it cancelled out one running job, and the clock
+        ran to the end of its wait in the middle of a journal write.)
+        """
         assert not self.on_loop_thread(), 'a blocking call on the loop thread is stall()'
         woke = threading.Event()
         token = object()
-        timers: list = []           # the timer of this wait, while the job is parked
+        timers: list = []           # the timer of this wait, while the thread is parked
+        a_job_of_the_loop = threading.get_ident() in self._job_threads
 
         def release() -> None:
             # From the timer when the virtual wait is over, or from the end of
             # the run. Either way once: the other one finds nothing to do.
             if self._parked.pop(token, None) is not None:
                 timers.pop().cancel()
-                self._jobs_parked -= 1
+                if a_job_of_the_loop:
+                    self._jobs_parked -= 1
             woke.set()
 
         def park() -> None:
             if self._run_over:
                 woke.set()
                 return
-            self._jobs_parked += 1
+            if a_job_of_the_loop:
+                self._jobs_parked += 1
             timers.append(self.call_later(seconds, release))
             self._parked[token] = release
 
