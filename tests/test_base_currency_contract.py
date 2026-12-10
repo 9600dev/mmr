@@ -13,8 +13,14 @@ quiet ways the spec does not see:
   are the spec), so the predicates are named functions here and are pinned
   by the truth tables below: weakening one fails a test.
 
-It also pins the exceptions the contract lets through unchanged, which is
-what makes the move out of ``trader/sdk.py`` behaviour-preserving.
+It also pins what makes the move out of ``trader/sdk.py`` behaviour-preserving:
+the exceptions the contract lets through unchanged, and that the contract asks
+no more of a value than the method did (a value that is a number only by
+conversion is answered as before). Where the contracted function does differ
+from the method, a condition of the contract is false, and each such place is
+stated as a test: an exception type the contract does not declare, a value
+whose own product contradicts its own number, and a result that reads
+differently the second time it is read. No real number does any of them.
 """
 import math
 from decimal import Decimal
@@ -24,7 +30,45 @@ import pytest
 
 from trader.sdk import MMR
 from trader.trading import base_currency
-from trader.trading.base_currency import _same_side, _scaled_the_way_the_rate_says, to_base
+from trader.trading.base_currency import (_can_be_valued, _same_side, _scaled_the_way_the_rate_says,
+                                          to_base)
+
+NAN, INF = float('nan'), float('inf')
+
+
+class TestCanBeValued:
+    """value, currency, rate table -> may a number come back at all?"""
+
+    @pytest.mark.parametrize(('value', 'currency', 'rates', 'accepted'), [
+        (100.0, 'USD', {'USD': 1.4}, True),
+        (-100.0, 'USD', {'USD': 1.4}, True),
+        (0.0, 'USD', {'USD': 1.4}, True),
+        (100.0, 'USD', {'USD': 1.0}, True),
+        (100.0, 'USD', {'USD': 0.5}, True),                 # below 1 is a rate
+        (100.0, 'USD', {'USD': 5e-324}, True),              # however small, if positive
+        (100.0, 'USD', {'USD': '1.4'}, True),               # text that reads as a number is used as one
+        (100.0, 'USD', {'CAD': 1.0, 'USD': 1.4}, True),
+        # the rate
+        (100.0, 'USD', {'USD': 0.0}, False),                # every position worth nothing
+        (100.0, 'USD', {'USD': -0.0}, False),
+        (100.0, 'USD', {'USD': -1.4}, False),               # a long valued as a short
+        (100.0, 'USD', {'USD': NAN}, False),
+        (100.0, 'USD', {'USD': INF}, False),
+        (100.0, 'USD', {'USD': -INF}, False),
+        # the currency
+        (100.0, 'JPY', {'USD': 1.4}, False),                # no rate for this currency
+        (100.0, 'USD', {}, False),
+        (100.0, 'usd', {'USD': 1.4}, False),                # another spelling is another key
+        (100.0, '', {'': 1.0}, False),                      # no currency, even where the table has that key
+        (100.0, None, {None: 1.0}, False),
+        (100.0, 0, {0: 1.0}, False),
+        # the value
+        (NAN, 'USD', {'USD': 1.4}, False),                  # a position IB has not marked
+        (INF, 'USD', {'USD': 1.4}, False),
+        (-INF, 'USD', {'USD': 1.4}, False),
+    ])
+    def test_truth_table(self, value, currency, rates, accepted):
+        assert _can_be_valued(value, currency, rates) is accepted
 
 
 class TestSameSide:
@@ -104,6 +148,7 @@ class TestScaledTheWayTheRateSays:
 class TestTheContractIsLive:
 
     @pytest.mark.parametrize(('predicate', 'message'), [
+        ('_can_be_valued', 'only for a finite value in a named currency'),
         ('_same_side', 'other side of zero'),
         ('_scaled_the_way_the_rate_says', 'base currency per unit of local currency'),
     ])
@@ -116,11 +161,14 @@ class TestTheContractIsLive:
             to_base(10.0, 'USD', {'USD': 1.4})
 
     def test_an_exception_the_contract_does_not_declare_is_a_contract_violation(self):
-        """The one place where the contracted function differs from the method it
-        came from: a rate table whose own lookup raises something other than
-        ValueError / TypeError / OverflowError. No caller passes one (the table
-        is the dict the RPC returned); if one ever does, it is told the
-        contract was broken instead of being handed the stray exception."""
+        """One of the places where the contracted function differs from the
+        method it came from (the others are the next-but-one test and
+        ``TestAValueThatIsANumberOnlyByConversion::
+        test_a_value_whose_own_product_contradicts_its_own_number``): a rate
+        table whose own lookup raises something other than ValueError /
+        TypeError / OverflowError. No caller passes one (the table is the dict
+        the RPC returned); if one ever does, it is told the contract was broken
+        instead of being handed the stray exception."""
         class _Broken(dict):
             def __contains__(self, key):
                 raise LookupError('the table itself is broken')
@@ -133,28 +181,114 @@ class TestTheContractIsLive:
         with pytest.raises(deal.PostContractError):
             MMR._to_base(10.0, 'USD', {'USD': 1.4})
 
+    def test_the_condition_that_the_result_is_finite_is_there_too(self):
+        """It has no predicate to stand on its head: the body refuses a product
+        that is not finite, and the contract's first condition says the same
+        of what is returned. A result that stops being finite between the
+        body's look and the contract's shows the condition is evaluated - and
+        is the third place where the contracted function differs from the
+        method it came from, which read the result once and returned it."""
+        class Decaying:
+            """Finite the first time it is read, infinite ever after."""
+            reads = 0
+
+            def __float__(self):
+                self.reads += 1
+                return 14.0 if self.reads == 1 else INF
+
+        with pytest.raises(deal.PostContractError, match='always a finite number'):
+            to_base(_Money(10.0, times=lambda amount, rate: Decaying()), 'USD', {'USD': 1.4})
+
 
 class TestWhatTheContractLetsThrough:
     """The exceptions a caller saw before the conversion carried a contract are
     the exceptions it sees now: none is wrapped in a contract error."""
 
     @pytest.mark.parametrize(('value', 'rates', 'exception', 'text'), [
+        # raised by the function, in its own words
         (100.0, {}, ValueError, "FX rate unavailable for 'USD'"),
         (100.0, {'USD': 0.0}, ValueError, "invalid FX valuation for 'USD'"),
         (float('nan'), {'USD': 1.4}, ValueError, "invalid FX valuation for 'USD'"),
         (1e308, {'USD': 1e10}, ValueError, "FX valuation overflow for 'USD'"),
-        (100.0, {'USD': 'one point four'}, ValueError, 'could not convert string to float'),
-        (100.0, {'USD': None}, TypeError, 'NoneType'),
-        (None, {'USD': 1.4}, TypeError, 'must be real number'),
-        (Decimal('100'), {'USD': 1.4}, TypeError, 'Decimal'),
-        (100.0, {'USD': 10 ** 400}, OverflowError, 'too large'),
-        (10 ** 400, {'USD': 1.4}, OverflowError, 'too large'),
+        # raised by the interpreter on the function's behalf: the type is what
+        # a caller can rely on, the wording is CPython's and is not pinned
+        (100.0, {'USD': 'one point four'}, ValueError, ''),
+        (100.0, {'USD': None}, TypeError, ''),
+        (None, {'USD': 1.4}, TypeError, ''),
+        (Decimal('100'), {'USD': 1.4}, TypeError, ''),
+        (100.0, {'USD': 10 ** 400}, OverflowError, ''),
+        (10 ** 400, {'USD': 1.4}, OverflowError, ''),
     ])
     def test_exception_type_and_text(self, value, rates, exception, text):
         with pytest.raises(exception) as raised:
             to_base(value, 'USD', rates)
         assert type(raised.value) is exception and text in str(raised.value)
         assert not isinstance(raised.value, deal.ContractError)
+
+
+class _Money:
+    """A number only by conversion: ``float()`` and ``*`` work, nothing else does
+    (no ordering, no ``abs``). ``times`` is what its own ``*`` answers."""
+
+    def __init__(self, amount, times=lambda amount, rate: amount * rate):
+        self.amount, self._times = amount, times
+
+    def __float__(self):
+        return float(self.amount)
+
+    def __mul__(self, rate):
+        return self._times(self.amount, rate)
+
+
+class TestAValueThatIsANumberOnlyByConversion:
+    """The method this function came from asked two things of a value: that
+    ``math.isfinite`` accept it and that it multiply with a float. The contract
+    must not ask more - evaluated on the value itself (``value > 0``) it
+    refused such a value with a ``TypeError`` from inside a predicate, where
+    the method returned the product. It is evaluated on ``float(value)`` and
+    ``float(result)``, which the body has already required to exist."""
+
+    @pytest.mark.parametrize('convert', [to_base, MMR._to_base], ids=['to_base', 'MMR._to_base'])
+    @pytest.mark.parametrize(('amount', 'rate', 'expected'), [
+        (10.0, 1.4, 10.0 * 1.4), (-10.0, 1.4, -10.0 * 1.4), (10.0, 0.9, 10.0 * 0.9), (0.0, 1.4, 0.0),
+        (7, 2, 14.0),
+    ])
+    def test_it_is_answered_with_its_own_product(self, convert, amount, rate, expected):
+        assert convert(_Money(amount), 'USD', {'USD': rate}) == expected
+
+    @pytest.mark.parametrize('convert', [to_base, MMR._to_base], ids=['to_base', 'MMR._to_base'])
+    def test_a_product_that_is_itself_such_a_value_is_handed_back_as_it_is(self, convert):
+        boxed = _Money(10.0, times=lambda amount, rate: _Money(amount * rate))
+        result = convert(boxed, 'USD', {'USD': 1.4})
+        assert isinstance(result, _Money) and result.amount == 10.0 * 1.4
+
+    @pytest.mark.parametrize('convert', [to_base, MMR._to_base], ids=['to_base', 'MMR._to_base'])
+    @pytest.mark.parametrize('rate', [1.4, 1.0, 0.9])
+    def test_a_test_double_is_answered_with_its_own_product(self, convert, rate):
+        """What a caller under test hands over when its position row is a mock."""
+        from unittest.mock import MagicMock
+        value = MagicMock()
+        assert convert(value, 'USD', {'USD': rate}) is value.__mul__.return_value
+
+    @pytest.mark.parametrize('convert', [to_base, MMR._to_base], ids=['to_base', 'MMR._to_base'])
+    @pytest.mark.parametrize(('amount', 'rate'), [(NAN, 1.4), (INF, 1.4), (10.0, 0.0), (1e308, 1e10)])
+    def test_it_is_refused_like_any_other_value(self, convert, amount, rate):
+        with pytest.raises(ValueError):
+            convert(_Money(amount), 'USD', {'USD': rate})
+
+    @pytest.mark.parametrize(('times', 'message'), [
+        (lambda amount, rate: -amount * rate, 'other side of zero'),
+        (lambda amount, rate: amount / rate, 'base currency per unit of local currency'),
+    ])
+    def test_a_value_whose_own_product_contradicts_its_own_number(self, times, message):
+        """Another place where the contracted function differs from the method
+        it came from. The method returned whatever the value's ``*`` produced;
+        the contract compares that with the number the value converts to, and a
+        value whose product is on the other side of zero, or scaled against
+        the rate, is a broken conversion - reported, not returned. No real
+        number does this, and no caller passes anything else."""
+        with pytest.raises(deal.PostContractError, match=message):
+            to_base(_Money(10.0, times=times), 'USD', {'USD': 1.4})
 
 
 class TestTheArithmetic:

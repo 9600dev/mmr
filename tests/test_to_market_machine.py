@@ -603,12 +603,15 @@ class TestWhenItIsConverted:
     def test_the_stop_carried_over_is_the_orders_own(self):
         """Other stops rest in the same book, earlier than this order's: the one
         that protects the SHOP position and the stop leg of another AMD entry.
-        The replacement carries its own leg's price, not theirs."""
+        The order's own take-profit leg comes before its stop as well. The
+        replacement carries its own stop leg's price: not theirs, and not
+        nothing because a leg that is not a stop was met first."""
         floor = _floor(0)
         floor.rest('SELL', 200, contract=SHOP, order_type='STP', stop=90)
         another_entry = floor.rest('BUY', 10)
         floor.rest('SELL', 10, order_type='STP', parent=another_entry.order_id, stop=85)
         entry = floor.rest('BUY', 40)
+        floor.rest('SELL', 40, order_type='LMT', parent=entry.order_id)          # its take-profit leg
         floor.rest('SELL', 40, order_type='STP', parent=entry.order_id, stop=75)
 
         assert floor.to_market(entry, script=[('end', 'Cancelled', 'reported')]).is_success()

@@ -59,6 +59,33 @@ class TestItMultipliesByTheRate:
     def test_a_value_that_multiplies_with_a_float_is_converted(self, value):
         assert MMR._to_base(value, 'USD', RATES) == float(value) * 1.40
 
+    def test_a_value_that_is_a_number_only_by_conversion_is_converted(self):
+        """All the method asks of a value is that ``math.isfinite`` accept it and
+        that it multiply with a float. It need not be ordered against a number
+        or have an absolute value - and a contract on the conversion must not
+        start asking for either (the first one did: ``TypeError`` from inside a
+        predicate, where the method returns the product)."""
+        class Money:
+            def __init__(self, amount):
+                self.amount = amount
+
+            def __float__(self):
+                return float(self.amount)
+
+            def __mul__(self, rate):
+                return self.amount * rate
+
+        assert MMR._to_base(Money(10.0), 'USD', RATES) == 10.0 * 1.40
+        assert MMR._to_base(Money(-250.0), 'AUD', RATES) == -250.0 * 0.90
+        with pytest.raises(ValueError, match="invalid FX valuation for 'USD'"):
+            MMR._to_base(Money(NAN), 'USD', RATES)
+
+    def test_a_test_double_is_handed_its_own_product(self):
+        """What reaches the conversion when a caller under test holds a mock."""
+        from unittest.mock import MagicMock
+        value = MagicMock()
+        assert MMR._to_base(value, 'USD', RATES) is value.__mul__.return_value
+
     def test_a_tiny_value_at_a_tiny_rate_can_round_to_zero(self):
         """Not a refusal today: the product underflows and the answer is 0.0."""
         assert MMR._to_base(1e-300, 'JPY', {'JPY': 1e-300}) == 0.0
