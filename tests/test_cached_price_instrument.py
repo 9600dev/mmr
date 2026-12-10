@@ -15,6 +15,16 @@ messages with bid != ask != last != close, so a record taken from the wrong
 Ticker, or from the wrong field of the right one, is a different number. The
 order goes through the real Trader, gates and chokepoint of the review
 harness; the quote it is valued on comes from the real quote path.
+
+"Its own instrument" is the conId, not the ticker. An option and its
+underlying share a symbol; two strikes of one underlying share everything
+but the strike; so do two listings of one company (BHP in Sydney and in New
+York). A lookup that keeps the first Ticker with the order's SYMBOL agrees
+with the right one whenever every instrument in the cache has a different
+ticker - so the second half of this file puts a NAMESAKE (same symbol,
+another conId, another price) AHEAD of the order's own Ticker, on opens and
+on exits: three option contracts at a 5.00 premium are worth 1,500 to the
+turnover budget, not the 3,000 their underlying's 10.00 would make them.
 """
 import datetime as dt
 from types import SimpleNamespace
@@ -39,6 +49,16 @@ OWN_QUOTE = dict(bid=9.0, ask=12.0, last=10.0, close=11.0, volume=1_000.0)
 CHEAP_QUOTE = dict(bid=0.04, ask=0.06, last=0.05, close=0.07, volume=10.0)
 DEAR_QUOTE = dict(bid=499.0, ask=502.0, last=500.0, close=501.0, volume=10.0)
 JPY_TO_BASE = 0.0065
+
+# Instruments that share OWN's ticker ('AUDIT') and nothing else. OPTION, above, is one: its underlying is OWN.
+NAMESAKE = Stock('AUDIT', 'SMART', 'USD', conId=777, primaryExchange='ARCA')        # a second listing, at twice the price
+PENNY_NAMESAKE = Stock('AUDIT', 'SMART', 'USD', conId=778, primaryExchange='PINK')  # ... and one at five cents
+NAMESAKE_QUOTE = dict(bid=19.0, ask=22.0, last=20.0, close=21.0, volume=500.0)
+PREMIUM = dict(bid=4.9, ask=5.1, last=5.0, close=4.5, volume=40.0)                  # the option's own quote
+# ... and one that shares everything with OPTION but its strike and its conId: symbol, security type, expiry,
+# right, multiplier, exchange and currency are the same.
+OTHER_STRIKE = Option('AUDIT', '20261218', 150, 'C', 'SMART', multiplier='100', conId=201, currency='USD')
+OTHER_STRIKE_PREMIUM = dict(bid=51.5, ask=52.5, last=52.0, close=51.0, volume=4.0)
 
 
 def _world(*, held=0, portfolio_value=1_000_000, streams=((CHEAP, CHEAP_QUOTE), (OWN, OWN_QUOTE), (DEAR, DEAR_QUOTE)),
@@ -98,10 +118,13 @@ async def test_a_market_open_is_recorded_at_its_own_instruments_price_not_a_neig
 @pytest.mark.asyncio
 @pytest.mark.parametrize('others', [
     ((CHEAP, CHEAP_QUOTE),), ((DEAR, DEAR_QUOTE),), ((CHEAP, CHEAP_QUOTE), (DEAR, DEAR_QUOTE)), (),
-], ids=['one-cheap-neighbour', 'one-dear-neighbour', 'two-neighbours', 'empty-cache'])
+    ((NAMESAKE, NAMESAKE_QUOTE),), ((OPTION, PREMIUM), (NAMESAKE, NAMESAKE_QUOTE)),
+], ids=['one-cheap-neighbour', 'one-dear-neighbour', 'two-neighbours', 'empty-cache',
+        'a-namesake', 'its-own-option-and-a-namesake'])
 async def test_an_instrument_with_no_stream_of_its_own_is_recorded_as_not_evaluable(others):
     """An exit (no price needed to place it) of an instrument nothing is
-    streaming: there is no price to hand, and a neighbour's is not one."""
+    streaming: there is no price to hand, and a neighbour's is not one -
+    whether or not the neighbour carries the same ticker."""
     trader, wire = _world(held=100, streams=others)
     try:
         result = await _place(trader, 'expressive', OWN, 'SELL', 100)
@@ -168,15 +191,88 @@ async def test_the_record_is_in_the_base_currency_and_counts_the_multiplier(cont
         trader.order_tracker.close(timeout=1)
 
 
+# --------------------------------------------------------------------------- its own instrument is the conId, not the ticker
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['expressive', 'direct'])
-async def test_the_daily_opening_budget_is_spent_at_the_orders_own_price(path):
+@pytest.mark.parametrize('ordered, quote, ahead, ahead_quote, expected', [
+    (NAMESAKE, NAMESAKE_QUOTE, OWN, OWN_QUOTE, 100 * 20.0),
+    (OWN, OWN_QUOTE, NAMESAKE, NAMESAKE_QUOTE, 100 * 10.0),
+], ids=['the-second-listing', 'the-first-listing'])
+async def test_a_market_open_is_recorded_at_its_own_price_when_a_namesake_streams_ahead_of_it(
+        path, ordered, quote, ahead, ahead_quote, expected):
+    """Two listings of one ticker, the OTHER one first in the cache. 100
+    shares at 20.00 are 2,000 and 100 at 10.00 are 1,000, whichever listing
+    happened to be streamed first."""
+    trader, wire = _world(streams=((ahead, ahead_quote), (ordered, quote), (DEAR, DEAR_QUOTE)))
+    try:
+        cached = [(ticker.contract.symbol, ticker.contract.conId) for ticker in wire.ib.tickers()]
+        assert cached[:2] == [('AUDIT', ahead.conId), ('AUDIT', ordered.conId)], (
+            'the fixture: the same ticker twice, the order\'s own Ticker second')
+        result = await _place(trader, path, ordered, 'BUY', 100)
+        assert result.is_success(), result.error
+        (record,) = _records(trader)
+        assert record['notional_evaluable'] is True
+        assert record['notional'] == expected, (
+            f'100 x the last trade of conId {ordered.conId}; {100 * ahead_quote["last"]:,.0f} is the price of '
+            f'conId {ahead.conId}, which only shares its ticker')
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'direct'])
+@pytest.mark.parametrize('ahead, ahead_quote', [(OWN, OWN_QUOTE), (OTHER_STRIKE, OTHER_STRIKE_PREMIUM)],
+                         ids=['its-underlying-ahead', 'another-strike-ahead'])
+async def test_an_option_exit_is_recorded_at_its_own_premium_not_at_a_namesakes_price(path, ahead, ahead_quote):
+    """The commonest namesakes there are. An option's symbol IS its
+    underlying's, and a book that holds the option usually streams the stock;
+    two strikes of one underlying differ in nothing but the strike and the
+    conId. SELL 3 contracts at a 5.00 premium x100 is 1,500 - valued at the
+    underlying's 10.00 it would be 3,000, at the other strike's 52.00
+    premium 15,600."""
+    trader, wire = _world(held=3, contract=OPTION, streams=((ahead, ahead_quote), (OPTION, PREMIUM), (DEAR, DEAR_QUOTE)))
+    try:
+        cached = [(ticker.contract.symbol, ticker.contract.conId) for ticker in wire.ib.tickers()]
+        assert cached[:2] == [('AUDIT', ahead.conId), ('AUDIT', OPTION.conId)], 'the fixture: the namesake first'
+        result = await _place(trader, path, OPTION, 'SELL', 3)
+        assert result.is_success(), result.error
+        (record,) = _records(trader)
+        assert record['notional_evaluable'] is True
+        assert record['notional'] == pytest.approx(3 * 5.0 * 100), (
+            f'recorded {record["notional"]}: 3 x the last {ahead_quote["last"]} of conId {ahead.conId} x100 is '
+            f'{3 * ahead_quote["last"] * 100:,.0f}')
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'direct'])
+async def test_a_stock_exit_is_recorded_at_its_own_price_when_its_option_streams_ahead_of_it(path):
+    """... and the other way round: SELL 100 shares at 10.00 is 1,000, not the
+    500 that 100 x the option's 5.00 premium would make it."""
+    trader, wire = _world(held=100, streams=((OPTION, PREMIUM), (OWN, OWN_QUOTE), (DEAR, DEAR_QUOTE)))
+    try:
+        cached = [(ticker.contract.symbol, ticker.contract.conId) for ticker in wire.ib.tickers()]
+        assert cached[:2] == [('AUDIT', OPTION.conId), ('AUDIT', OWN.conId)], 'the fixture: the option first'
+        result = await _place(trader, path, OWN, 'SELL', 100)
+        assert result.is_success(), result.error
+        (record,) = _records(trader)
+        assert record['notional_evaluable'] is True and record['notional'] == 100 * 10.0, record['notional']
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['expressive', 'direct'])
+@pytest.mark.parametrize('cheap', [CHEAP, PENNY_NAMESAKE], ids=['another-ticker-ahead', 'a-namesake-ahead'])
+async def test_the_daily_opening_budget_is_spent_at_the_orders_own_price(path, cheap):
     """The harm: the turnover cap sums the recorded figure. Two market opens
     of 100 shares at about 10 against a 1,500 daily budget - the second must
     be refused. Recorded at the five-cent neighbour's price the first open
-    costs the budget 5 and the cap is exceeded without a word."""
+    costs the budget 5 and the cap is exceeded without a word - and the
+    neighbour may carry the order's own ticker."""
     limits = RiskLimits(max_daily_open_notional=1_500.0)
-    trader, wire = _world(limits=limits, streams=((CHEAP, CHEAP_QUOTE), (OWN, OWN_QUOTE), (CHEAP_2, CHEAP_QUOTE)))
+    trader, wire = _world(limits=limits, streams=((cheap, CHEAP_QUOTE), (OWN, OWN_QUOTE), (CHEAP_2, CHEAP_QUOTE)))
     try:
         first = await _place(trader, path, OWN, 'BUY', 100)
         assert first.is_success(), first.error
