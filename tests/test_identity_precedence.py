@@ -44,9 +44,10 @@ import os
 from pathlib import Path
 from unittest.mock import MagicMock
 
+import deal
 import pytest
 import yaml
-from hypothesis import given, settings
+from hypothesis import example, given, settings
 from hypothesis import strategies as st
 
 import trader.strategy.strategy_runtime as runtime_module
@@ -833,12 +834,13 @@ class TestTheExtractedFunctionAgainstTheRecordedAnswers:
 _TEXT = st.text(alphabet=st.sampled_from('paperlivPL 0123456789.-,\tDU '), max_size=7)
 _MODE_VALUES = st.one_of(st.none(), st.sampled_from(['paper', 'live', 'Paper', ' LIVE ', 'papr', '', ' ']),
                          _TEXT, st.booleans(), st.integers(min_value=-2, max_value=5))
-_ACCOUNT_VALUES = st.one_of(st.none(), st.sampled_from(['DU111', 'U999', 'DF7', '']), _TEXT,
+_ACCOUNT_VALUES = st.one_of(st.none(), st.sampled_from(['DU111', 'U999', 'DF7', '', ' ', '\t', ' DU111 ', 'U999\n']), _TEXT,
                             st.integers(min_value=0, max_value=99999), st.booleans())
 _PORT_VALUES = st.one_of(st.none(), st.integers(min_value=-5, max_value=70000), st.sampled_from(['4004', ' 4003 ', 'abc', '', '40.5']),
                          _TEXT, st.floats(allow_nan=True, allow_infinity=True), st.booleans(),
                          st.lists(st.integers(min_value=0, max_value=9), max_size=2))
-_VARIABLE = st.one_of(st.none(), st.sampled_from(['', 'paper', 'live', 'Paper', ' live', '4004', '4003', 'abc', 'DU222', 'U888']), _TEXT)
+_VARIABLE = st.one_of(st.none(), st.sampled_from(['', 'paper', 'live', 'Paper', ' live', '4004', '4003', 'abc', 'DU222', 'U888',
+                                                  ' ', '\t', ' U888 ', 'DU222\n']), _TEXT)
 _DOCUMENTS = st.fixed_dictionaries({}, optional={
     'trading_mode': _MODE_VALUES, 'ib_account': _ACCOUNT_VALUES,
     'ib_paper_account': _ACCOUNT_VALUES, 'ib_live_account': _ACCOUNT_VALUES,
@@ -850,10 +852,24 @@ _ENVIRONMENTS = st.fixed_dictionaries({}, optional={
 ).map(lambda env: {name: value for name, value in env.items() if value is not None})
 
 
+# What a file and an environment can make the configuration raise: the mode refusal, and a
+# port that is not a whole number (int() raises ValueError for text and NaN, TypeError for a
+# list, OverflowError for infinity).
+REFUSALS = (ValueError, TypeError, OverflowError)
+
+
 def _outcome(build):
+    """What ``build`` returns, or the REFUSAL it raises, as (type name, message).
+
+    Nothing else is an answer. In particular deal's ContractError (an AssertionError) is let
+    through and fails the test: a violated postcondition of resolve_identity is a defect, not
+    a refusal to start. from_yaml and the Container's write-back call that same function, so
+    when this caught every Exception a contract that fired was a refusal on all three sides
+    - the same one, whenever deal worded it the same - and the property below passed on it.
+    """
     try:
         return build()
-    except Exception as refusal:            # noqa: BLE001 - whatever either side raises is the answer
+    except REFUSALS as refusal:
         return (type(refusal).__name__, str(refusal))
 
 
@@ -864,6 +880,12 @@ def scratch_yaml(tmp_path_factory):
 
 class TestTheFunctionAndFromYamlNeverDisagree:
     @given(document=_DOCUMENTS, env=_ENVIRONMENTS)
+    # Tried in every run, not only when they are drawn: inputs on which a wrong rule makes a
+    # contract of resolve_identity fire. On the first this property was seen to pass in review.
+    @example(document={'trading_mode': 'paper', 'ib_paper_account': 'DU111'}, env={'IB_ACCOUNT': ' U888 '})
+    @example(document={'trading_mode': 'live', 'ib_live_account': 'U999'}, env={'IB_ACCOUNT': ' '})
+    @example(document={'trading_mode': 'paper', 'ib_paper_account': ' DU111 '}, env={})
+    @example(document={'trading_mode': 'live', 'ib_paper_account': 'DU111'}, env={'TRADING_MODE': '\t'})
     @settings(max_examples=400, deadline=None)
     def test_for_any_file_and_environment(self, scratch_yaml, document, env):
         """For ALL documents and environments over the keys the rule reads: from_yaml on the
@@ -873,6 +895,9 @@ class TestTheFunctionAndFromYamlNeverDisagree:
         Also what the moved lines used to say in so many words: with no IB_ACCOUNT /
         IB_SERVER_PORT, the active account and port are the typed config's OWN per-mode
         fields (so the loop that fills those and the function cannot read a key differently).
+
+        A contract that fires on any of the three sides is neither an answer nor a refusal:
+        it is not caught here and fails the property (``_outcome``).
         """
         scratch_yaml.write_text(yaml.safe_dump(document))
         parsed = yaml.safe_load(scratch_yaml.read_text()) or {}
@@ -893,6 +918,19 @@ class TestTheFunctionAndFromYamlNeverDisagree:
             else:
                 assert config == expected
             assert _outcome(lambda: written_back(Container(str(scratch_yaml)))) == expected
+
+    def test_a_violated_contract_is_not_an_answer_the_comparison_accepts(self):
+        """The property above is only as good as this: what it compares are answers and
+        refusals, and a contract that fires is neither."""
+        def violated():
+            raise deal.PostContractError('a non-empty IB_ACCOUNT is the account, whatever the mode')
+
+        with pytest.raises(deal.ContractError):
+            _outcome(violated)
+        assert _outcome(lambda: int('abc')) == ('ValueError', "invalid literal for int() with base 10: 'abc'")
+        assert _outcome(lambda: int([4003])) == (
+            'TypeError', "int() argument must be a string, a bytes-like object or a real number, not 'list'")
+        assert _outcome(lambda: int(float('inf'))) == ('OverflowError', 'cannot convert float infinity to integer')
 
 
 def typed_fields(config: MMRConfig) -> tuple:
