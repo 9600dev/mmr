@@ -202,6 +202,82 @@ class FarmMachine(RuleBasedStateMachine):
         self.model.reset()
         self.lost = self.back = 0
 
+    # -- what an outage looks like, one step each ----------------------------------------------
+    # Left to the single messages above, a sequence seldom gets as far as the
+    # alert: three classes have to go down, stay down for a minute and be asked
+    # about before one of them recovers or the connection is replaced. Measured
+    # on those rules alone, 18 runs of 200 sequences: the pulse asked 10,804
+    # times and heard 'lost' 44 times and 'back' once, so what the machine says
+    # about the alert did not fail when the alert was wrong. The rules below
+    # are what the gateway did on 2026-12-09, each as ONE step, with every
+    # other message still free to arrive in between. With them, 20 runs of 400
+    # sequences: 'lost' about 220 times a run and 'back' about 65, never fewer
+    # than 146 and 24.
+
+    @rule(data=st.data())
+    def the_gateway_loses_ibkr(self, data) -> None:
+        """Every class reports one or two of its farms broken, a few seconds
+        apart, in any order (2026-12-09: apachmds, afarm, ushmds, secdefil and
+        usfarm within 22 s)."""
+        reports = [(kind, name) for kind in (MARKET, HISTORY, SECDEF)
+                   for name in data.draw(st.lists(st.sampled_from(FARMS[kind]), min_size=1, max_size=2, unique=True))]
+        for position, (kind, name) in enumerate(data.draw(st.permutations(reports))):
+            if position:
+                self.now += data.draw(st.sampled_from([0.0, 0.5, 3.0, 9.0]))
+            message = _broken_message(kind, name)
+            assert self.farms.note(BROKEN_CODE[kind], message, self.now) is True
+            self.model.broken(kind, name, message, self.now)
+
+    def _reported_ok(self, kind, name, code) -> None:
+        assert self.farms.note(code, _ok_message(code, name), self.now) is True
+        self.model.ok(kind, name)
+
+    @precondition(lambda self: self.model.down)
+    @rule(data=st.data())
+    def a_farm_that_is_down_is_reported_ok(self, data) -> None:
+        kind, name = data.draw(st.sampled_from(sorted(self.model.down)))
+        self._reported_ok(kind, name, data.draw(st.sampled_from(sorted(c for c in OK_CODES if OK_CODES[c] == kind))))
+
+    @precondition(lambda self: self.model.down)
+    @rule(data=st.data())
+    def the_gateway_reaches_ibkr_again(self, data) -> None:
+        """Every farm that is down reports OK, a few seconds apart, in any
+        order (2026-12-09: secdefil, apachmds, afarm, ushmds and usfarm within
+        37 s)."""
+        for position, (kind, name) in enumerate(data.draw(st.permutations(sorted(self.model.down)))):
+            if position:
+                self.now += data.draw(st.sampled_from([0.0, 0.5, 5.0]))
+            if (kind, name) in self.model.down:             # an OK that named no farm has spoken for its class
+                self._reported_ok(kind, name, min(c for c in OK_CODES if OK_CODES[c] == kind))
+
+    @precondition(lambda self: self.model.down)
+    @rule(data=st.data(), apart=st.sampled_from([0.0, 0.5, 2.0]))
+    def a_farm_that_is_down_comes_back_and_breaks_again(self, data, apart) -> None:
+        """Single farms flap (2026-12-09: apachmds broken and OK 6 ms apart).
+        When it was the only farm of its class that was down, the class's
+        clock starts again - and nothing has ended."""
+        kind, name = data.draw(st.sampled_from(sorted(self.model.down)))
+        self._reported_ok(kind, name, min(c for c in OK_CODES if OK_CODES[c] == kind))
+        self.now += apart
+        message = _broken_message(kind, name)
+        assert self.farms.note(BROKEN_CODE[kind], message, self.now) is True
+        self.model.broken(kind, name, message, self.now)
+
+    @rule(beats=st.integers(min_value=1, max_value=4))
+    def the_pulse_asks_on_its_thirty_second_beat(self, beats) -> None:
+        for _ in range(beats):
+            self.now += 30.0
+            self.the_pulse_asks_whether_to_say_something()
+
+    @precondition(lambda self: self.model.every_class_down_for(self.now) is not None
+                  and self.model.every_class_down_for(self.now) < ALERT_AFTER)
+    @rule()
+    def the_pulse_asks_at_the_instant_every_class_has_been_down_for_a_minute(self) -> None:
+        """The boundary itself: a full minute is enough."""
+        self.now += ALERT_AFTER - self.model.every_class_down_for(self.now)
+        assert self.model.every_class_down_for(self.now) == ALERT_AFTER     # every step is a multiple of 0.5 s: exact
+        self.the_pulse_asks_whether_to_say_something()
+
     @invariant()
     def the_tracker_and_the_model_agree(self) -> None:
         _agree(self.farms, self.model, self.now)
@@ -217,7 +293,7 @@ class FarmMachine(RuleBasedStateMachine):
         assert self.farms.every_class_down_for(self.now + 10_000.0) is None
 
 
-FarmMachine.TestCase.settings = settings(max_examples=200, stateful_step_count=30, deadline=None)
+FarmMachine.TestCase.settings = settings(max_examples=400, stateful_step_count=50, deadline=None)
 TestFarmMachine = FarmMachine.TestCase
 
 
@@ -231,6 +307,16 @@ _EVENT = st.one_of(
     st.tuples(st.just('other'), st.sampled_from(NOT_FARM_CODES), st.integers(0, 3)),
     st.tuples(st.just('wait'), st.sampled_from([1, 20, 30, 59, 60, 61, 90]), st.just(0)),
     st.tuples(st.just('pulse'), st.just(0), st.just(0)),
+    # What an outage looks like, one event each (see FarmMachine): a list of
+    # the single messages above is seven or eight events long on average and
+    # seldom gets as far as the alert ('lost' 62 times and 'back' 6 times in
+    # 18 runs of 1,000 timelines; with these, about 130 and 13 times a run).
+    st.tuples(st.just('every class'), st.sampled_from([0, 3, 9]), st.integers(0, 3)),
+    st.tuples(st.just('beats'), st.integers(1, 4), st.just(0)),
+    st.tuples(st.just('the minute'), st.just(0), st.just(0)),
+    st.tuples(st.just('recovers'), st.integers(0, 1), st.integers(0, 7)),
+    st.tuples(st.just('flaps'), st.integers(0, 1), st.integers(0, 7)),
+    st.tuples(st.just('new connection'), st.just(0), st.just(0)),
 )
 
 
@@ -256,6 +342,35 @@ def test_for_any_timeline_the_list_the_clock_and_the_alert_are_the_models(events
             assert farms.note(which, 'not a farm message:usfarm', now) is False
         elif what == 'wait':
             now += which
+        elif what == 'every class':                         # the gateway loses IBKR: a farm of each class,
+            for position, kind in enumerate((MARKET, HISTORY, SECDEF)):         # `which` seconds apart
+                now += which if position else 0
+                name = FARMS[kind][index % len(FARMS[kind])]
+                message = _broken_message(kind, name)
+                assert farms.note(BROKEN_CODE[kind], message, now) is True
+                model.broken(kind, name, message, now)
+        elif what == 'beats':                               # the pulse, every thirty seconds
+            for _ in range(which):
+                now += 30
+                assert farms.alert(now) == model.alert(now)
+        elif what == 'the minute':                          # the pulse asks at the instant the outage is a minute old
+            outage = model.every_class_down_for(now)
+            if outage is not None and outage < ALERT_AFTER:
+                now += ALERT_AFTER - outage
+            assert farms.alert(now) == model.alert(now)
+        elif what in ('recovers', 'flaps'):                 # a farm that IS down reports OK - and, flapping,
+            if model.down:                                  # is reported broken again at once
+                kind, name = sorted(model.down)[index % len(model.down)]
+                codes = sorted(code for code in OK_CODES if OK_CODES[code] == kind)
+                assert farms.note(codes[which % len(codes)], _ok_message(codes[which % len(codes)], name), now) is True
+                model.ok(kind, name)
+                if what == 'flaps':
+                    message = _broken_message(kind, name)
+                    assert farms.note(BROKEN_CODE[kind], message, now) is True
+                    model.broken(kind, name, message, now)
+        elif what == 'new connection':
+            farms.reset()
+            model.reset()
         else:
             assert farms.alert(now) == model.alert(now)
         _agree(farms, model, now)
@@ -381,6 +496,61 @@ def test_pinned_no_longer_is_not_said_while_every_class_still_has_a_broken_farm(
     farms.note(2104, 'Market data farm connection is OK:afarm', 170.0)
     assert farms.alert(170.0) == 'back'
     assert farms.alert(171.0) is None
+
+
+def test_pinned_an_outage_is_announced_once_whatever_else_arrives_before_it_ends():
+    """(Wrong implementations, found by seeding them: the note that this
+    outage has been announced is dropped by a message that is not about a
+    farm's state - 2119 "is connecting", IB's own 1100 / 1102, a 10197 - or by
+    a repeated broken message, or by an OK about a farm that was not down.)
+    The same outage is then announced again at the next pulse and at the one
+    after: an ERROR every thirty seconds for as long as it lasts, which is how
+    the one alert there is gets filtered out. The gateway sends these while
+    its farms are down (2026-12-09: 1100, every broken message again and two
+    farms "connecting", all before the first OK), and until this example no
+    test that interleaved them with the alert reached the alert often enough
+    to notice."""
+    farms = FarmStatus()
+    farms.note(2105, 'HMDS data farm connection is broken:apachmds', 37.0)
+    farms.note(2103, 'Market data farm connection is broken:afarm', 44.0)
+    farms.note(2157, 'Sec-def data farm connection is broken:secdefil', 50.0)
+    assert farms.alert(109.0) is None
+    assert farms.alert(110.0) == 'lost'
+    arrives_meanwhile = [
+        (2119, 'Market data farm is connecting:afarm'),
+        (1100, 'Connectivity between IBKR and Trader Workstation has been lost'),
+        (10197, 'No market data during competing live session'),
+        (1102, 'Connectivity between IBKR and Trader Workstation has been restored - data maintained'),
+        (2103, 'Market data farm connection is broken:afarm'),      # the gateway repeats itself
+        (2105, 'HMDS data farm connection is broken:ushmds'),       # one more farm of a class that is down
+        (2104, 'Market data farm connection is OK:usfarm'),         # an OK about a farm that was not down
+        (2106, 'HMDS data farm connection is OK:apachmds'),         # a farm is back; another of its class is not
+    ]
+    for step, (code, message) in enumerate(arrives_meanwhile):
+        at = 140.0 + 20.0 * step
+        farms.note(code, message, at)
+        assert farms.alert(at) is None, f'after {code} "{message}" the pulse said something about the same outage'
+    assert farms.down() == ['afarm', 'secdefil', 'ushmds']
+    # A recovery ends it - once, when a class has no broken farm left ...
+    farms.note(2158, 'Sec-def data farm connection is OK:secdefil', 330.0)
+    assert farms.alert(330.0) == 'back'
+    for code, message in arrives_meanwhile[:4]:
+        farms.note(code, message, 331.0)
+        assert farms.alert(331.0) is None
+    # ... and the next outage is a new one, announced after its own minute.
+    farms.note(2157, 'Sec-def data farm connection is broken:secdefil', 400.0)
+    assert farms.alert(459.0) is None
+    assert farms.alert(460.0) == 'lost'
+    # So is the outage a NEW connection finds: it has said nothing yet.
+    farms.reset()
+    assert farms.down() == [] and farms.alert(461.0) is None
+    for code, message in [(2103, 'Market data farm connection is broken:afarm'),
+                          (2105, 'HMDS data farm connection is broken:ushmds'),
+                          (2157, 'Sec-def data farm connection is broken:secdefil')]:
+        farms.note(code, message, 470.0)
+    assert farms.alert(529.0) is None
+    assert farms.alert(530.0) == 'lost'
+    assert farms.alert(560.0) is None
 
 
 @pytest.mark.parametrize('code', sorted(OK_CODES))
