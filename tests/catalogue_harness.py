@@ -1,0 +1,272 @@
+"""The stack a symbol is resolved through, with nothing replaced but IB.
+
+What a test gets from here is the production path from the text an operator
+types to the contract that would be sent:
+
+    mmr_cli.build_parser() / dispatch()            real
+    trader.sdk.MMR                                 real
+    the RPC wire (msgpack + the restricted dill)   real codec, no socket
+    TraderServiceApi.resolve_symbol / _contract    real
+    Trader.resolve_symbol / resolve_contract       real
+    UniverseAccessor on a DuckDB file              real, one file per test
+    IB (reqContractDetailsAsync)                   SCRIPTED: a function Contract -> [ContractDetails]
+
+The decisions under test (which stored row answers, which listing is chosen,
+what is asked of IB, what a writer stores) are never stubbed. Orders and
+quotes stop at the RPC boundary: ``place_order_simple`` and ``get_snapshot``
+record the contract they were handed, because which contract arrives there IS
+the answer to "what does this symbol mean".
+
+Not a test module (no ``test_`` prefix): imported by the catalogue / resolver
+test files in ``tests/`` and ``tests/invariants/``.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import os
+from types import SimpleNamespace
+from typing import Callable, Iterable, List, Optional
+
+from ib_async import Contract, ContractDetails
+
+from trader.common.ib_compat import new_ticker
+from trader.common.reactivex import SuccessFail
+from trader.data.data_access import SecurityDefinition
+from trader.data.universe import UniverseAccessor
+from trader.messaging.clientserver import pack, unpack
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.sdk import MMR
+from trader.trading.trading_runtime import Trader
+
+LIBRARY = 'Universes'
+
+
+# ---------------------------------------------------------------------------
+# Instruments. Deliberately not unit: two listings under one ticker in two
+# currencies, two under one ticker in ONE currency, a ticker that is a number,
+# a number that is a conId, an option with a multiplier, a future, two forex
+# pairs with one base currency.
+# ---------------------------------------------------------------------------
+
+def details(con_id, symbol, exchange, primary, currency, sec_type='STK', valid='',
+            multiplier='', long_name='') -> ContractDetails:
+    """One row of IB's answer to reqContractDetails."""
+    return ContractDetails(
+        contract=Contract(conId=con_id, symbol=symbol, secType=sec_type, exchange=exchange,
+                          primaryExchange=primary, currency=currency, multiplier=multiplier),
+        validExchanges=valid, longName=long_name)
+
+
+def definition(con_id, symbol, exchange, primary, currency, sec_type='STK', valid='',
+               multiplier='', long_name='') -> SecurityDefinition:
+    """The catalogue row production builds from that answer."""
+    return SecurityDefinition.from_contract_details(
+        details(con_id, symbol, exchange, primary, currency, sec_type=sec_type, valid=valid,
+                multiplier=multiplier, long_name=long_name))
+
+
+BHP_ASX = dict(con_id=4036812, symbol='BHP', exchange='ASX', primary='ASX', currency='AUD', valid='ASX,SMART')
+BHP_ADR = dict(con_id=4721, symbol='BHP', exchange='NYSE', primary='NYSE', currency='USD', valid='SMART,NYSE')
+# One ticker, one currency, two instruments (STMicroelectronics in Paris and in Milan).
+STM_PARIS = dict(con_id=1001, symbol='STM', exchange='SBF', primary='SBF', currency='EUR', valid='SBF,SMART')
+STM_MILAN = dict(con_id=1002, symbol='STM', exchange='BVME', primary='BVME', currency='EUR', valid='BVME,SMART')
+# conId 4391 is AMD; the TICKER 4391 is a Tokyo listing (the 2026-11 incident).
+AMD = dict(con_id=4391, symbol='AMD', exchange='SMART', primary='NASDAQ', currency='USD', valid='SMART,NASDAQ')
+TOKYO_4391 = dict(con_id=128221987, symbol='4391', exchange='TSEJ', primary='TSEJ', currency='JPY',
+                  valid='TSEJ,SMART')
+AAPL_PUT = dict(con_id=700010, symbol='AAPL', exchange='SMART', primary='', currency='USD', sec_type='OPT',
+                multiplier='100')
+ES_DEC = dict(con_id=495512563, symbol='ES', exchange='CME', primary='', currency='USD', sec_type='FUT',
+              multiplier='50')
+EURUSD = dict(con_id=12087792, symbol='EUR', exchange='IDEALPRO', primary='', currency='USD', sec_type='CASH')
+EURGBP = dict(con_id=12087807, symbol='EUR', exchange='IDEALPRO', primary='', currency='GBP', sec_type='CASH')
+
+AUDJPY = dict(con_id=14433412, symbol='AUD', exchange='IDEALPRO', primary='', currency='JPY', sec_type='CASH')
+
+IDEALPRO_PAIRS = {('EUR', 'USD'): 12087792, ('EUR', 'GBP'): 12087807, ('USD', 'JPY'): 15016059,
+                  ('GBP', 'JPY'): 14321016, ('AUD', 'USD'): 14433401, ('GBP', 'USD'): 12087797,
+                  ('AUD', 'JPY'): 14433412}
+
+
+def idealpro(contract: Contract) -> List[ContractDetails]:
+    """IDEALPRO as IB answers it: a definition for exactly the pair asked for, nothing else.
+    A question that names no exchange is answered too (IB reads an unset exchange as any);
+    one that names another exchange, another security type or no such pair gets nothing."""
+    con_id = IDEALPRO_PAIRS.get((contract.symbol, contract.currency))
+    if contract.secType != 'CASH' or contract.exchange not in ('', 'IDEALPRO') or con_id is None:
+        return []
+    return [details(con_id, contract.symbol, 'IDEALPRO', '', contract.currency, sec_type='CASH')]
+
+
+def listings(*rows: dict) -> Callable[[Contract], List[ContractDetails]]:
+    """IB for a set of listings: every row satisfying whatever the question states.
+
+    An unset field of the question is "any", as reqContractDetails reads it; a
+    conId question is answered with that conId only.
+    """
+    def answer(contract: Contract) -> List[ContractDetails]:
+        out = []
+        for row in rows:
+            if contract.conId and contract.conId != row['con_id']:
+                continue
+            if contract.symbol and contract.symbol != row['symbol']:
+                continue
+            if contract.secType and contract.secType != row.get('sec_type', 'STK'):
+                continue
+            if contract.currency and contract.currency != row['currency']:
+                continue
+            if contract.exchange and contract.exchange not in (row['exchange'], row['primary'], 'SMART'):
+                continue
+            out.append(details(**row))
+        return out
+    return answer
+
+
+# ---------------------------------------------------------------------------
+# trader_service, as the SDK reaches it
+# ---------------------------------------------------------------------------
+
+class Service:
+    """trader_service's resolution surface: the real API and Trader methods over a real
+    catalogue, and a scripted IB. Everything asked of IB and every contract that reaches an
+    order or a quote is recorded."""
+
+    def __init__(self, accessor: UniverseAccessor,
+                 ib: Optional[Callable[[Contract], Iterable[ContractDetails]]] = None):
+        self.accessor = accessor
+        self.ib_script = ib or (lambda contract: [])
+        self.ib_requests: List[Contract] = []
+        self.local_questions: List[tuple] = []
+        self.orders: List[dict] = []
+        self.snapshots: List[Contract] = []
+        trader = object.__new__(Trader)
+        trader.universe_accessor = accessor
+
+        async def req_contract_details(contract):
+            self.ib_requests.append(contract)
+            return list(self.ib_script(contract))
+
+        trader.client = SimpleNamespace(ib=SimpleNamespace(reqContractDetailsAsync=req_contract_details))
+        self.trader = trader
+        self.api = TraderServiceApi(trader)
+
+    # --- the RPC surface the SDK uses for resolution, orders and quotes ---
+    def resolve_symbol(self, symbol, exchange='', universe='', sec_type=''):
+        self.local_questions.append((symbol, exchange, universe, sec_type))
+        return asyncio.run(self.api.resolve_symbol(symbol, exchange, universe, sec_type))
+
+    def resolve_contract(self, contract):
+        return asyncio.run(self.api.resolve_contract(contract))
+
+    def get_status(self):
+        return {'ib_upstream_connected': True}
+
+    def place_order_simple(self, **kwargs):
+        self.orders.append(kwargs)
+        return SuccessFail.success(obj=None)
+
+    def get_snapshot(self, contract, delayed):
+        self.snapshots.append(contract)
+        # bid != ask != last: a quote, not a unit fixture.
+        return new_ticker(contract, bid=1.0712, bidSize=2_000_000.0, ask=1.0716, askSize=1_500_000.0,
+                          last=1.0714, open=1.0690, high=1.0731, low=1.0688, close=1.0701)
+
+    # --- what was asked and what went out, in comparable form ---
+    def asked_of_ib(self) -> List[tuple]:
+        return [(c.symbol, c.secType, c.exchange, c.currency) for c in self.ib_requests]
+
+    def sent_conids(self) -> List[int]:
+        return [order['contract'].conId for order in self.orders]
+
+
+class _Wire:
+    """What ``RPCClient.rpc()`` hands the SDK: attribute access is a remote call. Arguments and
+    results cross the real codec, so the SDK sees what it would see from a socket (a tuple is a
+    list, a definition is whatever the restricted unpickler rebuilds). Only methods the real
+    service exposes as RPC are callable."""
+
+    def __init__(self, service: Service):
+        self._service = service
+
+    def __getattr__(self, name):
+        endpoint = getattr(TraderServiceApi, name, None)
+        if not getattr(endpoint, '_is_rpc_method', False):
+            raise AttributeError(f'{name} is not an RPC method of TraderServiceApi')
+        method = getattr(self._service, name)
+
+        def call(*args, **kwargs):
+            sent_args, sent_kwargs = unpack(pack([list(args), kwargs]))
+            return unpack(pack(method(*sent_args, **sent_kwargs)))
+        return call
+
+
+def sdk_for(service: Service) -> MMR:
+    """A real MMR whose RPC client is the wire above (no socket, no config file)."""
+    sdk = MMR.__new__(MMR)
+    wire = _Wire(service)
+    sdk._client = SimpleNamespace(is_setup=True, rpc=lambda **kwargs: wire)
+    sdk._contract_map, sdk._position_map = {}, {}
+    sdk._contract_by_conid, sdk._ambiguous_symbols = {}, set()
+    return sdk
+
+
+def catalogue_config(monkeypatch, db_path: str, **extra) -> dict:
+    """Point the CLI's own ``Container.instance().config()`` at a temp catalogue.
+
+    The CLI handlers open their own UniverseAccessor from that config; without this they
+    would read the developer's ~/.config/mmr/trader.yaml.
+    """
+    from trader import container as container_module
+    config = {'duckdb_path': db_path, 'universe_library': LIBRARY}
+    config.update(extra)
+    monkeypatch.setattr(container_module.Container, 'instance',
+                        classmethod(lambda cls: SimpleNamespace(config=lambda: config)))
+    return config
+
+
+def run_cli(sdk, capsys, *argv) -> str:
+    """Run one command as ``mmr <argv>`` dispatches it (the real parser, the real dispatch) and
+    return what the COMMAND printed on stdout, whitespace-normalised.
+
+    Log records are switched off for the call: under pytest the console log handler writes to
+    the same stream, and a test that looks for a word in the command's answer must not find it
+    in a DEBUG line. The width is fixed so a table cell is never cut. The CLI's two process
+    globals (JSON mode, the exit code a one-shot process would return) are put back, so a test
+    that runs later in the same process does not inherit this command's.
+    """
+    from trader import mmr_cli
+    capsys.readouterr()
+    args = mmr_cli.build_parser().parse_args(list(argv))
+    columns = os.environ.get('COLUMNS')
+    os.environ['COLUMNS'] = '240'
+    was_disabled = logging.root.manager.disable
+    cli_globals = (mmr_cli._json_mode, mmr_cli._exit_code)
+    logging.disable(logging.CRITICAL)
+    try:
+        mmr_cli.dispatch(sdk, args)
+    finally:
+        logging.disable(was_disabled)
+        mmr_cli._json_mode, mmr_cli._exit_code = cli_globals
+        if columns is None:
+            os.environ.pop('COLUMNS', None)
+        else:
+            os.environ['COLUMNS'] = columns
+    return ' '.join(capsys.readouterr().out.split())
+
+
+def json_cli(sdk, capsys, *argv):
+    """``mmr --json <argv>``: the one JSON document the command prints, parsed."""
+    out = run_cli(sdk, capsys, '--json', *argv)
+    assert out, f'`mmr --json {" ".join(argv)}` printed nothing on stdout'
+    return json.loads(out)
+
+
+def stored(db_path: str, name: str) -> List[SecurityDefinition]:
+    """What a NEW process reads for a universe (a fresh accessor: no cache)."""
+    return list(UniverseAccessor(db_path, LIBRARY).get(name).security_definitions)
+
+
+def stored_ids(db_path: str, name: str) -> List[tuple]:
+    return [(d.conId, d.primaryExchange or d.exchange, d.currency) for d in stored(db_path, name)]
