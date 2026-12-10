@@ -398,3 +398,21 @@ def test_the_wait_for_the_file_is_bounded_and_ends_at_the_first_answer(outcomes,
         assert delay <= wait <= 2 * delay
     assert sum(sleeps) <= 110.3 + 1e-9
     assert not _store._lock.locked(), 'the per-file lock outlived the call'
+
+
+# ═════════════════════════════════════════════════════════════════════════════
+# a store of its own for every test
+# ═════════════════════════════════════════════════════════════════════════════
+
+@pytest.fixture(autouse=True)
+def _a_store_no_other_process_knows(monkeypatch):
+    """`_store` above names one file, chosen when this module is imported. A
+    mutation run imports the module once and then forks a child per mutant,
+    several at a time: every child would open that ONE file, and a sibling's
+    real lock in the middle of a scripted sequence of opens fails the property
+    for a reason that is not the mutant - a kill that is not one. Each test
+    therefore runs against a file made for it and removed after it."""
+    with tempfile.TemporaryDirectory(prefix='mmr-retry-spec-') as directory:
+        monkeypatch.setattr(sys.modules[__name__], '_store',
+                            DuckDBConnection(os.path.join(directory, 'store.duckdb')))
+        yield
