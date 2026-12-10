@@ -147,9 +147,16 @@ def _(ctx):
     return _approve(ctx, proposal_id)
 
 
-@path('rejected while pending', success=False, flagged=True, status='REJECTED', requests=0, orders=0,
-      bug=_BUG_51)
+@path('rejected while pending', success=False, flagged=None, status='REJECTED', requests=0, orders=0)
 def _(ctx):
+    # No position on the flag (owner decision). Every production writer reaches
+    # REJECTED from PENDING, where nothing was ever claimed - so "never sent"
+    # would be true here, and unflagged the executor files the refusal UNKNOWN.
+    # But the store's transition table also allows APPROVED -> REJECTED, and a
+    # row that got there that way may have an order: the status alone does not
+    # PROVE that nothing was sent. BUG-51 as registered is the unknown id and
+    # the expired proposal; this row is neither, and a strict xfail here would
+    # outlive its fix.
     proposal_id = ctx.quantity_proposal()
     assert ctx.sdk.reject(proposal_id, 'changed thesis') is True
     return _approve(ctx, proposal_id)
@@ -200,6 +207,16 @@ def _(ctx):
 def _(ctx):
     proposal_id = ctx.quantity_proposal(BHP_ADR, 'SELL', 15.0)
     ctx.rpc.catalogue = tuple(i for i in ctx.rpc.catalogue if i is not BHP_ADR)
+    return _approve(ctx, proposal_id)
+
+
+@path('metadata names a listing on another venue', **_NEVER_SENT)
+def _(ctx):
+    # Reviewed as the Sydney line (ASX, AUD); a writer of the store then names
+    # the New York ADR. The stated venue and currency are requirements on the
+    # listing: that conId does not meet them, and the refusal sent nothing.
+    proposal_id = ctx.quantity_proposal(BHP, 'BUY', 40.0)
+    ctx.store.update_metadata(proposal_id, {'con_id': BHP_ADR.con_id})
     return _approve(ctx, proposal_id)
 
 
