@@ -4,7 +4,7 @@ The rebalancer prices a sleeve, `orders` values a book and a scan ranks a
 market from ONE batch of quotes: N requests in flight on one connection, their
 ticks, refusals and silences interleaved however IBKR sends them, and one row
 back per instrument. A row is then matched to a name and turned into shares.
-Nothing downstream can check a row: it carries a conId and five numbers. If
+Nothing downstream can check a row: it carries a conId and eight numbers. If
 the numbers are another instrument's - a neighbour's ticks taken for this
 request, the first contract's id stamped on every row, a refused name paired
 with whatever arrived - the plan is sized on the wrong price and looks fine.
@@ -88,6 +88,8 @@ class Streamed(tuple):
     """An outcome: the instrument has a live stream - a strategy's feed - that
     holds exactly these fields when the batch is asked for, and does not tick
     again. (``'streamed'`` is the same with every field.)"""
+
+
 _TIMES = st.integers(min_value=1, max_value=14).map(lambda k: round(0.07 + 0.23 * k, 2))      # all inside 3.3 s
 MEMBERS = st.lists(st.tuples(st.sampled_from(NAMES), st.sampled_from(OUTCOMES), _TIMES, _TIMES),
                    min_size=1, max_size=6, unique_by=lambda member: member[0])

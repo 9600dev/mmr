@@ -48,13 +48,13 @@ stated beside the named regressions.
 On the CLIENT ``MMR.approve`` turns a proposal's amount into shares at the
 quote's last trade and sends the order by quantity: the path of every
 proposal approved by amount, the AutoExecutor's opens among them. The server
-is then handed a quantity. For a limit buy with the approver tier off (the
-default) it reads no quote at all, so NO repair at the server's consumers
-reaches this one, and none of the shapes above sees it. It is not a shape of
-the first property: it has a property of its own, with its own controls, at
-the end of this file (APPROVALS). A repair confined to the server turns the
-first property XPASS and leaves that one failing; a repair confined to
-approve does the opposite.
+is then handed a quantity. For a limit buy under the shipped defaults - no
+approver tier, no proposal approval required - it reads no quote at all, so
+NO repair at the server's consumers reaches this one, and none of the shapes
+above sees it. It is not a shape of the first property: it has a property of
+its own, with its own controls, further down (APPROVALS). A repair confined
+to the server turns the first property XPASS and leaves that one failing; a
+repair confined to approve does the opposite.
 
 Two more consumers take a value from the quote without being either of
 those, and each has a statement of its own after approve's:
