@@ -1,0 +1,343 @@
+"""The placement deadline, through the real Trader (G93, BUG-67).
+
+``TraderServiceApi.place_order_simple`` ends with a bounded wait:
+
+    await asyncio.wait_for(task.wait(), timeout=self._placement_deadline_s())     # 23 s
+
+and answers ``UNKNOWN: order placement did not confirm within 23s; the order MAY
+have been placed`` when it expires, so that a caller hears from the server before
+its own 30 s RPC timeout. The existing test of that arm
+(``tests/test_reservation_rpc_deadline.py``) replaces the Trader with a mock that
+returns ``rx.never()`` - a value the real Trader cannot return. With the real one,
+``await self.trader.place_order_simple(...)`` three lines earlier returns only when
+the whole placement is over, and the observable it returns emits on subscribe: the
+bounded wait starts when there is nothing left to wait for. Nothing bounds a
+placement, on any path.
+
+Every stall below is one production can produce: a broker hand-off that does not
+return, the SQLite sidecar held by the other service, the documented waits each
+ending just inside its own bound, a close queued behind another close's quote
+wait. They run on a virtual clock (``tests/order_lock_harness.py``), so the REAL
+23 s deadline is the one tested and a 60 s stall costs no time.
+
+Plain tests: a placement that ends inside the deadline is answered with its own
+result. Strict xfails: BUG-67 for the direct path, whose deadline exists and never
+fires; the owner's decision 20 for the approve path and the protective path, which
+have no deadline at all.
+"""
+import asyncio
+
+import pytest
+import reactivex as rx
+
+from order_lock_harness import (LONG, SHORT, UNHELD, Quotes, book_trader, close_trader, named,
+                                run_on_virtual_clock, use_virtual_monotonic)
+from trader.messaging.trader_service_api import TraderServiceApi
+from trader.trading import executioner as executioner_module
+from trader.trading.executioner import TradeExecutioner
+
+BOOK = {LONG: 100, SHORT: -40, UNHELD: 0}
+DEADLINE = TraderServiceApi._placement_deadline_s()
+
+
+def test_the_deadline_under_test_is_the_documented_twenty_three_seconds():
+    assert DEADLINE == TradeExecutioner.placement_deadline_s() == 23.0
+
+
+# --------------------------------------------------------------------------- the stalls
+
+def _broker_takes(trader, seconds, first_only=False):
+    """The hand-off to the broker returns after ``seconds`` (every hand-off, or only the first)."""
+    place = trader.client.subscribe_place_order.side_effect
+    handed_over = []
+
+    async def slow(contract, order):
+        handed_over.append(order)
+        if not first_only or len(handed_over) == 1:
+            await asyncio.sleep(seconds)
+        return await place(contract, order)
+
+    trader.client.subscribe_place_order.side_effect = slow
+
+
+def _sidecar_held(trader, loop, seconds):
+    """Another connection holds the sidecar's write lock: the intent claim (a
+    worker-thread call) takes ``seconds``."""
+    journal = trader.server_order_journal()
+    claim = journal.claim
+
+    def held(*args, **kwargs):
+        loop.takes(seconds)
+        return claim(*args, **kwargs)
+
+    journal.claim = held
+
+
+def _every_wait_just_inside_its_bound(trader, loop, monkeypatch, inside=7.9):
+    """Two working stops of the operator's own on the long, each cancel
+    confirmed ``inside`` seconds after it was asked for (the wait is 8 s PER
+    order), and a broker receipt that arrives ``inside`` seconds after the
+    hand-off (the receipt wait is 8 s)."""
+    use_virtual_monotonic(monkeypatch, loop, executioner_module)
+
+    def slow_cancel(order):
+        def confirm():
+            for trade in trader.placed:
+                if trade.order.orderId == order.orderId:
+                    trade.orderStatus.status = 'Cancelled'
+                    trader.order_tracker.on_trade(trade)
+        loop.call_later(inside, confirm)
+
+    trader.client.ib.cancelOrder.side_effect = slow_cancel
+    place = trader.client.subscribe_place_order.side_effect
+
+    async def late_receipt(contract, order):
+        await place(contract, order)
+        trade = trader.placed[-1]
+
+        def subscribe(observer, scheduler=None):
+            timer = loop.call_later(inside, lambda: (observer.on_next(trade), observer.on_completed()))
+            return rx.disposable.Disposable(timer.cancel)
+
+        return rx.create(subscribe)
+
+    trader.client.subscribe_place_order.side_effect = late_receipt
+
+
+async def _two_own_stops(trader):
+    for _ in range(2):
+        stop = await trader.place_standalone_order(LONG, 'SELL', 50, 'STP', aux_price=8.0)
+        assert stop.is_success(), stop.error
+
+
+def _direct_close(trader, contract=LONG, action='SELL', quantity=100, intent=''):
+    return TraderServiceApi(trader).place_order_simple(
+        contract, action, None, quantity, None, market_order=True, client_intent_id=intent)
+
+
+def _answered_as_the_deadline_promises(result, elapsed):
+    assert elapsed <= DEADLINE, f'answered after {elapsed:g} s; the deadline is {DEADLINE:g} s'
+    assert not result.is_success()
+    assert str(result.error).startswith(('UNKNOWN:', 'DEFERRED:')), result.error
+
+
+# --------------------------------------------------------------------------- inside the deadline
+
+@pytest.mark.parametrize('stall', ['the broker hand-off takes 20 s', 'the sidecar is held 20 s'])
+def test_a_placement_that_ends_inside_the_deadline_is_answered_with_its_own_result(tmp_path, stall):
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            if stall.startswith('the broker'):
+                _broker_takes(trader, 20.0)
+            else:
+                _sidecar_held(trader, loop, 20.0)
+            result = await named('close', _direct_close(trader, intent='inside-the-deadline'))
+            assert result.is_success(), result.error
+            assert loop.time() == 20.0
+            assert trader.sent == [('SELL', 100.0, LONG.conId, 20.0)]
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def test_the_documented_waits_each_inside_its_bound_add_up_to_more_than_the_deadline(monkeypatch):
+    """What `placement_deadline_s()` is derived from, measured below the RPC
+    handler, on the Trader itself: 8 s for a cancel is 8 s PER own order. Two
+    stops confirming at 7.9 s each and a receipt at 7.9 s keep the order lock
+    23.7 s with every wait inside its own bound - so the deadline is not the
+    upper bound of a placement its docstring says it is."""
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            await _two_own_stops(trader)
+            _every_wait_just_inside_its_bound(trader, loop, monkeypatch)
+            result = await named('close', trader.place_expressive_order(LONG, 'SELL', 100, {'order_type': 'MARKET'}))
+            assert result.is_success(), result.error
+            held = trader.lock.held_for('close')
+            assert 3 * 7.9 - 1e-6 <= held <= 3 * 7.95 + 1e-6      # the cancel wait is polled every 0.05 s
+            assert held > DEADLINE
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('contract, action, quantity', [
+    pytest.param(LONG, 'SELL', 100, id='close the long'),
+    pytest.param(SHORT, 'BUY', 40, id='cover the short'),
+])
+def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quantity):
+    """The other half of the stale-open question below: whatever limit is put
+    on the age of an OPENING request, an exit has none."""
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            _broker_takes(trader, 60.0, first_only=True)
+            ahead = named('ahead', trader.place_expressive_order(UNHELD, 'BUY', 40, {'order_type': 'MARKET'}))
+            await asyncio.sleep(0.1)
+            closed = await named('exit', _direct_close(trader, contract, action, quantity))
+            await ahead
+            assert closed.is_success(), closed.error
+            assert trader.lock.waited_for('exit') == pytest.approx(59.9)
+            assert trader.sent[-1] == (action, float(quantity), contract.conId, 60.0)
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+# --------------------------------------------------------------------------- BUG-67: the direct path
+
+_BUG_67 = ('BUG-67: the 23 s placement deadline never fires - the handler awaits the whole placement '
+           'before it starts its bounded wait (trader_service_api.py:229-252), so a stalled placement is '
+           'answered when it ends, or by the client\'s own 30 s transport timeout')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_67)
+def test_a_placement_stalled_at_the_broker_is_answered_unknown_within_the_deadline():
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            _broker_takes(trader, 60.0)
+            result = await named('close', _direct_close(trader))
+            _answered_as_the_deadline_promises(result, loop.time())
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_BUG_67)
+def test_a_placement_waiting_for_a_held_sidecar_is_answered_unknown_within_the_deadline(tmp_path):
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            _sidecar_held(trader, loop, 30.0)
+            result = await named('close', _direct_close(trader, intent='behind-a-held-sidecar'))
+            _answered_as_the_deadline_promises(result, loop.time())
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason=_BUG_67 + '. Here no single wait exceeds its bound: 7.9 + 7.9 + 7.9 = 23.7 s')
+def test_a_placement_whose_waits_each_end_inside_their_bound_is_still_answered_within_the_deadline(monkeypatch):
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            await _two_own_stops(trader)
+            _every_wait_just_inside_its_bound(trader, loop, monkeypatch)
+            started = loop.time()
+            result = await named('close', _direct_close(trader))
+            assert loop.time() - started <= DEADLINE, f'answered after {loop.time() - started:g} s'
+            assert result.is_success() or str(result.error).startswith(('UNKNOWN:', 'DEFERRED:'))
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason=_BUG_67 + '. Measured: the second of two queued closes answers at 30.0 s')
+def test_a_close_queued_behind_another_closes_quote_wait_is_answered_within_the_deadline():
+    async def main(loop):
+        quotes = Quotes()
+        quotes.silent(LONG)
+        quotes.silent(SHORT)
+        quotes.full(UNHELD)
+        trader = book_trader(BOOK, quotes=quotes)
+        try:
+            first = named('first', _direct_close(trader))
+            await asyncio.sleep(0.1)
+            sent_at = loop.time()
+            answered = {}
+
+            async def second():
+                result = await _direct_close(trader, SHORT, 'BUY', 40)
+                answered['at'] = loop.time()
+                return result
+
+            results = await asyncio.gather(first, named('second', second()))
+            elapsed = answered['at'] - sent_at
+            assert elapsed <= DEADLINE, f'the queued close was answered after {elapsed:g} s'
+            assert results[1].is_success() or str(results[1].error).startswith(('UNKNOWN:', 'DEFERRED:'))
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+# --------------------------------------------------------------------------- owner decision 20: a stale open
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'decision needed: 20 - no limit is stated for how old an OPENING request may be when it is finally '
+    'sent. An open that queued a minute for the order lock is placed at market, after its caller gave up '
+    'at 30 s and filed it UNKNOWN and long after the bar that justified it'))
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+def test_an_opening_order_is_not_sent_once_its_caller_has_given_up_on_it(path):
+    """The weakest limit there could be: the caller's own 30 s RPC timeout."""
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            _broker_takes(trader, 60.0, first_only=True)
+            ahead = named('ahead', trader.place_expressive_order(LONG, 'SELL', 100, {'order_type': 'MARKET'}))
+            await asyncio.sleep(0.1)
+            requested_at = loop.time()
+            if path == 'direct path':
+                opening = named('open', _direct_close(trader, UNHELD, 'BUY', 40))
+            else:
+                opening = named('open', TraderServiceApi(trader).place_expressive_order(
+                    UNHELD, 'BUY', 40, {'order_type': 'MARKET'}))
+            await asyncio.gather(ahead, opening)
+            late = [when - requested_at for _a, _q, conid, when in trader.sent if conid == UNHELD.conId]
+            assert all(age <= 30.0 for age in late), f'an opening order was sent {late[0]:g} s after it was asked for'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+# --------------------------------------------------------------------------- owner decision 20: the other paths
+
+_NO_DEADLINE = ('decision needed: 20 - place_expressive_order (approve, the auto-executor, emergency closes) '
+                'and place_standalone_order (protect) have no placement deadline at all: a stalled placement '
+                'holds the RPC, and the account order lock, until it ends')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NO_DEADLINE)
+@pytest.mark.parametrize('contract, action, quantity', [
+    pytest.param(LONG, 'SELL', 100, id='close the long'),
+    pytest.param(SHORT, 'BUY', 40, id='cover the short'),
+])
+def test_an_exit_on_the_approve_path_stalled_at_the_broker_is_answered_within_the_deadline(
+        contract, action, quantity):
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            _broker_takes(trader, 60.0)
+            result = await named('close', TraderServiceApi(trader).place_expressive_order(
+                contract, action, quantity, {'order_type': 'MARKET'}))
+            _answered_as_the_deadline_promises(result, loop.time())
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_NO_DEADLINE)
+def test_a_protective_stop_stalled_at_the_broker_is_answered_within_the_deadline():
+    async def main(loop):
+        trader = book_trader(BOOK)
+        try:
+            _broker_takes(trader, 60.0)
+            result = await named('protect', TraderServiceApi(trader).place_standalone_order(
+                LONG, 'SELL', 100, 'STP', aux_price=8.0))
+            _answered_as_the_deadline_promises(result, loop.time())
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
