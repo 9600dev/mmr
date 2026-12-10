@@ -526,6 +526,15 @@ class TestTheExecutorHandsTheLadderTheFactsAsReadSoFar:
         assert asked == []
 
 
+def _check_on_generated_inputs(function, count):
+    """deal's own Hypothesis run over inputs drawn from the annotations - without
+    Hypothesis' 200 ms deadline: on a loaded machine a slow example is not a finding."""
+    import hypothesis
+    deal.cases(function, count=count, settings=hypothesis.settings(
+        database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
+        suppress_health_check=[hypothesis.HealthCheck.filter_too_much]))()
+
+
 def _objections(function, arguments, result):
     deal.introspection.init_all(function)
     messages = []
@@ -639,10 +648,15 @@ class TestTheContractOnTheLadder:
         assert never_submitted_verdict(True, ('APPROVED',), False, True, True) == 'unproven'
         assert never_submitted_verdict(True, ('APPROVED',), False, True, True, False) == 'retryable'
         assert never_submitted_verdict(True, ('APPROVED',), False, True, True, order_observed=True) == 'unproven'
+        # ...and with nothing read beyond the proposal's status, or the trader read but silent
+        assert never_submitted_verdict(True, ('APPROVED',)) == 'ask_trader'
+        assert never_submitted_verdict(True, ('APPROVED',), False, True) == 'unproven'
+        assert never_submitted_verdict(False, ()) == 'never_proposed'
+        assert never_submitted_verdict(True, ()) == 'proposal_missing'
 
     def test_the_contracts_hold_on_generated_inputs(self):
-        deal.cases(never_submitted_verdict, count=300)()
-        deal.cases(approval_reached, count=100)()
+        _check_on_generated_inputs(never_submitted_verdict, 300)
+        _check_on_generated_inputs(approval_reached, 100)
 
 
 def test_TODAY_a_nan_creation_time_reads_as_an_earlier_process():

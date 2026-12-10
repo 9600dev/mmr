@@ -603,6 +603,15 @@ _CORE_ARGS = dict(action='BUY', auto_execute=True, state_running=True, paper_onl
                   live_armed=False, held_lots=0, bar_label='2026-07-06 10:39:00', action_label='BUY')
 
 
+def _check_on_generated_inputs(function, count):
+    """deal's own Hypothesis run over inputs drawn from the annotations - without
+    Hypothesis' 200 ms deadline: on a loaded machine a slow example is not a finding."""
+    import hypothesis
+    deal.cases(function, count=count, settings=hypothesis.settings(
+        database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
+        suppress_health_check=[hypothesis.HealthCheck.filter_too_much]))()
+
+
 def _contract_violations(function, arguments, result):
     """What the function's deal.ensure clauses say about ``result`` for ``arguments``."""
     deal.introspection.init_all(function)
@@ -701,7 +710,7 @@ class TestTheContractOnTheDecision:
 
     def test_the_contract_holds_on_generated_inputs(self):
         """deal's own Hypothesis integration: inputs from the annotations."""
-        deal.cases(decide, count=300)()
+        _check_on_generated_inputs(decide, 300)
 
     @settings(max_examples=500, deadline=None)
     @given(values=_inputs())
@@ -717,3 +726,43 @@ class TestTheContractOnTheDecision:
             bar_age_seconds=values['bar_age_seconds'], stale_bar_multiple=values['stale_bar_multiple'],
             live_armed=values['live_armed'], held_lots=values['held_lots'],
             bar_label=str(_BAR), action_label=str(values['action']))
+
+
+# ---------------------------------------------------------------------------
+# A contract must not object where the decision answers
+# ---------------------------------------------------------------------------
+
+def _holding_one_lot_of_two():
+    return dict(action='BUY', auto_execute=True, state_running=True, paper_only=False, signal_quantity=0.0,
+                pyramid_max_adds=2, bar_size_seconds=60.0, kill_switch=False, paper_trading=True,
+                held_qty=100.0, already_executed_bar=False, cooldown_active=False, bar_age_seconds=10.0,
+                stale_bar_multiple=3.0, live_armed=False, held_lots=1, bar_label='b', action_label='BUY')
+
+
+@pytest.mark.parametrize('change,reason', [
+    (dict(pyramid_max_adds=float('nan')), 'pyramid add (lot 2)'),
+    (dict(held_lots=float('nan')), 'pyramid add (lot nan)'),
+    (dict(pyramid_max_adds=float('nan'), held_lots=float('nan')), 'pyramid add (lot nan)'),
+    (dict(pyramid_max_adds=float('inf'), held_lots=7), 'pyramid add (lot 8)'),
+])
+def test_the_decisions_contract_does_not_object_where_the_decision_opens(change, reason):
+    """The case found by running two commits side by side, pinned by name. A
+    lot bound or a lot count that does not order is refused by neither test of
+    the body (`adds <= 0`, `lots > adds`), so a BUY while holding opens - as it
+    did before the contract existed. The contract's clause, worded as the
+    complement ("not (adds > 0 and lots <= adds)"), was false for it and turned
+    that answer into an exception. Not reachable from the runtime, which
+    converts both with int()."""
+    arguments = dict(_holding_one_lot_of_two(), **change)
+    assert decide(**arguments) == ('open', reason, None)
+    assert deal.introspection.unwrap(decide)(**arguments) == ('open', reason, None)
+    # ...and through the executor's own entry point, as before the decision moved
+    directive = _decide(dict(_ALL_PASS, held_qty=100.0, **dict(dict(pyramid_max_adds=2, held_lots=1), **change)))
+    assert (directive.kind, directive.reason, directive.quantity) == ('open', reason, None)
+
+
+def test_a_lot_bound_that_is_no_number_raises_from_the_decision_itself_with_or_without_the_contract():
+    arguments = dict(_holding_one_lot_of_two(), pyramid_max_adds=None)
+    for function in (decide, deal.introspection.unwrap(decide)):
+        with pytest.raises(TypeError):
+            function(**arguments)

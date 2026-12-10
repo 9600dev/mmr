@@ -495,6 +495,15 @@ class TestTheWorkerHandsTheClassifierTheFactsAsTheyAre:
             assert AutoExecutor._deferral_text(text) == deferral_text(text)
 
 
+def _check_on_generated_inputs(function, count):
+    """deal's own Hypothesis run over inputs drawn from the annotations - without
+    Hypothesis' 200 ms deadline: on a loaded machine a slow example is not a finding."""
+    import hypothesis
+    deal.cases(function, count=count, settings=hypothesis.settings(
+        database=None, max_examples=count, deadline=None, report_multiple_bugs=False, print_blob=True,
+        suppress_health_check=[hypothesis.HealthCheck.filter_too_much]))()
+
+
 def _objections(function, arguments, result):
     deal.introspection.init_all(function)
     messages = []
@@ -607,9 +616,9 @@ class TestTheContractOnTheFiling:
         assert stopped.value.message == 'an order seen at the broker is never filed as refused'
 
     def test_the_contracts_hold_on_generated_inputs(self):
-        deal.cases(submission_outcome, count=300)()
-        deal.cases(classify_submission, count=300)()
-        deal.cases(deferral_text, count=300)()
+        _check_on_generated_inputs(submission_outcome, 300)
+        _check_on_generated_inputs(classify_submission, 300)
+        _check_on_generated_inputs(deferral_text, 300)
 
 
 def test_TODAY_a_stops_vocabulary_is_narrower_than_an_opens_or_a_closes():
