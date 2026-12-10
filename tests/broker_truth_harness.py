@@ -399,9 +399,13 @@ class _Published:
 
 def build_trader(tmp_path, account: str, *, client_id: int = 7) -> Trader:
     """A Trader built by its own constructor, with the collaborators
-    ``Trader.connect()`` creates before the first connectedEvent - minus the
-    ZMQ servers, the universe store and the executioner, which the
-    broker-truth path does not use."""
+    ``Trader.connect()`` creates - minus the ZMQ servers, the universe store
+    and the executioner, which the broker-truth path does not use.
+
+    One simplification: the tracker's journal is attached here BEFORE the
+    socket is opened. ``Trader.connect()`` opens the socket first and attaches
+    the journal further down, so the connected event can run in between; that
+    order has its own test in tests/test_setup_subscriptions_wiring.py."""
     trader = Trader(
         ib_server_address='scripted-gateway', ib_server_port=4002, trading_runtime_ib_client_id=client_id,
         ib_account=account, duckdb_path=str(tmp_path / 'mmr.duckdb'), universe_library='Universes',

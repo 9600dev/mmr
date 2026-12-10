@@ -28,6 +28,7 @@ import pytest
 from broker_truth_harness import (SESSION, broker_order, broker_stack, control, shorten_startup_sync,
                                   skip_reconnect_backoff, stock, until)
 from trader.trading import trading_runtime
+from trader.trading.order_lifecycle import OrderLifecycleTracker
 from trader.trading.trading_runtime import Trader
 
 ACCOUNT, MASTER = 'DU_WIRING', 'U_MASTER'
@@ -246,6 +247,42 @@ async def test_a_replay_that_failed_at_connect_is_retried_without_anyone_asking(
         assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)]
 
 
+@pytest.mark.asyncio
+async def test_what_the_first_connection_learns_before_the_journal_is_attached_is_journaled_when_it_is(tmp_path):
+    """Trader.connect() opens the socket first and attaches the tracker's
+    journal further down, and it runs the event loop in between (to start the
+    message bus): the connected event - feeds, replay and all - can run with
+    no journal behind the tracker. What the replay learned by then is only
+    held in memory. Once the journal is attached it must be in the ledger,
+    once - the broker will not say it again unasked. And until a replay has
+    been acknowledged WITH the journal attached, opens stay suspended; the
+    retry armed by setup_subscriptions is what ends that."""
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        script_book(stack.gateway)
+        trader = stack.trader
+        trader.order_tracker.close(timeout=2)
+        trader.order_tracker = OrderLifecycleTracker(None)        # as Trader.__init__ leaves it: no journal yet
+        await stack.connect()
+        tracker = trader.order_tracker
+        assert stack.fills() == [] and tracker.health['pending'] > 0, 'heard and held; nothing is journaled yet'
+        assert tracker.health['replay_required'] is True and tracker.health['healthy'] is False
+
+        tracker.set_event_store(trader.event_store)               # Trader.connect(), further down
+        await stack.settled()
+        rows = stack.rows()
+        assert (rows[(ACCOUNT, ENTRY)]['status'], rows[(ACCOUNT, ENTRY)]['filled']) == ('Filled', 100)
+        assert (rows[(ACCOUNT, STOP)]['status'], rows[(ACCOUNT, COVER)]['status']) == ('PreSubmitted', 'Submitted')
+        assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)] and len(stack.fills()) == 1
+        assert tracker.health['replay_required'] is True and tracker.health['healthy'] is False, (
+            'no replay has been acknowledged with the journal attached')
+
+        retry = trader._retry_execution_replay_if_required()
+        assert retry is not None and await retry is True
+        await stack.settled()
+        assert tracker.health['replay_required'] is False and tracker.health['healthy'] is True
+        assert ledger(stack, ENTRY) == [('BUY', 100, 10.5, 'orb', AAA.conId, 30)] and len(stack.fills()) == 1
+
+
 # ---------------------------------------------------------------------------------------------
 # "Empty" means flat only after THIS connection has read positions.
 # ---------------------------------------------------------------------------------------------
@@ -360,7 +397,6 @@ async def test_a_disconnect_that_raises_does_not_leave_the_tracker_unfed(tmp_pat
     disconnect raises (eventkit 1.x did, for a listener it did not hold) must
     not cost the connect that follows it."""
     from eventkit import Event
-    from trader.trading.order_lifecycle import OrderLifecycleTracker
     disconnect = Event.disconnect
 
     def raises_for_the_tracker(event, listener, *args, **kwargs):
