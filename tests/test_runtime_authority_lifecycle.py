@@ -11,6 +11,10 @@ instruction that took it away were executed by no test:
   strategy RUNNING again (``supervise()`` restarts a crashed service by itself);
 * a configuration file of which only a prefix is applied.
 
+And one way for authority to appear that nobody gave: a reload that STARTS the
+deployment it loads. Whether a replacement runs is the operator's last enable or
+disable; an edit of the file or of the source is neither.
+
 Real ``StrategyRuntime`` loader, reconcile, enable / disable and persistence over
 temporary files and a temporary DuckDB. No broker, no socket, no child process.
 
@@ -25,6 +29,7 @@ behaviour, for every way the loader can fail.
 import asyncio
 import logging
 import os
+from contextlib import contextmanager
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -424,6 +429,139 @@ class TestEnableAndDisableSurviveARestart:
         restarted = service.start()
         again = restarted.get_strategy('review')
         assert not restarted._opening_authorized('review', again.ctx.deployment_generation)
+
+
+# ---------------------------------------------------------------------------
+# A reload replaces a deployment. It does not start it.
+# ---------------------------------------------------------------------------
+
+@contextmanager
+def _the_store_cannot_be_read(monkeypatch):
+    """Every transaction on the trading database fails for the duration, as it
+    does while another process holds its lock."""
+    def locked(self, fn, *args, **kwargs):
+        raise OSError('database is locked')
+    with monkeypatch.context() as patched:
+        patched.setattr(DuckDBConnection, 'execute_atomic', locked)
+        yield
+
+
+class TestAReloadDoesNotStartAStrategyNobodyEnabled:
+    """Whether a replacement deployment RUNS is the operator's last enable or
+    disable, as stored. Where nothing is stored - nobody ever enabled it - or
+    the store cannot be read just now, the replacement runs only if the
+    deployment it replaces was RUNNING. Anything wider makes every edit of the
+    file or of the source an enable that nobody gave: the strategy starts, is
+    granted a generation, and may open."""
+
+    EDITS = ['a parameter edit', 'a source edit', 'a disarm and a rearm']
+
+    def _deployed_and_never_enabled(self, service, **entry):
+        service.write([service.entry(**entry)])
+        runtime = service.start()
+        strategy = runtime.get_strategy('review')
+        assert strategy.state == StrategyState.INSTALLED
+        return runtime, strategy
+
+    def _edit(self, service, runtime, edit):
+        if edit == 'a parameter edit':
+            service.write([service.entry(params={'THRESHOLD': 9})])
+        elif edit == 'a source edit':
+            service.module.write_text(_SOURCE + '\n# edited\n')
+        else:
+            service.write([service.entry(auto_execute=False)])
+            runtime._reconcile_sync()
+            service.write([service.entry()])
+        runtime._reconcile_sync()
+
+    def _cannot_open(self, runtime, strategy):
+        generation = strategy.ctx.deployment_generation
+        assert generation, 'a deployment always has a generation; what it lacks is the right to use it'
+        assert not runtime._opening_authorized('review', generation)
+        assert _a_buy_computed_under(runtime, strategy, generation) == []
+
+    @pytest.mark.parametrize('edit', EDITS)
+    def test_an_armed_deployment_nobody_enabled_is_still_installed_after_an_edit(self, service, edit):
+        runtime, strategy = self._deployed_and_never_enabled(service)
+        assert strategy.ctx.auto_execute is True
+
+        self._edit(service, runtime, edit)
+
+        current = runtime.get_strategy('review')
+        assert current is not strategy, 'the entry or the source did change'
+        assert current.ctx.auto_execute is True
+        assert current.state == StrategyState.INSTALLED, 'nobody enabled it'
+        self._cannot_open(runtime, current)
+
+    def test_arming_a_deployment_in_the_file_is_not_enabling_it(self, service):
+        runtime, strategy = self._deployed_and_never_enabled(service, auto_execute=False)
+        service.write([service.entry()])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.ctx.auto_execute is True
+        assert current.state == StrategyState.INSTALLED
+        self._cannot_open(runtime, current)
+
+    def test_it_is_still_installed_after_an_edit_that_did_not_load_and_its_repair(self, service):
+        runtime, strategy = self._deployed_and_never_enabled(service)
+        service.write([service.entry(bar_size='1 week')])
+        runtime._reconcile_sync()
+        assert runtime.get_strategy('review') is None
+        service.write([service.entry()])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is not None and current.state == StrategyState.INSTALLED
+        self._cannot_open(runtime, current)
+
+    @pytest.mark.parametrize('state', [state for state in StrategyState
+                                       if state not in (StrategyState.RUNNING, StrategyState.INSTALLED)],
+                             ids=lambda state: state.name)
+    def test_no_state_but_running_is_handed_on_to_the_replacement(self, service, state):
+        """ERROR is where a strategy nobody enabled is left when the service cannot
+        resolve one of its instruments at startup. The others are every remaining
+        state that is not RUNNING. Nothing is stored for the strategy in any of
+        them, so its state is all the loader has to go by."""
+        runtime, strategy = self._deployed_and_never_enabled(service)
+        strategy.state = state
+        service.write([service.entry(params={'THRESHOLD': 9})])
+        runtime._reconcile_sync()
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.THRESHOLD == 9
+        assert current.state == StrategyState.INSTALLED
+        self._cannot_open(runtime, current)
+
+    def test_a_reload_while_the_store_cannot_be_read_does_not_undo_a_disable(self, service, monkeypatch):
+        """The stored disable cannot be read during this reload. What the loader
+        falls back on - the state of the deployment it replaces - says DISABLED."""
+        runtime, strategy, generation = _armed(service)
+        assert runtime.disable_strategy('review') == StrategyState.DISABLED
+
+        with _the_store_cannot_be_read(monkeypatch):
+            service.write([service.entry(params={'THRESHOLD': 9})])
+            runtime._reconcile_sync()
+
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.THRESHOLD == 9, 'the edit was applied'
+        assert current.state != StrategyState.RUNNING
+        self._cannot_open(runtime, current)
+        _holds_no_authority(runtime, strategy, generation)
+        assert service.start().get_strategy('review').state == StrategyState.DISABLED, 'the stored disable is intact'
+
+    def test_control_the_same_reload_keeps_a_running_deployment_running(self, service, monkeypatch):
+        """The one state a replacement inherits. Recorded as what the loader does
+        today: a store that cannot be read for a moment does not stop a strategy
+        the operator has running - under a new generation, like every reload."""
+        runtime, strategy, generation = _armed(service)
+
+        with _the_store_cannot_be_read(monkeypatch):
+            service.write([service.entry(params={'THRESHOLD': 9})])
+            runtime._reconcile_sync()
+
+        current = runtime.get_strategy('review')
+        assert current is not strategy and current.THRESHOLD == 9
+        assert current.state == StrategyState.RUNNING
+        assert runtime._opening_authorized('review', current.ctx.deployment_generation)
+        _holds_no_authority(runtime, strategy, generation)
 
 
 # ---------------------------------------------------------------------------
