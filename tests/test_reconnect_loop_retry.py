@@ -238,7 +238,13 @@ def test_a_replay_that_times_out_during_setup_does_not_fail_it_and_is_retried_un
     'thing setup_subscriptions waits on is an IB request, which ib_async fails on a drop. One wait that is '
     'not an IB request after it (a journal write, a sleep) and a drop in that window ends the loop '
     'disconnected with nothing reconnecting.'))
-def test_the_loop_notices_a_drop_whatever_setup_was_waiting_on(world):
+def test_with_one_more_wait_added_after_setups_last_ib_request_a_drop_during_it_is_still_noticed(world):
+    """The post-condition the loop does not have, stated the only way it can
+    be today: the TEST adds one wait after setup's last IB request and drops
+    the socket inside it. On setup as it is, the statement holds - its last
+    wait is an IB request, and every FAILED_SETUPS case above pins that - so
+    this is about the next edit to setup, not about a failure reachable now.
+    If the owner declines a stated post-condition (decision 21), delete it."""
     world.start()
     real_setup = world.trader.setup_subscriptions
 
@@ -424,6 +430,32 @@ def test_four_unanswered_live_requests_in_a_row_end_on_a_new_connection_subscrib
     assert world.gateway.session.streams() == {NVDA.conId: 1}
 
 
+def test_after_ib_reports_its_own_link_to_ibkr_lost_a_silent_connection_is_given_five_times_as_long(world):
+    """While the gateway has said its connection to IBKR is lost (1100),
+    closing the local socket cannot bring IBKR back, and the "restored"
+    message resumes this socket with its data intact. So silence is given five
+    times as long - not for ever, because a socket that died during the outage
+    can never deliver "restored": nineteen unanswered requests leave the
+    connection open, the twentieth closes it, and the ordinary reconnect path
+    does the rest."""
+    world.start()
+    world.publish(NVDA)
+    first = world.gateway.session
+    world.advance(31)                                       # one answered request
+    world.gateway.error(1100, 'Connectivity between IB and TWS has been lost.')
+    world.gateway.unanswered['currentTime'] = 20
+    world.advance(30 * 19 + 5)                              # nineteen pulses, each silent for 5 s
+    assert world.probes(first) == 20
+    assert first.open and len(world.gateway.sessions) == 1, (
+        f'closed by the {first.closed_by} after {world.probes(first) - 1} unanswered requests')
+    assert world.trader.status()['ib_upstream_connected'] is False
+    world.advance(30)                                       # the twentieth
+    world.reconnected()
+    assert first.closed_by == 'client' and world.probes(first) == 21
+    assert len(world.gateway.sessions) == 2 and world.set_up()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+
+
 def test_a_connection_that_answers_is_never_closed_for_silence(world):
     world.start()
     world.advance(30 * 20 + 1)
@@ -461,9 +493,11 @@ def test_a_fresh_connection_is_closed_for_silence_only_after_four_unanswered_req
     _outage_with_two_pulses(world)
     fresh = world.gateway.session
     world.gateway.unanswered['currentTime'] = 3
-    world.advance(30 * 3 + 6)                               # three pulses on the fresh connection, all silent
-    assert world.probes(fresh) == 3
-    assert fresh.open, f'closed by the {fresh.closed_by} after {world.probes(fresh)} unanswered requests'
+    world.advance(30 * 2 + 6)                               # two pulses on the fresh connection, both silent
+    assert fresh.open, (
+        f'closed by the {fresh.closed_by} after {world.probes(fresh)} unanswered requests of its own')
+    world.advance(30)                                       # a third
+    assert world.probes(fresh) == 3 and fresh.open
 
 
 @pytest.mark.xfail(strict=True, reason=(
