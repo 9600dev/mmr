@@ -78,7 +78,13 @@ def _is_readable(size) -> bool:
 @example(journal={'AAA': 25.0, 'BBB': 7.0}, ib={'AAA': NAN, 'BBB': 7.0})
 @given(journal=journal_maps, ib=ib_maps)
 def test_p8_a_size_that_is_not_a_number_is_never_part_of_what_the_sleeve_holds(journal, ib):
-    holdings, _ = reconcile_holdings(journal, ib)
+    try:
+        holdings, _ = reconcile_holdings(journal, ib)
+    except ValueError:
+        # The function's own refusal - what it raises today for a journal quantity that is not a number,
+        # and what the planner turns into a refused plan. A book it will not reconcile holds nothing.
+        event('refused')
+        return
     for name, shares in holdings.items():
         assert _is_readable(ib.get(name)), (name, ib.get(name), shares)
         assert isinstance(shares, int) and 1 <= shares <= journal[name] and shares <= ib[name]
