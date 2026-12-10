@@ -288,6 +288,12 @@ only_mutate = [
     "trader/common/ib_compat.py",
     "trader/trading/order_acceptance.py",
     "trader/trading/book.py",
+    # WP-10 (2026-12-10). Local value -> account base currency: the one
+    # multiplication behind the resize plan, the risk report, the portfolio
+    # totals, propose's leverage estimate and approve's amount -> shares. It
+    # was MMR._to_base in sdk.py (outside this scope), and its guard against a
+    # zero, negative or non-finite rate could be deleted with the suite green.
+    "trader/trading/base_currency.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -544,4 +550,11 @@ pytest_add_cli_args_test_selection = [
     "tests/test_ib_compat.py",
     "tests/test_protect_acceptance.py",
     "tests/test_book.py",
+    # WP-10 (2026-12-10): base_currency.to_base. The spec (properties over all
+    # values and rates), the truth tables of the contract's own predicates
+    # (they are named functions in the module, so they are mutated), and the
+    # conversion at the SDK entry point every caller uses.
+    "tests/invariants/test_base_currency.py",
+    "tests/test_base_currency_contract.py",
+    "tests/test_sdk_to_base.py",
 ]

@@ -128,6 +128,7 @@ TARGETS = [
     # to refuse a wrong answer in tests/test_proposal_contracts.py.
     ("trader.trading.proposal.exit_geometry_errors", 10),
     ("trader.trading.proposal.protective_trigger_error", 10),
+    "trader.trading.base_currency.to_base",
 ]
 
 

@@ -87,6 +87,11 @@ _ORACLE_EXCLUSIONS = {
     'tests/invariants/test_direct_gate_moving_position.py',
     'tests/invariants/test_expressive_gate_split.py',
     'tests/invariants/test_gates_both_paths.py',
+    # WP-10: what the SDK and the CLI send across the RPC for a typed command.
+    # Everything it constrains is in trader/sdk.py and trader/mmr_cli.py, which
+    # are outside only_mutate; its wrong implementations are applied by hand
+    # (the WP-10 kill table). Move it to the oracle if either file enters scope.
+    'tests/invariants/test_command_to_order.py',
 }
 
 
