@@ -16,6 +16,11 @@ child process a strategy's code runs in (``ChildProcess`` remembers every bar it
 was asked to compute, so a result can be delivered after any number of other
 events), and the broker (the review harness's SDK, for three instruments).
 
+A signal crosses two points where authority is asked: the runtime, when the
+result comes back, and the executor, when it reaches the signal in its queue.
+The machine puts events between dispatch and the first, and between the first
+and the second.
+
 Deliberately NOT generated, because each is a known defect pinned elsewhere as
 ``xfail(strict)``: an entry without module / class_name and an emptied file
 (BUG-15), and a failing persistence write (BUG-14).
@@ -73,6 +78,12 @@ _EXECUTOR_NOW = [BASE]
 def _asx(conid):
     return Contract(conId=conid, symbol=LISTINGS[conid], secType='STK', exchange='ASX', primaryExchange='ASX',
                     currency='AUD')
+
+
+def _instant(stamp):
+    """A bar's stamp as a UTC instant, whichever clock it is written on."""
+    stamp = pd.Timestamp(stamp)
+    return stamp.tz_localize('UTC') if stamp.tzinfo is None else stamp.tz_convert('UTC')
 
 
 class BrokerSDK(SnapshotSDK):
@@ -242,32 +253,44 @@ class Stack:
     def worker(self, name):
         return getattr(self.runtime, '_callback_workers', {}).get(name)
 
-    def deliver(self, item, action=Action.BUY, quantity=10):
-        """The child returns its signal for ``item``; the executor then runs."""
+    def admit(self, item, action=Action.BUY, quantity=10):
+        """The child returns its signal for ``item``. What the runtime lets
+        through now waits in the executor's queue; nothing has run it yet."""
         item.worker.inbox.remove(item)
-        _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
-        before = len(self.sdk.propose_calls)
         item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
                                       Signal('what-the-strategy-calls-itself', action, 0.6, 0.4, quantity=quantity)))
+
+    def deliver(self, item, action=Action.BUY, quantity=10):
+        """The child returns its signal for ``item``; the executor then runs."""
+        _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
+        before = len(self.sdk.propose_calls)
+        self.admit(item, action, quantity)
         self.run_executor()
         return self.sdk.propose_calls[before:]
 
+    def next_work(self):
+        """The item at the head of the executor's queue, or None."""
+        import queue
+        try:
+            return self.executor._queue.get(timeout=0)
+        except queue.Empty:
+            return None
+
+    def process(self, work):
+        """What the executor's worker thread does with one queued item."""
+        if isinstance(work, SignalWork):
+            self.executor._reconcile_once()
+            self.executor._process_signal(work)
+        elif isinstance(work, BarWork):
+            self.executor._process_bar(work)
+        elif isinstance(work, ManagementWork):
+            self.executor._management_queued = False
+            self.executor.manage_positions()
+
     def run_executor(self):
         """What the executor's worker thread does, until its queue is empty."""
-        import queue
-        while True:
-            try:
-                work = self.executor._queue.get(timeout=0)
-            except queue.Empty:
-                return
-            if isinstance(work, SignalWork):
-                self.executor._reconcile_once()
-                self.executor._process_signal(work)
-            elif isinstance(work, BarWork):
-                self.executor._process_bar(work)
-            elif isinstance(work, ManagementWork):
-                self.executor._management_queued = False
-                self.executor.manage_positions()
+        while (work := self.next_work()) is not None:
+            self.process(work)
 
     # -- reading the outcome ---------------------------------------------------
 
@@ -439,6 +462,10 @@ class DeploymentAuthority(RuleBasedStateMachine):
         self.stack = Stack(tempfile.mkdtemp(prefix='wp13-authority-'))
         self.operator = {name: dict(entry=None, kind='sound', enabled=None, failed=False) for name in NAMES}
         self.granted = {name: set() for name in NAMES}
+        # (strategy, instrument, bar) -> the generation that bar was COMPUTED under.
+        # Kept by the test, not read from the work: the hand-off stamps the
+        # deployment's generation of the moment, which is the thing under test.
+        self.computed_under = {}
         self._observe()
 
     def teardown(self):
@@ -498,8 +525,17 @@ class DeploymentAuthority(RuleBasedStateMachine):
     # and a subset without "the market trades" or "a computation comes back"
     # tests nothing. So there is ONE rule and the event is drawn inside it,
     # weighted towards the ones that put a BUY in front of the executor.
-    EVENTS = (['a computation comes back'] * 6 + ['the market trades'] * 4 + ['enable'] * 3
-              + ['deploy or edit'] * 2 + ['disable'] * 2
+    #
+    # Two layers stand between a superseded BUY and a proposal, and an
+    # end-to-end property only sees a layer when the other one cannot help:
+    # * the runtime's own generation check is the only one left after "disable
+    #   and enable again" (the same object, RUNNING, under a new generation);
+    # * the executor's re-check is the only one left for a BUY that was current
+    #   when it was admitted and "waits at the executor" while authority goes.
+    # Without those two events this machine passed with either layer removed.
+    EVENTS = (['a computation comes back'] * 5 + ['a computation comes back and waits at the executor'] * 3
+              + ['the executor runs'] * 3 + ['the market trades'] * 4 + ['enable'] * 3
+              + ['deploy or edit'] * 2 + ['disable'] * 2 + ['disable and enable again'] * 2
               + ['edit the source', 'edit into something that cannot run', 'remove from the file',
                  'restart the service', 'the worker fails', 'a replaced worker reports a failure late'])
 
@@ -552,6 +588,17 @@ class DeploymentAuthority(RuleBasedStateMachine):
         assert self.stack.runtime.disable_strategy(name) == StrategyState.DISABLED
         self.operator[name]['enabled'] = False
 
+    def disable_and_enable_again(self, data):
+        """An operator's toggle. The deployment is the same object, RUNNING
+        again, under a NEW generation - so only the generation check stands
+        between what its old worker was computing and the executor."""
+        if not self._named('sound'):
+            return
+        name = data.draw(st.sampled_from(self._named('sound')))
+        assert self.stack.runtime.disable_strategy(name) == StrategyState.DISABLED
+        assert self.stack.runtime.enable_strategy(name) == StrategyState.RUNNING
+        self.operator[name].update(enabled=True, failed=False)
+
     def restart_the_service(self, data):
         self.stack.start()
         for name in NAMES:
@@ -590,35 +637,75 @@ class DeploymentAuthority(RuleBasedStateMachine):
         for conid in data.draw(st.lists(st.sampled_from(sorted(LISTINGS)), min_size=1, max_size=3, unique=True)):
             self.stack.bar(conid)
 
-    def a_computation_comes_back(self, data):
+    def _a_signal_reaches_the_runtime(self, data):
+        """One computation in flight comes back as a signal (three BUYs to one
+        SELL). The runtime drops it or queues it at the executor; it proposes
+        nothing itself. False when nothing was in flight."""
         items = self.stack.in_flight()
         if not items:
-            return self.the_market_trades(data)
+            return False
         item = items[data.draw(st.integers(min_value=0, max_value=len(items) - 1))]
         sell = data.draw(st.sampled_from([False, False, False, True]))
-        name, conid = item.worker.name, item.conid
-        current = self.stack.current_generation(name)
-        may_open = self._may_open(name) and item.generation == current
-        flat = self.stack.flat(name, conid)
-
-        proposals = self.stack.deliver(item, action=Action.SELL if sell else Action.BUY)
-
-        buys = [call for call in proposals if call['action'] == 'BUY']
-        if sell:
-            assert buys == [], 'a SELL signal opened a position'
-            return
-        if not may_open:
-            event('a BUY without authority came back' if item.generation == current
+        name = item.worker.name
+        could_open = self._may_open(name) and item.generation == self.stack.current_generation(name)
+        self.computed_under[(name, item.conid, _instant(item.bar_ts))] = (item.generation, could_open)
+        if not sell and not could_open:
+            event('a BUY without authority came back' if item.generation == self.stack.current_generation(name)
                   else 'a BUY of a superseded generation came back')
-            assert proposals == [], (
-                f'a BUY computed for {name} under generation {item.generation[:8]} became a proposal although '
-                f'the current generation is {str(current)[:8]} and the operator asked for {self.operator[name]}')
-            return
-        assert all(call['metadata']['strategy'] == name and call['metadata']['conid'] == conid
-                   and call['symbol'] == LISTINGS[conid] for call in proposals), 'opened under another identity'
-        if flat:
-            event('an authorized BUY opened a position')
-            assert len(buys) == 1, f'an authorized BUY for a flat {name}/{conid} did not open: {proposals}'
+        _EXECUTOR_NOW[0] = _instant(item.bar_ts) + pd.Timedelta(seconds=70)
+        before = len(self.stack.sdk.propose_calls)
+        self.stack.admit(item, action=Action.SELL if sell else Action.BUY)
+        assert len(self.stack.sdk.propose_calls) == before, 'the runtime proposed an order by itself'
+        return True
+
+    def a_computation_comes_back(self, data):
+        if not self._a_signal_reaches_the_runtime(data):
+            return self.the_market_trades(data)
+        self.the_executor_runs(data)
+
+    def a_computation_comes_back_and_waits_at_the_executor(self, data):
+        """The same, but the executor does not get to it yet: whatever happens
+        next happens between its admission and its execution."""
+        if not self._a_signal_reaches_the_runtime(data):
+            return self.the_market_trades(data)
+
+    def the_executor_runs(self, data):
+        """The executor's worker thread, until its queue is empty - with the
+        model's verdict on each signal taken at the moment the executor reaches it."""
+        sdk = self.stack.sdk
+        while (work := self.stack.next_work()) is not None:
+            before = len(sdk.propose_calls)
+            if not isinstance(work, SignalWork):
+                self.stack.process(work)
+                assert not [call for call in sdk.propose_calls[before:] if call['action'] == 'BUY'], (
+                    'a bar or a management pass opened a position')
+                continue
+            name, conid = work.strategy_name, work.conid
+            current = self.stack.current_generation(name)
+            generation, could_open = self.computed_under.get((name, conid, _instant(work.bar_ts)), (None, False))
+            may_open = self._may_open(name) and generation == current
+            flat = self.stack.flat(name, conid)
+            _EXECUTOR_NOW[0] = _instant(work.bar_ts) + pd.Timedelta(seconds=70)
+
+            self.stack.process(work)
+
+            proposals = sdk.propose_calls[before:]
+            buys = [call for call in proposals if call['action'] == 'BUY']
+            if work.action != Action.BUY:
+                assert buys == [], 'a SELL signal opened a position'
+                continue
+            if not may_open:
+                if could_open:
+                    event('authority was taken away while a BUY waited at the executor')
+                assert proposals == [], (
+                    f'a BUY computed for {name} under generation {str(generation)[:8]} became a proposal although '
+                    f'the current generation is {str(current)[:8]} and the operator asked for {self.operator[name]}')
+                continue
+            assert all(call['metadata']['strategy'] == name and call['metadata']['conid'] == conid
+                       and call['symbol'] == LISTINGS[conid] for call in proposals), 'opened under another identity'
+            if flat:
+                event('an authorized BUY opened a position')
+                assert len(buys) == 1, f'an authorized BUY for a flat {name}/{conid} did not open: {proposals}'
 
     # -- after every step ---------------------------------------------------------
 
@@ -644,3 +731,7 @@ class DeploymentAuthority(RuleBasedStateMachine):
 TestForAllSequences = DeploymentAuthority.TestCase
 TestForAllSequences.settings = settings(
     max_examples=30, stateful_step_count=30, deadline=None, suppress_health_check=list(HealthCheck))
+# About 900 steps of a real runtime and executor: ten seconds or so on a quiet
+# machine, half a minute on a loaded one. The suite's default per-test budget
+# (60 s) is not the place to find out how loaded the machine is.
+TestForAllSequences = pytest.mark.timeout(300)(TestForAllSequences)
