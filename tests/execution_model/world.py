@@ -57,18 +57,30 @@ lifecycle tracker flushed: its worker threads are real, so what they write is
 waited for, in real time, before anything is read back.
 
 NOTHING FAILS SILENTLY. A World is closed strictly. ``close()`` raises ``WorldFault``
-if anything reached for the operator's files, the network or another process;
-if the loop raised an error nobody was shown; if the simulated gateway's
-self-check fails (a client message it does not handle, a frame the real client
-could not decode); if the date changed under the World; if one of production's
-own real-time waits for the tracker's threads ran out with the threads at work
-(the machine's verdict, not the code's: ``Runtime.starved``); or if the code
-under test swallowed an exception that nobody took (``take_swallowed``: the
-judge turns those into verdicts).
+if anything reached for the operator's files, the network (a ZMQ socket
+included) or another process; if the loop raised an error nobody was shown; if
+the simulated gateway's self-check fails (a client message it does not handle,
+a frame the real client could not decode); if the date changed under the World;
+if one of production's own real-time waits for the tracker's threads ran out
+with the threads at work (the machine's verdict, not the code's:
+``Runtime.starved``); or if the code under test swallowed an exception that
+nobody took (``take_swallowed``: the judge turns those into verdicts).
+
+Swallowed means: caught by eventkit around an event handler; raised by a
+callback of the loop; or the exception a TASK ended with and nobody retrieved.
+The last does not wait for a garbage collector. asyncio says "Task exception was
+never retrieved" only when the task is finalised, and production holds on to
+some of its tasks (the link probe's), so the world's loop notes how every task
+ends and keeps the ones that died unseen until they are on record
+(``Runtime.swallowed``). What still depends on finalisation is a bare future
+with an exception nobody retrieves, and a task destroyed while pending.
 
 What a World does not model: a process that starts while the gateway is down
 (production retries on the wall clock, with jitter); a process killed rather
-than shut down; two processes at once; a real strategy service.
+than shut down; the five seconds ``graceful_shutdown`` gives pending tasks (in
+production a reconnect loop whose backoff ends inside them reconnects, and syncs
+again, before the process exits); two processes at once; a real strategy
+service.
 """
 from __future__ import annotations
 
@@ -84,14 +96,19 @@ from typing import Any, Iterable, Mapping, Optional
 
 import yaml
 
-from trader.messaging.clientserver import pack, unpack
-from trader.trading.trading_filter import TradingFilter
-from trader.trading.trading_runtime import Trader
+# FIRST, before anything of ``trader`` is imported: ``runtime`` sets MMR_LOG_DIR and
+# MMR_PYTEST where they are not set, and ``trader`` reads both when it is imported. A
+# script whose first import is this module must not get a ``trader`` that logs into the
+# operator's directory (a World would then refuse to boot in it).
+from . import runtime as fakes                                   # isort: skip
 
-from . import runtime as fakes
-from .gateway import PROMPT, Disposition, GatewayFault, SimGateway, X, Y
-from .runtime import SENTRY, Runtime
-from .vloop import LoopError, VirtualLoop
+from trader.messaging.clientserver import pack, unpack          # noqa: E402
+from trader.trading.trading_filter import TradingFilter         # noqa: E402
+from trader.trading.trading_runtime import Trader               # noqa: E402
+
+from .gateway import PROMPT, Disposition, GatewayFault, SimGateway, X, Y    # noqa: E402
+from .runtime import SENTRY, Runtime                             # noqa: E402
+from .vloop import LoopError, VirtualLoop                        # noqa: E402
 
 __all__ = [
     'ACCOUNT', 'BootIncomplete', 'CLIENT_ID', 'CrossedMidnight', 'HOST', 'PORT', 'REGULAR', 'TrackerStalled',
@@ -139,7 +156,16 @@ class World:
 
         positions        {instrument or conId: quantity}: what the account holds
         disposition      how promptly the broker tells the client things (``gateway.PROMPT`` ...)
-        zmq_start        virtual seconds each ZMQ server takes to start (the boot interleaving)
+        zmq_start        virtual seconds each ZMQ server takes to start (the boot interleaving).
+                         For what it was made a parameter for it is BINARY in the model:
+                         zero, or any number above it. With execution history in the
+                         database and a broker that answers at once, any start above zero
+                         leaves the lifecycle tracker ``replay_required`` (finding FN-T),
+                         because production's one REAL second for the tracker cannot be
+                         beaten by a virtual clock that stands still while a thread
+                         works. In production a start under that second is healthy. Only
+                         a value well above 1 gives a verdict production shares
+                         (``Runtime.zmq_starts``)
         events           'memory' (tier 1) or 'duckdb' (the real event store)
         reconcile        True: let the start-up reconciliation run, 8 s after connect
         risk_limits      the ``risk_limits`` mapping of the world's trader.yaml, over
@@ -326,7 +352,7 @@ class World:
             # same client id as the process that replaces it.
             self.loop.cancel_pending()
             self._drive(self.loop.settle)
-            self.runtime.close_process_files()
+            self.runtime.process_ended()            # its journals are closed, and nothing here holds it
             fakes.forget_process_state()
 
     def restart(self, zmq_start: Optional[float] = None) -> None:
@@ -442,9 +468,14 @@ class World:
 
     def take_swallowed(self) -> list:
         """The exceptions the code under test swallowed since this was last asked
-        (``runtime.Swallowed``). Whoever takes them answers for them."""
-        found = self.runtime.swallowed[self._taken:]
-        self._taken = len(self.runtime.swallowed)
+        (``runtime.Swallowed``). Whoever takes them answers for them.
+
+        A task that ended with an exception nobody has retrieved is among them from the
+        first time this is asked after it ended, whoever still holds the task: no garbage
+        collector is waited for (``Runtime.swallowed``)."""
+        swallowed = self.runtime.swallowed
+        found = swallowed[self._taken:]
+        self._taken = len(swallowed)
         return found
 
     def faults(self) -> list:
@@ -457,7 +488,7 @@ class World:
                      f'reported no error. What followed was decided by the machine; this world is void'
                      for timeout, at in self.runtime.starved]
         try:
-            self.gateway.check(*self.runtime.clients)
+            self.gateway.check(*self.runtime.every_client)     # of every process, the ended ones included
         except GatewayFault as fault:
             problems.append(f'the simulated gateway: {fault}')
         return problems
@@ -490,17 +521,21 @@ class World:
             except BaseException as error:          # Ctrl-C: finish putting things back, then let it go on
                 interrupted.append(error)
 
+        def untaken() -> list:
+            return [f'an exception was swallowed and nobody took it: {entry}' for entry in self.take_swallowed()]
+
         if built:
             attempt(self._end_process, 'the process could not be shut down')
             problems += self.faults()
-            problems += [f'an exception was swallowed and nobody took it: {entry}'
-                         for entry in self.runtime.swallowed[self._taken:]]
+            problems += untaken()
             if fakes.dates() != self.booted_on:
                 problems.append(str(CrossedMidnight(
                     f'the date changed while this world existed ({self.booted_on} -> {fakes.dates()})')))
         if self.loop is not None:
             attempt(self.loop.finish, 'the loop could not be finished')
             asyncio.set_event_loop(None)                # as asyncio.run() leaves the thread: with no loop
+            if built:
+                problems += untaken()                   # what finishing the loop itself brought out
         if self.runtime is not None:
             attempt(lambda: self.runtime.__exit__(None, None, None), 'something could not be put back')
             # Whatever the teardown itself reached for is on the Runtime's record by now.

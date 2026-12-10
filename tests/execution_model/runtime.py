@@ -35,11 +35,30 @@ In short:
 
 and taps, which record and alter nothing: every ``IB`` the client builds (for
 the gateway's self-check), every execution journal the process opens (so that
-its files can be closed when the process "dies"), what would otherwise
-vanish into a log: an exception in an event handler, or one that reaches the
-loop's exception handler (``Runtime.swallowed``), and a real-time wait for the
+its files can be closed when the process "dies"), a real-time wait for the
 lifecycle tracker's threads that production lost to the machine
-(``Runtime.starved``).
+(``Runtime.starved``), and what would otherwise vanish into a log
+(``Runtime.swallowed``):
+
+    an exception in an event handler      eventkit catches it and logs it
+    one a callback of the loop raised     asyncio hands it to the loop's exception handler
+    one a TASK died with, retrieved by    asyncio says so only when the task object is
+    nobody                                finalised, which may be never: something may
+                                          still hold it (production keeps its link-probe
+                                          task). So the world's loop is given a task
+                                          factory: every task is made as asyncio makes
+                                          it and is noted when it ends, and one that
+                                          ended with an exception nobody has retrieved
+                                          is KEPT until it has been put on record. No
+                                          garbage collector is waited for.
+
+Still left to finalisation: a bare future (not a task) with an exception nobody
+retrieves, and a task destroyed while pending. They reach the record if and
+when asyncio finalises them while the world exists. Not on the record at all:
+an exception that ends a THREAD (Python hands it to ``threading.excepthook``)
+and one raised in a finaliser (``sys.unraisablehook``); pytest makes a warning
+of each. The lifecycle tracker's two threads catch what they raise and say so
+in the tracker's health, which is where a judge has to look.
 
 WHILE A RUNTIME IS INSTALLED the process may not reach outside its world.
 ``SENTRY`` is an audit hook (they cannot be removed, so there is one for the
@@ -51,16 +70,21 @@ and records, three things:
                      copied; an SQLite database there; and, because DuckDB opens its
                      files in native code where no audit event is raised, a
                      ``duckdb.connect`` there (a pass-through on that one function)
-    network          a socket that connects or binds, a host name that is resolved
+    network          a socket that connects or binds, a host name that is resolved;
+                     and ANY ZMQ socket. ZMQ dials and binds in native code, where no
+                     audit event is raised, so the socket itself is refused, where it
+                     is made: a pass-through on ``zmq.Context.socket`` and on
+                     ``zmq.Socket.__init__`` (one made without a context's help).
+                     The services of a running stack listen on ZMQ ports
     process          a child process
 
 A refusal raises ``Trespass`` at the point of the attempt, so the file is never
-touched. The code under test may well catch it (``except Exception``), so every
-one is also kept: a World fails when it is closed with any on record.
+touched and the socket never made. The code under test may well catch it
+(``except Exception``), so every one is also kept: a World fails when it is
+closed with any on record.
 
-One audit hook cannot see everything. A ZMQ socket is native code too; that no
-ZMQ socket exists is shown separately (the four names above, and a test that
-counts sockets). ``os.stat`` raises no event: looking at a path is not opening it.
+One audit hook cannot see everything. ``os.stat`` raises no event: looking at a
+path is not opening it.
 """
 from __future__ import annotations
 
@@ -92,6 +116,7 @@ os.environ.setdefault('MMR_PYTEST', '1')
 import duckdb                                                   # noqa: E402
 import eventkit.event                                           # noqa: E402
 import reactivex.scheduler.scheduler                            # noqa: E402
+import zmq                                                      # noqa: E402
 from ib_async.client import Client                              # noqa: E402
 
 from trader import container                                    # noqa: E402
@@ -124,13 +149,14 @@ import trader.trading.reconciliation                            # noqa: E402,F40
 import trader.trading.trading_filter                            # noqa: E402,F401
 
 from . import wire                                              # noqa: E402
-from .vloop import VirtualClock, VirtualLoop                    # noqa: E402
+from .vloop import VirtualClock, VirtualLoop, _in_creation_order               # noqa: E402
 
 __all__ = [
-    'AbsentStrategyService', 'CLOCKED', 'CLOCK_READS', 'DEFERRED', 'ENVIRONMENT', 'MemoryEvents', 'NoReply',
+    'AbsentStrategyService', 'CLOCKED', 'CLOCK_READS', 'DEFERRED', 'ENVIRONMENT', 'LOOP', 'MemoryEvents', 'NoReply',
     'NullMessageBus', 'NullPublisher', 'OPERATOR_ROOTS', 'REPLACED', 'Replaced', 'Runtime', 'SENTRY', 'Sentry',
     'SocketlessRPCServer', 'Swallowed', 'Trespass', 'Violation', 'WORLD_MODULES', 'clock_reads', 'dates',
-    'forget_process_state', 'reconstruct_rpc_error', 'unreviewed_clock_reads', 'wait_out_midnight',
+    'forget_process_state', 'reconstruct_rpc_error', 'unreached_time_reads', 'unreviewed_clock_reads',
+    'wait_out_midnight',
 ]
 
 
@@ -157,18 +183,28 @@ class Replaced:
 # deadlines, and a thread that polls a virtual deadline with real sleeps waits for ever.
 CLOCKED = (executioner, order_acceptance, trading_runtime, server_order_journal, auto_executor)
 
+# The world's own event loop, as ``Runtime._owner_name`` spells an instance.
+LOOP = f'{VirtualLoop.__module__}.{VirtualLoop.__qualname__} instance'
+
 _ZMQ = 'Null objects for ZMQ (row 4)'
+_NO_SOCKET = ('Nothing: no ZMQ socket is made in a World, so nothing passes through. One that is made is '
+              'refused and fails the world.')
 REPLACED = (
     Replaced('trader.container', 'MMR_CONFIG_DIR', "the world's config directory", 'row 5',
              'Nothing: the same loaders read files the world wrote.'),
     Replaced('trader.trading.trading_runtime', 'RPCServer', 'SocketlessRPCServer', _ZMQ,
              'The socket, so transport faults and the CLIENT side of a deadline. Dispatch, the refusal of an '
-             'unregistered method, the codec and the error reply are production\'s own code.'),
+             'unregistered method, the codec and the error reply are production\'s own code. And how long a '
+             'real server takes to start: see MessageBusServer.'),
     Replaced('trader.trading.trading_runtime', 'MultithreadedTopicPubSub', 'NullPublisher', _ZMQ,
              'Everything that is published (tickers, PnL, book updates) and a full publisher queue. Not on '
              'the order path.'),
     Replaced('trader.trading.trading_runtime', 'MessageBusServer', 'NullMessageBus', _ZMQ,
-             'Strategy signals. Nothing in a World publishes one.'),
+             'Strategy signals. Nothing in a World publishes one. And HOW LONG a real start takes, measured '
+             'against production\'s one REAL second for the lifecycle tracker after the execution replay: a '
+             'start takes a number of VIRTUAL seconds here, and virtual time stands still while a thread is '
+             'at work, so in a World that number is a switch (none, or any number above none: the second is '
+             'lost). See Runtime.zmq_starts.'),
     Replaced('trader.trading.trading_runtime', 'RPCClient', 'AbsentStrategyService', _ZMQ,
              'The strategy service: every call to it fails at once with "no route", where a real client '
              'blocks a worker thread for its timeout first. The executor component puts a real one here.'),
@@ -195,6 +231,20 @@ REPLACED = (
              'a pass-through that keeps every wait production lost to the machine', 'tap', 'Nothing.'),
     Replaced('duckdb', 'connect', 'a pass-through that refuses the operator\'s databases', 'tap',
              'Nothing.'),
+    Replaced('zmq.sugar.context.Context', 'socket', 'a pass-through that refuses every ZMQ socket', 'tap',
+             _NO_SOCKET),
+    Replaced('zmq.sugar.socket.Socket', '__init__', 'a pass-through that refuses every ZMQ socket', 'tap',
+             _NO_SOCKET),
+    Replaced(LOOP, 'exception_handler', 'a handler that keeps what a callback raised, and what asyncio says '
+             'of a task or a future when it is finalised', 'tap',
+             'Nothing. (With logging on, the report is passed on to asyncio\'s own handler.)'),
+    Replaced(LOOP, 'task_factory', 'a factory that makes the task asyncio makes, and notes how it ended', 'tap',
+             'Nothing a task does. Two things differ from a loop with no factory: the note is one more '
+             'callback on the loop for every task that ends (it runs at the same instant and reorders nothing '
+             'else), and a task that ended with an exception nobody had retrieved is HELD until it is on '
+             'record, where asyncio would have let it go and reported it whenever it was finalised. A task '
+             'that is given a name is also counted by asyncio\'s Task-<n> numbering, so later numbers are '
+             'higher; the order is the same.'),
 )
 
 # Environment variables the order path reads. Pinned while a Runtime is installed, so that
@@ -220,10 +270,10 @@ class Trespass(AssertionError):
 @dataclasses.dataclass(frozen=True)
 class Violation:
     kind: str               # operator-files | network | process
-    event: str              # the audit event (or 'duckdb.connect')
-    what: str               # the path, address or command
+    event: str              # the audit event, or what a pass-through stands on ('duckdb.connect', 'zmq.Socket')
+    what: str               # the path, address, socket type or command
     thread: str
-    where: tuple            # the innermost frames, outermost first
+    where: tuple            # the innermost frames outside this module, outermost first
 
     def __str__(self) -> str:
         return f'{self.kind}: {self.event} {self.what!r} on thread {self.thread}'
@@ -330,10 +380,19 @@ class Sentry:
         if self._armed is not None and self.under_operator_root(path):
             self._refuse('operator-files', event, str(path))
 
+    def refuse(self, kind: str, event: str, what: str) -> None:
+        """Refuse something no audit event announces (it happens in native code), on behalf
+        of a pass-through that stands where it is asked for. Nothing, unless a Runtime is installed."""
+        if self._armed is not None:
+            self._refuse(kind, event, what)
+
     def _refuse(self, kind: str, event: str, what: str) -> None:
-        # Who reached: the frames above the hook, outermost first. Read off the frames
-        # themselves (``traceback`` would open source files, from inside an audit hook).
-        frames, frame = [], sys._getframe(2)
+        # Who reached: the frames above the hook and above the pass-throughs of this module,
+        # outermost first. Read off the frames themselves (``traceback`` would open source
+        # files, from inside an audit hook).
+        frames, frame = [], sys._getframe(1)
+        while frame is not None and frame.f_code.co_filename == __file__:
+            frame = frame.f_back
         while frame is not None and len(frames) < 10:
             frames.append(f'{frame.f_code.co_filename}:{frame.f_lineno} in {frame.f_code.co_name}')
             frame = frame.f_back
@@ -450,12 +509,15 @@ class SocketlessRPCServer(RPCServer):
                           'timeout and report the outcome UNKNOWN') from None
 
     def close(self) -> None:
-        for task in tuple(self._requests):                          # as production: requests in flight are cancelled
+        # As production: requests in flight are cancelled. Production cancels them in the
+        # order of a set (of addresses in memory); here, in the order they were made, so
+        # that two requests in flight end the same way in every run.
+        for task in _in_creation_order(self._requests):
             task.cancel()
         self.socket = None
 
     async def aclose(self) -> None:
-        tasks = list(self._requests)
+        tasks = _in_creation_order(self._requests)
         self.close()
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
@@ -710,10 +772,19 @@ class MemoryEvents:
 
 @dataclasses.dataclass(frozen=True)
 class Swallowed:
-    """An exception nobody was told about: caught by eventkit around an event handler, or
-    handed to the loop's exception handler (a callback that raised, a task whose exception
-    nobody retrieved). Logging is off in a World, so this record is all there is."""
-    source: str             # event-handler | loop
+    """An exception nobody was told about. Logging is off in a World, so this record is
+    all there is.
+
+        event-handler   caught by eventkit around an event handler
+        loop            handed to the loop's exception handler: a callback that raised, or
+                        what asyncio reports when it FINALISES something (a future whose
+                        exception nobody retrieved, a task destroyed while pending)
+        task            a task that ended with an exception nobody had retrieved by the time
+                        the record was next read. ``at`` is the instant the task ended; the
+                        message names its coroutine. Kept by the Runtime's task factory, so
+                        it does not wait for the task to be finalised (``Runtime.swallowed``)
+    """
+    source: str             # event-handler | loop | task
     at: float               # virtual seconds since the loop was built
     message: str
     error: str              # type and text of the exception, '' if there was none
@@ -742,6 +813,51 @@ class _LoggerTap:
         return getattr(self._real, name)
 
 
+class _Retired:
+    """What is kept of an ``IB`` whose process has ended: ``wrapper.tally``, the counters
+    the gateway's self-check reads (frames the client could not decode, messages it did
+    not know). They are a plain record and hold nothing of the process."""
+
+    def __init__(self, client: Any):
+        self.wrapper = _Wrapper(client.wrapper.tally)
+
+
+@dataclasses.dataclass(frozen=True)
+class _Wrapper:
+    tally: Any
+
+
+def _socket_type(kind: Any) -> str:
+    """A ZMQ socket type as people write it ('DEALER'), whatever it was handed over as."""
+    try:
+        return zmq.SocketType(kind).name
+    except (ValueError, TypeError):
+        return repr(kind)
+
+
+def _check_unretrieved_flag(loop) -> None:
+    """Fail unless this interpreter's asyncio keeps, on a future, the flag the task record
+    relies on: ``_log_traceback``, True from the moment an exception is set until somebody
+    retrieves it. It is the flag asyncio's own finaliser reads before it reports "exception
+    was never retrieved", but it is not public API: an interpreter without it must stop a
+    World here, not let every dead task pass for a healthy one. (A test holds the same of
+    a task whose exception is retrieved by an ``await``, which never calls a method.)"""
+    probe = loop.create_future()
+    try:
+        before = probe._log_traceback
+        probe.set_exception(RuntimeError('a probe of the interpreter'))
+        unretrieved = probe._log_traceback
+        probe.exception()
+        retrieved = probe._log_traceback
+    except AttributeError as error:
+        raise RuntimeError(f'this interpreter\'s asyncio has no Future._log_traceback ({error}): a World cannot '
+                           f'tell a task that died unnoticed from one whose exception was retrieved') from None
+    if (before, unretrieved, retrieved) != (False, True, False):
+        raise RuntimeError(f'this interpreter\'s Future._log_traceback reads {(before, unretrieved, retrieved)} '
+                           f'before an exception, after one is set and after it is retrieved; a World relies '
+                           f'on (False, True, False)')
+
+
 # ---------------------------------------------------------------------------
 # The one context manager
 # ---------------------------------------------------------------------------
@@ -758,6 +874,8 @@ class Runtime:
         zmq_start   virtual seconds each ZMQ server takes to start (``MessageBusServer.start``
                     and ``RPCServer.serve``). It decides how much of the start-up sync the
                     loop gets through inside ``connect()``, before the event store is attached.
+                    For what the lifecycle tracker makes of it the number is BINARY in a
+                    World, none or some: see ``zmq_starts``.
         events      'memory': ``MemoryEvents`` (tier 1). 'duckdb': the real ``EventStore``.
         pacing      True: ib_async's request throttle stays on (the soak family).
         quiet       False: logging stays on (the boot test reads it).
@@ -785,13 +903,18 @@ class Runtime:
         self.installed = False
         self._driver = threading.current_thread()   # the thread that drives the loop, and the world
         # --- what the taps keep -------------------------------------------------------------
-        self.clients: list = []                     # every ib_async IB the client built, oldest first
-        self.swallowed: list = []                   # Swallowed, oldest first
+        self.clients: list = []                     # every ib_async IB the RUNNING process built, oldest first
+        self.retired: list = []                     # the counters of every IB a process that has ended built
+                                                    # (``_Retired``), oldest first
         self.starved: list = []                     # (timeout, virtual seconds): waits lost to the machine
         self.violations: list = []                  # the sentry's, handed over when the Runtime leaves
-        self.zmq: dict = {}                         # replaced class name -> the instances production built
+        self.zmq: dict = {}                         # replaced class name -> WEAK references to the instances
+                                                    # production built, in every process, oldest first
         self.zmq_started: list = []                 # (what, virtual seconds since the loop was built)
         self.tables: dict = {}                      # database path -> its MemoryEvents (tier 1)
+        self._swallowed: list = []                  # Swallowed, in the order they were put on record
+        self._failed: list = []                     # (task, virtual seconds): ended with an exception nobody had
+                                                    # retrieved; held until it is on record (``swallowed``)
         self._journals: list = []                   # weak references to every ExecutionJournal opened
         # --- how it is all put back -----------------------------------------------------------
         self._undo: list = []                       # callables, run in reverse
@@ -840,9 +963,18 @@ class Runtime:
                  after=lambda args, _kwargs, _none: self._journals.append(weakref.ref(args[0])))
         self.patch(eventkit.event, 'logger', _LoggerTap(eventkit.event.logger, self._handler_raised))
         self.tap(duckdb, 'connect', before=self._judge_database)
+        self.tap(zmq.Context, 'socket', before=self._judge_socket)
+        self.tap(zmq.Socket, '__init__', before=self._judge_bare_socket)
+        # The world's own loop: what it is told of, and how its tasks are made.
         previous_handler = self.loop.get_exception_handler()
         self.loop.set_exception_handler(self._loop_caught)
         self._undo.append(lambda: self.loop.set_exception_handler(previous_handler))
+        self._replaced.append((LOOP, 'exception_handler'))
+        _check_unretrieved_flag(self.loop)
+        previous_factory = self.loop.get_task_factory()
+        self.loop.set_task_factory(self._make_task)
+        self._undo.append(lambda: self.loop.set_task_factory(previous_factory))
+        self._replaced.append((LOOP, 'task_factory'))
         SENTRY.arm(self)
         self._undo.append(self._stand_down)
 
@@ -948,11 +1080,31 @@ class Runtime:
     # -- what the stand-ins and the taps report ------------------------------------------------
 
     def note(self, replaced_class: str, instance: Any) -> None:
-        self.zmq.setdefault(replaced_class, []).append(instance)
+        # Weakly: the record of a stand-in must not be what keeps an ended process alive (the
+        # RPC server holds the API, and the API the Trader).
+        self.zmq.setdefault(replaced_class, []).append(weakref.ref(instance))
 
     async def zmq_starts(self, what: str) -> None:
         """A ZMQ server starts: it takes ``zmq_start`` virtual seconds. At zero it does not
-        yield to the loop at all."""
+        yield to the loop at all.
+
+        IN A WORLD THIS NUMBER IS BINARY for the one thing it was made a parameter for
+        (finding FN-T): whether the rest of ``connect()`` attaches the lifecycle tracker's
+        journal before production's wait for the tracker, after the execution replay, runs
+        out. That wait is ``flush(1.0)`` on a worker thread: one REAL second. The virtual
+        clock does not move while a thread is at work, and ``connect()`` gets control back
+        from the loop only when the clock has moved. So a ``zmq_start`` that outlasts the
+        replay loses that second whatever its length, and the tracker comes up
+        ``replay_required``; one that does not has the journal attached before the replay
+        has ended. Against a broker that answers its start-up requests at once the replay
+        takes no virtual time, so the line is at ZERO: any ``zmq_start`` above it loses,
+        0.001 as surely as 2. The model has nothing in between. Production has: there
+        the journal is attached in time, and the tracker comes up healthy, unless the
+        message bus is still starting a full second after the replay ended. So a verdict
+        that needs a ``zmq_start`` of a second or less is the model's and not the code's;
+        one at a ``zmq_start`` well above a second is shared with production (a message
+        bus that really takes that long loses the same race). A control test pins the
+        real-time half on the tracker alone."""
         self.zmq_started.append((what, self.loop.elapsed()))
         if self.zmq_start > 0:
             await asyncio.sleep(self.zmq_start)
@@ -973,10 +1125,10 @@ class Runtime:
         took by this clock; on the world's clock an action takes no time, so periods are exact."""
         return dt.datetime.fromtimestamp(self.loop.wall(), dt.timezone.utc)
 
-    def _keep(self, source: str, message: str, error: Optional[BaseException]) -> None:
+    def _keep(self, source: str, message: str, error: Optional[BaseException], at: Optional[float] = None) -> None:
         text = f'{type(error).__name__}: {error}' if error is not None else ''
         trace = ''.join(traceback.format_exception(error)) if error is not None else ''
-        self.swallowed.append(Swallowed(source, self.loop.elapsed(), message, text, trace))
+        self._swallowed.append(Swallowed(source, self.loop.elapsed() if at is None else at, message, text, trace))
 
     def _handler_raised(self, message: str, error: Optional[BaseException]) -> None:
         self._keep('event-handler', message, error)
@@ -985,6 +1137,77 @@ class Runtime:
         self._keep('loop', str(context.get('message', '')), context.get('exception'))
         if not self.quiet:
             loop.default_exception_handler(context)
+
+    # -- tasks: one that died is on record without waiting for a garbage collector -------------
+
+    def _make_task(self, loop, coro, **kwargs):
+        """The world's loop's task factory. The task is the one asyncio makes when a loop has
+        no factory; the only thing added is a note of how it ended (``_task_ended``).
+
+        Why: asyncio reports "Task exception was never retrieved" from the task's
+        FINALISER, and a task that something still holds is never finalised. Production
+        holds some (the link probe's), and a failure there showed up one pulse late or
+        not at all. Nothing is held here while a task is pending: one that nobody
+        references can still be destroyed pending, and asyncio then says so, as it would
+        in production."""
+        task = asyncio.Task(coro, loop=loop, **kwargs)
+        task.add_done_callback(self._task_ended)
+        return task
+
+    def _task_ended(self, task) -> None:
+        # On the loop, at the instant the task ended, before anything its end woke has run.
+        # ``_log_traceback`` is asyncio's own flag for "an exception was set and nobody has
+        # retrieved it": the one its finaliser consults. A task that returned or was
+        # cancelled never has it. Held from here on, so that the verdict does not depend
+        # on when (or whether) the task is finalised.
+        if task._log_traceback:
+            self._failed.append((task, self.loop.elapsed()))
+
+    @property
+    def swallowed(self) -> list:
+        """Every exception the code under test swallowed (``Swallowed``), in the order they
+        were put on record.
+
+        Reading it puts on record every task that ended with an exception which, by now,
+        nobody has retrieved. "By now" is BETWEEN two runs of the loop: whatever the
+        task's end woke (an awaiter, ``gather``, ``shield``, a done-callback) has run and
+        has had its chance to retrieve it, so what is left was looked at by nobody. Read
+        while the loop is running (from inside a callback), nothing is judged yet.
+
+        The exception is retrieved here, on the harness's behalf: asyncio would otherwise
+        report the same failure a second time, whenever the task happened to be finalised.
+
+        NOT covered: a bare FUTURE (not a task) that is given an exception nobody
+        retrieves. Nothing tells a loop that a future was made, so that one is still
+        reported only when asyncio finalises it (source ``loop``)."""
+        if self._failed and not self.loop.is_running():
+            failed, self._failed = self._failed, []
+            for task, at in failed:
+                if not task._log_traceback:
+                    continue                        # somebody retrieved it after all
+                coroutine = task.get_coro()
+                name = getattr(coroutine, '__qualname__', None) or type(coroutine).__name__
+                self._keep('task', f'Task exception was never retrieved: {name}', task.exception(), at)
+        return self._swallowed
+
+    # -- no ZMQ socket ------------------------------------------------------------------------
+
+    @staticmethod
+    def _judge_socket(args: tuple, kwargs: dict) -> None:
+        """Before ``zmq.Context.socket`` (``zmq.asyncio.Context`` inherits it)."""
+        kind = args[1] if len(args) > 1 else kwargs.get('socket_type')
+        SENTRY.refuse('network', 'zmq.Context.socket', _socket_type(kind))
+
+    @staticmethod
+    def _judge_bare_socket(args: tuple, kwargs: dict) -> None:
+        """Before ``zmq.Socket.__init__``: a socket made without a context's ``socket()``, or
+        a second object for a socket that exists (a shadow)."""
+        first = args[1] if len(args) > 1 else kwargs.get('ctx_or_socket')
+        if kwargs.get('shadow') or isinstance(first, zmq.Socket):
+            what = 'a shadow of an existing socket'
+        else:
+            what = _socket_type(args[2] if len(args) > 2 else kwargs.get('socket_type'))
+        SENTRY.refuse('network', 'zmq.Socket', what)
 
     def watch_tracker(self, tracker: Any) -> None:
         """The world hands over the lifecycle tracker production built, at every boot. The
@@ -1003,12 +1226,21 @@ class Runtime:
         was lost to the machine: what follows it (opens refused until the replay is retried,
         rows left undelivered) is the machine's doing, and the world is void.
 
-        Not kept: a wait that ran out with NO thread to do the work (the journal not yet
-        attached: that one is the code's, and deterministic), one whose threads report an
-        error (the code's, or an injected fault's), and the world's own flushes on the
-        driver thread (they raise by name)."""
+        Not kept: a wait that ran out with NO thread to do the work, one whose threads
+        report an error (the code's, or an injected fault's), and the world's own flushes
+        on the driver thread (they raise by name).
+
+        "No thread to do the work" is a tracker whose journal is not attached yet, or one
+        that has been closed (its threads have exited). The first is the wait finding FN-T
+        turns on, and no machine decides it: it runs out in EVERY world whose ZMQ servers
+        take any virtual time at all (and whose replay hands the tracker something to
+        write), however fast the machine. That makes it deterministic; it does not make it
+        production's. It is the model's doing as much as the code's: in real time the
+        journal can be attached inside that second, and in a World it cannot
+        (``zmq_starts``)."""
         tracker = args[0]
-        if (drained or threading.current_thread() is self._driver or tracker._worker is None
+        worker = tracker._worker
+        if (drained or threading.current_thread() is self._driver or worker is None or not worker.is_alive()
                 or tracker._ingest_error or tracker._delivery_error):
             return
         timeout = args[1] if len(args) > 1 else kwargs.get('timeout', 5.0)
@@ -1035,6 +1267,24 @@ class Runtime:
         self._journals.clear()
         return closed
 
+    def process_ended(self) -> None:
+        """The process has ended. Its journals are closed, and the Runtime lets go of it.
+
+        What is kept of each ``IB`` the process built is its counters, which the gateway's
+        self-check reads to the end of the world (``every_client``). The ``IB`` itself is
+        not kept: its events hold the tracker, the book and the Trader, so a list of dead
+        clients kept every process a world had ended alive, and whatever asyncio would
+        have said of them when they were finalised went unsaid until after the world."""
+        self.close_process_files()
+        self.retired += [_Retired(client) for client in self.clients]
+        self.clients.clear()
+
+    @property
+    def every_client(self) -> tuple:
+        """What the gateway's self-check is shown: the clients of the running process, and
+        the counters of those of every process that has ended."""
+        return (*self.retired, *self.clients)
+
 
 def _refuse_the_operators_log_directory() -> None:
     """A file handler that is already open raises no audit event when it is written to. So
@@ -1044,7 +1294,7 @@ def _refuse_the_operators_log_directory() -> None:
         raise RuntimeError(
             f'this process logs into {logging_helper.MMR_LOG_DIR}, the operator\'s log directory: MMR_LOG_DIR '
             f'has to be set before the first `trader` import (tests/conftest.py does it; so does importing '
-            f'this module first)')
+            f'execution_model.world or execution_model.runtime before anything of `trader`)')
 
 
 # ---------------------------------------------------------------------------
@@ -1118,6 +1368,27 @@ def reconstruct_rpc_error(exc_type: str, exc_args: Any) -> Exception:
 # A read that is neither fails the inventory test: somebody added a clock to the order
 # path, and has to say here whether a wait or a decision now runs on the wall clock inside
 # a world that believes time is a number.
+#
+# "The name is replaced" reaches exactly this far: an expression that looks ``time`` up in
+# the module's own namespace AT THE MOMENT IT RUNS. In a module of ``CLOCKED`` a read that
+# is spelt ``time.<something>`` and is not that is NOT the world's, and has to be on the
+# list like any other real clock:
+#
+#   a scope that binds the name itself      ``import time`` inside a function makes ``time``
+#                                           the real module there (and in what is nested in
+#                                           it), whatever the module's name is bound to
+#   anything evaluated at import            a default argument (``def f(clock=time.monotonic)``),
+#                                           a decorator, the body of a class, the module's top
+#                                           level (``NOW = time.monotonic``): bound to the real
+#                                           clock before any Runtime existed
+#   another name for the module, or a       ``import time as t``, ``from time import sleep``:
+#   function imported from it               the replacement is of the name ``time``
+#
+# What a scan of clock READS cannot see is a wait that reads no clock at all
+# (``threading.Event().wait(1.0)``, ``queue.get(timeout=...)``, ``thread.join(1.0)``). Such
+# a wait on the loop's thread stops the world for real seconds and changes nothing in its
+# virtual schedule; what stands guard there is what a world COSTS (a test fails at five
+# times the recorded cost of a boot and of a caller step), not this list.
 #
 # The inventory is of ``trader``. The LIBRARIES the order path waits in were read by hand
 # (ib_async 3.1: every wall-clock read is a stamp, but for the request registry; reactivex:
@@ -1293,19 +1564,99 @@ _CLOCK_ATTRIBUTES = frozenset({
 _TIME_MODULE_ONLY = frozenset({'time', 'localtime', 'gmtime', 'strftime', 'ctime', 'asctime'})
 
 
+_FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)
+
+
+def _binds(scope) -> set:
+    """The names a function (or the body of a class) binds for itself: parameters, imports,
+    assignments, the targets of ``for`` / ``with`` / ``except``, nested ``def`` and ``class``
+    statements. Nested functions and class bodies are scopes of their own and are not
+    looked into. (A name bound by a comprehension counts for the whole function: more is
+    then taken for local than is, which errs towards reporting.)"""
+    names: set = set()
+    arguments = getattr(scope, 'args', None)
+    if isinstance(arguments, ast.arguments):
+        names.update(argument.arg for argument in (
+            *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg, arguments.kwarg)
+            if argument is not None)
+    pending = list(scope.body) if isinstance(scope.body, list) else [scope.body]    # a lambda's body: one expression
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(node.name)
+            continue
+        if isinstance(node, ast.Lambda):
+            continue
+        if isinstance(node, ast.Import):
+            names.update(alias.asname or alias.name.partition('.')[0] for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            names.update(alias.asname or alias.name for alias in node.names)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            names.add(node.id)
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            names.add(node.rest)
+        pending.extend(ast.iter_child_nodes(node))
+    return names
+
+
+def _fetches_the_time_module(node) -> bool:
+    """``__import__('time')``, ``import_module('time')``, ``sys.modules['time']``: the time
+    module, fetched without an ``import`` statement."""
+    def names_time(value) -> bool:
+        return isinstance(value, ast.Constant) and value.value == 'time'
+    if isinstance(node, ast.Call) and node.args and names_time(node.args[0]):
+        function = node.func
+        return (isinstance(function, ast.Name) and function.id == '__import__') or (
+            isinstance(function, ast.Attribute) and function.attr == 'import_module')
+    return isinstance(node, ast.Subscript) and ast.unparse(node.value) == 'sys.modules' and names_time(node.slice)
+
+
 def clock_reads(source: str) -> tuple:
     """Every place a module's source reads a clock.
 
     Returns ``(reads, time_names, bare)``. ``reads`` is ``{function: {'time': n, 'other': m}}``:
-    ``time`` counts reads through a name bound to the ``time`` module, ``other`` any other
-    clock (``datetime.now``, ``date.today``, ``pd.Timestamp.now``, a ``sleep`` or a
-    ``monotonic`` on anything). ``time_names`` are the names the module binds to the ``time``
-    module, and ``bare`` the functions it imports FROM it by name (each use of one counts as
-    a ``time`` read; no replacement of the module's ``time`` could reach it).
+
+    ``time``    reads that a replacement of the module's name ``time`` REACHES: spelt
+                ``time.<something>``, and looking ``time`` up in the module's own namespace
+                at the moment they run.
+    ``other``   every other clock read: ``datetime.now``, ``date.today``, ``pd.Timestamp.now``,
+                a ``sleep`` or a ``monotonic`` on anything; and every read of the ``time``
+                module that such a replacement does NOT reach:
+
+                * in a scope that binds ``time`` itself (a function-local ``import time``,
+                  a parameter or a variable of that name), or in one nested in it;
+                * evaluated when the module is IMPORTED: the top level, the body of a
+                  class, a decorator, a default argument (``def f(clock=time.monotonic)``).
+                  What is bound there is the real clock, for good;
+                * through another name for the module (``import time as t``), through a
+                  function imported from it (``from time import sleep``), or the module
+                  fetched some other way (``__import__('time')``, ``sys.modules['time']``).
+
+    ``time_names`` are the names the module binds to the ``time`` module anywhere, and
+    ``bare`` the functions it imports FROM it by name.
+
+    A read is counted against the function whose definition it is written in: a default
+    argument or a decorator against the function it belongs to, a lambda's against the
+    function around it, the top level against ``<module>``.
 
     What the event loop times is left out: ``asyncio.sleep`` and ``<loop>.time()`` are the
     world's clock whoever calls them. A method that happens to be called ``time`` on
     something else (``datetime.time()``) is not a clock read and is not counted."""
+    reads, time_names, bare, _unreached = _scan_clocks(source)
+    return reads, time_names, bare
+
+
+def unreached_time_reads(source: str) -> dict:
+    """``{function: n}``: the reads of the ``time`` module that a replacement of the module's
+    name ``time`` does NOT reach (the second half of ``other`` in ``clock_reads``). Empty
+    for a module in which every read of ``time`` is the world's once the name is replaced:
+    what a module of ``CLOCKED`` is held to."""
+    return _scan_clocks(source)[3]
+
+
+def _scan_clocks(source: str) -> tuple:
     tree = ast.parse(source)
     time_names, bare = set(), set()
     for node in ast.walk(tree):
@@ -1313,34 +1664,74 @@ def clock_reads(source: str) -> tuple:
             time_names.update(alias.asname or alias.name for alias in node.names if alias.name == 'time')
         elif isinstance(node, ast.ImportFrom) and node.module == 'time':
             bare.update(alias.asname or alias.name for alias in node.names)
+    watched = time_names | bare
     reads: dict = {}
+    unreached: dict = {}
 
-    def visit(node, scope: tuple) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            scope = scope + (node.name,)
-        which = None
+    def visit(node, scope: tuple, at_import: bool, closed: frozenset, here: frozenset) -> None:
+        """``at_import``: ``node`` is evaluated when the module is imported. ``closed``: the
+        watched names an enclosing FUNCTION binds for itself (what is nested in it sees
+        them). ``here``: the ones bound by the class body ``node`` stands directly in (the
+        body itself sees them; its methods do not)."""
+        if isinstance(node, _FUNCTIONS):
+            inner = scope if isinstance(node, ast.Lambda) else scope + (node.name,)
+            arguments = node.args
+            # Evaluated where the function is DEFINED, in the scope around it ...
+            defined = [*getattr(node, 'decorator_list', ()), *arguments.defaults,
+                       *(default for default in arguments.kw_defaults if default is not None),
+                       *(argument.annotation for argument in (
+                           *arguments.posonlyargs, *arguments.args, *arguments.kwonlyargs, arguments.vararg,
+                           arguments.kwarg) if argument is not None and argument.annotation is not None),
+                       *([node.returns] if getattr(node, 'returns', None) is not None else ()),
+                       *getattr(node, 'type_params', ())]
+            for part in defined:
+                visit(part, inner, at_import, closed, here)
+            # ... and its body when it is CALLED, in a scope of its own.
+            own = closed | frozenset(_binds(node) & watched)
+            for part in (node.body if isinstance(node.body, list) else [node.body]):
+                visit(part, inner, False, own, frozenset())
+            return
+        if isinstance(node, ast.ClassDef):
+            inner = scope + (node.name,)
+            for part in (*node.decorator_list, *node.bases, *node.keywords, *getattr(node, 'type_params', ())):
+                visit(part, inner, at_import, closed, here)
+            own = frozenset(_binds(node) & watched)
+            for part in node.body:                  # a class body runs where its ``class`` statement runs
+                visit(part, inner, at_import, closed, own)
+            return
+        which, of_time = None, False
         if isinstance(node, ast.Attribute):
             base = ast.unparse(node.value)
-            if node.attr in _CLOCK_ATTRIBUTES and base != 'asyncio':
-                which = 'time' if base in time_names else 'other'
-            elif node.attr in _TIME_MODULE_ONLY and base in time_names:
-                which = 'time'
+            if base in time_names and (node.attr in _CLOCK_ATTRIBUTES or node.attr in _TIME_MODULE_ONLY):
+                reached = base == 'time' and not at_import and base not in closed and base not in here
+                which, of_time = ('time' if reached else 'other'), True
+            elif node.attr in _CLOCK_ATTRIBUTES and base != 'asyncio':
+                which = 'other'
         elif isinstance(node, ast.Name) and node.id in bare and isinstance(node.ctx, ast.Load):
-            which = 'time'
+            which, of_time = 'other', True
+        elif _fetches_the_time_module(node):
+            which, of_time = 'other', True
         if which is not None:
-            counts = reads.setdefault('.'.join(scope) or '<module>', {'time': 0, 'other': 0})
-            counts[which] += 1
+            function = '.'.join(scope) or '<module>'
+            reads.setdefault(function, {'time': 0, 'other': 0})[which] += 1
+            if of_time and which == 'other':
+                unreached[function] = unreached.get(function, 0) + 1
         for child in ast.iter_child_nodes(node):
-            visit(child, scope)
+            visit(child, scope, at_import, closed, here)
 
-    visit(tree, ())
-    return reads, time_names, bare
+    visit(tree, (), True, frozenset(), frozenset())
+    return reads, time_names, bare, unreached
 
 
 def unreviewed_clock_reads(module_name: str, source: str) -> dict:
     """``{function: (reads found, reads reviewed)}`` wherever the two differ: a clock read
     that is on no list, or a list entry for a read that is gone. Empty when the module is
-    as reviewed."""
+    as reviewed.
+
+    In a module of ``CLOCKED`` the reads that the replacement of its ``time`` reaches are
+    the world's and are not counted. Every other read is, those spelt ``time.<something>``
+    included: a function-local ``import time``, a default argument, a module-level alias
+    (see ``clock_reads``)."""
     reads, _time_names, _bare = clock_reads(source)
     virtual = module_name in {module.__name__ for module in CLOCKED}
     found = {function: counts['other'] + (0 if virtual else counts['time']) for function, counts in reads.items()}
