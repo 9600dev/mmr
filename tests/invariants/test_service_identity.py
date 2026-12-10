@@ -32,6 +32,13 @@ WHAT IS STATED
        it. It is the account exactly as written - for all such text in the pure function,
        and through the real ``Container`` and ``Trader``, whose pin then refuses to start.
 
+       And an account that is NOT THERE: the mode's own account absent from the file,
+       written with no value, or empty, beside the other mode's - with or without an
+       ``ib_account`` key in the file. The identity names the mode's own account, or
+       IB_ACCOUNT, or NO account (and the trader's pin refuses to start): never the other
+       mode's account and never the file's ``ib_account``. For all such files in the pure
+       function, and through the real ``Container`` and ``Trader``.
+
     3. Two properties that FAIL today, as xfail(strict), each naming its defect:
        BUG-86 - an executor built for paper implies the trader's account is a paper account;
        BUG-87 - an absent or null mode never selects the live account.
@@ -54,6 +61,7 @@ from unittest.mock import MagicMock
 import pytest
 import yaml
 from hypothesis import given, settings
+from hypothesis import example
 from hypothesis import strategies as st
 
 import trader.strategy.strategy_runtime as runtime_module
@@ -530,6 +538,192 @@ class TestAnAccountIsActedOnExactlyAsWritten:
         meant_for = sorted({written.strip(), PAPER_ACCOUNT, LIVE_ACCOUNT} - {''})
         with pytest.raises(AccountNotPinnedError):
             trader._assert_account_pinned(meant_for)
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# An account that is not there: the mode's own account missing, an `ib_account` in the file
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Everything above writes BOTH per-mode accounts into the file and never an `ib_account` key.
+# So two shapes an ordinary trader.yaml has were never presented to the rule:
+#
+#   * the mode's OWN account is missing - no `ib_paper_account` line, the line with no value
+#     (`ib_paper_account:`), or the empty text the shipped template has (`ib_paper_account: ''`)
+#     - while the other mode's account is configured. A paper-only install is exactly this
+#     file for the live mode.
+#   * the file has an `ib_account` key - the name of the variable and of the Trader's own
+#     parameter, the natural thing to write by hand - beside IB_ACCOUNT, or beside a mode that
+#     has no account.
+#
+# TODAY'S RULE, and what is stated: the identity names the mode's OWN account, or a non-empty
+# IB_ACCOUNT, or NO account - and with none the trader's pin refuses to start. It never names
+# the other mode's account and never the file's `ib_account`.
+#
+# No test above presents either shape. Three wrong rules were therefore held by nothing in
+# this file, and elsewhere only by one differential property on the few such files it
+# happened to draw (in review two of the three passed whole runs of every test, with deal's
+# contracts on and off): the LIVE account selected in paper mode when the paper account is
+# missing; the file's `ib_account` beating the IB_ACCOUNT variable; and a Container that
+# hands the Trader the file's `ib_account` when the mode has no account - an account nobody
+# selected, which the pin then ACCEPTS if the gateway manages it.
+
+class _NotInTheFile:
+    def __repr__(self) -> str:
+        return 'NOT_IN_THE_FILE'
+
+
+NOT_IN_THE_FILE = _NotInTheFile()
+# One account key of the file: the line absent, the line with no value (None), or any text.
+in_the_file = st.one_of(st.just(NOT_IN_THE_FILE), st.none(), as_written)
+
+
+def _stated_by_the_file(written) -> str:
+    """The account a file states under one key: none ('') when the line is absent or has no
+    value, else the text."""
+    return '' if written is NOT_IN_THE_FILE or written is None else written
+
+
+class TestAModeNeverGetsAnAccountThatIsNotItsOwn:
+    @given(mode=st.sampled_from(['paper', 'live']), mode_named_by=st.sampled_from(['the file', 'TRADING_MODE']),
+           paper=in_the_file, live=in_the_file, ib_account_in_the_file=in_the_file,
+           ib_account=st.one_of(st.none(), as_written))
+    # Tried in every run, not only when drawn - the inputs the three wrong rules are wrong on:
+    @example(mode='paper', mode_named_by='the file', paper=NOT_IN_THE_FILE, live='U999',
+             ib_account_in_the_file=NOT_IN_THE_FILE, ib_account=None)
+    @example(mode='paper', mode_named_by='TRADING_MODE', paper=None, live='U999',
+             ib_account_in_the_file=NOT_IN_THE_FILE, ib_account='')
+    @example(mode='live', mode_named_by='the file', paper='DU111', live=NOT_IN_THE_FILE,
+             ib_account_in_the_file=NOT_IN_THE_FILE, ib_account=None)
+    @example(mode='live', mode_named_by='TRADING_MODE', paper='DU111', live=None,
+             ib_account_in_the_file=NOT_IN_THE_FILE, ib_account='')
+    @example(mode='paper', mode_named_by='the file', paper='DU111', live='U999',
+             ib_account_in_the_file='U_STATED', ib_account='U888')
+    @example(mode='live', mode_named_by='the file', paper='DU111', live='U999',
+             ib_account_in_the_file='DU_STATED', ib_account='DU222')
+    @example(mode='live', mode_named_by='the file', paper='DU111', live='U999',
+             ib_account_in_the_file='', ib_account='U888')
+    @example(mode='paper', mode_named_by='the file', paper=None, live='U999',
+             ib_account_in_the_file='DU_STATED', ib_account=None)
+    @example(mode='live', mode_named_by='TRADING_MODE', paper='DU111', live=NOT_IN_THE_FILE,
+             ib_account_in_the_file='U_STATED', ib_account='')
+    @settings(max_examples=800, deadline=None)
+    def test_the_identity_names_the_modes_own_account_or_ib_account_or_none(
+            self, mode, mode_named_by, paper, live, ib_account_in_the_file, ib_account):
+        """For ALL files in which each mode's account is absent, written with no value, or
+        any text, and which may also hold an ``ib_account`` of any text or none - and for
+        IB_ACCOUNT unset, empty or any text: the rule written out at the top, in which a mode
+        whose account the file does not state has NO account. Never the other mode's, and
+        never the file's ``ib_account``."""
+        document = {'ib_paper_port': PAPER_PORT, 'ib_live_port': LIVE_PORT}
+        for key, written in (('ib_paper_account', paper), ('ib_live_account', live),
+                             ('ib_account', ib_account_in_the_file)):
+            if written is not NOT_IN_THE_FILE:
+                document[key] = written
+        env = {}
+        if mode_named_by == 'the file':
+            document['trading_mode'] = mode
+        else:
+            env['TRADING_MODE'] = mode
+        if ib_account is not None:
+            env['IB_ACCOUNT'] = ib_account
+        accounts = (_stated_by_the_file(paper), _stated_by_the_file(live))
+        expected = todays_identity(document.get('trading_mode'), env.get('TRADING_MODE'), ib_account, None, accounts)
+        assert expected is not REFUSED and tuple(resolve_identity(document, env)) == expected
+
+    @pytest.mark.parametrize('document, env, account', [
+        pytest.param({'trading_mode': 'paper', 'ib_live_account': 'U999'}, {}, '',
+                     id='paper: no paper account line, the live account configured'),
+        pytest.param({'trading_mode': 'paper', 'ib_paper_account': None, 'ib_live_account': 'U999'}, {}, '',
+                     id='paper: the paper account written with no value'),
+        pytest.param({'trading_mode': 'live', 'ib_paper_account': 'DU111'}, {}, '',
+                     id='live: no live account line, the paper account configured'),
+        pytest.param({'trading_mode': 'live', 'ib_paper_account': 'DU111', 'ib_live_account': None}, {}, '',
+                     id='live: the live account written with no value'),
+        pytest.param({'trading_mode': 'paper', 'ib_paper_account': '', 'ib_live_account': 'U999'}, {}, '',
+                     id='paper: the paper account empty'),
+        pytest.param({'trading_mode': 'live', 'ib_paper_account': 'DU111', 'ib_live_account': ''}, {}, '',
+                     id='live: the live account empty, as the shipped template has it'),
+        pytest.param({'ib_live_account': 'U999'}, {'TRADING_MODE': 'paper', 'IB_ACCOUNT': ''}, '',
+                     id='TRADING_MODE=paper and the EMPTY IB_ACCOUNT compose forwards, no paper account'),
+        pytest.param({'ib_paper_account': 'DU111', 'ib_live_account': None}, {'TRADING_MODE': 'live', 'IB_ACCOUNT': ''}, '',
+                     id='TRADING_MODE=live and the EMPTY IB_ACCOUNT, the live account written with no value'),
+        pytest.param({'trading_mode': 'paper', 'ib_account': 'U_STATED', 'ib_paper_account': 'DU111',
+                      'ib_live_account': 'U999'}, {'IB_ACCOUNT': 'U888'}, 'U888',
+                     id='paper: IB_ACCOUNT beside an ib_account in the file'),
+        pytest.param({'trading_mode': 'live', 'ib_account': 'DU_STATED', 'ib_paper_account': 'DU111',
+                      'ib_live_account': 'U999'}, {'IB_ACCOUNT': 'U888'}, 'U888',
+                     id='live: IB_ACCOUNT beside an ib_account in the file'),
+        pytest.param({'trading_mode': 'live', 'ib_account': None, 'ib_paper_account': 'DU111',
+                      'ib_live_account': 'U999'}, {'IB_ACCOUNT': 'DU222'}, 'DU222',
+                     id='live: IB_ACCOUNT beside an ib_account with no value'),
+        pytest.param({'trading_mode': 'paper', 'ib_account': 'U_STATED', 'ib_paper_account': 'DU111',
+                      'ib_live_account': 'U999'}, {}, 'DU111',
+                     id='paper: an ib_account in the file beside the paper account'),
+        pytest.param({'trading_mode': 'paper', 'ib_account': 'DU_STATED', 'ib_live_account': 'U999'}, {}, '',
+                     id='paper: an ib_account in the file and no paper account'),
+        pytest.param({'trading_mode': 'live', 'ib_account': 'U_STATED', 'ib_paper_account': 'DU111',
+                      'ib_live_account': None}, {'IB_ACCOUNT': ''}, '',
+                     id='live: an ib_account in the file, the live account with no value, the EMPTY IB_ACCOUNT'),
+    ])
+    def test_each_of_these_names_the_modes_own_account_or_ib_account_or_none(self, document, env, account):
+        """Pinned by name: one of each shape the three wrong rules are wrong on, in both
+        modes."""
+        assert resolve_identity(document, env).account == account
+
+    @given(mode=st.sampled_from(['paper', 'live']),
+           paper=st.one_of(st.just(NOT_IN_THE_FILE), st.none(), st.sampled_from(['', 'DU111', 'DF7', 'DU222'])),
+           live=st.one_of(st.just(NOT_IN_THE_FILE), st.none(), st.sampled_from(['', 'U999', 'I5', 'U888'])),
+           ib_account_in_the_file=st.one_of(st.just(NOT_IN_THE_FILE), st.none(), st.sampled_from(WELL_FORMED),
+                                            written_badly),
+           ib_account=st.one_of(st.none(), st.just(''), st.sampled_from(WELL_FORMED)))
+    @example(mode='paper', paper=NOT_IN_THE_FILE, live='U999', ib_account_in_the_file=NOT_IN_THE_FILE, ib_account=None)
+    @example(mode='paper', paper=None, live='DU222', ib_account_in_the_file=NOT_IN_THE_FILE, ib_account='')
+    @example(mode='live', paper='DU111', live=NOT_IN_THE_FILE, ib_account_in_the_file=NOT_IN_THE_FILE, ib_account=None)
+    @example(mode='live', paper='U888', live=None, ib_account_in_the_file=NOT_IN_THE_FILE, ib_account='')
+    @example(mode='paper', paper='DU111', live='U999', ib_account_in_the_file='DF7', ib_account='DU222')
+    @example(mode='live', paper='DU111', live='U999', ib_account_in_the_file='I5', ib_account='U888')
+    @example(mode='paper', paper=None, live='U999', ib_account_in_the_file='DU222', ib_account='')
+    @example(mode='live', paper='DU111', live=NOT_IN_THE_FILE, ib_account_in_the_file='U888', ib_account=None)
+    @example(mode='live', paper='DU111', live='', ib_account_in_the_file=NOT_IN_THE_FILE, ib_account=None)
+    @example(mode='paper', paper='', live='U999', ib_account_in_the_file='DU222', ib_account='')
+    @settings(max_examples=200, deadline=None)
+    def test_a_trader_is_never_built_on_an_account_that_is_not_its_modes_own_or_ib_account(
+            self, scratch, mode, paper, live, ib_account_in_the_file, ib_account):
+        """Through the real Container and the real Trader, for ALL such files and for
+        IB_ACCOUNT unset, empty or an id: the account the Container resolves - in the dict
+        constructors are filled from and in the typed config - and the account the Trader is
+        built with are the rule's: the mode's own, or IB_ACCOUNT, or none.
+
+        And with none, the service does not start: the real pin refuses a gateway that
+        manages EVERY account the file names - the other mode's and the file's
+        ``ib_account`` among them - so there is no account it could go on to trade."""
+        document = yaml.safe_load(BASE_YAML)
+        del document['ib_paper_account'], document['ib_live_account']
+        document.update(trading_mode=mode, duckdb_path=str(scratch / 'mmr.duckdb'),
+                        history_duckdb_path=str(scratch / 'history.duckdb'))
+        for key, written in (('ib_paper_account', paper), ('ib_live_account', live),
+                             ('ib_account', ib_account_in_the_file)):
+            if written is not NOT_IN_THE_FILE:
+                document[key] = written
+        expected = todays_identity(mode, None, ib_account, None,
+                                   (_stated_by_the_file(paper), _stated_by_the_file(live)))
+        assert expected is not REFUSED
+        account = expected[1]
+        path = scratch / 'trader.yaml'
+        path.write_text(yaml.safe_dump(document))
+        with pytest.MonkeyPatch.context() as patch:
+            for name in _configuration_environment():
+                patch.delenv(name, raising=False)
+            if ib_account is not None:
+                patch.setenv('IB_ACCOUNT', ib_account)
+            container = Container(str(path))
+            trader = container.resolve(Trader, simulation=False)
+        assert container.config()['ib_account'] == container.typed_config().ib.account == account
+        assert trader.ib_account == account
+        if account == '':
+            named = {text for text in (paper, live, ib_account_in_the_file) if isinstance(text, str)}
+            named |= {text.strip() for text in named}
+            with pytest.raises(AccountNotPinnedError, match='no ib_account configured'):
+                trader._assert_account_pinned(sorted(named - {''}))
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
