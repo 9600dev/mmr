@@ -350,6 +350,28 @@ def test_pinned_a_chain_error_rebuilds_publication_without_another_request_or_a_
     assert copies_of_one_tick(world, NVDA.conId) == 1 and copies_of_one_tick(world, BHP.conId) == 1
 
 
+def test_pinned_chain_errors_minutes_apart_are_each_rebuilt_however_many_there_have_been(world):
+    """The rebuild is bounded so that a source that errors on every subscribe
+    cannot spin: more than five in a MINUTE and the broadcast is left down for
+    the next reconnect. Only a minute counts. (Wrong implementation, found by
+    seeding it: the allowance never comes back, so the sixth chain error of
+    the process's life - on any day - leaves every published instrument
+    streaming at IB and published to nobody. The machine stays under the
+    bound, as it must, and passed with it in four runs of four.) Four a
+    minute, the most the machine itself allows, for three minutes."""
+    world.publish(NVDA)
+    world.publish(BHP, delayed=True)
+    session = world.gateway.session
+    for minute in range(3):
+        for error in range(4):
+            world.ib.pendingTickersEvent.emit('not a set of tickers')
+            world.settle()
+            assert [copies_of_one_tick(world, con_id) for con_id in (NVDA.conId, BHP.conId)] == [1, 1], (
+                f'chain error {4 * minute + error + 1} of the session was not rebuilt')
+        world.advance(61)
+    assert len(session.asked('mktData')) == 2 and session.streams() == {NVDA.conId: 1, BHP.conId: 1}
+
+
 # ------------------------------------------------------ BUG-103: the region the machine leaves out
 
 BUG_103 = ('BUG-103: publish_contract subscribes to the shared ticker stream when nothing is published yet '
