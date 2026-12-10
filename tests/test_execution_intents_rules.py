@@ -543,12 +543,16 @@ def test_a_legacy_adoption_without_a_broker_reference_must_match_its_historical_
 
 def test_a_stop_whose_ownership_is_unproven_is_never_resolved_onto_another_holding(store):
     """The stop was seen before its holding could be proven (epoch A recorded, unresolved).
-    Proof that names holding B must not release it: its fills would then be taken from B."""
+    Proof that names holding B must not release it: its fills would then be taken from B.
+    Nor may "proof" that names no holding at all: the stop would be released as resolved -
+    cancellable, its fills applied - on the word of a caller that could not say whose it is."""
     unresolved = _adopt(store, attribution_unresolved=True, ownership_epoch=EPOCH_A)
     before = _stored(store, unresolved['intent_id'])
-    with pytest.raises(ValueError, match='belongs to a different ownership epoch'):
-        _adopt(store, existing=copy.deepcopy(unresolved), ownership_epoch=EPOCH_B, ownership_started_at=20.0)
-    assert _stored(store, unresolved['intent_id']) == before and before['status'] == 'UNKNOWN'
+    for proof in (dict(ownership_epoch=EPOCH_B, ownership_started_at=20.0),
+                  dict(ownership_epoch=None, ownership_started_at=None)):
+        with pytest.raises(ValueError, match='belongs to a different ownership epoch'):
+            _adopt(store, existing=copy.deepcopy(unresolved), **proof)
+        assert _stored(store, unresolved['intent_id']) == before and before['status'] == 'UNKNOWN'
 
     passed = copy.deepcopy(unresolved)
     resolved = _adopt(store, existing=passed, ownership_epoch=EPOCH_A)
@@ -818,8 +822,10 @@ class IntentStoreMachine(RuleBasedStateMachine):
         self.store = IntentStore(self.path)
         self.model: dict[str, dict] = {}
         self.cache: dict[str, dict] = {}
-        self.claimed: set[str] = set()              # ids minted by create()
-        self.born: dict[str, object] = {}           # id -> creation instant recorded at birth
+        # id -> (owner, instrument, kind, creation instant) as the STORE answered when the
+        # intent was first made. Not derived from the model: the two invariants that use it
+        # compare the journal with what the store itself once said.
+        self.born: dict[str, tuple] = {}
 
     def teardown(self):
         self.store.journal.close()
@@ -832,6 +838,20 @@ class IntentStoreMachine(RuleBasedStateMachine):
 
     def _observe(self, intent_id):
         self.cache[intent_id] = copy.deepcopy(self.model[intent_id])
+
+    @staticmethod
+    def _identity(row):
+        return row['strategy'], row['conid'], row['kind'], row['payload'].get('intent_created_at')
+
+    def _journal(self):
+        """Every committed row, read with a connection of our own: past the store and its cache."""
+        connection = sqlite3.connect(self.path + '.execution.sqlite3')
+        try:
+            connection.row_factory = sqlite3.Row
+            return {row['intent_id']: dict(row, payload=json.loads(row['payload']))
+                    for row in connection.execute('SELECT * FROM execution_intents')}
+        finally:
+            connection.close()
 
     # -------------------------------------------------------------------- rules
     @rule(target=intents, key=st.sampled_from(KEYS), kind=st.sampled_from(KINDS), status=st.sampled_from(STATUSES),
@@ -851,8 +871,7 @@ class IntentStoreMachine(RuleBasedStateMachine):
             self.model[intent_id] = dict(
                 intent_id=intent_id, strategy=key[0], conid=key[1], kind=kind, status=status,
                 payload=dict(bar_ts=ENTRY_TEXT, quantity=quantity, intent_created_at=now), updated=now)
-            self.claimed.add(intent_id)
-            self.born[intent_id] = now
+            self.born[intent_id] = self._identity(intent)
             assert intent == self.model[intent_id]
         self._observe(intent_id)
         return intent_id
@@ -866,7 +885,7 @@ class IntentStoreMachine(RuleBasedStateMachine):
             self.model[identity] = dict(intent_id=identity, strategy=key[0], conid=key[1], kind='CLOSE',
                                         status='WORKING', payload=dict(bar_ts=ENTRY_TEXT, order_ids=[order_id]),
                                         updated=now)
-            self.born[identity] = None
+            self.born[identity] = self._identity(restored)
         assert restored == self.model[identity]
         self._observe(identity)
         return identity
@@ -997,14 +1016,7 @@ class IntentStoreMachine(RuleBasedStateMachine):
     # ---------------------------------------------------------------- invariants
     @invariant()
     def the_journal_holds_exactly_the_model(self):
-        connection = sqlite3.connect(self.path + '.execution.sqlite3')
-        try:
-            connection.row_factory = sqlite3.Row
-            rows = {row['intent_id']: dict(row, payload=json.loads(row['payload']))
-                    for row in connection.execute('SELECT * FROM execution_intents')}
-        finally:
-            connection.close()
-        assert rows == self.model
+        assert self._journal() == self.model
 
     @invariant()
     def the_store_remembers_what_it_last_observed(self):
@@ -1018,18 +1030,19 @@ class IntentStoreMachine(RuleBasedStateMachine):
 
     @invariant()
     def at_most_one_claimed_intent_of_a_kind_is_outstanding_per_instrument(self):
-        """Every duplicate-order argument rests on this. (An intent restored from the broker
-        stands beside the claim by design and is not counted; the machine's own writes never
-        bring an ended intent back.)"""
+        """Every duplicate-order argument rests on this. Counted in the JOURNAL - the rows whose
+        identity ``create`` minted ('auto-...') - not in the model, so that it is a statement
+        about the store. (An intent restored from the broker stands beside the claim by design
+        and is not counted; the machine's own writes never bring an ended intent back.)"""
         outstanding = collections.Counter(
-            (row['strategy'], row['conid'], row['kind']) for intent_id, row in self.model.items()
-            if intent_id in self.claimed and row['status'] not in ('FILLED', 'CANCELLED', 'REJECTED', 'RESOLVED'))
+            (row['strategy'], row['conid'], row['kind']) for intent_id, row in self._journal().items()
+            if intent_id.startswith('auto-') and row['status'] not in ('FILLED', 'CANCELLED', 'REJECTED', 'RESOLVED'))
         assert all(count == 1 for count in outstanding.values()), outstanding
 
     @invariant()
-    def no_intent_changes_owner_kind_or_creation_instant(self):
-        for intent_id, row in self.model.items():
-            assert row['payload'].get('intent_created_at') == self.born[intent_id]
+    def no_intent_appears_vanishes_or_changes_owner_kind_or_creation_instant(self):
+        """The journal against what the store ANSWERED when each intent was first made."""
+        assert {intent_id: self._identity(row) for intent_id, row in self._journal().items()} == self.born
 
 
 IntentStoreMachine.TestCase.settings = settings(
