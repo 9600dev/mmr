@@ -38,6 +38,8 @@ BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
 NVDA = stock(4815747, 'NVDA')
 WDS = stock(563256563, 'WDS', exchange='ASX', currency='AUD')
 CATALOGUE = {contract.conId: contract for contract in (AAPL, BHP, NVDA, WDS)}
+# The same ticker listed in New York: another instrument, another conId.
+WDS_NEW_YORK = stock(571234567, 'WDS', exchange='NYSE', currency='USD')
 
 
 class _TraderProcess:
@@ -70,6 +72,9 @@ class _RpcPort:
         self.status_unreadable = False
         self.lose_publish_of: set[int] = set()
         self.publish_calls: list[int] = []
+        # conId -> the rows the resolver answers that question with, in order,
+        # when they are not simply the catalogue's one row for it.
+        self.resolver_rows: dict[int, list[Contract]] = {}
 
     def rpc(self, return_type=None, timeout=None):
         return self
@@ -87,10 +92,11 @@ class _RpcPort:
         return self.process.api.publish_contract(contract, delayed)
 
     def resolve_symbol(self, conId):
-        contract = CATALOGUE.get(conId)
-        if contract is None:
-            return []
-        return [SecurityDefinition.from_contract_details(ContractDetails(contract=contract))]
+        if conId in self.resolver_rows:
+            contracts = self.resolver_rows[conId]
+        else:
+            contracts = [CATALOGUE[conId]] if conId in CATALOGUE else []
+        return [SecurityDefinition.from_contract_details(ContractDetails(contract=contract)) for contract in contracts]
 
 
 def _runtime(directory: Path, port: _RpcPort) -> StrategyRuntime:
@@ -240,6 +246,62 @@ def test_a_holding_whose_instrument_cannot_be_resolved_does_not_stop_the_others(
     runtime._reconcile_sync()
     assert process.streams() == {AAPL.conId: 1, BHP.conId: 1}
     assert 'could not restore exit feed for gone conId 999001' in caplog.text
+
+
+def test_a_holdings_exit_feed_whose_request_never_reached_the_trader_is_asked_for_again_next_cycle(stack):
+    """The rule of the strategies' instruments, at its other call site: a held
+    instrument counts as published only once the trader has answered. Marked
+    beforehand, one lost request would leave the holding without bars - and so
+    without its time exit - until one of the two services restarted."""
+    runtime = stack.runtime
+    runtime.strategy_implementations = [_strategy('orb', AAPL)]
+    runtime._managed_contexts = {('retired_strategy', WDS.conId): SimpleNamespace(name='retired_strategy'),
+                                 ('held', BHP.conId): SimpleNamespace(name='held')}
+    process = stack.start_trader('boot-A')
+    stack.port.lose_publish_of = {WDS.conId}
+
+    runtime._reconcile_sync()                           # WDS's request is lost on the way; BHP's goes through
+    assert process.streams() == {AAPL.conId: 1, BHP.conId: 1}
+
+    runtime._reconcile_sync()                           # the next cycle asks again, for that one only
+    assert process.streams() == {AAPL.conId: 1, BHP.conId: 1, WDS.conId: 1}, (
+        'a holding was left without its exit feed after one lost request')
+    runtime._reconcile_sync()
+    assert stack.port.publish_calls == [AAPL.conId, WDS.conId, BHP.conId, WDS.conId]
+
+
+def test_a_holdings_exit_feed_is_the_exact_instrument_held_whichever_row_the_resolver_names_first(stack):
+    """A holding is one instrument. When the resolver answers its conId with
+    more than one row - here the same ticker's New York listing, first - the
+    feed that is restored is the held conId's, and the other listing is asked
+    for nothing."""
+    runtime = stack.runtime
+    runtime.strategy_implementations = [_strategy('orb', AAPL)]
+    runtime._managed_contexts = {('retired_strategy', WDS.conId): SimpleNamespace(name='retired_strategy')}
+    stack.port.resolver_rows[WDS.conId] = [WDS_NEW_YORK, WDS]
+    first = stack.start_trader('boot-A')
+    runtime._reconcile_sync()
+    assert first.streams() == {AAPL.conId: 1, WDS.conId: 1}
+
+    second = stack.start_trader('boot-B')               # and again after a trader restart
+    runtime._reconcile_sync()
+    assert second.streams() == {AAPL.conId: 1, WDS.conId: 1}
+    assert WDS_NEW_YORK.conId not in stack.port.publish_calls
+
+
+def test_a_holding_the_resolver_answers_with_another_listing_only_gets_no_feed_for_that_listing(stack, caplog):
+    """No row for the held conId: nothing is published in its place (the
+    wrong instrument's bars would drive the holding's time exit), and the
+    reconcile says which holding has no feed."""
+    runtime = stack.runtime
+    runtime.strategy_implementations = [_strategy('orb', AAPL)]
+    runtime._managed_contexts = {('held', WDS.conId): SimpleNamespace(name='held')}
+    stack.port.resolver_rows[WDS.conId] = [WDS_NEW_YORK]
+    process = stack.start_trader('boot-A')
+    runtime._reconcile_sync()
+    assert process.streams() == {AAPL.conId: 1}
+    assert stack.port.publish_calls == [AAPL.conId]
+    assert f'could not restore exit feed for held conId {WDS.conId}' in caplog.text
 
 
 # ------------------------------------------------------------------------------ for all rosters
