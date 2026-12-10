@@ -15127,6 +15127,91 @@ def _build_completer(parser: argparse.ArgumentParser):
     return MMRCompleter()
 
 
+# The REPL prompt says which account the commands typed at it will act on.
+# Live is the one that must not be missed: white on red.
+_REPL_MODE_STYLE = {
+    'paper': 'bold fg:ansicyan',
+    'live': 'bold fg:ansiwhite bg:ansired',
+}
+_REPL_OFFLINE_STYLE = 'fg:ansiyellow'
+# How long an answer about the service's mode is believed before the next
+# prompt asks again.
+REPL_MODE_TTL_S = 10.0
+
+
+def repl_prompt_fragments(mode: Optional[str], vi_tag: Optional[tuple] = None) -> list:
+    """The REPL prompt as prompt_toolkit fragments: ``[paper] mmr> ``.
+
+    ``mode`` is what the connected trader_service reports (``MMR.trading_mode``):
+    'paper', 'live', or None when it cannot be asked - shown as ``[offline]``,
+    never as a guess from local configuration. ``vi_tag`` is ``(style, letter)``
+    for the vi input mode, or None in emacs mode.
+    """
+    label = mode if mode in _REPL_MODE_STYLE else 'offline'
+    fragments = [(_REPL_MODE_STYLE.get(label, _REPL_OFFLINE_STYLE), f'[{label}]'), ('', ' ')]
+    if vi_tag is not None:
+        style, letter = vi_tag
+        fragments += [(style, f'[{letter}]'), ('', ' ')]
+    fragments.append(('', 'mmr> '))
+    return fragments
+
+
+class ReplMode:
+    """Which service the REPL is talking to, asked at most every ``ttl`` seconds.
+
+    prompt_toolkit calls the prompt function on every redraw (each key
+    press), so that function reads :meth:`current` - no I/O. :meth:`refresh`
+    is called once before each prompt and asks the service only when the
+    last answer is older than ``ttl``. It never raises: a service that cannot
+    be asked is ``None`` (shown as ``[offline]``), and the next refresh asks
+    again.
+    """
+
+    def __init__(self, ask, ttl: float = 10.0, clock=time.monotonic):
+        self._ask = ask
+        self._ttl = ttl
+        self._clock = clock
+        self._mode: Optional[str] = None
+        self._asked_at: Optional[float] = None
+
+    def current(self) -> Optional[str]:
+        return self._mode
+
+    def refresh(self, force: bool = False) -> Optional[str]:
+        now = self._clock()
+        if force or self._asked_at is None or now - self._asked_at >= self._ttl:
+            try:
+                answer = self._ask()
+            except Exception:
+                answer = None
+            self._mode = answer if answer in _REPL_MODE_STYLE else None
+            self._asked_at = now
+        return self._mode
+
+
+def _vi_input_tag(input_mode: Any) -> tuple:
+    """``(style, letter)`` for a vi input mode: I insert, R replace, N otherwise."""
+    name = input_mode.value if hasattr(input_mode, 'value') else str(input_mode)
+    if 'INSERT' in name.upper():
+        return ('fg:ansigreen', 'I')
+    if 'REPLACE' in name.upper():
+        return ('fg:ansired', 'R')
+    return ('fg:ansiyellow', 'N')
+
+
+def repl_prompt(service_mode: ReplMode, vi_enabled: bool, get_app: Any = None) -> list:
+    """What the REPL draws before the cursor. Called on every redraw: no I/O."""
+    if not vi_enabled:
+        return repl_prompt_fragments(service_mode.current())
+    try:
+        if get_app is None:
+            from prompt_toolkit.application import get_app
+        vi_tag = _vi_input_tag(get_app().vi_state.input_mode)
+    except Exception:
+        vi_tag = ('fg:ansigreen', 'I')
+    return repl_prompt_fragments(service_mode.current(), vi_tag)
+
+
 def repl(mmr: MMR):
     """Interactive REPL with prompt_toolkit."""
     global _interactive
@@ -15154,23 +15239,10 @@ def repl(mmr: MMR):
         event.app.output.write(f'\nInput mode: {mode_str}\n')
         event.app.output.flush()
 
+    service_mode = ReplMode(mmr.trading_mode, ttl=REPL_MODE_TTL_S)
+
     def _get_prompt():
-        if not vi_mode[0]:
-            return [('', 'mmr> ')]
-        from prompt_toolkit.application import get_app
-        try:
-            app = get_app()
-            mode = app.vi_state.input_mode
-            mode_name = mode.value if hasattr(mode, 'value') else str(mode)
-            if 'INSERT' in mode_name.upper():
-                tag, style = 'I', 'fg:ansigreen'
-            elif 'REPLACE' in mode_name.upper():
-                tag, style = 'R', 'fg:ansired'
-            else:
-                tag, style = 'N', 'fg:ansiyellow'
-        except Exception:
-            tag, style = 'I', 'fg:ansigreen'
-        return [(style, f'[{tag}]'), ('', ' mmr> ')]
+        return repl_prompt(service_mode, vi_mode[0])
 
     session = PromptSession(
         history=FileHistory(str(history_file)),
@@ -15181,11 +15253,22 @@ def repl(mmr: MMR):
     )
 
     console.print('[bold]MMR Trading REPL[/bold]  (type "help" for commands, Ctrl+C twice to exit)')
+    started_on = service_mode.refresh(force=True)
+    if started_on == 'live':
+        console.print('[bold white on red] LIVE [/bold white on red] connected to a trader_service on a LIVE account')
+    elif started_on == 'paper':
+        console.print('[cyan]connected to a trader_service on a paper account[/cyan]')
+    else:
+        console.print('[yellow]trader_service cannot be asked which account it is on: the prompt shows \\[offline][/yellow]')
 
     _last_interrupt = [0.0]
 
     while True:
         try:
+            # Asked again at most every few seconds: a service that was
+            # restarted on the other account, or went away, shows in the
+            # prompt the next time it is drawn.
+            service_mode.refresh()
             text = session.prompt(_get_prompt).strip()
             _last_interrupt[0] = 0.0
         except KeyboardInterrupt:

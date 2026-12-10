@@ -527,6 +527,8 @@ mmr                          # trader.mmr_cli:main
 
 ## CLI Commands
 
+**The REPL prompt names the account its commands act on** (2026-12-11): `[paper] mmr> `, `[live] mmr> ` (white on red), or `[offline] mmr> ` when the trader service cannot be asked; in vi mode the input-mode letter follows it (`[paper] [I] mmr> `). The mode is what the trader service the REPL is CONNECTED to reports — the account it is pinned to, read by the rule `Trader._assert_account_pinned` enforces at start (a paper account starts with "D") — never this process's own `trading_mode` setting: a host CLI configured for paper can be pointed at a live service, and a prompt that said "paper" there would be worse than none. It is asked again before a prompt at most every 10 s (`mmr_cli.REPL_MODE_TTL_S`, a 2 s RPC budget), so a service restarted on the other account, or gone, shows at the next prompt; drawing the prompt itself does no I/O. `MMR.trading_mode()` is the SDK call. `tests/test_repl_mode_prompt.py` runs the real REPL loop on a pipe: the first version of this passed every unit test and crashed on its first redraw (a local variable in the prompt function shadowed the new one), which only starting the REPL showed.
+
 ```
 status                       # Service connectivity check
 verify                       # Post-restart stack verification (services, live IB round-trip, roster, tick flow); exits non-zero on FAIL

@@ -342,6 +342,21 @@ def _stock_venue_closed(contract: Any, now: dt.datetime) -> bool:
         return False
 
 
+def account_trading_mode(account: Any) -> Optional[str]:
+    """``'paper'`` or ``'live'`` for an IB account id; None for anything else.
+
+    The rule is the one a trader_service pins itself with:
+    ``Trader._assert_account_pinned`` refuses to start a paper-mode service on
+    an account that does not start with "D" (DU... / DF...) and a live-mode
+    service on one that does. So the account a RUNNING service reports says
+    which mode that service is in - whatever this process's own configuration
+    says (tests/test_repl_mode_prompt.py holds the two rules together).
+    """
+    if not isinstance(account, str) or not account:
+        return None
+    return 'paper' if account.startswith('D') else 'live'
+
+
 class MMR:
     """Synchronous Python SDK for the MMR trader_service.
 
@@ -3817,6 +3832,21 @@ class MMR:
         on a half-open socket (AUDIT_ROADMAP G3), a real request/response
         cannot. Returns ``{'ok': bool, 'ib_server_time'|'error': ...}``."""
         return self._rpc.rpc(return_type=dict).ping_ib()
+
+    def trading_mode(self, timeout: float = 2.0) -> Optional[str]:
+        """The mode of the trader_service this client talks to.
+
+        ``'paper'`` or ``'live'``, from the account that service is pinned to
+        (see :func:`account_trading_mode`); None when the service cannot be
+        asked within ``timeout`` seconds. It is the SERVICE that decides,
+        never this process's ``trading_mode`` setting: a CLI configured for
+        paper can be pointed at a live service, and its prompt must say live.
+        """
+        try:
+            account = consume(self._rpc.rpc(return_type=str, timeout=timeout).get_ib_account())
+        except Exception:
+            return None
+        return account_trading_mode(account)
 
     def status(self) -> dict:
         """Check connectivity to trader_service via ZMQ RPC with diagnostics.
