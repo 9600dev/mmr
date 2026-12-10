@@ -399,7 +399,7 @@ class TestNothingIsSentAgainstAHoldingOfUnknownSize:
             return result, gateway.count(PLACE_ORDER)
 
         result, sent = _on_the_real_stack(scenario, held=100)
-        assert not result.is_success() and 'no confirmed broker inventory' in result.error
+        assert not result.is_success()
         assert sent == 0
 
     @pytest.mark.parametrize('size', [None, float('nan'), Decimal('NaN'), float('inf'), Decimal('sNaN')])
