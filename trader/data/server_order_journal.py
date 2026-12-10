@@ -6,9 +6,66 @@ import math
 import sys
 import time
 
+import deal
+
 from trader.data.execution_journal import ExecutionJournal
 
 
+# What a physical reservation may say about its order, stated as contracts on
+# the function every reservation passes through (both journals call it before
+# they record anything). The body decides; these say what it must have decided,
+# so a change that records a scope which cannot bound a send - no instrument, a
+# NaN, zero or sentinel-sized quantity, a side that is neither BUY nor SELL -
+# fails where it happens instead of surfacing as an exit sized around nothing.
+#
+# The only refusal is ValueError: `reserve_broker_order` treats every other
+# exception from a journal as a storage outage and falls back to memory.
+# TypeError and OverflowError are listed because they are what the body does
+# today for two inputs no caller passes (an unhashable `action`; an int
+# `quantity` too large for a float), not because they are intended.
+@deal.raises(ValueError, TypeError, OverflowError)
+@deal.reason(
+    ValueError,
+    lambda conid, action, quantity, is_exit, broker_reference: (
+        not (conid is None and action is None and quantity is None and is_exit is None)
+        and not (isinstance(conid, int) and not isinstance(conid, bool) and conid > 0
+                 and action in ('BUY', 'SELL')
+                 and isinstance(is_exit, bool)
+                 and isinstance(quantity, (int, float)) and not isinstance(quantity, bool)
+                 and math.isfinite(quantity) and 0 < quantity < sys.float_info.max
+                 and isinstance(broker_reference, str) and broker_reference != '')),
+    message='refused a scope that is exact, or the unscoped (legacy) form')
+@deal.ensure(
+    lambda _: (_.result is None) == (
+        _.conid is None and _.action is None and _.quantity is None and _.is_exit is None),
+    message='only the all-None scope may be recorded as unscoped')
+@deal.ensure(
+    lambda _: _.result is None or set(_.result) == {'conid', 'action', 'quantity', 'is_exit', 'broker_reference'},
+    message='a scoped reservation carries exactly its five fields')
+@deal.ensure(
+    lambda _: _.result is None or (
+        isinstance(_.conid, int) and not isinstance(_.conid, bool) and _.conid > 0
+        and _.result['conid'] == _.conid),
+    message='a scoped reservation names an exact positive conId')
+@deal.ensure(
+    lambda _: _.result is None or (_.action in ('BUY', 'SELL') and _.result['action'] == _.action),
+    message='a scoped reservation is a BUY or a SELL')
+@deal.ensure(
+    lambda _: _.result is None or (
+        isinstance(_.quantity, (int, float)) and not isinstance(_.quantity, bool)
+        and math.isfinite(_.quantity) and 0 < _.quantity < sys.float_info.max
+        and type(_.result['quantity']) is float and _.result['quantity'] == float(_.quantity)
+        and _.result['quantity'] > 0),
+    message='a scoped reservation has a finite positive quantity below the unset sentinel')
+@deal.ensure(
+    lambda _: _.result is None or (
+        isinstance(_.is_exit, bool) and _.result['is_exit'] in (0, 1) and _.result['is_exit'] == int(_.is_exit)),
+    message='a scoped reservation says whether it is an exit')
+@deal.ensure(
+    lambda _: _.result is None or (
+        isinstance(_.broker_reference, str) and _.broker_reference != ''
+        and _.result['broker_reference'] == _.broker_reference),
+    message='a scoped reservation carries the reference the broker order will carry')
 def _reservation_metadata(conid, action, quantity, is_exit, broker_reference):
     if conid is None and action is None and quantity is None and is_exit is None:
         return None
