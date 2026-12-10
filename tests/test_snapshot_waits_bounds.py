@@ -21,6 +21,7 @@ import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 
 from snapshot_path_harness import KnownDefect, Wire, at, known_defect, now, run_virtual, stock
+from trader.listeners import ibreactive
 
 AAPL = stock(265598, 'AAPL')
 MSFT = stock(272093, 'MSFT')
@@ -244,6 +245,30 @@ def test_for_every_tick_schedule_the_request_ends_when_the_documented_waits_say(
     assert wire.cancels(mark) == []
     if stream is not None:
         assert wire.stream_is_live(MSFT) and wire.requests(since=mark) == []
+
+
+# --------------------------------------------------------------------------- the bounds have one home
+def test_the_three_bounds_are_module_constants_with_the_documented_values():
+    """The numbers every test above measures are named, in one place, so that
+    the time an order can hold the lock for a quote is something that can be
+    read, asserted and reviewed."""
+    assert (ibreactive.PARTIAL_WAIT, ibreactive.EXTRAS_GRACE, ibreactive.HARD_WAIT) == (PARTIAL, GRACE, HARD)
+
+
+def test_the_quote_path_waits_what_the_constants_say(monkeypatch):
+    """... and they are what the quote path reads, not a copy of them: with
+    the partial wait and the grace changed, the same requests take the new
+    times. (The hard wait is the default of the private function's
+    ``wait_timeout``; its value is pinned by the silent-request tests.)"""
+    monkeypatch.setattr(ibreactive, 'PARTIAL_WAIT', 1.5)
+    monkeypatch.setattr(ibreactive, 'EXTRAS_GRACE', 0.25)
+    _, _, _, ex, took = _ask(MSFT, [(0.5, dict(last=410.25))])
+    assert ex is None and took == pytest.approx(1.5 + 0.25 + SETTLE, **EXACT)
+    _, _, _, ex, took = _ask(MSFT, [(0.7, QUOTE)])
+    assert ex is None and took == pytest.approx(0.7 + 0.25 + SETTLE, **EXACT)
+    _, _, _, ex, took = _ask(MSFT)
+    assert isinstance(ex, TimeoutError) and took == pytest.approx(HARD, **EXACT), (
+        'a silent request is still given up on at the hard wait, however short the partial wait')
 
 
 # --------------------------------------------------------------------------- BUG-112 (second half)
