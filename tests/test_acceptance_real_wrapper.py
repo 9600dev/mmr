@@ -236,6 +236,33 @@ class TestTheReasonGiven:
         assert verdict == REJECTED
         assert reason == 'Cancelled: Warning 399, reqId 100: Warning: Your order will not be placed at the exchange until 09:30:00'
 
+    def test_of_two_messages_the_one_the_broker_sent_last_is_the_reason(self):
+        # Held until the open (399) and then refused outright (201): the operator is shown why the order
+        # ended, not the earlier warning about when it would have been placed.
+        ib, gateway, trade = _in_phase('accepted')
+        order_id = trade.order.orderId
+        gateway.error(order_id, 399, 'Warning: Your order will not be placed at the exchange until 09:30:00')
+        gateway.error(order_id, 201, 'Order rejected - reason: the stop price is through the market')
+        assert [entry.errorCode for entry in trade.log if entry.errorCode] == [399, 201]
+        assert oa.classify(trade) == (
+            REJECTED, 'Cancelled: Error 201, reqId 100: Order rejected - reason: the stop price is through the market')
+
+    def test_a_notice_after_the_brokers_error_does_not_replace_it(self):
+        # ... and "last" skips the 2100-range notices wherever they stand. Built by hand: ib_async logs
+        # nothing more for an order that has ended.
+        import datetime as dt
+        from ib_async.objects import TradeLogEntry
+        from ib_async.order import OrderStatus, Trade
+        at = dt.datetime(2026, 12, 8, tzinfo=dt.timezone.utc)
+        trade = Trade(AAA, _stop(), OrderStatus(status='Cancelled'))
+        trade.log = [TradeLogEntry(at, 'ValidationError', 'held until the open', 399),
+                     TradeLogEntry(at, 'ValidationError', 'outside regular hours is ignored', 2109),
+                     TradeLogEntry(at, 'Cancelled', 'the stop price is through the market', 201),
+                     TradeLogEntry(at, 'Cancelled', 'outside regular hours is ignored', 2109)]
+        assert oa.classify(trade) == (REJECTED, 'Cancelled: the stop price is through the market')
+        trade.log = trade.log[:2]
+        assert oa.classify(trade) == (REJECTED, 'Cancelled: held until the open')
+
     @pytest.mark.parametrize('code, named', [(2099, True), (2100, False), (2109, False), (2199, False), (2200, True)])
     def test_a_notice_in_the_2100_range_is_never_the_reason(self, code, named):
         # Built by hand on purpose: ib_async itself ends an order for 2099 /
@@ -543,6 +570,61 @@ class TestWhatTheVerdictDoes:
         assert gateway.cancel_requests() == [stop.obj.order.orderId]
         # exactly one protective order is working afterwards
         assert _working(ib) == [('STP', 100.0)]
+
+    # The restore's own verdict: the stop MMR re-places is an order like any other, and the broker may say
+    # nothing about it inside the wait, or refuse it too.
+    @staticmethod
+    def _gateway_that_rejects_the_trail(gateway, restored):
+        """The first stop is taken; the TRAIL that replaces it is rejected
+        after the receipt; ``restored(request)`` scripts what the broker says
+        about the stop MMR then re-places. Cancels are confirmed."""
+        stops = []
+
+        def on_place(request):
+            if request.order.orderType == 'TRAIL':
+                _later(lambda: gateway.error(
+                    request.orderId, 321, "Error validating request.-'bN' : cause - Missing order exchange"))
+                return
+            stops.append(request.orderId)
+            if len(stops) == 1:
+                gateway.accept(request.orderId, 'PreSubmitted')
+            else:
+                restored(request)
+        gateway.on_place = on_place
+        gateway.on_cancel = lambda order_id: gateway.status(order_id, 'Cancelled')
+
+    @pytest.mark.asyncio
+    async def test_a_re_placed_stop_the_broker_has_said_nothing_about_is_reported_re_placed_not_lost(self, stack):
+        # TODAY'S BEHAVIOUR: it was sent and nothing says it failed, so it counts as restored. "UNPROTECTED"
+        # would be a false alarm about a stop that may be working.
+        trader, ib, gateway = stack(held=100)
+        trader.ACCEPTANCE_TIMEOUT_S = 1.0
+        self._gateway_that_rejects_the_trail(gateway, restored=lambda request: None)
+
+        stop, result = await self._stop_then_trail(trader)
+
+        assert not result.is_success() and 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error
+        sent = gateway.place_requests()
+        assert [request.order.orderType for request in sent] == ['STP', 'TRAIL', 'STP']
+        assert f're-placed as [{sent[2].orderId}]' in result.error
+        assert 'UNPROTECTED' not in result.error and 'COULD NOT BE RESTORED' not in result.error
+        # one protective order at the broker's door, still waiting for its word
+        assert _working(ib) == [('STP', 100.0)]
+        assert [t.orderStatus.status for t in ib.openTrades()] == ['PendingSubmit']
+
+    @pytest.mark.asyncio
+    async def test_a_re_placed_stop_the_broker_refuses_as_well_is_reported_lost(self, stack):
+        trader, ib, gateway = stack(held=100)
+        self._gateway_that_rejects_the_trail(gateway, restored=lambda request: gateway.error(
+            request.orderId, 201, 'Order rejected - reason: no trading permission'))
+
+        stop, result = await self._stop_then_trail(trader)
+
+        assert not result.is_success() and 'IB REJECTED protective TRAIL SELL 100 AUDIT' in result.error
+        assert [request.order.orderType for request in gateway.place_requests()] == ['STP', 'TRAIL', 'STP']
+        assert f'[{stop.obj.order.orderId}] WAS CANCELLED AND COULD NOT BE RESTORED' in result.error
+        assert 'AUDIT IS UNPROTECTED' in result.error and 're-placed' not in result.error
+        assert _working(ib) == []                       # nothing protects the position, and the operator is told
 
     @pytest.mark.asyncio
     async def test_an_acceptance_that_arrives_after_the_receipt_reports_the_replacement_placed(self, stack):
