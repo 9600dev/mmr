@@ -173,21 +173,41 @@ def test_the_documented_waits_each_inside_its_bound_add_up_to_more_than_the_dead
     run_on_virtual_clock(main)
 
 
+def _close_on_the_approve_path(trader, contract, action, quantity):
+    return TraderServiceApi(trader).place_expressive_order(contract, action, quantity, {'order_type': 'MARKET'})
+
+
+def _protect(trader, contract, action, quantity):
+    """A stop 8.00 under the long (last 10.01), or 14.00 over the short (last 12.50)."""
+    return TraderServiceApi(trader).place_standalone_order(
+        contract, action, quantity, 'STP', aux_price=8.0 if action == 'SELL' else 14.0)
+
+
+#: The three ways an exit is asked for: `mmr close`; an approved or an executor's close; `mmr protect`.
+EXIT_PATHS = [
+    pytest.param(_direct_close, id='direct path'),
+    pytest.param(_close_on_the_approve_path, id='approve path'),
+    pytest.param(_protect, id='protective path'),
+]
+
+
+@pytest.mark.parametrize('send', EXIT_PATHS)
 @pytest.mark.parametrize('contract, action, quantity', [
-    pytest.param(LONG, 'SELL', 100, id='close the long'),
-    pytest.param(SHORT, 'BUY', 40, id='cover the short'),
+    pytest.param(LONG, 'SELL', 100, id='the long'),
+    pytest.param(SHORT, 'BUY', 40, id='the short'),
 ])
-def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quantity):
+def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quantity, send):
     """The other half of the stale-open question below: whatever limit is put
     on the age of an OPENING request, an exit has none. A pin of what happens
     today, for the owner's decision 20 to keep or to revise.
 
     The statement is about the ORDER, not about the reply. Today the reply is
-    the placement's own, at 60 s. With a deadline that fires (BUG-67, below)
-    the caller is answered UNKNOWN 23 s into this queue - and that answer is
-    true only if the exit then goes out. So: the exit is at the broker in the
-    end, and nothing told its caller that it was refused. A deadline that
-    gives up ON the exit - cancels it while it queues - fails here.
+    the placement's own, at 60 s. With a deadline that fires (BUG-67 below for
+    the direct path, decision 20 for the other two) the caller is answered
+    UNKNOWN 23 s into this queue - and that answer is true only if the exit
+    then goes out. So: the exit is at the broker in the end, and nothing told
+    its caller that it was refused. A deadline that gives up ON the exit -
+    cancels it while it queues - fails here.
     """
     async def main(loop):
         trader = book_trader(BOOK)
@@ -195,7 +215,7 @@ def test_an_exit_that_queued_for_a_minute_is_still_placed(contract, action, quan
             _broker_takes(trader, 60.0, first_only=True)
             ahead = named('ahead', trader.place_expressive_order(UNHELD, 'BUY', 40, {'order_type': 'MARKET'}))
             await asyncio.sleep(0.1)
-            closed = await named('exit', _direct_close(trader, contract, action, quantity))
+            closed = await named('exit', send(trader, contract, action, quantity))
             await ahead
             await placements_over()
             exits = [order for order in trader.sent if order[2] == contract.conId]
