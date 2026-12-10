@@ -12,7 +12,10 @@ control 50 or 100 units each. The harms this file forbids:
     budget buys (the same errors in the other direction);
   * sizing on a number that is not a price: IB's ``-1`` / ``0`` / NaN "no
     quote", an FX rate that is missing, zero, negative or not finite. In every
-    such case NOTHING is sent, and the refusal says that nothing was sent.
+    such case NOTHING is sent, and the refusal says that nothing was sent;
+  * sizing on ANOTHER instrument's price: the quote of a different listing -
+    two listings can share a ticker and trade in different currencies - or
+    the answer to a request that names no listing at all.
 
 Driven through the real ``MMR.propose`` / ``MMR.approve``, ``MMR._to_base``,
 the ``order_math`` kernel and a real ``ProposalStore``; the quote and the FX
@@ -20,6 +23,12 @@ table come from a recording RPC seam (``tests/approve_pipeline_fakes.py``).
 The oracle is exact rational arithmetic over the generated inputs, with a
 relative slack of one part in a billion for the binary floating point inside
 the sizing - nine orders of magnitude tighter than any defect above.
+
+No instrument shares a price with another here. The quote an example draws
+is the quote of the listing it trades; every other listing of the catalogue
+answers with a multiple of it, and a snapshot request that names no listing
+with a tenth of it (``quote_each_listing``) - so an order sized from any of
+those is caught by the same two inequalities as a dropped FX rate.
 
 WHICH price an amount is sized at is an open owner decision and this file is
 deliberately silent about it beyond what is documented today: the SDK sizes
@@ -35,10 +44,11 @@ import math
 from fractions import Fraction
 
 import pytest
-from hypothesis import HealthCheck, event, example, given, settings, strategies as st
+from hypothesis import HealthCheck, assume, event, example, given, settings, strategies as st
 
 from approve_pipeline_fakes import (
-    AAPL_CALL, AMD, BHP, CATALOGUE, ES_FUTURE, INF, NAN, SHOP, Quote, RecordingRpc, make_sdk, sent,
+    AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, INF, NAN, SHOP, Quote, RecordingRpc, make_sdk,
+    quote_each_listing, sent,
 )
 
 _SETTINGS = settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
@@ -62,7 +72,7 @@ spreads = st.floats(min_value=0.0001, max_value=0.02)
 
 def _approve_amount(store_path, instrument, side, amount, *, quote, fx):
     rpc = RecordingRpc(fx=fx)
-    rpc.quote = quote
+    quote_each_listing(rpc, instrument, quote)      # `quote` is this listing's, and no other's
     sdk = make_sdk(store_path, rpc)
     proposal_id, _, _ = sdk.propose(instrument.symbol, side, amount=amount, **instrument.hints)
     reply = sdk.approve(proposal_id)
@@ -120,6 +130,76 @@ def test_an_amount_is_never_overspent_and_is_used_to_within_one_share(
     else:
         assert Fraction(amount) < per_share_at_last * _SLACK, 'an affordable order was not sent'
         _assert_nothing_was_sent(rpc, reply, row)
+
+
+@_SETTINGS
+# Two listings that share a ticker: the Sydney line and the New York ADR.
+@example(traded=BHP, other=BHP_ADR, side='BUY', amount=100_000.0, last=41.0, other_last=55.0, unlisted_last=4.10)
+@example(traded=BHP_ADR, other=BHP, side='SELL', amount=100_000.0, last=55.0, other_last=41.0, unlisted_last=4.10)
+# An option and its underlying-sized neighbour: a hundredfold apart in price per unit.
+@example(traded=AAPL_CALL, other=AMD, side='BUY', amount=250_000.0, last=5.0, other_last=140.0,
+         unlisted_last=0.05)
+@given(traded=instruments, other=instruments, side=sides, amount=amounts, last=prices, other_last=prices,
+       unlisted_last=prices)
+def test_no_other_price_in_the_market_changes_the_size(
+        store_path, traded, other, side, amount, last, other_last, unlisted_last):
+    """For ALL pairs of listings and ALL three prices - the traded listing's,
+    another listing's, and whatever a snapshot request that names no listing
+    is answered with: the order is the one the TRADED listing's own quote
+    gives, in that listing's currency. It is never overspent and the budget is
+    used to within one share at that quote, whatever the other two are.
+
+    Counterexample this pins (review, round 2): the Sydney line of BHP at
+    41.00 AUD, the New York ADR at 55.00 USD, 4.10 for a request that names
+    neither. 100,000 buys 3,998 Sydney shares; sized from the unnamed quote
+    it "buys" 39,984 - a million for a budget of a hundred thousand.
+    """
+    assume(other is not traded)
+    rpc = RecordingRpc()                                  # the account's whole FX table: every currency has a rate
+    rpc.quotes = {traded.con_id: Quote(last=last, ask=last * 1.001, bid=last * 0.999),
+                  other.con_id: Quote(last=other_last, ask=other_last * 1.001, bid=other_last * 0.999)}
+    rpc.quote = Quote(last=unlisted_last, ask=unlisted_last * 1.001, bid=unlisted_last * 0.999)
+    sdk = make_sdk(store_path, rpc)
+    proposal_id, _, _ = sdk.propose(traded.symbol, side, amount=amount, **traded.hints)
+
+    reply = sdk.approve(proposal_id)
+
+    row = sdk._proposal_store().get(proposal_id)
+    per_share_at_last = Fraction(last) * Fraction(FX[traded.currency]) * Fraction(traded.unit)
+    per_share_at_high = Fraction(last * 1.001) * Fraction(FX[traded.currency]) * Fraction(traded.unit)
+    if sent(rpc):
+        (request,) = sent(rpc)
+        quantity = request['quantity']
+        assert request['contract'].conId == traded.con_id and request['action'] == side
+        assert quantity >= 1 and quantity == math.floor(quantity)
+        assert Fraction(quantity) * per_share_at_last <= Fraction(amount) * _SLACK, (
+            'overspent at the quote of the listing that is traded')
+        assert Fraction(amount) < Fraction(quantity + 1) * per_share_at_high * _SLACK, (
+            'not sized at the quote of the listing that is traded')
+        assert reply.is_success() and row.status == 'EXECUTED'
+    else:
+        assert Fraction(amount) < per_share_at_last * _SLACK, 'an affordable order was not sent'
+        _assert_nothing_was_sent(rpc, reply, row)
+
+
+def test_two_listings_that_share_a_ticker_are_each_sized_at_their_own_quote(store_path):
+    """The pinned case, in numbers. 100,000 in the account's currency (EUR):
+
+        BHP in Sydney    41.00 AUD x 0.61 = 25.01 a share  ->  3,998 shares
+        BHP ADR, NYSE    55.00 USD x 0.92 = 50.60 a share  ->  1,976 shares
+    """
+    rpc = RecordingRpc()
+    rpc.quotes = {BHP.con_id: Quote(last=41.0, ask=41.05, bid=40.95),
+                  BHP_ADR.con_id: Quote(last=55.0, ask=55.1, bid=54.9)}
+    rpc.quote = Quote(last=4.10, ask=4.11, bid=4.09)
+    sdk = make_sdk(store_path, rpc)
+    sydney, _, _ = sdk.propose('BHP', 'BUY', amount=100_000.0, **BHP.hints)
+    new_york, _, _ = sdk.propose('BHP', 'BUY', amount=100_000.0, **BHP_ADR.hints)
+
+    assert sdk.approve(sydney).is_success() and sdk.approve(new_york).is_success()
+
+    assert [(request['contract'].conId, request['quantity']) for request in sent(rpc)] == [
+        (BHP.con_id, 3_998.0), (BHP_ADR.con_id, 1_976.0)]
 
 
 # --------------------------------------------------------------------------

@@ -46,7 +46,7 @@ from hypothesis import HealthCheck, example, given, settings, strategies as st
 
 from approve_pipeline_fakes import (
     AAPL_CALL, AMD, BHP, BHP_ADR, CATALOGUE, ES_FUTURE, FX, NVDA, SHOP, Instrument, Quote, RecordingRpc, make_sdk,
-    sent,
+    quote_each_listing, sent,
 )
 from trader.trading.proposal import ExecutionSpec
 
@@ -256,6 +256,7 @@ def test_the_amount_shown_for_review_is_the_budget_that_is_spent(store_path, ins
     is the figure sized.)
     """
     rpc = RecordingRpc()
+    quote_each_listing(rpc, instrument, Quote())      # LAST is this listing's price, and no other's
     sdk = make_sdk(store_path, rpc)
     proposal_id, _, _ = sdk.propose(instrument.symbol, side, amount=amount, metadata=dict(notes),
                                     **instrument.hints)
