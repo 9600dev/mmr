@@ -25,11 +25,22 @@ import deal
 DEFAULT_PROPOSAL_TTL_HOURS = 24.0
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
-# ValueError is the documented refusal of a malformed setting. OverflowError is
-# what a number too large for a timedelta (>= 2.4e10 hours) or for a float
-# raises today: still loud, and stated here rather than left to be discovered.
-@deal.raises(ValueError, OverflowError)
+# What it raises TODAY, by exact type (deal compares types exactly, and turns an
+# undeclared one into its own RaisesContractError - an AssertionError with an
+# empty message - so a type left out here would CHANGE what a caller sees):
+#   ValueError     the documented refusal of a malformed setting;
+#   OverflowError  a number too large for a timedelta (>= 2.4e10 hours) or for
+#                  a float: still loud, and stated rather than left to be
+#                  discovered;
+#   TypeError      never for a value a config file, an environment variable or
+#                  a CLI flag can hold. It is what a call OUTSIDE the signature
+#                  raises: a wrong arity, or a value whose comparison with ''
+#                  has no truth value (pandas.NA).
+# No @deal.has(): deal enforces it by replacing the process-wide sys.stdout,
+# sys.stderr and socket.socket for the duration of every call, and this module
+# runs on the trader's executor thread (Trader.sweep_stale_proposals, once per
+# PENDING and per APPROVED row) while the event loop logs and talks to IB.
+@deal.raises(ValueError, OverflowError, TypeError)
 @deal.ensure(
     lambda _: _.result is None or _.result >= dt.timedelta(0),
     message='a TTL is a non-negative duration, or None for "expiry disabled"')
@@ -76,12 +87,23 @@ def _naive(ts: dt.datetime) -> dt.datetime:
     return ts
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
-# The one way it can raise today: a tz-AWARE timestamp at the very edge of the
-# representable range (year 1 or 9999) cannot be moved to local time by
-# _naive(). The C datetime reports that as OverflowError, the pure-Python one
-# (PyPy; CrossHair's symbolic execution) as ValueError.
-@deal.raises(OverflowError, ValueError)
+# What it raises TODAY, by exact type (see proposal_ttl; no @deal.has() for the
+# reason given there):
+#   OverflowError / ValueError   the one way the documented argument types can
+#                  raise: a tz-AWARE timestamp at the very edge of the
+#                  representable range (year 1 or 9999) cannot be moved to
+#                  local time by _naive(). The C datetime reports that as
+#                  OverflowError, the pure-Python one (PyPy; CrossHair's
+#                  symbolic execution) as ValueError;
+#   TypeError / AttributeError   never for datetimes and a timedelta. They are
+#                  what a call OUTSIDE the signature raises: now=None, a TTL
+#                  passed as a number of hours, a wrong arity.
+# Declaring the last two has a price: CrossHair no longer reports a TypeError
+# from this body, so "a tz-aware instant cannot make the rule raise" (what
+# _naive() is for) is held by the Hypothesis properties in tests/invariants/
+# test_proposal_expiry_rule.py and tests/test_proposal_expiry_contracts.py and
+# by the mutation pass, not symbolically.
+@deal.raises(OverflowError, ValueError, TypeError, AttributeError)
 @deal.ensure(
     lambda _: _.ttl is not None or _.result is False,
     message='with expiry disabled nothing is expired')
