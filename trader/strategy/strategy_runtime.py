@@ -20,8 +20,9 @@ from trader.messaging.clientserver import (
 )
 from trader.objects import Action, BarSize, WhatToShow
 from trader.data.event_store import EventStore, EventType, TradingEvent
-from trader.strategy.auto_executor import AutoExecutor, SignalWork
+from trader.strategy.auto_executor import AutoExecutor
 from trader.strategy.parameters import session_bar_ts
+from trader.strategy.signal_handoff import build_signal_work
 from trader.trading.strategy import Signal, Strategy, StrategyConfig, StrategyContext, StrategyState
 from typing import Any, cast, Dict, List, Optional
 
@@ -1549,47 +1550,15 @@ class StrategyRuntime():
         the auto-executor worker. Guards are evaluated on the worker so the
         skip decision lands in the persistent decision log."""
         ctx = strategy._context
-        # Bar interval in seconds for the executor's stale-bar gate. Unknown/
-        # unparseable intervals remain 0 so the executor refuses an open whose
-        # freshness cannot be established.
-        bar_size_seconds = 0.0
         try:
-            bar_size_seconds = float(
-                pd.Timedelta(BarSize.to_pandas_freq(strategy.bar_size)).total_seconds())
+            bar_size = strategy.bar_size
         except Exception:
-            pass
-        work = SignalWork(
-            strategy_name=strategy.name or 'unknown',
-            conid=conId,
-            action=signal.action,
-            bar_ts=_session_bar_ts(last_bar, ctx.params if ctx else None),
-            probability=float(getattr(signal, 'probability', 0.0) or 0.0),
-            risk=float(getattr(signal, 'risk', 0.0) or 0.0),
-            quantity=float(getattr(signal, 'quantity', 0.0) or 0.0),
-            auto_execute=bool(ctx.auto_execute) if ctx else False,
-            paper_only=bool(ctx.paper_only) if ctx else False,
-            state_running=strategy.state == StrategyState.RUNNING,
-            close_by_time=getattr(signal, 'close_by_time', None),
-            max_hold_bars=getattr(signal, 'max_hold_bars', None),
-            bar_size_seconds=bar_size_seconds,
-            pyramid_max_adds=int(getattr(ctx, 'pyramid_max_adds', 0) or 0) if ctx else 0,
-            trade_amount=float(getattr(ctx, 'trade_amount', 0.0) or 0.0) if ctx else 0.0,
-            # Manifest primitives — carried exactly like pyramid_max_adds.
-            # None on every field (no manifest declared) leaves the executor's
-            # gate a no-op, so behaviour is unchanged for un-manifested
-            # strategies.
-            manifest_allowed_conids=(
-                list(ctx.manifest_allowed_conids)
-                if ctx and getattr(ctx, 'manifest_allowed_conids', None) is not None
-                else None),
-            manifest_direction=(
-                getattr(ctx, 'manifest_direction', None) if ctx else None),
-            manifest_max_opens_per_day=(
-                getattr(ctx, 'manifest_max_opens_per_day', None) if ctx else None),
-            manifest_max_opens_per_hour=(
-                getattr(ctx, 'manifest_max_opens_per_hour', None) if ctx else None),
-            deployment_generation=getattr(ctx, 'deployment_generation', '') if ctx else '',
-        )
+            # An interval that cannot even be read is an unknown interval.
+            bar_size = None
+        # The mapping itself is pure and lives in signal_handoff: every field
+        # the executor's gates read is decided there, and nowhere else.
+        work = build_signal_work(signal, ctx, strategy.state, conId, last_bar,
+                                 name=strategy.name, bar_size=bar_size)
         self.auto_executor.submit_signal(work)
 
     def _dispatch_management_bar(self, strategy, conId, frame):

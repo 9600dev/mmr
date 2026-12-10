@@ -1,0 +1,127 @@
+"""What the executor is handed with a strategy's signal.
+
+A strategy returns a ``Signal``; the auto-executor decides on a ``SignalWork``.
+``build_signal_work`` is the one place the first becomes the second: it flattens
+the signal, the deployment's context and the strategy's state into the
+primitives the executor's gates read. Every gate downstream believes what it is
+told here - RUNNING, ``paper_only``, the arm, the manifest envelope, the fixed
+notional, the exit rule, the instrument - so a field that is dropped or
+replaced by a constant between the strategy and the executor disconnects a gate
+without any gate being wrong.
+
+Pure: no I/O, no clock, no runtime state. ``StrategyRuntime._submit_auto_execution``
+reads the four things it needs from the strategy object and calls it.
+
+What is NOT decided here, deliberately, because it is not decided today:
+nothing checks that ``probability``, ``risk`` or ``quantity`` are finite, or
+that ``max_hold_bars`` and ``close_by_time`` are well typed. A signal that
+crossed the callback-worker pipe was checked there for the first three
+(``trader.trading.signal_codec``); a signal from an in-process strategy was not.
+
+This module is imported by tools that execute it symbolically, which refuse a
+module whose import writes a file. So nothing from the order path is imported
+at module level: ``SignalWork``, ``StrategyState`` and ``session_bar_ts`` are
+imported where they are used.
+"""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any, List, Optional, Union
+
+import pandas as pd
+
+from trader.objects import BarSize
+
+if TYPE_CHECKING:
+    from trader.strategy.auto_executor import SignalWork
+
+#: The session clock a live bar is put on when the deployment names none.
+DEFAULT_SESSION_TZ = 'America/New_York'
+
+
+def bar_interval_seconds(bar_size: Optional[BarSize]) -> float:
+    """Seconds in one bar of ``bar_size``; 0.0 when that cannot be established.
+
+    This is the denominator of the executor's stale-bar gate and the interval
+    its regular-session rule adds to the bar. 0.0 means UNKNOWN, and the
+    executor refuses an open whose freshness it cannot establish - so a bar
+    size that cannot be converted fails closed for opens, never to a guess.
+    """
+    try:
+        # A bar size to_pandas_freq does not know (None included) is refused
+        # there, and that refusal is the 0.0 below.
+        return float(pd.Timedelta(BarSize.to_pandas_freq(bar_size)).total_seconds())  # ty: ignore[invalid-argument-type]
+    except Exception:
+        return 0.0
+
+
+def stated_number(value: Union[int, float, None]) -> float:
+    """A number as the strategy or its deployment stated it; 0.0 when it stated
+    none (``None``, or zero itself).
+
+    A NaN stays a NaN: nothing here makes an unreadable number readable.
+    """
+    return float(value or 0.0)
+
+
+def stated_count(value: Union[int, float, None]) -> int:
+    """A whole count as the deployment stated it; 0 when it stated none."""
+    return int(value or 0)
+
+
+def declared_conids(value: Optional[List[int]]) -> Optional[List[int]]:
+    """The executor's own copy of a manifest's allowed conIds.
+
+    ``None`` means no envelope was declared and is kept as ``None``. An EMPTY
+    list is a declaration - nothing is tradeable - and is kept as an empty list.
+    """
+    return list(value) if value is not None else None
+
+
+def build_signal_work(signal: Any, ctx: Any, state: Any, conid: Any, bar_ts: Any, *,
+                      name: Optional[str], bar_size: Optional[BarSize]) -> SignalWork:
+    """The ``SignalWork`` for ``signal``, as computed on bar ``bar_ts`` of
+    instrument ``conid`` by the deployment whose context is ``ctx`` and whose
+    strategy is in ``state``.
+
+    ``name`` and ``bar_size`` are the deployment's (a strategy with no context
+    has no name and reports one-minute bars). ``conid`` is the instrument the
+    bar was DISPATCHED for: the signal is addressed to it whatever
+    ``signal.conid`` says, and attributed to ``name`` whatever
+    ``signal.source_name`` says.
+
+    A deployment with no context can arm nothing: ``auto_execute`` False, no
+    generation, no manifest, no fixed notional.
+    """
+    from trader.strategy.auto_executor import SignalWork
+    from trader.strategy.parameters import session_bar_ts
+    from trader.trading.strategy import StrategyState
+
+    return SignalWork(
+        strategy_name=name or 'unknown',
+        conid=conid,
+        action=signal.action,
+        # Live bars are UTC; time-of-day exit rules are written on the session clock.
+        bar_ts=session_bar_ts(bar_ts, ctx.params if ctx else None,
+                              default_tz=DEFAULT_SESSION_TZ, naive_is_utc=True),
+        probability=stated_number(getattr(signal, 'probability', 0.0)),
+        risk=stated_number(getattr(signal, 'risk', 0.0)),
+        quantity=stated_number(getattr(signal, 'quantity', 0.0)),
+        auto_execute=bool(ctx.auto_execute) if ctx else False,
+        paper_only=bool(ctx.paper_only) if ctx else False,
+        state_running=state == StrategyState.RUNNING,
+        close_by_time=getattr(signal, 'close_by_time', None),
+        max_hold_bars=getattr(signal, 'max_hold_bars', None),
+        # Unknown / unparseable intervals remain 0 so the executor refuses an
+        # open whose freshness cannot be established.
+        bar_size_seconds=bar_interval_seconds(bar_size),
+        pyramid_max_adds=stated_count(getattr(ctx, 'pyramid_max_adds', 0)) if ctx else 0,
+        trade_amount=stated_number(getattr(ctx, 'trade_amount', 0.0)) if ctx else 0.0,
+        # Manifest primitives - carried exactly like pyramid_max_adds. None on
+        # every field (no manifest declared) leaves the executor's gate a
+        # no-op, so behaviour is unchanged for un-manifested strategies.
+        manifest_allowed_conids=declared_conids(getattr(ctx, 'manifest_allowed_conids', None)) if ctx else None,
+        manifest_direction=getattr(ctx, 'manifest_direction', None) if ctx else None,
+        manifest_max_opens_per_day=getattr(ctx, 'manifest_max_opens_per_day', None) if ctx else None,
+        manifest_max_opens_per_hour=getattr(ctx, 'manifest_max_opens_per_hour', None) if ctx else None,
+        deployment_generation=getattr(ctx, 'deployment_generation', '') if ctx else '',
+    )
