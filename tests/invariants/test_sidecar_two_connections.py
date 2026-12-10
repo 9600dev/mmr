@@ -703,3 +703,43 @@ def test_two_calls_at_once_end_as_if_one_had_been_made_after_the_other(first, be
                 f'{told_other!r}; made one after the other they are told {either[0][:2]!r} or, in the other '
                 f'order, {either[1][:2]!r} - and what both connections read afterwards '
                 f'{"differs from both orders too" if outcome[2] not in (either[0][2], either[1][2]) else "matches"}.')
+
+
+# ── what one connection remembers is not an answer ───────────────────────────
+#
+# Three steps across two connections, which the generated sequences at the top
+# reach only now and then: A is told something, B changes it, A asks again. An
+# answer A gives from its own memory is the answer of a journal that is no
+# longer there. (`IntentStore.create` answering from its per-connection cache
+# passed this file four runs in four.)
+
+def test_an_exit_finished_through_another_connection_is_not_handed_out_as_outstanding(shared):
+    """Handed the finished intent back, the executor would wait on an exit
+    that is over, and the holding's next exit would never be sent."""
+    stores = [shared(IntentStore), shared(IntentStore)]
+    held = stores[0].create('orb_amd', 4391, 'CLOSE', {'reason': 'time exit'})
+    assert stores[1].create('orb_amd', 4391, 'CLOSE', {'reason': 'operator close'})['intent_id'] == held['intent_id']
+
+    stores[1].update({'intent_id': held['intent_id']}, status='FILLED', filled_quantity=40.5)
+    again = stores[0].create('orb_amd', 4391, 'CLOSE', {'reason': 'stop'})
+
+    assert again['intent_id'] != held['intent_id'], 'a finished intent was handed out as the outstanding one'
+    assert (again['status'], again['payload']['reason']) == ('CREATED', 'stop')
+    for store in stores:
+        assert [row['intent_id'] for row in store.all(strategy='orb_amd', conid=4391, kind='CLOSE', active=True)] == [
+            again['intent_id']]
+        assert store.get(held['intent_id'])['status'] == 'FILLED'
+
+
+def test_an_intent_handed_back_through_another_connection_can_be_taken_up_by_the_first(shared):
+    """Refused from memory, the retry of a deferred exit would never be sent."""
+    journals = [shared(ServerOrderJournal), shared(ServerOrderJournal)]
+    assert journals[0].claim('close-1', 'sell-40-bhp', 'U222') is True
+    assert journals[0].claim('close-1', 'sell-40-bhp', 'U222') is False
+
+    journals[1].finish('close-1', 'RETRYABLE', error='RETRYABLE: DEFERRED behind a working stop')
+
+    assert journals[0].claim('close-1', 'sell-40-bhp', 'U222') is True, 'a retryable intent was refused its retry'
+    assert journals[1].claim('close-1', 'sell-40-bhp', 'U222') is False
+    for journal in journals:
+        assert journal.get('close-1')['status'] == 'CLAIMED'
