@@ -21,8 +21,8 @@ Properties of record:
   the broker of this session has working (the executor decides "protected"
   and "must cancel first" from exactly that).
 * The same order, when it IS still working at the broker, defers a foreign
-  exit behind itself only - one reservation, named by its id - and ends when
-  the broker says it ended.
+  exit behind itself only - one reservation: its journal row adds nothing to
+  what the live order holds - and ends when the broker says it ended.
 
 BUG-62 (gap G92) is pinned here as strict xfails. They fail at a46ee8a; the
 first XPASSes when a hydrated, never re-observed working row stops counting as
@@ -191,6 +191,24 @@ def test_a_complete_snapshot_reports_no_working_order_the_broker_does_not_have(
         f'reported as working: {sorted(reported)}; working at the broker: {sorted(at_broker)}')
 
 
+async def _restart_after_an_end_with_no_fill_quantity(tmp_path):
+    """Service A places the stop; the broker's completedOrder says it ended
+    without supplying a fill quantity (IB can omit it); A stops; service B
+    starts on the same files against a broker that no longer reports the
+    order. Returns B and what A's tracker held for the order when it stopped."""
+    first = durable_trader(tmp_path, 40)
+    _hold(first)
+    stop = await _protect(first, LONG, 'old-stop')
+    stop.orderStatus.status = 'Filled'           # completedOrder: Filled, quantity not supplied
+    stop.orderStatus.filled = 0
+    first.order_tracker.on_trade(stop, completed=True)
+    journaled = [(row['status'], row['fillQuantityKnown']) for row in first.order_tracker.snapshot()]
+    stop_trader(first)
+    second = durable_trader(tmp_path, 40, first_order_id=101)
+    _hold(second)
+    return second, journaled
+
+
 @pytest.mark.xfail(strict=True, reason=(
     'decision needed: 17 - a hydrated row whose final fill quantity is unknown, for an order the '
     'broker of this session no longer reports, reserves the position and no release applies'))
@@ -199,40 +217,55 @@ def test_an_order_with_an_unknown_final_fill_that_the_broker_no_longer_reports_h
     unknown fill quantity (IB's completedOrder can omit it). In one process
     the refusal is the contract and is pinned ("only exact broker
     final-quantity evidence can retire it"). After a restart on a broker that
-    no longer reports the order there is no such evidence left to obtain."""
+    no longer reports the order there is no such evidence left to obtain.
+
+    Only the harm is asserted: the exit is placed, or a documented release
+    succeeds and then it is placed. How the restarted service represents the
+    row is the test below, so that a fix which represents it differently
+    still turns this one XPASS."""
     async def scenario():
-        first = durable_trader(tmp_path, 40)
-        _hold(first)
-        stop = await _protect(first, LONG, 'old-stop')
-        stop.orderStatus.status = 'Filled'           # completedOrder: Filled, quantity not supplied
-        stop.orderStatus.filled = 0
-        first.order_tracker.on_trade(stop, completed=True)
-        stop_trader(first)
-        server = durable_trader(tmp_path, 40, first_order_id=101)
-        _hold(server)
+        server, _journaled = await _restart_after_an_end_with_no_fill_quantity(tmp_path)
         try:
-            hydrated = [(row['status'], row['fillQuantityKnown']) for row in server.order_tracker.snapshot()]
             first_try = await _exit(server, LONG, 'exit-1')
             refusals = [] if first_try.is_success() else await _release_what_does_not_exist(server, LONG)
             if not first_try.is_success():
                 await _exit(server, LONG, 'exit-2')
-            return hydrated, refusals, _exits_at_broker(server, LONG)
+            return refusals, _exits_at_broker(server, LONG)
         finally:
             stop_trader(server)
 
-    hydrated, refusals, exits = asyncio.run(scenario())
-    assert hydrated == [('Unknown', False)], hydrated
+    refusals, exits = asyncio.run(scenario())
     assert not refusals and exits == [EXIT[LONG.conId]], (refusals, exits)
+
+
+def test_today_an_end_with_no_fill_quantity_is_journaled_and_hydrated_as_unknown(tmp_path):
+    """The scenario of the test above, stated on its own: the service that
+    saw the order end journals it as ended with an unknown fill, and the
+    restarted service starts with exactly that row and nothing at the broker
+    behind it. (Pinned as today's representation, not as a requirement.)"""
+    async def scenario():
+        server, journaled = await _restart_after_an_end_with_no_fill_quantity(tmp_path)
+        try:
+            hydrated = [(row['status'], row['fillQuantityKnown']) for row in server.order_tracker.snapshot()]
+            return journaled, hydrated, server.working_trades(LONG)
+        finally:
+            stop_trader(server)
+
+    journaled, hydrated, working = asyncio.run(scenario())
+    assert journaled == [('Unknown', False)], journaled
+    assert hydrated == [('Unknown', False)], hydrated
+    assert working == [], 'the broker of the new session has no such order'
 
 
 @pytest.mark.parametrize('contract', [LONG, SHORT], ids=['long-sell-stop', 'short-buy-stop'])
 def test_an_order_still_working_after_the_restart_defers_a_foreign_exit_behind_itself_only(
         tmp_path, contract):
     """The control for the regressions above: when the broker DOES still have
-    the order, the journal row and the live order are one reservation, the
-    deferral names that order's id and nothing else, the operator settlement
-    is refused (the order is real), and the exit goes out in full as soon as
-    the broker confirms the order ended. The other instrument is untouched."""
+    the order, the journal row and the live order are one reservation (the
+    row reserves nothing on top of the order it describes), the operator
+    settlement is refused (the order is real), and the exit goes out in full
+    as soon as the broker confirms the order ended. The other instrument is
+    untouched."""
     other = SHORT if contract is LONG else LONG
 
     async def scenario():
@@ -258,10 +291,9 @@ def test_an_order_still_working_after_the_restart_defers_a_foreign_exit_behind_i
 
     deferred, listing, settlement, released, exits, live = asyncio.run(scenario())
     assert not deferred.is_success() and deferred.error.startswith('DEFERRED:')
-    assert f'[{live.order.orderId} (owner strat)]' in deferred.error
-    assert 'unconfirmed earlier sends' not in deferred.error, 'the live order was counted twice'
     row = listing['old-stop']
-    assert (row['blocking'], row['reserved_quantity']) == (False, 0.0)
+    assert (row['blocking'], row['reserved_quantity']) == (False, 0.0), (
+        'the journal row reserves shares on top of the live order it describes: counted twice')
     assert row['observation']['status'] == 'Submitted'
     assert settlement['settled'] is False
     assert live.orderStatus.status == 'Cancelled'

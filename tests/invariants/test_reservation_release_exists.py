@@ -15,8 +15,8 @@ modes are the two halves of this file:
 2. Capacity computed from records that are not this account's truth (H3): the
    reservation cache of ANOTHER account, a durable row contradicted by the
    emergency journal, a broker row with no order id standing in for one leg of
-   a multi-leg intent. Each must leave the exit unplaced (UNKNOWN / still
-   reserved), never sized from the wrong record.
+   a multi-leg intent. Each must leave the exit unplaced and say so - a
+   refusal, whatever it is called - never an exit sized from the wrong record.
 
 The journal states are produced by the real code: a first service (optionally
 preceded by one pinned to another account on the same files) places stops for
@@ -361,7 +361,7 @@ class TestOnlyThisAccountsRecordsAreReservations:
         theirs, result, placed = asyncio.run(scenario())
         assert [row['quantity'] for row in theirs] == ([elsewhere_reserved] if elsewhere_reserved else [])
         assert placed == 0, f'{placed:g} shares sold on another account\'s reservation record'
-        assert not result.is_success() and 'UNKNOWN' in result.error
+        assert not result.is_success(), 'an exit that was not placed is reported as placed'
 
     def test_the_same_outage_with_this_accounts_own_cache_still_reserves_its_send(self, tmp_path):
         """Control: with the process's own complete cache the outage is
@@ -388,7 +388,10 @@ class TestOnlyThisAccountsRecordsAreReservations:
         """The durable journal and the process-local emergency journal both
         hold (intent, client, order) and disagree about what it is. Either
         reading could be the order at the broker; an exit placed on the
-        smaller, other-instrument or other-side reading can oversell."""
+        smaller, other-instrument or other-side reading can oversell - and so
+        can one placed on the other REFERENCE, under which the end of a
+        different order that carried the same order id (the broker has
+        reported one: cancelled, unfilled) retires the claim."""
         async def scenario():
             server = durable_trader(tmp_path, 40)
             _hold(server, HELD)
@@ -398,6 +401,8 @@ class TestOnlyThisAccountsRecordsAreReservations:
             durable.claim('one-order', 'fingerprint', server.ib_account)
             durable.reserve_order('one-order', 5, 7, **record)
             durable.finish('one-order', 'UNKNOWN')
+            if field == 'broker_reference':
+                await _completed_row(server, value, 40, order_id=5, client_id=7)
             emergency = EmergencyOrderJournal()
             emergency.claim('one-order', 'fingerprint', server.ib_account)
             emergency.reserve_order('one-order', 5, 7, **dict(record, **{field: value}))
@@ -410,7 +415,7 @@ class TestOnlyThisAccountsRecordsAreReservations:
 
         result, placed = asyncio.run(scenario())
         assert placed == 0, f'{placed:g} shares sold while two records of one order disagree'
-        assert not result.is_success() and 'UNKNOWN' in result.error
+        assert not result.is_success(), 'an exit that was not placed is reported as placed'
 
     @pytest.mark.parametrize('other_leg_settled', [True, False])
     def test_a_broker_row_without_an_order_id_never_retires_one_leg_of_a_multi_leg_intent(
@@ -477,17 +482,23 @@ class TestOnlyThisAccountsRecordsAreReservations:
         assert placed == 40
 
 
-async def _completed_row_without_an_order_id(server, reference, quantity):
+async def _completed_row(server, reference, quantity, *, order_id, client_id):
     """IB's completedOrder for a cancelled, unfilled SELL of AUDIT placed under
-    ``reference``: permanent id and reference, no order id, no client id. The
+    ``reference``, with a permanent id and the given order and client ids. The
     order object is one the real placement path built for this account (a
     cancelled probe on the other instrument), so account and routing are real."""
     probe = await _stop_order(server, SHORT.conId, 5.0, 'probe', 'probe-order')
     _report(server, probe, 'Cancelled')
     order = copy.copy(probe.order)
-    order.orderId, order.clientId, order.permId = 0, 0, 9001
+    order.orderId, order.clientId, order.permId = order_id, client_id, 9001
     order.action, order.totalQuantity, order.filledQuantity = 'SELL', quantity, 0
     order.orderRef = f'strat_a|mmr:{reference}'
     server.order_tracker.on_trade(Trade(LONG, order, OrderStatus(
-        orderId=0, permId=9001, status='Cancelled', filled=0, remaining=0, avgFillPrice=0)),
+        orderId=order_id, permId=9001, status='Cancelled', filled=0, remaining=0, avgFillPrice=0)),
         completed=True)
+
+
+async def _completed_row_without_an_order_id(server, reference, quantity):
+    """The same row as IB's history can report it: only the permanent id and
+    the reference - no order id, no client id."""
+    await _completed_row(server, reference, quantity, order_id=0, client_id=0)
