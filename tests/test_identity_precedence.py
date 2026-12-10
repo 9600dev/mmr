@@ -24,7 +24,8 @@ WHAT IS HERE
       ``trader/trading/service_identity.py`` existed. It is the evidence that the extraction
       changed nothing; a difference names the cell.
     * Edge inputs the lattice does not have (a junk port, a mode that is not text, an account
-      that is a number), with the answers of the same commit written out.
+      that is a number, or blank, or has whitespace around it), with the answers of the same
+      commit written out.
 
     Sections 1-8 pass on the unmodified code and are unchanged by the extraction. Section 9
     was added with the extracted module: the pure function against the same recorded table,
@@ -402,6 +403,46 @@ class TestAnEmptyVariable:
         assert trader.ib_server_address == '127.0.0.1'
         assert trader.universe_library == 'Universes'
 
+    # Only the EMPTY string is "unset". A variable that holds nothing but whitespace is a
+    # value, in both layers - the boundary one step past compose's `${VAR:-}` default.
+
+    @pytest.mark.parametrize('variable, kind', [
+        ('PAPER_TRADING', 'bool'), ('REQUIRE_PROPOSAL_APPROVAL', 'bool'),
+        ('APPROVER_REQUIRED_ABOVE_USD', 'float'), ('PROPOSAL_TTL_HOURS', 'float'),
+    ])
+    @pytest.mark.parametrize('blank', [' ', '\t'], ids=['a space', 'a tab'])
+    def test_container_resolve_a_blank_flag_or_amount_variable_refuses_the_constructor(self, stack, variable, kind, blank):
+        """It is not read as unset (the YAML's value, or the mode's flag, would then be in
+        force as if the variable had never been exported): it is a value that is neither a
+        flag nor a number, and the Trader is not built."""
+        path = stack.write('trader.yaml', 'trading_mode: paper\nrequire_proposal_approval: false\n'
+                                          'approver_required_above_usd: 0\nproposal_ttl_hours: 24\n')
+        stack.env(**{variable: blank})
+        container = Container(path)                                      # a CLI process still loads
+        with pytest.raises(ContainerResolutionError) as refusal:
+            stack.trader(container)
+        assert str(refusal.value).startswith(f'env var {variable}={blank!r} cannot be coerced to {kind}: ')
+
+    def test_container_resolve_a_blank_text_variable_is_the_value_not_the_yamls(self, stack):
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_SERVER_ADDRESS=' ', UNIVERSE_LIBRARY='\t')
+        trader = stack.trader(Container(path))
+        assert (trader.ib_server_address, trader.universe_library) == (' ', '\t')
+
+    def test_a_blank_ib_account_is_an_account_in_both_layers_and_the_real_pin_refuses_it(self, stack):
+        """Unlike the empty one. from_yaml takes it as THE account, the Container hands it to
+        the Trader as written, and the trader does not start: the mode's own account is not
+        quietly used instead."""
+        path = stack.write('trader.yaml', 'trading_mode: paper\n')
+        stack.env(IB_ACCOUNT=' ')
+        assert MMRConfig.from_yaml(path).ib.account == ' '
+        container = Container(path)
+        assert written_back(container) == ('paper', ' ', PAPER_PORT, True)
+        trader = stack.trader(container)
+        assert trader.ib_account == ' '
+        with pytest.raises(AccountNotPinnedError, match='is not among IB managed accounts'):
+            trader._assert_account_pinned([PAPER_ACCOUNT])
+
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # 5. Environment over YAML for a key present in BOTH
@@ -615,6 +656,19 @@ EDGES = [
     # an EMPTY IB_SERVER_PORT is not "no port": it refuses, in from_yaml and in the function alike
     ('trading_mode: paper\n', {'IB_SERVER_PORT': ''}, ValueError),
     ('trading_mode: paper\nib_server_port: 5555\n', {'IB_SERVER_PORT': ''}, ValueError),
+    # An account that is NOT EMPTY but blank, or padded, is the account exactly as written:
+    # nothing is trimmed, and a blank IB_ACCOUNT is not "no account" (only '' is) - the mode's
+    # account is not used in its place. The trader's pin then refuses it (section 4).
+    ('trading_mode: live\n', {'IB_ACCOUNT': ' '}, ('live', ' ', LIVE_PORT, False)),
+    ('trading_mode: paper\n', {'IB_ACCOUNT': '\t'}, ('paper', '\t', PAPER_PORT, True)),
+    ('trading_mode: paper\n', {'IB_ACCOUNT': ' U888 '}, ('paper', ' U888 ', PAPER_PORT, True)),
+    ('trading_mode: paper\n', {'IB_ACCOUNT': 'DU222\n'}, ('paper', 'DU222\n', PAPER_PORT, True)),
+    ('trading_mode: paper\nib_paper_account: " DU111 "\n', {}, ('paper', ' DU111 ', PAPER_PORT, True)),
+    ('trading_mode: live\nib_live_account: "U999\\n"\n', {}, ('live', 'U999\n', LIVE_PORT, False)),
+    ('trading_mode: live\nib_live_account: " "\n', {}, ('live', ' ', LIVE_PORT, False)),
+    ('trading_mode: paper\n', {'IB_PAPER_ACCOUNT': ' DU_E '}, ('paper', ' DU_E ', PAPER_PORT, True)),
+    ('trading_mode: live\n', {'IB_LIVE_ACCOUNT': '\tU_E'}, ('live', '\tU_E', LIVE_PORT, False)),
+    ('trading_mode: paper\n', {'IB_PAPER_ACCOUNT': ' '}, ('paper', ' ', PAPER_PORT, True)),
 ]
 EDGE_MESSAGES = {
     8: "invalid literal for int() with base 10: 'abc'",
