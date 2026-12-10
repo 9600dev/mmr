@@ -29,7 +29,9 @@ HOW
 """
 import pytest
 
-from launch_mode_sandbox import AVAILABLE, LONG_LIVED, SERVICES, Sandbox, container_services_are_up, services_are_up
+from launch_mode_sandbox import (
+    AVAILABLE, LONG_LIVED, REST_OF_THE_YAML, SERVICES, Sandbox, container_services_are_up, services_are_up,
+)
 from trader.config import MMRConfig
 from trader.container import Container
 
@@ -119,8 +121,10 @@ class TestTheModeEveryServiceIsGiven:
         line: it has to be the mode the running stack was started in."""
         box, _ = started(flags, inherited, before)
         assert first_line(box.trader_yaml) == f'trading_mode: {mode}'
-        assert box.trader_yaml.read_text().count('trading_mode:') == 1
-        assert 'ib_paper_account: DU111\nib_live_account: U999\n' in box.trader_yaml.read_text()   # nothing else moved
+        # ... and that line ONLY: the file mentions `trading_mode:` a second time, in a comment
+        # (the other mode, commented out), and every line below the first is as it was.
+        assert REST_OF_THE_YAML.count('trading_mode:') == 1
+        assert box.trader_yaml.read_text() == f'trading_mode: {mode}\n' + REST_OF_THE_YAML
         assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
 
     @pytest.mark.parametrize('flags, inherited, before, mode', MODE_CASES)
@@ -253,6 +257,23 @@ class TestCliMode:
         assert run.returncode == 1 and 'strategy_service (port 42005): NOT reachable' in run.output
         assert run.launches() == {}
 
+    def test_cli_alone_beside_a_paper_stack_names_paper_and_leaves_its_file_as_it_was(self, box):
+        """Plain `--cli` - the command the banner recommends - where it does no harm: the
+        file said paper and is byte for byte what it was, and the CLI is not handed an EMPTY
+        mode (which the configuration refuses) but paper, or nothing so that the file decides.
+
+        True today, and after BUG-88 is fixed whichever way. A launcher that merely stopped
+        defaulting the mode under --cli would rewrite the line to `trading_mode:` - no value,
+        which resolves LIVE (BUG-87) - and export an empty TRADING_MODE to the CLI."""
+        box.write_yaml('trading_mode: paper')
+        before = box.trader_yaml.read_bytes()
+        run = ended(box, '--cli')
+        assert run.returncode == 0 and list(run.launches()) == ['trader.mmr_cli'], run.output
+        assert run.launches()['trader.mmr_cli']['env'].get('TRADING_MODE') in ('paper', None)
+        assert box.trader_yaml.read_bytes() == before
+        assert first_line(box.trader_yaml) == 'trading_mode: paper'
+        assert resolved_without_a_variable(box) == 'paper'
+
     @pytest.mark.xfail(strict=True, reason='BUG-88: start_mmr.sh defaults the mode to paper and rewrites trading_mode '
                                            'before it reaches the --cli branch, so opening a second terminal with '
                                            '--cli turns a live stack\'s trader.yaml into paper')
@@ -315,6 +336,9 @@ def wizard(box, typed_mode, current='trading_mode: paper') -> str:
     run = ended(box, '--setup', stdin=typed_mode + '\n' + '\n' * 12)
     assert run.returncode == 0 and 'Setup complete' in run.output, run.output
     assert run.launches() == {} and run.probes() == []          # the wizard starts nothing
+    # Enter at every other prompt keeps what the file had: below the mode line - the other
+    # mode, commented out, included - nothing moved.
+    assert box.trader_yaml.read_text().split('\n', 1)[1] == REST_OF_THE_YAML
     return first_line(box.trader_yaml)
 
 

@@ -60,6 +60,14 @@ LONG_LIVED = SERVICES + ('web.app', 'pycron.pycron')
 OWNED_BY_THE_SANDBOX = ('PATH', 'HOME')
 # Characters an unquoted word may not contain without meaning something to the shell.
 SHELL_SPECIAL = '$`"\'\\*?[]{}()<>|&;!#~'
+# What every sandbox trader.yaml holds below its first line (the `trading_mode:` line a test
+# chooses). Its own first line is how an operator leaves the other mode in a hand-edited file -
+# commented out - so the file mentions `trading_mode:` TWICE: a rewrite that is not anchored
+# at the start of a line, or that touches every mention, changes this text, and the tests that
+# compare the whole file notice. With a single mention "nothing else moved" could not fail.
+REST_OF_THE_YAML = ('# trading_mode: live     <- the other mode, commented out (start_mmr.sh rewrites the line above)\n'
+                    'ib_paper_account: DU111\nib_live_account: U999\n'
+                    'ib_paper_port: 7497\nib_live_port: 7496\n')
 
 _RECORDER = r'''
 import json, os, sys, time
@@ -174,8 +182,7 @@ class Sandbox:
     # ── files ────────────────────────────────────────────────────────────────────────────────
     def write_yaml(self, first_line: str, path: Optional[Path] = None) -> Path:
         path = path or self.trader_yaml
-        path.write_text(f'{first_line}\nib_paper_account: DU111\nib_live_account: U999\n'
-                        'ib_paper_port: 7497\nib_live_port: 7496\n')
+        path.write_text(f'{first_line}\n' + REST_OF_THE_YAML)
         return path
 
     def close_ports(self, *ports) -> None:
