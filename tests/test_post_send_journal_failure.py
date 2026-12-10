@@ -11,6 +11,11 @@ The arm that decides this (``trading_runtime.py:2383-2392``) was executed by no
 test: answering REJECTED, RETRYABLE or "never sent" there, and dropping the rule
 "orders already reserved -> UNKNOWN" from the exception path, passed 1,808 tests.
 
+And what the caller does next. Sent again once the journal answers, the same
+intent is not placed twice. Sent again while the journal is STILL failing - a
+caller cannot know which - an open is not placed twice either, and an exit is
+(NEW-WP24-A, strict xfails): a second reduction, never an oversell.
+
 Examples here; ``tests/invariants/test_placement_fault_table.py`` states the
 same thing for every storage call the placement makes. The real coordinated
 Trader of the review harness: real SQLite journal, real lifecycle tracker,
