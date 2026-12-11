@@ -15,6 +15,10 @@ holding a USD long, an AUD long and a USD SHORT that is in profit.
     portfolio (header)  adds USD to AUD under a `$`   BUG-58, xfail(strict)
     strategies pnl      adds USD to AUD, no label     BUG-58, xfail(strict)
 
+The two BUG-58 markers expire on any treatment the property allows - the
+currencies named, the total converted, or the total withheld - and on nothing
+less; what decides that is tested below, with the outputs written out.
+
 The `portfolio` header and its Return % had no test at all: with the three
 totals subtracted instead of added, and with the Return % inverted, the whole
 CLI suite stayed green. The single-currency tests at the end pin both.
@@ -59,6 +63,10 @@ BASE_DAILY = (100.0 + 30.0) * 1.4 - 50.0 * 0.9                       # 137 CAD
 BASE_UNREALIZED = 2_000.0 * 1.4 - 500.0 * 0.9                        # 2,350 CAD
 # What adding the columns gives: USD + AUD, and a long value plus a short one.
 RAW_DAILY, RAW_UNREALIZED = 80.0, 1_500.0
+# The market values added as they come: signed (5,000 + 4,000 - 9,000) and gross.
+RAW_POSITIONS = (0.0, 18_000.0)
+# The ledger's fills (`_strategies_pnl`): +100 USD and +100 AUD under one figure.
+RAW_REALIZED = 200.0
 
 
 @pytest.fixture(autouse=True)
@@ -183,28 +191,141 @@ BUG_58 = pytest.mark.xfail(strict=True, reason=(
     'BUG-58: `strategies pnl` and the `portfolio` header add amounts in different currencies '
     'into one figure and do not say so'))
 
+
+# What each report must do with the two-currency book. The four that are right
+# today are held to what they do; the two that are wrong are held to the
+# property, and so accept every treatment it allows - a strict xfail that a
+# permitted fix cannot turn green would stay red for a reason that is not the
+# defect.
+
+def _is_in_base_currency(payload) -> bool:
+    return isinstance(payload, dict) and payload.get('currency') == 'CAD'
+
+
+def _header_totals(header):
+    """The amounts the header prints after each of its labels."""
+    pieces = re.split(r'(Daily P&L|Unrealized|Positions)', header)
+    return {label: _money(text) for label, text in zip(pieces[1::2], pieces[2::2])}
+
+
+def _header_does_not_add_usd_to_aud(header) -> bool:
+    """The totals of the `portfolio` header: their currencies are named; or
+    each PnL total is the book's in CAD, or withheld, and the Positions total
+    is not the market values of both currencies added as they come. Never
+    what is printed today - USD plus AUD as one amount, with nothing said.
+
+    Whether Positions should be a net or a gross figure is not judged here."""
+    if _says_what_it_adds(header):
+        return True
+    amounts = _money(header)
+    if RAW_DAILY in amounts or RAW_UNREALIZED in amounts:
+        return False
+    totals = _header_totals(header)
+    if any(raw in totals.get('Positions', []) for raw in RAW_POSITIONS):
+        return False
+    return all(not shown or in_base in shown
+               for shown, in_base in ((totals.get('Daily P&L', []), BASE_DAILY),
+                                      (totals.get('Unrealized', []), BASE_UNREALIZED)))
+
+
+def _row_figures(row):
+    """Every number a row of `strategies pnl` shows, stored as a number or as text."""
+    for value in row.values():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            yield float(value)
+        elif isinstance(value, str):
+            yield from (float(number.replace(',', ''))
+                        for number in re.findall(r'-?\d[\d,]*(?:\.\d+)?', value))
+
+
+def _ledger_does_not_add_usd_to_aud(output) -> bool:
+    """The realized total of a strategy that traded both currencies: the
+    output names them; or the total is converted; or it is withheld (fill
+    events carry no currency and the ledger needs no service, so a rate is
+    usually missing). Never 100 USD + 100 AUD = 200.00 with nothing said,
+    under whatever name the row gives it."""
+    if _says_what_it_adds(output):
+        return True
+    return all(figure != pytest.approx(RAW_REALIZED)
+               for row in output['rows'] for figure in _row_figures(row))
+
+
 REPORTS = [
-    pytest.param(_status, 'names', id='status'),
-    pytest.param(_session, 'names', id='session'),
-    pytest.param(_snapshot, 'converts', id='portfolio-snapshot'),
-    pytest.param(_risk, 'converts', id='portfolio-risk'),
-    pytest.param(_portfolio_header, 'either', id='portfolio header', marks=BUG_58),
-    pytest.param(_ledger, 'either', id='strategies pnl', marks=BUG_58),
+    pytest.param(_status, _says_what_it_adds, id='status'),
+    pytest.param(_session, _says_what_it_adds, id='session'),
+    pytest.param(_snapshot, _is_in_base_currency, id='portfolio-snapshot'),
+    pytest.param(_risk, _is_in_base_currency, id='portfolio-risk'),
+    pytest.param(_portfolio_header, _header_does_not_add_usd_to_aud, id='portfolio header', marks=BUG_58),
+    pytest.param(_ledger, _ledger_does_not_add_usd_to_aud, id='strategies pnl', marks=BUG_58),
 ]
 
 
-@pytest.mark.parametrize('report, treatment', REPORTS)
+@pytest.mark.parametrize('report, is_honest_about_currencies', REPORTS)
 def test_no_report_adds_two_currencies_into_one_figure_without_saying_so(
-        monkeypatch, tmp_path, report, treatment):
+        monkeypatch, tmp_path, report, is_honest_about_currencies):
     payload = report(_mmr(TWO_CURRENCIES, tmp_path), monkeypatch, tmp_path)
-    names = _says_what_it_adds(payload)
-    converts = isinstance(payload, dict) and payload.get('currency') == 'CAD'
-    if treatment == 'names':
-        assert names, payload
-    elif treatment == 'converts':
-        assert converts, payload
-    else:
-        assert names or converts, payload
+    assert is_honest_about_currencies(payload), payload
+
+
+# The two judges above decide when the BUG-58 markers expire, so they are
+# tested themselves: every treatment the property allows is accepted, what is
+# printed today is refused, and so is a fix that is only half one.
+
+@pytest.mark.parametrize('header, allowed', [
+    # converted, and saying so (137 = 130 USD x 1.40 - 50 AUD x 0.90)
+    ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: 23,200.00   (all in CAD)', True),
+    ('  Daily P&L (CAD): +137.00   Unrealized (CAD): +2,350.00   Positions (CAD): 23,200.00', True),
+    # converted and silent about it: the figures are the book's in base currency
+    ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $   23,200.00', True),
+    # ... with Positions net of the short: net or gross is not this file's question
+    ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $   -2,000.00', True),
+    # the currencies named, a figure for each
+    ('  Daily P&L:  USD +130.00, AUD -50.00   Unrealized: USD +2,000.00, AUD -500.00', True),
+    # today's sums, labelled as what they are
+    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $ 0.00   (MIXED: AUD, USD)', True),
+    # withheld
+    ('  Daily P&L:             -   Unrealized:            -   Positions:            -', True),
+    ('  Daily P&L:             -   Unrealized:            -   Positions: $   23,200.00', True),
+    # one total converted, the other withheld (its rate was missing)
+    ('  Daily P&L:  +      137.00   Unrealized:            -   Positions: $   23,200.00', True),
+    # what is printed today
+    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $        0.00', False),
+    # half a fix: one PnL total converted, the other still USD + AUD
+    ('  Daily P&L:  +      137.00   Unrealized: +    1,500.00   Positions: $   23,200.00', False),
+    ('  Daily P&L:  +       80.00   Unrealized: +    2,350.00   Positions: $   23,200.00', False),
+    # ... or both converted, or both withheld, and Positions still the two
+    # currencies added as they come, signed or gross
+    ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $        0.00', False),
+    ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $   18,000.00', False),
+    ('  Daily P&L:             -   Unrealized:            -   Positions: $        0.00', False),
+    # one currency named for a figure that adds two
+    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $        0.00   (USD)', False),
+    # another number, unlabelled, that is not the book in base currency
+    ('  Daily P&L:  +      160.00   Unrealized: +    3,000.00   Positions: $   23,200.00', False),
+])
+def test_what_the_header_of_a_two_currency_book_may_and_may_not_print(header, allowed):
+    assert _header_does_not_add_usd_to_aud(header) is allowed
+
+
+@pytest.mark.parametrize('rows, allowed', [
+    ([{'strategy': 'pairs', 'realized_total': None}], True),                              # withheld
+    ([{'strategy': 'pairs'}], True),                                                      # no total at all
+    ([{'strategy': 'pairs', 'realized_total': 230.0}], True),                             # 140 + 90 CAD
+    ([{'strategy': 'pairs', 'realized_total': 230.0, 'currency': 'CAD'}], True),
+    ([{'strategy': 'pairs', 'realized_total': 200.0, 'currency': 'MIXED'}], True),        # labelled
+    ([{'strategy': 'pairs', 'realized_total': 200.0, 'currencies': ['AUD', 'USD']}], True),
+    ([{'strategy': 'pairs', 'currency': 'USD', 'realized_total': 100.0},                  # a row per currency
+      {'strategy': 'pairs', 'currency': 'AUD', 'realized_total': 100.0}], True),
+    ([{'strategy': 'pairs', 'realized_total': 200.0}], False),                            # today
+    ([{'strategy': 'pairs', 'realized_total': 200.0, 'currency': 'USD'}], False),         # one named for two
+    ([{'strategy': 'other', 'realized_total': None},
+      {'strategy': 'pairs', 'realized_total': 200.0}], False),
+    ([{'strategy': 'pairs', 'realized': 200.0}], False),                                  # renamed only
+    ([{'strategy': 'pairs', 'realized_total': '$200.00'}], False),                        # formatted only
+    ([{'strategy': 'pairs', 'realized_total': 200, 'trades': 2, 'win_rate': '100%'}], False),
+])
+def test_what_strategies_pnl_may_and_may_not_report_for_two_currencies(rows, allowed):
+    assert _ledger_does_not_add_usd_to_aud({'rows': rows, 'pnl_basis': 'gross'}) is allowed
 
 
 # ---------------------------------------------------------------------------
@@ -292,20 +413,27 @@ def test_the_risk_report_refuses_a_book_it_cannot_convert(tmp_path, fx):
 @BUG_58
 def test_the_portfolio_header_does_not_print_usd_plus_aud_as_one_amount(monkeypatch, tmp_path):
     header = _header(_portfolio_command(monkeypatch, _mmr(TWO_CURRENCIES, tmp_path))[0])
-    amounts = _money(header)
-    in_base = BASE_DAILY in amounts and BASE_UNREALIZED in amounts
-    assert _says_what_it_adds(header) or in_base, header
-    if not _says_what_it_adds(header):
-        assert RAW_DAILY not in amounts and RAW_UNREALIZED not in amounts, header
+    assert _header_does_not_add_usd_to_aud(header), header
 
 
 @BUG_58
 def test_strategies_pnl_does_not_report_usd_plus_aud_as_one_realized_total(monkeypatch, tmp_path):
+    """With the service up and both instruments marked (the table above runs it
+    with no live position to mark against)."""
     marks = [SimpleNamespace(contract=USD_LONG.contract, marketPrice=50.0),
              SimpleNamespace(contract=AUD_LONG.contract, marketPrice=40.0)]
     output = _strategies_pnl(monkeypatch, tmp_path, marks)
+    assert _ledger_does_not_add_usd_to_aud(output), output['rows']
+
+
+def test_what_strategies_pnl_reports_for_the_two_currency_ledger_today(monkeypatch, tmp_path):
+    """Pinned so BUG-58's fix is a visible change, and so the marker above
+    cannot stay red for another reason: one row, 100 USD + 100 AUD = 200.00,
+    and no currency anywhere in the output."""
+    output = _strategies_pnl(monkeypatch, tmp_path, marks=[])
     row, = output['rows']
-    assert row['realized_total'] != pytest.approx(200.0) or _says_what_it_adds(output), row
+    assert (row['strategy'], row['realized_total'], row['trades']) == ('pairs', RAW_REALIZED, 2)
+    assert not _says_what_it_adds(output)
 
 
 @pytest.mark.xfail(strict=True, reason='BUG-58: the `portfolio` Return % is (price - cost) / cost '
