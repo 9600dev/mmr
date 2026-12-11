@@ -40,6 +40,14 @@ WDS = stock(563256563, 'WDS', exchange='ASX', currency='AUD')
 CATALOGUE = {contract.conId: contract for contract in (AAPL, BHP, NVDA, WDS)}
 # The same ticker listed in New York: another instrument, another conId.
 WDS_NEW_YORK = stock(571234567, 'WDS', exchange='NYSE', currency='USD')
+# Two instruments, made up to be the hard case, that differ in NOTHING but the
+# conId: TWN twice, both routed SMART, both in EUR.
+TWIN_A = stock(12_442_771, 'TWN', exchange='SMART', currency='EUR')
+TWIN_B = stock(29_612_193, 'TWN', exchange='SMART', currency='EUR')
+# Each of them is an instrument the resolver knows by its own conId. (Until
+# these were here no roster below held two instruments that share a ticker:
+# the New York listing was only ever a second ROW for Sydney's conId.)
+CATALOGUE.update({contract.conId: contract for contract in (WDS_NEW_YORK, TWIN_A, TWIN_B)})
 
 
 class _TraderProcess:
@@ -171,6 +179,36 @@ def test_one_reconcile_after_a_trader_restart_asks_the_new_process_for_every_ins
     # what is OURS survives: which strategies want which instrument
     assert {conid: [s.name for s in subscribers] for conid, subscribers in runtime.strategies.items()} == {
         AAPL.conId: ['orb'], BHP.conId: ['orb', 'vwap'], NVDA.conId: ['vwap']}
+
+
+def test_both_listings_of_one_ticker_are_asked_for_and_asked_for_again_after_a_trader_restart(stack):
+    """Two listings of one ticker are two instruments on this side of the RPC
+    socket as well. One strategy trades Woodside in Sydney, another trades it
+    in New York; one trades one TWN while a holding of the other TWN - which
+    differs from it in nothing but the conId - is waiting for its time exit.
+    Each has its own feed after one reconcile, each is asked for once,
+    and each is asked for again from a restarted trader. "This ticker is
+    already published" would leave one of every pair dark, and for the
+    holding that is its exit."""
+    runtime = stack.runtime
+    runtime.strategy_implementations = [_strategy('sydney', WDS, TWIN_A), _strategy('new_york', WDS_NEW_YORK, AAPL)]
+    runtime._managed_contexts = {('retired_strategy', TWIN_B.conId): SimpleNamespace(name='retired_strategy')}
+    asked_in_order = [WDS.conId, TWIN_A.conId, WDS_NEW_YORK.conId, AAPL.conId, TWIN_B.conId]
+    first = stack.start_trader('boot-A')
+
+    runtime._reconcile_sync()
+    assert first.streams() == {con_id: 1 for con_id in asked_in_order}, 'a listing was taken for one already published'
+    runtime._reconcile_sync()                           # steady state: nothing is asked for twice
+    assert first.stream_requests() == asked_in_order and stack.port.publish_calls == asked_in_order
+
+    second = stack.start_trader('boot-B')
+    runtime._reconcile_sync()                           # ONE cycle
+
+    assert second.streams() == {con_id: 1 for con_id in asked_in_order}
+    assert second.stream_requests() == asked_in_order
+    # which strategy wants which instrument is kept by instrument, not by ticker
+    assert {conid: [s.name for s in subscribers] for conid, subscribers in runtime.strategies.items()} == {
+        WDS.conId: ['sydney'], TWIN_A.conId: ['sydney'], WDS_NEW_YORK.conId: ['new_york'], AAPL.conId: ['new_york']}
 
 
 def test_two_restarts_in_a_row_are_each_noticed(stack):

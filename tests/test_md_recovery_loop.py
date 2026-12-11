@@ -20,6 +20,8 @@ that was only ever snapshotted.
 import logging
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reconnect_harness import LinkWorld, Wire, stock
 
@@ -378,3 +380,145 @@ def test_a_tick_that_arrives_between_the_10197s_of_one_burst_is_not_recovery(wir
     assert client._md_retry_action() == 'resubscribe', 'a tick from before the last 10197 was taken for recovery'
     assert len(session.asked('cancelMktData')) == 2
     assert session.streams() == {AAPL.conId: 1, BHP.conId: 1}
+
+
+# ------------------------------------------------------------------ two listings of one ticker
+#
+# Every stream above has a ticker of its own. What a pass asks for again is
+# read from a record of the streams that were requested; if that record - or
+# the pass over it - knows an instrument by its TICKER, then of two listings
+# that share one only the listing asked for last is asked for again. The other
+# stays dark for as long as the outage lasts, and is counted among the
+# "re-requested" subscriptions in the log line all the while.
+#
+# Woodside is WDS in Sydney (AUD) and WDS in New York (USD). The second pair
+# is made up to be the hard case: TWN / SMART / EUR twice, differing in
+# nothing but the conId - which is the only thing that tells two instruments
+# apart.
+
+WDS = stock(563256563, 'WDS', exchange='ASX', currency='AUD')
+WDS_NEW_YORK = stock(571234567, 'WDS', exchange='NYSE', currency='USD')
+TWIN_A = stock(12_442_771, 'TWN', exchange='SMART', currency='EUR')
+TWIN_B = stock(29_612_193, 'TWN', exchange='SMART', currency='EUR')
+DOORS = ["the publisher's door", 'the cached door']
+
+
+def _ask(client, contract, door, delayed=False) -> None:
+    if door == "the publisher's door":
+        client.subscribe_contract_direct(contract, delayed=delayed)     # Trader.publish_contract's path
+    else:
+        client.subscribe_contract(contract, delayed=delayed)
+
+
+@pytest.mark.parametrize('door', DOORS)
+def test_a_dark_pass_asks_again_for_both_listings_of_one_ticker(wire, door):
+    client = wire.wrapper()
+    wire.run(client.connect_async())
+    streams = [WDS, AAPL, WDS_NEW_YORK, TWIN_A, TWIN_B]
+    for contract in streams:
+        _ask(client, contract, door)
+    wire.settle()
+    session = wire.gateway.session
+    first = [detail['reqId'] for detail in session.asked('mktData')]
+    assert _stream_requests(session) == [contract.conId for contract in streams]
+    _lose_the_feed(wire, session)
+
+    wire.advance(61)
+
+    # each of the five dark requests is cancelled, and each instrument asked for again
+    assert session.asked('cancelMktData') == first, 'a dark stream was left as it was: not cancelled, not asked for again'
+    assert _stream_requests(session) == [contract.conId for contract in streams] * 2
+    assert session.streams() == {contract.conId: 1 for contract in streams}
+    # ... and so on each minute, both listings of each ticker
+    wire.advance(120)
+    assert _stream_requests(session) == [contract.conId for contract in streams] * 4
+    assert session.streams() == {contract.conId: 1 for contract in streams}
+    assert client._md_retry_action() == 'resubscribe'
+
+
+def test_through_the_trader_both_listings_of_a_ticker_come_back_from_a_reconnect_and_from_a_dark_pass(
+        tmp_path, monkeypatch, caplog):
+    """The whole path a strategy's feed takes, with two listings of one ticker
+    on it: asked for through the trader, asked for again by the reconnect,
+    lost, asked for again by the recovery pass on the new connection - and
+    the tick that ends the outage is published once, as the listing it is
+    for. (With the publications remembered by ticker AND the streams recorded
+    by ticker, the Sydney listing was dark after the reconnect, the pass asked
+    for three of five, and every flag was green.)
+
+    The account HOLDS both listings of Woodside as well, long in Sydney and
+    short in New York: each holding has its own PnL feed on the new
+    connection, as each has its own ticks."""
+    world = LinkWorld(tmp_path, monkeypatch)
+    try:
+        world.hold(WDS, 1200.0, 24.1)
+        world.hold(WDS_NEW_YORK, -75.0, 16.9)
+        world.start()
+        published = [NVDA, WDS, WDS_NEW_YORK, TWIN_A, TWIN_B]
+        for contract in published:
+            world.publish(contract, delayed=contract is TWIN_A)
+        every = {contract.conId: 1 for contract in published}
+        world.drop()
+        world.reconnected()
+        fresh = world.gateway.session
+        assert fresh.streams() == every, 'a listing was not asked for again by the reconnect'
+        assert sorted(fresh.asked('pnlSingle')) == [WDS.conId, WDS_NEW_YORK.conId]
+        assert sorted((p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == [
+            (WDS.conId, 1200.0), (WDS_NEW_YORK.conId, -75.0)]
+
+        _lose_the_feed(world, fresh)
+        world.advance(61)
+        assert len(fresh.asked('cancelMktData')) == 5, 'a dark listing was not asked for again by the recovery pass'
+        assert _stream_requests(fresh) == [contract.conId for contract in published] * 2
+        assert fresh.streams() == every
+
+        world.publisher.clear()
+        assert world.gateway.tick(WDS.conId, bid=24.61, ask=24.63, last=24.62) == 1
+        world.settle()
+        assert [(t.contract.conId, t.bid, t.ask, t.last) for t in world.publisher.tickers()] == [
+            (WDS.conId, 24.61, 24.63, 24.62)]
+        with caplog.at_level(logging.WARNING):
+            world.advance(60)
+        assert [r.getMessage() for r in caplog.records if 'RECOVERED' in r.getMessage()] == [
+            'market data RECOVERED after competing-session loss (10197) — 5 subscriptions live again']
+        assert len(fresh.asked('cancelMktData')) == 5
+    finally:
+        world.close()
+
+
+ALPHABET = [AAPL, BHP, NVDA, WDS, WDS_NEW_YORK, TWIN_A, TWIN_B]
+
+
+@settings(max_examples=40, deadline=None)
+@given(asks=st.lists(st.tuples(st.integers(min_value=0, max_value=len(ALPHABET) - 1), st.sampled_from(DOORS),
+                               st.booleans()), min_size=1, max_size=10),
+       minutes=st.integers(min_value=1, max_value=3))
+def test_for_any_streams_asked_for_each_dark_pass_asks_again_for_every_instrument_once(asks, minutes):
+    """The rule the examples are instances of. Whatever was asked for -
+    through either door, live or delayed, some of it more than once, some of
+    it another listing of a ticker already streaming - the INSTRUMENTS that
+    are streaming are the distinct conIds, in the order they were first asked
+    for; and each minute the feed stays dark every one of them is cancelled
+    and asked for again once. Never fewer (a listing left dark), never more
+    (a second line for an instrument)."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        wire = Wire(monkeypatch)
+        try:
+            client = wire.wrapper()
+            wire.run(client.connect_async())
+            for index, door, delayed in asks:
+                _ask(client, ALPHABET[index], door, delayed)
+            wire.settle()
+            session = wire.gateway.session
+            instruments = list(dict.fromkeys(ALPHABET[index].conId for index, _door, _delayed in asks))
+            assert _stream_requests(session) == instruments
+            _lose_the_feed(wire, session)
+
+            wire.advance(60 * minutes + 1)
+
+            assert _stream_requests(session) == instruments * (1 + minutes)
+            assert len(session.asked('cancelMktData')) == len(instruments) * minutes
+            assert session.streams() == {con_id: 1 for con_id in instruments}
+            assert wire.errors == []
+        finally:
+            wire.close()
