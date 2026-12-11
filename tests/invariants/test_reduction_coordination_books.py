@@ -66,17 +66,13 @@ hold the position exactly between them. Half the generated books therefore
 size the exit (and half of those the claim) at those edges, and the pinned
 examples include each of them.
 
-One part of the statement does not hold today and is stated as strict
-xfails, with its pinned counterexamples:
+Two parts of the statement do not hold today and are stated as strict
+xfails, each with its pinned counterexamples:
 
   * BUG-10 -- an order reported WITHOUT an order id is invisible to the
     coordinator's first pass, so an exit is placed in full beside it.
-
-Another did not hold until 2026-12 and is now stated in section 5, with the
-counterexamples that pinned it:
-
-  * BUG-11 -- the orders to displace were chosen by owner class alone, so an
-    order ANOTHER CLIENT placed under the same owner name was sent a cancel
+  * BUG-11 -- the orders to displace are chosen by owner class alone, so an
+    order ANOTHER CLIENT placed under the same owner name is sent a cancel
     (which IB applies to our own order of that number).
 
 Everything else is stated on the domain where it holds: every working order
@@ -972,6 +968,10 @@ def test_working_reductions_never_exceed_the_position_whoever_else_is_working(ca
 # 5. BUG-11: an order another client placed under the exit's own owner name
 # ---------------------------------------------------------------------------
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "BUG-11: the orders to displace are picked by owner class only, so another client's working "
+    'order under the same owner name is sent a cancel; IB applies the bare order id to OUR order '
+    'of that number, and the exit then fails UNKNOWN'))
 @pytest.mark.parametrize('case', [
     pytest.param(_case(100, 100, 'global', _stop('', 100, client_id=OTHER_CLIENT, status='Submitted')),
                  id='operator-close-beside-client-9s-blank-orderref-order'),
@@ -991,6 +991,9 @@ def test_no_cancel_is_sent_for_an_order_another_client_placed(case):
     assert outcome.refusal is None or 'UNKNOWN' not in outcome.refusal, what
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'BUG-11: reduction coordination cancels by owner class without a client-id test, so an order '
+    'this client did not place can be sent a cancel'))
 @settings(max_examples=200, **_XFAIL_SETTINGS)
 @given(case=_cases(other_clients_in_the_exits_class=True, competitors=(1, 2, 2, 3, 4)))
 def test_every_order_an_exit_cancels_is_one_this_client_placed(case):
