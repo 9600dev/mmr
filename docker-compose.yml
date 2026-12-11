@@ -58,6 +58,10 @@ services:
     # performs a real broker round-trip. Docker only REPORTS unhealthy;
     # run.sh supervises native-API recovery inside this gateway container;
     # a confirmed outage exits PID1 so restart: unless-stopped recovers it.
+    # A gateway LOGGED OUT of IBKR with this port still open reads (healthy)
+    # here (2026-12-10: for 1 h 45 min). The recovery for that state is the
+    # watchdog's second trigger, not this check: folding it in would turn the
+    # container unhealthy, and `docker.sh -u` recreates an unhealthy stack.
     healthcheck:
       test: ["CMD", "bash", "/home/ibgateway/scripts/mmr-healthcheck.sh"]
       interval: 60s
@@ -94,6 +98,12 @@ services:
       TRADING_MODE: ${TRADING_MODE:-paper}
       IB_SERVER_ADDRESS: ib-gateway
       IB_ACCOUNT: ${IB_ACCOUNT:-}
+      # Seconds trader_service requires "IB said 1100 and never restored it,
+      # every class of farm broken" to have held before it states the gateway
+      # logged out of IBKR (docs/MONITORING.md, "Gateway recovery"). Empty =
+      # the code default, 600. A value below 600 is a PAPER DRILL setting: a
+      # live trader_service refuses to start with it. 0 = it states nothing.
+      GATEWAY_LOST_AFTER_S: ${GATEWAY_LOST_AFTER_S:-}
       # ~/dev/news scraper service runs on the HOST (separate stack);
       # host.docker.internal lets the container reach the host loopback.
       # Override with NEWS_SERVICE_URL=http://... for a remote instance.

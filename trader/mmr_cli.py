@@ -19,7 +19,7 @@ from rich.table import Table
 from rich.text import Text
 from rich.markup import escape
 from trader.sdk import MMR
-from typing import Any, Dict, List, NamedTuple, Optional
+from typing import Any, Dict, List, NamedTuple, Optional, Tuple
 
 import argparse
 import asyncio
@@ -2763,6 +2763,9 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     f'Check VNC: [cyan]vnc://localhost:5901[/cyan]  |  '
                     f'Restart: [cyan]docker compose restart ib-gateway[/cyan]'
                 )
+            if not _json_mode and result.get('connected'):
+                for line in gateway_recovery_status_lines(result.get('gateway_recovery')):
+                    console.print(line)
             if not _json_mode and result.get('account_values_warning'):
                 console.print(
                     f'\n[bold yellow]Account values not available[/bold yellow]\n'
@@ -6737,6 +6740,91 @@ def _verify_roster_check(yaml_armed: list, runtime_status: dict,
     return ('PASS', f'all {len(yaml_armed)} armed strategies RUNNING')
 
 
+def gateway_recovery_status_lines(block: Any) -> List[str]:
+    """What `mmr status` adds about the gateway recovery (Rich markup): the
+    row's text when it is a WARN, and the watchdog's last restart when it is
+    under a day old - the line to read before approving an IBKR Mobile login
+    request nobody expected."""
+    lines: List[str] = []
+    verdict, text = gateway_recovery_row(block)
+    if verdict == 'WARN':
+        lines.append(f'\n[bold yellow]Gateway recovery:[/bold yellow] {escape(text)}')
+    last = block.get('last_restart') if isinstance(block, dict) else None
+    if (isinstance(last, dict) and isinstance(last.get('age_s'), (int, float)) and last['age_s'] < 86400
+            and isinstance(last.get('at'), (int, float))):
+        import datetime as _dt
+        when = _dt.datetime.fromtimestamp(last['at'], _dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        cause = {'upstream': 'the IBKR session was lost with the API port up',
+                 'api-port': 'the native API port was closed on three checks'}.get(last.get('cause'), last.get('cause'))
+        lines.append(f'[dim]last watchdog restart: {when} ({escape(str(cause))})[/dim]')
+    return lines
+
+
+_WATCHDOG_CANNOT_USE = {
+    'stale': 'the two clocks differ by more than 120 s, or trader_service has stopped writing it',
+    'foreign': 'the trading modes differ (trader_service and the gateway must both be paper or both live)',
+    'invalid': 'it cannot read the file as a statement (check the permissions of .mmr-recovery/upstream_state)',
+    'clock': "the gateway container's clock cannot be read",
+}
+
+
+def gateway_recovery_row(block: Any) -> Tuple[str, str]:
+    """``('PASS' | 'WARN', text)`` for the ``gateway_recovery`` block of the
+    trader_service status: will a gateway that is logged out of IBKR with its
+    API port up (2026-12-10: 1 h 45 min, every other flag healthy) be
+    restarted, and if not, why not. Pure; the first row that matches wins.
+
+    Never a FAIL: the stack trades without it. What it says is whether the
+    recovery for that one state is in place - the trader stating what it
+    hears, a watchdog in the gateway container reading it, and a policy that
+    lets it act (paper restarts; a live gateway only reports until
+    MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 arms it).
+    """
+    if not isinstance(block, dict):
+        return ('WARN', 'not assessed: gateway_lost_after_s is 0, or this trader_service predates the '
+                        'IBKR-session recovery')
+    statement = block.get('statement')
+    if statement != 'written':
+        return ('WARN', f'the statement for the gateway watchdog is not being written ({statement}): a gateway '
+                        'logged out of IBKR will not be restarted')
+    watchdog = block.get('watchdog')
+    age, interval = (watchdog.get('age_s'), watchdog.get('interval')) if isinstance(watchdog, dict) else (None, None)
+    numbers = all(isinstance(n, (int, float)) and not isinstance(n, bool) and n == n for n in (age, interval))
+    if not isinstance(watchdog, dict) or not numbers or age > 3 * interval + 60:
+        return ('WARN', 'no gateway watchdog is reading the statement: `docker restart` the ib-gateway container '
+                        'to load the new monitor (on live that is a full login)')
+    state = block.get('state')
+    if state in ('lost', 'partial'):
+        return ('WARN', f'IB reported the IBKR session lost ({state}, {block.get("held_s")}s): '
+                        f'{block.get("prospect")}')
+    verdict, policy, reason = watchdog.get('verdict'), watchdog.get('policy'), watchdog.get('reason')
+    if verdict in _WATCHDOG_CANNOT_USE:
+        return ('WARN', f'the gateway watchdog cannot use this statement (it reads it as {verdict}): '
+                        f'{_WATCHDOG_CANNOT_USE[verdict]}')
+    if interval != 300:
+        return ('WARN', f'DRILL: the gateway watchdog checks every {int(interval)}s '
+                        '(MMR_GATEWAY_RECOVERY_DRILL_INTERVAL is set)')
+    if block.get('hold'):
+        return ('WARN', 'an operator hold file is in place: the gateway is not restarted for a lost IBKR session '
+                        'until it is removed')
+    if policy == 'restart':
+        last = block.get('last_restart')
+        if (isinstance(last, dict) and last.get('cause') == 'upstream'
+                and isinstance(last.get('age_s'), (int, float)) and last['age_s'] < 86400):
+            return ('WARN', f'armed; the watchdog restarted the gateway {int(last["age_s"])}s ago for a lost IBKR '
+                            'session - read .mmr-recovery/restart_log')
+        return ('PASS', f'armed on this {watchdog.get("gateway")} gateway; watchdog checked {int(age)}s ago '
+                        f'({verdict})')
+    if reason in ('set-report', 'set-off'):
+        return ('PASS', f"{policy} by MMR_GATEWAY_UPSTREAM_RECOVERY (the operator's choice): the gateway is not "
+                        'restarted for a lost IBKR session')
+    if reason == 'live-not-armed':
+        return ('WARN', 'REPORT ONLY on this live gateway: it is not restarted for a lost IBKR session. '
+                        'MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 arms it; MMR_GATEWAY_UPSTREAM_RECOVERY=report states '
+                        'the choice')
+    return ('WARN', f"the gateway watchdog's IBKR-session recovery is {policy} ({reason})")
+
+
 def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                           expect_running: Optional[int] = None) -> list:
     """The stack trade-readiness checks shared by `mmr verify` (full table,
@@ -6797,11 +6885,15 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    + ', '.join(str(name) for name in service_status['ib_farms_down']))
         else:
             record('ib_upstream', 'PASS', 'gateway reports upstream connected')
+        # Would a gateway logged out of IBKR with its API port up be restarted?
+        # PASS or WARN, never FAIL (see gateway_recovery_row).
+        record('gateway_recovery', *gateway_recovery_row(service_status.get('gateway_recovery')))
         if not service_status.get('storage_connected', True):
             record('storage', 'FAIL', 'DuckDB storage not connected')
     else:
         record('ib_socket', 'SKIP', 'trader_service unreachable')
         record('ib_upstream', 'SKIP', 'trader_service unreachable')
+        record('gateway_recovery', 'SKIP', 'trader_service unreachable')
 
     # -- strategy_service (direct on 42005 — must work when trader is down) --
     runtime_status = None

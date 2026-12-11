@@ -3852,8 +3852,9 @@ class MMR:
         """What the trader_service says about its own link to IB, in one call.
 
         The service's status dict as it sends it (``ib_connected``,
-        ``ib_upstream_connected``, ``ib_upstream_error``, ``ib_answering``,
-        ``ib_silent_s``, ``ib_farms_down`` ...), or None when the service
+        ``ib_upstream_connected``, ``ib_upstream_error``, ``ib_upstream_down_s``,
+        ``ib_answering``, ``ib_silent_s``, ``ib_farms_down``,
+        ``gateway_recovery`` ...), or None when the service
         cannot be asked within ``timeout`` seconds. Unlike :meth:`status` it
         makes one request and adds nothing: it is what the REPL prompt reads.
         """
@@ -3876,6 +3877,18 @@ class MMR:
             account: str (account number) — only when connected
             ib_upstream_connected: bool
             ib_upstream_error: str (only when ib_upstream_connected is False)
+            ib_upstream_down_s: float - seconds since IB reported its IBKR
+                connection lost (1100) on the connected socket with no
+                "restored" since; absent when no 1100 stands
+            gateway_recovery: dict - the gateway's IBKR session as the
+                trader's connection shows it, and what the gateway-side
+                watchdog will do about a lost one: {state: ok | down |
+                partial | lost, held_s, need_s, why, statement: written | off
+                | unwritable: ..., hold: bool, unanswered_s, prospect: str,
+                watchdog?: {at, gateway, policy, reason, interval, checks,
+                verdict, age_s}, last_restart?: {at, cause, gateway, age_s}}.
+                Absent when the service does not assess it
+                (gateway_lost_after_s: 0, or an older trader_service)
             account_values: dict[str, dict] — for each of NetLiquidation,
                 TotalCashValue, AvailableFunds, BuyingPower:
                     {value: float, currency: str}
@@ -3922,6 +3935,13 @@ class MMR:
             # the gateway has probably lost IBKR, and nothing above shows it.
             if svc_status.get('ib_farms_down'):
                 result['ib_farms_down'] = list(svc_status['ib_farms_down'])
+            # The gateway logged out of IBKR with its API port up (2026-12-10):
+            # what the trader's connection shows, what it has stated for the
+            # gateway's watchdog, and what that watchdog will do.
+            if isinstance(svc_status.get('gateway_recovery'), dict):
+                result['gateway_recovery'] = dict(svc_status['gateway_recovery'])
+            if svc_status.get('ib_upstream_down_s') is not None:
+                result['ib_upstream_down_s'] = svc_status['ib_upstream_down_s']
         except Exception:
             pass
 

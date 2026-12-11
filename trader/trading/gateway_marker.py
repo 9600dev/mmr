@@ -1,0 +1,399 @@
+"""The trader's half of the gateway recovery that is not a pure decision.
+
+A gateway logged out of IBKR with its API port up (2026-12-10) can only be
+restarted from inside the gateway container, by its watchdog; only
+trader_service hears IB say the session is lost. The two meet in one directory
+both containers already share (``<tws_settings>/.mmr-recovery``): trader_service
+states what its connection shows in ``upstream_state``, one line, every pulse;
+the watchdog reads it. The decisions are in ``gateway_recovery.py`` (pure,
+contracted, mutation-tested). This module holds the two stateful pieces the
+Trader owns, kept out of ``trading_runtime.py`` so they can be tested without
+a Trader:
+
+``UpstreamWatch``  what ONE trader_service process knows about the gateway's
+                   IBKR session: per-connection evidence and the spell /
+                   sequence bookkeeping. No I/O and no clock of its own -
+                   every time is passed in.
+``MarkerWriter``   the only code that touches the shared directory: one atomic
+                   write at a time on a thread of its own, the newest statement
+                   wins, never raises, never on the event loop.
+
+Three rules that are easy to break and matter:
+
+* The trader NEVER creates the directory. It is the watchdog's (it holds the
+  cooldown stamp), and a directory created first under another uid would make
+  the watchdog's own ``mktemp`` fail - "restart state unavailable; not
+  intervening" - for BOTH of its triggers.
+* A test run never gets the default directory: it is the one the RUNNING
+  gateway's watchdog reads, and the suite calls ``_log_pulse()`` on bare
+  Traders. Under ``MMR_PYTEST`` there is no default.
+* Nothing here can permit a restart. A file in the shared directory can ask
+  (the statement) and can withhold (the operator's ``hold``); what a gateway
+  may do comes from the gateway container's environment alone.
+
+No ``deal`` decorators here (the precedent is ``ib_farms.py``).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import os
+import re
+import tempfile
+import threading
+import time
+from typing import Any, Callable, Dict, NamedTuple, Optional, Tuple
+
+from trader.trading import gateway_recovery as recovery
+
+Assessment, Evidence, Statement = recovery.Assessment, recovery.Evidence, recovery.Statement
+
+DEFAULT_DIRECTORY = '~/.local/share/mmr/tws_settings/.mmr-recovery'
+DIRECTORY_ENV = 'MMR_GATEWAY_RECOVERY_DIR'
+STATEMENT_FILE = 'upstream_state'           # written here, read by the gateway's watchdog
+WATCHDOG_FILE = 'watchdog_state'            # written by the watchdog; information only
+RESTART_LOG = 'restart_log'                 # appended by the watchdog; information only
+HOLD_FILE = 'hold'                          # created by the operator
+REPEAT_ALERT_S = 1800.0                     # an ERROR that still stands is said again this often
+WATCHDOG_SILENT_CHECKS = 3                  # this many check intervals without a new line: nobody is reading
+
+
+def lost_after_seconds(raw: Any, live: bool) -> int:
+    """``gateway_lost_after_s``: 0 = assess and publish nothing; otherwise whole
+    seconds, 60..86400 on paper and 600..86400 on live (anything shorter is a
+    paper drill setting).  Anything else refuses to start the service."""
+    low = recovery.NEED_MIN_LIVE_S if live else recovery.NEED_MIN_S
+    try:
+        if isinstance(raw, bool):
+            raise ValueError
+        value = float(raw)
+        if value != value or value in (float('inf'), float('-inf')) or value != int(value):
+            raise ValueError
+    except (TypeError, ValueError):
+        raise ValueError(
+            f'gateway_lost_after_s={raw!r} is not a whole number of seconds (0 switches the IBKR-session '
+            f'statement for the gateway watchdog off; otherwise {low}..{recovery.NEED_MAX_S})') from None
+    seconds = int(value)
+    if seconds != 0 and not low <= seconds <= recovery.NEED_MAX_S:
+        raise ValueError(
+            f'gateway_lost_after_s={raw!r} is outside {low}..{recovery.NEED_MAX_S} seconds for a '
+            f'{"live" if live else "paper"} trader_service (0 switches it off'
+            + ('; less than 600 is a paper drill setting)' if live else ')'))
+    return seconds
+
+
+def marker_directory(environ: Optional[Dict[str, str]] = None) -> Optional[str]:
+    """Where the statement goes, or None when this process must not publish.
+
+    The default is the directory the RUNNING gateway's watchdog reads, so a
+    test run never gets it: under pytest (``MMR_PYTEST``) there is no default,
+    only an explicit ``MMR_GATEWAY_RECOVERY_DIR``.
+    """
+    env = os.environ if environ is None else environ
+    override = (env.get(DIRECTORY_ENV) or '').strip()
+    if override:
+        return os.path.expanduser(override)
+    if env.get('MMR_PYTEST'):
+        return None
+    return os.path.expanduser(DEFAULT_DIRECTORY)
+
+
+class WatchdogState(NamedTuple):
+    """The one line of ``watchdog_state``: what the gateway's monitor last concluded."""
+    at: int                  # epoch s, by the GATEWAY's clock
+    gateway: str             # paper | live | both | unknown
+    policy: str              # restart | report | off
+    reason: str
+    interval: int            # s between its checks (300; less only in a paper drill)
+    checks: int
+    verdict: str
+
+
+_WATCHDOG = re.compile(r'mmr-watchdog-v1 at=([0-9]{1,10}) gateway=(paper|live|both|unknown) '
+                       r'policy=(restart|report|off) reason=([a-z-]{1,30}) interval=([0-9]{1,4}) '
+                       r'checks=([0-9]) verdict=([a-z-]{1,40})')
+_RESTART = re.compile(r'mmr-restart-v1 at=([0-9]{1,10}) cause=(upstream|api-port) action=(restart|would-restart) '
+                      r'gateway=(paper|live|both|unknown) policy=(restart|report|off) checks=([0-9]) :: (.{1,220})')
+
+
+def parse_watchdog_state(text: Any) -> Optional[WatchdogState]:
+    """``watchdog_state`` read strictly: exactly one line of the format, or None."""
+    if not isinstance(text, str):
+        return None
+    match = _WATCHDOG.fullmatch(text.rstrip('\n'))
+    if match is None:
+        return None
+    return WatchdogState(int(match.group(1)), match.group(2), match.group(3), match.group(4),
+                         int(match.group(5)), int(match.group(6)), match.group(7))
+
+
+class RestartRecord(NamedTuple):
+    at: int
+    cause: str               # upstream | api-port
+    action: str              # restart | would-restart
+    gateway: str
+    statement: str           # the trader's statement the request was made on, verbatim; '-' for api-port
+
+
+def last_restart_record(text: Any, action: str = 'restart') -> Optional[RestartRecord]:
+    """The newest line of ``restart_log`` with that action; None when there is none."""
+    if not isinstance(text, str):
+        return None
+    for line in reversed(text.splitlines()):
+        match = _RESTART.fullmatch(line)
+        if match is not None and match.group(3) == action:
+            return RestartRecord(int(match.group(1)), match.group(2), match.group(3), match.group(4), match.group(7))
+    return None
+
+
+class Observation(NamedTuple):
+    assessment: Assessment
+    statement: Statement
+    alert: str               # '' | 'lost' | 'unasserted' | 'over'  - what to say now
+
+
+class UpstreamWatch:
+    """What ONE trader_service process knows about the gateway's IBKR session."""
+
+    def __init__(self, boot: str, mode: str, need_s: int) -> None:
+        self.boot, self.mode, self.need_s = boot, mode, need_s
+        self._lost: Optional[Tuple[Any, float, float]] = None   # (IB object, monotonic, epoch) of the FIRST unanswered 1100
+        self._farm_ok: Optional[Tuple[Any, float]] = None       # (IB object, monotonic) of the last "farm is OK"
+        self._previous: Optional[Tuple[float, float]] = None    # (held_s, monotonic) of the last LOST observation
+        self._spell = 0                                         # +1 each time a LOST spell begins
+        self._seq = 0
+        self._said = ''                                         # the ERROR this 1100 has had: '' | lost | unasserted
+        self._said_at = 0.0
+
+    # -- events (called from Trader._on_ib_error / _on_farm_ok; attribute writes only) --
+
+    def lost(self, connection: Any, monotonic: float, epoch: float) -> None:
+        """1100. Only the first of a spell sets the clock (up to six arrive)."""
+        if self._lost is None or self._lost[0] is not connection:
+            self._lost = (connection, monotonic, epoch)
+            self._said = ''
+
+    def restored(self) -> None:
+        """1101 / 1102."""
+        self._lost = None
+
+    def farm_ok(self, connection: Any, monotonic: float) -> None:
+        self._farm_ok = (connection, monotonic)
+
+    def lost_since(self, connection: Any) -> Optional[Tuple[float, float]]:
+        """(monotonic, epoch) of the first unanswered 1100 delivered by ``connection``."""
+        lost = self._lost
+        return (lost[1], lost[2]) if lost is not None and lost[0] is connection else None
+
+    # -- the pulse (and the moments something is withdrawn) --
+
+    def evidence(self, connection: Any, socket_connected: bool, link_answering: Optional[bool],
+                 farms_s: Optional[float], tick_s: Optional[float], monotonic: float) -> Evidence:
+        """Only what THIS connection was told counts; while the socket is down
+        nothing does (the 1100 and the farm list are the previous connection's)."""
+        lost = self._lost
+        ok = self._farm_ok
+        return Evidence(
+            socket_connected=socket_connected is True,
+            link_answering=link_answering,
+            lost_s=(monotonic - lost[1]) if lost is not None and lost[0] is connection else None,
+            farms_s=farms_s,
+            farm_ok_s=(monotonic - ok[1]) if ok is not None and ok[0] is connection else None,
+            tick_s=tick_s,
+        )
+
+    def observe(self, evidence: Evidence, monotonic: float, epoch: float) -> Observation:
+        """Assess, number the statement, and say whether a line is due in the log."""
+        assessment = recovery.assess(evidence)
+        if assessment.state == recovery.LOST:
+            previous = self._previous
+            if previous is None or not recovery.continues(previous[0], monotonic - previous[1],
+                                                          assessment.held_s):
+                self._spell = self._spell % recovery.MAX_SPELL + 1       # another spell
+            self._previous = (assessment.held_s, monotonic)
+        else:
+            self._previous = None
+        self._seq = self._seq % recovery.MAX_SEQ + 1
+        now = int(min(max(epoch, float(recovery.MAX_HELD)), float(recovery.MAX_EPOCH)))
+        statement = recovery.statement_of(assessment, self.mode, self.boot, self._spell, self._seq, now, self.need_s)
+        return Observation(assessment, statement, self._alert(evidence, assessment, monotonic))
+
+    def _alert(self, evidence: Evidence, assessment: Assessment, monotonic: float) -> str:
+        unanswered = evidence.lost_s if evidence.socket_connected else None
+        mature = assessment.state == recovery.LOST and assessment.held_s >= self.need_s
+        wanted = 'lost' if mature else ('unasserted' if unanswered is not None and unanswered >= self.need_s else '')
+        if wanted:
+            # Once when it starts, again when it changes kind, and every half hour while it stands.
+            if self._said != wanted or monotonic - self._said_at >= REPEAT_ALERT_S:
+                self._said, self._said_at = wanted, monotonic
+                return wanted
+            return ''
+        if self._said and unanswered is None:
+            self._said = ''
+            return 'over'
+        return ''
+
+
+def _describe(ex: BaseException, directory: str) -> str:
+    """One stable text per kind of failure. The WARNING is said when the
+    problem CHANGES, and the system's own message names a different temporary
+    file at every attempt: read as it stands, a directory this process cannot
+    write would be one WARNING per pulse for ever."""
+    reason = getattr(ex, 'strerror', None)
+    if reason:
+        return f'{type(ex).__name__}: {reason}: {directory}'
+    return f'{type(ex).__name__}: {ex}'
+
+
+class MarkerWriter:
+    """Writes the statement file.  One write at a time, on its own short-lived
+    thread; while one is out the newest statement waits and older ones are
+    dropped, so a "lost" can never land on top of the "ok" that followed it.
+    Never blocks the caller (unless there is no running loop: start-up,
+    shutdown, a synchronous test - then it writes where it stands) and never
+    raises."""
+
+    def __init__(self, directory: Optional[str], log: Any = None) -> None:
+        self.directory = directory
+        self.log = log or logging.getLogger('gateway_marker')
+        self._pending: Optional[str] = None
+        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.Lock()
+        self._problem: Optional[str] = None
+        self.seen: Dict[str, Any] = {}           # what the last write found beside the statement
+        self.on_seen: Optional[Callable[[Dict[str, Any]], None]] = None
+
+    # -- blocking half (the writer thread, start-up, shutdown) --
+
+    def write(self, text: str) -> Dict[str, Any]:
+        """Replace the statement atomically, then read what the watchdog left.
+        Returns ``{'error', 'watchdog', 'restart_log', 'hold', 'read_at'}``."""
+        result: Dict[str, Any] = {'error': None, 'watchdog': None, 'restart_log': None, 'hold': False,
+                                  'read_at': time.time()}
+        directory = self.directory
+        if not directory:
+            result['error'] = 'off'
+            return result
+        temporary = None
+        try:
+            if not os.path.isdir(directory):
+                # The directory is the watchdog's: creating it here under another uid
+                # would lock the watchdog out of its own cooldown stamp.
+                raise FileNotFoundError(f'{directory} does not exist (the gateway watchdog creates it)')
+            handle, temporary = tempfile.mkstemp(prefix=f'.{STATEMENT_FILE}.', dir=directory)
+            try:
+                os.write(handle, text.encode('ascii'))
+                os.fsync(handle)
+                os.fchmod(handle, 0o644)         # the gateway's user must be able to read it
+            finally:
+                os.close(handle)
+            os.replace(temporary, os.path.join(directory, STATEMENT_FILE))
+            temporary = None
+        except (OSError, ValueError) as ex:
+            result['error'] = _describe(ex, directory)
+            if temporary is not None:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+            return result
+        try:
+            path = os.path.join(directory, WATCHDOG_FILE)
+            if os.path.isfile(path):             # only ever a regular file
+                with open(path, 'r', encoding='ascii', errors='replace') as state:
+                    result['watchdog'] = state.read(512)
+        except OSError:
+            pass
+        try:
+            # Only the tail: the log grows by a line per restart request.
+            path = os.path.join(directory, RESTART_LOG)
+            if os.path.isfile(path):
+                with open(path, 'rb') as tail:
+                    tail.seek(0, os.SEEK_END)
+                    tail.seek(max(0, tail.tell() - 4096))
+                    result['restart_log'] = tail.read().decode('ascii', errors='replace')
+        except OSError:
+            pass
+        result['hold'] = os.path.lexists(os.path.join(directory, HOLD_FILE))
+        return result
+
+    # -- non-blocking half (the event loop) --
+
+    def submit(self, text: str) -> None:
+        try:
+            try:
+                loop: Optional[asyncio.AbstractEventLoop] = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            thread: Optional[threading.Thread] = None
+            with self._lock:
+                if self._thread is not None:
+                    self._pending = text         # the thread writes it next; an older waiting one is dropped
+                    return
+                if loop is not None:
+                    self._pending = text
+                    thread = self._thread = threading.Thread(target=self._run, args=(loop,), name='gateway-marker',
+                                                             daemon=True)
+            if thread is None:                   # start-up, shutdown, a synchronous test
+                self._finish(self.write(text))
+                return
+            try:
+                thread.start()
+            except BaseException:
+                # A thread that never ran never clears the busy state: left as
+                # it is, every later statement would wait for it for good.
+                with self._lock:
+                    self._thread, self._pending = None, None
+                raise
+        except Exception as ex:                  # the pulse must never die of this
+            self.log.warning('gateway recovery statement not written: %s', ex)
+
+    def _run(self, loop: asyncio.AbstractEventLoop) -> None:
+        while True:
+            with self._lock:
+                text, self._pending = self._pending, None
+                if text is None:
+                    # The thread clears its own busy state. (A writer that left
+                    # this to a loop callback stopped for good when a loop
+                    # closed with a write outstanding.)
+                    self._thread = None
+                    return
+            try:
+                result = self.write(text)
+            except Exception as ex:
+                result = {'error': f'{type(ex).__name__}: {ex}', 'watchdog': None, 'restart_log': None,
+                          'hold': False, 'read_at': time.time()}
+            try:
+                loop.call_soon_threadsafe(self._finish, result)      # Trader state is touched on the loop
+            except RuntimeError:                 # the loop is gone (shutdown): finish here
+                self._finish(result)
+
+    def drain(self, timeout: float = 2.0) -> bool:
+        """Wait (in a worker thread - never on the loop) until nothing is out or
+        waiting.  For shutdown, so the last statement is the one on disk."""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            with self._lock:
+                if self._thread is None and self._pending is None:
+                    return True
+            time.sleep(0.01)
+        return False
+
+    def _finish(self, result: Dict[str, Any]) -> None:
+        try:
+            problem = result.get('error')
+            if problem != self._problem:
+                if problem and problem != 'off':
+                    self.log.warning(
+                        'cannot write the gateway recovery statement (%s): the gateway watchdog will NOT restart '
+                        'the gateway for a lost IBKR upstream session until this is fixed', problem)
+                elif self._problem and self._problem != 'off':
+                    self.log.info('the gateway recovery statement is being written again')
+                self._problem = problem
+            self.seen = result
+            callback = self.on_seen
+            if callback is not None:
+                callback(result)
+        except Exception as ex:
+            self.log.warning('gateway recovery: reading the watchdog state failed: %s', ex)

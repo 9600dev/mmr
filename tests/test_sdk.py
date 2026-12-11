@@ -1425,6 +1425,57 @@ class TestStatusNamesBrokenFarms:
         assert 'ib_farms_down' not in self._status(service_status)
 
 
+class TestStatusCarriesTheGatewayRecovery:
+    """status() copies NAMED keys of the service's answer: a field the service
+    adds is invisible to the SDK, the CLI and `--json` until it is copied here.
+    2026-12-11: the gateway's IBKR session as the trader's connection shows it
+    (logged out with the API port up, 2026-12-10) and for how long IB's 1100
+    has gone unanswered."""
+
+    BLOCK = {'state': 'lost', 'held_s': 630, 'need_s': 600, 'why': '1100', 'statement': 'written', 'hold': False,
+             'unanswered_s': 630.4, 'prospect': 'the watchdog restarts the gateway container once ...',
+             'watchdog': {'at': 1796924700, 'gateway': 'paper', 'policy': 'restart', 'reason': 'armed',
+                          'interval': 300, 'checks': 2, 'verdict': 'counting', 'age_s': 12}}
+
+    def _status(self, service_status):
+        mock_client = _make_mock_rpc()
+        mock_client.rpc.return_value.get_ib_account.return_value = 'DU123456'
+        mock_client.rpc.return_value.get_status.return_value = service_status
+        mock_client.rpc.return_value.get_account_values.return_value = {}
+        mmr = _make_mmr_with_mock(mock_client)
+        _stub_proposal_store(mmr)
+        return mmr.status()
+
+    def test_the_block_and_the_duration_are_passed_through(self):
+        service = {'ib_upstream_connected': False, 'ib_upstream_error': 'lost', 'ib_answering': True,
+                   'gateway_recovery': self.BLOCK, 'ib_upstream_down_s': 630.4}
+        result = self._status(service)
+        assert result['gateway_recovery'] == self.BLOCK
+        assert result['gateway_recovery'] is not self.BLOCK                # a copy: the caller may change it
+        assert result['ib_upstream_down_s'] == 630.4
+        assert result['ib_upstream_connected'] is False
+
+    @pytest.mark.parametrize('service_status', [
+        {'ib_upstream_connected': True},                                    # an older service, or the half switched off
+        {'ib_upstream_connected': True, 'gateway_recovery': None, 'ib_upstream_down_s': None},
+        {'ib_upstream_connected': True, 'gateway_recovery': 'lost'},        # not a block
+    ])
+    def test_what_the_service_does_not_send_is_absent(self, service_status):
+        result = self._status(service_status)
+        assert 'gateway_recovery' not in result and 'ib_upstream_down_s' not in result
+
+    def test_a_duration_of_zero_is_a_duration(self):
+        assert self._status({'ib_upstream_connected': False, 'ib_upstream_down_s': 0.0})['ib_upstream_down_s'] == 0.0
+
+    def test_link_status_hands_the_service_dict_through_unchanged(self):
+        """What the REPL prompt reads: one request, nothing added or dropped."""
+        mock_client = _make_mock_rpc()
+        service = {'ib_connected': True, 'ib_upstream_connected': False, 'ib_upstream_down_s': 725.0,
+                   'gateway_recovery': self.BLOCK}
+        mock_client.rpc.return_value.get_status.return_value = service
+        assert _make_mmr_with_mock(mock_client).link_status() == service
+
+
 class TestSnapshotsBySymbol:
     """One batch for a list of symbols, keyed by the symbol as asked; one bad
     name never costs the others their quote."""

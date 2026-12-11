@@ -31,7 +31,7 @@ from trader.trading.gate_valuation import (
     aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation,
     tier_live_price, tier_valuation,
 )
-from trader.trading import ib_farms
+from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading.ib_farms import FarmStatus
 from trader.trading.order_reference import split_order_reference
 from trader.trading.order_split import SplitPlan, split_order
@@ -176,7 +176,8 @@ class Trader():
                  require_proposal_approval: bool = False,
                  approver_required_above_usd: float = 0.0,
                  approver_key: str = '',
-                 proposal_ttl_hours: float = 24.0):
+                 proposal_ttl_hours: float = 24.0,
+                 gateway_lost_after_s: float = 600.0):
         self.ib_server_address = ib_server_address
         self.ib_server_port = ib_server_port
         self.trading_runtime_ib_client_id = trading_runtime_ib_client_id
@@ -333,6 +334,18 @@ class Trader():
         # Read once, here, so a malformed value refuses to start the service
         # instead of surfacing in a pulse hours later.
         self._link_reconnect_after: int = self.link_reconnect_probes()
+        # Gateway recovery (trader/trading/gateway_recovery.py): the gateway
+        # logged out of IBKR with its API port up (2026-12-10). Read once,
+        # here, so a malformed value refuses to start the service; 0 = nothing
+        # is assessed or written.
+        _need = gateway_marker.lost_after_seconds(gateway_lost_after_s, live=not paper_trading)
+        self._gateway_watch: Optional[gateway_marker.UpstreamWatch] = (
+            gateway_marker.UpstreamWatch(_BOOT_ID, 'paper' if paper_trading else 'live', _need) if _need else None)
+        self._gateway_marker: Optional[gateway_marker.MarkerWriter] = None
+        self._gateway_observation: Optional[gateway_marker.Observation] = None
+        self._gateway_seen: Dict[str, Any] = {}
+        self._gateway_restart_seen: Optional[gateway_marker.RestartRecord] = None
+        self._gateway_restart_read: bool = False
 
         self.disposables: List[DisposableBase] = []
 
@@ -397,6 +410,12 @@ class Trader():
             self.market_data_subscriptions = {}
             self.client.ib.connectedEvent += self.connected_event
             self.client.ib.disconnectedEvent += self.disconnected_event
+            if self._gateway_watch is not None and self._gateway_marker is None:    # connect() is retried by backoff
+                self._gateway_marker = gateway_marker.MarkerWriter(gateway_marker.marker_directory(), logging)
+                self._gateway_marker.on_seen = self._gateway_files_seen
+                # Replaces a previous process's last word ('down': no socket
+                # yet). No loop is running here, so it is written where it stands.
+                self._publish_gateway_state()
             self.client.connect()
 
             # Track IB upstream connectivity via error codes
@@ -519,6 +538,10 @@ class Trader():
         self.client.ib.connectedEvent -= self.connected_event
         self.client.ib.disconnectedEvent -= self.disconnected_event
         self.client.ib.disconnect()
+        _writer = getattr(self, '_gateway_marker', None)
+        if _writer is not None:
+            self._publish_gateway_state()        # 'down': the socket is closed
+            await asyncio.to_thread(_writer.drain, 2.0)
 
         for contract, sink in self.contract_subscriptions.items():
             sink.dispose()
@@ -783,6 +806,12 @@ class Trader():
     def _on_farm_ok(self, code: int, message: str) -> None:
         """A farm's broken spell is over (2104 / 2106 / 2107 / 2158)."""
         self._farm_epoch().note(int(code), str(message or ''), time.monotonic())
+        watch = getattr(self, '_gateway_watch', None)
+        if watch is not None and int(code) in (2104, 2106, 2158):     # OK - "inactive" is not a sign of life
+            watch.farm_ok(getattr(getattr(self, 'client', None), 'ib', None), time.monotonic())
+            seen = getattr(self, '_gateway_observation', None)
+            if seen is not None and seen.statement.state == gateway_recovery.LOST:
+                self._publish_gateway_state()     # the count starts again: say so now, not at the next pulse
 
     def _on_ib_error(self, error: IBAIORxError):
         """Track IB upstream connectivity from error codes.
@@ -810,8 +839,12 @@ class Trader():
         msg = error.errorString
         # First: what an older connection was told is not this one's.
         farms = self._farm_epoch()
+        watch = getattr(self, '_gateway_watch', None)
 
         if code == 1100:
+            if watch is not None:
+                # Only the first 1100 of a spell sets the clock (up to six arrive).
+                watch.lost(getattr(getattr(self, 'client', None), 'ib', None), time.monotonic(), time.time())
             # Real disconnect — account inputs are invalid until a new receipt
             # after 1101 (data lost) or 1102 (data maintained) restores service.
             self._ib_upstream_connected = False
@@ -820,6 +853,8 @@ class Trader():
             self._invalidate_account_pnl()
             logging.warning('IB upstream connection lost (code 1100): %s', msg)
         elif code in (1101, 1102):
+            if watch is not None:
+                watch.restored()            # first: nothing below may leave it asserting
             self._invalidate_account_pnl()
             self._ib_upstream_ib = getattr(getattr(self, 'client', None), 'ib', None)
             self._ib_upstream_connected = True
@@ -840,6 +875,7 @@ class Trader():
                     'IB restored upstream connectivity with DATA LOST (1101) — forcing a '
                     'reconnect so market data, positions and PnL are resubscribed')
                 self._schedule_reconnect()
+            self._publish_gateway_state()   # withdrawn at once, not at the next pulse
         elif farms.note(code, msg, time.monotonic()):
             # A farm's state, by name. Informational: one farm hiccuping is
             # routine and ``_ib_upstream_connected`` is left alone. The names
@@ -871,6 +907,7 @@ class Trader():
                 self._farms().reset()
         if ib.isConnected() is True:
             self._ib_farms_ib = ib
+        self._publish_gateway_state()       # a 1100 belongs to the IB object that delivered it
         # Replacement IB objects can arrive while a prior setup is unwinding.
         # Bind the account feed before coalescing or awaiting other setup work.
         self._ensure_account_pnl_subscription()
@@ -962,6 +999,7 @@ class Trader():
             if self._ib_upstream_connected or not self._ib_upstream_error:
                 self._ib_upstream_error = 'IB Gateway socket disconnected'
             self._ib_upstream_connected = False
+        self._publish_gateway_state()       # 'down', at once
         # Guard against multiple concurrent reconnection attempts
         if hasattr(self, '_reconnecting') and self._reconnecting:
             logging.debug('reconnection already in progress, skipping')
@@ -4459,6 +4497,10 @@ class Trader():
         only; never raises. The line's ABSENCE for >~2 intervals means the
         service (or its event loop) is wedged — greppable by the health
         monitor, unlike a silent hang."""
+        # First, so that the suffix below is this pulse's. It has its own try:
+        # an exception escaping the pulse ends the pulse for good (reactivex
+        # disposes a periodic action that raises).
+        self._publish_gateway_state()
         try:
             book = getattr(self, 'book', None)
             ib_connected = self.client.ib.isConnected()
@@ -4481,7 +4523,7 @@ class Trader():
                 self.link_state()['answering'],
                 # Only when there is something to say, so a healthy pulse
                 # reads as it always has.
-                f' farms_down=[{",".join(farms_down)}]' if farms_down else '',
+                (f' farms_down=[{",".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text(),
             )
             self._say_farm_outage()
         except Exception as ex:
@@ -4496,6 +4538,171 @@ class Trader():
                 asyncio.get_event_loop().run_in_executor(None, self.sweep_stale_proposals)
             except RuntimeError:
                 pass
+
+    # ------------------------------------------------------------------
+    # Gateway recovery: the gateway logged out of IBKR with its API port up
+    # (2026-12-10: 1 h 45 min, every flag the watchdog reads healthy). This
+    # process is the only party that hears IB say so; the watchdog inside the
+    # gateway container is the only one that can restart it. This is the
+    # trader's half: assess (pure, gateway_recovery.py), state it in the
+    # shared directory (gateway_marker.py), say it in the log. Nothing here
+    # touches a file on the event loop.
+    # ------------------------------------------------------------------
+
+    def _publish_gateway_state(self) -> None:
+        """Assess the gateway's IBKR session on the current connection and hand
+        the statement to the writer. Local reads only; never raises."""
+        try:
+            watch = getattr(self, '_gateway_watch', None)
+            if watch is None:
+                return
+            ib = self.client.ib
+            now = time.monotonic()
+            farms_s = (self._farms().every_class_down_for(now)
+                       if getattr(self, '_ib_farms_ib', None) is ib else None)
+            last_tick = float(getattr(self.client, '_md_last_tick_at', 0.0) or 0.0)
+            tick_s = max(0.0, time.time() - last_tick) if last_tick > 0 else None
+            observation = watch.observe(
+                watch.evidence(ib, ib.isConnected() is True, self.link_state()['answering'], farms_s, tick_s, now),
+                now, time.time())
+            self._gateway_observation = observation
+            self._say_gateway_state(observation)
+            writer = getattr(self, '_gateway_marker', None)
+            if writer is not None:
+                writer.submit(gateway_recovery.render(observation.statement))
+        except Exception as ex:
+            logging.warning('gateway recovery assessment failed: %s', ex)
+
+    def _say_gateway_state(self, observation: 'gateway_marker.Observation') -> None:
+        """The three lines of the recovery, each once per 1100 (and again every
+        half hour while it stands): mature, unanswered-but-not-stated, over."""
+        alert = observation.alert
+        if not alert:
+            return
+        assessment, statement = observation.assessment, observation.statement
+        watch = getattr(self, '_gateway_watch', None)
+        since = watch.lost_since(self.client.ib) if watch is not None else None
+        unanswered = int(time.monotonic() - since[0]) if since is not None else 0
+        if alert == 'lost':
+            at = dt.datetime.fromtimestamp(since[1], dt.timezone.utc).strftime('%H:%M:%S UTC') if since else '?'
+            logging.error(
+                'the gateway has been logged out of IBKR for %ds with its API port up: IB reported the '
+                'connection lost (1100) at %s and has not restored it, every class of data farm is reported '
+                'broken (%s) and no market data has arrived. Stated for the gateway watchdog (spell %s/%d): %s. '
+                'By hand: `docker restart` the ib-gateway container (on a live account the new login needs '
+                'the IBKR Mobile approval).',
+                statement.held, at, ', '.join(self._farms().down()), statement.boot[:8], statement.spell,
+                self._gateway_prospect())
+        elif alert == 'unasserted':
+            if assessment.state == gateway_recovery.PARTIAL and assessment.why == gateway_recovery.WHY_LINK:
+                reason = 'IB is not answering live requests on this socket, so a restored session could not be heard'
+            elif assessment.state == gateway_recovery.PARTIAL:
+                reason = ('not every class of data farm is reported broken (broken: %s)'
+                          % (', '.join(self._farms().down()) or 'none'))
+            elif assessment.why == gateway_recovery.WHY_TICK:
+                reason = 'market data arrived %ds ago' % int(assessment.held_s)
+            elif assessment.why == gateway_recovery.WHY_FARM_OK:
+                reason = 'a data farm was reported OK %ds ago' % int(assessment.held_s)
+            else:
+                reason = 'every class of data farm has been reported broken for only %ds' % int(assessment.held_s)
+            logging.error(
+                'IB reported its IBKR connection lost (1100) %ds ago and has not restored it, but this is NOT '
+                'being stated for automatic recovery: %s. Check the gateway (VNC) and restart it by hand if it '
+                'is logged out.', unanswered, reason)
+        elif alert == 'over':
+            logging.warning('the IBKR-session loss (1100) reported above is over: %s',
+                            'the gateway socket closed' if statement.state == gateway_recovery.DOWN
+                            else 'IB restored the connection, or this is a new connection')
+
+    def _gateway_prospect(self) -> str:
+        """What the gateway-side watchdog will do with a mature statement, from
+        what the writer last read beside it."""
+        seen = getattr(self, '_gateway_seen', None) or {}
+        error = seen.get('error')
+        if error == 'off' or not seen:
+            return 'NO statement is being written (no recovery directory): nothing will be restarted'
+        if error:
+            return 'the statement could NOT be written (%s): nothing will be restarted' % error
+        state = gateway_marker.parse_watchdog_state(seen.get('watchdog'))
+        if state is None or time.time() - state.at > gateway_marker.WATCHDOG_SILENT_CHECKS * state.interval + 60:
+            return ('NO gateway watchdog is reading it (the gateway container has not been restarted since '
+                    'this was deployed, or its monitor is not running): nothing will be restarted')
+        if state.verdict in ('stale', 'foreign', 'invalid', 'clock'):
+            return ('the watchdog cannot use this statement (it last read it as %s): nothing will be restarted '
+                    'until that is fixed' % state.verdict)
+        if state.policy == 'restart':
+            if seen.get('hold'):
+                return 'an operator hold file is present: nothing will be restarted until it is removed'
+            return ('the watchdog restarts the gateway container once it has read this at %d consecutive checks '
+                    '(one every %ds; at most one restart per 30 minutes)'
+                    % (gateway_recovery.WATCH_CHECKS, state.interval))
+        if state.policy == 'report':
+            return ('the watchdog is REPORT ONLY on this gateway (%s) and will restart nothing%s'
+                    % (state.reason, '; MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it'
+                       if state.reason == 'live-not-armed' else ''))
+        return "the watchdog's IBKR-session recovery is off (%s): nothing will be restarted" % state.reason
+
+    def _gateway_files_seen(self, result: Dict[str, Any]) -> None:
+        """Called when a statement write completes, with what the watchdog left
+        beside it. Says once that the watchdog restarted the gateway."""
+        self._gateway_seen = result
+        if result.get('error'):
+            return                          # nothing was read beside a statement that was not written
+        record = gateway_marker.last_restart_record(result.get('restart_log'))
+        previous = getattr(self, '_gateway_restart_seen', None)
+        first_read = not getattr(self, '_gateway_restart_read', False)
+        self._gateway_restart_read = True
+        if record is None or record == previous:
+            return
+        self._gateway_restart_seen = record
+        if first_read and time.time() - record.at > 900:
+            return                          # an old restart, read by a new process
+        logging.warning(
+            'gateway recovery: the gateway container was restarted by its watchdog at %s (%s) - that is why '
+            'the IB socket disconnected',
+            dt.datetime.fromtimestamp(record.at, dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'),
+            'the IBKR session was lost with the API port up: ' + record.statement if record.cause == 'upstream'
+            else 'the native API port was closed on three checks')
+
+    def _gateway_pulse_text(self) -> str:
+        """`` gateway=lost:540s`` on the pulse while a 1100 stands unanswered."""
+        observation = getattr(self, '_gateway_observation', None)
+        if observation is None or observation.statement.state not in (gateway_recovery.LOST, gateway_recovery.PARTIAL):
+            return ''
+        return ' gateway=%s:%ds' % (observation.statement.state, observation.statement.held)
+
+    def _gateway_status(self) -> Optional[dict]:
+        """The ``gateway_recovery`` block of ``status()``; None on a service
+        that does not assess it or has not looked yet. Reads no file."""
+        watch = getattr(self, '_gateway_watch', None)
+        observation = getattr(self, '_gateway_observation', None)
+        if watch is None or observation is None:
+            return None
+        seen = getattr(self, '_gateway_seen', None) or {}
+        statement = observation.statement
+        error = seen.get('error')
+        out: dict = {
+            'state': statement.state,
+            'held_s': statement.held,
+            'need_s': statement.need,
+            'why': observation.assessment.why,
+            'statement': 'off' if (error == 'off' or not seen) else ('unwritable: %s' % error if error else 'written'),
+            'hold': bool(seen.get('hold')),
+            'unanswered_s': None,
+            'prospect': self._gateway_prospect(),
+        }
+        ib = getattr(getattr(self, 'client', None), 'ib', None)
+        since = watch.lost_since(ib)
+        if since is not None and ib is not None and ib.isConnected() is True:
+            out['unanswered_s'] = round(max(0.0, time.monotonic() - since[0]), 1)
+        state = gateway_marker.parse_watchdog_state(seen.get('watchdog'))
+        if state is not None:
+            out['watchdog'] = dict(state._asdict(), age_s=max(0, int(time.time() - state.at)))
+        record = gateway_marker.last_restart_record(seen.get('restart_log'))
+        if record is not None:
+            out['last_restart'] = {'at': record.at, 'cause': record.cause, 'gateway': record.gateway,
+                                   'age_s': max(0, int(time.time() - record.at))}
+        return out
 
     def _farm_epoch(self) -> FarmStatus:
         """The farm tracker for the CURRENT IB object: what an older connection
@@ -4799,6 +5006,14 @@ class Trader():
         # itself; with every farm listed it is the gateway cut off from IBKR,
         # which no other field here shows (see ib_farms).
         status['ib_farms_down'] = self._farms().down()
+        # The gateway's IBKR session as this connection shows it, and what the
+        # gateway-side watchdog last said (cached by the writer: never a file
+        # read here). Absent on a service that does not assess it.
+        _recovery = self._gateway_status()
+        if _recovery is not None:
+            status['gateway_recovery'] = _recovery
+            if _recovery.get('unanswered_s') is not None:
+                status['ib_upstream_down_s'] = _recovery['unanswered_s']
         # Unsettled physical reservations known to this process — from the
         # cache the last complete journal read left behind (maintained by
         # reserve/unreserve/settle), NOT a fresh SQLite read: status() must

@@ -20,6 +20,15 @@ os.environ.setdefault(
 # One directory per run: a copy left by an earlier run would answer for a fake.
 os.environ['MMR_CACHE_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-cache-')
 
+# trader_service states the gateway's IBKR session in a directory the RUNNING
+# gateway's watchdog reads (~/.local/share/mmr/tws_settings/.mmr-recovery), and
+# that watchdog restarts the gateway on what it finds there. A test must never
+# write it: the suite builds Traders and calls their pulse. Under MMR_PYTEST
+# (below) the code has no default directory at all; this gives the tests that
+# do write a statement one of their own. One directory per run, and it exists
+# (the writer never creates it - that is the watchdog's to do).
+os.environ['MMR_GATEWAY_RECOVERY_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-recovery-')
+
 # Arm the live-port guard (AUDIT_ROADMAP G7): with this set, RPCClient.connect
 # refuses tcp://127.0.0.1:{42001,42003,42005} — so a test that constructs a real
 # client against the default ports fails LOUDLY here instead of landing its

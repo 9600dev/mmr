@@ -31,6 +31,19 @@ require_proposal_approval: false
 # and sizing are stale. Re-propose instead. 0 disables expiry (not advised).
 proposal_ttl_hours: 24
 
+# Gateway recovery (docs/MONITORING.md, "Gateway recovery"). trader_service
+# is the only party that hears IB say the gateway is logged out of IBKR while
+# its API port is up (IB 1100 never answered, every class of data farm
+# broken): it states that for the watchdog inside the gateway container, which
+# restarts a PAPER gateway and only reports on a LIVE one until
+# MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 is in .env. This is how many seconds
+# the whole condition must have held, unbroken, before the statement may be
+# acted on. 600 is the code default (the longest unanswered 1100 that healed
+# by itself was 94 s). 0 = state nothing. Paper accepts 60..86400 (below 600
+# is a drill value); a live trader_service refuses to start below 600.
+# Env override: GATEWAY_LOST_AFTER_S.
+gateway_lost_after_s: 600
+
 # Server-side notional tier (Phase 2 proposer/approver split).
 # When approver_required_above_usd > 0, an exposure-INCREASING order whose
 # SERVER-RECOMPUTED notional exceeds this threshold requires a matching

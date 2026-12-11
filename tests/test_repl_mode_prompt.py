@@ -490,6 +490,27 @@ class TestReplLink:
         clock.now += 500
         assert link.current()[0] == 'IB SILENT 1m'             # the service's figure, as last told
 
+    def test_a_service_that_times_the_lost_session_is_shown_without_the_plus(self):
+        """Since 2026-12-11 trader_service says how long IB's 1100 has gone
+        unanswered (``ib_upstream_down_s``), so the prompt no longer has to
+        show its own lower bound for the state of 2026-12-10."""
+        link, clock, _asked = self._link([dict(UPSTREAM_LOST, ib_upstream_down_s=725.0)])
+        assert link.refresh()[0] == 'IB DOWN 12m'
+        clock.now += 500
+        assert link.current()[0] == 'IB DOWN 12m'              # the service's figure, as last told
+        assert mmr_cli.repl_prompt_fragments('paper', None, link=link.current())[2] == \
+            (mmr_cli.ib_link_warning(UPSTREAM_LOST).style, '[IB DOWN 12m]')
+
+    def test_a_closed_socket_has_no_figure_and_keeps_the_lower_bound(self):
+        """``ib_upstream_down_s`` times an unanswered 1100 on a CONNECTED
+        socket; with the socket gone the service sends none."""
+        gone = dict(HEALTHY, ib_connected=False, ib_upstream_connected=False,
+                    ib_upstream_error='IB Gateway socket disconnected')
+        link, clock, _asked = self._link([gone])
+        assert link.refresh()[0] == 'IB DOWN 0s+'
+        clock.now += 95
+        assert link.current()[0] == 'IB DOWN 1m+'
+
     def test_broken_farms_carry_no_duration(self):
         link, clock, _asked = self._link([dict(HEALTHY, ib_farms_down=['usfarm', 'ushmds'])])
         assert link.refresh()[0] == 'farms down: 2'
