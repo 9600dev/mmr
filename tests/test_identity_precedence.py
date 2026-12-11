@@ -22,7 +22,11 @@ WHAT IS HERE
       IB_SERVER_PORT, 1,260 cells, each resolved through that same real path and compared with
       ``identity_lattice_a46ee8a.tsv`` - the answers recorded at commit a46ee8a, BEFORE
       ``trader/trading/service_identity.py`` existed. It is the evidence that the extraction
-      changed nothing; a difference names the cell.
+      changed nothing; a difference names the cell. Each cell is resolved BY ITSELF, under its
+      own environment: its own Container, Trader and runtime, and its own ``connect()`` - so
+      the ``executor paper=`` of a row is the flag of the executor built for that row (972 of
+      them; until review 18 were built and the rest answered from memory, which hid every
+      executor that reads IB_ACCOUNT).
     * Edge inputs the lattice does not have (a junk port, a mode that is not text, an account
       that is a number, or blank, or has whitespace around it), with the answers of the same
       commit written out.
@@ -46,13 +50,15 @@ THE RECORDED TABLE IS NOT A SPEC. It pins what the code DID, hazards included (a
 (``MMR_DUMP_IDENTITY_LATTICE=/some/file pytest tests/test_identity_precedence.py -k lattice``),
 read the diff, and replace the file as a reviewed act.
 """
+import contextlib
+import gc
 import inspect
 import itertools
 import os
 from pathlib import Path
-from unittest.mock import MagicMock
 
 import deal
+import duckdb
 import pytest
 import yaml
 from hypothesis import example, given, settings
@@ -127,6 +133,12 @@ def lattice_cells():
         yield labels, labels[0], env
 
 
+# 288 of the 1,260 cells are refused (an EMPTY TRADING_MODE whatever the file says; junk in the
+# file with no variable to overrule it). The other 972 resolve: for each of them a Trader, a
+# runtime and - by its own connect() - an executor are built.
+RESOLVING_CELLS = 7 * 5 * 3 * 4 * 3 - 288
+
+
 def _configuration_environment() -> frozenset:
     """Every variable either layer could read while building these objects: the upper-cased
     name of each YAML key ``from_yaml`` maps and of each constructor parameter
@@ -142,6 +154,23 @@ def _configuration_environment() -> frozenset:
 CONFIGURATION_ENVIRONMENT = _configuration_environment()
 
 
+class Endpoint:
+    """Stands in for the three endpoint classes ``connect()`` constructs - an RPC client, an RPC
+    server, a message-bus client - and for the API object it hands the server. It is constructed
+    the way they are (``RPCClient[TraderServiceApi](...)``) and keeps NOTHING it is given.
+
+    A MagicMock stood here and remembered every call, among them ``StrategyServiceApi(self)``:
+    each runtime, with its executor and the journal that executor holds open, stayed alive for
+    as long as the test ran. Harmless for a handful; the lattice now builds 972 (``executor_paper``).
+    """
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __class_getitem__(cls, item):
+        return cls
+
+
 class Stack:
     """What the two services build, built the way they build it.
 
@@ -151,9 +180,12 @@ class Stack:
     ``Container(path)`` is ``Container.create(path)`` without the process-wide singleton.
     """
 
+    #: connect() calls between two runs of the cycle collector (see ``executor_paper``).
+    COLLECT_EVERY = 32
+
     def __init__(self, tmp_path, monkeypatch):
         self.tmp_path, self.monkeypatch = tmp_path, monkeypatch
-        self._executor_flags = {}
+        self.executors_built = 0
 
     def write(self, name: str, tail: str = '', base: str = BASE_YAML) -> str:
         path = self.tmp_path / name
@@ -177,19 +209,46 @@ class Stack:
         return container.resolve(StrategyRuntime)
 
     def executor_paper(self, runtime: StrategyRuntime) -> bool:
-        """The paper flag of the REAL AutoExecutor the REAL ``connect()`` builds for this runtime.
+        """The paper flag of the REAL AutoExecutor the REAL ``connect()`` builds for THIS runtime,
+        in the environment as it is at this moment. Built every time it is asked for.
 
-        ``connect()`` costs about 40 ms (it opens the stores), so the answer is kept per
-        distinct runtime: the three constructor arguments below are the only ones that differ
-        between two runtimes resolved from these files, whatever the environment says.
+        Until review one answer was kept per (paper flag, mode, port) of the runtime - "the only
+        arguments that differ between two runtimes resolved from these files, whatever the
+        environment says". That is true of the code as it stands and of no other: ``connect()``
+        ran for 18 cells of the lattice and the other 954 that resolve were handed the flag of an
+        EARLIER cell, always one with IB_ACCOUNT unset. An executor that believes paper whenever
+        compose's empty IB_ACCOUNT is in the environment, one that does so when IB_ACCOUNT names a
+        D id, and one that never does when it names a U id each passed every test of this file.
+
+        ``connect()`` leaves the runtime holding an open journal (a SQLite connection), and a
+        runtime and its executor refer to each other, so only the cycle collector frees them.
+        The lattice builds 972: collect as we go, so that no more than a few dozen journals are
+        ever open at once (a default macOS shell allows a process 256 files).
         """
-        key = (runtime.paper_trading, runtime.trading_mode, runtime.ib_server_port)
-        if key not in self._executor_flags:
-            runtime.connect()
-            assert isinstance(runtime.auto_executor, AutoExecutor)
-            self._executor_flags[key] = runtime.auto_executor.paper_trading
-            runtime.auto_executor.stop()        # never started: nothing was submitted to it
-        return self._executor_flags[key]
+        runtime.connect()
+        assert isinstance(runtime.auto_executor, AutoExecutor)
+        flag = runtime.auto_executor.paper_trading
+        runtime.auto_executor.stop()        # never started: nothing was submitted to it
+        self.executors_built += 1
+        if self.executors_built % self.COLLECT_EVERY == 0:
+            gc.collect()
+        return flag
+
+    @contextlib.contextmanager
+    def trading_database_held_open(self):
+        """One handle on the trading database, open for the length of the block.
+
+        Speed only; nothing ``connect()`` does is replaced. It opens that file four times
+        through short-lived connections, and DuckDB builds a whole database instance for each
+        one (9 ms) unless this process already has the file open (0.5 ms): over a lattice, the
+        difference between five seconds and forty. The path is spelt the way DuckDBConnection
+        spells it (realpath) - another spelling would be another instance, and its lock.
+        """
+        handle = duckdb.connect(os.path.realpath(self.tmp_path / 'mmr.duckdb'))
+        try:
+            yield
+        finally:
+            handle.close()
 
 
 @pytest.fixture
@@ -199,8 +258,8 @@ def stack(tmp_path, monkeypatch):
     # connect() constructs these three endpoint classes; none is bound or connected by it, and
     # a test must not leave ZMQ contexts behind. Everything else in connect() is real.
     for name in ('RPCClient', 'RPCServer', 'MessageBusClient'):
-        monkeypatch.setattr(runtime_module, name, MagicMock())
-    monkeypatch.setattr(runtime_module.bus, 'StrategyServiceApi', MagicMock())
+        monkeypatch.setattr(runtime_module, name, Endpoint)
+    monkeypatch.setattr(runtime_module.bus, 'StrategyServiceApi', Endpoint)
     return Stack(tmp_path, monkeypatch)
 
 
@@ -251,6 +310,30 @@ class TestTheEnvironmentsModeDecides:
         path = stack.write('trader.yaml', 'trading_mode: paper\n')
         stack.env(TRADING_MODE=spelling)
         assert written_back(Container(path)) == ('live', LIVE_ACCOUNT, LIVE_PORT, False)
+
+    @pytest.mark.parametrize('mode, gateway_port, account, paper', [
+        ('live', '4003', LIVE_ACCOUNT, False),
+        ('paper', '4004', PAPER_ACCOUNT, True),
+    ])
+    def test_in_the_environment_a_container_has_every_object_is_built_for_that_mode(
+            self, stack, mode, gateway_port, account, paper):
+        """The whole environment compose and the entrypoint hand a service, not TRADING_MODE
+        alone: the mode, the gateway port derived from it, and IB_ACCOUNT forwarded EMPTY
+        (``${IB_ACCOUNT:-}``, a .env that names no account) - over a file that says the other
+        mode. The trader is on that mode's account and passes its pin; the runtime and the
+        executor ``connect()`` builds in THIS environment believe the same thing.
+
+        An executor that believed paper whenever IB_ACCOUNT is empty sat beside a live trader
+        here, and no test of this file noticed: its flag was read from an earlier runtime."""
+        other = 'paper' if mode == 'live' else 'live'
+        path = stack.write('trader.yaml', f'trading_mode: {other}\n')
+        stack.env(TRADING_MODE=mode, IB_SERVER_PORT=gateway_port, IB_ACCOUNT='')
+        container = Container(path)
+        trader, runtime = stack.trader(container), stack.runtime(container)
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == (account, int(gateway_port), paper)
+        assert trader._assert_account_pinned([account]) == account
+        assert (runtime.paper_trading, runtime.trading_mode) == (paper, mode)
+        assert stack.executor_paper(runtime) is paper
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -555,6 +638,70 @@ class TestWhatReachesAConstructorPastTheWriteBack:
         assert runtime.trading_mode == 'Paper' and runtime.paper_trading is True
         assert stack.executor_paper(runtime) is False
 
+    @pytest.mark.parametrize('mode', ['paper', 'live'])
+    @pytest.mark.parametrize('ib_account', [None, '', 'DU222', 'U888', ' ', ' DU222 ', 'du222', 'U888\n'],
+                             ids=['unset', 'empty', 'a D id', 'a U id', 'blank', 'a padded D id', 'a lower-case d id',
+                                  'a U id and a newline'])
+    def test_ib_account_whatever_it_holds_reaches_the_trader_and_never_the_executor(self, stack, mode, ib_account):
+        """IB_ACCOUNT replaces the Trader's account (a non-empty one, as written) and is nothing
+        to the executor: that is built from the mode, in the environment the variable is in.
+
+        So in live mode no IB_ACCOUNT - not the empty one compose forwards, not a paper id,
+        padded or lower-case - makes an executor believe paper. In paper mode a live id does
+        not stop it believing paper: beside a Trader told PAPER_TRADING=false that is BUG-86,
+        pinned here as it is and stated as it should be in tests/invariants/test_service_identity.py.
+        """
+        path = stack.write('trader.yaml', f'trading_mode: {mode}\n')
+        stack.env(IB_ACCOUNT=ib_account)
+        container = Container(path)
+        assert stack.trader(container).ib_account == (ib_account or {'paper': PAPER_ACCOUNT, 'live': LIVE_ACCOUNT}[mode])
+        runtime = stack.runtime(container)
+        assert runtime.trading_mode == mode
+        assert stack.executor_paper(runtime) is (mode == 'paper')
+
+
+class TestTheExecutorIsBuiltEveryTimeItIsAskedFor:
+    """What every ``executor paper=`` in this file rests on, driven by hand: ``Stack.executor_paper``
+    answers for the runtime it is GIVEN, in the environment as it is NOW - never with a flag it
+    remembers from a runtime that looked the same."""
+
+    def test_two_runtimes_alike_in_every_argument_each_get_the_executor_of_their_own_environment(self, stack, monkeypatch):
+        """An executor is planted that believes paper exactly when IB_ACCOUNT is EMPTY - one
+        of the three that passed this file while the flag was kept per (paper flag, mode, port).
+        Two runtimes are resolved from one live file, the first with IB_ACCOUNT unset and the
+        second with it empty: alike in all three, and in everything else a runtime holds. Each
+        must be answered with what was built for it."""
+        class BelievesPaperWhenIbAccountIsEmpty(AutoExecutor):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.paper_trading = os.environ.get('IB_ACCOUNT') == ''
+
+        monkeypatch.setattr(runtime_module, 'AutoExecutor', BelievesPaperWhenIbAccountIsEmpty)
+        path = stack.write('trader.yaml', 'trading_mode: live\n')
+        first = stack.runtime(Container(path))
+        stack.env(IB_ACCOUNT='')
+        second = stack.runtime(Container(path))
+        assert (first.paper_trading, first.trading_mode, first.ib_server_port) == \
+            (second.paper_trading, second.trading_mode, second.ib_server_port) == (False, 'live', LIVE_PORT)
+
+        stack.env(IB_ACCOUNT=None)
+        assert stack.executor_paper(first) is False
+        stack.env(IB_ACCOUNT='')
+        assert stack.executor_paper(second) is True             # its own, not the first one's
+        stack.env(IB_ACCOUNT='U888')
+        assert stack.executor_paper(stack.runtime(Container(path))) is False
+        assert stack.executors_built == 3
+
+    def test_the_real_executor_is_what_is_built_when_nothing_is_planted(self, stack):
+        """The control for the test above: the same two runtimes with the real class."""
+        path = stack.write('trader.yaml', 'trading_mode: live\n')
+        first = stack.runtime(Container(path))
+        stack.env(IB_ACCOUNT='')
+        second = stack.runtime(Container(path))
+        assert stack.executor_paper(first) is False and stack.executor_paper(second) is False
+        assert type(first.auto_executor) is AutoExecutor and type(second.auto_executor) is AutoExecutor
+        assert first.auto_executor is not second.auto_executor
+
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # 7. The lattice against the answers recorded at a46ee8a
@@ -582,12 +729,19 @@ def answer_through_the_real_stack(stack: Stack, path: str) -> str:
 
 
 def lattice_through_the_real_stack(stack: Stack, also_in_the_file: str = '') -> dict:
+    """Every cell's answer, each resolved by itself: its own Container, Trader and runtime, and
+    its own ``connect()`` - so its own executor - under its own environment."""
     paths = {label: stack.write(f'lattice_{index}.yaml', tail + also_in_the_file)
              for index, (label, tail) in enumerate(YAML_MODE.items())}
     answers = {}
-    for labels, yaml_label, env in lattice_cells():
-        stack.env(**env)
-        answers[labels] = answer_through_the_real_stack(stack, paths[yaml_label])
+    built_before = stack.executors_built
+    with stack.trading_database_held_open():
+        for labels, yaml_label, env in lattice_cells():
+            stack.env(**env)
+            answers[labels] = answer_through_the_real_stack(stack, paths[yaml_label])
+    # connect() ran once for every cell that resolved, and for no other: 972 executors, not 18.
+    resolved = sum(not answer.startswith('REFUSED') for answer in answers.values())
+    assert stack.executors_built - built_before == resolved == RESOLVING_CELLS
     return answers
 
 
