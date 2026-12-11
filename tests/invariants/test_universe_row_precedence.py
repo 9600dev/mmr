@@ -16,6 +16,11 @@ security type, route, currency and multiplier of the contract `approve`,
 `close` and `resize` send for the conId, the hints every executor proposal
 carries and the venue whose session an opening order is judged against.
 
+One thing ranks before all of it: rows of different security types come back
+stock first, then option, then future, then the rest - so that a bare ticker
+means the stock - and that holds for an int conId too, should one be stored
+under two types.
+
 At a46ee8a nothing pinned this order: removing "portfolio first", removing the
 four named universes, reversing the whole list or moving `portfolio` last each
 passed every test. The table below is the rule written LITERALLY - it is not
@@ -187,6 +192,106 @@ def test_the_row_answering_a_conid_follows_the_written_order_whatever_the_rows_a
             contract = sdk._resolve_contract(CON_ID)
             assert (contract.conId, contract.currency) == (CON_ID, expected[0].currency)
         assert service.ib_requests == [] or not expected
+
+
+# ---------------------------------------------------------------------------
+# "... then by stored order inside the universe"
+# ---------------------------------------------------------------------------
+
+def rows_of(universes, con_id=CON_ID):
+    """(universe, row) for every stored row of the conId, in the written order: universes by
+    name, rows as stored."""
+    return [(name, stored_row) for name in todays_order(universes) for stored_row in universes[name]
+            if stored_row.conId == con_id]
+
+
+@pytest.mark.parametrize('stored_first', ['the routed row', 'the home-listing row'])
+def test_today_inside_one_universe_the_row_stored_first_answers(stored_first):
+    """The smallest case of the last clause. `portfolio` holds the instrument twice - the SMART
+    row the trader wrote for the holding and the home-listing row a download wrote - behind
+    another instrument, in either order. The conId is answered with the row stored FIRST: not
+    with the home-listing row because it is one, not with the last. Every row comes back in
+    stored order when all are asked for, by conId and by ticker."""
+    routed, home = row(('SMART', 'ASX', 'AUD')), row(('ASX', 'ASX', 'AUD'))
+    first, second = (routed, home) if stored_first == 'the routed row' else (home, routed)
+    with Catalogue({'portfolio': [OTHER, first, second]}) as catalogue:
+        accessor = catalogue.accessor()
+        for _ in range(2):                                         # cold, then remembered
+            assert accessor.resolve_symbol(CON_ID, first_only=True) == [first]
+            assert accessor.resolve_symbol(CON_ID) == [first, second]
+            assert accessor.resolve_symbol('BHP') == [first, second]
+            assert accessor.resolve_symbol('BHP', first_only=True) == [first]
+        service = Service(catalogue.accessor())                    # what trader_service answers
+        assert service.resolve_symbol(CON_ID) == [first]
+        assert service.resolve_symbol('BHP') == [first, second]
+        assert sdk_for(service).resolve(CON_ID) == [first]
+
+
+@st.composite
+def catalogues_holding_an_instrument_more_than_once(draw):
+    """One to three universes, each holding ONE TO THREE rows of the conId (distinct routes,
+    listing venues or currencies, in a drawn order) with other instruments before, between
+    and after them."""
+    names = draw(st.lists(st.one_of(st.sampled_from(POOL), st.text(alphabet='abcXYZ019_', min_size=1, max_size=6)),
+                          min_size=1, max_size=3, unique=True))
+    universes = {}
+    for name in names:
+        held = []
+        for variant in draw(st.lists(st.sampled_from(VARIANTS), min_size=1, max_size=3, unique=True)):
+            held += [OTHER] * draw(st.integers(min_value=0, max_value=1)) + [row(variant)]
+        universes[name] = held + [OTHER] * draw(st.integers(min_value=0, max_value=1))
+    return universes, draw(st.permutations(names))
+
+
+@settings(max_examples=30, deadline=None)
+@given(catalogues_holding_an_instrument_more_than_once())
+def test_today_the_rows_of_a_conid_answer_in_universe_order_and_then_in_stored_order(case):
+    """For ALL such catalogues: the conId is answered with the first stored row of the first
+    universe in the written order; all its rows come back universe by universe, each universe
+    in stored order (a row stored identically twice, once); the ticker lists them the same way;
+    a fresh process and a warm one agree; and that first row is what trader_service and the
+    SDK answer the conId with."""
+    universes, write_order = case
+    with Catalogue(universes, write_order) as catalogue:
+        placed = rows_of(universes)
+        in_order = list(dict.fromkeys(stored_row for _, stored_row in placed))
+        accessor = catalogue.accessor()
+        for _ in range(2):                                         # cold, then remembered
+            assert accessor.resolve_universe_name(CON_ID) == placed
+            assert accessor.resolve_symbol(CON_ID) == in_order
+            assert accessor.resolve_symbol(CON_ID, first_only=True) == in_order[:1]
+            assert accessor.resolve_symbol('BHP') == in_order
+        service = Service(catalogue.accessor())
+        assert service.resolve_symbol(CON_ID) == in_order[:1]
+        assert sdk_for(service).resolve(CON_ID) == in_order[:1]
+        assert service.ib_requests == [] or not in_order
+
+
+def test_today_a_stock_row_answers_before_an_option_or_a_future_row_whatever_the_universe_order():
+    """The one thing that outranks the universe order. Rows that share a conId - or a ticker -
+    and differ in security type come back stock first, then option, then future, then every
+    other type; the universe order decides only among rows of one type. Here the universe
+    order alone would put the future first. (For a TICKER this is by design: the stock is what
+    a bare ticker means. One conId stored under two types is a conflict that nothing refuses -
+    the ``xfail`` below - and until it is, this is the row a caller that states no type gets.)"""
+    stock = definition(CON_ID, 'BHP', 'SMART', 'ASX', 'AUD')
+    option = definition(CON_ID, 'BHP', 'SMART', 'ASX', 'AUD', sec_type='OPT')
+    future = definition(CON_ID, 'BHP', 'SMART', 'ASX', 'AUD', sec_type='FUT')
+    warrant = definition(CON_ID, 'BHP', 'SMART', 'ASX', 'AUD', sec_type='WAR')
+    with Catalogue({'portfolio': [future, warrant], 'downloads': [option], 'watch': [stock]}) as catalogue:
+        accessor = catalogue.accessor()
+        assert accessor.list_universes() == ['portfolio', 'downloads', 'watch']
+        for question in (CON_ID, 'BHP'):
+            for _ in range(2):                                     # cold, then remembered
+                assert accessor.resolve_symbol(question) == [stock, option, future, warrant]
+                assert accessor.resolve_symbol(question, first_only=True) == [stock]
+            assert [name for name, _ in accessor.resolve_universe_name(question)] == [
+                'watch', 'downloads', 'portfolio', 'portfolio']
+        assert Service(catalogue.accessor()).resolve_symbol(CON_ID) == [stock]   # trader_service, no type stated
+    # ... and among rows of ONE type the universe order is back: two stock rows, two option rows
+    held, traded = definition(CON_ID, 'BHP', 'SMART', 'ASX', 'AUD'), definition(CON_ID, 'BHP', 'ASX', 'ASX', 'AUD')
+    with Catalogue({'portfolio': [option, held], 'watch': [traded]}) as catalogue:
+        assert catalogue.accessor().resolve_symbol(CON_ID) == [held, traded, option]
 
 
 # ---------------------------------------------------------------------------
