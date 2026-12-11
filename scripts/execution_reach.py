@@ -50,8 +50,11 @@ that it did not run and its LINE:
                         the loop; nothing can take it (and why not); or no caller's request
                         builds what it tests for, and it is the chokepoint table's
 
-and ``signed``: who wrote the line. A line is a person's statement about production code,
-and is reviewed as one.
+``signed``: who wrote the line. A line is a person's statement about production code, and is
+reviewed as one. And, where what the branch needs is a later component's to bring, ``waits``:
+which (``LATER``), in a field and not only in the line's words, so that what waits can be
+counted without reading prose, and held to the one thing that can be said of it today:
+nothing that IS played takes it.
 
 A LINE THAT CAN BE A MEASUREMENT IS ONE. Where the model can ALREADY do something that takes
 the branch, the line carries it as a PROBE, and ``check`` plays every probe and holds it to
@@ -66,13 +69,24 @@ its branch:
                         a token no path builds). With a line that says ``out of scope``:
                         the branch is dark to sequences and is not dark to the model
 
+A probe is about REACH, and is played with no finding answering for anything: what the
+specification says of a sequence must not decide whether the sequence can be played. (The
+default suite judges, strictly, every sequence among them that nobody else plays, and what
+stands in one is pinned there as the finding it is.)
+
 ``suggest`` finds most of them: it runs every cell of the single-step product (every caller
 action, in every world, from every start) and every cell of the chokepoint table under the
-instrument, and says, of each branch no sequence takes, what takes it alone. (A sequence
-longer than one symbol is somebody's idea, tried: the ledger has three.) So the lines
-WITHOUT a probe are the branches nothing in the model is known to take: those are the ones
-to read. Some of them name a request no symbol makes; ``tests/test_execution_reach.py``
-makes each such request by hand and holds the line to it.
+instrument, and says, of each branch no sequence takes, what takes it alone. ``suggest
+--deep`` goes ONE SYMBOL FURTHER than every sequence the ledger holds (the first sequence
+of every branch that ran, and every beginning of every sequence a line carries): what a
+request does depends on what the requests before it LEFT in the process, and a line that
+said "nothing takes it" of a branch was untrue for exactly that reason (the record of the
+exits a call displaced, left behind by one call and read by the next). A longer sequence
+than that is somebody's idea, tried. So the lines WITHOUT a probe are the branches nothing
+in the model is known to take: those are the ones to read. Some of them name a request no
+symbol makes; ``tests/test_execution_reach.py`` makes each such request by hand, holds the
+line to it, and holds every request to taking NO OTHER branch that is on record as not
+reached.
 
 THE GATE (``check``). The measurement and the ledger have to be the same, both ways:
 
@@ -83,6 +97,10 @@ THE GATE (``check``). The measurement and the ledger have to be the same, both w
                                                         sequence that used to take it
     a branch on record as NOT reached that ran          the ledger is behind: its line says
                                                         something untrue now. Recorded again
+    a branch that ran in another number of scenarios,   the ledger is not of this
+    or first in another sequence, than is on record     exploration: a number on file that
+                                                        no measurement comes to
+    the exploration is not the one on record            (its scenarios, sequences, digest)
     a probe that does not take its branch               the line's claim is false
     the source is not what the ledger was taken on      (see IDENTITY above)
 
@@ -90,7 +108,7 @@ The first row has a form that takes seconds, and the default suite holds it
 (``tests/test_execution_reach.py``): a branch is on record WITH THE SEQUENCE that first took
 it, a sequence of a scenario of tier 2; played alone, as the exploration plays it, that
 sequence has to take the branch still. What only the whole measurement says is the second
-row (nothing ELSE is reached: every line is still true), and the counts.
+row (nothing ELSE is reached: every line is still true), and the third (the counts).
 
 Taking the ledger again (``record``) is a reviewed act. It carries every line over to the
 branch it was written for, by identity, and to no other: a line whose decision's statement
@@ -107,6 +125,8 @@ has a line the ledger is refused. Nothing is ever carried to a branch that runs.
                                                                          read them all says so
     python scripts/execution_reach.py suggest [--jobs N] --out FILE      what the model can already do that takes
                                                                          each branch no sequence takes
+    python scripts/execution_reach.py suggest --deep [...] --out FILE    ... and one symbol more after every
+                                                                         sequence the ledger holds
     python scripts/execution_reach.py selftest                           the instrument against known branches
     python scripts/execution_reach.py check --only SCENARIO [...]        a partial measurement: held to the ledger
                                                                          one way only (nothing it takes is unrecorded)
@@ -126,11 +146,16 @@ one part in a hundred of that: a scenario of 49 sequences is 2.99 s of CPU witho
 functions' code objects and on nothing else. On the in-memory event table (``--events
 memory``: tier 1's table under tier 2's scenarios) the same sequences took six and a half
 minutes in four processes, and took the same 395 branches in the same number of scenarios
-each: the ledger is of the DuckDB run, and the other is the quick look. A run that was
-interrupted goes on from where it was (``--work DIR``: what a job measured is kept there,
-and is used again only for the same production code, model, specification, record and
-script, to the byte; a run whose tree changed while it ran is refused). ``static`` and
-``probes`` are seconds, and the default suite runs both (``tests/test_execution_reach.py``).
+each: the ledger is of the DuckDB run, and the other is the quick look (``check --events
+memory`` holds it to the ledger all the same, branch for branch and count for count, and
+says at the end which table it was). (A review measured the DuckDB run again, with three
+processes, in 36 minutes.) A run that was interrupted goes on from
+where it was (``--work DIR``: what a job measured is kept there, and is used again only for
+the same production code, model, specification, record and script, to the byte; a run
+whose tree changed while it ran is refused). ``static`` and ``probes`` are seconds, and the
+default suite runs both (``tests/test_execution_reach.py``). ``suggest --deep`` is some
+eight thousand sequences more than ``suggest`` (measured as 7,671 worlds after the first
+sequences of the 395 branches: thirteen minutes of ONE process, a tenth of a second each).
 
 WHAT IT DOES NOT SAY. That a reached branch is CHECKED: reach is necessary and not
 sufficient (the kill matrix is what says a defect behind a branch is seen). That the two
@@ -147,6 +172,7 @@ from __future__ import annotations
 
 import argparse
 import ast
+import concurrent.futures
 import dataclasses
 import dis
 import hashlib
@@ -158,6 +184,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 import types
@@ -186,6 +213,13 @@ PLACEMENT = (
 TIER = 2                            # the tier the ledger is of: what the gate before a push explores
 MOST_JOBS = 4                       # processes at a time: the machine is shared
 TAGS = ('needs: ', 'out of scope: ')
+# The later components of the design's build plan that are to bring symbols: what a line WAITS for,
+# said in a field of its own (``waits``) and not only in its words, so that it can be counted, and
+# held to everything that IS played (nothing played may take a branch that waits).
+LATER = {
+    'C17': 'the executor component: the AutoExecutor in the loop, and a broker read that is no number',
+    'C18': 'the faults component: a storage fault, a kill point inside a call, two callers at one instant',
+}
 SEPARATOR = ' > '                   # between the symbols of a sequence (held to ``explore.SEPARATOR`` where it is used)
 WITNESS = ' :: '                    # between a scenario and the sequence of it that first took a branch
 
@@ -1078,6 +1112,27 @@ def sequences_on_record() -> dict:
     return {name: each['sequences'] for name, each in json.loads(RECORD.read_text())['scenarios'].items()}
 
 
+def first_sequences(name: str, taken: Mapping, played: Sequence[Sequence[str]], spare: int) -> dict:
+    """branch -> the sequence whose world it FIRST ran in, from the instrument's clock (``taken``:
+    branch -> the number of the world, from 1, in which it first ran) and the sequences of a
+    scenario in the order their worlds were booted (``played``).
+
+    ``spare`` worlds were booted before the first sequence's: none; or one, where the first
+    symbol of the alphabet does not apply at the start, and the world that was opened to ask
+    was no sequence's. What ran THERE is what the family says is given, which runs first in
+    every world of the scenario: so a branch that first ran in that world is on record with
+    the first sequence, whose world took it in the same steps. (No scenario of the catalogue
+    has such a world today; the default suite makes one, and holds this to it.)"""
+    if not played:
+        raise ReachError(f'{name}: no sequence was played, so no branch can be on record with one')
+    reached = {}
+    for branch, world in taken.items():
+        if not 1 <= world <= len(played) + spare:
+            raise ReachError(f'{name}: {branch} is on the clock at world {world} of {len(played) + spare}')
+        reached[branch] = SEPARATOR.join(played[max(0, world - 1 - spare)])
+    return reached
+
+
 def measure(names: Sequence[str], events: str, said: Callable[[str], None] = lambda _line: None) -> dict:
     """Explore scenarios under the instrument, each held to its record.
 
@@ -1102,10 +1157,7 @@ def measure(names: Sequence[str], events: str, said: Callable[[str], None] = lam
             if instrument.calls != explored.worlds or spare not in (0, 1):
                 raise ReachError(f'{name}: {instrument.calls} worlds were booted for {len(explored.played)} '
                                  f'sequences in {explored.worlds} worlds')
-            reached = {}
-            for branch, world in taken.items():
-                at = world - 1 - spare
-                reached[branch] = SEPARATOR.join(explored.played[at].names) if at >= 0 else ''
+            reached = first_sequences(name, taken, [each.names for each in explored.played], spare)
             found[name] = {'sequences': explored.record.sequences, 'digest': explored.record.digest,
                            'seconds': round(time.perf_counter() - began, 1), 'reached': reached}
             said(f'{name}: {explored.record.sequences} sequences took {len(reached)} branches in '
@@ -1199,10 +1251,16 @@ def scenario_of(model, probe: Mapping):
 
 
 def _play_sequence(model, instrument: Instrument, probe: Mapping, events: str) -> set:
+    """A sequence probe, played as the exploration plays a sequence, with NO finding answering
+    for anything (``pinned=()``). A probe says what a sequence REACHES. What the specification
+    says of it is asked by whoever judges it (the default suite judges every probe that
+    nobody else plays, strictly), and must not decide whether it can be played: with the
+    exploration's register, a verdict that a finding's predicate cannot read would stop the
+    sequence here, and the branch it takes would be called unreachable for it."""
     scenario = scenario_of(model, probe)
     instrument.begin()
     try:
-        model.explorer.play(scenario, tuple(probe['then']), events)
+        model.explorer.play(scenario, tuple(probe['then']), events, pinned=())
     except model.explorer.ExploreError as error:
         raise ReachError(f'the probe {probe_text(probe)} is no sequence the model can play: {error}') from error
     return set(instrument.taken())
@@ -1301,6 +1359,69 @@ def table(halves: Sequence[str], said: Callable[[str], None] = lambda _line: Non
     return took
 
 
+def sequences_held(catalogue, ledger: Mapping) -> list:
+    """Every sequence the ledger HOLDS, each as a sequence probe and each once, in the ledger's
+    order: the first sequence of every branch that ran (in its scenario's world, from its
+    start, against its broker, after what its family says is given), and every sequence a
+    line carries as its probe, with each of its beginnings. They are what ``suggest --deep``
+    goes one symbol further than. (A scenario whose servers take time to start is left out:
+    a probe has no word for a boot interleaving.)"""
+    found: dict = {}
+
+    def held(probe: dict) -> None:
+        found.setdefault(json.dumps(probe, sort_keys=True), probe)
+    for _name, _function, _decision, _outcome, line in branches_of(ledger):
+        if line.get('scenarios'):
+            scenario_name, _, sequence = line['first'].partition(WITNESS)
+            scenario = catalogue.SCENARIOS[scenario_name]
+            if scenario.zmq_start:
+                continue
+            probe = {'world': scenario.environment.name, 'start': scenario.start.name,
+                     'then': sequence.split(SEPARATOR)}
+            if scenario.disposition.name != 'prompt':
+                probe['broker'] = scenario.disposition.name
+            if scenario.family.given:
+                probe['given'] = list(scenario.family.given)
+            held(probe)
+        elif 'probe' in line and 'cell' not in line['probe']:
+            for length in range(1, len(line['probe']['then']) + 1):
+                held({**line['probe'], 'then': line['probe']['then'][:length]})
+    return list(found.values())
+
+
+def deeper(prefixes: Sequence[Mapping], said: Callable[[str], None] = lambda _line: None,
+           symbols: Optional[Sequence[str]] = None) -> dict:
+    """ONE SYMBOL MORE: after each of ``prefixes`` (a sequence probe each), every caller symbol
+    of the catalogue that applies there (``symbols``: of those only), played after it as one
+    sequence in a world of its own, on the in-memory event table: branch -> the sequences
+    that took it, as probes, the first few of each prefix. Whether a symbol applies after a
+    prefix is ASKED, as the exploration asks it, in a world that is opened for the question."""
+    model = harness()
+    catalogue = model.catalogue
+    callers = list(catalogue.symbols(TIER)) + list(catalogue.SEQUENCE_ONLY.values())
+    took: dict = {}
+    with Instrument(analyses(live=True)) as instrument:
+        for prefix in prefixes:
+            began, plays = time.perf_counter(), 0
+            scenario = scenario_of(model, prefix)
+            with catalogue.Scene(scenario.environment, scenario.start, disposition=scenario.disposition) as scene:
+                for name in tuple(prefix.get('given', ())) + tuple(prefix['then']):
+                    if catalogue.named(name).run(scene) is None:
+                        raise ReachError(f'{probe_text(prefix)} is no sequence the model can play: {name} does not '
+                                         'apply where its turn comes')
+                applying = [symbol.name for symbol in callers
+                            if (symbols is None or symbol.name in symbols) and symbol.applies(scene)]
+            for name in applying:
+                probe = {**prefix, 'then': list(prefix['then']) + [name]}
+                plays += 1
+                _noted(took, _play_sequence(model, instrument, probe, 'memory'), probe,
+                       lambda other: other['then'][:-1] == probe['then'][:-1] and {
+                           key: other.get(key) for key in ('world', 'start', 'broker', 'given')} == {
+                           key: probe.get(key) for key in ('world', 'start', 'broker', 'given')})
+            said(f'after {probe_text(prefix)}: {plays} sequences in {time.perf_counter() - began:.0f}s')
+    return took
+
+
 # ---------------------------------------------------------------------------
 # THE LEDGER
 # ---------------------------------------------------------------------------
@@ -1311,9 +1432,10 @@ ABOUT = (
     'exploration it ran and the first sequence that ran it, or that it did not run and the line that answers for '
     'that: the symbol it needs, or why it is out of scope; and who signed the line. Where the model can already do '
     'something that takes the branch, the line carries it as a probe (a sequence of the catalogue\'s symbols, or a '
-    'cell of the chokepoint table), which `check` plays and holds to the claim. `line` is where a decision was when '
-    'the ledger was taken, and is no part of its identity. Held by `python scripts/execution_reach.py check`; taken '
-    'again, a reviewed act, by `record`.')
+    'cell of the chokepoint table), which `check` plays and holds to the claim. Where what it needs is a later '
+    'component\'s to bring, the line says which (`waits`). `line` is where a decision was when the ledger was '
+    'taken, and is no part of its identity. Held by `python scripts/execution_reach.py check`; taken again, a '
+    'reviewed act, by `record`.')
 
 
 def fingerprint() -> str:
@@ -1357,6 +1479,24 @@ def exploration(names: Sequence[str], parts: Mapping, events: str) -> dict:
     over = hashlib.sha256('\n'.join(f'{name} {parts[name]["digest"]}' for name in names).encode()).hexdigest()
     return {'tier': TIER, 'events': events, 'scenarios': len(names),
             'sequences': sum(parts[name]['sequences'] for name in names), 'digest': over}
+
+
+LINE_KEYS = ('why', 'signed', 'probe', 'waits')     # what a line is made of, beside the `scenarios: 0` it answers for
+
+
+def waits_faults(waits, why: str = '', probed: bool = False) -> list:
+    """What is wrong with what a line says it waits for, beside the line it is with."""
+    if not (isinstance(waits, list) and waits and all(isinstance(each, str) for each in waits)
+            and waits == [each for each in LATER if each in waits]):
+        return [f'`waits` names the later components that are to bring what the branch needs (of {list(LATER)}, '
+                f'each once, in that order), not {waits!r}']
+    if why and not why.startswith(TAGS[0]):
+        return ['what a later component is to bring is what a branch NEEDS: `waits` is with a line that says '
+                '"needs: ..."']
+    if probed:
+        return ['a line that waits for a later component has no probe: a branch something takes today waits for '
+                'nothing']
+    return []
 
 
 def lines_of(ledger: Optional[Mapping]) -> dict:
@@ -1419,8 +1559,7 @@ def build(found: Sequence[Analysis], reach: Mapping, measured: Mapping, earlier:
                 if key in held:
                     within, among, line = held[key]
                     if within == decision.within and among == siblings[decision.kind, decision.test]:
-                        entry[outcome] = {'scenarios': 0, **{name: line[name] for name in ('why', 'signed', 'probe')
-                                                             if name in line}}
+                        entry[outcome] = {'scenarios': 0, **{name: line[name] for name in LINE_KEYS if name in line}}
                         carried.add(key)
                     else:
                         carried.add(key)
@@ -1501,7 +1640,8 @@ def faults(ledger: Mapping, found: Sequence[Analysis]) -> list:
     world. It is of the ten functions and of this interpreter; its decisions are the source's,
     to the statement each is in; every outcome is reached with its first sequence or is not
     reached with its line; a line is one of the two kinds, and is signed; a probe is with
-    the kind of line it is evidence for; and what it adds up to is what it says."""
+    the kind of line it is evidence for; a later component is waited for by a line that says
+    what a branch needs and has no probe; and what it adds up to is what it says."""
     try:
         return _faults(ledger, found)
     except (KeyError, TypeError, AttributeError) as error:
@@ -1554,22 +1694,28 @@ def _faults(ledger: Mapping, found: Sequence[Analysis]) -> list:
                              f'"out of scope: ..." (why no symbol reaches it)' + (f', not {why!r}' if why else ''))
             elif not (isinstance(signed, str) and signed.strip()):
                 wrong.append(f'{name}: its line is not signed')
-            more = sorted(set(held) - {'scenarios', 'why', 'signed', 'probe'})
+            more = sorted(set(held) - {'scenarios', *LINE_KEYS})
             if more:
                 wrong.append(f'{name}: {more} are no part of a line')
             if 'probe' in held:
                 wrong += [f'{name}: {fault}'
                           for fault in probe_faults(held['probe'], why if isinstance(why, str) else '')]
+            if 'waits' in held:
+                wrong += [f'{name}: {fault}' for fault in waits_faults(
+                    held['waits'], why if isinstance(why, str) else '', 'probe' in held)]
     return wrong
 
 
-def compare(ledger: Mapping, reach: Mapping, complete: bool) -> tuple:
-    """(what fails, what is only said) of a measurement against the ledger. ``complete``: the
-    measurement is of the whole of tier 2, and a branch on record that it did not take is
-    LOST; else it is of some scenarios, and can only show a branch the ledger does not know
-    to be reached."""
-    fails, said = [], []
-    drifted = 0
+def compare(ledger: Mapping, reach: Mapping, complete: bool) -> list:
+    """What differs between a measurement and the ledger: every difference, named. ``complete``:
+    the measurement is of the whole of tier 2. Then the two have to be the SAME: a branch on
+    record that it did not take is LOST; and a branch that ran in another number of
+    scenarios than is on record, or first in another sequence, is a ledger that is not of
+    this exploration (nothing was lost by it, and it is not the ledger all the same: a count
+    on file that no measurement comes to is a number somebody wrote). Else the measurement is
+    of some scenarios, and can only show a branch the ledger does not know to be reached."""
+    fails = []
+    otherwise = []
     unknown = sorted(set(reach) - {name for name, *_rest in branches_of(ledger)})
     if unknown:
         fails.append(f'the measurement took {len(unknown)} branches the ledger does not have (the first: '
@@ -1585,12 +1731,16 @@ def compare(ledger: Mapping, reach: Mapping, complete: bool) -> tuple:
             fails.append(f'NO LONGER REACHED: {name} (line {decision["line"]} when recorded)\n'
                          f'      it ran in {held["scenarios"]} scenarios, first in {held["first"]}')
         elif on_record and complete and (held['scenarios'], held['first']) != tuple(reach[name]):
-            drifted += 1
-    if drifted:
-        said.append(f'{drifted} branches are reached in another number of scenarios, or first by another sequence, '
-                    'than is on record: the catalogue has changed since. Nothing was lost; `record` brings the '
-                    'ledger up to date')
-    return fails, said
+            count, first = reach[name]
+            otherwise.append(f'{name}\n      on record: {held["scenarios"]} scenarios, first in {held["first"]}\n'
+                             f'      measured:  {count} scenarios, first in {first}')
+    if otherwise:
+        more = f'\n      ... and {len(otherwise) - 5} more' if len(otherwise) > 5 else ''
+        fails.append(f'REACHED OTHERWISE THAN IS ON RECORD: {len(otherwise)} branches ran in another number of '
+                     'scenarios, or first in another sequence, than the ledger says. Nothing was lost; the ledger '
+                     'is not of this exploration, and `record` takes it again\n      '
+                     + '\n      '.join(otherwise[:5]) + more)
+    return fails
 
 
 def probes_of(ledger: Mapping) -> list:
@@ -1599,41 +1749,68 @@ def probes_of(ledger: Mapping) -> list:
             if 'probe' in held]
 
 
+def distinct_probes(ledger: Mapping) -> list:
+    """The probes of the ledger, each once, in its order. (Several lines may have one probe.)"""
+    return list({json.dumps(probe, sort_keys=True): probe for _name, probe in probes_of(ledger)}.values())
+
+
 def hold_probes(ledger: Mapping, events: str = 'memory', took: Optional[Sequence] = None) -> list:
-    """Play every probe of the ledger: each has to take the branch it is the line of. What
-    fails. (Several lines may have one probe: it is played once.)"""
+    """Play every probe of the ledger (``took``: what each of ``distinct_probes`` took, if
+    somebody has played them already), and hold the lines to it BOTH ways. What fails:
+
+        a probe that does not take the branch it is the line of
+        a probe that takes a branch whose line SAYS OTHERWISE: one that is on record as not
+        reached and carries no probe at all (its line says nothing takes it, or a request no
+        symbol makes, or a later component); or, the probe being a sequence of the
+        catalogue's symbols, one whose line carries only a cell of the chokepoint table
+        (which says no sequence takes it)
+    """
     lines = probes_of(ledger)
-    distinct = list({json.dumps(probe, sort_keys=True): probe for _name, probe in lines}.values())
+    distinct = distinct_probes(ledger)
     took = play_probes(distinct, events) if took is None else took
     by = {json.dumps(probe, sort_keys=True): each for probe, each in zip(distinct, took)}
-    return [f'A PROBE DOES NOT TAKE ITS BRANCH: {name}\n      the probe: {probe_text(probe)}'
-            for name, probe in lines if name not in by[json.dumps(probe, sort_keys=True)]]
+    fails = [f'A PROBE DOES NOT TAKE ITS BRANCH: {name}\n      the probe: {probe_text(probe)}'
+             for name, probe in lines if name not in by[json.dumps(probe, sort_keys=True)]]
+    held = {name: each for name, _function, _decision, _outcome, each in branches_of(ledger)}
+    for probe, each in zip(distinct, took):
+        for name in sorted(each):
+            line = held[name]
+            if line.get('scenarios') or ('probe' in line and ('cell' in probe or 'cell' not in line['probe'])):
+                continue
+            fails.append(f'A PROBE TAKES A BRANCH WHOSE LINE SAYS OTHERWISE: {name}\n'
+                         f'      the probe: {probe_text(probe)}\n      its line: {line.get("why", "")!r}')
+    return fails
 
 
 KINDS = (
     'need what the catalogue already has: a symbol no alphabet has, a sequence no scenario is deep enough for, worlds '
     'it has not put together (each line a sequence that takes the branch, played by check)',
-    'need a symbol the catalogue does not have: a later component\'s, or one nobody has planned',
+    'need what a later component is to bring, and say which (`waits`): ' + ', '.join(LATER),
+    'need a symbol nobody has planned: a request no symbol makes, or a broker the simulated gateway is not',
     'out of scope for sequences, and taken by the chokepoint table (each line a cell of it, played by check)',
     'out of scope: taken by nothing in the model',
     'have NO LINE',
 )
 
 
+def kind_of(held: Mapping) -> str:
+    """The kind of line a branch that did not run has (one of ``KINDS``). By what the line IS
+    made of (its tag, its probe, its ``waits``), never by a word of its text."""
+    why, probe = held.get('why') or '', held.get('probe')
+    if why.startswith(TAGS[0]):
+        return KINDS[0] if probe else KINDS[1] if held.get('waits') else KINDS[2]
+    if why.startswith(TAGS[1]):
+        return KINDS[3] if probe else KINDS[4]
+    return KINDS[5]
+
+
 def kinds_of(ledger: Mapping) -> dict:
     """What the branches that did not run come to, by the kind of line each has."""
     counts = dict.fromkeys(KINDS, 0)
     for _name, _function, _decision, _outcome, held in branches_of(ledger):
-        if held.get('scenarios'):
-            continue
-        why, probe = held.get('why') or '', held.get('probe')
-        if why.startswith(TAGS[0]):
-            counts[KINDS[0] if probe else KINDS[1]] += 1
-        elif why.startswith(TAGS[1]):
-            counts[KINDS[2] if probe else KINDS[3]] += 1
-        else:
-            counts[KINDS[4]] += 1
-    return {kind: count for kind, count in counts.items() if count or kind != KINDS[4]}
+        if not held.get('scenarios'):
+            counts[kind_of(held)] += 1
+    return {kind: count for kind, count in counts.items() if count or kind != KINDS[5]}
 
 
 def report(ledger: Mapping, everything: bool = False) -> str:
@@ -1663,6 +1840,7 @@ def report(ledger: Mapping, everything: bool = False) -> str:
                 lines.append(f'   {decision["line"]:>5}  {branch}        [in: {decision["within"]}]\n'
                              f'          {held.get("why") or "NO LINE"}'
                              + (f'\n          probe: {probe_text(held["probe"])}' if 'probe' in held else '')
+                             + (f'\n          waits for: {", ".join(held["waits"])}' if 'waits' in held else '')
                              + (f'   [{held["signed"]}]' if held.get('signed') else ''))
         lines.append('')
     return '\n'.join(lines)
@@ -1670,8 +1848,8 @@ def report(ledger: Mapping, everything: bool = False) -> str:
 
 def sign(ledger: dict, lines: Mapping, by: str) -> list:
     """Put lines on branches of the ledger that did not run: ``lines`` is {branch name: the line,
-    or {'why': the line, 'probe': ...}}. Every one is signed ``by``. What is wrong with the
-    request (and then nothing was put anywhere)."""
+    or {'why': the line, and at will 'probe': ..., 'waits': [...]}}. Every one is signed
+    ``by``. What is wrong with the request (and then nothing was put anywhere)."""
     held = {name: each for name, _function, _decision, _outcome, each in branches_of(ledger)}
     wrong = []
     if not by.strip():
@@ -1682,19 +1860,22 @@ def sign(ledger: dict, lines: Mapping, by: str) -> list:
             wrong.append(f'{name}: the ledger has no such branch')
         elif held[name].get('scenarios'):
             wrong.append(f'{name}: it is reached: a line is for a branch that is not')
-        elif not isinstance(line, dict) or set(line) - {'why', 'probe'} or not isinstance(line.get('why'), str):
-            wrong.append(f'{name}: a line is its text, or {{why, probe}}')
+        elif (not isinstance(line, dict) or set(line) - {'why', 'probe', 'waits'}
+              or not isinstance(line.get('why'), str)):
+            wrong.append(f'{name}: a line is its text, or {{why, and at will probe and waits}}')
         elif not any(line['why'].startswith(tag) and line['why'][len(tag):].strip() for tag in TAGS):
             wrong.append(f'{name}: a line says "needs: ..." or "out of scope: ...", not {line["why"]!r}')
         elif 'probe' in line and probe_faults(line['probe'], line['why']):
             wrong.append(f'{name}: {probe_faults(line["probe"], line["why"])[0]}')
+        elif 'waits' in line and waits_faults(line['waits'], line['why'], 'probe' in line):
+            wrong.append(f'{name}: {waits_faults(line["waits"], line["why"], "probe" in line)[0]}')
     if wrong:
         return wrong
     for name, line in lines.items():
         line = {'why': line} if isinstance(line, str) else line
         held[name].clear()
         held[name].update({'scenarios': 0, 'why': line['why'], 'signed': by.strip(),
-                           **({'probe': line['probe']} if 'probe' in line else {})})
+                           **{key: line[key] for key in ('probe', 'waits') if key in line}})
     return []
 
 
@@ -1748,43 +1929,59 @@ def run_jobs(command: str, jobs: Sequence[Sequence[str]], extra: Sequence[str], 
         waiting.append((list(job), part))
     if len(waiting) < len(jobs):
         said(f'{len(jobs) - len(waiting)} of {len(jobs)} jobs were measured on this tree before, in {work}: used again')
-    running: list = []
+    running: dict = {}                              # the process of each job that is running, by where it writes
     failed: list = []
+    stop = threading.Event()                        # set by the first job that fails, and by an interrupt
     done = len(jobs) - len(waiting)
     began = time.perf_counter()
-    try:
-        # Once a job has failed no other is started: the ones that are running end, and the run says what failed.
-        while running or (waiting and not failed):
-            while waiting and len(running) < workers and not failed:
-                job, part = waiting.pop(0)
-                log = part.with_suffix('.log')
-                with log.open('w') as output:
-                    process = subprocess.Popen(
-                        [sys.executable, str(SCRIPT), f'_{command}', '--out', str(part), *extra, *job],
-                        cwd=REPOSITORY, stdout=output, stderr=subprocess.STDOUT)
-                running.append((process, job, part, log, time.perf_counter()))
-            time.sleep(0.5)
-            for each in list(running):
-                process, job, part, log, started = each
-                of = f'the job of {job[0]}' + (f' and {len(job) - 1} more' if len(job) > 1 else '')
-                if process.poll() is None:
-                    if time.perf_counter() - started > JOB_LIMIT:
-                        process.kill()
-                        process.wait()
-                        running.remove(each)
-                        failed.append(f'{of} was still running after {JOB_LIMIT:g}s, and was killed: {log}\n'
-                                      + log.read_text()[-3000:])
-                    continue
-                running.remove(each)
-                if process.returncode != 0 or not part.exists():
-                    failed.append(f'{of} ended with {process.returncode}: {log}\n' + log.read_text()[-3000:])
-                    continue
-                done += 1
-                said(f'[{done}/{len(jobs)}] {job[0]}' + (f' and {len(job) - 1} more' if len(job) > 1 else '')
-                     + f': {time.perf_counter() - started:.0f}s ({time.perf_counter() - began:.0f}s in all)')
-    finally:
-        for process, *_rest in running:             # (left by an interrupt: nothing goes on measuring for nobody)
+
+    def one(job: list, part: Path) -> Optional[float]:
+        """One job, in a process of its own, WAITED for by a thread of its own: nobody polls and
+        nobody sleeps. The REAL seconds it took; None: it was not started, or it failed (and
+        ``failed`` says how). Once a job has failed no other is started: the ones that are
+        running end, and the run says what failed."""
+        if stop.is_set():
+            return None
+        of = f'the job of {job[0]}' + (f' and {len(job) - 1} more' if len(job) > 1 else '')
+        log = part.with_suffix('.log')
+        started = time.perf_counter()
+        with log.open('w') as output:
+            process = subprocess.Popen(
+                [sys.executable, str(SCRIPT), f'_{command}', '--out', str(part), *extra, *job],
+                cwd=REPOSITORY, stdout=output, stderr=subprocess.STDOUT)
+        running[part] = process
+        try:
+            process.wait(timeout=JOB_LIMIT)
+        except subprocess.TimeoutExpired:
             process.kill()
+            process.wait()
+            failed.append(f'{of} was still running after {JOB_LIMIT:g}s, and was killed: {log}\n'
+                          + log.read_text()[-3000:])
+            stop.set()
+            return None
+        finally:
+            running.pop(part, None)
+        if process.returncode != 0 or not part.exists():
+            failed.append(f'{of} ended with {process.returncode}: {log}\n' + log.read_text()[-3000:])
+            stop.set()
+            return None
+        return time.perf_counter() - started
+
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix='execution-reach-job')
+    try:
+        futures = {pool.submit(one, job, part): job for job, part in waiting}
+        for future in concurrent.futures.as_completed(futures):
+            job, took = futures[future], future.result()
+            if took is None:
+                continue
+            done += 1
+            said(f'[{done}/{len(jobs)}] {job[0]}' + (f' and {len(job) - 1} more' if len(job) > 1 else '')
+                 + f': {took:.0f}s ({time.perf_counter() - began:.0f}s in all)')
+    finally:
+        stop.set()                                  # (left by an interrupt: no job is started after it ...
+        for process in list(running.values()):      # ... and nothing goes on measuring for nobody)
+            process.kill()
+        pool.shutdown(wait=True, cancel_futures=True)
     if failed:
         raise ReachError('a job failed (what the others measured is kept in '
                          f'{work}, and a run with --work {work} goes on from there):\n' + '\n'.join(failed))
@@ -1861,23 +2058,31 @@ def command_check(arguments) -> int:
     if unknown:
         raise ReachError(f'no scenario is called {unknown}')
     reach, measured = _measured(arguments, names)
-    fails, said = compare(ledger, reach, complete)
+    fails = compare(ledger, reach, complete)
+    # The ledger is of ONE exploration: its scenarios, its sequences, the digest over their digests, and the event
+    # table it ran on. Measured on the OTHER table (the quick look: tier 1's table under tier 2's scenarios) it
+    # is held to all of that but the table, and is told at the end which table it was.
+    table = ledger['measured'].get('events')
+    if complete and measured != {**ledger['measured'], 'events': arguments.events}:
+        fails.append('THE EXPLORATION IS NOT THE ONE THE LEDGER SAYS IT WAS TAKEN ON\n'
+                     f'      on record: {ledger["measured"]}\n      measured:  {measured}')
     if complete:
         _say(f'playing the {len(probes_of(ledger))} probes of the ledger')
         fails += hold_probes(ledger, arguments.events)
     print(_summary(found, reach))
-    if complete and measured != ledger['measured']:
-        said.append('the exploration is not the one the ledger was taken on: '
-                    f'{ledger["measured"]} then, {measured} now')
-    for line in said:
-        print(f'note: {line}')
     if fails:
         print(f'\n{len(fails)} differences between the exploration and its ledger:\n\n  ' + '\n\n  '.join(fails))
         return 1
-    print(f'tier {TIER} of the exploration is its ledger, and each of the ledger\'s {len(probes_of(ledger))} probes '
-          'takes its branch' if complete else
-          f'{len(names)} scenarios take nothing the ledger does not have as reached (a partial measurement: what '
-          'they do NOT take says nothing, and no probe was played)')
+    if not complete:
+        print(f'{len(names)} scenarios take nothing the ledger does not have as reached (a partial measurement: what '
+              'they do NOT take says nothing, and no probe was played)')
+    elif arguments.events != table:
+        print(f'tier {TIER} of the exploration ON THE {arguments.events.upper()} EVENT TABLE comes to the ledger, '
+              f'branch for branch and count for count, and each of the ledger\'s {len(probes_of(ledger))} probes '
+              f'takes its branch. The ledger is of the {table} table, and so is the gate: this was the quick look')
+    else:
+        print(f'tier {TIER} of the exploration is its ledger, and each of the ledger\'s {len(probes_of(ledger))} '
+              'probes takes its branch')
     return 0
 
 
@@ -1943,7 +2148,7 @@ def command_sign(arguments) -> int:
         raise ReachError('sign LINES.json --by WHO puts lines on branches; sign --all --by WHO signs every line as it '
                          'stands, for whoever has read them all (`report`): one or the other')
     if arguments.all:
-        lines = {name: {key: held[key] for key in ('why', 'probe') if key in held}
+        lines = {name: {key: held[key] for key in ('why', 'probe', 'waits') if key in held}
                  for name, _function, _decision, _outcome, held in branches_of(ledger) if not held.get('scenarios')}
     else:
         try:
@@ -1965,8 +2170,15 @@ def command_suggest(arguments) -> int:
     """Of every branch the ledger has as not reached: what the model can already do that takes
     it. First a caller action of the catalogue, alone in a world of its own (every cell of
     the single-step product is tried: every action, in every world, from every start); failing
-    that, a cell of the chokepoint table; or that neither does. Each is a probe as it stands:
-    it was played alone, and took the branch. Written to ``--out``: {branch: probe, or null}."""
+    that, a cell of the chokepoint table; failing that, with ``--deep``, ONE SYMBOL MORE after
+    a sequence the ledger holds (every caller symbol that applies after the first sequence of
+    each branch that ran, and after every beginning of every sequence a line carries); or
+    that none does. Each is a probe as it stands: it was played alone, and took the branch.
+    Written to ``--out``: {branch: probe, or null}.
+
+    What it tries is what the CATALOGUE can spell. A line that is untrue because of a request
+    no symbol makes (a price that is IBKR's unset sentinel, a conId that is no number) is
+    found by making that request, and by nothing here."""
     _instrument_or_exit()
     model = harness()
     catalogue = model.catalogue
@@ -1974,13 +2186,26 @@ def command_suggest(arguments) -> int:
     wanted = [name for name, _function, _decision, _outcome, held in branches_of(ledger) if not held.get('scenarios')]
     work = Path(arguments.work) if arguments.work else Path(tempfile.mkdtemp(prefix='mmr-execution-reach-'))
     # In the order a person would want them: where nothing is wrong first, then the worlds as they are declared;
-    # then the table, beside a database that is current first.
+    # then the table, beside a database that is current first; then one symbol more.
     worlds = list(catalogue.WORLDS)
     halves = [f'{database}/{token}' for database in ('current', 'restored') for token in catalogue.TOKENS]
     parts = (run_jobs('product', [[world] for world in worlds], [], arguments.jobs, work, _say)
              + run_jobs('table', [[half] for half in halves], [], arguments.jobs, work, _say))
-    candidates = {name: [each for part in parts for each in part.get(name, [])] for name in wanted}
-    _say(f'{sum(1 for each in candidates.values() if each)} of {len(wanted)} branches are taken by some cell')
+    if arguments.deep:
+        held = sequences_held(catalogue, ledger)
+        _say(f'one symbol more after each of the {len(held)} sequences the ledger holds')
+        parts += run_jobs('deeper', [[json.dumps(prefix, sort_keys=True)] for prefix in held], [], arguments.jobs,
+                          work, _say)
+
+    def rank(probe: Mapping) -> tuple:
+        """One caller action alone before a cell of the table, and that before a longer sequence: the shortest first."""
+        if 'cell' in probe:
+            return 1, 0
+        size = len(probe['then']) + len(probe.get('given', ()))
+        return (0, 0) if size == 1 else (2, size)
+    candidates = {name: sorted((each for part in parts for each in part.get(name, [])), key=rank) for name in wanted}
+    _say(f'{sum(1 for each in candidates.values() if each)} of {len(wanted)} branches are taken by something that '
+         'was tried')
     # Each candidate ran after others in its world. A probe is alone in a world of its own, so each is tried
     # so: the first candidate of every branch, then, for the branches it did not take alone, the next.
     alone: dict = {}                                # a candidate that was played alone -> the branches it took
@@ -2003,11 +2228,11 @@ def command_suggest(arguments) -> int:
             alone.update(zip(batch, play_probes(list(batch.values()))))
     suggested = {name: suggested[name] for name in wanted}
     Path(arguments.out).write_text(json.dumps(suggested, indent=1) + '\n')
-    by_a_sequence = sum(1 for each in suggested.values() if each and 'cell' not in each)
-    by_a_cell = sum(1 for each in suggested.values() if each and 'cell' in each)
-    print(f'of the {len(wanted)} branches that no sequence of tier {TIER} takes: {by_a_sequence} are taken by a caller '
-          f'action of the catalogue alone, {by_a_cell} more by a cell of the chokepoint table, and '
-          f'{len(wanted) - by_a_sequence - by_a_cell} by neither: {arguments.out}')
+    kinds = [rank(each)[0] if each else None for each in suggested.values()]
+    print(f'of the {len(wanted)} branches that no sequence of tier {TIER} takes: {kinds.count(0)} are taken by a '
+          f'caller action of the catalogue alone, {kinds.count(1)} more by a cell of the chokepoint table, '
+          + (f'{kinds.count(2)} more by one symbol after a sequence the ledger holds, ' if arguments.deep else '')
+          + f'and {kinds.count(None)} by none of them: {arguments.out}')
     return 0
 
 
@@ -2026,6 +2251,11 @@ def command_table(arguments) -> int:
     return 0
 
 
+def command_deeper(arguments) -> int:
+    write_part(Path(arguments.out), deeper([json.loads(name) for name in arguments.names], _say))
+    return 0
+
+
 def main(argv: Sequence[str]) -> int:
     parser = argparse.ArgumentParser(description='The reach ledger of the execution model (see the head of this file).')
     commands = parser.add_subparsers(dest='command', required=True)
@@ -2039,6 +2269,7 @@ def main(argv: Sequence[str]) -> int:
             each.add_argument('--only', nargs='+', default=[])
         if name == 'suggest':
             each.add_argument('--out', required=True)
+            each.add_argument('--deep', action='store_true')
     for name, function in (('static', command_static), ('selftest', command_selftest)):
         commands.add_parser(name).set_defaults(run=function)
     each = commands.add_parser('probes')
@@ -2052,7 +2283,8 @@ def main(argv: Sequence[str]) -> int:
     each.add_argument('--all', action='store_true')
     each.add_argument('--by', required=True)
     each.set_defaults(run=command_sign)
-    for name, function in (('_measure', command_measure), ('_product', command_product), ('_table', command_table)):
+    for name, function in (('_measure', command_measure), ('_product', command_product), ('_table', command_table),
+                           ('_deeper', command_deeper)):
         each = commands.add_parser(name)
         each.add_argument('--out', required=True)
         each.add_argument('--events', default='duckdb', choices=('duckdb', 'memory'))
