@@ -17,6 +17,16 @@ What is not:
     leave a request unanswered, close the socket when a named request arrives,
     and push ticks and error codes. Everything the client asked is kept, per
     connection, in the order it arrived: that record is what the tests read.
+    With it, who each connection was made AS: the address the client named,
+    the client id of its start-API message, the account of every request
+    that names one (``Wire.connections()``, ``Session.accounts_named()``).
+
+    The login it stands for manages TWO accounts, as an IB login can (the
+    case ``Trader._assert_account_pinned`` exists for): a master, listed
+    first, beside the account the trader is pinned to. Each holds positions
+    of its own. A positions request is answered with both accounts' (as IB
+    answers it); an account-update request with the portfolio of the one
+    account it names.
 
 ``VirtualClockLoop``
     is an ordinary selector event loop whose clock is a number. It moves only
@@ -52,6 +62,10 @@ and nothing more - no fills, no open orders listed to a new connection, no
 executions. A request it is told to leave unanswered is never answered (a
 real gateway that is merely slow answers late, which ib_async treats
 differently). Message contents are the minimum each decoder path needs.
+IB streams ONE account's updates per connection and lets a second request
+replace the first; this gateway answers every such request it gets, so a
+test reads which accounts were asked for, not which one "won". The master
+account has no orders, no executions and no PnL.
 """
 from __future__ import annotations
 
@@ -98,7 +112,17 @@ for _module in ('trader.data.server_order_journal', 'trader.listeners.ibreactive
     importlib.import_module(_module)
 
 ACCOUNT = 'DU_FAKE'
+# The login manages a SECOND account: a master beside the sub-account the
+# trader is pinned to, as an IB login can. The gateway lists it first, and it
+# holds positions of its own - one of them in an instrument most tests also
+# hold in the pinned account. So "the only managed account", "the first managed
+# account" and "every account's positions" are each the wrong book here, and a
+# connection that does not NAME its account gets no portfolio at all (with
+# several accounts and none chosen ib_async asks for no account updates).
+MASTER_ACCOUNT = 'DF_MASTER'
 CLIENT_ID = 7
+# Where a wrapper is told the gateway is, unless a test says otherwise.
+HOST, PORT = '127.0.0.1', 4002
 
 # Canonical ids of the messages the gateway SENDS (ib_async/decoder.py).
 IN_TICK_PRICE, IN_ORDER_STATUS, IN_ERROR = 1, 3, 4
@@ -268,7 +292,15 @@ class Session:
         self.closed_by: Optional[str] = None          # 'client' | 'gateway'
         self.opened_at = gateway.loop.time()
         self.closed_at: Optional[float] = None
+        # Who the client said it was: the address it connected to (as it named
+        # it), and the client id of its start-API message (None until then).
+        self.host: Optional[str] = None
+        self.port: Optional[int] = None
         self.client_id: Optional[int] = None
+        # (request name, account) for every request on this connection that
+        # NAMES an account, in order: account updates, the account PnL, each
+        # position's PnL, each order.
+        self.accounts: List[Tuple[str, str]] = []
         self.mute = False                              # True: the gateway answers nothing at all
         # (name, detail) for every request the client sent on this connection, in order.
         self.requests: List[Tuple[str, Any]] = []
@@ -336,6 +368,11 @@ class Session:
     def times(self, name: str) -> List[float]:
         return [at for (kind, _detail), at in zip(self.requests, self.request_times) if kind == name]
 
+    def accounts_named(self, *names: str) -> List[str]:
+        """The account each request NAMED, in order - of the requests called
+        one of ``names``, or of every request that names one."""
+        return [account for kind, account in self.accounts if not names or kind in names]
+
     def streams(self) -> Dict[int, int]:
         """conId -> number of live STREAMING market-data requests for it."""
         counts: Dict[int, int] = collections.Counter()
@@ -362,9 +399,14 @@ class FakeGateway:
 
     def __init__(self, loop: VirtualClockLoop, account: str = ACCOUNT) -> None:
         self.loop = loop
+        # The account the tests speak of: the one the trader is pinned to.
         self.account = account
+        # Every account the login manages, as the gateway lists them: the
+        # master first (see MASTER_ACCOUNT).
+        self.managed: List[str] = [MASTER_ACCOUNT, account]
         self.sessions: List[Session] = []
         self.attempts: List[float] = []            # loop time of every connection attempt
+        self.attempt_addresses: List[Tuple[str, int]] = []     # (host, port) each attempt was made to
         self.attempt_outcomes: List[str] = []
         # Outcome of the next connection attempts, oldest first; 'ok' when empty.
         #   'refuse'  the port is closed            (ConnectionRefusedError)
@@ -385,6 +427,11 @@ class FakeGateway:
         self.observers: List[Callable[[], None]] = []
         # What the account holds: reported by reqPositions and by the account-update stream.
         self.positions: List[Tuple[Contract, float, float]] = []       # contract, quantity, average cost
+        # What the OTHER managed accounts hold. reqPositions reports every
+        # managed account's positions, as IB does; the account-update stream
+        # reports ONE account's portfolio - the one it was asked for.
+        self.other_positions: Dict[str, List[Tuple[Contract, float, float]]] = {
+            MASTER_ACCOUNT: [(stock(265598, 'AAPL'), 9_000.0, 171.4), (stock(272093, 'MSFT'), -310.0, 402.15)]}
         # conId -> prices a SNAPSHOT request for it is answered with.
         self.quotes: Dict[int, Dict[str, float]] = {}
         # Whether a placed order is acknowledged 'Submitted' and a cancel 'Cancelled'.
@@ -399,7 +446,7 @@ class FakeGateway:
         gateway = self
 
         async def connect(conn, host, port):
-            await gateway.accept(conn)
+            await gateway.accept(conn, host, port)
 
         monkeypatch.setattr(Connection, 'connectAsync', connect)
         # ib_async paces itself to 45 requests a second and re-arms that timer
@@ -407,8 +454,9 @@ class FakeGateway:
         # itself the timer would re-arm forever. Pacing is not under test.
         monkeypatch.setattr(Client, 'MaxRequests', 0)
 
-    async def accept(self, conn: Connection) -> None:
+    async def accept(self, conn: Connection, host: str = HOST, port: int = PORT) -> None:
         self.attempts.append(self.loop.time())
+        self.attempt_addresses.append((host, port))
         outcome = 'refuse' if self.down else (self.connects.popleft() if self.connects else 'ok')
         self.attempt_outcomes.append(outcome)
         self.wake()
@@ -421,6 +469,7 @@ class FakeGateway:
         if outcome not in ('ok', 'hangup', 'mute'):
             raise AssertionError(f'unknown connection outcome {outcome!r}')
         session = Session(self, conn, len(self.sessions))
+        session.host, session.port = host, port
         session.mute = outcome == 'mute'
         self.sessions.append(session)
         conn.reset()
@@ -508,15 +557,25 @@ class FakeGateway:
         if name == 'executions':
             return _pb('ExecutionRequest').FromString(payload).reqId
         if name == 'accountUpdatesMulti':
-            return _pb('AccountUpdatesMultiRequest').FromString(payload).reqId
+            request = _pb('AccountUpdatesMultiRequest').FromString(payload)
+            session.accounts.append((name, request.account))
+            return request.reqId
         if name == 'accountUpdates':
-            return _pb('AccountDataRequest').FromString(payload).acctCode
+            account = _pb('AccountDataRequest').FromString(payload).acctCode
+            session.accounts.append((name, account))
+            return account
         if name == 'config':
             return _pb('ConfigRequest').FromString(payload).reqId
+        if name == 'pnl':
+            session.accounts.append((name, _pb('PnLRequest').FromString(payload).account))
+            return None
         if name == 'pnlSingle':
-            return _pb('PnLSingleRequest').FromString(payload).conId
+            request = _pb('PnLSingleRequest').FromString(payload)
+            session.accounts.append((name, request.account))
+            return request.conId
         if name == 'placeOrder':
             request = _pb('PlaceOrderRequest').FromString(payload)
+            session.accounts.append((name, request.order.account))
             return {'orderId': request.orderId, 'conId': request.contract.conId,
                     'action': request.order.action, 'totalQuantity': request.order.totalQuantity,
                     'orderType': request.order.orderType, 'account': request.order.account,
@@ -532,27 +591,36 @@ class FakeGateway:
         message.contract.exchange = contract.exchange
         message.contract.currency = contract.currency
 
+    def holdings(self, account: str) -> List[Tuple[Contract, float, float]]:
+        """What one managed account holds (nothing, for an account the login
+        does not manage - or for no account at all)."""
+        return self.positions if account == self.account else self.other_positions.get(account, [])
+
     def _answer(self, session: Session, name: str, detail: Any) -> List[bytes]:
         if name == 'startApi':
             return [proto_frame(NEXT_VALID_ID, _pb('NextValidId')(orderId=self.next_order_id)),
-                    proto_frame(MANAGED_ACCOUNTS, _pb('ManagedAccounts')(accountsList=f'{self.account},'))]
+                    proto_frame(MANAGED_ACCOUNTS, _pb('ManagedAccounts')(accountsList=''.join(
+                        f'{account},' for account in self.managed)))]
         if name == 'positions':
+            # every managed account's, each under its own name
             frames = []
-            for contract, quantity, average_cost in self.positions:
-                message = _pb('Position')(account=self.account, position=str(quantity), avgCost=average_cost)
-                self._contract_into(message, contract)
-                frames.append(proto_frame(IN_POSITION, message))
+            for account in self.managed:
+                for contract, quantity, average_cost in self.holdings(account):
+                    message = _pb('Position')(account=account, position=str(quantity), avgCost=average_cost)
+                    self._contract_into(message, contract)
+                    frames.append(proto_frame(IN_POSITION, message))
             return frames + [proto_frame(IN_POSITION_END, _pb('PositionEnd')())]
         if name in ('openOrders', 'allOpenOrders'):
             return [proto_frame(IN_OPEN_ORDER_END, _pb('OpenOrdersEnd')())]
         if name == 'completedOrders':
             return [proto_frame(IN_COMPLETED_END, _pb('CompletedOrdersEnd')())]
         if name == 'accountUpdates':
+            # the portfolio of the ONE account that was asked for
             frames = []
-            for contract, quantity, average_cost in self.positions:
+            for contract, quantity, average_cost in self.holdings(detail):
                 message = _pb('PortfolioValue')(
                     position=str(quantity), marketPrice=average_cost, marketValue=quantity * average_cost,
-                    averageCost=average_cost, unrealizedPNL=0.0, realizedPNL=0.0, accountName=self.account)
+                    averageCost=average_cost, unrealizedPNL=0.0, realizedPNL=0.0, accountName=detail)
                 self._contract_into(message, contract)
                 frames.append(proto_frame(IN_PORTFOLIO_VALUE, message))
             return frames + [proto_frame(IN_ACCOUNT_END, _pb('AccountDataEnd')(accountName=detail))]
@@ -721,13 +789,26 @@ class Wire:
         self.loop.set_exception_handler(lambda _loop, context: self.errors.append(context))
         self._closed = False
 
-    def wrapper(self, client_id: int = CLIENT_ID):
+    def wrapper(self, client_id: int = CLIENT_ID, host: str = HOST, port: int = PORT):
         """An ``IBAIORx`` as ``Trader.connect()`` builds it, not yet connected."""
         from trader.listeners.ibreactive import IBAIORx
-        wrapper = IBAIORx(ib_server_address='127.0.0.1', ib_server_port=4002,
+        wrapper = IBAIORx(ib_server_address=host, ib_server_port=port,
                           ib_client_id=client_id, ib_account=self.account)
         self.wrappers.append(wrapper)
         return wrapper
+
+    def connections(self) -> List[Tuple[Optional[str], Optional[int], Optional[int], List[str]]]:
+        """Who each connection the gateway accepted was made as, oldest first:
+        (host, port, client id, the accounts whose updates it asked for).
+
+        The host and port are the ones the client NAMED; the client id is the
+        one in its start-API message (None for a connection that ended before
+        it); the accounts are those of its account-update requests. ib_async's
+        connect makes one, for the account it is given - and none at all when
+        it is given no account and the login manages several, which is how a
+        connection that does not name its account looks from here."""
+        return [(session.host, session.port, session.client_id, session.asked('accountUpdates'))
+                for session in self.gateway.sessions]
 
     # -- running -------------------------------------------------------------------------------
     def run(self, awaitable):
@@ -825,7 +906,7 @@ class LinkWorld(Wire):
     """
 
     def __init__(self, tmp_path, monkeypatch, *, account: str = ACCOUNT, client_id: int = CLIENT_ID,
-                 order_path: bool = False) -> None:
+                 host: str = HOST, port: int = PORT, order_path: bool = False) -> None:
         from trader.trading.trading_runtime import Trader
 
         super().__init__(monkeypatch, account=account)
@@ -835,7 +916,7 @@ class LinkWorld(Wire):
         monkeypatch.delenv(Trader.LINK_RECONNECT_ENV, raising=False)
         monkeypatch.delenv('MMR_APPROVER_KEY', raising=False)
         trader = Trader(
-            ib_server_address='127.0.0.1', ib_server_port=4002, trading_runtime_ib_client_id=client_id,
+            ib_server_address=host, ib_server_port=port, trading_runtime_ib_client_id=client_id,
             ib_account=account, duckdb_path=str(tmp_path / 'mmr.duckdb'), universe_library='Universes',
             zmq_pubsub_server_address='tcp://127.0.0.1', zmq_pubsub_server_port=1,
             zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1,
@@ -843,7 +924,7 @@ class LinkWorld(Wire):
             zmq_messagebus_server_address='tcp://127.0.0.1', zmq_messagebus_server_port=1,
             paper_trading=True)
         # --- Trader.connect(), lines 379-395, without the servers ---------------------------
-        trader.client = self.wrapper(client_id)
+        trader.client = self.wrapper(client_id, host, port)
         trader.data = object()                      # status() only asks whether storage exists
         trader.contract_subscriptions = {}
         trader.market_data_subscriptions = {}

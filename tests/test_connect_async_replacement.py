@@ -57,7 +57,9 @@ def test_it_connects_as_this_client_and_asks_for_this_accounts_updates(wire):
     assert session.client_id == 11
     assert session.asked('accountUpdates') == [wire.account]
     assert 'openOrders' in session.names(), 'a wrapper that places orders must not connect read-only'
-    assert client.ib.managedAccounts() == [wire.account]
+    # The login manages two accounts and lists the master first: the updates
+    # asked for above are the wrapper's own account's because it NAMED it.
+    assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_FAKE'] and wire.account == 'DU_FAKE'
     # ... and the history client beside it is made once, on the next client id
     assert client.history_worker is not None and client.history_worker.ib_client_id == 12
 
@@ -328,7 +330,9 @@ def test_today_the_answer_to_the_next_request_is_taken_for_the_abandoned_start_u
     from trader.common.ib_compat import forget_unanswered
     assert forget_unanswered(client.ib, 'positions') is True
     positions = wire.run(asyncio.wait_for(client.ib.reqPositionsAsync(), 30))
-    assert [(p.contract.conId, float(p.position)) for p in positions] == [(BHP.conId, -40.0)]
+    # (the library's answer is every managed account's positions, the master's first)
+    assert [(p.account, p.contract.conId, float(p.position)) for p in positions] == [
+        ('DF_MASTER', AAPL.conId, 9000.0), ('DF_MASTER', 272093, -310.0), ('DU_FAKE', BHP.conId, -40.0)]
 
 
 def test_an_unqualified_contract_is_refused_by_the_library_before_anything_is_sent(wire):
