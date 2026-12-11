@@ -15,6 +15,13 @@ every book it can meet -
    told (a non-zero exit status, and for a refusal the server's own reason). The
    stops were cancelled in step 2: a position that is skipped after that is open
    AND unprotected.
+4. *Never twice.* Whatever is not answered - the cancel-all, any of the closes;
+   the client's own timeout, a dropped connection, a reply that cannot be read -
+   no position is sent a second order, through the direct order entry or any
+   other; what IS sent is still nothing but the book's own closing orders, after
+   the one cancel-all; and the exit status says the liquidation is incomplete. A
+   close that was not answered may be working all the same: a second one, sent
+   when the first has filled, opens the opposite position.
 
 HOW the command words its report is not part of this: the lines it prints today
 are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
@@ -33,6 +40,13 @@ operator-owned positions; the hand-over to the executor is not this file's.
 BUG-76: the loop over positions has no isolation, and ``MMR.close_position`` lets an
 RPC timeout out as an exception - the first close that does not answer ends the
 liquidation. Statement 3 is xfail(strict) for a close that raises.
+
+Statement 4 holds today, and has to go on holding under whatever repairs BUG-76:
+it does not say HOW MANY of the other positions are attempted (that is statement
+3), only that nothing is sent twice and nothing else is sent. Until it was
+written, the only tests in which a close's RPC raised were the strict xfails -
+which fail today whatever is sent - so a ``close_position`` that tried again
+after a timeout passed every test.
 
 Found while writing this file, and xfail(strict) under its own marker: the
 cancel-all in step 2 has no isolation either. One that does not answer ends the
@@ -199,6 +213,58 @@ class TestOneFailureNeverStrandsTheRest:
         assert result.returncode == 1
 
 
+# What a call that is not answered ends in. Once the request has left, the
+# client's own verdict is a timeout (its two wordings); a connection that broke,
+# or a failure on the far side, comes back as one of the others. A second attempt
+# keyed on ANY of them is the same duplicate.
+_NOT_ANSWERED = st.sampled_from([
+    (TimeoutError, 'RPC place_order_simple timed out after 30s; outcome UNKNOWN'),
+    (TimeoutError, 'RPC place_order_simple: reply unavailable after submission; outcome UNKNOWN'),
+    (ConnectionError, 'trader_service closed the connection'),
+    (ConnectionResetError, 'Connection reset by peer'),
+    (OSError, 'Bad file descriptor'),
+    (RuntimeError, 'RPC error (ZMQError): Socket operation on non-socket'),
+]).map(lambda failure: failure[0](failure[1]))
+
+
+def _never_answers(error):
+    def unanswered(*args, **kwargs):
+        raise error
+    return unanswered
+
+
+class TestNeverTwice:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), cancel=st.sampled_from(['answered', 'refused', 'not answered']))
+    def test_whatever_is_not_answered_no_position_is_sent_a_second_order(self, book, data, cancel):
+        """Any subset of the closes is not answered, each in its own way (and any of
+        the others refused); the cancel-all is answered, refused or not answered
+        either - at least one call of the liquidation gets no answer. Then no
+        position is sent more than one order; every order that is sent is one of
+        the book's closing orders (own conId, reducing side, size held); besides its
+        reads the command asked trader_service for ONE cancel-all, before any
+        close, and for those closes - nothing through any other order entry, no
+        second cancel; and the exit status is 1.
+
+        How many of the OTHER positions are attempted is statement 3 (BUG-76,
+        above). This is what a repair of it may not break."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        silent = data.draw(st.dictionaries(st.sampled_from(open_ids), _NOT_ANSWERED,
+                                           min_size=0 if cancel == 'not answered' else 1))
+        refused = set(data.draw(st.lists(st.sampled_from(open_ids), unique=True))) - set(silent)
+        answers = {'refused': {'cancel_all': lambda: SuccessFail.fail(error='cancel failed: not connected')},
+                   'not answered': {'cancel_all': _never_answers(TimeoutError(
+                       'RPC cancel_all timed out after 30s; outcome UNKNOWN'))}}.get(cancel, {})
+        rpc = AccountRpc(book, refuses=refused, raises=silent, **answers)
+        result = _liquidate(rpc, '--yes')
+        sent = Counter(rpc.orders)
+        assert not {order: times for order, times in sent.items() if times > 1}, 'a position was sent a second order'
+        assert set(sent) <= set(_closes(book)), f'not a closing order of this book: {set(sent) - set(_closes(book))}'
+        assert _cancelled_before_any_close(rpc)
+        assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+        assert result.returncode == 1
+
+
 class TestPinnedRegressions:
     @BUG_76
     def test_the_first_close_times_out_and_the_short_behind_it_is_never_attempted(self):
@@ -220,3 +286,34 @@ class TestPinnedRegressions:
         assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None),
                               SentOrder(37018770, 'T', 'BUY', 34.0, True, None)]
         assert rpc.refusals[9599491] in result.flat and result.returncode == 1
+
+    def test_a_close_that_times_out_is_not_sent_a_second_time(self):
+        """The wrong implementation statement 4 was written against: a
+        ``close_position`` that sends the order again when the first attempt timed
+        out. The BUG-76 book; F's close times out. SELL 100 F went out ONCE - sent
+        twice, the second is a short of 100 F as soon as the first has filled.
+        (Whether T is attempted after it is BUG-76, above.)"""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, raises={9599491})
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders.count(SentOrder(9599491, 'F', 'SELL', 100.0, True, None)) == 1
+        assert set(rpc.orders) <= set(_closes(book)) and len(set(rpc.orders)) == len(rpc.orders)
+        assert _cancelled_before_any_close(rpc)
+        assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+        assert result.returncode == 1
+
+    def test_nor_is_one_whose_connection_dropped_after_an_earlier_close_was_answered(self):
+        """A fractional long in Sydney whose close is answered, then a short there
+        whose close ends in a dropped connection: each was sent once, on its own
+        side, for its own size - and nothing else was asked for but the one
+        cancel-all before them."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        rpc = AccountRpc(book, raises={4036812: ConnectionError('trader_service closed the connection')})
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders == [SentOrder(500001, 'WDS', 'SELL', 7.5, True, None),
+                              SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
+        assert rpc.more_than_reads == ['cancel_all', 'place_order_simple', 'place_order_simple']
+        assert result.returncode == 1
