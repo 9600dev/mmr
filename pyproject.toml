@@ -872,4 +872,25 @@ pytest_add_cli_args_test_selection = [
     "tests/test_strategy_pnl_ledger.py",
     "tests/test_ledger_unknown_prices.py",
     "tests/test_proposal_fill_outcome.py",
+    # U10 (2026-12-12), BUG-54: what the executor says about a disaster stop
+    # that cannot be priced - the exact line, once per holding per process,
+    # from both places the plan can come back empty, and never beside a stop
+    # of the holding that is still working. This file is what constrains
+    # AutoExecutor._warn_stop_unpriceable and its two call sites in
+    # _ensure_protective. The pins in test_executor_holding_scenarios.py
+    # (listed above) ask for "a stop or a word about it", and any line at
+    # WARNING or above that mentions protection or a stop is such a word -
+    # the executor's own "protection repair deferred" ERROR included, which
+    # is what a report that raises leaves behind. Of mutmut's 67 mutants of
+    # that code this file kills 63; the other four are equivalent: the
+    # default of position.get('cost_evaluable') under `not` (None reads as
+    # False) and the tag string of the deduplication key (the only 5-tuple
+    # _warn_once is ever handed).
+    # NOT tests/test_executor_unpriceable_stop_exits.py: it drives each exit
+    # with the report and with the report switched off and compares the two.
+    # A report cannot change what is compared (that is what the file shows),
+    # what it asserts about the line itself is asserted here already, and its
+    # forty-odd executor runs (ten seconds) would be paid again by every
+    # surviving mutant of the executor functions an exit passes through.
+    "tests/test_executor_unpriceable_stop.py",
 ]
