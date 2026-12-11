@@ -12,6 +12,13 @@ It is never a different order. The harm is an agent that says "sell" and buys,
 says 300 shares and sends 300 units of currency, or states a limit price and gets
 a market order.
 
+The option helpers (``buy_option`` / ``sell_option``) are order helpers too and
+reach the same order entry. For them the instrument is the option the caller
+named - underlying, expiry, strike and RIGHT - and the size a number of
+contracts: a put that is sent as a call, a sale sent as a purchase and a limit
+sent at the market are each a different order. (Stated at the end of this file,
+through the real ``MMR.buy_option`` / ``MMR.sell_option``.)
+
 The path is the real one end to end: the helper's own argv, the real CLI parser,
 ``main()`` and dispatch, the real ``MMR.buy`` / ``MMR.sell``, down to the arguments
 of the order-entry RPC, read back as one ``OrderRequest`` in the caller's words
@@ -23,10 +30,14 @@ BUG-77: the contradictory request - ``market=True`` together with a limit price 
 is sent, with both flags, and the server builds a market order from it. That
 property is xfail(strict) until a layer refuses the pair (owner decision 22 is
 which one).
+The option helpers send the same pair the same way; BUG-77 is registered for
+``buy`` / ``sell``, so for them the property is xfail(strict) under a marker of
+its own.
 """
 from __future__ import annotations
 
 import asyncio
+import datetime as dt
 
 import pytest
 from hypothesis import given, settings
@@ -163,3 +174,120 @@ class TestPinnedRegressions:
         (limit,) = session.ask(side, 'AMD', limit_price=90, quantity=10)
         assert _is_the_order_named(market, side, 'AMD', quantity=10.0, market=True)
         assert _is_the_order_named(limit, side, 'AMD', quantity=10.0, limit_price=90.0)
+
+
+# --------------------------------------------------------------------------- the option helpers
+
+BUG_77_OPTIONS = pytest.mark.xfail(strict=True, reason=(
+    'BUG-77, through the option helpers (WP-29 finding): buy_option / sell_option with market=True and a limit '
+    'price send both flags exactly as buy / sell do; nothing refuses the pair and a market order is built'))
+
+
+class _OptionEntry:
+    """One agent session placing option orders, and what it made trader_service see."""
+
+    def __init__(self, mode: str = 'host'):
+        self.module, self.fake = load_helpers(mode)
+
+    def ask(self, helper: str, underlying: str, expiration: str, strike, right: str, quantity, **price):
+        """Call the helper; return the orders that reached the order entry, each as
+        (the option the SDK was asked to resolve, the request that was received)."""
+        resolved: list = []
+        rpc = RecordingRpc(place_order_simple=lambda **order: SuccessFail.success())
+        sdk = sdk_over(rpc)
+
+        def resolve(asked, expiry, at_strike, of_right):
+            resolved.append((asked, expiry, at_strike, of_right))
+            return Contract(conId=7000 + len(resolved), symbol=str(asked), secType='OPT', exchange='SMART',
+                            currency='USD', lastTradeDateOrContractMonth=str(expiry).replace('-', ''),
+                            strike=float(at_strike), right=str(of_right), multiplier='100')
+
+        sdk._resolve_option_contract = resolve
+        self.fake.respond = InProcessMmr(sdk)
+        try:
+            asyncio.run(getattr(self.module.MMRHelpers, helper)(underlying, expiration, strike, right, quantity,
+                                                                **price))
+        except (ValueError, TypeError):
+            pass                                         # a helper that refuses the request sends nothing
+        sent = order_requests(rpc)
+        assert len(resolved) >= len(sent)
+        return [(resolved[-1], request) for request in sent]
+
+
+def _is_the_option_order_named(order, helper, underlying, expiration, strike, right, quantity, *,
+                               limit_price=None, market=False) -> bool:
+    """That option - underlying, expiry, strike and right - on the side the helper is
+    named for, that many contracts, that price type; and nothing riding along."""
+    option, request = order
+    return (option == (underlying, expiration, float(strike), right)
+            and request == OrderRequest(symbol=underlying, sec_type='OPT',
+                                        side='BUY' if helper == 'buy_option' else 'SELL', quantity=float(quantity),
+                                        amount=None, limit_price=limit_price, market=market))
+
+
+_option_helpers = st.sampled_from(['buy_option', 'sell_option'])
+_underlyings = st.sampled_from(['AAPL', 'SPY', 'BHP', 'BRK B', 'ES'])
+_expiries = st.dates(min_value=dt.date(2026, 12, 18), max_value=dt.date(2029, 12, 21)).map(dt.date.isoformat)
+_strikes = st.one_of(st.integers(min_value=1, max_value=10_000),
+                     st.floats(min_value=0.5, max_value=10_000, allow_nan=False, allow_infinity=False))
+_rights = st.sampled_from(['C', 'P'])
+_contracts = st.one_of(st.integers(min_value=1, max_value=5_000),
+                       st.floats(min_value=0.01, max_value=5_000, allow_nan=False, allow_infinity=False))
+
+
+class TestTheOptionOrderNamedIsTheOptionOrderSent:
+    @_SETTINGS
+    @given(helper=_option_helpers, underlying=_underlyings, expiration=_expiries, strike=_strikes, right=_rights,
+           quantity=_contracts, price=_price, mode=st.sampled_from(['host', 'container']))
+    def test_a_complete_request_is_sent_once_and_exactly_as_named(self, helper, underlying, expiration, strike,
+                                                                  right, quantity, price, mode):
+        """Both helpers, both rights, both price types, every expiry, strike and number
+        of contracts, from the host and through the container: one order, for the
+        option that was named, on the side that was asked for. A put is never sent
+        as a call, a sale never as a purchase, a limit never at the market."""
+        orders = _OptionEntry(mode).ask(helper, underlying, expiration, strike, right, quantity, **price)
+        assert len(orders) == 1, f'{len(orders)} orders for one request'
+        assert _is_the_option_order_named(orders[0], helper, underlying, expiration, strike, right, quantity,
+                                          **{k: float(v) if k == 'limit_price' else v for k, v in price.items()})
+
+    @_SETTINGS
+    @given(helper=_option_helpers, underlying=_underlyings, expiration=_expiries, strike=_strikes, right=_rights,
+           quantity=_contracts)
+    def test_a_request_without_a_price_type_sends_nothing(self, helper, underlying, expiration, strike, right,
+                                                          quantity):
+        """Half an order is no order: neither market nor limit."""
+        assert _OptionEntry().ask(helper, underlying, expiration, strike, right, quantity) == []
+
+    @BUG_77_OPTIONS
+    @_SETTINGS
+    @given(helper=_option_helpers, underlying=_underlyings, expiration=_expiries, strike=_strikes, right=_rights,
+           quantity=_contracts, limit_price=_prices)
+    def test_a_request_that_names_both_price_types_sends_nothing(self, helper, underlying, expiration, strike,
+                                                                 right, quantity, limit_price):
+        """market=True AND a limit price, for an option as for a share: whichever the
+        caller meant, sending either is a guess."""
+        assert _OptionEntry().ask(helper, underlying, expiration, strike, right, quantity, market=True,
+                                  limit_price=limit_price) == []
+
+
+class TestPinnedOptionRegressions:
+    @pytest.mark.parametrize('right', ['C', 'P'])
+    @pytest.mark.parametrize('helper', ['buy_option', 'sell_option'])
+    def test_each_helper_sends_each_right_at_each_price_type(self, helper, right):
+        """Two wrong helpers that passed every test (2026-12-11): `buy_option` that
+        always sent a call - a put purchase became a call purchase - and
+        `sell_option` that sent a limit request at the market. Each helper, each
+        right, each price type, by name."""
+        session = _OptionEntry()
+        (market,) = session.ask(helper, 'AAPL', '2027-01-15', 245.0, right, 5, market=True)
+        (limit,) = session.ask(helper, 'AAPL', '2027-01-15', 245.0, right, 5, limit_price=2.85)
+        assert _is_the_option_order_named(market, helper, 'AAPL', '2027-01-15', 245.0, right, 5, market=True)
+        assert _is_the_option_order_named(limit, helper, 'AAPL', '2027-01-15', 245.0, right, 5, limit_price=2.85)
+
+    @BUG_77_OPTIONS
+    @pytest.mark.parametrize('helper', ['buy_option', 'sell_option'])
+    def test_market_true_with_a_limit_of_2_85_on_five_contracts(self, helper):
+        """BUG-77's pair through the option helpers: MMRHelpers.buy_option('AAPL',
+        '2027-01-15', 245.0, 'P', 5, market=True, limit_price=2.85) reaches the order
+        entry as market_order=True beside limit_price=2.85."""
+        assert _OptionEntry().ask(helper, 'AAPL', '2027-01-15', 245.0, 'P', 5, market=True, limit_price=2.85) == []
