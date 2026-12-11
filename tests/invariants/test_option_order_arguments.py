@@ -19,10 +19,19 @@ What is stated, for ALL underlyings, expiry dates, strikes, rights, sizes and
 price instructions:
 
   1. IB is asked for the option that was named.
+     It is asked about a contract of the SIZE the order is then sent on:
+     asked about a mini - a tenth of the shares - IB answers truthfully about
+     a mini, and the order goes out claiming the full size.
   2. Exactly one order reaches the server; its side is the method's, its
      size and price instruction are the caller's, its contract is the one IB
      answered with, it is never sized from an amount, and the caller is told
      what the server answered.
+     Nothing rides on it that changes the price the caller gave: under the
+     server's ``debug`` flag a limit of 1.00 reaches the broker as 1.10 (a
+     sale) or 0.81 (a purchase), and is answered as a success.
+     The contract is IB's answer in every field the server reads - identity,
+     security type, currency, size and route: the server decides which checks
+     an order meets, and what it is worth, from its contract.
   3. An order with no price instruction is refused before anything is asked
      or sent.
   4. When IB answers with more than one contract, nothing is ordered
@@ -83,6 +92,9 @@ def test_ib_is_asked_for_the_option_that_was_named(method, symbol, expiry, strik
     assert question.strike == strike
     assert question.right == right.upper()
     assert question.currency and question.exchange, 'an unrouted, currency-less query is answered with every listing'
+    order, = desk.orders
+    assert not question.multiplier or float(question.multiplier) == float(order['contract'].multiplier), (
+        'IB was asked about a contract of another size than the one the order is sent on')
 
 
 @_SETTINGS
@@ -104,11 +116,36 @@ def test_exactly_one_order_reaches_the_server_and_it_is_the_one_given(
     assert order['limit_price'] == limit
     assert order['market_order'] is market
     assert not order['stop_loss_percentage']
+    assert not order['debug'], 'under the debug flag the server moves the limit price by ten percent'
     contract = order['contract']
     assert contract is not None and contract.conId == con_id
     assert (contract.lastTradeDateOrContractMonth, contract.strike, contract.right) == (
         expiry.strftime('%Y%m%d'), strike, right.upper())
     assert told is answer, 'the caller is told what the server answered, nothing else'
+
+
+_venues = st.sampled_from(['SMART', 'CBOE', 'ISE', 'PHLX'])
+
+
+@_SETTINGS
+@given(method=st.sampled_from(sorted(SIDES)), symbol=_symbols, con_id=_con_ids, venue=_venues,
+       listed_on=st.sampled_from(['', 'CBOE', 'AMEX']))
+def test_the_contract_ordered_is_in_every_field_the_one_ib_answered_with(method, symbol, con_id, venue, listed_on):
+    """The server judges an order by its CONTRACT, not by what the caller
+    meant: the security type decides which checks apply (a currency pair
+    skips the margin preview and the size cap), the multiplier what the
+    order is worth, the currency how that converts, the exchange where it is
+    sent. An option answered by IB is ordered as that option."""
+    row = definition(conId=con_id, symbol=symbol, secType='OPT', exchange=venue, primaryExchange=listed_on,
+                     currency='USD', multiplier='100')
+    desk = OptionDesk([row])
+    getattr(sdk_over(desk), method)(symbol, '2026-03-20', 250.0, 'C', 1, market=True)
+    order, = desk.orders
+    contract = order['contract']
+    assert (contract.conId, contract.symbol, contract.secType, contract.currency) == (
+        row.conId, row.symbol, row.secType, row.currency)
+    assert (contract.exchange, contract.primaryExchange) == (row.exchange, row.primaryExchange)
+    assert float(contract.multiplier) == float(row.multiplier)
 
 
 @_SETTINGS
