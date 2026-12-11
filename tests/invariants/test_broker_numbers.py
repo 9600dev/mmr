@@ -319,12 +319,31 @@ class TestOnlyARealNumberLandsOnAnOrder:
 #        spells them, a NaN, an infinity, a magnitude of 1e300 or more, text
 #        that is no number, and anything that is not text and prints as one of
 #        those.
-#     7. A number in, that number out, as a ``float``: zero and negatives
-#        included, and the sentinels' neighbours, and the sentinels written
-#        any other way (the match is by exact spelling).
+#        "A number" is text that BOTH parsers a row meets read as one: the
+#        library's ``Decimal``, which is asked whether the row holds a number
+#        at all, and ``float()``, which reads it. Text only one of them reads
+#        is no number: an underscore or a control character ``float()``
+#        refuses ('250000_', '\x1c250000'), and an exponent no ``Decimal``
+#        can hold ('0e1000000000000000000'), which ``float()`` reads as a zero.
+#     7. A number in (in the sense of 6: text both parsers read), that number
+#        out, as a ``float``: zero and negatives included, and the sentinels'
+#        neighbours, and the sentinels written any other way (the match is by
+#        exact spelling). A zero is a number up to the last exponent a
+#        ``Decimal`` can hold, 999999999999999999 upwards and
+#        -1999999999999999997 downwards.
 #     8. It reads nothing its predecessor did not read: whatever comes back is
 #        None or exactly what ``float()`` made of the same text. And it never
 #        raises, whatever it is handed.
+#     9. It refuses nothing that is a balance. Text ``float()`` read as a
+#        number other than zero - finite, below 1e300, not spelled as a
+#        sentinel - comes back as that number, however it is written. A zero
+#        comes back as zero unless its exponent is one no ``Decimal`` can hold
+#        (nineteen digits or more): that is all this reader gives up of what
+#        ``float()`` read, and it is never an amount.
+#
+# As first written, 7 took "a number" to be whatever ``float()`` reads, and
+# was false for the last kind of text named under 6:
+# ``account_money('0e1000000000000000000')`` is None. 9 states what was meant.
 
 from trader.common.ib_compat import account_money  # noqa: E402
 
@@ -343,10 +362,17 @@ class _StrRaises:
 def _a_row_with_a_number(draw):
     """``(text as the row holds it, the float it means)``. The number is drawn
     first and then written down, so what it means is known without parsing."""
-    kind = draw(st.sampled_from(['float', 'money', 'integer', 'neighbour']))
+    kind = draw(st.sampled_from(['float', 'money', 'integer', 'neighbour', 'zero with an exponent']))
     if kind == 'integer':
         whole = draw(st.integers(min_value=-10 ** 18, max_value=10 ** 18))
         text, number = str(whole), float(whole)
+    elif kind == 'zero with an exponent':
+        # Zero is zero whatever its exponent - up to the last one a Decimal
+        # can hold in either direction (decimal.MAX_EMAX, decimal.MIN_ETINY).
+        exponent = draw(st.one_of(
+            st.integers(min_value=-1999999999999999997, max_value=999999999999999999),
+            st.sampled_from([999999999999999999, -1999999999999999997, 400, -400, 0])))
+        text, number = f'0e{exponent}', 0.0
     elif kind == 'neighbour':
         whole = draw(st.sampled_from([2 ** 31 - 2, 2 ** 31, -(2 ** 31 - 1), 2 ** 63 - 2, 2 ** 63, -(2 ** 63 - 1)]))
         text, number = str(whole), float(whole)
@@ -379,6 +405,27 @@ _BEYOND_THE_BOUND = st.one_of(
     st.floats(max_value=-_MONEY_BOUND, allow_nan=False, allow_infinity=False),
 ).flatmap(lambda number: st.sampled_from([repr(number), repr(number).upper(), number, Decimal(repr(number))]))
 
+
+@st.composite
+def _text_with_an_exponent_no_decimal_can_hold(draw):
+    """Text ``float()`` reads, as a zero, and ``Decimal`` does not: its
+    exponent is past the last one a ``Decimal`` can hold - 999999999999999999
+    upwards, -1999999999999999997 downwards (``decimal.MAX_EMAX``,
+    ``decimal.MIN_ETINY``). Upwards the digits are a zero (anything else is an
+    infinity to ``float()``); downwards they are anything, and ``float()``
+    underflows to a zero."""
+    sign = draw(st.sampled_from(['', '-', '+']))
+    e = draw(st.sampled_from(['e', 'E', 'e+', 'E+']))
+    if draw(st.booleans()):
+        digits = draw(st.sampled_from(['0', '00', '000']))
+        exponent = draw(st.one_of(st.integers(10 ** 18, 10 ** 18 + 9), st.integers(10 ** 18, 10 ** 30)))
+        return f'{sign}{digits}{e}{exponent}'
+    digits = draw(st.sampled_from(['0', '00', '1', '6', '25', '250000']))
+    exponent = draw(st.one_of(st.integers(1999999999999999998, 1999999999999999998 + 9),
+                              st.integers(1999999999999999998, 10 ** 30)))
+    return f'{sign}{digits}{e[0]}-{exponent}'
+
+
 _A_ROW_WITH_NO_NUMBER = st.one_of(
     st.sampled_from(_UNSET_AS_SPELLED),
     # values that are not text and PRINT as the sentinels
@@ -391,6 +438,9 @@ _A_ROW_WITH_NO_NUMBER = st.one_of(
     st.none(), st.booleans(), _TEXT_WITH_NO_NUMBER,
     st.sampled_from([Decimal('sNaN'), 10 ** 400, -(10 ** 400), 1 + 2j, b'250000']),
     st.builds(_NoFloat), st.builds(_StrRaises), st.just([]), st.just([1.5]), st.just({}), st.just((1.0,)),
+    # text only ONE of the two parsers reads: an exponent no Decimal can hold
+    # (the other kind, text only the library reads, has its own test below)
+    _text_with_an_exponent_no_decimal_can_hold(),
 )
 
 
@@ -431,6 +481,23 @@ class TestAnAccountRowWithNoNumberIsNeverMoney:
             float(text)                       # unreadable to the reader these rows had
         assert account_money(text) is None    # and still unreadable
 
+    @_SETTINGS
+    @given(text=_text_with_an_exponent_no_decimal_can_hold())
+    def test_text_only_float_reads_is_no_money_and_was_only_ever_a_zero(self, text):
+        assert float(text) == 0.0             # a zero to the reader these rows had
+        with pytest.raises(ArithmeticError):
+            Decimal(text)                     # nothing to the parser the library asks
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text', [
+        '0e1000000000000000000', '-0e+99999999999999999999', '-6E-78049024703215312753',   # found by the review
+        '00e1000000000000000000', '0.00e1000000000000000002', ' 0e1000000000000000000 ',
+        '0e-1999999999999999998', '0.0e-1999999999999999997', '1e-1999999999999999998', '2.5e-1999999999999999997',
+    ])
+    def test_an_exponent_past_what_a_decimal_can_hold_is_no_money(self, text):
+        assert float(text) == 0.0
+        assert account_money(text) is None
+
 
 class TestAnAccountRowWithANumberIsReadAsThatNumber:
     @_SETTINGS
@@ -459,6 +526,94 @@ class TestAnAccountRowWithANumberIsReadAsThatNumber:
     def test_the_bound_is_1e300_exactly(self, text, means):
         assert account_money(text) == means
 
+    @pytest.mark.parametrize('text', [
+        '0e999999999999999999', '00e999999999999999999', '0.0e1000000000000000000', '0.00e1000000000000000001',
+        '0e-1999999999999999997', '0.0e-1999999999999999996', '1e-1999999999999999997', '2.5e-1999999999999999996',
+        '250000e-1999999999999999997', '0e400', '-0e-400', '1e-400',
+    ])
+    def test_a_zero_up_to_the_last_exponent_a_decimal_can_hold_is_the_number_zero(self, text):
+        # The neighbours of the rows that are no number for their exponent.
+        assert account_money(text) == 0.0 and type(account_money(text)) is float
+
+
+# ARABIC-INDIC DIGIT ZERO .. NINE (U+0660 .. U+0669): digits float() and Decimal both read.
+_ARABIC_INDIC = str.maketrans('0123456789', ''.join(chr(0x660 + digit) for digit in range(10)))
+# Whitespace float() strips: the ASCII kinds, and NO-BREAK SPACE, EM SPACE and IDEOGRAPHIC SPACE.
+_PADDING = st.sampled_from(['', '', ' ', '\t', '\n', ' \r\n', '\x0b', '\x0c',
+                            chr(0xa0), chr(0x2003), chr(0x3000)])
+
+
+@st.composite
+def _text_float_reads(draw):
+    """Text ``float()`` reads, written every way a float literal can be: a
+    sign, digits (with single underscores between them, or in another
+    script), a point on either side of them, an exponent of any length,
+    whitespace around it. What it means is whatever ``float()`` says: this is
+    for the property that compares the reader with its predecessor."""
+    digits = st.text(alphabet='0123456789', min_size=1, max_size=25)
+    whole = draw(st.one_of(st.just(''), digits, st.sampled_from(['0', '00', '250000', '2147483647'])))
+    fraction = draw(st.one_of(st.just(''), digits, st.sampled_from(['0', '00', '87'])))
+    if not whole and not fraction:
+        whole = '0'
+    if len(whole) > 1 and draw(st.booleans()):
+        cut = draw(st.integers(min_value=1, max_value=len(whole) - 1))
+        whole = f'{whole[:cut]}_{whole[cut:]}'
+    mantissa = whole + (f'.{fraction}' if fraction or (whole and draw(st.booleans())) else '')
+    if draw(st.integers(min_value=0, max_value=7)) == 0:
+        mantissa = mantissa.translate(_ARABIC_INDIC)
+    exponent = draw(st.one_of(
+        st.just(''),
+        st.integers(min_value=0, max_value=400).map(str),
+        st.integers(min_value=10 ** 18 - 40, max_value=10 ** 18 + 40).map(str),
+        st.integers(min_value=2 * 10 ** 18 - 40, max_value=2 * 10 ** 18 + 40).map(str),
+        st.integers(min_value=0, max_value=10 ** 30).map(str),
+        st.text(alphabet='0123456789', min_size=1, max_size=45)))
+    if exponent:
+        exponent = draw(st.sampled_from(['e', 'E'])) + draw(st.sampled_from(['', '+', '-'])) + exponent
+    return draw(_PADDING) + draw(st.sampled_from(['', '', '-', '+'])) + mantissa + exponent + draw(_PADDING)
+
+
+def _digits_of_its_exponent(text: str) -> int:
+    """How many digits the exponent of a number's text is written with, its
+    leading zeros aside; 0 when it has none."""
+    _, _, exponent = text.strip().lower().partition('e')
+    return len(exponent.lstrip('+-').replace('_', '').lstrip('0'))
+
+
+class TestAnAccountRowThatIsABalanceIsNeverRefused:
+    """Property 9, the other side of 8. For ALL text ``float()`` reads: what
+    this reader makes of it is what ``float()`` made of it - except a
+    sentinel as spelled, 1e300 and beyond, and a zero whose exponent no
+    ``Decimal`` can hold. So a number that is not zero is never "could not be
+    read", however it is written."""
+
+    @settings(max_examples=3000, deadline=None)
+    @given(text=st.one_of(
+        _text_float_reads(),
+        st.floats(allow_nan=False, allow_infinity=False).map(repr),
+        st.integers(min_value=-2 ** 70, max_value=2 ** 70).map(str),
+        st.decimals(min_value=-10 ** 13, max_value=10 ** 13, places=2).map(str),
+        _text_with_an_exponent_no_decimal_can_hold(),
+        _a_row_with_a_number().map(lambda pair: pair[0]).filter(lambda value: isinstance(value, str))))
+    def test_what_float_read_is_read_unless_it_is_a_sentinel_past_the_bound_or_a_zero_far_out(self, text):
+        was = float(text)                     # the generators' promise: the previous reader read it
+        answer = account_money(text)
+        if text in _UNSET_AS_SPELLED or not math.isfinite(was) or abs(was) >= _MONEY_BOUND:
+            assert answer is None
+        elif was != 0.0:
+            assert type(answer) is float and answer == was, 'a balance read as "could not be read"'
+        elif answer is None:
+            assert _digits_of_its_exponent(text) >= 19, 'a zero refused for something other than its exponent'
+        else:
+            assert type(answer) is float and answer == 0.0
+
+    @pytest.mark.parametrize('text, digits', [
+        ('250000', 0), ('2.5e5', 1), ('2.5E+05', 1), (' 0e-0400\n', 3), ('0e1000000000000000000', 19),
+        ('-6E-78049024703215312753', 20), ('0e999999999999999999', 18), ('1_0e1_0', 2),
+    ])
+    def test_the_count_of_exponent_digits_that_property_uses(self, text, digits):
+        assert _digits_of_its_exponent(text) == digits
+
 
 class TestAnAccountRowIsReadNoWiderThanBefore:
     @settings(max_examples=2000, deadline=None)
@@ -467,7 +622,8 @@ class TestAnAccountRowIsReadNoWiderThanBefore:
         st.text(max_size=10),
         st.floats(allow_nan=True, allow_infinity=True).map(repr),
         st.integers(min_value=-2 ** 70, max_value=2 ** 70).map(str),
-        _A_ROW_WITH_NO_NUMBER, _a_row_with_a_number().map(lambda pair: pair[0])))
+        _A_ROW_WITH_NO_NUMBER, _a_row_with_a_number().map(lambda pair: pair[0]),
+        _text_float_reads()))
     def test_the_answer_is_none_or_what_float_made_of_the_same_text_and_it_never_raises(self, value):
         answer = account_money(value)                    # must not raise, whatever this is
         if answer is None:
