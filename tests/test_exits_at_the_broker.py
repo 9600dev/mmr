@@ -1,12 +1,11 @@
-"""What an exit is when it reaches the broker: the differential check of BUG-61's fixes, kept.
+"""What an exit is when it reaches the broker: the differential check of BUG-61's fix, kept.
 
-Two repairs were made on 2026-12-11: ``order_notional`` no longer reports a
-product that underflows as a valuation of zero, and ``debug=True`` shades a BUY
-limit once instead of twice. Both sit on the order path, so before they were
-accepted one set of scenarios was run through the real stack on the tree
-before them (768b2d5) and on the tree after, and what the recording broker was
-sent was compared. This file is that set, with the orders written down, so that
-the comparison can be repeated and goes on running.
+One repair was made on 2026-12-11: ``order_notional`` no longer reports a
+product that underflows as a valuation of zero. It sits on the order path, so
+before it was accepted one set of scenarios was run through the real stack on
+the tree before it (768b2d5) and on the tree after, and what the recording
+broker was sent was compared. This file is that set, with the orders written
+down, so that the comparison can be repeated and goes on running.
 
 Every row is one order as it crossed the IB adapter (``tests/staged_broker.py``;
 the RPC handler, the Trader, the gates, the chokepoint, reduction coordination
@@ -18,20 +17,24 @@ and the durable intent journal above it are the real ones):
 ``cancels`` are the order ids the placement cancelled on the way.
 
 THE RESULT OF THE COMPARISON. On 768b2d5 every scenario here produces exactly
-these orders and cancels, with one exception that the fix intends and this
-file marks ``# 0.81x before``: the limit price of a BUY LIMIT built with
-``debug=True`` (16.20 for a limit of 20.00, now 18.00). Nothing else about
-those orders differs, and no order without ``debug`` differs at all - in
-particular none of the thirteen exits whose own value underflows, for which
-the only thing that changed is the ``notional_evaluable`` flag of their audit
-row. To repeat it: copy this file into a checkout of 768b2d5 and run it; the
-seven scenarios with a marked row fail on that row's limit price (16.2 or
-1.62 where 18.0 or 1.8 is written), the other forty-one pass.
+these orders and cancels: nothing that reaches the broker differs - in
+particular for none of the thirteen exits whose own value underflows, for
+which the only thing that changed is the ``notional_evaluable`` flag of their
+audit row. To repeat it: copy this file into a checkout of 768b2d5 and run
+it; every test passes there as it does here.
 
-What the fixes newly REFUSE is not here: these are exits, the flips that
+What the fix newly REFUSES is not here: these are exits, the flips that
 contain one (with the opening half the gates let through), and the bracket
 whose legs are exits by construction. For the refusals see
-``tests/test_notional_underflow_paths.py`` and ``tests/test_debug_limit_shading.py``.
+``tests/test_notional_underflow_paths.py``.
+
+``debug=True`` IS NOT IN THIS SET. The second half of BUG-61 - a BUY limit
+built with ``debug`` is shaded twice, 0.81 of its limit - was repaired the same
+day and taken out again: shading once changes which orders are built under a
+cent, and with that which working protective orders a cover displaces, so it
+is the owner's decision and the code is as it was. While that repair stood
+this set held thirteen more scenarios for it; ``tests/test_debug_limit_shading.py``
+has what ``debug`` does today and the state the decision is about.
 """
 import asyncio
 import datetime as dt
@@ -381,98 +384,6 @@ async def _(run):
 
 
 # ---------------------------------------------------------------------------
-# debug=True
-# ---------------------------------------------------------------------------
-
-@scenario('debug: SELL LIMIT close', held=100, sent=[
-    ('AUDIT', 'SELL', 100.0, 'LMT', 13.2, None, None, 0, True, 'DAY', 'global')])
-async def _(run):
-    await run.do(direct(run, audit(), 'SELL', 100, limit=12.0, debug=True))
-
-
-@scenario('debug: BUY LIMIT cover of a short', other_held=-40, sent=[
-    ('OTHER', 'BUY', 40.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global')])       # 0.81x before: 16.2
-async def _(run):
-    await run.do(direct(run, other(), 'BUY', 40, limit=20.0, debug=True))
-
-
-@scenario('debug: BUY MARKET cover of a short', other_held=-40, sent=[
-    ('OTHER', 'BUY', 40.0, 'MKT', None, None, None, 0, True, 'DAY', 'global')])
-async def _(run):
-    await run.do(direct(run, other(), 'BUY', 40, debug=True))
-
-
-@scenario('debug: SELL MARKET close', held=100, sent=[
-    ('AUDIT', 'SELL', 100.0, 'MKT', None, None, None, 0, True, 'DAY', 'global')])
-async def _(run):
-    await run.do(direct(run, audit(), 'SELL', 100, debug=True))
-
-
-@scenario('debug: BUY LIMIT flip of a short, both halves', other_held=-40, sent=[
-    ('OTHER', 'BUY', 40.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global'),        # 0.81x before: 16.2
-    ('OTHER', 'BUY', 20.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global')])       # 0.81x before: 16.2
-async def _(run):
-    await run.do(direct(run, other(), 'BUY', 60, limit=20.0, debug=True))
-
-
-@scenario('debug: SELL LIMIT flip of a long, both halves', held=100, sent=[
-    ('AUDIT', 'SELL', 100.0, 'LMT', 13.2, None, None, 0, True, 'DAY', 'global'),
-    ('AUDIT', 'SELL', 50.0, 'LMT', 13.2, None, None, 0, True, 'DAY', 'global')])
-async def _(run):
-    await run.do(direct(run, audit(), 'SELL', 150, limit=12.0, debug=True))
-
-
-@scenario('debug: amount-sized BUY LIMIT cover: 400 dollars at an ask of 20.10', other_held=-40, sent=[
-    ('OTHER', 'BUY', 19.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global')])       # 0.81x before: 16.2
-async def _(run):
-    await run.do(direct(run, other(), 'BUY', None, amount=400.0, limit=20.0, debug=True))
-
-
-@scenario('no debug: BUY LIMIT cover and SELL LIMIT close', held=100, other_held=-40, sent=[
-    ('OTHER', 'BUY', 40.0, 'LMT', 20.0, None, None, 0, True, 'DAY', 'global'),
-    ('AUDIT', 'SELL', 100.0, 'LMT', 12.0, None, None, 0, True, 'DAY', 'global')])
-async def _(run):
-    await run.do(direct(run, other(), 'BUY', 40, limit=20.0))
-    await run.do(direct(run, audit(), 'SELL', 100, limit=12.0))
-
-
-@scenario('debug: BUY LIMIT cover of a short, tier on, no key', other_held=-40, sent=[
-    ('OTHER', 'BUY', 40.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global')])       # 0.81x before: 16.2
-async def _(run):
-    run.tier_on()
-    await run.do(direct(run, other(), 'BUY', 40, limit=20.0, debug=True))
-
-
-@scenario('debug: amount-sized BUY LIMIT cover, approval required', other_held=-40, sent=[
-    ('OTHER', 'BUY', 19.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global')])       # 0.81x before: 16.2
-async def _(run):
-    run.trader.require_proposal_approval = True
-    await run.do(direct(run, other(), 'BUY', None, amount=400.0, limit=20.0, debug=True))
-
-
-@scenario('debug: amount-sized SELL MARKET close, approval required', held=100, sent=[
-    ('AUDIT', 'SELL', 50.0, 'MKT', None, None, None, 0, True, 'DAY', 'global')])
-async def _(run):
-    run.trader.require_proposal_approval = True
-    await run.do(direct(run, audit(), 'SELL', None, amount=500.0, debug=True))
-
-
-@scenario('debug: BUY LIMIT cover beside its own working stop', other_held=-40, cancels=[1], sent=[
-    ('OTHER', 'BUY', 40.0, 'STP', None, 24.0, None, 0, True, 'GTC', ''),
-    ('OTHER', 'BUY', 40.0, 'LMT', 18.0, None, None, 0, True, 'DAY', 'global')])       # 0.81x before: 16.2
-async def _(run):
-    await run.do(run.api.place_standalone_order(other(), 'BUY', 40, 'STP', aux_price=24.0))
-    await run.do(direct(run, other(), 'BUY', 40, limit=20.0, debug=True))
-
-
-@scenario('debug: BUY LIMIT cover of a short option', sent=[
-    ('AUDIT', 'BUY', 3.0, 'LMT', 1.8, None, None, 0, True, 'DAY', 'global')])         # 0.81x before: 1.62
-async def _(run):
-    run.broker.hold(audit_call(), -3)
-    await run.do(direct(run, audit_call(), 'BUY', 3, limit=2.0, debug=True))
-
-
-# ---------------------------------------------------------------------------
 # The check
 # ---------------------------------------------------------------------------
 
@@ -499,8 +410,8 @@ def test_what_reaches_the_broker(name, tmp_path, monkeypatch):
 
 
 def test_the_set_is_the_one_that_was_compared():
-    """48 scenarios, 61 orders at the broker, two cancels: the size of the comparison the
+    """35 scenarios, 44 orders at the broker, one cancel: the size of the comparison the
     module docstring reports. A scenario dropped from it would otherwise go unnoticed."""
-    assert len(SCENARIOS) == 48
-    assert sum(len(sent) for _f, _k, sent, _c, _r in SCENARIOS.values()) == 61
-    assert sum(len(cancels) for _f, _k, _s, cancels, _r in SCENARIOS.values()) == 2
+    assert len(SCENARIOS) == 35
+    assert sum(len(sent) for _f, _k, sent, _c, _r in SCENARIOS.values()) == 44
+    assert sum(len(cancels) for _f, _k, _s, cancels, _r in SCENARIOS.values()) == 1

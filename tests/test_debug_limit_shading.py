@@ -1,26 +1,42 @@
-"""``debug=True`` moves a direct LIMIT order ten per cent away from the market, once.
+"""``debug=True`` on the direct order path: what it does today, and the state its repair waits on.
 
 ``debug`` is a parameter of the ``place_order_simple`` RPC and of ``MMR.buy`` /
-``MMR.sell``. Nothing in the CLI, the helpers or the dashboard sets it. A caller
-who does gets a limit order that rests instead of filling: a SELL limit ten per
-cent higher, a BUY limit ten per cent lower - "if debug, move the buy/sell by
-10%". Until 2026-12-11 the BUY side was multiplied by 0.9 twice and went out at
-0.81 of its limit (BUG-61).
+``MMR.sell``. Nothing in the CLI, the helpers or the dashboard sets it (the last
+test here reads the tree for that). A caller who does gets a LIMIT order moved
+away from the market so that it rests: "if debug, move the buy/sell by 10%". A
+SELL limit is built at 1.1 of its limit. A BUY limit is multiplied by 0.9 TWICE
+and built at 0.81 of its limit: the second half of BUG-61, pinned as a strict
+xfail in ``tests/test_standalone_boundaries.py``.
+
+THAT HALF IS NOT REPAIRED, AND WHY. Shading the BUY side once was committed on
+2026-12-11 and taken out again the same day, because it does more than move a
+resting price nearer the market. The shaded price is rounded to cents, so a
+small enough limit has no price left and the order is refused as malformed
+before anything is sent or cancelled. Today that is every BUY limit below
+0.0062 (0.81 of 0.0061 rounds to 0.00). Shaded once it is every limit below
+0.0056 - and an order that IS built is placed. A cover that is placed beside
+the caller's own working protective orders cancels them: reduction coordination
+makes room for the new exit. Measured through this stack with the once-shading
+applied: short 40, the operator's own BUY STP 40 working, BUY 40 (and BUY 15)
+LIMIT 0.0056 / 0.006 / 0.0061 with ``debug`` - the stop cancelled, the only
+working order a BUY LMT at 0.01; beside a TRAIL 20 and a STP 20, both
+cancelled; as a flip (BUY 60), the stop cancelled and an OPENING BUY 20 at
+0.01 placed as well. Today the order is refused and the protective orders stay
+working. No repair of arithmetic cancels a working protective order without
+the owner saying so; the section "Under a cent" pins that state as it is today,
+and fails if the BUY side is shaded once again.
 
 What is pinned here, on the real stack (``tests/staged_broker.py``):
 
-  * the arithmetic, for every limit in cents and both sides: ten per cent, to
-    the cent, and nothing else about the order moves;
-  * an EXIT built with ``debug`` - a BUY that covers a short - still reaches the
-    broker, with the approver tier on, with proposal approval required, beside
-    its own stop, and as the reduction half of a flip. It rests NEARER the
-    market than it used to (0.90 of its limit, not 0.81), never further;
-  * what follows for an OPENING order: the tier and the audit row read the
-    limit the order is SENT with, so a debug BUY limit above the market is
-    tiered at 0.90 of its limit.
+  * the SELL side, for every limit in cents: ten per cent up, to the cent;
+  * what holds for the BUY side whichever way that is decided: a whole number
+    of cents, at or under the limit;
+  * ``debug`` changes a limit price and nothing else - not the size, not a
+    MARKET order, not how an amount is sized;
+  * under a cent, with and without the caller's own protective orders beside
+    the order.
 """
 import ast
-import datetime as dt
 import inspect
 from decimal import Decimal
 from pathlib import Path
@@ -29,16 +45,13 @@ from types import SimpleNamespace
 import pytest
 from hypothesis import example, given, settings, strategies as st
 
-from staged_broker import ACCOUNT, audit, other, staged_stack
-from trader.data.event_store import EventType
+from staged_broker import audit, other, staged_stack
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.objects import Action
 from trader.sdk import MMR
 from trader.trading.executioner import TradeExecutioner
 from trader.trading.trading_runtime import Trader
 
-KEY = 'server-secret'
-NEEDS_KEY = 'exceeds the approver threshold'
 REPOSITORY = Path(__file__).resolve().parents[1]
 
 
@@ -69,39 +82,48 @@ def _fields(order):
 # The arithmetic
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('action, limit, sent', [
-    (Action.BUY, 100.0, 90.0),            # the register's case: it went out at 81.0
-    (Action.BUY, 20.0, 18.0),
-    (Action.BUY, 12.0, 10.8),
-    (Action.BUY, 1234.56, 1111.1),
-    (Action.BUY, 0.5, 0.45),
-    (Action.SELL, 100.0, 110.0),
-    (Action.SELL, 20.0, 22.0),
-    (Action.SELL, 12.0, 13.2),
-    (Action.SELL, 1234.56, 1358.02),
-    (Action.SELL, 0.5, 0.55),
+@pytest.mark.parametrize('limit, sent', [
+    (100.0, 110.0),
+    (20.0, 22.0),
+    (12.0, 13.2),
+    (1234.56, 1358.02),
+    (0.5, 0.55),
 ])
-def test_debug_moves_a_limit_ten_per_cent_away_from_the_market(builder, action, limit, sent):
-    order = _build(builder, action=action, market_order=False, limit_price=limit, debug=True)
+def test_debug_moves_a_sell_limit_ten_per_cent_up(builder, limit, sent):
+    order = _build(builder, action=Action.SELL, market_order=False, limit_price=limit, debug=True)
     assert float(order.lmtPrice) == sent
 
 
 @settings(max_examples=600, deadline=None)
-@given(cents=st.integers(min_value=1, max_value=100_000_000), action=st.sampled_from([Action.BUY, Action.SELL]))
-@example(cents=10_000, action=Action.BUY)
-@example(cents=12, action=Action.BUY)             # from here up, 0.81x and 0.90x are different cents
-@example(cents=1, action=Action.BUY)
-def test_for_every_limit_the_debug_price_is_ten_per_cent_off_to_the_cent(builder, cents, action):
-    """Against exact decimal arithmetic: the price sent is 0.9 (a BUY) or 1.1 (a SELL) of the
-    limit, rounded to a cent - within half a cent of it, and a whole number of cents."""
+@given(cents=st.integers(min_value=1, max_value=100_000_000))
+@example(cents=10_000)
+@example(cents=1)
+def test_for_every_sell_limit_the_debug_price_is_ten_per_cent_up_to_the_cent(builder, cents):
+    """Against exact decimal arithmetic: the price sent is 1.1 of the limit, rounded to a
+    cent - within half a cent of it, a whole number of cents, and never under the limit."""
     limit = cents / 100
-    order = _build(builder, action=action, market_order=False, limit_price=limit, debug=True)
+    order = _build(builder, action=Action.SELL, market_order=False, limit_price=limit, debug=True)
     sent = Decimal(repr(float(order.lmtPrice)))
-    exact = Decimal(cents) / 100 * (Decimal('0.9') if action == Action.BUY else Decimal('1.1'))
+    exact = Decimal(cents) / 100 * Decimal('1.1')
     assert abs(sent - exact) <= Decimal('0.005') + Decimal('0.000001')
     assert sent == sent.quantize(Decimal('0.01'))
-    # ... on the resting side of the limit, never through it
-    assert sent <= Decimal(cents) / 100 if action == Action.BUY else sent >= Decimal(cents) / 100
+    assert sent >= Decimal(cents) / 100
+
+
+@settings(max_examples=600, deadline=None)
+@given(cents=st.integers(min_value=1, max_value=100_000_000))
+@example(cents=10_000)
+@example(cents=1)
+def test_for_every_buy_limit_the_debug_price_is_whole_cents_at_or_under_the_limit(builder, cents):
+    """What holds for the BUY side whichever way BUG-61 is decided: the price is a whole
+    number of cents on the resting side of the limit, never through it. HOW FAR under is
+    the open question (0.81 of the limit today, where the comment says ten per cent) and
+    is deliberately not asserted here."""
+    limit = cents / 100
+    order = _build(builder, action=Action.BUY, market_order=False, limit_price=limit, debug=True)
+    sent = Decimal(repr(float(order.lmtPrice)))
+    assert sent == sent.quantize(Decimal('0.01'))
+    assert sent <= Decimal(cents) / 100
 
 
 @settings(max_examples=300, deadline=None)
@@ -138,48 +160,22 @@ def test_debug_does_not_change_how_an_amount_is_sized(builder, action, shares):
 
 
 # ---------------------------------------------------------------------------
-# Through the RPC: an exit built with debug still goes out
+# Through the RPC
 # ---------------------------------------------------------------------------
 
 def _sent(stack):
     return [(s.symbol, s.action, s.quantity, s.order_type, s.limit_price) for s in stack.broker.sent]
 
 
-def _submissions(stack):
-    rows = stack.trader.event_store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_SUBMITTED)
-    return [(row.action, row.quantity, bool((row.metadata or {}).get('exit_class')), row.metadata['notional'])
-            for row in sorted(rows, key=lambda row: row.order_id)]
+def _working(stack):
+    """What is at the exchange: (side, quantity, type, limit, stop price, trailing percent)."""
+    return [(s.action, s.quantity, s.order_type, s.limit_price, s.aux_price, s.trailing_percent)
+            for s in stack.broker.working()]
 
 
 async def _direct(stack, contract, action, quantity, limit, **kwargs):
     return await stack.api.place_order_simple(
         contract, action, None, quantity, limit, market_order=False, debug=True, **kwargs)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize('state', ['plain', 'tier-on-no-key', 'approval-required'])
-async def test_a_debug_cover_of_a_short_goes_out_ten_per_cent_under_its_limit(tmp_path, state):
-    """Short 40 OTHER (quoted 19.90 / 20.10). BUY 40 LIMIT 20.00 with debug is an exit: it is
-    sent at 18.00 - not 16.20 - whatever would stand in the way of an opening order."""
-    stack = staged_stack(tmp_path, other_held=-40, gate=True)
-    try:
-        if state == 'tier-on-no-key':
-            stack.trader.approver_required_above_usd = 100.0
-            stack.trader.approver_key = KEY
-        elif state == 'approval-required':
-            stack.trader.require_proposal_approval = True
-
-        result = await _direct(stack, other(), 'BUY', 40, 20.0)
-
-        assert result.is_success(), result.error
-        (sent,) = stack.broker.sent
-        assert (sent.con_id, sent.action, sent.quantity, sent.order_type, sent.limit_price) == (
-            200, 'BUY', 40.0, 'LMT', 18.0)
-        assert (sent.account, sent.transmit, sent.tif, sent.outside_rth) == (ACCOUNT, True, 'DAY', True)
-        assert stack.broker.cancels == []
-        assert _submissions(stack) == [('BUY', 40.0, True, 40 * 18.0)]
-    finally:
-        stack.close()
 
 
 @pytest.mark.asyncio
@@ -193,97 +189,41 @@ async def test_a_debug_close_of_a_long_goes_out_ten_per_cent_over_its_limit(tmp_
         stack.close()
 
 
-@pytest.mark.asyncio
-async def test_a_debug_cover_replaces_its_own_working_stop_as_any_cover_does(tmp_path):
-    """The operator's own stop holds the 40 shares; the cover displaces it and is placed."""
-    stack = staged_stack(tmp_path, other_held=-40, gate=True)
-    try:
-        stop = await stack.api.place_standalone_order(other(), 'BUY', 40, 'STP', aux_price=24.0)
-        assert stop.is_success(), stop.error
-
-        result = await _direct(stack, other(), 'BUY', 40, 20.0)
-
-        assert result.is_success(), result.error
-        assert _sent(stack)[1:] == [('OTHER', 'BUY', 40.0, 'LMT', 18.0)]
-        assert stack.broker.cancels == [stop.obj.order.orderId]
-        assert [s.order_type for s in stack.broker.working()] == ['LMT']
-    finally:
-        stack.close()
-
-
-@pytest.mark.asyncio
-async def test_both_halves_of_a_debug_flip_carry_the_price_shaded_once(tmp_path):
-    """Short 40, BUY 60 LIMIT 20.00 with debug: the cover of 40 and the new long of 20 are
-    each built from the limit as given, so each goes out at 18.00."""
-    stack = staged_stack(tmp_path, other_held=-40, gate=True)
-    try:
-        result = await _direct(stack, other(), 'BUY', 60, 20.0)
-        assert result.is_success(), result.error
-        assert _sent(stack) == [('OTHER', 'BUY', 40.0, 'LMT', 18.0), ('OTHER', 'BUY', 20.0, 'LMT', 18.0)]
-        assert [row[2] for row in _submissions(stack)] == [True, False]      # the exit, then the open
-    finally:
-        stack.close()
-
-
 # ---------------------------------------------------------------------------
-# An OPENING order: the tier and the audit row read the limit that is sent
+# Under a cent: the state the repair of the BUY side waits on
 # ---------------------------------------------------------------------------
 
-@pytest.mark.asyncio
-async def test_a_debug_buy_limit_above_the_market_is_tiered_at_the_limit_it_is_sent_with(tmp_path):
-    """AUDIT asks 10.02. BUY 10 LIMIT 12.00 with debug is sent at 10.80, which is still above
-    the ask, so that is what it can cost: 108 dollars against a threshold of 105. (Sent at
-    9.72 it rested under the ask and was tiered at the ask: 100.20, no key.)"""
-    stack = staged_stack(tmp_path, gate=True)
-    try:
-        stack.trader.approver_required_above_usd = 105.0
-        stack.trader.approver_key = KEY
+# Debug BUY limits, by what is left of them. Today's price is the limit times 0.9, times
+# 0.9 again, rounded to cents; shaded once it would be the limit times 0.9, rounded to cents.
+NO_PRICE_EITHER_WAY = [0.005, 0.0055]         # 0.00 both ways
+THE_BAND = [0.0056, 0.006, 0.0061]            # 0.00 today; 0.01 if the BUY side were shaded once
+ONE_CENT_EITHER_WAY = [0.0062]                # 0.01 both ways
+REFUSED_TODAY = NO_PRICE_EITHER_WAY + THE_BAND
 
-        refused = await _direct(stack, audit(), 'BUY', 10, 12.0)
-        assert not refused.is_success() and NEEDS_KEY in refused.error and '108.00' in refused.error
-        assert stack.broker.sent == []
-
-        keyed = await _direct(stack, audit(), 'BUY', 10, 12.0, approver_key=KEY)
-        assert keyed.is_success(), keyed.error
-        # The control: a limit whose shaded price (10.35) values the order under the threshold.
-        under = await _direct(stack, audit(), 'BUY', 10, 11.5)
-        assert under.is_success(), under.error
-        assert _sent(stack) == [('AUDIT', 'BUY', 10.0, 'LMT', 10.8), ('AUDIT', 'BUY', 10.0, 'LMT', 10.35)]
-        # ... and the audit rows charge each at the limit it went out with.
-        assert _submissions(stack) == [('BUY', 10.0, False, 108.0), ('BUY', 10.0, False, 103.5)]
-    finally:
-        stack.close()
+# The operator's own protective orders for a short of 40 OTHER, as `_working` reports them.
+OWN_STOP = ('BUY', 40.0, 'STP', None, 24.0, None)
+OWN_TRAIL_AND_STOP = [('BUY', 20.0, 'TRAIL', None, None, 5.0), ('BUY', 20.0, 'STP', None, 24.0, None)]
 
 
-@pytest.mark.asyncio
-async def test_the_cover_in_that_state_needs_no_key(tmp_path):
-    """The same tier, a cover whose shaded limit values it at 720 dollars, no key: an exit."""
-    stack = staged_stack(tmp_path, other_held=-40, gate=True)
-    try:
-        stack.trader.approver_required_above_usd = 105.0
-        stack.trader.approver_key = KEY
-        result = await _direct(stack, other(), 'BUY', 40, 20.0)
-        assert result.is_success(), result.error
-        assert _sent(stack) == [('OTHER', 'BUY', 40.0, 'LMT', 18.0)]
-    finally:
-        stack.close()
+@pytest.mark.parametrize('limit', NO_PRICE_EITHER_WAY + THE_BAND + ONE_CENT_EITHER_WAY)
+def test_the_price_a_debug_buy_limit_under_a_cent_is_built_with(builder, limit):
+    """The builder itself: no price below 0.0062, one cent from there. The last line is the
+    arithmetic the three lists above claim: the band is exactly where shading once would
+    leave a cent and shading twice leaves nothing."""
+    order = _build(builder, action=Action.BUY, market_order=False, limit_price=limit, debug=True)
+    assert float(order.lmtPrice) == (0.01 if limit in ONE_CENT_EITHER_WAY else 0.0)
+    assert round(limit * 0.9, 2) == (0.0 if limit in NO_PRICE_EITHER_WAY else 0.01)
 
-
-# ---------------------------------------------------------------------------
-# Under a cent
-# ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('kind', ['an-open', 'a-cover'])
-@pytest.mark.parametrize('limit, built', [(0.005, False), (0.0055, False), (0.0056, True), (0.006, True),
-                                          (0.0061, True), (0.0062, True)])
+@pytest.mark.parametrize('limit, built', [(limit, False) for limit in REFUSED_TODAY]
+                         + [(limit, True) for limit in ONE_CENT_EITHER_WAY])
 async def test_a_debug_buy_limit_that_rounds_to_no_price_is_refused_and_to_a_cent_is_built(
         tmp_path, kind, limit, built):
-    """The shaded price is rounded to cents, so a limit under about half a cent has none
-    left and the order is refused as malformed before anything is sent or cancelled. The
-    boundary moved with the fix, and this is the one place it moved toward PLACING: from
-    0.0056 up to 0.0062 the price was 0.81 of the limit, rounded to 0.00, and refused; at
-    0.90 it rounds to 0.01 and the order is built - an opening and a cover alike."""
+    """With nothing beside it: a limit with no price left is refused as malformed before
+    anything is sent or cancelled, an opening and a cover alike; from 0.0062 the order is
+    built at one cent and placed."""
     stack = staged_stack(tmp_path, other_held=-40 if kind == 'a-cover' else 0, gate=True)
     try:
         contract = other() if kind == 'a-cover' else audit()
@@ -291,6 +231,114 @@ async def test_a_debug_buy_limit_that_rounds_to_no_price_is_refused_and_to_a_cen
         assert result.is_success() is built, result.error
         assert _sent(stack) == ([(contract.symbol, 'BUY', 10.0, 'LMT', 0.01)] if built else [])
         assert stack.broker.cancels == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('quantity', [40, 15])
+@pytest.mark.parametrize('limit', REFUSED_TODAY)
+async def test_a_debug_cover_with_no_price_left_leaves_the_callers_own_stop_working(tmp_path, quantity, limit):
+    """Short 40 OTHER, the operator's own BUY STP 40 at 24.00 working. A debug BUY LIMIT
+    that covers all of the short, or 15 of it, at a limit with no price left: refused, no
+    cancel sent, the stop still at the exchange and the only order there.
+
+    For the three limits of the band this is the state BUG-61's second half waits on.
+    Shaded once the cover is built at 0.01 and placed, and placing it cancels this stop
+    (measured 2026-12-11: cancels [1], the stop Cancelled, a BUY LMT at 0.01 the only
+    working order)."""
+    stack = staged_stack(tmp_path, other_held=-40, gate=True)
+    try:
+        stop = await stack.api.place_standalone_order(other(), 'BUY', 40, 'STP', aux_price=24.0)
+        assert stop.is_success(), stop.error
+
+        result = await _direct(stack, other(), 'BUY', quantity, limit)
+
+        assert not result.is_success()
+        assert stack.broker.cancels == []
+        assert stack.broker.status(stop.obj.order.orderId) == 'Submitted'
+        assert _working(stack) == [OWN_STOP]
+        assert len(stack.broker.sent) == 1                        # the stop, and nothing after it
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit', REFUSED_TODAY)
+async def test_a_debug_cover_with_no_price_left_leaves_a_trailing_stop_and_a_stop_working(tmp_path, limit):
+    """The same short protected by two orders of the operator's own, a TRAIL 20 and a STP
+    20. Refused; both still working. (Shaded once, in the band: both cancelled.)"""
+    stack = staged_stack(tmp_path, other_held=-40, gate=True)
+    try:
+        trail = await stack.api.place_standalone_order(other(), 'BUY', 20, 'TRAIL', trailing_percent=5.0)
+        stop = await stack.api.place_standalone_order(other(), 'BUY', 20, 'STP', aux_price=24.0)
+        assert trail.is_success() and stop.is_success(), (trail.error, stop.error)
+
+        result = await _direct(stack, other(), 'BUY', 40, limit)
+
+        assert not result.is_success()
+        assert stack.broker.cancels == []
+        assert [stack.broker.status(placed.obj.order.orderId) for placed in (trail, stop)] == ['Submitted'] * 2
+        assert _working(stack) == OWN_TRAIL_AND_STOP
+        assert len(stack.broker.sent) == 2                        # the two of them, and nothing after
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit', REFUSED_TODAY)
+async def test_a_debug_flip_with_no_price_left_sends_neither_half_and_leaves_the_stop_working(tmp_path, limit):
+    """Short 40 with the operator's own stop, BUY 60: 40 would cover, 20 would open a long.
+    Neither half is sent and the stop stays. (Shaded once, in the band: the stop cancelled,
+    the cover placed at 0.01 and an OPENING BUY 20 at 0.01 placed with it.)"""
+    stack = staged_stack(tmp_path, other_held=-40, gate=True)
+    try:
+        stop = await stack.api.place_standalone_order(other(), 'BUY', 40, 'STP', aux_price=24.0)
+        assert stop.is_success(), stop.error
+
+        result = await _direct(stack, other(), 'BUY', 60, limit)
+
+        assert not result.is_success()
+        assert stack.broker.cancels == []
+        assert stack.broker.status(stop.obj.order.orderId) == 'Submitted'
+        assert _working(stack) == [OWN_STOP]
+        assert len(stack.broker.sent) == 1                        # the stop, and neither half
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('limit', ONE_CENT_EITHER_WAY)
+@pytest.mark.parametrize('protection, quantity, working', [
+    ('a-stop', 40, [('BUY', 40.0, 'LMT', 0.01, None, None)]),
+    ('a-stop', 15, [('BUY', 15.0, 'LMT', 0.01, None, None)]),
+    ('a-trailing-stop-and-a-stop', 40, [('BUY', 40.0, 'LMT', 0.01, None, None)]),
+    ('a-stop', 60, [('BUY', 40.0, 'LMT', 0.01, None, None), ('BUY', 20.0, 'LMT', 0.01, None, None)]),
+], ids=['cover-40-beside-a-stop', 'cover-15-beside-a-stop', 'cover-40-beside-a-trail-and-a-stop',
+        'flip-60-beside-a-stop'])
+async def test_the_first_debug_buy_limit_with_a_price_is_placed_and_displaces_the_callers_own_exits(
+        tmp_path, limit, protection, quantity, working):
+    """The control, and what "built" means beside protective orders: from 0.0062 the order
+    has a price of one cent, is placed like any cover, and the caller's own working exits
+    are cancelled to make room for it - as for every cover, with ``debug`` or without. So
+    the refusals above are the price having rounded away, not the protective orders
+    standing in the way. These rows are the same whichever way the BUY side is shaded."""
+    stack = staged_stack(tmp_path, other_held=-40, gate=True)
+    try:
+        if protection == 'a-stop':
+            placed = [await stack.api.place_standalone_order(other(), 'BUY', 40, 'STP', aux_price=24.0)]
+        else:
+            placed = [await stack.api.place_standalone_order(other(), 'BUY', 20, 'TRAIL', trailing_percent=5.0),
+                      await stack.api.place_standalone_order(other(), 'BUY', 20, 'STP', aux_price=24.0)]
+        assert all(reply.is_success() for reply in placed), [reply.error for reply in placed]
+        protective = [reply.obj.order.orderId for reply in placed]
+
+        result = await _direct(stack, other(), 'BUY', quantity, limit)
+
+        assert result.is_success(), result.error
+        assert stack.broker.cancels == protective
+        assert [stack.broker.status(order_id) for order_id in protective] == ['Cancelled'] * len(protective)
+        assert _working(stack) == working
     finally:
         stack.close()
 

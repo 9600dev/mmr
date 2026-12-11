@@ -31,6 +31,17 @@ from staged_broker import ACCOUNT, audit, other, staged_stack
 from trader.objects import Action
 from trader.trading.order_math import order_notional
 
+# The second half of BUG-61 is the owner's to decide, not a repair that is still to do. It
+# was repaired on 2026-12-11 and taken out again the same day: shading once also moves the
+# point below which a debug BUY limit has no price left, and what happens there is pinned in
+# tests/test_debug_limit_shading.py ("Under a cent"). The question came out of the review
+# of that repair and has no number in the decision list yet.
+BUG_61 = ('decision needed: new, not yet numbered (review of fix unit U07, 2026-12-11) - BUG-61, '
+          'second half: debug=True shades a BUY limit twice (x0.81 where the comment says 10%). '
+          'Shading once builds a debug BUY limit of 0.0056 to 0.0061 at one cent where today it '
+          'has no price and is refused, and placing that order beside the caller\'s own working '
+          'protective orders cancels them. Accept that, leave debug as it is, or retire it')
+
 
 # ---------------------------------------------------------------------------
 # helper_create_order: the refusals
@@ -439,9 +450,10 @@ def test_debug_shades_a_sell_limit_up_by_ten_percent(stack):
     assert float(order.lmtPrice) == 110.0
 
 
+@pytest.mark.xfail(strict=True, reason=BUG_61)
 def test_debug_shades_a_buy_limit_down_by_ten_percent_once(stack):
-    """"if debug, move the buy/sell by 10%": a BUY limit of 100 becomes 90. Until 2026-12-11
-    the shading was applied twice and the order went out at 81."""
+    """"if debug, move the buy/sell by 10%": a BUY limit of 100 becomes 90. Today the
+    shading is applied twice and the order goes out at 81."""
     order = _build(stack, action=Action.BUY, market_order=False, limit_price=100.0, debug=True).order
     assert float(order.lmtPrice) == 90.0
 
