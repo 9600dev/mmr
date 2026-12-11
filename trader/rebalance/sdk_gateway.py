@@ -244,7 +244,6 @@ def evidence_from_snapshot(snap: Mapping[str, Any], order_ids: Iterable[int]) ->
         replay_scope=str(replay.get('scope') or '') if isinstance(replay, Mapping) else '')
 
 
-@deal.has()  # side-effect free: no I/O, no global mutation
 @deal.ensure(
     lambda _: _.result is None or _.result > 0,
     message='a price is never zero, negative or NaN')

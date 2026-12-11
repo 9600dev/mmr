@@ -62,6 +62,13 @@ PURE_BUILTINS |= {name for name in dir(builtins)
 
 PURE_MODULES = {'math', 'typing'}
 
+# Modules that are NOT pure as a whole, of which these attributes are: value
+# types whose construction is arithmetic on its arguments. `pd.Timedelta(...)`
+# passes; `pd.read_csv(...)` and the bare module object do not.
+PURE_MODULE_ATTRIBUTES = {
+    'pandas': {'Timedelta', 'Timestamp'},
+}
+
 MUTATING_METHODS = {
     'add', 'append', 'clear', 'discard', 'extend', 'insert', 'pop', 'popitem', 'remove', 'reverse',
     'setdefault', 'sort', 'update', 'write', 'writelines',
@@ -153,6 +160,12 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
     parameters, bound = _bound_names(function)
     problems: List[str] = []
     body = [node for statement in function.body for node in ast.walk(statement)]  # type: ignore[attr-defined]
+    # `module.Attribute` where that attribute of that module is a pure value type.
+    allowed_module_uses = {
+        id(node.value) for node in body
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+        and node.attr in PURE_MODULE_ATTRIBUTES.get(module.modules.get(node.value.id, ''), ())
+    }
     for node in body:
         line = getattr(node, 'lineno', 0)
         if isinstance(node, (ast.Global, ast.Nonlocal)):
@@ -173,7 +186,7 @@ def impurities(module_name: str, function_name: str, _seen: Optional[Set[Tuple[s
             if name in bound or name in PURE_BUILTINS:
                 continue
             if name in module.modules:
-                if module.modules[name] not in PURE_MODULES:
+                if module.modules[name] not in PURE_MODULES and id(node) not in allowed_module_uses:
                     problems.append(f'{where}:{line} uses module {module.modules[name]!r}')
             elif name in module.functions:
                 problems.extend(impurities(module_name, name, seen))
@@ -304,6 +317,15 @@ class TestTheCheckItself:
         problems = self._check(tmp_path, monkeypatch, source)
         assert problems, 'accepted a function with a side effect'
         assert any(said in problem for problem in problems), problems
+
+    def test_a_value_type_of_an_impure_module_is_allowed_and_nothing_else_of_it(self, tmp_path, monkeypatch):
+        """pandas reads files and the network; a Timedelta is arithmetic."""
+        clean = 'import pandas as pd\ndef f(x):\n    return float(pd.Timedelta(x).total_seconds())\n'
+        assert self._check(tmp_path, monkeypatch, clean) == []
+        for body in ('    return pd.read_csv(x)\n', '    return pd\n', '    frame = pd.DataFrame(x)\n    return frame\n',
+                     '    return pd.Timedelta(x) + pd.to_timedelta(x)\n'):
+            problems = self._check(tmp_path, monkeypatch, 'import pandas as pd\ndef f(x):\n' + body)
+            assert any("uses module 'pandas'" in problem for problem in problems), (body, problems)
 
     def test_a_helper_in_another_module_is_followed(self, tmp_path, monkeypatch):
         package = tmp_path / 'trader' / 'probe'
