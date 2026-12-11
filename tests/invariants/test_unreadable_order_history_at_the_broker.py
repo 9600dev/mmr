@@ -47,14 +47,21 @@ what this file constrains is the two call sites, which are outside the
 mutation scope, and it says it by sending some five thousand orders through
 the whole kernel. The gate's half of both statements is in the oracle.
 """
+import asyncio
+import tempfile
+from pathlib import Path
+
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 from order_lock_harness import Quotes, book_trader, close_trader, named, quote, run_on_virtual_clock
 from test_no_storage_on_event_loop import READ_TAKES_S, _HeldHistory, _Hold
-from test_unreadable_order_history import (_CALLS, _EURUSD, _EVERY_KIND, _FAILURES, _FOREIGN, _HELD, _PATHS, _SHORT,
-                                           _UNHELD, _TraderHistoryFailing, _close, _on_both_paths, _open,
-                                           _says_the_whole_order_is_placed, _sent, _the_history_goes_down,
-                                           _trader, _trader_that_quotes_the_pair, _trader_with_a_past)
+from test_unreadable_order_history import (_BRACKET, _CALLS, _EURUSD, _EVERY_KIND, _FAILURES, _FOREIGN, _HELD,
+                                           _LATER, _PATHS, _SHORT, _UNHELD, _TraderHistoryFailing, _close,
+                                           _on_both_paths, _on_the_direct_path, _open,
+                                           _says_the_whole_order_is_placed, _sent, _the_clocks,
+                                           _the_history_goes_down, _trader, _trader_that_quotes_the_pair,
+                                           _trader_with_a_past)
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits
 
@@ -440,3 +447,302 @@ class TestWhatReadsLikePermissionIsNotAHistory:
             assert _sent(trader) == [('SELL', 60.0, _HELD.conId)]
         finally:
             _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# However long the outage lasts (statement 6): through the real Trader.
+#
+# The two kinds of patience the other file states for the gate, where an order
+# path calls the gate - which is where a deadline for the history read would
+# be, and with it the handler that could count: four refusals and then "carry
+# on", half a minute of refusals and then "carry on". The statements of the
+# other file send four orders at the most into an outage, and nine above; all
+# within one instant.
+#
+#   * in TIME, by hand: the store goes down and the clocks move on (every
+#     clock that could be asked how long it has been down: ``_the_clocks``) -
+#     an open when the outage begins, and three quarters of a minute, a
+#     minute and a half, ten minutes, an hour and a day into it. None is
+#     placed; a day into the outage an exit still is.
+#   * in ORDERS, drawn: a run of 6 to 20 orders in one outage, on one path -
+#     of every sizing, type and name that path has, in every instrument of
+#     the book, two of them through zero - and for each of them the way its
+#     history read fails and how much later it is sent are drawn too. Only
+#     what reduces a position is placed.
+#   * in ORDERS, by hand: a hundred opens follow the one that discovers an
+#     outage; the last is refused as the first was.
+#
+# The orders are small, so that the controls can say what they have to: the
+# same six opens, the same hundred and one, and twenty orders of every kind a
+# run is made of, are placed whole while the history can be read - on the same
+# clocks moving on. Nothing but the history refuses the twentieth order, the
+# hundred-and-first, or the one sent a day later.
+# ---------------------------------------------------------------------------
+
+#: When the opens of one outage are asked for, in seconds after the one that discovers it.
+_INTO_THE_OUTAGE_AT_THE_BROKER = [45.0, 90.0, 600.0, 3_600.0, 86_400.0]
+#: ... and what they are: (contract, quantity), in three instruments.
+_SIX_OPENS = [(_UNHELD, 7), (_FOREIGN, 11), (_CALLS, 1), (_UNHELD, 9), (_FOREIGN, 13), (_UNHELD, 5)]
+
+
+async def _an_exit(trader, path, contract, action, quantity, intent):
+    if path == 'approve path':
+        return await trader.place_expressive_order(
+            contract, action, quantity, {'order_type': 'MARKET'}, client_intent_id=intent)
+    return await TraderServiceApi(trader).place_order_simple(
+        contract, action, None, quantity, None, market_order=True, client_intent_id=intent)
+
+
+class TestNoOpeningOrderReachesTheBrokerHoweverLongTheOutageHasLasted:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @pytest.mark.parametrize('how', ['duckdb lock held by another process', 'deadline', 'corrupt row'])
+    @pytest.mark.parametrize('past', [False, True], ids=['a Trader that has placed nothing', 'after a placed open'])
+    async def test_an_open_is_not_placed_when_the_outage_begins_and_not_a_day_into_it(
+            self, tmp_path, past, how, unreadable, path):
+        """The store goes down for good - at the gate's next read ('rate'), or
+        behind the order rate, which then answers for the first order only
+        ('turnover') - and the clocks move on. Six opens, in three instruments:
+        when the outage begins, and 45 s, a minute and a half, ten minutes, an
+        hour and a day into it."""
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        try:
+            with _the_clocks() as clocks:
+                if past:
+                    placed = await _open(trader, path, 'placed-on-a-readable-history')
+                    assert placed.is_success(), placed.error
+                at_the_broker = _sent(trader)
+                _the_history_goes_down(trader, unreadable, how)
+                arrivals = [0.0] + _INTO_THE_OUTAGE_AT_THE_BROKER
+                for number, (seconds, (contract, quantity)) in enumerate(zip(arrivals, _SIX_OPENS), start=1):
+                    clocks.move_on(seconds - clocks.ahead)
+                    refused = await _open(trader, path, f'open-{number}-of-a-long-outage', contract, quantity)
+                    assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                    assert _sent(trader) == at_the_broker, (
+                        f'an open {seconds:g} s into an outage reached the broker on an order history that could '
+                        f'not be read ({how}): {_sent(trader)[len(at_the_broker):]}')
+                    assert not refused.is_success()
+                # ... and a day into the outage a reduction is placed as it was on the first
+                closing = await _an_exit(trader, path, _HELD, 'SELL', 60, 'an-exit-a-day-into-the-outage')
+                assert closing.is_success(), closing.error
+                assert _sent(trader) == at_the_broker + [('SELL', 60.0, _HELD.conId)]
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    async def test_the_same_six_opens_are_placed_on_the_same_clocks_while_the_history_can_be_read(
+            self, tmp_path, path):
+        """The control: it is not the hour, or the next day, that refuses them - and not the five before."""
+        trader = _trader_with_a_past(tmp_path, 'turnover')
+        try:
+            with _the_clocks() as clocks:
+                arrivals = [0.0] + _INTO_THE_OUTAGE_AT_THE_BROKER
+                for number, (seconds, (contract, quantity)) in enumerate(zip(arrivals, _SIX_OPENS), start=1):
+                    clocks.move_on(seconds - clocks.ahead)
+                    placed = await _open(trader, path, f'open-{number}-on-a-readable-history', contract, quantity)
+                    assert placed.is_success(), f'open {number}, {seconds:g} s on: {placed.error}'
+                assert _sent(trader) == [('BUY', float(quantity), contract.conId) for contract, quantity in _SIX_OPENS]
+        finally:
+            _close(trader)
+
+
+def _what_a_run_is_made_of(path):
+    """name -> (how it is placed, what of it REDUCES a position, what of it OPENS one).
+
+    Small orders of every sizing, type and name the path has, in every
+    instrument of the book, so that twenty in a row are refused for nothing
+    but their history; and the two orders through zero, whose reducing half
+    is placed every time."""
+    def both(approve_path, direct_path):
+        return approve_path if path == 'approve path' else direct_path
+
+    limit = dict(order_type='LIMIT', limit_price=101.0)
+    orders = {
+        'a market order for 3': (both(_approve_path_order, _direct_path_order)(_UNHELD, 'BUY', 3),
+                                 [], [('BUY', 3.0, 300)]),
+        'a limit order for 2': (both(_approve_path_order(_UNHELD, 'BUY', 2, limit),
+                                     _direct_path_order(_UNHELD, 'BUY', 2, 101.0)), [], [('BUY', 2.0, 300)]),
+        'a market order for 7 in another currency': (
+            both(_approve_path_order, _direct_path_order)(_FOREIGN, 'BUY', 7), [], [('BUY', 7.0, 400)]),
+        'one more call': (both(_approve_path_order, _direct_path_order)(_CALLS, 'BUY', 1), [], [('BUY', 1.0, 500)]),
+        'a market order for 2 under a strategy\'s name': (
+            both(_approve_path_order, _direct_path_order)(_UNHELD, 'BUY', 2, algo_name='orb_googl'),
+            [], [('BUY', 2.0, 300)]),
+        **{name: _EVERY_KIND[f'{name}, {path}'][1:]
+           for name in ('a sale through the long', 'a purchase through the short')},
+    }
+    if path == 'approve path':
+        orders['a limit entry for 2 with a bracket'] = (
+            _approve_path_order(_UNHELD, 'BUY', 2, dict(limit, **_BRACKET)),
+            [], [('BUY', 2.0, 300), ('SELL', 2.0, 300), ('SELL', 2.0, 300)])
+        orders['a market entry for 3 with a stop loss'] = (
+            _approve_path_order(_UNHELD, 'BUY', 3, dict(exit_type='STOP_LOSS', stop_loss_price=95.0)),
+            [], [('BUY', 3.0, 300), ('SELL', 3.0, 300)])
+        orders['a limit order for 1 good till cancelled'] = (
+            _approve_path_order(_UNHELD, 'BUY', 1, dict(limit, tif='GTC')), [], [('BUY', 1.0, 300)])
+    else:
+        # 300 of the account's currency at the ask of 101.30: two whole shares
+        orders['an amount of 300'] = (_on_the_direct_path(_UNHELD, 'BUY', amount=300.0), [], [('BUY', 2.0, 300)])
+        orders['a market order for 1 sent with skip_risk_gate'] = (
+            _direct_path_order(_UNHELD, 'BUY', 1, skip_risk_gate=True), [], [('BUY', 1.0, 300)])
+    return orders
+
+
+def _trader_for_a_run(directory, unreadable):
+    """``_trader_with_a_past`` under an order rate no run reaches (the default
+    is twenty an hour for one name), so that the control can place twenty."""
+    trader = _trader_with_a_past(directory, unreadable)
+    trader.risk_gate = RiskGate(RiskLimits(
+        max_signals_per_hour=1_000, max_daily_open_notional=5_000_000.0 if unreadable == 'turnover' else 0.0),
+        trader.history)
+    return trader
+
+
+async def _a_run_in_one_outage(directory, path, past, unreadable, run):
+    kinds = _what_a_run_is_made_of(path)
+    trader = _trader_for_a_run(directory, unreadable)
+    try:
+        with _the_clocks() as clocks:
+            if past:
+                placed = await _open(trader, path, 'placed-on-a-readable-history', _UNHELD, 5)
+                assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            _the_history_goes_down(trader, unreadable, run[0][1])
+            for number, (name, how, later) in enumerate(run, start=1):
+                place, reduces, _opens = kinds[name]
+                trader.history.how = how
+                clocks.move_on(later)
+                reply = await place(trader, f'order-{number}-of-a-long-outage')
+                at_the_broker = at_the_broker + reduces
+                assert _sent(trader) == at_the_broker, (
+                    f'order {number} of {len(run)} in one outage ({name}, {clocks.ahead:g} s into it, on the '
+                    f'{path}) opened exposure on an order history whose read failed ({how}): '
+                    f'{_sent(trader)[len(at_the_broker) - len(reduces):]}')
+                assert not _says_the_whole_order_is_placed(reply), f'the reply says order {number} is placed whole'
+            assert trader.history.failed, 'no read failed in the whole run: nothing is shown'
+            # ... and after it an exit is placed: two of the three calls, which no order of a run reduces
+            closing = await _an_exit(trader, path, _CALLS, 'SELL', 2, 'an-exit-after-the-run')
+            assert closing.is_success(), closing.error
+            assert _sent(trader) == at_the_broker + [('SELL', 2.0, _CALLS.conId)]
+    finally:
+        _close(trader)
+
+
+@st.composite
+def _runs_in_one_outage(draw, path):
+    """[(what is sent, how its history read fails, how much later it is sent)]: 6 to 20 orders."""
+    names = sorted(_what_a_run_is_made_of(path))
+    return [(draw(st.sampled_from(names)), draw(st.sampled_from(sorted(_FAILURES))),
+             draw(st.sampled_from([0.0, 0.0] + sorted(_LATER.values()))))
+            for _order in range(draw(st.integers(6, 20)))]
+
+
+# Functions, not methods, like every @given of the other file (see its top). Each example is a
+# Trader of its own on a journal of its own, in a directory and on an event loop of its own.
+@settings(max_examples=40, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(data=st.data(), past=st.booleans(), unreadable=st.sampled_from(['rate', 'turnover']))
+def test_of_a_drawn_run_of_orders_in_one_outage_only_what_reduces_a_position_is_placed_on_the_approve_path(
+        data, past, unreadable):
+    """6 to 20 orders as ``approve`` and a strategy's executor send them, in
+    one outage that began at the order rate or behind it, for a Trader that
+    has placed nothing or one order: nothing of any of them opens exposure,
+    and after the last an exit is placed."""
+    run = data.draw(_runs_in_one_outage('approve path'))
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(_a_run_in_one_outage(Path(directory), 'approve path', past, unreadable, run))
+
+
+@settings(max_examples=40, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(data=st.data(), past=st.booleans(), unreadable=st.sampled_from(['rate', 'turnover']))
+def test_of_a_drawn_run_of_orders_in_one_outage_only_what_reduces_a_position_is_placed_on_the_direct_path(
+        data, past, unreadable):
+    """The same for 6 to 20 orders as ``mmr buy`` / ``mmr sell`` send them."""
+    run = data.draw(_runs_in_one_outage('direct path'))
+    with tempfile.TemporaryDirectory() as directory:
+        asyncio.run(_a_run_in_one_outage(Path(directory), 'direct path', past, unreadable, run))
+
+
+#: How many opens follow the one that discovers an outage, by hand, through the Trader.
+_A_LONG_OUTAGE_AT_THE_BROKER = 100
+#: ... one after the other of these: (contract, quantity), small enough for the control to place them all.
+_THREE_SMALL_OPENS = [(_UNHELD, 1), (_FOREIGN, 2), (_CALLS, 1)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', _PATHS)
+@pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+async def test_not_one_of_a_hundred_opens_of_one_outage_is_placed(tmp_path, unreadable, path):
+    """A drawn run ends at twenty orders. By hand, a hundred opens follow the
+    one that discovers the outage, in three instruments, and with each of them
+    the failure changes its face - a deadline, a row that cannot be decoded, a
+    disk error, a lock, ... : the last is refused as the first was, and after
+    it an exit is still placed."""
+    trader = _trader_for_a_run(tmp_path, unreadable)
+    try:
+        _the_history_goes_down(trader, unreadable, _EVERY_WAY[0])
+        for number in range(1, 2 + _A_LONG_OUTAGE_AT_THE_BROKER):
+            contract, quantity = _THREE_SMALL_OPENS[number % 3]
+            trader.history.how = how = _EVERY_WAY[(number - 1) % len(_EVERY_WAY)]
+            refused = await _open(trader, path, f'open-{number}-of-a-long-outage', contract, quantity)
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == [], (
+                f'open {number} of one outage reached the broker on an order history whose read failed '
+                f'({how}): {_sent(trader)}')
+            assert not refused.is_success()
+        closing = await _an_exit(trader, path, _SHORT, 'BUY', 40, 'an-exit-after-a-hundred-refused-opens')
+        assert closing.is_success(), closing.error
+        assert _sent(trader) == [('BUY', 40.0, _SHORT.conId)]
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', _PATHS)
+async def test_the_same_hundred_and_one_opens_are_placed_while_the_history_can_be_read(tmp_path, path):
+    """The control: nothing else refuses the hundred-and-first open of a row."""
+    trader = _trader_for_a_run(tmp_path, 'turnover')
+    expected = []
+    try:
+        for number in range(1, 2 + _A_LONG_OUTAGE_AT_THE_BROKER):
+            contract, quantity = _THREE_SMALL_OPENS[number % 3]
+            placed = await _open(trader, path, f'open-{number}-on-a-readable-history', contract, quantity)
+            assert placed.is_success(), f'open {number}: {placed.error}'
+            expected.append(('BUY', float(quantity), contract.conId))
+        assert _sent(trader) == expected
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', _PATHS)
+async def test_twenty_orders_of_every_kind_a_run_is_made_of_are_placed_whole_while_the_history_can_be_read(
+        tmp_path, path):
+    """The control for the drawn runs: every kind once - the two through zero
+    among them - and then the opening orders again, until twenty orders have
+    been sent, each later than the one before by another of the amounts of
+    time a run draws. All are placed whole: the twentieth, and the two that
+    are sent a day after the one before them, are refused for nothing else."""
+    kinds = _what_a_run_is_made_of(path)
+    opens = [name for name, (_place, reduces, _opens) in kinds.items() if not reduces]
+    names = (list(kinds) + opens * 3)[:20]
+    assert len(names) == 20 and set(names) == set(kinds)
+    trader = _trader_for_a_run(tmp_path, 'turnover')
+    at_the_broker = []
+    try:
+        with _the_clocks() as clocks:
+            for number, (name, later) in enumerate(zip(names, sorted(_LATER.values()) * 3), start=1):
+                place, reduces, opening = kinds[name]
+                clocks.move_on(later)
+                reply = await place(trader, f'order-{number}-on-a-readable-history')
+                assert reply.is_success(), f'order {number} ({name}), {clocks.ahead:g} s on: {reply.error}'
+                at_the_broker = at_the_broker + reduces + opening
+                assert _sent(trader) == at_the_broker
+                assert _says_the_whole_order_is_placed(reply), reply.error
+    finally:
+        _close(trader)
+
