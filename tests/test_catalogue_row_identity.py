@@ -27,8 +27,9 @@ from ib_async import Contract, PortfolioItem
 
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, STM_MILAN, STM_PARIS, TOKYO_4391,
-    Service, catalogue_config, definition, details, idealpro, listings, run_cli, sdk_for, stored, stored_ids,
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2,
+    TOKYO_4391, Service, catalogue_config, definition, details, idealpro, listings, run_cli, sdk_for, stored,
+    stored_ids,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
@@ -226,6 +227,24 @@ def test_the_security_type_hint_is_exact_and_the_universe_hint_names_one_univers
     assert accessor.resolve_symbol('AAPL', universe='stocks') == [definition(**AAPL)]
     assert accessor.resolve_symbol('AAPL', universe='nowhere') == []
     assert accessor.resolve_symbol(265598, universe='derivs') == []
+
+
+def test_a_question_reaches_the_catalogue_with_its_exchange_and_its_security_type(db):
+    """The same two filters where a command's hints travel - through the SDK and the service.
+    What `--exchange` and `--sectype` say is what the catalogue is asked: with a hint dropped on
+    the way, `BHP --exchange ASX` would be answered with the ADR as well, and a stock question
+    with the option that shares its ticker."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**BHP_ADR)]))
+    accessor.update(Universe('derivs', [definition(**AAPL_PUT), definition(**AAPL)]))
+    service = Service(accessor)
+    sdk = sdk_for(service)
+    assert sdk.resolve('BHP', exchange='ASX') == [definition(**BHP_ASX)]
+    assert sdk.resolve('BHP', exchange='NYSE') == [definition(**BHP_ADR)]
+    assert sdk.resolve('AAPL') == [definition(**AAPL)]                         # a stock, unless stated
+    assert sdk.resolve('AAPL', sec_type='OPT') == [definition(**AAPL_PUT)]
+    assert sdk.resolve(700010) == [] and sdk.resolve(700010, sec_type='OPT') == [definition(**AAPL_PUT)]
+    assert sdk.resolve(4036812, exchange='NYSE') == []                         # ... and for a conId
 
 
 def test_rows_for_a_ticker_come_back_stock_first_then_option_then_future_then_the_rest(db):
@@ -484,6 +503,54 @@ def test_today_the_running_service_answers_a_conid_from_the_row_it_remembers(db)
     assert sdk._resolve_contract(61319701).exchange == 'SMART'
 
 
+def test_today_the_running_service_answers_a_ticker_on_its_exchange_from_the_row_it_remembers(db):
+    """TODAY, pinned by name (BUG-96 for the third way a command names an instrument, beside
+    the conId above; owner decision 19). What is remembered is the answer to ONE question:
+
+      - a question never asked is answered from the store, whatever the service remembers for
+        another: the bare ticker `STM` has been answered (the Milan listing, the one row there
+        was); an operator stores the Paris line, and `STM` on SBF finds it at once, without IB;
+      - and from then on THAT answer is remembered: the operator re-points the row to the
+        second line of the share - same ticker, same venue, same currency, another conId - and
+        `buy STM --exchange SBF` on the running service is still an order for the old line,
+        while a process started now sends the new one; the operator removes the row, and the
+        running service still answers with it, never asking IB, where a process started now
+        asks IB and is told there are two lines.
+
+    The service's own next write of any universe ends it."""
+    service = Service(accessor_for(db), ib=listings(STM_PARIS, STM_PARIS_LINE_2, STM_MILAN))
+    sdk = sdk_for(service)
+    operator = accessor_for(db)
+    operator.update(Universe('watch', [definition(**STM_MILAN)]))
+    assert service.resolve_symbol('STM', sec_type='STK') == [definition(**STM_MILAN)]   # answered, and remembered
+
+    def started_now():
+        return sdk_for(Service(accessor_for(db), ib=listings(STM_PARIS, STM_PARIS_LINE_2, STM_MILAN)))
+
+    operator.insert('watch', definition(**STM_PARIS))
+    assert sdk.resolve('STM', exchange='SBF') == [definition(**STM_PARIS)]    # never asked: from the store
+    assert sdk._resolve_contract('STM', exchange='SBF').conId == 1001
+    assert service.ib_requests == []
+
+    operator.update(Universe('watch', [definition(**STM_MILAN), definition(**STM_PARIS_LINE_2)]))   # re-pointed
+    assert started_now()._resolve_contract('STM', exchange='SBF').conId == 1003
+    assert sdk._resolve_contract('STM', exchange='SBF').conId == 1001         # TODAY: the row it remembers
+    sdk.buy('STM', quantity=25, market=True, exchange='SBF')
+    assert service.sent_conids() == [1001]                                    # ... and that is what goes out
+
+    operator.update(Universe('watch', [definition(**STM_MILAN)]))             # ... and the removal
+    with pytest.raises(ValueError, match='Ambiguous contract'):
+        started_now()._resolve_contract('STM', exchange='SBF')
+    assert sdk.resolve('STM', exchange='SBF') == [definition(**STM_PARIS)]    # TODAY: a row the store no longer holds
+    assert sdk._resolve_contract('STM', exchange='SBF').conId == 1001
+    assert service.ib_requests == []                                          # IB was never asked
+
+    Trader.clear_portfolio_universe(service.trader)                           # the service's own write
+    assert sdk.resolve('STM', exchange='SBF') == started_now().resolve('STM', exchange='SBF')
+    with pytest.raises(ValueError, match='Ambiguous contract'):
+        sdk._resolve_contract('STM', exchange='SBF')
+
+
 @pytest.mark.parametrize('path,looks_like_a_path', [
     ('/var/data/mmr.duckdb', True),
     ('/var/data/catalogue', True),            # absolute, whatever the suffix
@@ -665,9 +732,11 @@ def test_deploy_does_not_register_a_conid_some_universe_already_holds(db, tmp_pa
                                        'without comparing its conId with the one deployed')
 def test_deploy_registers_only_the_conid_it_was_given(db, tmp_path, monkeypatch, capsys):
     """Whatever IB answers the conId question with, a row of ANOTHER instrument is never
-    registered for it (sdk._resolve_contract makes this comparison; this writer does not)."""
+    registered for it - in `downloads` or in any other universe (sdk._resolve_contract makes
+    this comparison; this writer does not)."""
     _deploy(db, tmp_path, monkeypatch, capsys, lambda contract: [details(**AAPL)], 111)
-    assert [row.conId for row in stored(db, 'downloads')] in ([], [111])
+    registered = {name: [row.conId for row in stored(db, name)] for name in accessor_for(db).list_universes()}
+    assert all(con_ids in ([], [111]) for con_ids in registered.values()), registered
 
 
 # ---------------------------------------------------------------------------

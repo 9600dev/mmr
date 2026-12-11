@@ -145,6 +145,7 @@ class Service:
         self.ib_script = ib or (lambda contract: [])
         self.ib_requests: List[Contract] = []
         self.local_questions: List[tuple] = []
+        self.local_answers: List[list] = []        # the rows served for each of those questions
         self.orders: List[dict] = []
         self.snapshots: List[Contract] = []
         trader = object.__new__(Trader)
@@ -161,7 +162,10 @@ class Service:
     # --- the RPC surface the SDK uses for resolution, orders and quotes ---
     def resolve_symbol(self, symbol, exchange='', universe='', sec_type=''):
         self.local_questions.append((symbol, exchange, universe, sec_type))
-        return asyncio.run(self.api.resolve_symbol(symbol, exchange, universe, sec_type))
+        self.local_answers.append(None)            # a refusal (conflicting multipliers) leaves None
+        rows = asyncio.run(self.api.resolve_symbol(symbol, exchange, universe, sec_type))
+        self.local_answers[-1] = list(rows)
+        return rows
 
     def resolve_contract(self, contract):
         return asyncio.run(self.api.resolve_contract(contract))
