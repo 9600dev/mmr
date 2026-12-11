@@ -19,7 +19,9 @@ not on the journal:
     broker, plus what sits in PENDING / APPROVED proposals, stays between what it holds and its target.
 
 It is checked after every step of a Hypothesis state machine and on pinned sequences. The pinned BUG-09
-sequences are strict xfails.
+sequences were strict xfails until `check_journal_current` refused on an order that has not finished
+(``ORDERS_WORKING``): the description of BUG-09 above is of the code before that, and the sequences now
+pass because `plan` and `propose` create nothing there.
 
 The machine is a random SEARCH - 250 sleeves a run, up to 30 steps each - and what a search finds it
 finds with a probability, not for certain. Measured on 2026-12-11 over fresh example databases, each
@@ -32,8 +34,9 @@ catches a defect every time.
 
 The machine stays out of `propose` while orders are working for as long as the pinned BUG-09 sequence
 still reproduces - it would only rediscover BUG-09 on every run - and searches there from the moment
-it stops reproducing (MMR_REBALANCE_MACHINE_UNNARROWED=1 lets it in today, to watch it find the defect
-by itself). When it does find something it spends a minute or more shrinking the sequence: under the
+it stops reproducing, which it has: the machine now types `propose` beside working orders too.
+(MMR_REBALANCE_MACHINE_UNNARROWED=1 let it in before the fix, to watch it find the defect by
+itself.) When it does find something it spends a minute or more shrinking the sequence: under the
 suite's 60-second timeout that is reported as a timeout, so run it alone (`--timeout=600`) to read
 the sequence.
 
@@ -282,10 +285,6 @@ def test_the_scenario_a_batch_approved_after_the_close_is_executed_working_and_u
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: propose creates a second batch while the first batch\'s orders are still '
-                          'working at the broker (EXECUTED = submitted; check_journal_current never reads '
-                          'report.working), so the same target is bought twice once it is approved')
 @pytest.mark.parametrize('partly_filled', [False, True], ids=['nothing filled', '80 of 100 filled and journaled'])
 def test_a_second_propose_while_the_first_batch_is_working_asks_for_no_share_twice(partly_filled):
     """Either answer is right: create nothing, or size net of what is still working."""
@@ -296,9 +295,6 @@ def test_a_second_propose_while_the_first_batch_is_working_asks_for_no_share_twi
         sleeve.close()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: the dry run made while the first batch\'s orders are working sizes the '
-                          'working shares again (BUY 100 AAA beside a working BUY 100 AAA), with no warning')
 def test_a_plan_made_while_the_first_batch_is_working_does_not_size_the_working_shares_again():
     sleeve = _first_batch_working()
     try:
@@ -647,10 +643,6 @@ def test_the_real_stack_scenario_two_executed_proposals_whose_orders_ib_is_holdi
                                                               (902, 'PreSubmitted', 0.0, True, 7.0)]
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-09: through the real ProposalStore, MMR.propose and SdkGateway, with the broker '
-                          'rows the real order tracker builds for two orders IB is holding, a second propose '
-                          'exits 0 and stores BUY 25 AAPL and BUY 7 MSFT a second time')
 def test_on_the_real_stack_a_second_propose_while_the_orders_rest_at_the_broker_stores_nothing_new(
         tmp_path, tmp_duckdb_path):
     gateway, store, argv, _ = _real_stack_after_the_first_batch_was_approved(tmp_path, tmp_duckdb_path)

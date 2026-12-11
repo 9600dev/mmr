@@ -432,7 +432,8 @@ def unjournaled_quantities(executed: Mapping[str, float], journal: Mapping[str, 
 
 
 def check_journal_current(sleeve: str, gateway: Gateway, *, now: Optional[dt.datetime] = None) -> None:
-    """Refuse when the ``sleeve_fills`` journal is behind the broker.
+    """Refuse when the ``sleeve_fills`` journal is behind the broker, or when an
+    order of the sleeve has not finished there.
 
     A sleeve's holdings are ``min(journal, IB)``. An EXECUTED proposal whose
     executions were never journaled is therefore shares the sleeve does not
@@ -441,13 +442,21 @@ def check_journal_current(sleeve: str, gateway: Gateway, *, now: Optional[dt.dat
     orders from the first rebalance, no journal at all, ``status`` reporting a
     market value of $0.00, and ``plan`` held off only by stale targets.
 
-    The question is "would ``reconcile`` add shares now?", answered read-only
-    with the same matching: a successful match accounts for EVERY execution of
-    the sleeve's EXECUTED proposals, so its per-ticker sums are what the journal
-    must hold. A sleeve with no EXECUTED proposal carrying an order id has
-    nothing that can be missing and is not checked at all. When the broker
-    evidence cannot settle it (``reconcile`` itself would refuse), the journal
-    is not known to be current and that refuses too: ``JOURNAL_UNCONFIRMED``.
+    The question is "would ``reconcile`` add shares now, or can it still?",
+    answered read-only with the same matching: a successful match accounts for
+    EVERY execution of the sleeve's EXECUTED proposals, so its per-ticker sums
+    are what the journal must hold (``UNRECONCILED_EXECUTIONS`` when it holds
+    less), and it lists every order of theirs the broker has not reported
+    finished (``ORDERS_WORKING``). EXECUTED means submitted: a MARKET DAY order
+    approved after the close rests at IB until the open, the journal cannot
+    hold a fill that has not happened, and a batch sized meanwhile asks for the
+    same shares again — the whole first batch, with no warning. The journal is
+    judged first: its remedy, ``reconcile``, comes first for an order that is
+    part-filled, unjournaled and still working. A sleeve with no EXECUTED
+    proposal carrying an order id has nothing that can be missing and is not
+    checked at all. When the broker evidence cannot settle it (``reconcile``
+    itself would refuse), the journal is not known to be current and that
+    refuses too: ``JOURNAL_UNCONFIRMED``.
     """
     from trader.rebalance.plan import Refusal
     order_to_proposal, _ = executed_order_ids(gateway.proposals_in_group(sleeve_group(sleeve)))
@@ -461,13 +470,26 @@ def check_journal_current(sleeve: str, gateway: Gateway, *, now: Optional[dt.dat
                       f'({exc.code}: {exc.message}); nothing planned. Resolve it with '
                       f'`python -m trader.rebalance reconcile --sleeve {sleeve}` first') from exc
     missing = unjournaled_quantities(report.matched_by_symbol, report.holdings)
-    if not missing:
-        return
-    shown = ', '.join(f'{ticker} {quantity:+g}' for ticker, quantity in sorted(missing.items())[:12])
-    more = len(missing) - 12
-    raise Refusal('UNRECONCILED_EXECUTIONS',
-                  f'broker executions of sleeve {sleeve} are not in the sleeve_fills journal for '
-                  f'{len(missing)} ticker(s): {shown}{f", and {more} more" if more > 0 else ""}. The sleeve '
-                  f'would read as holding less than it does and those shares would be bought again. Run '
-                  f'`python -m trader.rebalance reconcile --sleeve {sleeve}` first')
+    if missing:
+        shown = ', '.join(f'{ticker} {quantity:+g}' for ticker, quantity in sorted(missing.items())[:12])
+        more = len(missing) - 12
+        raise Refusal('UNRECONCILED_EXECUTIONS',
+                      f'broker executions of sleeve {sleeve} are not in the sleeve_fills journal for '
+                      f'{len(missing)} ticker(s): {shown}{f", and {more} more" if more > 0 else ""}. The sleeve '
+                      f'would read as holding less than it does and those shares would be bought again. Run '
+                      f'`python -m trader.rebalance reconcile --sleeve {sleeve}` first')
+    if report.working:
+        # Each order as reconcile's own warning lists it. "Not reported finished" and nothing stronger:
+        # an order whose known fill equals its total is listed here too, when the broker's Filled
+        # status was never observed.
+        orders = [f'order {w.order_id} (proposal #{w.proposal_id}, {w.broker_status}, '
+                  f'{w.filled:g}/{w.total_quantity:g} filled)' for w in report.working]
+        more = len(orders) - 12
+        raise Refusal('ORDERS_WORKING',
+                      f'the broker has not reported {len(orders)} order(s) of sleeve {sleeve} finished: '
+                      f'{", ".join(orders[:12])}{f", and {more} more" if more > 0 else ""}. The sleeve\'s '
+                      f'holdings are not final and a new batch would ask for the same shares again. Wait for '
+                      f'the order(s) to finish, or cancel them (`mmr cancel <order_id>`), then run '
+                      f'`python -m trader.rebalance reconcile --sleeve {sleeve}`. An order that `mmr orders` '
+                      f'does not list cannot be cancelled, and no command releases it yet')
 
