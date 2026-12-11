@@ -62,6 +62,22 @@ WHAT IS PINNED
     WHICH proposals authorise is not this file's subject (the match has its
     own spec); a handful of clearly unauthorising ones stand for the class.
     Examples are derandomised: two runs execute the same cases.
+
+ADDED 2026-12-11 (fix unit U01 of the remediation plan, BUG-59b)
+      E. THREE LOOKS. A and D let the position change once, between the
+         caller's look and the server's. A crossing order is looked at a
+         third time: the server splits it against one read and hands the
+         reduction half on, and the half is classified again against a read
+         of its own. Until the fix that half was placed with the authority to
+         open whatever its caller had - so had the position gone between
+         those two reads, a caller with no authority at all had its
+         "reduction" gated and placed as an opening (+100, +100, 0: SELL 110
+         put SELL 100 at the broker with no exit stamp). Nothing suspends
+         between the two reads today, which is why the property moves the
+         position by WHO is looking and not by how often: for all three
+         positions and every caller without authority, no share that opens
+         exposure against the position at the last look reaches the broker,
+         and what reduces at every look does.
 """
 import asyncio
 import datetime as dt
@@ -71,6 +87,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from hypothesis import example
 from hypothesis import given, settings, strategies as st
 
 from order_paths_world import (
@@ -668,3 +685,104 @@ def test_an_order_that_overshoots_the_position_by_half_a_share_still_only_closes
     assert sent == abs(held)
     assert not result.is_success()
     assert _two_halves(result) == ('SUBMITTED', abs(held), 'REJECTED', 0.5)
+
+
+# --------------------------------------------------------------------------- E. three looks at the position
+
+def _moved_by_who_is_looking(trader, held, at_decision, at_the_half):
+    """Move the position this world's broker reports - ``held[0]`` - as the order travels:
+    ``at_decision`` from the moment the server takes the order up (it decides there what the
+    order is: a close, an open, or a crossing order to be split), and ``at_the_half`` from the
+    moment a crossing order's two halves are handed on to be placed - the reduction half is
+    classified again, against that position. Until then it is what the caller saw."""
+    take_up, split, taken = trader.place_expressive_order, trader._place_flip_split, []
+
+    async def taken_up(*arguments, **keywords):
+        if not taken:                                    # the halves of a split come through here too
+            held[0] = at_decision
+        taken.append(arguments)
+        return await take_up(*arguments, **keywords)
+
+    async def halved(*arguments, **keywords):
+        held[0] = at_the_half
+        return await split(*arguments, **keywords)
+
+    trader.place_expressive_order, trader._place_flip_split = taken_up, halved
+
+
+@st.composite
+def _three_looks(draw):
+    """(position when the caller looks, when the server decides what the order is, when the
+    reduction half of a crossing order is classified; action; quantity). A later position is
+    the one before it about half of the time, and the last is often flat. The quantity is often
+    one of the positions, or one of them and a little more - a crossing order."""
+    first = draw(positions)
+    second = draw(st.one_of(st.just(first), positions))
+    third = draw(st.one_of(st.just(second), st.just(0.0), positions))
+    edges = [abs(held) for held in (first, second, third) if held]
+    crossing = [edge + more for edge in edges for more in (0.01, 1.0, 10.0)]
+    quantity = draw(st.one_of(quantities, *([st.sampled_from(edges + crossing)] if edges else [])))
+    return first, second, third, draw(actions), quantity
+
+
+@_SETTINGS
+@example(caller='no proposal named', instrument=stock, looks=(100.0, 100.0, 0.0, 'SELL', 110.0), owner='proposal')
+@example(caller='no proposal named', instrument=stock, looks=(100.0, 100.0, 40.0, 'SELL', 110.0), owner='proposal')
+@example(caller='server-side caller forbids opening', instrument=option, looks=(-20.0, -20.0, 0.0, 'BUY', 25.0),
+         owner='orb_audit')
+@example(caller='journal unavailable', instrument=stock, looks=(100.0, 100.0, -5.0, 'SELL', 100.01),
+         owner='orb_audit')
+@given(caller=st.sampled_from(sorted(_WITHOUT_AUTHORITY)), instrument=instruments, looks=_three_looks(),
+       owner=_OWNERS)
+def test_without_authority_three_looks_and_no_opening_share(caller, instrument, looks, owner):
+    """E. A's two halves with the position free to change twice. "The position the server acts
+    on" is the one seen at the LAST look anybody took before an order went out: the server's
+    own when the order is not split, the reduction half's when it is."""
+    call, reads_first = _WITHOUT_AUTHORITY[caller]
+    contract = instrument()
+    at_caller, at_decision, at_the_half, action, quantity = looks
+    if not reads_first:
+        at_caller = at_decision                          # there is no earlier look for it to differ from
+    held = [at_caller]
+    with server(held, contract) as trader:
+        _moved_by_who_is_looking(trader, held, at_decision, at_the_half)
+        asyncio.run(call(trader, contract, action, quantity, owner))
+        sent = shares_sent(trader, contract, action)
+        last_seen = trader.position_reads[-1] if trader.position_reads else at_caller
+    situation = (f'[{caller}] looked at {at_caller}, then {at_decision}, then {at_the_half} (last seen: '
+                 f'{last_seen}): {action} {quantity}')
+    can_reduce = reducible(action, last_seen)
+    assert sent <= can_reduce + 1e-9, (
+        f'{situation} put {sent} shares at the broker - {sent - can_reduce} of them NEW exposure nobody '
+        f'authorised')
+    owed = min(quantity, reducible(action, at_caller), reducible(action, at_decision),
+               reducible(action, at_the_half))
+    assert sent >= owed - 1e-9, (
+        f'{situation} owed a reduction of {owed} and {sent} was placed - an exit was refused for want of '
+        f'authority it does not need')
+
+
+@_SETTINGS
+@example(instrument=stock, looks=(100.0, 40.0, 0.0, 'SELL', 100.0), owner='orb_audit')
+@given(instrument=instruments, looks=_three_looks(), owner=_OWNERS)
+def test_an_emergency_close_looked_at_three_times_only_ever_reduces(instrument, looks, owner):
+    """The same for the recovery path, which picks its side and its size from its own look and
+    forbids opening itself: asked for more than is held when the server looks, its order is
+    split like any other."""
+    contract = instrument()
+    at_caller, at_decision, at_the_half, _, quantity = looks
+    side = 'SELL' if at_caller > 0 else 'BUY'
+    held = [at_caller]
+    with server(held, contract) as trader:
+        _moved_by_who_is_looking(trader, held, at_decision, at_the_half)
+        asyncio.run(TraderServiceApi(trader).emergency_close_position(
+            contract.conId, quantity, owner, 'emergency-close'))
+        sent = shares_sent(trader, contract, side)
+        last_seen = trader.position_reads[-1]
+    situation = (f'looked at {at_caller}, then {at_decision}, then {at_the_half} (last seen: {last_seen}): '
+                 f'emergency close of {quantity}')
+    can_reduce = reducible(side, last_seen)
+    assert sent <= can_reduce + 1e-9, (
+        f'{situation} put {side} {sent} at the broker - {sent - can_reduce} of it NEW exposure')
+    owed = min(quantity, reducible(side, at_caller), reducible(side, at_decision), reducible(side, at_the_half))
+    assert sent >= owed - 1e-9, f'{situation} owed {owed} and placed {sent}'

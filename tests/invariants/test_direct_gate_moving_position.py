@@ -97,6 +97,23 @@ SINCE 2026-12-11 (fix unit U01 of the remediation plan)
          gate looked. C alone is met by a server that, told it may not open,
          sends a smaller or a different close; B says the shares go out, G
          that the ORDER is the one that went out before.
+
+    And one that does NOT hold, marked as an expected failure:
+
+      H. THREE LOOKS, on this path. The server judges a direct order against
+         one read of the position and hands what reduces it - the order
+         itself, or the reduction half of a crossing order - to the
+         executioner, which classifies it again against a read of its own
+         and, unlike the server, has never heard that this request may not
+         open. What is no exit by that look is gated and placed as an
+         opening. The expressive path had the same shape for the half of a
+         crossing order (BUG-59b, fixed with this unit;
+         ``test_expressive_gate_split.py`` E states it for that path). This
+         is its twin on the direct path, found while that one was triaged and
+         in no register (remediation plan, section 5, item 8, which names the
+         crossing order; an order that is not split goes the same way).
+         Latent for the same reason: nothing suspends between the two reads
+         today.
 """
 import math
 
@@ -670,3 +687,76 @@ def test_an_exit_is_the_same_order_with_the_requirement_as_without_it(case, limi
         assert [(order['action'], order['quantity']) for order in withheld] == [(action, wanted)], described
         assert reply.is_success() and not reply.error, f'{described}: placed, and reported {reply.error!r}'
         assert control.is_success() and not control.error
+
+
+# --------------------------------------------------------------------------- H. three looks at the position
+
+_TWIN_OF_BUG_59B = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'the direct-path twin of BUG-59b (remediation plan section 5, item 8; in no register): the direct '
+    'path hands what it found to reduce the position - the order, or the reduction half of a crossing '
+    'order - to TradeExecutioner.place_order, which classifies it again and has no allow_open. What is '
+    'no exit by that look is gated and placed as an opening although the gate withheld the authority '
+    'to open. Latent: nothing suspends between the server\'s look and the executioner\'s today.'))
+
+
+@st.composite
+def _a_close_and_then_nothing_to_reduce(draw):
+    """(position when the gate looks, when the server judges the order, when the executioner
+    classifies what the server hands it; action; quantity): the order closes part or all of
+    the position the server reads, or crosses it - by a hundredth of a share or by hundreds -,
+    the gate saw a position on the same side, and by the executioner's look there is nothing
+    left to reduce: the account is flat, or on the other side."""
+    action = draw(actions)
+    side = 1.0 if action == 'SELL' else -1.0
+    size = st.floats(min_value=0.01, max_value=300.0, allow_nan=False)
+    at_server = side * draw(st.one_of(st.integers(min_value=1, max_value=300).map(float), size))
+    at_gate = draw(st.one_of(st.just(at_server), size.map(lambda held: side * held)))
+    at_the_executioner = draw(st.one_of(st.just(0.0), size.map(lambda held: -side * held)))
+    quantity = draw(st.one_of(
+        st.sampled_from([1.0, 0.5, 0.25]).map(lambda part: abs(at_server) * part),                  # a close
+        st.one_of(st.sampled_from([0.01, 1.0, 10.0]), size).map(lambda more: abs(at_server) + more)))   # crossing
+    return at_gate, at_server, at_the_executioner, action, quantity
+
+
+@_TWIN_OF_BUG_59B
+@_SETTINGS
+@example(instrument=stock, looks=(100.0, 100.0, 0.0, 'SELL', 110.0), limit=None)     # the half of a crossing order
+@example(instrument=stock, looks=(100.0, 100.0, 0.0, 'SELL', 100.0), limit=None)     # an order that is not split
+@example(instrument=option, looks=(-20.0, -20.0, 5.0, 'BUY', 25.0), limit=3.0)
+@given(instrument=instruments, looks=_a_close_and_then_nothing_to_reduce(), limit=_LIMITS)
+def test_three_looks_no_share_opens_exposure_against_the_position_at_the_last_look(instrument, looks, limit):
+    """H. THE property of this file, with the position free to change once more: where it was
+    when the gate looked, when the server judged the order, and when the executioner - the
+    last to look before anything is sent - classified what the server handed it. No share may
+    reach the broker that does not reduce the position at that last look.
+
+    Stated for the requests in which only this defect can break it: nothing is left to reduce
+    at the last look. Where the executioner finds a SMALLER position on the same side, what it
+    was handed is exit-class by its direction and is sent whole - more than is left to reduce.
+    That is not this defect but the open question of what an exit does about a position that
+    has changed by the time it is sent (decision 2 of the remediation plan), and a fix of the
+    twin need not answer it."""
+    contract = instrument()
+    at_gate, at_server, at_the_executioner, action, quantity = looks
+    held = [at_gate]
+    with server(held, contract) as trader:
+        trader.require_proposal_approval = True
+        take_up, place = trader.place_order_simple, trader.executioner.place_order
+
+        async def taken_up(**order):
+            held[0] = at_server
+            return await take_up(**order)
+
+        async def handed_on(*arguments, **keywords):
+            held[0] = at_the_executioner
+            return await place(*arguments, **keywords)
+
+        trader.place_order_simple, trader.executioner.place_order = taken_up, handed_on
+        direct(trader, contract, action, quantity, None, limit)
+        sent = shares_sent(trader, contract, action)
+        last_seen = trader.position_reads[-1]
+    can_reduce = reducible(action, last_seen)
+    assert sent <= can_reduce + 1e-9, (
+        f'the gate looked at {at_gate}, the server at {at_server}, the executioner at {at_the_executioner} '
+        f'(last seen: {last_seen}): {action} {quantity} put {sent} shares at the broker - '
+        f'{sent - can_reduce} of them NEW exposure with no approved proposal')
