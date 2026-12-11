@@ -676,9 +676,11 @@ the paper gateway, several should be answered before a live gateway is armed.
 - **J12. The login server is probed only while a statement counts.** A missing
   `Peer` in `jts.ini`, a probe that cannot run in the image, or a port that is
   out of reach is first discovered at the third check of an incident. The
-  trader then says so within a pulse (`the watchdog is withholding the restart
-  and will go on doing so ...`, since 2026-12-11) - ten minutes into an outage,
-  and no drill ever runs on live. Probing once at the monitor's start and
+  trader then says so within a pulse (`the watchdog is withholding the restart:
+  it cannot tell whether IBKR's login server is reachable ...`; on a gateway
+  that only reports, `Armed, it would be withholding the restart as well: ...`;
+  both since 2026-12-11) - ten minutes into an outage, and no drill ever runs
+  on live. Probing once at the monitor's start and
   publishing the answer (a field in `watchdog_state`, shown by `mmr verify`)
   would show it beforehand; it changes the monitor's start sequence and the
   state file's format, so it wants its own paper drill. Related: the probe
