@@ -9,6 +9,8 @@ refusal gives:
     MMR - pinned by name, and stated the other way as a decision-needed
     xfail in the invariants file);
   * which gates a flat pair does meet, and what each one says;
+  * which it does not meet today - the documented exemption, pinned by name
+    as today's answer to the owner's decision 18;
   * that a position in ANOTHER pair with the same base currency (EUR.USD
     beside EUR.GBP) is not a position in this one, in either direction;
   * that the approver tier values a pair through its QUOTE currency;
@@ -129,6 +131,39 @@ def test_a_reduction_of_a_pair_position_is_placed_with_no_gate_object_and_approv
     result = run(send(trader, path, contract, action, 20_000))
     assert result.is_success(), result.error
     assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+
+
+# --------------------------------------------------------------------------
+# The gates a flat pair does NOT meet today (owner decision 18)
+# --------------------------------------------------------------------------
+
+# Each of these refuses an opening order in a stock, an option or a future.
+EXEMPT_TODAY = [
+    'margin preview raises', 'margin preview is empty', 'margin preview over the leverage limit',
+    'margin preview under the cushion', 'size cap exceeded', 'daily turnover cap spent',
+    'account value unreadable', 'no quote',
+]
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+@pytest.mark.parametrize('state', EXEMPT_TODAY)
+def test_today_an_open_on_a_flat_pair_is_placed_in_the_states_a_pair_is_exempt_from(state, action, path):
+    """Pin of today's behaviour (owner decision 18), by name: a pair is not
+    margin-previewed, not size-capped and not counted against the turnover
+    cap, so it needs neither the account's value nor a price to be admitted.
+    This is the documented exemption ("a known gap, not a judgement").
+    Whether forex stays unbounded is the owner's to decide; a pin of today's
+    answer belongs among the examples, where changing it is an ordinary edit
+    and not a revision of the invariants."""
+    contract = pair()
+    for limit in (None, round(ASK * 1.01, 4) if action == 'BUY' else round(BID * 0.99, 4)):
+        trader = started_trader(contract, held=0)
+        GATE_STATES[state](trader, contract, floor_value(contract, 20_000, limit))
+        result = run(send(trader, path, contract, action, 20_000, limit))
+        assert result.is_success(), result.error
+        assert placed_orders(trader) == [(action, 20_000.0, 'MKT' if limit is None else 'LMT')]
+        assert trader.check_order_margin.await_count == 0          # the preview is not even asked for
 
 
 # --------------------------------------------------------------------------
