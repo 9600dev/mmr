@@ -11,6 +11,9 @@ secrets.env
 *.secrets
 # Local-only account/strategy state must not enter a distributable image.
 docs/OPERATIONAL_STATE.md
+# Agent worktrees and local tooling state: many GB of copies of this repository,
+# never part of an image (a build with them in the context copies them all).
+.claude
 .venv
 .devcontainer
 .vscode
