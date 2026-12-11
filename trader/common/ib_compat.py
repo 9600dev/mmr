@@ -13,6 +13,8 @@ object, and nowhere else:
     num_or_none(x)    float, or None when x is unset
     reported(x)       a broker-reported quantity: None -> 0.0, all else verbatim
     is_unset(x)       None, NaN, or one of IBKR's unset sentinels
+    account_money(x)  the TEXT of a NetLiquidation or FX-rate account row:
+                      float, or None when the row carries no number
 
 Three rules these exist to keep:
 
@@ -35,10 +37,11 @@ ticker keeps its meaning. ib_async's own default is ``None``.
 from decimal import Decimal
 from typing import Any, Optional
 
+import dataclasses
 import math
 import sys
 
-from ib_async import IB, Contract, IBDefaults, Order, Ticker
+from ib_async import IB, AccountValue, Contract, IBDefaults, Order, Ticker
 from ib_async.order import orderDecimal
 
 
@@ -121,6 +124,79 @@ def plain(value: Any) -> Any:
     if isinstance(value, Decimal):
         return float(value) if value.is_finite() else _NAN
     return value
+
+
+# ---------------------------------------------------------------------------
+# Account money: the NetLiquidation row and the FX-rate rows.
+# ---------------------------------------------------------------------------
+
+# The magnitude from which a monetary account row is not believed. It is the
+# bound ``risk_gate._margin_number`` applies to the what-if margin fields: far
+# above any balance or exchange rate, and below IBKR's unset double (1.797e308)
+# and its negative however they are written. The library's list of sentinel
+# strings names three spellings of the first and none of the second.
+ACCOUNT_MONEY_BOUND = 1e300
+
+# The row ib_async's typed reader is asked about. ``tag`` decides whether the
+# library reads the row as money at all: NetLiquidation is on its monetary
+# list, as ExchangeRate and $LEDGER-ExchangeRate are (pinned against the
+# library in tests/test_ib_compat.py). ``value`` is replaced per call; the
+# reader looks at no other field.
+_MONEY_ROW = AccountValue(account='', tag='NetLiquidation', value='', currency='', modelCode='')
+
+
+def account_money(text: Any) -> Optional[float]:
+    """The number a monetary account row carries, or ``None`` when it carries
+    none. For ``AccountValue.value`` of the NetLiquidation row and of the
+    ``ExchangeRate`` / ``$LEDGER-ExchangeRate`` rows, which IB sends as TEXT.
+
+    ``None`` means "could not be read", and a caller must treat it as that: an
+    account worth an unknown amount, a currency with no rate. It is answered
+    for a row that is empty or not a number, for NaN and both infinities, for
+    one of IBKR's unset sentinels as it is spelled in this field, and for a
+    magnitude of 1e300 or more (``ACCOUNT_MONEY_BOUND``). Zero and negative
+    numbers ARE numbers; what they mean is the caller's to judge.
+
+    The sentinels are ib_async's own list, not a copy of it: the text is put to
+    the library's typed reader, ``AccountValue.decimalValue``, which exists
+    because IBKR has shipped an unset sentinel as NetLiquidation ("a fake
+    1.8e308 / 2.1B NetLiquidation", its docstring). ``float()`` reads each of
+    them as a balance: 2147483647 (the unset integer), 9223372036854775807 and
+    -9223372036854775808 (the unset long and the most negative one),
+    1.7976931348623157E308 (the unset double).
+
+    The match is by EXACT SPELLING, as the library's is. ``'2147483647'`` is
+    the sentinel; ``' 2147483647'``, ``'+2147483647'``, ``'2147483647.0'`` and
+    ``'2147483647.00'`` are read as the number 2147483647, and so is every
+    neighbour (``'2147483646'``). Only the unset double is refused however it
+    is written, by the bound.
+
+    The library decides WHETHER the text is a number; the number itself is
+    ``float()``'s, the reader these rows had before. So the answer is always
+    ``None`` or exactly what ``float()`` made of the same text: nothing is
+    read that was not read before. The two do not agree on what a number is.
+    The library's ``Decimal`` drops every underscore and strips the control
+    characters 0x1c-0x1f, so it reads ``'1_'``, ``'_1'``, ``'1__0'``,
+    ``'1e_5'`` and ``'\\x1c12.5'`` as numbers; ``float()`` refuses each of
+    them, and so does this.
+
+    A value that is not text is read through its ``str()``: a float or a
+    ``Decimal`` as the number it prints, ``None`` and a bool as no number
+    (``'None'`` and ``'True'`` spell none). Never raises, whatever it is
+    handed: the readers of account rows sit on the order path, where an
+    exception out of this would be an exception out of them, so an object
+    whose ``__str__`` raises is "no number" too.
+    """
+    try:
+        spelling = str(text)
+        if dataclasses.replace(_MONEY_ROW, value=spelling).decimalValue is None:
+            return None
+        number = float(spelling)
+    except Exception:
+        return None
+    # One comparison for "an infinity, or 1e300 and beyond". NaN does not get
+    # here (the library answers None for it), and would be refused if it did.
+    return number if abs(number) < ACCOUNT_MONEY_BOUND else None
 
 
 # ---------------------------------------------------------------------------

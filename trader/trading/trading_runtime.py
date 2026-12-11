@@ -14,7 +14,7 @@ from trader.common.dataclass_cache import DataClassCache, DataClassEvent, Update
 from trader.common.exceptions import trader_exception, TraderConnectionException, TraderException
 from trader.common.helpers import ListHelper
 from trader.common.ib_compat import (
-    DEFAULT_TIF, UNSET_DOUBLE, forget_unanswered, is_inventory_listing_route, listing_lookup,
+    DEFAULT_TIF, UNSET_DOUBLE, account_money, forget_unanswered, is_inventory_listing_route, listing_lookup,
     new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
@@ -2173,6 +2173,10 @@ class Trader():
         not read". Shared by every gate call site (executioner.place_order
         and place_expressive_order) so daily-loss and concentration are
         never silently no-op'd against defaults.
+
+        The portfolio value is evaluable only when the pinned account's
+        NetLiquidation row carries a number (``ib_compat.account_money``): an
+        unset sentinel in that row is "could not read", not a balance.
         """
         open_order_count = self.book.get_open_order_count() if hasattr(self, 'book') else 0
 
@@ -2188,8 +2192,23 @@ class Trader():
                     continue
                 if active_account and v.account and v.account != active_account:
                     continue
-                portfolio_value = float(v.value)
-                portfolio_value_evaluable = True
+                # The first NetLiquidation row of the account decides, readable
+                # or not. A row that carries no number (empty, text, NaN, an
+                # infinity, one of IBKR's unset sentinels, 1e300 and beyond:
+                # ib_compat.account_money) is "could not be read", never a
+                # portfolio value. float() believed '1.7976931348623157E308'
+                # and '2147483647', and against a portfolio of that size the
+                # concentration and leverage checks pass for any order. Zero
+                # and negative values stay numbers: the leverage and
+                # concentration checks refuse on them by themselves.
+                value = account_money(v.value)
+                if value is None:
+                    logging.warning(
+                        'risk inputs: could not read NetLiquidation: the account row '
+                        'carries no number (%r)', v.value)
+                else:
+                    portfolio_value = value
+                    portfolio_value_evaluable = True
                 break
         except Exception as ex:
             logging.warning('risk inputs: could not read NetLiquidation: %s', ex)

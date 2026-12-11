@@ -628,9 +628,6 @@ async def test_the_refusal_names_the_input_that_could_not_be_read(path, kind, ca
 # BUG-17
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-17: gather_risk_inputs marks any text float() parses as an evaluable NetLiquidation, '
-    "including IBKR's unset sentinel 1.7976931348623157E308"))
 def test_the_unset_sentinel_is_not_an_evaluable_net_liquidation():
     """docs/STRATEGY_EXECUTION_CONTRACT.md: "Unreadable, nonfinite or sentinel
     ... account values ... refuse opens." The sentinel means the field was
@@ -643,9 +640,6 @@ def test_the_unset_sentinel_is_not_an_evaluable_net_liquidation():
     assert inputs.portfolio_value_evaluable is False
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-17: a sentinel NetLiquidation is believed, so concentration and leverage pass for any '
-    'size; with min_margin_cushion 0 nothing refuses and a 29%-of-NAV open is placed'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 async def test_an_open_is_refused_when_net_liquidation_is_the_unset_sentinel(path):
@@ -664,10 +658,6 @@ async def test_an_open_is_refused_when_net_liquidation_is_the_unset_sentinel(pat
     assert placed(trader) == []
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-17: under the default min_margin_cushion a sentinel NetLiquidation is refused only by '
-    "the cushion check, by accident, with the reason 'margin cushion 0.00% below minimum 10.00%' "
-    'instead of naming the account value that could not be read'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 async def test_a_refusal_on_a_sentinel_net_liquidation_names_the_account_value(path):

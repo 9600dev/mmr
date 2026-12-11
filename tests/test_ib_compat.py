@@ -13,12 +13,12 @@ import sys
 from decimal import Decimal
 
 import pytest
-from ib_async import IB, Contract, IBDefaults, Order, OrderStatus, Stock, Ticker
+from ib_async import IB, AccountValue, Contract, IBDefaults, Order, OrderStatus, Stock, Ticker
 
 from trader.common import ib_compat
 from trader.common.ib_compat import (
-    DEFAULT_TIF, IB_DEFAULTS, UNSET_DOUBLE, ensure_tif, forget_unanswered, is_inventory_listing_route,
-    is_unset, new_ib,
+    DEFAULT_TIF, IB_DEFAULTS, UNSET_DOUBLE, account_money, ensure_tif, forget_unanswered,
+    is_inventory_listing_route, is_unset, new_ib,
     new_limit_order, new_market_order, new_order, new_stop_limit_order, new_stop_order, new_ticker,
     num, num_or_none, plain, reported, set_order_number,
 )
@@ -117,6 +117,187 @@ class TestPlain:
         with pytest.raises(TypeError):
             json.dumps({'position': Decimal('11')})
         assert json.dumps({'position': plain(Decimal('11'))}) == '{"position": 11.0}'
+
+
+# ---------------------------------------------------------------------------
+# Account money: the NetLiquidation row and the FX-rate rows
+# ---------------------------------------------------------------------------
+#
+# These rows arrive as TEXT, and IBKR has shipped its unset sentinels in them.
+# float() - the reader they had - believes every one: an account worth 2.1
+# billion, a currency converting at 1.8e308 (BUG-17). account_money asks
+# ib_async's own typed reader whether the text is a number at all.
+
+# IBKR's unset sentinels as they are SPELLED in a monetary account row. Written
+# out, not imported: the list is ib_async's (ib_async/_proto/safe.py) and this
+# is the pin on it.
+SENTINEL_SPELLINGS = [
+    '2147483647',                   # the unset integer, 2**31 - 1
+    '9223372036854775807',          # the unset long, 2**63 - 1
+    '-9223372036854775808',         # the most negative long
+    '1.7976931348623157E308',       # the unset double, as IBKR writes it
+    '1.7976931348623157e+308',      # ... as Python prints it
+    '1.7976931348623157e308',
+]
+# The tags of the rows MMR reads this way. account_money asks under the first.
+MONEY_TAGS = ['NetLiquidation', 'ExchangeRate', '$LEDGER-ExchangeRate']
+# Text the library reads as a number and float() refuses: Decimal drops every
+# underscore and strips the control characters 0x1c-0x1f.
+ONLY_THE_LIBRARY_READS = ['1_', '_1', '1__0', '1e_5', '1_000_', '+_1', '\x1c12.5', '12.5\x1f']
+
+
+def _library(text, tag='NetLiquidation'):
+    return AccountValue(account='DU1', tag=tag, value=text, currency='CAD', modelCode='').decimalValue
+
+
+class TestTheLibraryReaderAccountMoneyReliesOn:
+    """ib_async's ``AccountValue.decimalValue``, pinned against the real
+    library: an upgrade that changes any of this fails here, not as an account
+    worth 1.8e308."""
+
+    @pytest.mark.parametrize('tag', MONEY_TAGS)
+    @pytest.mark.parametrize('text', SENTINEL_SPELLINGS + ['', 'NaN', 'nan', 'Infinity', '-Infinity', 'inf', 'garbage'])
+    def test_it_answers_none_for_a_row_that_carries_no_number(self, tag, text):
+        assert _library(text, tag) is None
+
+    @pytest.mark.parametrize('tag', MONEY_TAGS)
+    def test_it_answers_the_number_under_each_tag_these_rows_carry(self, tag):
+        assert _library('1020304.05', tag) == Decimal('1020304.05')
+        assert _library('1.3774216', tag) == Decimal('1.3774216')
+        assert _library('0', tag) == 0 and _library('-5000', tag) == -5000
+
+    @pytest.mark.parametrize('tag', ['AccountType', 'Currency', 'AccountCode', ''])
+    def test_under_a_tag_that_is_not_money_it_answers_none_for_a_number(self, tag):
+        # Why account_money asks under a fixed monetary tag: under any other
+        # the library answers None for everything, and every row would be
+        # unreadable.
+        assert _library('1020304.05', tag) is None
+
+    @pytest.mark.parametrize('text', [' 2147483647', '2147483647 ', '+2147483647', '2147483647.0', '2147483647.00'])
+    def test_it_matches_a_sentinel_by_exact_spelling(self, text):
+        assert _library(text) == 2147483647
+
+    @pytest.mark.parametrize('text', ['1.7976931348623157E+308', '-1.7976931348623157E308', '17976931348623157E292'])
+    def test_it_does_not_know_every_spelling_of_the_unset_double(self, text):
+        # ... which is what account_money's bound is for.
+        assert abs(float(_library(text))) == sys.float_info.max
+
+    @pytest.mark.parametrize('text', ONLY_THE_LIBRARY_READS)
+    def test_it_reads_spellings_float_refuses(self, text):
+        # ... which is why the NUMBER account_money answers is float()'s.
+        assert _library(text) is not None
+        with pytest.raises(ValueError):
+            float(text)
+
+
+class _StrRaises:
+    def __init__(self, error):
+        self.error = error
+
+    def __str__(self):
+        raise self.error
+
+
+class _StrIsNotText:
+    def __str__(self):
+        return 250000        # str() raises TypeError
+
+
+class TestAccountMoney:
+    @pytest.mark.parametrize('text', SENTINEL_SPELLINGS)
+    def test_an_unset_sentinel_is_no_money(self, text):
+        assert math.isfinite(float(text)), 'the reader these rows had believed it'
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text, number', [
+        # the unset integer's neighbours, and itself written any other way
+        ('2147483646', 2147483646.0), ('2147483648', 2147483648.0), ('-2147483647', -2147483647.0),
+        (' 2147483647', 2147483647.0), ('2147483647 ', 2147483647.0), ('+2147483647', 2147483647.0),
+        ('2147483647.0', 2147483647.0), ('2147483647.00', 2147483647.0), ('2147483647e0', 2147483647.0),
+        # the unset long's
+        ('9223372036854775806', 9223372036854775806.0), ('9223372036854775808', 9223372036854775808.0),
+        ('9223372036854775807.0', 9223372036854775807.0), (' 9223372036854775807', 9223372036854775807.0),
+        ('-9223372036854775807', -9223372036854775807.0), ('-9223372036854775808.0', -9223372036854775808.0),
+    ])
+    def test_the_sentinel_match_is_by_exact_spelling(self, text, number):
+        assert account_money(text) == number and type(account_money(text)) is float
+
+    @pytest.mark.parametrize('text', [
+        '1.7976931348623157E+308', '-1.7976931348623157E308', '-1.7976931348623157e+308',
+        '1.7976931348623158E308', '17976931348623157E292', ' 1.7976931348623157E308 ', '+1.7976931348623157e308',
+    ])
+    def test_the_unset_double_is_refused_however_it_is_written(self, text):
+        assert abs(float(text)) == sys.float_info.max
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text, number', [
+        ('9.99e299', 9.99e299), ('-9.99e299', -9.99e299), ('1e299', 1e299),
+        (repr(math.nextafter(1e300, 0.0)), math.nextafter(1e300, 0.0)),
+        ('1e300', None), ('-1e300', None), ('1E+300', None), (repr(math.nextafter(1e300, math.inf)), None),
+        ('1e301', None), ('1E400', None), ('-1E400', None), ('1e1000000', None), ('1' + '0' * 300, None),
+    ])
+    def test_a_magnitude_of_1e300_or_more_is_no_money(self, text, number):
+        assert account_money(text) == number
+
+    @pytest.mark.parametrize('text', [
+        '', ' ', 'garbage', 'N/A', '--', '1,000', '$5', '1.5.2', '0x10', '1e', 'None', 'null', 'True',
+        'nan', 'NaN', '-nan', 'sNaN', 'nan123', 'inf', '-inf', '+inf', 'Infinity', '-Infinity', "b'250000'",
+    ])
+    def test_text_that_is_not_a_number_is_no_money(self, text):
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text', ONLY_THE_LIBRARY_READS)
+    def test_what_float_cannot_read_is_no_money_although_the_library_reads_it(self, text):
+        # Nothing is read that was not read before: these rows were unreadable
+        # to float(), and an open was refused on them.
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text', [
+        '1020304.05', '250000', '250000.00', '2.5e5', '2.5E+5', ' 250000 ', '\t250000\n', '+250000', '1_000',
+        '10176', '0.9050644', '1.00', '1.3774216', '0.0094', '1e-05', '0', '0.00', '-0', '-5000', '-0.01',
+        '5e-324', '1e-400', '.5', '1.',
+    ])
+    def test_a_number_is_read_as_float_reads_it(self, text):
+        answer = account_money(text)
+        assert type(answer) is float and answer == float(text)
+
+    def test_zero_and_a_negative_are_numbers(self):
+        # What they mean is the caller's to judge: NetLiquidation of 0 refuses
+        # an open by itself, a rate of 0 is dropped by the rate reader.
+        assert account_money('0') == 0.0 and account_money('-5000') == -5000.0
+
+    @pytest.mark.parametrize('value, number', [
+        (250000, 250000.0), (250000.0, 250000.0), (Decimal('250000.5'), 250000.5), (1e22, 1e22),
+        (2147483647.0, 2147483647.0),            # prints as '2147483647.0': a number
+        (0, 0.0), (-5000, -5000.0),
+    ])
+    def test_a_value_that_is_not_text_is_read_as_it_prints(self, value, number):
+        assert account_money(value) == number and type(account_money(value)) is float
+
+    @pytest.mark.parametrize('value', [
+        None, True, False, float('nan'), float('inf'), -float('inf'), sys.float_info.max, -sys.float_info.max,
+        Decimal('NaN'), Decimal('Infinity'), Decimal('1.7976931348623157E308'),
+        2147483647, 2 ** 63 - 1, -2 ** 63,       # they print as the sentinels
+        10 ** 400, b'250000', [1], {}, (1.0,), 1 + 2j, object(),
+    ])
+    def test_a_value_with_no_number_in_it_is_no_money(self, value):
+        assert account_money(value) is None
+
+    @pytest.mark.parametrize('value', [
+        _StrRaises(RuntimeError('no text today')), _StrRaises(KeyError('value')), _StrRaises(OverflowError()),
+        _StrIsNotText(),
+    ], ids=['RuntimeError', 'KeyError', 'OverflowError', 'str-returns-a-number'])
+    def test_it_never_raises(self, value):
+        # The readers of account rows sit on the order path: an exception out
+        # of this would be an exception out of them.
+        assert account_money(value) is None
+
+    def test_the_bound_is_the_one_the_margin_fields_have(self):
+        from trader.trading.risk_gate import _margin_number
+        assert ib_compat.ACCOUNT_MONEY_BOUND == 1e300
+        below, at = math.nextafter(1e300, 0.0), 1e300
+        assert _margin_number({'x': below}, 'x') == below and account_money(repr(below)) == below
+        assert math.isnan(_margin_number({'x': at}, 'x')) and account_money(repr(at)) is None
 
 
 # ---------------------------------------------------------------------------
