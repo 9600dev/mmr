@@ -435,16 +435,22 @@ def test_the_reason_it_is_not_stated_is_named(state, monkeypatch, caplog):
     """A 1100 that has stood for the threshold and is not a statement the
     watchdog will act on. Two different things, said differently. A `partial`
     is NOT stated: a clause is missing, and nothing will count it. A `lost`
-    whose count a sign of life started again IS stated - the watchdog is
-    counting it - and is not old enough yet. (Until the second review of
-    2026-12-11 both read "NOT being stated", the second one beside a
-    statement that said `lost` and a watchdog at 1/3 checks.)"""
+    whose count a sign of life started again is `lost`, and not old enough
+    yet - with the reason, and with what the watchdog last said it does with
+    a statement that IS old enough (here nothing: no watchdog is reading in
+    this directory). (Until the second review of 2026-12-11 both read "NOT
+    being stated", the second one beside a statement that said `lost` and a
+    watchdog at 1/3 checks. Until the final one the second read "It is
+    stated for automatic recovery ... the 600s the watchdog acts at are
+    counted from there" - in this directory, where no watchdog acts at
+    anything.)"""
     clock = Clock(monkeypatch)
     caplog.set_level(logging.ERROR)
 
     def after_ten_minutes(prepare):
-        caplog.clear()
         trader = _trader(state)
+        trader._publish_gateway_state()                                      # as a service does when it connects
+        caplog.clear()
         prepare(trader)
         clock.advance(600)
         trader._publish_gateway_state()
@@ -458,10 +464,12 @@ def test_the_reason_it_is_not_stated_is_named(state, monkeypatch, caplog):
                            'restart it by hand if it is logged out.')
 
     def not_old_enough(unanswered, reason):
-        return ('lost', f'IB reported its IBKR connection lost (1100) {unanswered}s ago and has not restored it. It '
-                        f'is stated for automatic recovery, but not yet for long enough to be acted on: {reason}, '
-                        'and the 600s the watchdog acts at are counted from there. Check the gateway (VNC) and '
-                        'restart it by hand if it is logged out.')
+        return ('lost', f'IB reported its IBKR connection lost (1100) {unanswered}s ago and has not restored it. '
+                        f"The gateway's state is `lost`, but not yet for long enough to be acted on: {reason}, and "
+                        'the 600s a statement has to reach are counted from there. For a statement that has reached '
+                        'them: NO gateway watchdog is reading it (the gateway container has not been restarted '
+                        'since this was deployed, or its monitor is not running): nothing will be restarted. Check '
+                        'the gateway (VNC) and restart it by hand if it is logged out.')
 
     assert after_ten_minutes(lambda t: _error(t, 1100, LOST_TEXT)) == \
         not_stated('not every class of data farm is reported broken (broken: none)')
@@ -952,9 +960,99 @@ def test_nothing_is_said_about_the_watchdog_while_the_loss_is_not_being_stated(s
         (state / 'watchdog_state').write_text(_watchdog_line(int(clock.wall) - 12, 'cooldown'))
         trader._publish_gateway_state()
     said = [r.getMessage() for r in caplog.records]
-    assert len(said) == 2 and ('It is stated for automatic recovery, but not yet for long enough to be acted on: '
-                               'market data arrived 34s ago, and the 600s the watchdog acts at are counted from '
-                               'there.') in said[1]
+    # (its own line ends with the watchdog's word as the trader had it when the line was said - `counting`,
+    # read with the pulse before: the `cooldown` beside this pulse's statement is read after it is written)
+    assert len(said) == 2 and ("The gateway's state is `lost`, but not yet for long enough to be acted on: market "
+                               'data arrived 34s ago, and the 600s a statement has to reach are counted from there. '
+                               f'For a statement that has reached them: {DEFAULT_PROSPECT}. Check the gateway (VNC) '
+                               'and restart it by hand if it is logged out.') in said[1]
+
+
+NO_STATEMENT = 'NO statement is being written (no recovery directory): nothing will be restarted'
+NOBODY_READING = ('NO gateway watchdog is reading it (the gateway container has not been restarted since this was '
+                  'deployed, or its monitor is not running): nothing will be restarted')
+RECOVERY_OFF = "the watchdog's IBKR-session recovery is off (set-off): nothing will be restarted"
+LOOK = 'Check the gateway (VNC) and restart it by hand if it is logged out.'
+LOOK_NOT_BY_HAND = ('Check the gateway (VNC). Do not restart the gateway by hand while that lasts: the new login '
+                    'could not complete either, and the session may resume by itself once the server can be reached.')
+# What stands beside the trader's statement -> what the same status() says the
+# watchdog will do with a statement that is due, and how the line then ends.
+NOT_OLD_ENOUGH = {
+    'the recovery directory does not exist': (None, LOOK),            # nothing is stated at all
+    'no recovery directory is configured': (NO_STATEMENT, LOOK),
+    'no watchdog is reading': (NOBODY_READING, LOOK),                 # every deployment until its gateway restarts
+    'an operator hold': (HELD, LOOK),
+    'the recovery is switched off': (RECOVERY_OFF, LOOK),
+    'a live gateway that only reports': (REPORT_ONLY, LOOK),          # the live default
+    'an armed gateway that is counting': (DEFAULT_PROSPECT, LOOK),
+    'an armed gateway whose login server is out of reach': (WITHHELD['unreachable'], LOOK_NOT_BY_HAND),
+}
+
+
+@pytest.mark.parametrize('beside', list(NOT_OLD_ENOUGH))
+def test_the_not_old_enough_error_ends_with_the_watchdog_s_last_word(tmp_path, monkeypatch, caplog, beside):
+    """The incident, and something the trader counts as market data every two
+    minutes: the statement says `lost` and never becomes old enough
+    (docs/AUDIT_ROADMAP.md J15), so "... `lost`, but not yet for long enough
+    to be acted on ..." is the ONLY ERROR the operator gets, once per half
+    hour. What it says the watchdog does with a statement that is old enough
+    is the `prospect` of the same status() - the watchdog's last word, as in
+    the mature line - and the line ends with what a person can do, given that.
+
+    Final review of 2026-12-11: the line said "It is stated for automatic
+    recovery ... and the 600s the watchdog acts at are counted from there"
+    from the assessment alone - the identical sentence in the first six
+    states below, in each of which the same status() says that nothing will
+    be restarted. In the first two nothing is stated at all; the sixth is
+    the live default."""
+    clock = Clock(monkeypatch)
+    directory = tmp_path / '.mmr-recovery'
+    directory.mkdir()
+    live = beside == 'a live gateway that only reports'
+    if beside == 'the recovery directory does not exist':
+        trader = _trader(tmp_path / 'no such directory')
+    else:
+        trader = _trader(directory, mode='live' if live else 'paper')
+    if beside == 'no recovery directory is configured':
+        trader._gateway_marker = gateway_marker.MarkerWriter(None)
+        trader._gateway_marker.on_seen = trader._gateway_files_seen
+    if beside == 'an operator hold':
+        (directory / 'hold').write_text('')
+    line = {'an operator hold': ('counting', 'restart', 'armed'),
+            'the recovery is switched off': ('off', 'off', 'set-off'),
+            'a live gateway that only reports': ('counting', 'report', 'live-not-armed'),
+            'an armed gateway that is counting': ('counting', 'restart', 'armed'),
+            'an armed gateway whose login server is out of reach': ('unreachable', 'restart', 'armed')}.get(beside)
+    caplog.set_level(logging.ERROR)
+    _incident(trader, clock)
+    for pulse in range(1, 21):
+        clock.advance(30)
+        if pulse % 4 == 0:
+            trader.client._md_last_tick_at = clock.wall - 4                  # a tick every two minutes
+        if line is not None:
+            text = _watchdog_line(int(clock.wall) - 12, *line)
+            (directory / 'watchdog_state').write_text(text.replace('gateway=paper', 'gateway=live') if live else text)
+        trader._publish_gateway_state()
+    said = [r.getMessage() for r in caplog.records]
+    clock.advance(2)
+    block = trader.status()['gateway_recovery']
+    assert (block['state'], block['held_s'], block['unanswered_s']) == ('lost', 4, 602.0)   # 600 s after the 1100
+    prospect, ending = NOT_OLD_ENOUGH[beside]
+    if beside == 'the recovery directory does not exist':
+        assert block['statement'].startswith('unwritable: FileNotFoundError: ')
+        assert block['prospect'].startswith('the statement could NOT be written (FileNotFoundError: ')
+        prospect = block['prospect']
+    else:
+        assert block['statement'] == ('off' if beside == 'no recovery directory is configured' else 'written')
+    assert block['prospect'] == prospect
+    assert said == [
+        "IB reported its IBKR connection lost (1100) 600s ago and has not restored it. The gateway's state is "
+        '`lost`, but not yet for long enough to be acted on: market data arrived 4s ago, and the 600s a statement '
+        f'has to reach are counted from there. For a statement that has reached them: {prospect}. {ending}']
+    # ... which, unless the gateway is armed and its watchdog is reading, is: nothing
+    nothing = 'nothing will be restarted' in prospect or 'will restart nothing' in prospect
+    assert nothing is (beside not in ('an armed gateway that is counting',
+                                      'an armed gateway whose login server is out of reach'))
 
 
 def test_a_partial_is_never_told_that_the_watchdog_will_restart(state, monkeypatch):
@@ -1645,6 +1743,85 @@ def test_what_the_trader_says_when_the_watchdog_declines_to_restart_for_a_closed
     block = told(published[5])
     assert block['watchdog']['verdict'] == verdict and block['prospect'] == WITHHELD[verdict]
     assert gateway_recovery_row(block) == row
+
+
+NO_CLOCK = ("the gateway watchdog has no clock (the gateway container's `date` failed, or did not answer with a time, "
+            'when it last wrote its state): nothing will be restarted, by either of its triggers, until it has one')
+NO_CLOCK_ROW = ('WARN', "the gateway watchdog has no clock (the gateway container's `date` failed, or did not answer "
+                        'with a time, when it last wrote its state): neither of its triggers restarts the gateway '
+                        'until it has one')
+
+
+@pytest.mark.parametrize('trigger', ['api-port', 'session'])
+def test_what_the_trader_says_when_the_gateway_s_clock_cannot_be_read(tmp_path, monkeypatch, caplog, trigger):
+    """The fourth way the shared block declines, closed loop, for either
+    trigger: the gateway container has no clock (`date` fails at every
+    reading). The monitor is running, says `clock unavailable` in the gateway
+    log and restarts nothing - and everything it publishes carries `at=0`,
+    because it has no time to put there.
+
+    Final review of 2026-12-11: the trader read `at=0` as a TIME. A line
+    "from 1970" is three checks and a minute old many times over, so the
+    operator was told that NO gateway watchdog was reading and that its
+    monitor was not running, and `mmr verify` advised a `docker restart` of
+    the gateway "to load the new monitor" - a phone login on live, to load a
+    monitor that was running and had said why it does nothing. `at=0` is the
+    monitor's word for "I have no clock"."""
+    from gateway_watchdog_sandbox import Guard, said
+    from trader.mmr_cli import gateway_recovery_row
+    guard = Guard(tmp_path)
+    if trigger == 'api-port':
+        # the API port closed for five checks: trader_service has no socket and states `down`
+        clock = Clock(monkeypatch)
+        result, _ = guard.run([None] * 5, codes=[1] * 5, now=None)
+        assert result.returncode == 0, said(result)
+        assert said(result).count('clock unavailable; not intervening') == 3     # checks 3, 4 and 5
+        published = guard.published()
+        assert [(fields['verdict'], fields['at']) for fields in map(guard.echo_fields, published)] == \
+            [('started', '0'), ('api-port-closed', '0'), ('api-port-closed', '0')] + [('clock', '0')] * 3
+        trader = _trader(guard.state)
+        trader.client.ib.connected = False
+        for text in (published[2], published[5]):                            # while it counts, and when it declines
+            guard.echo.write_text(text)
+            clock.advance(5)
+            trader._publish_gateway_state()
+            clock.advance(2)
+            block = trader.status()['gateway_recovery']
+            assert _statement(guard.state).state == block['state'] == 'down' and block['watchdog']['at'] == 0
+            assert block['prospect'] == NO_CLOCK
+            assert gateway_recovery_row(block) == NO_CLOCK_ROW
+        return
+
+    # the port open and the incident: the monitor reads the statement and cannot tell its age
+    _, _, texts, clocks = _through_checks(guard, monkeypatch, 8)
+    result, _ = guard.run(texts, now=None)
+    assert result.returncode == 0, said(result)
+    assert said(result).count('clock unavailable; IBKR-session statement not counted') == 1      # said once
+    published = guard.published()
+    assert [(fields['verdict'], fields['at']) for fields in map(guard.echo_fields, published)] == \
+        [('started', '0')] + [('clock', '0')] * 8
+
+    caplog.clear()
+    caplog.set_level(logging.ERROR)
+    trader, clock, again, _ = _through_checks(guard, monkeypatch, 8, published)
+    assert again == texts                                                    # the same statements: the loop is closed
+    errors = [r.getMessage() for r in caplog.records]
+    assert len(errors) == 2, errors                                          # at 600 s and at 2400 s; nothing changed between
+    for error, held in zip(errors, (600, 2400)):
+        assert error.startswith(f'the gateway has been logged out of IBKR for {held}s with its API port up')
+        assert error.endswith(f'(spell {BOOT[:8]}/1): {NO_CLOCK}. {BY_HAND}')
+        assert 'NO gateway watchdog is reading it' not in error
+    clock.advance(2)
+    block = trader.status()['gateway_recovery']
+    assert (block['state'], block['prospect']) == ('lost', NO_CLOCK)
+    assert (block['watchdog']['verdict'], block['watchdog']['at']) == ('clock', 0)
+    assert gateway_recovery_row(block) == ('WARN', f'IB reported the IBKR session lost (lost, 2400s): {NO_CLOCK}')
+    # ... and with no loss standing the row is the monitor's word too, not "load the new monitor"
+    clock.advance(5)
+    _error(trader, 1102, RESTORED_TEXT)
+    clock.advance(2)
+    block = trader.status()['gateway_recovery']
+    assert block['state'] == 'ok' and gateway_recovery_row(block) == NO_CLOCK_ROW
 
 
 @pytest.mark.parametrize('last_word_s,restarted', [(23, True), (83, True), (113, True), (143, False), (203, False)])

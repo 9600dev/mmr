@@ -43,9 +43,11 @@ def _block(watchdog=True, **kw):
 
 
 LIVE_UNARMED = _watchdog(gateway='live', policy='report', reason='live-not-armed')
+NO_CLOCK = ("the gateway watchdog has no clock (the gateway container's `date` failed, or did not answer with a time, "
+            'when it last wrote its state): neither of its triggers restarts the gateway until it has one')
 
-# The twelve rows of the design, in order, and the one added on 2026-12-11
-# (5b): the first that matches wins.
+# The twelve rows of the design, in order, and the two added on 2026-12-11
+# (3b, 5b): the first that matches wins.
 ROWS = [
     # 1. nothing to read
     (None, 'WARN', 'not assessed: gateway_lost_after_s is 0, or this trader_service predates the IBKR-session '
@@ -64,6 +66,18 @@ ROWS = [
     (_block(watchdog=_watchdog(age_s=961)), 'WARN',
      'no gateway watchdog is reading the statement: `docker restart` the ib-gateway container to load the new '
      'monitor (on live that is a full login)'),
+    # 3b. a monitor that has no clock (added by the final review of 2026-12-11). It writes `at=0` because it has
+    #     no time to write: that is its word, not a line from 1970 - until then this was row 3, advising a
+    #     restart of the gateway "to load the new monitor" beside one that had just said why it does nothing.
+    #     Whatever verdict stands beside it: while it counts closed checks, when it declines, when all is well.
+    (_block(watchdog=_watchdog(at=0, age_s=NOW, verdict='clock')), 'WARN', NO_CLOCK),
+    (_block(watchdog=_watchdog(at=0, age_s=NOW, verdict='api-port-closed')), 'WARN', NO_CLOCK),
+    (_block(watchdog=_watchdog(at=0, age_s=NOW, verdict='no-statement')), 'WARN', NO_CLOCK),
+    (_block(watchdog=_watchdog(at=0, age_s=NOW, gateway='live', policy='report', reason='live-not-armed')), 'WARN',
+     NO_CLOCK),
+    #     ... and while a loss stands, the trader's prospect is where it is said (row 4)
+    (_block(state='lost', held_s=630, prospect='P', watchdog=_watchdog(at=0, age_s=NOW, verdict='clock')), 'WARN',
+     'IB reported the IBKR session lost (lost, 630s): P'),
     # 4. it is happening now
     (_block(state='lost', held_s=630, prospect='the watchdog restarts the gateway container once ...'), 'WARN',
      'IB reported the IBKR session lost (lost, 630s): the watchdog restarts the gateway container once ...'),
@@ -157,7 +171,14 @@ def test_the_order_of_the_rows():
     assert gateway_recovery_row(everything)[1].startswith('the statement for the gateway watchdog is not being written')
     everything['statement'] = 'written'
     assert gateway_recovery_row(everything)[1].startswith('no gateway watchdog is reading the statement')
-    everything['watchdog']['age_s'] = 30
+    # a monitor that says it has no clock is not a silent one, however old its line reads: what is happening
+    # comes first (its prospect says it), and then the monitor's own word - before any verdict beside it
+    everything['watchdog']['at'] = 0
+    assert gateway_recovery_row(everything)[1] == 'IB reported the IBKR session lost (lost, 700s): P'
+    everything['state'] = 'ok'
+    assert gateway_recovery_row(everything)[1] == NO_CLOCK
+    everything['state'] = 'lost'
+    everything['watchdog'].update(at=NOW - 30, age_s=30)
     assert gateway_recovery_row(everything)[1] == 'IB reported the IBKR session lost (lost, 700s): P'
     everything['state'] = 'ok'
     assert gateway_recovery_row(everything)[1].startswith('the gateway watchdog cannot use this statement')
@@ -178,6 +199,17 @@ def test_the_order_of_the_rows():
 def test_a_watchdog_silent_for_three_checks_and_a_minute_is_not_reading(age, interval, reading):
     status, text = gateway_recovery_row(_block(watchdog=_watchdog(age_s=age, interval=interval)))
     assert text.startswith('no gateway watchdog is reading') is not reading
+
+
+@pytest.mark.parametrize('at,no_clock', [(0, True), (NOW - 5000, False), (1, False), (False, False), (0.0, False),
+                                         ('0', False), (None, False)])
+def test_only_the_number_zero_is_the_monitor_s_word_for_no_clock(at, no_clock):
+    """`at=0` is what the monitor writes when it has no time to write. A line
+    that is merely old - or a block whose `at` is not the number the trader
+    parsed - is still a watchdog that has stopped writing."""
+    _status_, text = gateway_recovery_row(_block(watchdog=_watchdog(at=at, age_s=5000)))
+    assert (text == NO_CLOCK) is no_clock
+    assert text.startswith('no gateway watchdog is reading the statement') is not no_clock
 
 
 @pytest.mark.parametrize('last,warns', [
@@ -207,6 +239,9 @@ def test_a_recent_restart_on_a_report_only_gateway_does_not_hide_that_it_is_not_
     {'statement': 'written', 'watchdog': {'age_s': 12, 'interval': None}},
     {'statement': 'written', 'watchdog': {'age_s': float('nan'), 'interval': 300}},
     {'statement': 'written', 'watchdog': {'age_s': True, 'interval': 300}},
+    {'statement': 'written', 'watchdog': {'at': 0}},                                 # "no clock", and nothing else
+    {'statement': 'written', 'watchdog': {'at': 0, 'age_s': 'now', 'interval': 300}},
+    {'statement': 'written', 'watchdog': {'at': 0, 'age_s': 12, 'interval': 300}},
 ])
 def test_a_block_it_cannot_read_is_a_warning_never_an_exception_or_a_pass(block):
     status, text = gateway_recovery_row(block)

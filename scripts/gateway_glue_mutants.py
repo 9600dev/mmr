@@ -173,9 +173,29 @@ MUTANTS = [
      "    return '%s. %s.' % (by_hand, NOT_THE_TRADER)\n", "    return '%s.' % by_hand\n",
      TRADER_TESTS, 'error_names_what_an_armed_watchdog_will_do or incident_pulse_by_pulse'),
     ('p80 a statement that is not old enough yet is said not to be stated at all', RUNTIME,
-     '            if assessment.state == gateway_recovery.LOST:\n                # It IS stated',
-     '            if False:\n                # It IS stated',
+     '            if assessment.state == gateway_recovery.LOST:\n                # Its state is `lost`',
+     '            if False:\n                # Its state is `lost`',
      TRADER_TESTS, 'reason_it_is_not_stated_is_named or not_being_stated'),
+    # -- what the trader says the watchdog will do, where it said it WITHOUT the watchdog's word (final review of
+    #    2026-12-11: the code did what it was written to do, and all of these passed every test) --
+    ('p81 the not-old-enough ERROR promises what an armed watchdog does, whatever the watchdog last said', RUNTIME,
+     '                then = self._gateway_prospect()\n',
+     "                then = ('the watchdog restarts the gateway container once it has read this at %d consecutive "
+     "checks (one every 300s; at most one restart per 30 minutes)' % gateway_recovery.WATCH_CHECKS)\n",
+     TRADER_TESTS, 'not_old_enough_error_ends'),
+    ('p82 a monitor that says it has no clock (at=0) is told to the operator as no monitor at all', RUNTIME,
+     '        if state is not None and state.at == 0:\n', '        if False:\n',
+     TRADER_TESTS, 'clock_cannot_be_read'),
+    ('p83 mmr verify reads a monitor that has no clock as one to load by restarting the gateway', CLI,
+     '(age > 3 * interval + 60 and not no_clock)', 'age > 3 * interval + 60',
+     CLI_TESTS, 'test_the_row or order_of_the_rows or number_zero'),
+    ('p84 mmr verify does not say that the monitor has no clock (it PASSes on what stands beside at=0)', CLI,
+     '    if no_clock:\n', '    if False:\n',
+     CLI_TESTS, 'test_the_row or order_of_the_rows'),
+    ('p85 the not-old-enough ERROR recommends a restart by hand into a login server that is out of reach', MARKER,
+     "    if WATCHDOG_OBSTACLES['unreachable'][0] in prospect:\n        return 'Check the gateway (VNC). %s.' % NOT_BY_HAND\n",
+     '',
+     TRADER_TESTS, 'not_old_enough_error_ends'),
     # -- smaller rules of the same review --
     ('p67 a status block that raises takes status() down', RUNTIME,
      '''            self._gateway_status_problem = None

@@ -33,7 +33,8 @@ import pytest
 
 from gateway_statements import BOOT, GATES_IN_ORDER, NOW, OTHER_BOOT, REASONS_IN_ORDER, lost_run, statement
 from gateway_watchdog_sandbox import REPOSITORY_WATCHDOG, Guard, said
-from trader.trading import gateway_marker, gateway_recovery as gr
+from trader import mmr_cli
+from trader.trading import gateway_marker, gateway_recovery as gr, trading_runtime as runtime
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='bash script')
 
@@ -122,10 +123,16 @@ def test_every_verdict_the_script_can_publish_has_a_scenario_here():
 
 
 @pytest.mark.parametrize('verdict', sorted(_ECHOES))
-def test_the_state_the_monitor_publishes_is_the_line_the_trader_reads(tmp_path, verdict):
+def test_the_state_the_monitor_publishes_is_the_line_the_trader_reads(tmp_path, monkeypatch, verdict):
     """``watchdog_state`` is written by bash and read by ``parse_watchdog_state``.
     A line the reader refused would make trader_service say "NO gateway
-    watchdog is reading it" beside a monitor that is."""
+    watchdog is reading it" beside a monitor that is.
+
+    READ means all the way to what the operator is told, not only parsed.
+    Final review of 2026-12-11: the line of a monitor whose clock cannot be
+    read parsed (``at=0``) and was then taken for a line from 1970 - and the
+    trader said exactly that sentence, and `mmr verify` advised restarting
+    the gateway container to load a monitor that was running."""
     guard = Guard(tmp_path)
     scenario = dict(_ECHOES[verdict])
     stamp = scenario.pop('stamp', None)
@@ -140,7 +147,25 @@ def test_the_state_the_monitor_publishes_is_the_line_the_trader_reads(tmp_path, 
     policy = gr.effective_policy(scenario.get('mode', 'paper'), False, scenario.get('policy') or '', '')
     assert (state.gateway, state.policy, state.reason) == (scenario.get('mode', 'paper'), policy.policy, policy.reason)
     assert state.interval == 300 and 0 <= state.checks <= 3
-    assert state.at == (0 if scenario.get('now', NOW) is None else NOW)
+    no_clock = scenario.get('now', NOW) is None
+    assert state.at == (0 if no_clock else NOW)
+    # ... and what trader_service then tells the operator, twelve seconds
+    # after the monitor wrote it: whatever the monitor concluded, it is
+    # running - it has just said this - so the trader's word is never that
+    # nobody is reading; and a line the monitor could not put a time on is
+    # said as that.
+    trader = object.__new__(runtime.Trader)
+    trader._gateway_seen = {'error': None, 'watchdog': guard.echo.read_text(), 'restart_log': None,
+                            'hold': guard.hold.exists()}
+    monkeypatch.setattr(runtime.time, 'time', lambda: NOW + 12.0)
+    prospect = trader._gateway_prospect()
+    assert 'NO gateway watchdog is reading it' not in prospect, prospect
+    assert (prospect == gateway_marker.WATCHDOG_NO_CLOCK) is no_clock, prospect
+    block = {'state': 'ok', 'statement': 'written', 'hold': guard.hold.exists(), 'prospect': prospect,
+             'watchdog': dict(state._asdict(), age_s=max(0, int(NOW + 12 - state.at)))}       # as status() builds it
+    row = mmr_cli.gateway_recovery_row(block)[1]
+    assert not row.startswith('no gateway watchdog is reading'), row
+    assert row.startswith('the gateway watchdog has no clock') is no_clock, row
 
 
 def test_a_spell_that_is_only_reported_for_an_hour_is_still_a_line_the_trader_reads(tmp_path):
