@@ -252,11 +252,25 @@ TARGETS = [
     # WP-17: the fill-pairing arithmetic of the PnL ledger. The two row readers
     # and the four steps are scalar: nine seeded defects in them (swapped
     # weights, a plain mean, a flipped sign, no cap, the unset sentinel as a
-    # price ...) are each found inside this budget. _paired loops over a
-    # symbolic list of rows and is reached only shallowly here - of three
-    # defects seeded in the loop it finds the one a single row shows - so what
-    # the loop is held to (the books balance) is carried by Hypothesis and by
-    # the check that runs on every call, not by this gate.
+    # price ...) are each found inside this budget.
+    #
+    # _paired is listed because it carries a contract and every contracted
+    # function has to be a target (tests/test_verification_wiring.py) - NOT
+    # because this gate checks its loop. It runs over a symbolic list of rows
+    # and CrossHair barely gets in. Six defects seeded in the loop, 20 s per
+    # condition (2026-12-11):
+    #   found   unmatched sells counted twice (one SELL row shows it)
+    #   clean   a new lot holding twice the shares bought - which ONE BUY row
+    #           turns into a PostContractError at runtime
+    #   clean   an add that doubles what it adds; a trade that reports the
+    #           shares sold instead of the shares closed; a sell that leaves
+    #           the lot as it was - two rows each at runtime
+    #   clean   unmatched sells not counted - which the contract cannot see at
+    #           all: it only holds that count between zero and the SELL rows
+    # So an OK on _paired does not say the loop is right, not even for
+    # one-row ledgers. What the loop is held to (the books balance) is carried
+    # by the check that runs on every call and by Hypothesis
+    # (tests/invariants/test_fill_pairing.py, tests/test_fill_pairing_contracts.py).
     "trader.data.fill_pairing.fill_price_or_none",
     "trader.data.fill_pairing.fill_quantity_or_none",
     "trader.data.fill_pairing.extended_lot",
