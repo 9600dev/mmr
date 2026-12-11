@@ -17,7 +17,10 @@ holding a USD long, an AUD long and a USD SHORT that is in profit.
 
 The two BUG-58 markers expire on any treatment the property allows - the
 currencies named, the total converted, or the total withheld - and on nothing
-less; what decides that is tested below, with the outputs written out.
+less; what decides that is tested below, with the outputs written out. The
+header prints three totals and may print them on more than one line: every
+line is read and each total is judged on its own, so a header that treats one
+total honestly and leaves the others as they are does not pass.
 
 The `portfolio` header and its Return % had no test at all: with the three
 totals subtracted instead of added, and with the Return % inverted, the whole
@@ -130,7 +133,13 @@ def _portfolio_command(monkeypatch, mmr, *, table=False):
 
 
 def _header(text):
-    return next(line for line in text.splitlines() if 'Daily P&L' in line)
+    """Everything `mmr portfolio` prints above the first position card: the
+    title and every line of totals under it. A header that gives each currency
+    a line of its own has no one line to pick, so all of it is judged."""
+    lines = text.splitlines()
+    first_card = next((number for number, line in enumerate(lines) if line.lstrip().startswith('╭')),
+                      len(lines))
+    return '\n'.join(line for line in lines[:first_card] if line.strip())
 
 
 def _strategies_pnl(monkeypatch, tmp_path, marks):
@@ -202,30 +211,85 @@ def _is_in_base_currency(payload) -> bool:
     return isinstance(payload, dict) and payload.get('currency') == 'CAD'
 
 
+# The header's three totals, as the book has them: per currency, in the
+# account's currency, and added as they come (what BUG-58 prints).
+PER_CURRENCY = {'Daily P&L': {'USD': 130.0, 'AUD': -50.0},
+                'Unrealized': {'USD': 2_000.0, 'AUD': -500.0}}
+IN_BASE = {'Daily P&L': BASE_DAILY, 'Unrealized': BASE_UNREALIZED}
+ADDED_AS_THEY_COME = {'Daily P&L': (RAW_DAILY,), 'Unrealized': (RAW_UNREALIZED,),
+                      'Positions': RAW_POSITIONS}
+
+_TOTAL = re.compile(r'(Daily P&L|Unrealized|Positions)')
+_REMARK = re.compile(r'[(\[][^()\[\]\d]*[)\]]\s*$')    # in brackets at the end of a line, no amount in it
+
+
+def _said(text):
+    """The currencies a piece of the header names, and whether it says it mixes them."""
+    return ({code for code in ('AUD', 'USD', 'CAD') if code in text}
+            | ({'MIXED'} if 'MIXED' in text.upper() else set()))
+
+
 def _header_totals(header):
-    """The amounts the header prints after each of its labels."""
-    pieces = re.split(r'(Daily P&L|Unrealized|Positions)', header)
-    return {label: _money(text) for label, text in zip(pieces[1::2], pieces[2::2])}
+    """Every total the header prints, wherever its label appears, on any line:
+    (label, the amounts printed for it, what is said about them).
+
+    What is printed for a total runs from its label to the next label on the
+    line. Whatever else the line carries - a row heading before its first
+    label, a remark in brackets at its end with no amount in it - is said
+    about every total on that line; a line with no total on it, about every
+    total in the header."""
+    lines = [_TOTAL.split(line) for line in header.splitlines()]
+    everywhere = set()
+    for pieces in lines:
+        if len(pieces) == 1:
+            everywhere |= _said(pieces[0])
+    totals = []
+    for pieces in lines:
+        if len(pieces) == 1:
+            continue
+        on_the_line = _said(pieces[0])
+        remark = _REMARK.search(pieces[-1])
+        if remark:
+            on_the_line |= _said(remark.group())
+            pieces[-1] = pieces[-1][:remark.start()]
+        for label, text in zip(pieces[1::2], pieces[2::2]):
+            totals.append((label, _money(text), _said(text) | on_the_line | everywhere))
+    return totals
+
+
+def _is_among(figure, amounts):
+    return any(amount == pytest.approx(figure, abs=0.004) for amount in amounts)
+
+
+def _total_does_not_add_usd_to_aud(label, amounts, said) -> bool:
+    """One total of the header, on its own. It is withheld; or it says what
+    it mixes (the currencies named, a figure for each or one for both); or it
+    is named for one currency and is that currency's figure; or it is unnamed
+    and is the book's in CAD, the account's currency. Never USD plus AUD as
+    one amount under no name or under one.
+
+    Whether Positions should be a net or a gross figure is not judged here."""
+    if not amounts:
+        return True
+    if 'MIXED' in said or {'AUD', 'USD'} <= said:
+        return True
+    if any(_is_among(added, amounts) for added in ADDED_AS_THEY_COME[label]):
+        return False
+    if label == 'Positions':
+        return True
+    named = said & {'AUD', 'USD'}
+    if named:
+        return _is_among(PER_CURRENCY[label][next(iter(named))], amounts)
+    return _is_among(IN_BASE[label], amounts)
 
 
 def _header_does_not_add_usd_to_aud(header) -> bool:
-    """The totals of the `portfolio` header: their currencies are named; or
-    each PnL total is the book's in CAD, or withheld, and the Positions total
-    is not the market values of both currencies added as they come. Never
-    what is printed today - USD plus AUD as one amount, with nothing said.
-
-    Whether Positions should be a net or a gross figure is not judged here."""
-    if _says_what_it_adds(header):
-        return True
-    amounts = _money(header)
-    if RAW_DAILY in amounts or RAW_UNREALIZED in amounts:
-        return False
-    totals = _header_totals(header)
-    if any(raw in totals.get('Positions', []) for raw in RAW_POSITIONS):
-        return False
-    return all(not shown or in_base in shown
-               for shown, in_base in ((totals.get('Daily P&L', []), BASE_DAILY),
-                                      (totals.get('Unrealized', []), BASE_UNREALIZED)))
+    """Every total of the `portfolio` header, each judged on its own, on every
+    line the header prints. One honest total does not excuse the one beside
+    it: a header that gives Daily P&L per currency and leaves Unrealized as
+    USD plus AUD still adds two currencies into one figure and says nothing."""
+    return all(_total_does_not_add_usd_to_aud(label, amounts, said)
+               for label, amounts, said in _header_totals(header))
 
 
 def _row_figures(row):
@@ -271,7 +335,10 @@ def test_no_report_adds_two_currencies_into_one_figure_without_saying_so(
 # tested themselves: every treatment the property allows is accepted, what is
 # printed today is refused, and so is a fix that is only half one.
 
-@pytest.mark.parametrize('header, allowed', [
+TODAY = '  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $        0.00'
+
+HEADERS = [
+    # --- allowed -------------------------------------------------------------
     # converted, and saying so (137 = 130 USD x 1.40 - 50 AUD x 0.90)
     ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: 23,200.00   (all in CAD)', True),
     ('  Daily P&L (CAD): +137.00   Unrealized (CAD): +2,350.00   Positions (CAD): 23,200.00', True),
@@ -279,17 +346,37 @@ def test_no_report_adds_two_currencies_into_one_figure_without_saying_so(
     ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $   23,200.00', True),
     # ... with Positions net of the short: net or gross is not this file's question
     ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $   -2,000.00', True),
-    # the currencies named, a figure for each
+    # a line for each currency, every total named for its own: nothing is added
+    ('  Daily P&L (AUD):       -50.00   Unrealized (AUD):      -500.00   Positions (AUD):     4,000.00\n'
+     '  Daily P&L (USD):       130.00   Unrealized (USD):     2,000.00   Positions (USD):    -4,000.00', True),
+    # ... the same with the currency as a row heading, or as a remark at the end of its line
+    ('  AUD   Daily P&L:  -50.00   Unrealized:   -500.00   Positions:  4,000.00\n'
+     '  USD   Daily P&L:  130.00   Unrealized:  2,000.00   Positions: 14,000.00', True),
+    ('  Daily P&L:  -50.00   Unrealized:   -500.00   Positions:  4,000.00   (AUD)\n'
+     '  Daily P&L:  130.00   Unrealized:  2,000.00   Positions: -4,000.00   (USD)', True),
+    # the currencies named inside each total, a figure for each
     ('  Daily P&L:  USD +130.00, AUD -50.00   Unrealized: USD +2,000.00, AUD -500.00', True),
-    # today's sums, labelled as what they are
-    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $ 0.00   (MIXED: AUD, USD)', True),
+    ('  Daily P&L:  AUD -50.00, USD 130.00   Unrealized: AUD -500.00, USD 2,000.00'
+     '   Positions: AUD 4,000.00, USD -4,000.00', True),
+    # ... and the converted figure beside them
+    ('  Daily P&L:  AUD -50.00 + USD 130.00 = CAD 137.00   Unrealized: -   Positions: -', True),
+    # today's sums, labelled as what they are: at the end of the line, on a
+    # line of their own, in the title, or total by total
+    (TODAY + '   (MIXED: AUD, USD)', True),
+    (TODAY + '\n  (not converted: positions in AUD and USD)', True),
+    ('Portfolio (mixed currencies)\n' + TODAY, True),
+    ('  Daily P&L (AUD+USD): +80.00   Unrealized (AUD+USD): +1,500.00   Positions (AUD+USD): 0.00', True),
     # withheld
     ('  Daily P&L:             -   Unrealized:            -   Positions:            -', True),
     ('  Daily P&L:             -   Unrealized:            -   Positions: $   23,200.00', True),
     # one total converted, the other withheld (its rate was missing)
     ('  Daily P&L:  +      137.00   Unrealized:            -   Positions: $   23,200.00', True),
+    # each total treated its own way, every one of them honestly
+    ('  Daily P&L:  AUD -50.00, USD 130.00   Unrealized: +    2,350.00   Positions:            -', True),
+    # --- refused -------------------------------------------------------------
     # what is printed today
-    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $        0.00', False),
+    (TODAY, False),
+    ('Portfolio\n' + TODAY, False),
     # half a fix: one PnL total converted, the other still USD + AUD
     ('  Daily P&L:  +      137.00   Unrealized: +    1,500.00   Positions: $   23,200.00', False),
     ('  Daily P&L:  +       80.00   Unrealized: +    2,350.00   Positions: $   23,200.00', False),
@@ -298,13 +385,101 @@ def test_no_report_adds_two_currencies_into_one_figure_without_saying_so(
     ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $        0.00', False),
     ('  Daily P&L:  +      137.00   Unrealized: +    2,350.00   Positions: $   18,000.00', False),
     ('  Daily P&L:             -   Unrealized:            -   Positions: $        0.00', False),
+    # half a fix: one total given per currency, the others left as today.
+    # That both currencies are named somewhere in the header excuses nothing.
+    ('  Daily P&L:  AUD -50.00, USD 130.00   Unrealized: +    1,500.00   Positions: $        0.00', False),
+    ('  Daily P&L:  +       80.00   Unrealized: AUD -500.00, USD 2,000.00   Positions: $        0.00', False),
+    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: AUD 4,000.00, USD -4,000.00', False),
+    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: 4,000.00 (AUD), -4,000.00 (USD)',
+     False),
+    ('  Daily P&L (AUD+USD): +80.00   Unrealized: +    1,500.00   Positions: $        0.00', False),
+    # ... on two lines: Daily P&L has a line for each currency, the rest is today's
+    ('  Daily P&L (AUD):       -50.00   Unrealized: +    1,500.00   Positions: $        0.00\n'
+     '  Daily P&L (USD):       130.00', False),
+    # a line for each currency, and one of them carries the sum of both
+    ('  Daily P&L (AUD):       -50.00   Unrealized (AUD):      -500.00   Positions (AUD):     4,000.00\n'
+     '  Daily P&L (USD):        80.00   Unrealized (USD):     2,000.00   Positions (USD):    -4,000.00', False),
+    # the first line is honest and the second is today's
+    ('  Daily P&L (CAD): +137.00   Unrealized (CAD): +2,350.00   Positions (CAD): 23,200.00\n' + TODAY, False),
     # one currency named for a figure that adds two
-    ('  Daily P&L:  +       80.00   Unrealized: +    1,500.00   Positions: $        0.00   (USD)', False),
+    (TODAY + '   (USD)', False),
+    ('  USD ' + TODAY, False),
+    # a figure named for one currency that is the other's, or the book's in CAD
+    ('  Daily P&L (USD):  -50.00   Unrealized (USD):  -500.00', False),
+    ('  Daily P&L (USD): +137.00   Unrealized (USD): +2,350.00', False),
     # another number, unlabelled, that is not the book in base currency
     ('  Daily P&L:  +      160.00   Unrealized: +    3,000.00   Positions: $   23,200.00', False),
-])
+]
+
+
+@pytest.mark.parametrize('header, allowed', HEADERS)
 def test_what_the_header_of_a_two_currency_book_may_and_may_not_print(header, allowed):
     assert _header_does_not_add_usd_to_aud(header) is allowed
+
+
+def test_the_header_examples_cover_both_verdicts_and_today_s_header_is_among_them():
+    assert sum(1 for _header_text, allowed in HEADERS if allowed) >= 15
+    assert sum(1 for _header_text, allowed in HEADERS if not allowed) >= 15
+    assert (TODAY, False) in HEADERS
+    assert _money(TODAY) == [RAW_DAILY, RAW_UNREALIZED, RAW_POSITIONS[0]]
+
+
+def test_no_figure_of_the_book_can_be_taken_for_another():
+    """The judge tells the treatments apart by their amounts: what adding the
+    columns gives, each currency's own figure, and the book in CAD. No two of
+    them coincide in this book, or one treatment could pass for another."""
+    for label in ('Daily P&L', 'Unrealized'):
+        figures = [*ADDED_AS_THEY_COME[label], *PER_CURRENCY[label].values(), IN_BASE[label]]
+        assert len({round(figure, 2) for figure in figures}) == len(figures) == 4, label
+    assert PER_CURRENCY['Daily P&L'] == {
+        'USD': USD_LONG.dailyPNL + USD_SHORT.dailyPNL, 'AUD': AUD_LONG.dailyPNL}
+    assert PER_CURRENCY['Unrealized'] == {
+        'USD': USD_LONG.unrealizedPNL + USD_SHORT.unrealizedPNL, 'AUD': AUD_LONG.unrealizedPNL}
+    assert sum(PER_CURRENCY['Daily P&L'].values()) == RAW_DAILY
+    assert sum(PER_CURRENCY['Unrealized'].values()) == RAW_UNREALIZED
+    # Positions: per currency 4,000 AUD and -4,000 (net) or 14,000 (gross) USD;
+    # in CAD 23,200 gross or -2,000 net. None of them is 0 or 18,000.
+    for honest in (4_000.0, -4_000.0, 14_000.0, BASE_VALUE, -2_000.0):
+        assert honest not in RAW_POSITIONS
+
+
+def test_each_total_is_read_with_what_is_said_about_it_and_nothing_else():
+    """How the header is taken apart, written out: a total's own text, a row
+    heading, a remark at the end of its line, a line with no total on it."""
+    header = ('Portfolio (live)\n'
+              '  AUD   Daily P&L:  -50.00   Unrealized (est.):   -500.00   Positions:  4,000.00\n'
+              '  Daily P&L:  USD 130.00   Unrealized:  2,000.00   Positions: 14,000.00   (gross)\n'
+              '  Daily P&L:  137.00   Unrealized:  -   Positions:  23,200.00   [CAD]')
+    assert _header_totals(header) == [
+        ('Daily P&L', [-50.0], {'AUD'}), ('Unrealized', [-500.0], {'AUD'}), ('Positions', [4_000.0], {'AUD'}),
+        ('Daily P&L', [130.0], {'USD'}), ('Unrealized', [2_000.0], set()), ('Positions', [14_000.0], set()),
+        ('Daily P&L', [137.0], {'CAD'}), ('Unrealized', [], {'CAD'}), ('Positions', [23_200.0], {'CAD'})]
+    # A remark with an amount in it is not a remark about the line: it stays with its total.
+    assert _header_totals('  Daily P&L:  80.00   Positions: 0.00 (USD 5,000.00 long)') == [
+        ('Daily P&L', [80.0], set()), ('Positions', [0.0, 5_000.0], {'USD'})]
+    # A line with no total on it is about every total in the header.
+    assert _header_totals('all figures MIXED\n  Daily P&L:  80.00') == [('Daily P&L', [80.0], {'MIXED'})]
+    assert _header_totals('nothing here') == []
+
+
+def test_the_whole_header_is_handed_to_the_judge_not_its_first_line():
+    """A header of two lines of totals above the cards, as a fix that gives
+    each currency its own line would print it."""
+    rendered = ('\nPortfolio\n'
+                '  Daily P&L (AUD):       -50.00   Unrealized (AUD):      -500.00   Positions (AUD):     4,000.00\n'
+                '  Daily P&L (USD):       130.00   Unrealized (USD):     2,000.00   Positions (USD):    -4,000.00\n'
+                '\n'
+                '╭──────────────── AAA ─────────────────╮\n'
+                '│   P&L:   1,000.00  Daily:    100.00  │\n'
+                '╰──────────────────────────────────────╯\n')
+    header = _header(rendered)
+    assert header.splitlines() == rendered.splitlines()[1:4]
+    assert _header_does_not_add_usd_to_aud(header) is True
+    # ... and with today's line under an honest one, the second line is seen.
+    assert _header_does_not_add_usd_to_aud(_header(rendered.replace(
+        rendered.splitlines()[3], TODAY))) is False
+    # Without a card to stop at, everything printed is the header.
+    assert _header('\nPortfolio\n' + TODAY + '\n') == 'Portfolio\n' + TODAY
 
 
 @pytest.mark.parametrize('rows, allowed', [
