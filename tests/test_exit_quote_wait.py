@@ -186,6 +186,79 @@ def test_an_opening_market_order_does_need_a_price_and_is_refused_without_one(co
     run_on_virtual_clock(main)
 
 
+# --------------------------------------------------------------------------- one request, and no longer than its wait
+#
+# The strict xfails below say what a pure exit SHOULD spend under the lock for
+# market data: nothing. They cannot tell 15 s from 45 - a direct order that
+# asks again when its quote does not come fails them exactly as today's code
+# does, and passes every test above (the silent case there asserts only that
+# the exit is placed). What holds today, and has to hold through any fix: an
+# exit asks market data at most ONCE, and is at the broker no later than that
+# one request takes - whatever market data does, a first tick that comes when
+# the request has all but given up included. True now (it waits out the one
+# request it makes); true once BUG-66 is fixed (it makes none).
+
+#: (scripting method of Quotes, the wait of ONE request for a quote)
+ONE_REQUEST = [
+    pytest.param('full', 0.0, id='a full quote at once'),
+    pytest.param('refused_at_once', 0.0, id='refused at once'),
+    pytest.param('last_and_no_book', Quotes.LAST_AND_NO_BOOK_S, id='a last and no book: 4.1 s'),
+    pytest.param('book_and_no_last', Quotes.BOOK_AND_NO_LAST_S, id='quoted and never traded: 6.1 s'),
+    pytest.param('silent', Quotes.SILENT_S, id='silent: 15.0 s'),
+    pytest.param('late_first_tick', Quotes.LATE_FIRST_TICK_S, id='a first tick at the last moment: 17.0 s'),
+]
+
+
+@pytest.mark.parametrize('kind, one_request', ONE_REQUEST)
+@pytest.mark.parametrize('limit', [None, 9.5], ids=['market', 'limit'])
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_a_direct_exit_asks_market_data_at_most_once_and_is_at_the_broker_within_that_one_requests_wait(
+        contract, action, quantity, limit, kind, one_request):
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(contract, kind))
+        try:
+            result = await named('exit', _direct(trader, contract, action, quantity, limit))
+            assert result.is_success(), result.error
+            asked = [when for conid, when in trader.quotes.asked if conid == contract.conId]
+            assert len(asked) <= 1 and len(trader.quotes.asked) == len(asked), (
+                f'one exit asked market data {len(trader.quotes.asked)} times: {trader.quotes.asked}')
+            (sent_action, sent_quantity, sent_conid, when), = trader.sent
+            assert (sent_action, sent_quantity, sent_conid) == (action, float(quantity), contract.conId)
+            assert when <= one_request, (
+                f'the exit reached the broker at {when:g} s; ONE request for its quote takes {one_request:g} s')
+            assert trader.lock.held_for('exit') <= one_request, (
+                f'the exit held the account order lock for {trader.lock.held_for("exit"):g} s; ONE request for '
+                f'its quote takes {one_request:g} s')
+            assert loop.time() <= one_request, 'something on this path waited after the exit had gone'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.parametrize('kind, one_request', ONE_REQUEST)
+def test_an_order_through_zero_asks_market_data_at_most_once_and_its_reduction_goes_within_that_one_wait(
+        kind, one_request):
+    """The direct path asks once for the whole order: the reducing half of a
+    sale through the long is at the broker when that one request is over, and
+    its opening half - which is valued from the same answer, or refused for
+    want of it - makes no request of its own."""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(LONG, kind))
+        try:
+            await named('order', _direct(trader, LONG, 'SELL', 130))
+            assert len(trader.quotes.asked) <= 1, (
+                f'one order asked market data {len(trader.quotes.asked)} times: {trader.quotes.asked}')
+            reduction, = [when for sold, quantity, conid, when in trader.sent if quantity == 100.0]
+            assert reduction <= one_request, (
+                f'the reducing half reached the broker at {reduction:g} s; ONE request takes {one_request:g} s')
+            assert trader.lock.held_for('order') <= one_request
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
 # --------------------------------------------------------------------------- BUG-66
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
