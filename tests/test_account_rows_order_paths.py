@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 from unittest.mock import AsyncMock
 
 import pytest
@@ -305,6 +306,38 @@ async def test_an_open_on_such_a_row_is_refused_in_the_words_a_row_of_zero_gets(
     assert 'netliquidation' in replies[0].lower(), replies[0]
 
 
+def _without_its_intent_id(reply: str) -> str:
+    """A reply with the id of its order's intent taken out: 32 hex digits, new
+    for every order a durable trader claims."""
+    return re.sub(r'[0-9a-f]{32}', '<intent>', reply)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('text', A_ZERO_FAR_OUT)
+async def test_under_a_durable_intent_such_a_row_refuses_the_open_as_a_row_of_zero_does(tmp_path, path, text):
+    """The branch production takes: one trader, one journal, an intent claimed
+    per order. The row is such a zero, then '0', then a balance. The first two
+    refuse the open in the same words (the intent's id aside) and send
+    nothing; under the balance the same order is placed."""
+    trader, books = _trader(durable_dir=tmp_path)
+    replies = []
+    for row in (text, '0'):
+        books.net_liquidation_text = row
+        refused = await place(trader, path, audit(), 'BUY', 100, limit=10.0)
+        assert not refused.is_success()
+        assert _sent(trader) == [] and submissions(trader.event_store.events) == []
+        replies.append(_without_its_intent_id(refused.error or ''))
+    assert replies[0] == replies[1], replies
+    assert 'netliquidation' in replies[0].lower(), replies[0]
+
+    books.net_liquidation_text = '250000.00'
+    accepted = await place(trader, path, audit(), 'BUY', 100, limit=10.0)
+    shut_down(trader)
+    assert accepted.is_success(), accepted.error
+    assert [row[:5] for row in _sent(trader)] == [(100, 'BUY', 100.0, 'LMT', 10.0)]
+
+
 # --------------------------------------------------------------------------
 # An opening order is refused, naming the row
 # --------------------------------------------------------------------------
@@ -545,6 +578,10 @@ def _net_liquidation(text):
 # The account-row states the exits below are run under: name -> what is done to the books.
 ACCOUNT_ROW_STATES = {f'NetLiquidation={label}': _net_liquidation(NO_NUMBER[label])
                       for label in ('unset-double', 'unset-integer', 'unset-long', '1e300')}
+# ... and under a zero written with an exponent no Decimal can hold: what
+# float() read as 0.0 and the reader calls unreadable.
+ACCOUNT_ROW_STATES.update({f'NetLiquidation={text}': _net_liquidation(text)
+                           for text in ('0e1000000000000000000', '-6E-78049024703215312753')})
 
 
 @pytest.mark.asyncio
