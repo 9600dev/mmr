@@ -4,8 +4,9 @@ One repair was made on 2026-12-11: ``order_notional`` no longer reports a
 product that underflows as a valuation of zero. It sits on the order path, so
 before it was accepted one set of scenarios was run through the real stack on
 the tree before it (768b2d5) and on the tree after, and what the recording
-broker was sent was compared. This file is that set, with the orders written
-down, so that the comparison can be repeated and goes on running.
+broker was sent was compared. This file is that set - 35 scenarios, 44 orders
+at the broker, one cancel - with the orders written down, so that the
+comparison can be repeated and goes on running.
 
 Every row is one order as it crossed the IB adapter (``tests/staged_broker.py``;
 the RPC handler, the Trader, the gates, the chokepoint, reduction coordination

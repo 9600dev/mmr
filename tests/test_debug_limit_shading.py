@@ -13,18 +13,19 @@ THAT HALF IS NOT REPAIRED, AND WHY. Shading the BUY side once was committed on
 resting price nearer the market. The shaded price is rounded to cents, so a
 small enough limit has no price left and the order is refused as malformed
 before anything is sent or cancelled. Today that is every BUY limit below
-0.0062 (0.81 of 0.0061 rounds to 0.00). Shaded once it is every limit below
-0.0056 - and an order that IS built is placed. A cover that is placed beside
-the caller's own working protective orders cancels them: reduction coordination
-makes room for the new exit. Measured through this stack with the once-shading
-applied: short 40, the operator's own BUY STP 40 working, BUY 40 (and BUY 15)
-LIMIT 0.0056 / 0.006 / 0.0061 with ``debug`` - the stop cancelled, the only
-working order a BUY LMT at 0.01; beside a TRAIL 20 and a STP 20, both
-cancelled; as a flip (BUY 60), the stop cancelled and an OPENING BUY 20 at
-0.01 placed as well. Today the order is refused and the protective orders stay
-working. No repair of arithmetic cancels a working protective order without
-the owner saying so; the section "Under a cent" pins that state as it is today,
-and fails if the BUY side is shaded once again.
+about 0.0062 (0.81 of 0.0061 rounds to 0.00, of 0.0062 to 0.01). Shaded once
+it is every limit below about 0.0056 - and an order that IS built is placed.
+A cover that is placed beside the caller's own working protective orders
+cancels them: reduction coordination makes room for the new exit. Measured
+through this stack with the once-shading applied: short 40, the operator's own
+BUY STP 40 working, BUY 40 (and BUY 15) LIMIT 0.0056 / 0.006 / 0.0061 with
+``debug`` - the stop cancelled, the only working order a BUY LMT at 0.01;
+beside a TRAIL 20 and a STP 20, both cancelled; as a flip (BUY 60), the stop
+cancelled and an OPENING BUY 20 at 0.01 placed as well. Today the order is
+refused and the protective orders stay working. No repair of arithmetic cancels
+a working protective order without the owner saying so; the section "Under a
+cent" pins that state as it is today, and fails if the BUY side is shaded once
+again.
 
 What is pinned here, on the real stack (``tests/staged_broker.py``):
 
