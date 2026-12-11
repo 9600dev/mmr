@@ -30,6 +30,7 @@ passed every test that touches the journal.
 """
 from __future__ import annotations
 
+import contextlib
 import os
 import queue
 import signal
@@ -143,6 +144,16 @@ class Sidecar:
         raise AssertionError(op)
 
 
+# A question, a write through the OTHER connection, the question again: the
+# generated sequences hold these three steps in about one run in thirty, and a
+# read answered from what the connection remembers passed the rest. (More at
+# the end of this file: "a question asked again".)
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'), ('read', 0, 'open-1'),
+          ('finish', 1, 'open-1', 'UNKNOWN'), ('read', 0, 'open-1')])
+@example([('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('reservations', 0, 'U222'),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('reservations', 0, 'U222')])
+@example([('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('highest-order-id', 0, 7),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('highest-order-id', 0, 7)])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(operation, min_size=1, max_size=30))
 def test_two_connections_are_told_exactly_what_one_would_have_been(operations):
@@ -1079,3 +1090,306 @@ def test_two_connections_that_keep_what_they_were_handed_are_told_what_one_would
         finally:
             reference.close()
             subject.close()
+
+
+# ── a question asked again after another connection has written ──────────────
+#
+# Above, a READ of the server journal comes once, after the writes (the named
+# tests, `everything()`), and the three steps - A is told, B writes, A asks
+# again - are in about one run of the first property in thirty. So a read
+# answered from what the connection remembers passed this file six runs in
+# six: `get`, `reservations` and `max_order_id`, each kept per connection and
+# dropped by that connection's own writes. Across two connections A then went
+# on reading CLAIMED for an intent B had finished, no reserved order where B
+# had reserved one, and 0 as the highest broker order id where B had reserved
+# one - the floor that keeps a recreated gateway from being given an id a
+# second time. The same memory on `IntentStore.all` passed two runs in six.
+#
+# Here every question the server journal answers is put through the three
+# steps against every write it has, and the executor's two reads of its
+# intents (`get`, `all`) against `update`, `create` and the two
+# `retain_exit_*` writes. Each answer a write changes has a journal of its
+# own, so that between its two askings the first connection is asked NOTHING
+# else: a memory of the last answer only is as wrong as a memory of all of
+# them. Before the first asking it has been told everything once, and it made
+# the writes the journal starts from itself, so what it remembers of other
+# answers and of its own writes is on trial with what it remembers of this
+# one. Asserted: what the first connection is told the second time is what
+# the others read - the one that wrote, and one opened only then - and that
+# is not what it was told the first time (a step that changes nothing shows
+# nothing).
+#
+# Not questions in this sense: `IntentStore.cached` and `has_pending_open`,
+# which answer from the connection's last durable observations BY DESIGN (they
+# are for the event loop, where the journal may not be read).
+
+@contextlib.contextmanager
+def _a_journal_of_its_own():
+    """`connect(kind)` opens one more connection to a journal nothing else has."""
+    with tempfile.TemporaryDirectory() as directory:
+        opened = []
+
+        def connect(kind):
+            opened.append(kind(os.path.join(directory, 'mmr.duckdb')))
+            return opened[-1]
+
+        try:
+            yield connect
+        finally:
+            for store in opened:
+                store.journal.close()
+
+
+def _answers_it_changes(kind, prepare, questions_about, change) -> list:
+    """The questions a write changes the answer to: asked of the file before
+    it, and after it by a connection opened only then. `prepare(connection)`
+    writes the starting state and returns what the questions are about;
+    `questions_about(that)` is {(question, about): how it is asked of a
+    connection}; `change(connection, that)` is the write."""
+    with _a_journal_of_its_own() as connect:
+        about = prepare(connect(kind))
+        questions, earlier = questions_about(about), connect(kind)
+        before = {key: ask(earlier) for key, ask in questions.items()}
+        change(connect(kind), about)
+        later = connect(kind)
+        return [key for key, ask in questions.items() if ask(later) != before[key]]
+
+
+def _asked_again(kind, prepare, questions_about, change, described: str) -> None:
+    changed = _answers_it_changes(kind, prepare, questions_about, change)
+    assert changed, f'{described}, and every answer is what it was: these steps would show nothing'
+    for question, what in changed:
+        with _a_journal_of_its_own() as connect:
+            asking, other = connect(kind), connect(kind)
+            about = prepare(asking)
+            questions = questions_about(about)
+            for ask in questions.values():
+                ask(asking)                                   # it has been told everything once,
+            told_first = questions[question, what](asking)    # and this last
+            change(other, about)
+            told_again = questions[question, what](asking)
+            on_file = questions[question, what](connect(kind))
+            assert questions[question, what](other) == on_file, 'the connection that wrote does not read what it wrote'
+            assert on_file != told_first, f'{described} did not change {question}({what!r}) on this journal'
+            assert told_again == on_file, (
+                f'{question}({what!r}), asked again after {described}: the connection that had asked before '
+                f'is told {told_again!r}, and the journal holds {on_file!r}')
+
+
+def _server_questions(_=None) -> dict:
+    def listed(rows):
+        return sorted(rows, key=lambda row: (row['intent_id'], row['client_id'], row['order_id']))
+
+    asked = {('get_many', tuple(INTENTS)): lambda journal: journal.get_many(INTENTS),
+             ('list_reservations', None): lambda journal: listed(journal.list_reservations(None, include_settled=True)),
+             ('settlements', None): lambda journal: journal.settlements()}
+    for intent_id in INTENTS:
+        asked['get', intent_id] = lambda journal, intent_id=intent_id: journal.get(intent_id)
+        asked['get_many', intent_id] = lambda journal, intent_id=intent_id: journal.get_many([intent_id])
+    for account in ACCOUNTS:
+        asked['reservations', account] = lambda journal, account=account: listed(journal.reservations(account))
+        asked['list_reservations', account] = lambda journal, account=account: listed(
+            journal.list_reservations(account, include_settled=True))
+        asked['settlements', account] = lambda journal, account=account: journal.settlements(account)
+    for client_id in (7, 8):
+        asked['max_order_id', client_id] = lambda journal, client_id=client_id: journal.max_order_id(client_id)
+    return asked
+
+
+def _an_open_claimed_and_an_exit_with_an_order_out(journal: ServerOrderJournal) -> None:
+    """Something of everything, and nothing of some: an intent with no order
+    yet (and its account without a reservation), one that was never claimed,
+    a client without an order id, a reservation settled and one that is not."""
+    assert journal.claim('open-1', 'buy-100-amd', 'DU111') is True
+    assert journal.claim('close-1', 'sell-40-bhp', 'U222') is True
+    journal.reserve_order('close-1', 1900, 7, conid=4036812, action='SELL', quantity=60.5, is_exit=True)
+    journal.record_settlement('close-1', 7, 1900, account='U222', reason='cancelled before it was sent',
+                              actor='reconcile')
+    journal.reserve_order('close-1', 1901, 7, conid=4036812, action='SELL', quantity=40.0, is_exit=True)
+
+
+# What the other connection does in between: every write the server journal has.
+_ANOTHER_CONNECTION = {
+    'claimed an intent': lambda journal, _: journal.claim('stop-1', 'sell-40-bhp', 'U222'),
+    'reserved the first broker order id of an intent': lambda journal, _: journal.reserve_order(
+        'open-1', 1903, 8, conid=4391, action='BUY', quantity=100.5, is_exit=False),
+    'reserved one more broker order id': lambda journal, _: journal.reserve_order(
+        'close-1', 1902, 7, conid=4036812, action='SELL', quantity=20.25, is_exit=True),
+    'finished an intent': lambda journal, _: journal.finish('close-1', 'UNKNOWN', error='UNKNOWN: reply lost'),
+    'discarded a broker order id': lambda journal, _: journal.discard_order('close-1', 1901, 7),
+    'settled a reservation': lambda journal, _: journal.settle_reservations([('close-1', 7, 1901)]),
+    'recorded why a reservation was settled': lambda journal, _: journal.record_settlement(
+        'close-1', 7, 1901, account='U222', reason='never reached the broker', actor='operator'),
+}
+
+
+@pytest.mark.parametrize('write', sorted(_ANOTHER_CONNECTION))
+def test_the_server_journal_asked_again_after_another_connection_wrote_answers_from_the_file(write):
+    """An answer from memory is, here: an intent read as in flight after it
+    was finished or handed back; an exit sized without the order another
+    connection has out, or deferred behind one that is gone; new broker order
+    ids floored below an id that is already reserved."""
+    _asked_again(ServerOrderJournal, _an_open_claimed_and_an_exit_with_an_order_out, _server_questions,
+                 _ANOTHER_CONNECTION[write], f'another connection {write}')
+
+
+def _an_exit_and_an_open_outstanding(store: IntentStore) -> dict:
+    return {'the exit': store.create('orb_amd', 4391, 'CLOSE', {'reason': 'time exit'})['intent_id'],
+            'the open': store.create('orb_bhp', 4036812, 'OPEN', {'reason': 'signal'})['intent_id']}
+
+
+def _intent_questions(intents: dict) -> dict:
+    asked = {('all', None): lambda store: store.all()}
+    for name, intent_id in intents.items():
+        asked['get', name] = lambda store, intent_id=intent_id: store.get(intent_id)
+    for strategy, conid in OWNERS:
+        for kind in KINDS:
+            asked['all', (strategy, conid, kind, 'active')] = lambda store, owner=(strategy, conid, kind): store.all(
+                strategy=owner[0], conid=owner[1], kind=owner[2], active=True)
+    return asked
+
+
+_ANOTHER_EXECUTOR = {
+    'recorded the exit working, with its broker order ids': lambda store, intents: store.update(
+        {'intent_id': intents['the exit']}, status='WORKING', order_ids=[1901, 1902]),
+    'added a field to the exit, and no status': lambda store, intents: store.update(
+        {'intent_id': intents['the exit']}, proposal_id=77),
+    'finished the exit': lambda store, intents: store.update(
+        {'intent_id': intents['the exit']}, status='FILLED', cumulative_filled=40.5),
+    'created an intent of another kind for the holding': lambda store, intents: store.create(
+        'orb_amd', 4391, 'PROTECTIVE', {'reason': 'stop'}),
+    'retained exit authority': lambda store, intents: store.retain_exit_scope(
+        {'intent_id': intents['the exit']}, _SCOPES[1]),
+    'retained a newer exit request': lambda store, intents: store.retain_exit_successor(
+        {'intent_id': intents['the exit']}, _REQUESTS[1]),
+}
+
+
+@pytest.mark.parametrize('write', sorted(_ANOTHER_EXECUTOR))
+def test_the_executors_intents_asked_for_again_after_another_connection_wrote_are_read_from_the_file(write):
+    """An answer from memory is, here: an exit that has filled handed out as
+    outstanding (the next one is never sent), or one that is working read as
+    not yet sent (it is sent again)."""
+    _asked_again(IntentStore, _an_exit_and_an_open_outstanding, _intent_questions, _ANOTHER_EXECUTOR[write],
+                 f'another connection {write}')
+
+
+@pytest.mark.parametrize('kind, prepare, questions_about, writes, every', [
+    (ServerOrderJournal, _an_open_claimed_and_an_exit_with_an_order_out, _server_questions, _ANOTHER_CONNECTION,
+     {'get', 'get_many', 'reservations', 'list_reservations', 'max_order_id', 'settlements'}),
+    (IntentStore, _an_exit_and_an_open_outstanding, _intent_questions, _ANOTHER_EXECUTOR, {'get', 'all'}),
+], ids=['the server journal', "the executor's intents"])
+def test_between_them_the_writes_above_change_the_answer_to_every_kind_of_question(
+        kind, prepare, questions_about, writes, every):
+    """What the two tests above rest on: no read is left out of them because
+    no write there happens to change what it answers."""
+    changed = set()
+    for change in writes.values():
+        changed.update(question for question, _ in _answers_it_changes(kind, prepare, questions_about, change))
+    assert changed == every
+
+
+# The same with the writer where it is in production: in another process. Two
+# connections of ONE process can share what they remember, and a memory kept
+# per process and dropped by every write made in that process answers all of
+# the above correctly - between the two services it is never dropped at all.
+# (Every question at once here: one process for the writes, not one for each.)
+
+_WRITE_AND_LEAVE = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from trader.data.server_order_journal import ServerOrderJournal
+from trader.strategy.execution_intents import IntentStore
+journal, intents = ServerOrderJournal(sys.argv[2]), IntentStore(sys.argv[2])
+journal.finish('close-1', 'UNKNOWN', error='UNKNOWN: reply lost')
+journal.reserve_order('open-1', 1903, 8, conid=4391, action='BUY', quantity=100.5, is_exit=False)
+assert journal.claim('stop-1', 'sell-40-bhp', 'U222') is True
+intents.update({'intent_id': sys.argv[3]}, status='FILLED', cumulative_filled=40.5)
+"""
+
+
+def test_both_stores_asked_again_after_another_process_wrote_answer_from_the_file(shared, tmp_path):
+    """What a service was told before the other service wrote is not what it
+    is told afterwards: an intent the other finished, an order id it reserved,
+    an exit it filled are read as they are on file."""
+    journal, executor = shared(ServerOrderJournal), shared(IntentStore)
+    _an_open_claimed_and_an_exit_with_an_order_out(journal)
+    intents = _an_exit_and_an_open_outstanding(executor)
+
+    def everything(server, store) -> dict:
+        return {**{('server journal', *key): ask(server) for key, ask in _server_questions().items()},
+                **{('intent store', *key): ask(store) for key, ask in _intent_questions(intents).items()}}
+
+    told_first = everything(journal, executor)
+    root = str(Path(trader.__file__).resolve().parents[1])
+    writer = subprocess.run(
+        [sys.executable, '-c', _WRITE_AND_LEAVE, root, str(tmp_path / 'mmr.duckdb'), intents['the exit']],
+        capture_output=True, text=True, timeout=45)
+    assert writer.returncode == 0, f'the writing process failed: {writer.stderr[-2000:]}'
+    told_again = everything(journal, executor)
+    on_file = everything(shared(ServerOrderJournal), shared(IntentStore))
+
+    assert {key[:2] for key in on_file if on_file[key] != told_first[key]} >= {
+        ('server journal', 'get'), ('server journal', 'get_many'), ('server journal', 'reservations'),
+        ('server journal', 'list_reservations'), ('server journal', 'max_order_id'),
+        ('intent store', 'get'), ('intent store', 'all')}, 'the other process was to change these answers'
+    for (store, question, what), answer in on_file.items():
+        assert told_again[store, question, what] == answer, (
+            f'{store}: {question}({what!r}), asked again after another PROCESS wrote: the connection that had '
+            f'asked before is told {told_again[store, question, what]!r}, and the journal holds {answer!r}')
+
+
+# And from ALL states of the server journal: any sequence first, then a
+# question about one intent through one connection, one to three writes to
+# that intent through the other, and the question again. Where the writes
+# drawn leave the answer as it was (about two cases in five), one more is
+# made that cannot: a broker order id no other operation reserves.
+
+_ACCOUNT_OF = dict(zip(INTENTS, ['DU111', 'U222', 'U222']))
+
+
+@st.composite
+def asked_again(draw):
+    """(the operations, where the question is first asked, a write that changes every answer)."""
+    asker, intent_id, client_id = draw(side), draw(st.sampled_from(INTENTS)), draw(st.sampled_from([7, 8]))
+    its_order = st.tuples(st.just(client_id), st.integers(min_value=1900, max_value=1903))
+    question = draw(st.sampled_from([('read', asker, intent_id), ('reservations', asker, _ACCOUNT_OF[intent_id]),
+                                     ('highest-order-id', asker, client_id)]))
+    before = draw(st.lists(operation, max_size=8))
+    written = draw(st.lists(st.one_of(
+        st.tuples(st.just('reserve'), st.just(1 - asker), st.just(intent_id), its_order, leg),
+        st.tuples(st.just('finish'), st.just(1 - asker), st.just(intent_id), st.sampled_from(STATUSES)),
+        st.tuples(st.just('discard'), st.just(1 - asker), st.just(intent_id), its_order)), min_size=1, max_size=3))
+    claimed = ('claim', asker, intent_id, FINGERPRINTS[INTENTS.index(intent_id) % 2], _ACCOUNT_OF[intent_id])
+    one_more = ('reserve', 1 - asker, intent_id, (client_id, 1904), (4036812, 'SELL', 20.25, True))
+    return [claimed, *before, question, *written, question], 1 + len(before), one_more
+
+
+def _told(operations, connections: int) -> list:
+    with tempfile.TemporaryDirectory() as directory:
+        journal = Sidecar(directory, connections)
+        try:
+            return [journal.apply(op) for op in operations]
+        finally:
+            journal.close()
+
+
+@settings(max_examples=100, deadline=None, suppress_health_check=list(HealthCheck))
+@given(asked_again())
+def test_a_question_asked_again_after_the_other_connection_changed_the_answer_is_answered_as_one_would(case):
+    """For ALL states of the server journal, ALL of its questions about an
+    intent - the claim, the reservations of its account, the highest order id
+    of a client - and ALL writes to that intent through the other connection
+    that change the answer: asked again, a connection is told what a single
+    connection is told, like every other answer on the way there."""
+    operations, first_asked, one_more = case
+    one = _told(operations, 1)
+    if one[-1] == one[first_asked]:
+        operations = [*operations[:-1], one_more, operations[-1]]
+        one = _told(operations, 1)
+    assert one[-1] != one[first_asked], f'nothing changed between the two askings of {operations}'
+
+    two = _told(operations, 2)
+    for index, op in enumerate(operations):
+        assert two[index] == one[index], (
+            f'operation {index} {op} of {operations}: one connection is told {one[index]!r}, two {two[index]!r}')
