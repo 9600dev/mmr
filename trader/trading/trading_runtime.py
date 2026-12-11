@@ -2232,9 +2232,17 @@ class Trader():
         # exit spec belongs to the NEW position, so it rides with the remainder.
         reduce_spec = dict(execution_spec)
         reduce_spec['exit_type'] = 'NONE'
+        # Placed under the CALLER's allow_open, not the default. The nested
+        # call classifies this half again, against its own read of the
+        # position. While that read agrees with the one the split was made
+        # from, the half is exit-class and allow_open is never consulted. If
+        # it ever did not (nothing suspends between the two reads today), a
+        # caller that may not open - no approved proposal, the emergency
+        # close, the journal-outage override - would otherwise have had its
+        # "reduction" gated and placed as an opening.
         reduce_result = await self.place_expressive_order(
             contract, action, plan.reduce_qty, reduce_spec,
-            algo_name=algo_name, approver_key=approver_key)
+            algo_name=algo_name, approver_key=approver_key, allow_open=allow_open)
 
         if not reduce_result.is_success():
             # The unrefusable half failed for a non-gate reason (broker reject,

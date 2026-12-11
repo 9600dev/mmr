@@ -598,6 +598,14 @@ class TraderServiceApi(RPCHandler):
                                       f'({describe_ttl(ttl)}; created {proposal.created_at}) — '
                                       f're-propose with current prices')
                 except Exception as ex:
+                    # A verification that did not finish authorises nothing,
+                    # wherever it stopped. allow_open is assigned from the
+                    # match BEFORE the age is judged, so without this line an
+                    # exception raised while judging the age (a time to live
+                    # that is not a timedelta, a creation time that is not a
+                    # datetime) left the opening authorised and only reworded
+                    # the reason. A reduction is still forwarded below.
+                    allow_open = False
                     reason = f'approved proposal could not be verified: {ex}'
             if not allow_open:
                 logging.warning('proposal authorization refused opening remainder: %s', reason)

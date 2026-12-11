@@ -35,11 +35,13 @@ WHAT THE HANDLER KEEPS
     (I/O), the age rule (``proposal_expiry.is_expired``) and the order in
     which it asks. Its exception structure is unchanged - a comparison that
     could not be made is raised there, where it used to raise (see
-    ``could_not_verify`` below) - including the one place where that
-    structure is wrong: ``allow_open`` is assigned from the match BEFORE the
-    age is judged, so an exception while judging the age leaves the opening
-    authorised (BUG-59a, a strict xfail in
-    ``tests/test_proposal_match_wiring.py``). Nothing here closes that.
+    ``could_not_verify`` below). One place in that structure was wrong:
+    ``allow_open`` is assigned from the match BEFORE the age is judged, so an
+    exception while judging the age left the opening authorised (BUG-59a).
+    Nothing here closes that; the handler does - its ``except`` arm withholds
+    the authority, so a verification that did not finish authorises nothing
+    (``tests/test_proposal_match_wiring.py``,
+    ``tests/test_proposal_verification_faults.py``).
 
 WHAT IS COMPARED
     1.  the row exists and its status is APPROVED

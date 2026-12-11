@@ -34,10 +34,11 @@ The file has five parts:
    verdict, no word of a refusal, nothing that is asked of the trader and
    nothing that is forwarded to the placement path - and, on the real stack,
    that an intent claimed by the block is the same intent to the handler;
-4. the defects of this block, pinned as strict xfails: BUG-56, BUG-59, and
-   two the gap register does not hold ('WP-04 finding 1': one approval is
-   spent once per spelling of its id; 'WP-04 finding 3': a request that
-   matches and cannot be placed spends the approval);
+4. the defects of this block, pinned as strict xfails: BUG-56, and two the
+   gap register does not hold ('WP-04 finding 1': one approval is spent once
+   per spelling of its id; 'WP-04 finding 3': a request that matches and
+   cannot be placed spends the approval) - and BUG-59, fixed since (fix unit
+   U01), whose two pins stand there as ordinary regression tests;
 5. the pure module itself: which flag each difference turns off, and what it
    hands back when a condition cannot be evaluated.
 
@@ -1710,9 +1711,12 @@ def _answers_as_the_block_did(case, required, ttl, valuation, reducible) -> List
 
     The one case set apart is an exception swallowed after ``allow_open``
     was assigned - the BUG-59a shape. There the handler must authorise no
-    more than the block did. That it still authorises as MUCH is the defect,
-    and is pinned where a defect belongs: by the strict xfail at the end of
-    this file, which would turn red had moving the decision closed it.
+    more than the block did. It authorised as MUCH while the defect stood
+    (pinned then by a strict xfail at the end of this file, which would
+    have turned red had moving the decision closed it); since the fix of
+    BUG-59a it authorises nothing there, which that pin - now an ordinary
+    test - states. Written as an upper bound, this comparison held before
+    and holds after.
 
     Returns what happened, as labels (the property reports them as events).
     """
@@ -2071,9 +2075,9 @@ async def test_a_proposal_is_authorised_for_its_own_instrument_however_its_symbo
         (contract.conId, 'BUY', quantity)]
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-59a: allow_open is assigned from the match BEFORE the age rule is judged and the '
-    'except only rewrites the reason, so a proposal whose age cannot be judged still opens'))
+# BUG-59a, fixed (fix unit U01): allow_open is assigned from the match BEFORE the age rule is
+# judged, and the except arm only rewrote the reason, so a proposal whose age could not be judged
+# still opened. The arm now withholds the authority. This was the defect's strict xfail.
 @pytest.mark.asyncio
 @pytest.mark.parametrize('ttl', [24, 24.0, '24h'])
 async def test_a_proposal_whose_age_cannot_be_judged_opens_nothing(trader, ttl):
@@ -2091,10 +2095,10 @@ async def test_a_proposal_whose_age_cannot_be_judged_opens_nothing(trader, ttl):
     assert _nothing_reached_the_broker(trader)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-59b: the reduction half of an expressive flip is placed without the caller\'s '
-    'allow_open=False, so if the position is gone by its own classification it goes out as an '
-    'opening although the request carried no approved proposal'))
+# BUG-59b, fixed (fix unit U01): the reduction half of an expressive flip was placed without the
+# caller's allow_open=False, so if the position was gone by its own classification it went out as
+# an opening although the request carried no approved proposal. The half is now placed under its
+# caller's allow_open. This was the defect's strict xfail.
 @pytest.mark.asyncio
 async def test_the_reduction_of_an_unapproved_flip_never_becomes_an_opening():
     """Read sequence +100 (RPC gate), +100 (flip decision), 0 (the reduction's own read).
