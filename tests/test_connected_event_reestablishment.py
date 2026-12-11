@@ -218,7 +218,8 @@ def test_a_link_that_fails_a_hundred_and_fifty_times_is_reconnected_and_resubscr
 # ------------------------------------------------------------ the same trader on every connection
 
 HOW_A_CONNECTION_ENDS = ENDINGS + ['two attempts fail before the gateway accepts one',
-                                   'the socket drops again while the new connection is being set up']
+                                   'the socket drops again while the new connection is being set up',
+                                   'the gateway says twice that the client id is in use before it lets the trader in']
 
 
 @pytest.mark.parametrize('ending', HOW_A_CONNECTION_ENDS)
@@ -254,6 +255,10 @@ def test_however_a_connection_ends_the_next_is_made_to_the_same_gateway_as_the_s
             elif ending == 'two attempts fail before the gateway accepts one':
                 gateway.connects.extend(['refuse', 'hangup'])
                 world.drop()
+            elif ending == 'the gateway says twice that the client id is in use before it lets the trader in':
+                # IB 326, "Retry with a unique client id": the one failure that asks for another identity
+                gateway.connects.extend(['in_use', 'in_use'])
+                world.drop()
             else:
                 gateway.fail('positions', 'hangup', 2)      # setup's own positions request on the next connection
                 world.drop()
@@ -266,6 +271,10 @@ def test_however_a_connection_ends_the_next_is_made_to_the_same_gateway_as_the_s
         # in between, a connection that was cut short said less - never something else
         for host, port, client_id, accounts in made:
             assert (host, port) == me[:2] and client_id in (None, 23) and accounts in ([], ['DU5550001']), made
+        if 'the client id is in use' in ending:
+            # each refused attempt had said who it was - client 23, both times, both rounds
+            told_in_use = ('ib-gateway', 4004, 23, [])
+            assert made == [me, told_in_use, told_in_use, me, told_in_use, told_in_use, me]
         # and what the trader asks for and holds on the connection it has now is that
         # account's: its two positions (not the master's 9,000 AAPL beside its own 100)
         session = gateway.session

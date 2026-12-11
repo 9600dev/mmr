@@ -433,3 +433,34 @@ def test_an_exit_after_a_reconnect_is_sent_as_the_client_and_for_the_account_it_
     assert (frame['action'], float(frame['totalQuantity'])) == (action, float(quantity))
     # and the broker's answer for (client id, order id) is heard as this order's
     assert result.obj[0].orderStatus.status == 'Submitted'
+
+
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_an_exit_after_a_reconnect_that_was_told_the_client_id_is_in_use_is_still_an_order_of_the_journals_client(
+        world, contract, action, quantity):
+    """The same statement after the one reconnect that is ASKED to break it.
+    The gateway still holds the connection that dropped and answers the next
+    two attempts with IB 326, "Unable to connect as the client id is already
+    in use. Retry with a unique client id." A trader that takes the advice
+    is connected at once, and the exit below goes out - under an id the
+    journal has never written down. The trader waits instead, and the exit
+    it sends on the connection it is finally given is client 7's, as its
+    reservation says."""
+    world.gateway.connects.extend(['in_use', 'in_use'])
+    world.drop()
+    world.reconnected()
+    assert [session.outcomes_of('startApi') for session in world.gateway.sessions] == [
+        ['answered'], ['refused'], ['refused'], ['answered']]
+
+    result = _exit(world, contract, action, quantity, 'exit-after-326')
+
+    assert result.is_success(), result.error
+    (connection, order_id), = _sent(world, 'exit-after-326')
+    session = world.gateway.sessions[connection]
+    row = world.trader.server_order_journal().get('exit-after-326')
+    assert connection == 3, 'not sent on the connection the gateway finally accepted'
+    assert row['orders'] == [{'orderId': order_id, 'clientId': session.client_id}], (
+        f'journaled as {row["orders"]}; sent as order {order_id} of client {session.client_id}')
+    assert session.client_id == CLIENT_ID
+    assert [s.client_id for s in world.gateway.sessions] == [CLIENT_ID] * 4, 'an attempt was made as another client'
+    assert result.obj[0].orderStatus.status == 'Submitted'

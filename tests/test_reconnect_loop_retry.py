@@ -29,7 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reconnect_harness import LinkWorld, stock
+from reconnect_harness import CLIENT_ID_IN_USE, LinkWorld, stock
 
 AAPL = stock(265598, 'AAPL')
 BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
@@ -128,6 +128,9 @@ FAILED_CONNECTS = [
     pytest.param(['hangup'], id='accepted, then closed during the handshake'),
     pytest.param(['oserror'], id='network unreachable'),
     pytest.param(['hangup', 'oserror', 'timeout', 'refuse', 'hangup'], id='one after another'),
+    # IB 326: accepted, and told "the client id is already in use. Retry with a unique client id."
+    pytest.param(['in_use'], id='the client id is in use'),
+    pytest.param(['in_use', 'refuse', 'in_use', 'in_use'], id='in use, refused, in use twice more'),
 ]
 
 
@@ -147,6 +150,51 @@ def test_a_connect_that_fails_in_any_way_is_tried_again_until_one_succeeds(world
     # is no reason to come back under another client id or without the account.
     assert world.gateway.attempt_addresses == [('127.0.0.1', 4002)] * (len(outcomes) + 2)
     assert world.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+
+
+def test_while_the_gateway_still_holds_its_client_id_the_trader_asks_again_under_that_id_when_the_backoff_says(
+        world, caplog):
+    """2026-12-09, live. A link died silently on the gateway's side; the
+    trader closed its end and reconnected, and the gateway - which had not
+    yet dropped the dead connection - answered every attempt with IB 326:
+    "Unable to connect as the client id is already in use. Retry with a
+    unique client id." It let go after its own TCP timeout, and the loop's
+    backoff rode that out.
+
+    That is the whole of the right answer, and it is the absence of one: the
+    trader asks again, when the backoff says, as the client it is. Here the
+    gateway holds the id for nine attempts - more than six minutes. Each of
+    them gets as far as saying who it is, and says client 7; none is made
+    early and none is left out; the error log carries IB's reason each time;
+    and the tenth is let in as the trader that left.
+
+    Taking the invitation in the message looks better than this from every
+    status flag: another id is let in at once. And every order the trader
+    had working, and every reservation in its journal, then belongs to a
+    client that is no longer connected."""
+    world.start()
+    world.publish(NVDA)
+    world.advance(31)                                       # one answered live request
+    first = world.gateway.session
+    world.gateway.connects.extend(['in_use'] * 9)
+    world.gateway.unanswered['currentTime'] = 4             # the link falls silent ...
+    with caplog.at_level(logging.ERROR):
+        world.advance(4 * 30 + 6)                           # ... and at the fourth miss the trader closes its end
+        assert first.closed_by == 'client'
+        world.reconnected()
+
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    refused = ('127.0.0.1', 4002, 7, [])                    # it said who it was, and was told the id is taken
+    assert world.connections() == [me] + [refused] * 9 + [me]
+    assert [session.told for session in world.gateway.sessions[1:]] == [[CLIENT_ID_IN_USE]] * 9 + [[]]
+    assert _gaps(world, first.closed_at) == [2, 4, 8, 16, 32, 64, 120, 120, 120, 120]
+    reason = ('ConnectionError: Error 326: Unable to connect as the client id is already in use. '
+              'Retry with a unique client id.')
+    assert [r.getMessage() for r in caplog.records if r.getMessage().startswith('reconnection attempt')] == [
+        f'reconnection attempt {attempt} failed: {reason}' for attempt in range(1, 10)]
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == [], 'the loop itself died'
 
 
 # What can go wrong AFTER the socket is up, by where setup_subscriptions is waiting
@@ -580,6 +628,47 @@ def test_a_gateway_that_stays_down_for_a_day_is_tried_every_two_minutes_of_that_
     # same account - however many attempts had failed before it
     assert world.gateway.attempt_addresses == [('127.0.0.1', 4002)] * len(world.gateway.attempts)
     assert world.connections() == [('127.0.0.1', 4002, 7, ['DU_FAKE'])] * 2
+
+
+def test_a_gateway_that_holds_the_traders_client_id_for_a_day_is_asked_under_that_id_every_two_minutes_of_the_day(
+        world):
+    """A dead connection the gateway has not dropped yet is minutes (nine
+    attempts, above). The other way a client id stays taken lasts until
+    somebody acts: a second process that holds it - a stale container, a
+    service started twice. All day the gateway accepts each attempt, hears
+    "client 7", and answers IB 326, "Retry with a unique client id".
+
+    The answer does not wear out. Seven hundred and twenty-four refusals
+    later the trader is where it was after the first: not connected, one
+    loop at work, asking every two minutes as client 7 - which is what keeps
+    the error in the log until the id is free, instead of a trader that gave
+    itself another one at the tenth refusal, or the hundredth, and has been
+    "up" ever since beside the process that holds its orders."""
+    world.start()
+    world.publish(NVDA)
+    world.gateway.connects.extend(['in_use'] * 1_000)       # more than the day has attempts
+    dropped = _drop(world)
+    with world.quietly():
+        world.advance(AN_HOUR)
+        assert len(_gaps(world, dropped)) == 6 + (AN_HOUR - 126) // 120, 'attempts in the first hour'
+        world.advance(A_DAY - AN_HOUR)
+
+    gaps = _gaps(world, dropped)
+    assert gaps[:6] == [2, 4, 8, 16, 32, 64] and set(gaps[6:]) == {120}
+    assert len(gaps) == 6 + (A_DAY - 126) // 120 == 724
+    told_in_use = ('127.0.0.1', 4002, 7, [])                # each of them had said who it was
+    assert world.connections()[1:] == [told_in_use] * 724
+    assert {tuple(session.told) for session in world.gateway.sessions[1:]} == {(CLIENT_ID_IN_USE,)}
+    assert world.reconnect_loops() == 1 and world.reconnecting() and not world.ib.isConnected()
+    assert world.gateway.live == [] and world.errors == []
+
+    world.gateway.connects.clear()                          # whoever held the id has let go of it
+    world.reconnected()
+    assert world.gateway.attempts[-1] - world.gateway.attempts[-2] == 120
+    assert world.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == []
 
 
 @pytest.mark.parametrize('trouble, waits_for_an_answer', [
