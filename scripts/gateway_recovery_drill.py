@@ -9,12 +9,19 @@ write - advancing "lost" lines, through the same code - so that the REAL
 watchdog, in the real gateway container, under the real run.sh, counts three
 checks and restarts the gateway: the restart path end to end, and its bound.
 
-    .venv/bin/python scripts/gateway_recovery_drill.py \\
-        --dir ~/.local/share/mmr/tws_settings/.mmr-recovery --restart-the-paper-gateway
+    docker exec -d -u trader -w /home/trader/mmr mmr-mmr-1 python3 scripts/gateway_recovery_drill.py \\
+        --dir /home/trader/.local/share/mmr/tws_settings/.mmr-recovery --restart-the-paper-gateway
+
+Run it INSIDE the mmr container, where trader_service writes from. Run on a
+macOS host it writes the same file, but the gateway container cannot read it:
+after each replacement on the host the container's entry still points at the
+old file (Docker Desktop file sharing), so the watchdog reads "unreadable or
+invalid" at most checks and never counts three in a row (paper gateway,
+2026-12-12; from the mmr container the same file was read 240 times of 240).
 
 Run it with trader_service's own statement switched off (GATEWAY_LOST_AFTER_S=0),
 or the two writers alternate and the watchdog sees two processes and never
-counts to three. Stop it with Ctrl-C.
+counts to three. Stop it with Ctrl-C (in the container: SIGINT to the process).
 
 What it can and cannot do:
   * it can only ever restart a PAPER gateway: the statement's mode is
@@ -86,6 +93,10 @@ def main(argv=None) -> int:
         print('--need must be 60..86400, --held >= 0 and --interval > 0', file=sys.stderr)
         return 2
 
+    if sys.platform != 'linux':
+        print('WARNING: this is not a Linux host. Through Docker Desktop the gateway container cannot reliably read '
+              'a statement that is replaced here, and its watchdog will not count three checks in a row. Run the '
+              'drill inside the mmr container (see the top of this file).', file=sys.stderr)
     writer = gateway_marker.MarkerWriter(directory)
     boot, started, seq = uuid.uuid4().hex, time.monotonic(), 0
     print(f'stand-in boot {boot[:8]}: writing "lost" statements for a PAPER gateway into {directory} every '

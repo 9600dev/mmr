@@ -631,6 +631,9 @@ the paper gateway, several should be answered before a live gateway is armed.
   handshake does carry the 1100, subscribing to the error stream before the
   first connection would close the gap. Settled by a second, read-only client
   (`python -m trader.tools.ib_health`) against a gateway held in the state.
+  **2026-12-12, paper, gateway logged out AND its network cut:** the handshake
+  timed out (`connected: false`, no farms, no events). A trader started then has
+  no socket and states `down`. Still open for the state with the network up.
 - **J2. Does a 1100 arrive DURING an internet cut longer than five minutes, and
   does the gateway then end behind the dialog?** The 2026-12-09 cut produced no
   1100 until the network returned. A longer one decides how often the
@@ -686,6 +689,11 @@ the paper gateway, several should be answered before a live gateway is armed.
   state file's format, so it wants its own paper drill. Related: the probe
   tests the `Peer` port (4001) while this gateway logs in with `UseSSL=true`
   (port 4000). Both accept TCP from this network today.
+  **2026-12-12, paper:** in the real image the probe answered `ok` while the
+  network was up and `unreachable` while it was cut (peer `cdc1.ibllc.com:4001`,
+  read from `jts.ini`), and the trader said `the watchdog is withholding the
+  restart` one pulse after the third check. Probing at the monitor's start is
+  still not built.
 - **J13. A 1102 that says "All data farms are connected" does not clear the
   farm tracker.** A farm whose own OK never arrives stays in `farms_down`, and
   a later 1100 can meet a stale "every class broken". The statement still
@@ -712,6 +720,12 @@ the paper gateway, several should be answered before a live gateway is armed.
   drill: while the statement says `lost`, run one `mmr snapshot` and read the
   next pulse - if ` gateway=lost:Ns` starts again from 0, the tick clock should
   count price and size ticks only.
+  **2026-12-12, paper:** `mmr snapshot` is refused by the CLI before it reaches
+  the gateway (`IB Gateway is not connected to IBKR servers`); one `get_snapshot`
+  RPC sent past it got no data in 15 s and ` gateway=lost:Ns` went on rising
+  (429, 459, 489). So a quote request did not move the clock - with the
+  gateway's network cut. With the network up (the 2026-12-10 state) it is still
+  not known.
 - **J16. A port that alternates closed and open at the check cadence fires
   neither trigger.** Each trigger clears the other's count, so closed / open /
   closed / open restarts nothing for as long as it lasts (seen over twelve
@@ -731,6 +745,21 @@ the paper gateway, several should be answered before a live gateway is armed.
   restarted, and the clock has to be repaired before either can change; the
   file's modification time, by the trader's own clock, would tell the two
   apart. No occurrence of a gateway container without a clock is on record.
+- **J18. A statement written on a macOS host is not read by the gateway
+  container.** Found in the first paper drill (2026-12-12): the stand-in run on
+  the host got the watchdog to `1/3 checks` and then `statement unreadable or
+  invalid; not counting`, in turn, for five minutes. The writer replaces the file
+  (`os.replace`); through Docker Desktop's file sharing the container's entry
+  for the name then still points at the old file - `cat` answers "No such file",
+  `stat` answers with a size - until something lists the directory. From the mmr
+  container the same replacement was read 240 times of 240 at four a second, so
+  the deployed pair is not affected. A HOST-run trader_service (hybrid mode) is:
+  its outage is not recovered, and the watchdog says why at every check. Two
+  ways to close it, neither built: the watchdog lists the directory before it
+  reads (changes the script: both shells, the wrong-script list, a drill), or a
+  host-run trader is told at start that its statement cannot be read (it can
+  see the watchdog's `invalid` verdicts). The same sharing delays what the
+  container sees of a host `rm` (the `hold` file: up to about a minute).
 
 ## Recommended sequence
 

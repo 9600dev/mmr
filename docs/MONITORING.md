@@ -159,7 +159,8 @@ session is lost; the watchdog inside the gateway container is the only one that
 can restart it. They meet in a directory both containers already share - the
 gateway's settings directory, which the mmr container sees under
 `~/.local/share/mmr/tws_settings` (and a host-run trader_service at the same
-path):
+path - but see the limit below: on Docker Desktop for Mac the gateway container
+cannot reliably read a statement that is written on the host):
 
 | File in `tws_settings/.mmr-recovery/` | Written by | Read by | What it is |
 |---|---|---|---|
@@ -266,10 +267,17 @@ every status flag read healthy again); the state reached without every
 farm class reported broken (said at ERROR, below); a statement whose count
 something keeps starting again - a tick, a farm reported OK - so that it never
 becomes old enough (said at ERROR as `... not yet for long enough to be acted
-on ...`; whether a logged-out gateway can do that by answering a quote
-request is not known: `docs/AUDIT_ROADMAP.md` J15); a gateway that has also
+on ...`; a quote request did not do that on the paper gateway of 2026-12-12 -
+it got no data and the count went on - but only with the gateway's network
+cut: `docs/AUDIT_ROADMAP.md` J15); a gateway that has also
 stopped answering the live probe; a host-run trader whose clock is more than two
-minutes from the Docker VM's (`mmr verify` shows it beforehand); a port that
+minutes from the Docker VM's (`mmr verify` shows it beforehand); **a host-run
+trader_service on Docker Desktop for Mac at all** (J18: the statement is
+replaced on the host, and inside the gateway container the name then still
+points at the old file - `cat` answers "No such file" while `stat` answers - so
+the watchdog says `IBKR-session statement unreadable or invalid; not counting`
+at most checks and never counts three in a row; written from the mmr container
+the same file was read 240 times of 240); a port that
 alternates closed and open at the check cadence, which clears both triggers'
 counts at every check (J16; not expected of a real gateway). The residual
 wrong firing: an IBKR-side outage of more than ten minutes that shows as 1100
@@ -328,6 +336,9 @@ including one the port trigger makes with nobody present.
   (`docs/AUDIT_ROADMAP.md` J4, J5).
 - **To hold it off at once, restarting nothing:**
   `touch ~/.local/share/mmr/tws_settings/.mmr-recovery/hold` (`rm` releases it).
+  Created on the host it is seen at the watchdog's next check; removed on the
+  host it can still be seen inside the container for up to about a minute
+  (Docker Desktop; measured 2026-12-12), which is one check at most.
   It holds the second trigger only - the port trigger is unaffected - and it
   does not expire: `mmr status`, `mmr verify` / `preflight`, the trader's ERROR
   and the watchdog at every check that would act all show it.
@@ -564,6 +575,32 @@ honoured on a single paper gateway only, ignored loudly anywhere else) and
 the stand-in is the only writer) the restart path and its bound can be shown in
 a few minutes. Remove both lines afterwards; `mmr verify` WARNs while a drill
 interval is in force.
+
+**Run the stand-in inside the mmr container**, where trader_service writes
+from:
+
+    docker exec -d -u trader -w /home/trader/mmr mmr-mmr-1 python3 scripts/gateway_recovery_drill.py \
+        --dir /home/trader/.local/share/mmr/tws_settings/.mmr-recovery --restart-the-paper-gateway
+
+Run on the macOS host it gets the watchdog to `1/3 checks` and no further (the
+limit under "What it does not recover"; the tool warns). The image has to be
+built from a checkout that has the tool.
+
+**The first drill, on the paper gateway, 2026-12-12** (image: bash 5.3.9,
+`LC_CTYPE=POSIX`):
+
+| Step | What was seen |
+|---|---|
+| a socket drop; a five-minute internet cut | `down` for 3 s; `ok` throughout the cut, `partial` for 13 s when the 1100 came after it, `ok` at the 1102. No watchdog line, no restart |
+| the stand-in, armed | `1/3`, `2/3`, `3/3 checks; IBKR login server: ok` 45 s apart, `requesting gateway container restart`; login completed 9 s later, trader reconnected 15 s after the socket dropped; `restart_log` and `last_restart` as specified |
+| the stand-in left running | `restart suppressed by 1800s cooldown` at eleven consecutive checks, `verdict=cooldown checks=3`, no second restart; stopped: one `statement is 151s from this clock`, then nothing |
+| the real trader, `GATEWAY_LOST_AFTER_S=60`, a 1100 held by a second cut | `lost` 44 s after the 1100, once all four farms were reported broken (the history farm only because one history request had just been made); `1/3`, `2/3 ... IBKR login server: unreachable`, then `IBKR login server cdc1.ibllc.com:4001 is not reachable ...; not intervening` at every check for fifteen minutes; the trader's `the watchdog is withholding the restart` one pulse after the third check |
+| the same, `hold` in place, network back | `held off by the operator`; the 1102 came 31 s after the network; `ok` at once, `the IBKR-session loss (1100) reported above is over`, `count cleared`; nothing restarted |
+| report mode, two stand-ins one after the other | `REPORT ONLY (set-report): ... a restart would be requested now` at every check from the third; one `would-restart` line per stand-in |
+
+Not seen, because it cannot be made on purpose: the state of 2026-12-10 itself
+(logged out behind the dialog with the network UP), and so not the real
+trader's statement ending in a restart.
 
 ## Log topology (which file carries what)
 

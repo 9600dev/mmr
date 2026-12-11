@@ -51,6 +51,16 @@ def test_it_writes_advancing_lost_statements_for_a_paper_gateway(tmp_path):
     assert sorted(path.name for path in tmp_path.iterdir()) == ['upstream_state']     # nothing else, no litter
 
 
+def test_off_linux_it_says_that_the_gateway_container_cannot_read_what_it_writes(tmp_path):
+    """Paper gateway, 2026-12-12: run on the macOS host the stand-in never got the watchdog past
+    one check - the container read `No such file` for a statement the host had just replaced.
+    The tool says so wherever that can happen, and says nothing where it cannot."""
+    result = _run('--dir', tmp_path, '--seconds', '0.2', '--interval', '0.1')
+    assert result.returncode == 0, said(result)
+    warned = 'Run the drill inside the mmr container' in result.stderr
+    assert warned == (sys.platform != 'linux')
+
+
 def test_it_never_creates_the_directory(tmp_path):
     result = _run('--dir', tmp_path / 'absent', '--seconds', '0.2', '--restart-the-paper-gateway')
     assert result.returncode == 2 and 'does not exist (the gateway watchdog creates it)' in result.stderr
