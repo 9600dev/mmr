@@ -115,17 +115,18 @@ def test_list_counts_the_rows_of_every_visible_universe(db, capsys):
 
 
 def test_show_gives_the_identity_of_every_stored_row(db, capsys):
-    """A stock, a future and a currency pair: what an operator can read back is conId, symbol,
-    security type, both venue fields and the currency of each row, in stored order."""
-    rows = [definition(long_name='BHP GROUP LTD', **BHP_ASX), definition(**ES_DEC), definition(**EURGBP)]
+    """A future, a stock and a currency pair: what an operator can read back is conId, symbol,
+    security type, both venue fields and the currency of each row, in STORED order - which here
+    is not the order of any one column, up or down, so a listing sorted by one of them shows."""
+    rows = [definition(**ES_DEC), definition(long_name='BHP GROUP LTD', **BHP_ASX), definition(**EURGBP)]
     seed(db, mixed=rows)
     document = json_cli(RecordingMMR(), capsys, 'universe', 'show', 'mixed')
     assert document['title'] == 'Universe: mixed'
     assert document['data'] == [
-        {'conId': 4036812, 'symbol': 'BHP', 'secType': 'STK', 'exchange': 'ASX', 'primaryExchange': 'ASX',
-         'currency': 'AUD', 'longName': 'BHP GROUP LTD'},
         {'conId': 495512563, 'symbol': 'ES', 'secType': 'FUT', 'exchange': 'CME', 'primaryExchange': '',
          'currency': 'USD', 'longName': ''},
+        {'conId': 4036812, 'symbol': 'BHP', 'secType': 'STK', 'exchange': 'ASX', 'primaryExchange': 'ASX',
+         'currency': 'AUD', 'longName': 'BHP GROUP LTD'},
         {'conId': 12087807, 'symbol': 'EUR', 'secType': 'CASH', 'exchange': 'IDEALPRO', 'primaryExchange': '',
          'currency': 'GBP', 'longName': ''},
     ]
@@ -296,11 +297,13 @@ def test_add_asks_ib_for_the_security_type_typed_and_stores_that_row(db, capsys,
     assert (kept.secType, kept.multiplier, kept.currency) == (sec_type, row.get('multiplier', ''), row['currency'])
 
 
-def test_add_of_an_instrument_stored_twice_adds_one_row_the_one_resolution_ranks_first(db, capsys):
+def test_today_add_of_an_instrument_stored_twice_adds_the_row_resolution_ranks_first(db, capsys):
     """AIG is in `portfolio` (the SMART row) and in `downloads` (the home-listing row): one
-    instrument, two stored rows. TODAY's precedence, pinned by name: the row added is the one
+    instrument, two stored rows. TODAY's precedence and TODAY's local-first lookup, pinned by
+    name: the catalogue answers the ticker (IB is not asked), the row added is the one
     resolution puts first (`portfolio` ahead of other universes), and exactly one row is added.
-    Which row SHOULD win when stored rows of one conId differ is owner decision 19."""
+    Which row SHOULD win when stored rows of one conId differ, and whether IB is consulted
+    about a ticker the catalogue holds, are owner decision 19."""
     accessor = seed(db, portfolio=[definition(**AIG_SMART)], downloads=[definition(**AIG_HOME)])
     service = Service(accessor)
     out = run_cli(sdk_for(service), capsys, 'universe', 'add', 'watch', 'AIG')
@@ -361,7 +364,8 @@ def test_add_of_a_future_with_several_contract_months_stores_none_of_them(db, ca
 def test_remove_takes_out_that_ticker_and_keeps_every_other_row(db, capsys):
     seed(db, watch=[definition(**AMD), definition(**BHP_ASX), definition(**STM_PARIS)],
          other=[definition(**BHP_ASX)])
-    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BHP') == 'Removed BHP from watch'
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BHP')
+    assert out.startswith('Removed BHP') and out.endswith('from watch')    # says what went, and from where
     assert stored(db, 'watch') == [definition(**AMD), definition(**STM_PARIS)]
     assert stored(db, 'other') == [definition(**BHP_ASX)]         # the same instrument elsewhere stays
 
@@ -377,7 +381,8 @@ def test_remove_reads_a_digits_only_symbol_as_a_ticker_never_as_a_conid(db, caps
     """`universe remove jp 4391` removes the Tokyo listing whose TICKER is 4391 and leaves AMD,
     whose conId is 4391."""
     seed(db, jp=[definition(**AMD), definition(**TOKYO_4391)])
-    assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'jp', '4391') == 'Removed 4391 from jp'
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'jp', '4391')
+    assert out.startswith('Removed 4391') and out.endswith('from jp')
     assert stored(db, 'jp') == [definition(**AMD)]
 
 
@@ -392,6 +397,24 @@ def test_remove_from_a_universe_with_no_rows_says_so_and_creates_nothing(db, cap
     seed(db, empty=[])
     assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', name, 'BHP') == f'Universe "{name}" is empty'
     assert names(db) == ['empty']
+
+
+@pytest.mark.parametrize('first', ['adr', 'asx'])
+def test_remove_with_two_listings_under_one_ticker_takes_out_at_most_one_instrument(db, capsys, first):
+    """Holds today and after any fix of BUG-97 (refuse, or name what went): with the ADR and the
+    Sydney listing - the latter stored twice, with two routes - under one ticker, `universe
+    remove watch BHP` never empties the ticker. At most ONE instrument goes; every row of the
+    other listing and of every other instrument is still there, in its place; and no other
+    universe is touched."""
+    adr, asx, asx_smart = definition(**BHP_ADR), definition(**BHP_ASX), definition(**dict(BHP_ASX, exchange='SMART'))
+    rows = [definition(**AMD), adr, asx, asx_smart] if first == 'adr' else [definition(**AMD), asx, adr, asx_smart]
+    seed(db, watch=rows, other=[asx, adr])
+    run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BHP')
+    kept = stored(db, 'watch')
+    removed = {row.conId for row in rows} - {row.conId for row in kept}
+    assert len(removed) <= 1, f'one command removed {len(removed)} instruments: conIds {sorted(removed)}'
+    assert kept == [row for row in rows if row.conId not in removed]
+    assert stored(db, 'other') == [asx, adr]
 
 
 @pytest.mark.xfail(strict=True, reason='BUG-97: `universe remove` with two listings under one ticker removes '
