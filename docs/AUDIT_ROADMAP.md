@@ -706,7 +706,9 @@ the paper gateway, several should be answered before a live gateway is armed.
   snapshot`, a quote poll) is not known. If it answers with such a notice, any
   periodic quote request keeps the statement from ever becoming old enough -
   said by the trader as `... not yet for long enough to be acted on: market
-  data arrived Ns ago`, a miss and not a wrong restart. Settled in the paper
+  data arrived Ns ago ...` (once per half hour, and the only ERROR there is
+  in that state: it ends with what the watchdog last said it does with a
+  statement that IS old enough), a miss and not a wrong restart. Settled in the paper
   drill: while the statement says `lost`, run one `mmr snapshot` and read the
   next pulse - if ` gateway=lost:Ns` starts again from 0, the tick clock should
   count price and size ticks only.
@@ -716,6 +718,19 @@ the paper gateway, several should be answered before a live gateway is armed.
   checks in the review). Not expected of a real gateway - a port that closes
   stays closed until the JVM is back - and the trader says `down` and
   reconnects at each closure, which is visible in its own log.
+- **J17. A `watchdog_state` with no time on it says nothing about how old it
+  is.** A monitor that cannot read the gateway container's clock publishes
+  `at=0` (it has no time to write), and since 2026-12-11 the trader reads that
+  as the monitor's word - `the gateway watchdog has no clock ...: nothing will
+  be restarted, by either of its triggers, until it has one` - and no longer
+  as a line from 1970 ("NO gateway watchdog is reading it", with `mmr verify`
+  advising a restart of the gateway to load a monitor that was running). The
+  other side of that: such a line reads the same a second and a week after it
+  was written, so a monitor that wrote one and then stopped is still reported
+  as having no clock, not as absent. Both sentences say that nothing will be
+  restarted, and the clock has to be repaired before either can change; the
+  file's modification time, by the trader's own clock, would tell the two
+  apart. No occurrence of a gateway container without a clock is on record.
 
 ## Recommended sequence
 
