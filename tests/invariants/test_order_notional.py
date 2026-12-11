@@ -16,6 +16,7 @@ import math
 
 import pytest
 from hypothesis import given, settings, strategies as st
+from hypothesis import example
 
 from trader.trading.order_math import reducible_quantity, whole_shares_for_notional
 
@@ -304,3 +305,71 @@ class TestAValuationNeverSilentlyReadsZero:
         from trader.trading.order_math import order_notional
         assert order_notional((1e200,), 1e200) == (0.0, False)
         assert order_notional((1e300,), 1e10, 1e10) == (0.0, False)
+
+    def test_an_underflowing_valuation_is_not_a_valuation(self):
+        """The mirror of the overflow above. Pinned counterexample (2026-12-11,
+        BUG-61).
+
+        A price and a quantity that are each finite and positive can multiply
+        to less than the smallest double, and the product rounds to 0.0. That
+        came back as ``(0.0, True)``: a $0 valuation reported with confidence,
+        the one thing this class says never happens. A zero is free in a
+        cumulative total and under every approval threshold, so with the
+        approver tier on such an order needed no key.
+
+        The underflow returns ``(0.0, False)`` at the first usable candidate
+        and does not go on to try the next one, exactly as the overflow does:
+        the price that decides is still the first usable one in the order the
+        caller gave.
+        """
+        from trader.trading.order_math import order_notional
+        assert order_notional((1e-200,), 1e-200) == (0.0, False)
+
+    def test_half_of_the_smallest_double_is_not_a_valuation(self):
+        """Pinned counterexample (2026-12-11, BUG-61): the smallest double
+        there is, halved, sits exactly on the tie and the tie rounds to zero.
+        The smallest double itself is still a number, and still a valuation —
+        "refuse anything tiny" would satisfy the line above it and is not the
+        rule."""
+        from trader.trading.order_math import order_notional
+        assert order_notional((5e-324,), 0.5) == (0.0, False)
+        assert order_notional((5e-324,), 1.0) == (5e-324, True)
+
+    @settings(max_examples=1000, deadline=None)
+    @given(
+        candidates=st.lists(
+            st.one_of(
+                st.floats(),
+                st.floats(min_value=0.0, max_value=1e-150),
+                st.floats(min_value=1e150),
+                st.sampled_from([None, 'n/a', 0, 7, 1.7976931348623157e308]),
+            ), max_size=4).map(tuple),
+        qty=st.one_of(
+            st.floats(),
+            st.floats(min_value=0.0, max_value=1e-150),
+            st.floats(min_value=1e150),
+            st.sampled_from([None, 'ten', 0, 3]),
+        ),
+        multiplier=st.one_of(
+            st.floats(),
+            st.sampled_from([1.0, 100.0, 5e-324, 1e-200, 1e200, None]),
+        ),
+    )
+    @example(candidates=(1e-200,), qty=1e-200, multiplier=1.0)
+    @example(candidates=(5e-324,), qty=0.5, multiplier=1.0)
+    @example(candidates=(1e200,), qty=1e200, multiplier=1.0)
+    def test_whatever_it_is_given_a_valuation_is_a_positive_finite_number(
+            self, candidates, qty, multiplier):
+        """The claim of this class with nothing left out of the domain: any
+        prices (NaN, the infinities, the smallest and the largest doubles, the
+        unset sentinel, what is not a number at all), any quantity, any
+        multiplier. What comes back flagged evaluable is a number a cap can be
+        compared with - positive and finite. Everything else is exactly 0.0
+        and says so. There is no third outcome: no $0 with confidence, no
+        infinity with confidence, no NaN."""
+        from trader.trading.order_math import order_notional
+        notional, evaluable = order_notional(candidates, qty, multiplier)
+        if evaluable:
+            assert 0.0 < notional < math.inf
+        else:
+            assert notional == 0.0
