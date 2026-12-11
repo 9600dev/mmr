@@ -20,6 +20,14 @@ the CLOCK, and the edges at which the clock is read:
     that reads in a pool of its own) can wait out virtual time the same way;
     it is not one of the loop's jobs and is not counted as one.
 
+``LaterClocks``
+    Every OTHER clock that code under test could ask how long something has
+    lasted - ``time.monotonic``, ``time.time``, ``time.perf_counter``, the
+    wall clock of ``datetime`` as the named modules see it, and through
+    ``time.monotonic`` the clock of an ordinary asyncio loop - read later by
+    as much as the test says, or by as much as a ``VirtualClockLoop`` has
+    moved. Nothing is frozen: real time still passes underneath.
+
 ``LockLedger``
     The account order lock, recording when each placement asked for it, got
     it and gave it back. A placement is whatever ``named`` started, in however
@@ -55,6 +63,16 @@ import trader as trader_package
 # The review harness: the real Trader on a fake broker transport.
 from review.test_review_order_contract import _coordinated_trader, _trader
 from trader.trading.risk_gate import RiskInputs
+
+#: The functions of the ``time`` module that read a clock, with how many of
+#: their units make one second. (``process_time`` and ``thread_time`` measure
+#: work done, not time passed.)
+_CLOCKS_OF_TIME = {'monotonic': 1, 'time': 1, 'perf_counter': 1,
+                   'monotonic_ns': 10 ** 9, 'time_ns': 10 ** 9, 'perf_counter_ns': 10 ** 9}
+#: ... as they were when this module was imported: the real ones. What this
+#: module itself measures in real time is read off these, whatever a test has
+#: done to the ``time`` module since (``LaterClocks``).
+_REAL_CLOCK = {name: getattr(time, name) for name in _CLOCKS_OF_TIME}
 
 
 # --------------------------------------------------------------------------- the clock
@@ -165,9 +183,10 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
             # Something outside the loop is at work (or nothing is scheduled
             # and only another thread could wake us): wait for it in real
             # time. The virtual clock does not move.
-            started = self._waiting_since or time.monotonic()
+            real_now = _REAL_CLOCK['monotonic']
+            started = self._waiting_since or real_now()
             self._waiting_since = started
-            if time.monotonic() - started > self.REAL_STALL_LIMIT_S:
+            if real_now() - started > self.REAL_STALL_LIMIT_S:
                 raise RuntimeError(
                     f'virtual clock: nothing has happened for {self.REAL_STALL_LIMIT_S:.0f} real '
                     f'seconds ({self._jobs_running} thread job(s) running, {self._jobs_parked} parked, '
@@ -264,6 +283,146 @@ def use_virtual_monotonic(monkeypatch, loop: VirtualClockLoop, *modules) -> None
     virtual clock. Only the named modules are touched."""
     for module in modules:
         monkeypatch.setattr(module, 'time', _ModuleClock(loop))
+
+
+# --------------------------------------------------------------------------- the other clocks
+
+class _LaterDate:
+    """Stands in for the class ``datetime.date`` where a module looks it up:
+    ``today`` reads the wall clock later, everything else is the real class's
+    - and what is built is an object of the real class, never of a subclass."""
+
+    _real: Any = dt.date
+
+    def __init__(self, seconds: Callable[[], float]) -> None:
+        self._seconds = seconds
+
+    def today(self):
+        return self._real.fromtimestamp(self._seconds())
+
+    def __call__(self, *args, **kwargs):
+        return self._real(*args, **kwargs)
+
+    def __instancecheck__(self, instance) -> bool:
+        return isinstance(instance, self._real)
+
+    def __subclasscheck__(self, subclass) -> bool:
+        return issubclass(subclass, self._real)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+class _LaterDatetime(_LaterDate):
+    """The same for ``datetime.datetime``: ``now``, ``utcnow`` and ``today``."""
+
+    _real: Any = dt.datetime
+
+    def now(self, tz=None):
+        return self._real.fromtimestamp(self._seconds(), tz)
+
+    def utcnow(self):
+        return self._real.fromtimestamp(self._seconds(), dt.timezone.utc).replace(tzinfo=None)
+
+
+class _LaterDatetimeModule:
+    """Stands in for a module's ``dt`` (or ``datetime``) global."""
+
+    def __init__(self, seconds: Callable[[], float]) -> None:
+        self.datetime = _LaterDatetime(seconds)
+        self.date = _LaterDate(seconds)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(dt, name)
+
+
+class LaterClocks:
+    """Every clock that could be asked how long something has lasted, read later.
+
+    An outage lasts, and code that decides what to do about a store it cannot
+    read may ask for how long that has been so. Orders sent into an outage one
+    after the other arrive within the same few milliseconds on every clock
+    there is: a cure that refuses for the first half minute and carries on
+    without the store after that is never shown its thirty-first second.
+    While this is installed (``with LaterClocks(...) as clocks``), these read
+    ``clocks.ahead`` seconds later than they would:
+
+    * ``time.monotonic``, ``time.time`` and ``time.perf_counter`` (and their
+      ``_ns`` forms) for EVERY module - one that imports ``time`` inside a
+      function included, and with ``time.monotonic`` the clock of an ordinary
+      asyncio event loop;
+    * the same functions where one of the named modules has bound them by name
+      (``from time import monotonic``);
+    * ``datetime.now`` / ``utcnow`` / ``today`` and ``date.today`` as the named
+      modules see them, whether they hold the ``datetime`` module (``dt``) or
+      the two classes.
+
+    ``ahead`` is what ``move_on`` was told, plus - with ``following`` - what
+    that clock reads: ``LaterClocks(..., following=loop.time)`` makes the
+    clocks of the code under test follow a ``VirtualClockLoop``.
+
+    Nothing is frozen. Real time passes underneath as it always does, so a
+    real wait - a thread's, a loop's - still ends. What a jump does do to a
+    wait that is in progress when it happens is end it early (forwards) or
+    stretch it (backwards, when this is taken out again): move the clocks
+    BETWEEN operations, not during one.
+
+    Not reached: a clock read in C (a lock's timeout, ``threading`` waits,
+    SQLite's and DuckDB's own busy waits), ``time.sleep``, and ``datetime.now``
+    in a module that was not named (``date.today`` and ``datetime.today`` call
+    ``time.time`` and so read later everywhere).
+    """
+
+    def __init__(self, *modules, following: Optional[Callable[[], float]] = None) -> None:
+        self._modules = modules
+        self._following = following
+        self._moved_on = 0.0
+        self._replaced: list[tuple[Any, str, Any]] = []
+
+    @property
+    def ahead(self) -> float:
+        return self._moved_on + (self._following() if self._following is not None else 0.0)
+
+    def move_on(self, seconds: float) -> None:
+        assert seconds >= 0, 'time does not run backwards in an outage'
+        self._moved_on += seconds
+
+    def _later(self, name: str) -> Callable[[], Any]:
+        real, per_second = _REAL_CLOCK[name], _CLOCKS_OF_TIME[name]
+        if per_second == 1:
+            return lambda: real() + self.ahead
+        return lambda: real() + int(self.ahead * per_second)
+
+    def _put(self, owner, name: str, value) -> None:
+        self._replaced.append((owner, name, getattr(owner, name)))
+        setattr(owner, name, value)
+
+    def __enter__(self) -> 'LaterClocks':
+        assert not self._replaced, 'these clocks are installed already'
+        for name, real in _REAL_CLOCK.items():
+            assert getattr(time, name) is real, f'time.{name} is not the real clock: something else has replaced it'
+        later = {name: self._later(name) for name in _CLOCKS_OF_TIME}
+        for name, clock in later.items():
+            self._put(time, name, clock)
+        wall_clock = _LaterDatetimeModule(later['time'])
+        for module in self._modules:
+            for name, value in list(vars(module).items()):
+                if value is dt:
+                    self._put(module, name, wall_clock)
+                elif value is dt.datetime:
+                    self._put(module, name, wall_clock.datetime)
+                elif value is dt.date:
+                    self._put(module, name, wall_clock.date)
+                else:
+                    for clock, real in _REAL_CLOCK.items():
+                        if value is real:
+                            self._put(module, name, later[clock])
+        return self
+
+    def __exit__(self, *_raised) -> None:
+        while self._replaced:
+            owner, name, value = self._replaced.pop()
+            setattr(owner, name, value)
 
 
 async def heartbeat(gaps: list, period: float = 0.01) -> None:

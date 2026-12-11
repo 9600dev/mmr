@@ -20,14 +20,22 @@ was found by applying a plausible fix and watching a test say the wrong thing:
   still stands still while a job of the loop's is at work (a gate that gave up
   on a read made in a thread pool of its own sent an order at 0 s that was
   reported sent at 3600 s).
+
+And ``LaterClocks``, which a statement about an order LATER in an outage rests
+on: the clocks it moves are the ones code could ask - however that code got
+hold of them - and nothing else changes; it is gone again afterwards; a real
+wait made under it still ends; and the virtual loop's own patience with a
+worker thread is not shortened by it.
 """
 import asyncio
+import datetime as dt
 import threading
 import time
+import types
 
 import pytest
 
-from order_lock_harness import LockLedger, named, placements_over, run_on_virtual_clock
+from order_lock_harness import LaterClocks, LockLedger, named, placements_over, run_on_virtual_clock
 
 
 # --------------------------------------------------------------------------- the clock and worker threads
@@ -255,3 +263,218 @@ def test_the_quote_source_answers_each_request_after_its_wait_and_counts_it():
         assert quotes.asked == [(LONG.conId, 0.0), (SHORT.conId, 0.0), (SHORT.conId, 17.0)]
 
     run_on_virtual_clock(main)
+
+
+# --------------------------------------------------------------------------- the other clocks
+
+#: A module that gets hold of its clocks in every way a module can.
+_READS_ITS_CLOCKS = '''
+import datetime as dt
+import time
+from datetime import date, datetime
+from time import monotonic, perf_counter_ns, time as wall_clock
+
+
+def imported_inside_a_function():
+    import time as imported_here
+    return imported_here.monotonic()
+
+
+def seconds():
+    """Each clock this module can ask, in seconds."""
+    return {
+        'time.monotonic()': time.monotonic(),
+        'time.monotonic(), imported inside a function': imported_inside_a_function(),
+        'time.monotonic_ns()': time.monotonic_ns() / 1e9,
+        'time.perf_counter()': time.perf_counter(),
+        'time.time()': time.time(),
+        'time.time_ns()': time.time_ns() / 1e9,
+        'monotonic(), bound by name': monotonic(),
+        'perf_counter_ns(), bound by name': perf_counter_ns() / 1e9,
+        'time(), bound by name': wall_clock(),
+        'dt.datetime.now()': dt.datetime.now().timestamp(),
+        'dt.datetime.now(utc)': dt.datetime.now(dt.timezone.utc).timestamp(),
+        'dt.datetime.today()': dt.datetime.today().timestamp(),
+        'datetime.now(), bound by name': datetime.now().timestamp(),
+    }
+'''
+#: ... of which these are reached through the ``time`` module itself, which is one for the whole process.
+#: (``datetime.today`` and ``date.today`` are among them: CPython has them call ``time.time``;
+#: ``datetime.now`` reads the system clock itself.)
+_THROUGH_THE_TIME_MODULE = {
+    'time.monotonic()', 'time.monotonic(), imported inside a function', 'time.monotonic_ns()',
+    'time.perf_counter()', 'time.time()', 'time.time_ns()', 'dt.datetime.today()'}
+
+# Real seconds a few lines of a test may take on a machine that is busy with something else.
+_A_MOMENT = 30.0
+
+
+def _a_module_that_reads_its_clocks():
+    module = types.ModuleType('a_module_that_reads_its_clocks')
+    exec(_READS_ITS_CLOCKS, module.__dict__)        # noqa: S102 - the source is the constant above
+    return module
+
+
+def test_every_clock_a_named_module_can_ask_reads_later_by_what_the_clocks_were_moved_on():
+    module = _a_module_that_reads_its_clocks()
+    before = module.seconds()
+    with LaterClocks(module) as clocks:
+        at_once = module.seconds()
+        clocks.move_on(90.0)
+        clocks.move_on(3_510.0)
+        assert clocks.ahead == 3_600.0
+        an_hour_later = module.seconds()
+    afterwards = module.seconds()
+    assert len(before) == 13
+    for clock in before:
+        assert -1e-3 <= at_once[clock] - before[clock] < _A_MOMENT, f'{clock} moved before it was told to'
+        assert 3_600.0 - 1e-3 <= an_hour_later[clock] - before[clock] < 3_600.0 + _A_MOMENT, (
+            f'{clock} read {an_hour_later[clock] - before[clock]:g} s later, an hour after the clocks moved on')
+        assert -1e-3 <= afterwards[clock] - before[clock] < _A_MOMENT, (
+            f'{clock} still reads later after the clocks were taken out again')
+
+
+def test_a_module_that_was_not_named_keeps_its_own_names_and_not_the_time_module():
+    """What "not reached" means, exactly: the ``time`` module is one for the
+    whole process, so its functions read later for everybody; a name a module
+    bound for itself and its ``datetime.now`` do so only for a module the
+    clocks were given."""
+    named_module, another = _a_module_that_reads_its_clocks(), _a_module_that_reads_its_clocks()
+    before = another.seconds()
+    with LaterClocks(named_module) as clocks:
+        clocks.move_on(3_600.0)
+        an_hour_later = another.seconds()
+    moved = {clock for clock in before if an_hour_later[clock] - before[clock] >= 3_600.0 - 1e-3}
+    assert moved == _THROUGH_THE_TIME_MODULE
+    assert all(an_hour_later[clock] - before[clock] < _A_MOMENT for clock in set(before) - moved)
+
+
+def test_what_the_stand_ins_for_the_wall_clock_build_is_the_real_thing():
+    """The code under test compares, stores and serialises what ``datetime``
+    gives it: an object of a subclass, or an ``isinstance`` that stopped
+    holding, would change that code and not only its clock."""
+    module = _a_module_that_reads_its_clocks()
+    real_wall_clock = time.time
+    with LaterClocks(module) as clocks:
+        clocks.move_on(3 * 86_400.0)
+        now, aware, today = module.dt.datetime.now(), module.datetime.now(dt.timezone.utc), module.dt.date.today()
+        assert (type(now), type(aware), type(today), type(module.date.today())) == (
+            dt.datetime, dt.datetime, dt.date, dt.date)
+        assert now.tzinfo is None and aware.utcoffset() == dt.timedelta(0)
+        really_today = dt.date.fromtimestamp(real_wall_clock())
+        # three days on; two or four when midnight, or a change of the clocks, falls in between
+        assert (today - really_today).days in (2, 3, 4) and module.date.today() >= today
+        naive_utc = module.dt.datetime.utcnow()
+        assert type(naive_utc) is dt.datetime and naive_utc.tzinfo is None
+        three_days_on = real_wall_clock() + 3 * 86_400.0
+        assert abs(naive_utc.replace(tzinfo=dt.timezone.utc).timestamp() - three_days_on) < _A_MOMENT
+        # the classes are still the classes, for everything but the clock
+        assert isinstance(now, module.dt.datetime) and isinstance(now, module.datetime)
+        assert isinstance(today, module.dt.date) and isinstance(now, module.dt.date)
+        assert not isinstance(today, module.dt.datetime) and not isinstance('2026-12-08', module.dt.date)
+        assert issubclass(dt.datetime, module.dt.date) and not issubclass(dt.date, module.dt.datetime)
+        assert module.dt.datetime(2026, 12, 8, 14, 5) == dt.datetime(2026, 12, 8, 14, 5)
+        assert module.dt.date(2026, 12, 8) == dt.date(2026, 12, 8)
+        assert module.dt.datetime.combine(today, module.dt.time.min) == dt.datetime.combine(today, dt.time.min)
+        assert module.dt.datetime.fromisoformat('2026-12-08T14:05:00') == dt.datetime(2026, 12, 8, 14, 5)
+        assert module.dt.datetime.min is dt.datetime.min and module.dt.timedelta is dt.timedelta
+        assert module.dt.timezone is dt.timezone and module.dt.time is dt.time
+    assert module.dt is dt and module.datetime is dt.datetime and module.date is dt.date
+
+
+def test_the_clock_of_an_ordinary_event_loop_moves_with_them_and_a_real_wait_still_ends():
+    """Nothing is frozen: a wait made while the clocks read an hour later ends
+    when its real time is over."""
+    real = time.monotonic
+
+    async def main():
+        loop = asyncio.get_running_loop()
+        with LaterClocks() as clocks:
+            started = loop.time()
+            clocks.move_on(3_600.0)
+            assert 3_600.0 <= loop.time() - started < 3_600.0 + _A_MOMENT
+            began = real()
+            await asyncio.sleep(0.05)                           # the loop's wait
+            assert threading.Event().wait(0.05) is False        # a thread's
+            await asyncio.to_thread(time.sleep, 0.05)           # a worker's
+            assert 0.14 <= real() - began < _A_MOMENT
+        assert loop.time() - started < _A_MOMENT
+
+    asyncio.run(main())
+
+
+def test_a_wait_that_is_in_progress_when_the_clocks_jump_ends_early():
+    """Why a test moves the clocks BETWEEN operations: a timer that was set
+    before the jump is read against the clock after it."""
+    real = time.monotonic
+
+    async def main():
+        with LaterClocks() as clocks:
+            five_minutes = asyncio.ensure_future(asyncio.sleep(300.0))
+            await asyncio.sleep(0)                              # the timer is set
+            began = real()
+            clocks.move_on(600.0)
+            await asyncio.wait_for(five_minutes, timeout=_A_MOMENT)
+            assert real() - began < _A_MOMENT
+
+    asyncio.run(main())
+
+
+def test_following_a_virtual_clock_the_clocks_move_as_the_loop_does():
+    real = time.monotonic
+
+    async def main(loop):
+        with LaterClocks(following=loop.time) as clocks:
+            began = time.monotonic()
+            await asyncio.sleep(600.0)
+            assert clocks.ahead == loop.time() == 600.0
+            assert 600.0 <= time.monotonic() - began < 600.0 + _A_MOMENT
+            loop.takes(30.0)                                    # the loop thread, blocked for 30 s
+            await asyncio.to_thread(loop.takes, 4.1)            # a job that takes 4.1 s
+            assert clocks.ahead == loop.time() == pytest.approx(634.1)
+
+            def at_work():
+                time.sleep(0.05)
+                return time.monotonic() - began
+
+            assert 634.1 - 1e-6 <= await asyncio.to_thread(at_work) < 634.1 + _A_MOMENT
+            clocks.move_on(10.0)                                # ... and what the test adds itself
+            assert clocks.ahead == pytest.approx(644.1) and loop.time() == pytest.approx(634.1)
+        return real()
+
+    started = real()
+    assert run_on_virtual_clock(main) - started < _A_MOMENT, 'ten virtual minutes took real time'
+
+
+def test_the_virtual_loops_patience_with_a_job_is_measured_in_real_time_whatever_the_clocks_read():
+    """The loop gives a worker thread thirty REAL seconds before it says the
+    test cannot finish. Read off ``time.monotonic``, that patience ended the
+    moment the clocks moved on an hour under a job that was at work."""
+    async def main(loop):
+        with LaterClocks() as clocks:
+            def at_work():
+                time.sleep(0.1)                 # the loop has begun to wait for this job
+                clocks.move_on(3_600.0)
+                time.sleep(0.1)                 # ... and goes on waiting, an hour later on every clock
+                return 'done'
+
+            assert await asyncio.to_thread(at_work) == 'done'
+            assert loop.time() == 0.0
+
+    run_on_virtual_clock(main)
+
+
+def test_the_clocks_are_not_installed_over_clocks_that_are_not_the_real_ones():
+    """Two sets of clocks at once would each read the other's as "real"."""
+    real = time.monotonic
+    with LaterClocks() as clocks:
+        with pytest.raises(AssertionError):
+            LaterClocks().__enter__()
+        with pytest.raises(AssertionError):
+            clocks.__enter__()
+        with pytest.raises(AssertionError):
+            clocks.move_on(-1.0)
+    assert time.monotonic is real
+    with LaterClocks():                         # and once they are gone, they can be installed again
+        pass
+    assert time.monotonic is real
