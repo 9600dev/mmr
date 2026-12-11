@@ -335,6 +335,37 @@ class TestTheEnvironmentsModeDecides:
         assert (runtime.paper_trading, runtime.trading_mode) == (paper, mode)
         assert stack.executor_paper(runtime) is paper
 
+    @pytest.mark.parametrize('mode, gateway_port, pinned, paper', [
+        ('live', '4003', 'U12345678', False),
+        ('live', '4003', 'U7654321', False),
+        ('paper', '4004', 'DU1234567', True),
+    ], ids=['live, a live id of eight digits', 'live, a live id of seven digits', 'paper, a paper id'])
+    def test_in_the_environment_of_a_container_whose_env_file_pins_its_account_every_object_is_built_for_that_mode(
+            self, stack, mode, gateway_port, pinned, paper):
+        """The same environment with IB_ACCOUNT naming an account, as a .env that pins one
+        gives it - an id of the length IBKR issues, which is neither of the file's and none of
+        the ids the lattice has - over a file that says the other mode. The trader is on the
+        PINNED account, passes its pin against a login that manages it, and refuses one that
+        manages only the file's two; the runtime and the executor ``connect()`` builds in this
+        environment believe what the mode says.
+
+        An executor that believed paper when IB_ACCOUNT holds an issued id sat beside a live
+        trader on U12345678 here - real money, no live arm asked for - and passed every test
+        of this file and of the spec: no test built an executor with such an id in the
+        environment."""
+        other = 'paper' if mode == 'live' else 'live'
+        path = stack.write('trader.yaml', f'trading_mode: {other}\n')
+        stack.env(TRADING_MODE=mode, IB_SERVER_PORT=gateway_port, IB_ACCOUNT=pinned)
+        container = Container(path)
+        assert written_back(container) == (mode, pinned, int(gateway_port), paper)
+        trader, runtime = stack.trader(container), stack.runtime(container)
+        assert (trader.ib_account, trader.ib_server_port, trader.paper_trading) == (pinned, int(gateway_port), paper)
+        assert trader._assert_account_pinned(['DU7777777', pinned]) == pinned         # a login with two accounts
+        with pytest.raises(AccountNotPinnedError, match='is not among IB managed accounts'):
+            trader._assert_account_pinned([PAPER_ACCOUNT, LIVE_ACCOUNT])
+        assert (runtime.paper_trading, runtime.trading_mode) == (paper, mode)
+        assert stack.executor_paper(runtime) is paper
+
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # 2. Which file is read: TRADER_CONFIG against an explicit path
@@ -642,9 +673,16 @@ class TestWhatReachesAConstructorPastTheWriteBack:
         assert stack.executor_paper(runtime) is False
 
     @pytest.mark.parametrize('mode', ['paper', 'live'])
-    @pytest.mark.parametrize('ib_account', [None, '', 'DU222', 'U888', ' ', ' DU222 ', 'du222', 'U888\n'],
+    @pytest.mark.parametrize('ib_account', [None, '', 'DU222', 'U888', ' ', ' DU222 ', 'du222', 'U888\n',
+                                            # ids of the length IBKR issues: none of the eight above is one
+                                            'DU1234567', 'U1234567', 'U12345678', 'DF1234567', ' DU1234567 ', 'du1234567',
+                                            # and text that is no id at all
+                                            'paper', 'none', 'Ünïcödé-1234567'],
                              ids=['unset', 'empty', 'a D id', 'a U id', 'blank', 'a padded D id', 'a lower-case d id',
-                                  'a U id and a newline'])
+                                  'a U id and a newline',
+                                  'a paper id as IBKR issues one', 'a live id of seven digits', 'a live id of eight digits',
+                                  "an advisor's paper id", 'a padded issued paper id', 'an issued paper id in lower case',
+                                  'the word paper', 'the word none', 'text outside ASCII with seven digits in it'])
     def test_ib_account_whatever_it_holds_reaches_the_trader_and_never_the_executor(self, stack, mode, ib_account):
         """IB_ACCOUNT replaces the Trader's account (a non-empty one, as written) and is nothing
         to the executor: that is built from the mode, in the environment the variable is in.
@@ -653,6 +691,11 @@ class TestWhatReachesAConstructorPastTheWriteBack:
         padded or lower-case - makes an executor believe paper. In paper mode a live id does
         not stop it believing paper: beside a Trader told PAPER_TRADING=false that is BUG-86,
         pinned here as it is and stated as it should be in tests/invariants/test_service_identity.py.
+
+        Until review every id here had at most five characters, and an executor that believes
+        paper when IB_ACCOUNT holds an id of the shape IBKR issues (`DU` and seven digits, `U`
+        and seven or eight) passed this file: six such ids are for it, and three texts that
+        are no id at all follow them.
         """
         path = stack.write('trader.yaml', f'trading_mode: {mode}\n')
         stack.env(IB_ACCOUNT=ib_account)
