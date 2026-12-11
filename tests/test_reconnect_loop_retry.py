@@ -142,6 +142,11 @@ def test_a_connect_that_fails_in_any_way_is_tried_again_until_one_succeeds(world
     assert world.set_up() and not world.reconnecting()
     assert world.gateway.session.streams() == {NVDA.conId: 1}
     assert world.errors == [], 'the loop itself died'
+    # Every try was made at the same address, and the one that got through is the
+    # same trader: a failed attempt (IB 326, "client id is already in use", is one)
+    # is no reason to come back under another client id or without the account.
+    assert world.gateway.attempt_addresses == [('127.0.0.1', 4002)] * (len(outcomes) + 2)
+    assert world.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
 
 
 # What can go wrong AFTER the socket is up, by where setup_subscriptions is waiting
@@ -570,6 +575,11 @@ def test_a_gateway_that_stays_down_for_a_day_is_tried_every_two_minutes_of_that_
     assert world.set_up() and not world.reconnecting()
     assert world.gateway.session.streams() == {NVDA.conId: 1}
     assert world.errors == []
+    # ... as the trader that went down a day ago: each of the day's attempts was made
+    # at the same address, and the one that got through is the same client's, for the
+    # same account - however many attempts had failed before it
+    assert world.gateway.attempt_addresses == [('127.0.0.1', 4002)] * len(world.gateway.attempts)
+    assert world.connections() == [('127.0.0.1', 4002, 7, ['DU_FAKE'])] * 2
 
 
 @pytest.mark.parametrize('trouble, waits_for_an_answer', [
@@ -619,3 +629,6 @@ def test_a_setup_that_fails_for_a_day_is_run_again_all_day_and_works_on_the_firs
     assert world.set_up() and not world.reconnecting()
     assert world.gateway.session.streams() == {NVDA.conId: 1}
     assert world.errors == []
+    # every connection of that day - two, or more than seven hundred - was made as
+    # the same trader: the same address, the same client id, the same account
+    assert world.connections() == [('127.0.0.1', 4002, 7, ['DU_FAKE'])] * len(world.gateway.sessions)

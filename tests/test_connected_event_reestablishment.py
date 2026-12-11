@@ -142,6 +142,12 @@ def test_every_reconnect_subscribes_the_new_connection_completely(world, reconne
         _reconnect(world)
         session, ib = gateway.session, world.ib
         assert ib is not dead and ib.isConnected() and not dead.isConnected()
+        # it is made as the trader the first one was: to the same address, under the
+        # same client id, for the same account - the login manages a master account
+        # too and lists it first - and every request of the trader's own that names
+        # an account names that one
+        assert world.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+        assert set(session.accounts_named('pnl', 'pnlSingle')) == {'DU_FAKE'}
         # what setup asks IB for, each exactly once on this connection
         names = session.names()
         assert [names.count(name) for name in ('pnl', 'marketDataType', 'allOpenOrders')] == [1, 3, 1], names
@@ -195,6 +201,8 @@ def test_a_link_that_fails_a_hundred_and_fifty_times_is_reconnected_and_resubscr
             assert len(gateway.sessions) == failure + 1, (
                 f'after failure {failure} ({ending}) there have been {len(gateway.sessions) - 1} reconnects')
             assert old.closed_by == ('gateway' if ending == 'the gateway closes the socket' else 'client')
+            assert world.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE']), (
+                f'after failure {failure} ({ending}) the trader came back as {world.connections()[-1]}')
             assert world.set_up(), f'after failure {failure} ({ending}) the new connection is not subscribed'
             assert gateway.session.streams() == {NVDA.conId: 1, BHP.conId: 1}, (
                 f'after failure {failure} the tickers were not asked for again')
@@ -205,6 +213,70 @@ def test_a_link_that_fails_a_hundred_and_fifty_times_is_reconnected_and_resubscr
     assert world.gateway.tick(NVDA.conId, bid=131.10, ask=131.14, last=131.12) == 1
     world.settle()
     assert len(world.publisher.tickers(NVDA.conId)) == 1
+
+
+# ------------------------------------------------------------ the same trader on every connection
+
+HOW_A_CONNECTION_ENDS = ENDINGS + ['two attempts fail before the gateway accepts one',
+                                   'the socket drops again while the new connection is being set up']
+
+
+@pytest.mark.parametrize('ending', HOW_A_CONNECTION_ENDS)
+def test_however_a_connection_ends_the_next_is_made_to_the_same_gateway_as_the_same_client_for_the_same_account(
+        tmp_path, monkeypatch, ending):
+    """WHO the trader is must not depend on how many times it has connected,
+    nor on what the last attempt met. A reconnect that comes back under
+    another client id is up and subscribed while its order journal goes on
+    reserving under the old one; one that names no account - the login here
+    manages two, as an IB login can - is given no portfolio; one that names
+    the first managed account watches the master's book. Each of them is
+    "connected, subscribed, every flag green".
+
+    The trader here is none of the harness's defaults: client 23 of the
+    gateway at ib-gateway:4004, pinned to DU5550001. The master account,
+    listed first, holds 9,000 AAPL and a short in MSFT."""
+    world = LinkWorld(tmp_path, monkeypatch, account='DU5550001', client_id=23, host='ib-gateway', port=4004)
+    try:
+        world.hold(AAPL, 100.0, 150.25)
+        world.hold(BHP, -40.0, 45.5)
+        world.start()
+        world.publish(NVDA)
+        gateway = world.gateway
+        for _ in range(2):
+            if ending == 'the gateway closes the socket':
+                world.drop()
+            elif ending == 'IB says 1101: data lost':
+                gateway.error(1101, 'Connectivity between IB and TWS has been restored - data lost.')
+            elif ending == 'four live requests in a row get no answer':
+                world.advance(61)
+                gateway.unanswered['currentTime'] = 4
+                world.advance(4 * 30 + 6)
+            elif ending == 'two attempts fail before the gateway accepts one':
+                gateway.connects.extend(['refuse', 'hangup'])
+                world.drop()
+            else:
+                gateway.fail('positions', 'hangup', 2)      # setup's own positions request on the next connection
+                world.drop()
+            world.reconnected()
+
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        made = world.connections()
+        assert len(made) >= 3 and set(gateway.attempt_addresses) == {('ib-gateway', 4004)}
+        assert made[0] == me and made[-1] == me, f'the trader started as {made[0]} and is now {made[-1]}'
+        # in between, a connection that was cut short said less - never something else
+        for host, port, client_id, accounts in made:
+            assert (host, port) == me[:2] and client_id in (None, 23) and accounts in ([], ['DU5550001']), made
+        # and what the trader asks for and holds on the connection it has now is that
+        # account's: its two positions (not the master's 9,000 AAPL beside its own 100)
+        session = gateway.session
+        assert set(session.accounts_named('pnl', 'pnlSingle')) == {'DU5550001'}
+        assert sorted(session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
+        assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == [
+            ('DU5550001', AAPL.conId, 100.0), ('DU5550001', BHP.conId, -40.0)]
+        assert world.set_up() and world.errors == []
+        assert gateway.session.streams() == {NVDA.conId: 1}
+    finally:
+        world.close()
 
 
 def test_a_tick_on_the_new_connection_is_published_once(world):

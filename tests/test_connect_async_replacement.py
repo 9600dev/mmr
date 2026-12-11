@@ -16,6 +16,8 @@ the ``connectedEvent`` at the end that the trader's whole setup hangs off.
 import asyncio
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from ib_async import Contract
 
 from reconnect_harness import Wire, handler_count, stock
@@ -62,6 +64,91 @@ def test_it_connects_as_this_client_and_asks_for_this_accounts_updates(wire):
     assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_FAKE'] and wire.account == 'DU_FAKE'
     # ... and the history client beside it is made once, on the next client id
     assert client.history_worker is not None and client.history_worker.ib_client_id == 12
+
+
+def test_every_connection_it_makes_is_to_this_gateway_as_this_client_for_this_account(monkeypatch):
+    """Not only the first. This file's subject is the connection that REPLACES
+    one, and what a replacement must not change is who the service is: where
+    its gateway is, its client id (the orders it placed belong to the id it
+    journals them under; coming back under another one is the tempting answer
+    to IB 326 "client id is already in use"), and its account.
+
+    The login manages two accounts and lists the master first, as an IB
+    login can. A connect that names NO account then gets no portfolio at all
+    (with one managed account ib_async picks it by itself - which is how
+    ``account=''`` used to pass here), and one that names the first managed
+    account gets the master's. So the account is asserted where it shows: the
+    account-update request of every connection, and the portfolio the wrapper
+    ends up holding. Neither the address, the id nor the account is the
+    harness's default, and the host is not ib_async's own default either."""
+    wire = Wire(monkeypatch, account='DU5550001')
+    try:
+        wire.gateway.positions.append((BHP, -40.0, 45.5))
+        client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+        wire.run(client.connect_async())
+        for _ in range(3):
+            wire.drop()
+            wire.settle()
+            wire.run(client.connect_async())
+
+        assert client.ib.managedAccounts() == ['DF_MASTER', 'DU5550001']
+        assert wire.gateway.attempt_addresses == [('ib-gateway', 4004)] * 4
+        assert wire.connections() == [('ib-gateway', 4004, 23, ['DU5550001'])] * 4
+        for session in wire.gateway.sessions:
+            assert 'openOrders' in session.names(), f'connection {session.index} was made read-only'
+        # what the last of them was given is that account's portfolio - not the
+        # master's 9,000 AAPL and short MSFT, and not nothing
+        assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+            ('DU5550001', BHP.conId, -40.0)]
+        # ... and the history client beside it is still the one made at first, on the next id
+        assert client.history_worker.ib_client_id == 24
+    finally:
+        wire.close()
+
+
+HOW_AN_ATTEMPT_ENDS = ['ok', 'refuse', 'oserror', 'hangup', 'timeout', 'mute']
+
+
+@settings(max_examples=40, deadline=None)
+@given(client_id=st.integers(min_value=1, max_value=32_000),
+       account=st.from_regex(r'DU[0-9]{5,7}', fullmatch=True),
+       host=st.sampled_from(['ib-gateway', '127.0.0.1', '10.0.4.17', 'gateway.internal']),
+       port=st.integers(min_value=1024, max_value=65_535),
+       attempts=st.lists(st.sampled_from(HOW_AN_ATTEMPT_ENDS), min_size=1, max_size=8))
+def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_that_wrapper(
+        client_id, account, host, port, attempts):
+    """The rule the example above is an instance of. Whatever the wrapper was
+    configured with, and however each attempt ends - accepted, refused,
+    unreachable, hung up on inside the handshake, never answered - every
+    attempt goes to the configured address, and every connection that gets as
+    far as saying who it is says the configured client id and asks for the
+    configured account's updates and no other. What happened to the attempts
+    before it changes nothing about the next one."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        wire = Wire(monkeypatch, account=account)
+        try:
+            client = wire.wrapper(client_id=client_id, host=host, port=port)
+            for outcome in attempts + ['ok']:
+                if client.ib.isConnected():
+                    wire.drop()
+                    wire.settle()
+                wire.gateway.connects.append(outcome)
+                try:
+                    wire.run(client.connect_async())
+                except (OSError, TimeoutError):
+                    assert outcome != 'ok', 'a connection the gateway accepted was reported as failed'
+                else:
+                    assert outcome == 'ok', f'an attempt that ended in {outcome!r} was reported as connected'
+                wire.settle()
+
+            me = (host, port, client_id, [account])
+            said_nothing = (host, port, None, [])           # accepted, and over before it had said who it was
+            assert wire.gateway.attempt_addresses == [(host, port)] * (len(attempts) + 1)
+            assert wire.connections() == [me if outcome == 'ok' else said_nothing
+                                          for outcome in attempts + ['ok'] if outcome in ('ok', 'hangup', 'mute')]
+            assert client.ib.isConnected() and client.ib.managedAccounts() == ['DF_MASTER', account]
+        finally:
+            wire.close()
 
 
 def test_a_wrapper_that_is_connected_is_left_exactly_as_it_is(wire):
@@ -295,6 +382,10 @@ def test_a_failed_connect_raises_leaves_nothing_connected_and_can_be_tried_again
     assert wire.gateway.live == [], 'a socket was left open at the gateway (the client id stays in use)'
     wire.run(client.connect_async())                        # the next attempt is a fresh one
     assert client.ib.isConnected() is True and len(wire.gateway.attempts) == 2
+    # ... made where the failed one was, as the same client, for the same account
+    # (a failure is not a reason to come back as somebody else)
+    assert wire.gateway.attempt_addresses == [('127.0.0.1', 4002)] * 2
+    assert wire.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
 
 
 def test_a_startup_request_nobody_answers_delays_the_connect_and_does_not_fail_it(wire):

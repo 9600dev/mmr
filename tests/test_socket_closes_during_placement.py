@@ -398,3 +398,38 @@ def test_today_an_order_reserved_before_the_reconnect_goes_out_under_its_old_id(
     assert _exit(world, BHP, 'BUY', 40, 'cover').is_success()
     (connection, cover_id), = _sent(world, 'cover')
     assert connection == 1 and cover_id > reserved_id, 'an order id in use was handed out again'
+
+
+# ------------------------------------------------ who an order is sent as, after a reconnect
+
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_an_exit_after_a_reconnect_is_sent_as_the_client_and_for_the_account_it_is_journaled_under(
+        world, contract, action, quantity):
+    """The journal knows a reservation by (intent, client id, order id) and
+    the broker knows the order by (client id, order id). They are the same
+    order only while the connection it goes out on was made under the client
+    id the journal writes down. A reconnect that comes back under another id
+    is connected, subscribed and green - and every order after it is, at the
+    broker, somebody else's: its reservation can never be matched with it.
+
+    The order also names the account the journal names. The login manages a
+    master account beside the trader's, listed first, and that account holds
+    9,000 AAPL of its own."""
+    world.drop()
+    world.reconnected()
+
+    result = _exit(world, contract, action, quantity, 'exit-after-the-reconnect')
+
+    assert result.is_success(), result.error
+    (connection, order_id), = _sent(world, 'exit-after-the-reconnect')
+    session = world.gateway.sessions[connection]
+    frame, = session.asked('placeOrder')
+    row = world.trader.server_order_journal().get('exit-after-the-reconnect')
+    assert connection == 1, 'not sent on the connection the reconnect made'
+    assert row['orders'] == [{'orderId': order_id, 'clientId': session.client_id}], (
+        f'journaled as {row["orders"]}; sent as order {order_id} of client {session.client_id}')
+    assert session.client_id == CLIENT_ID
+    assert (frame['account'], row['account']) == ('DU_FAKE', 'DU_FAKE')
+    assert (frame['action'], float(frame['totalQuantity'])) == (action, float(quantity))
+    # and the broker's answer for (client id, order id) is heard as this order's
+    assert result.obj[0].orderStatus.status == 'Submitted'
