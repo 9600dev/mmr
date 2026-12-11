@@ -916,4 +916,5 @@ pytest_add_cli_args_test_selection = [
     # (a subprocess per mutant, and mutmut does not copy scripts/ into its
     # sandbox), and not the Trader glue.
     "tests/test_gateway_recovery_cases.py",
+    "tests/invariants/test_gateway_recovery.py",
 ]
