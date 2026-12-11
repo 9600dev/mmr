@@ -4591,7 +4591,8 @@ class Trader():
         """The lines of the recovery, each once per 1100 (and again every half
         hour while it stands): mature; unanswered for that long and not a
         statement the watchdog will act on - NOT stated (``partial``), or
-        stated and not old enough yet (``lost``, its count started again);
+        ``lost`` and not old enough yet (its count started again; the line
+        ends with what the watchdog last said it does with one that is);
         over."""
         alert = observation.alert
         if not alert:
@@ -4618,14 +4619,25 @@ class Trader():
         elif alert == 'unasserted':
             self._gateway_prospects_said = None
             if assessment.state == gateway_recovery.LOST:
-                # It IS stated, and the watchdog is counting it: a sign of
-                # life started the count again, so it is not old enough yet.
+                # Its state is `lost`, and a sign of life started the count
+                # again: not old enough yet. That much is this process's to
+                # say. What happens when it IS old enough is not - whether it
+                # is written at all, read, held off, only reported - so it is
+                # the watchdog's last word, as in the mature line. (Until the
+                # final review of 2026-12-11 this line promised "the 600s the
+                # watchdog acts at" from the assessment alone: the identical
+                # sentence with no recovery directory, with no watchdog
+                # reading, under a hold and on a live gateway that only
+                # reports - the live default - where the prospect of the same
+                # status() said that nothing would be restarted. With a tick
+                # every two minutes it is the ONLY ERROR there is.)
+                then = self._gateway_prospect()
                 logging.error(
-                    'IB reported its IBKR connection lost (1100) %ds ago and has not restored it. It is stated '
-                    'for automatic recovery, but not yet for long enough to be acted on: %s, and the %ds the '
-                    'watchdog acts at are counted from there. Check the gateway (VNC) and restart it by hand '
-                    'if it is logged out.',
-                    unanswered, self._gateway_unstated_reason(assessment), statement.need)
+                    'IB reported its IBKR connection lost (1100) %ds ago and has not restored it. The '
+                    "gateway's state is `lost`, but not yet for long enough to be acted on: %s, and the %ds a "
+                    'statement has to reach are counted from there. For a statement that has reached them: %s. %s',
+                    unanswered, self._gateway_unstated_reason(assessment), statement.need, then,
+                    gateway_marker.look_first(then))
             else:
                 logging.error(
                     'IB reported its IBKR connection lost (1100) %ds ago and has not restored it, but this is '
@@ -4659,7 +4671,8 @@ class Trader():
         is being withheld is said as that, with the reason; until then this
         went on promising the restart beside a watchdog that logged `not
         intervening` at every check (for good, with no ``Peer`` in jts.ini or
-        an invalid cooldown stamp)."""
+        an invalid cooldown stamp). A line the watchdog could not put a time
+        on (``at=0``) is its word that it has no clock, not an old line."""
         seen = getattr(self, '_gateway_seen', None) or {}
         error = seen.get('error')
         if error == 'off' or not seen:
@@ -4667,6 +4680,12 @@ class Trader():
         if error:
             return 'the statement could NOT be written (%s): nothing will be restarted' % error
         state = gateway_marker.parse_watchdog_state(seen.get('watchdog'))
+        if state is not None and state.at == 0:
+            # Not a line from 1970: `at=0` is the monitor's word for "I cannot
+            # read my clock". Asked BEFORE its silence is - read as an age, it
+            # was "NO gateway watchdog is reading it" beside one that had just
+            # said why it restarts nothing, for either of its triggers.
+            return gateway_marker.WATCHDOG_NO_CLOCK
         if state is None or time.time() - state.at > gateway_marker.WATCHDOG_SILENT_CHECKS * state.interval + 60:
             return ('NO gateway watchdog is reading it (the gateway container has not been restarted since '
                     'this was deployed, or its monitor is not running): nothing will be restarted')

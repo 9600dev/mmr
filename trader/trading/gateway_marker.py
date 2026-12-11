@@ -161,12 +161,14 @@ WATCHDOG_OBSTACLES: Dict[str, Tuple[str, str]] = {
         'It restarts the gateway when the cooldown ends, if this still stands'),
     # Published while the closed checks are being COUNTED. A port restart that
     # is due and that the block the two triggers share declines is published
-    # with the block's reason (`bad-restart-state`, `restart-state-unavailable`,
-    # `cooldown`, `clock`) and read as that entry - so the sentence below is
-    # not said beside a monitor that has just declined to. (Until the second
-    # review of 2026-12-11 the monitor published a declined restart's reason
-    # for the session trigger only, and this WAS said, for good with an
-    # invalid stamp.)
+    # with the block's reason and read by it - `bad-restart-state`,
+    # `restart-state-unavailable` and `cooldown` as their entries here; `clock`
+    # as a line the monitor could not put a time on (WATCHDOG_NO_CLOCK, below)
+    # or, when its clock failed at that one reading and answered at the next,
+    # as WATCHDOG_UNUSABLE - so the sentence below is not said beside a monitor
+    # that has just declined to. (Until the second review of 2026-12-11 the
+    # monitor published a declined restart's reason for the session trigger
+    # only, and this WAS said, for good with an invalid stamp.)
     'api-port-closed': (
         "it found the gateway's API port closed at its last check, and it reads this statement only while the port "
         'is open',
@@ -177,6 +179,24 @@ WATCHDOG_OBSTACLES: Dict[str, Tuple[str, str]] = {
         'Nothing will be restarted, by either of its triggers, until that is fixed'),
 }
 WATCHDOG_VERDICTS = frozenset(WATCHDOG_PROCEEDING) | frozenset(WATCHDOG_UNUSABLE) | frozenset(WATCHDOG_OBSTACLES)
+
+# `at=0` in ``watchdog_state`` is not a time. It is what the monitor writes
+# when it cannot read the gateway container's clock (``date`` failed, or
+# answered with something that is not a time): its word for "I have no clock",
+# whatever verdict stands beside it. Read as a time it is a line from 1970 -
+# "NO gateway watchdog is reading it ... or its monitor is not running", and
+# `mmr verify` advising a restart of the gateway container "to load the new
+# monitor" (a phone login on live) - beside a monitor that IS running and has
+# just said why it does nothing. That is what the trader said, for a declined
+# restart of EITHER trigger, until the final review of 2026-12-11.
+#
+# Without a clock the monitor restarts nothing: it does not count a statement
+# whose age it cannot tell, and the block the two triggers share declines. How
+# OLD such a line is cannot be told from it, so this says what the monitor
+# last wrote, not that it is still running.
+WATCHDOG_NO_CLOCK = ("the gateway watchdog has no clock (the gateway container's `date` failed, or did not answer "
+                     'with a time, when it last wrote its state): nothing will be restarted, by either of its '
+                     'triggers, until it has one')
 
 
 def watchdog_withholds(verdict: str) -> str:
@@ -223,6 +243,17 @@ def operator_advice(prospect: str) -> str:
     for what that line has just said the watchdog will do."""
     by_hand = NOT_BY_HAND if WATCHDOG_OBSTACLES['unreachable'][0] in prospect else BY_HAND
     return '%s. %s.' % (by_hand, NOT_THE_TRADER)
+
+
+def look_first(prospect: str) -> str:
+    """The sentence that ends "... `lost`, but not yet for long enough to be
+    acted on ...", for what that line has just said the watchdog would do. A
+    sign of life started the count again, so the gateway may not be logged
+    out at all: look before restarting anything - and do not restart it into
+    a login server the same line has just said is out of reach."""
+    if WATCHDOG_OBSTACLES['unreachable'][0] in prospect:
+        return 'Check the gateway (VNC). %s.' % NOT_BY_HAND
+    return 'Check the gateway (VNC) and restart it by hand if it is logged out.'
 
 
 def parse_watchdog_state(text: Any) -> Optional[WatchdogState]:

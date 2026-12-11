@@ -6807,13 +6807,24 @@ def gateway_recovery_row(block: Any) -> Tuple[str, str]:
     watchdog = block.get('watchdog')
     age, interval = (watchdog.get('age_s'), watchdog.get('interval')) if isinstance(watchdog, dict) else (None, None)
     numbers = all(isinstance(n, (int, float)) and not isinstance(n, bool) and n == n for n in (age, interval))
-    if not isinstance(watchdog, dict) or not numbers or age > 3 * interval + 60:
+    # `at=0` is not a time: it is what the monitor writes when it cannot read
+    # the gateway container's clock. By `age_s` its line is then 56 years old
+    # - and it is a monitor's own word for why it does nothing, not the
+    # absence of one to be loaded by restarting the gateway container (a
+    # phone login on live). While a loss stands the trader's `prospect` says
+    # it; otherwise the row below does.
+    no_clock = isinstance(watchdog, dict) and type(watchdog.get('at')) is int and watchdog['at'] == 0
+    if not isinstance(watchdog, dict) or not numbers or (age > 3 * interval + 60 and not no_clock):
         return ('WARN', 'no gateway watchdog is reading the statement: `docker restart` the ib-gateway container '
                         'to load the new monitor (on live that is a full login)')
     state = block.get('state')
     if state in ('lost', 'partial'):
         return ('WARN', f'IB reported the IBKR session lost ({state}, {block.get("held_s")}s): '
                         f'{block.get("prospect")}')
+    if no_clock:
+        return ('WARN', "the gateway watchdog has no clock (the gateway container's `date` failed, or did not "
+                        'answer with a time, when it last wrote its state): neither of its triggers restarts the '
+                        'gateway until it has one')
     verdict, policy, reason = watchdog.get('verdict'), watchdog.get('policy'), watchdog.get('reason')
     if verdict in _WATCHDOG_CANNOT_USE:
         return ('WARN', f'the gateway watchdog cannot use this statement (it reads it as {verdict}): '
