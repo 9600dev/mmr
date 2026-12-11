@@ -392,6 +392,63 @@ def test_the_write_reads_what_the_watchdog_left_and_only_regular_files(tmp_path)
     assert done and done[0]['watchdog'] is None and done[0]['restart_log'] is None and done[0]['error'] is None
 
 
+def test_a_fifo_named_restart_log_is_never_opened(tmp_path):
+    """Opening a FIFO to read it waits until somebody writes to it. Here that
+    is for good, on the one thread that writes the statement: the heartbeat
+    stops, and with it the recovery. (The test above puts the FIFO in place of
+    `watchdog_state`; `restart_log` has the same guard, and nothing held it.)"""
+    writer = MarkerWriter(str(tmp_path))
+    (tmp_path / 'watchdog_state').write_text(WATCHDOG_LINE)
+    os.mkfifo(tmp_path / 'restart_log')
+    done = []
+    thread = threading.Thread(target=lambda: done.append(writer.write(LINE)), daemon=True)
+    thread.start()
+    thread.join(60)                 # milliseconds unless it is waiting on the FIFO
+    waiting = thread.is_alive()
+    if waiting:                     # let it go before failing: a writer makes the open return
+        os.close(os.open(tmp_path / 'restart_log', os.O_WRONLY))
+        thread.join(60)
+    assert not waiting
+    assert done[0]['restart_log'] is None and done[0]['watchdog'] == WATCHDOG_LINE and done[0]['error'] is None
+    assert (tmp_path / 'upstream_state').read_text() == LINE
+
+
+def test_the_statement_is_replaced_never_rewritten(tmp_path, monkeypatch):
+    """The watchdog may open the file at any instant, and what it finds decides
+    whether a gateway is restarted: it must be the old line or the new one,
+    whole. So the new line is written to another file, synced, and put in
+    place of the old one by name. A statement written in place is, for a
+    moment, an empty file and then half a line."""
+    writer = MarkerWriter(str(tmp_path))
+    path = tmp_path / 'upstream_state'
+    assert writer.write(LINE)['error'] is None
+    witness = tmp_path / 'the file that is there now'
+    os.link(path, witness)                                          # a second name for the SAME file
+    steps = []
+    fsync, replace = os.fsync, os.replace
+
+    def watched_fsync(handle):
+        steps.append(('synced', os.fstat(handle).st_size, oct(os.fstat(handle).st_mode & 0o777)))
+        return fsync(handle)
+
+    def watched_replace(source, target):
+        source, target = str(source), str(target)
+        steps.append(('replaced', os.path.dirname(source), os.path.basename(source).startswith('.upstream_state.'),
+                      open(source).read(), oct(os.stat(source).st_mode & 0o777), open(target).read(),
+                      os.path.basename(target)))
+        return replace(source, target)
+    monkeypatch.setattr(gateway_marker.os, 'fsync', watched_fsync)
+    monkeypatch.setattr(gateway_marker.os, 'replace', watched_replace)
+    newer = LINE.replace(' seq=1 ', ' seq=2 ')
+    assert newer != LINE and writer.write(newer)['error'] is None
+    assert path.read_text() == newer
+    assert witness.read_text() == LINE                              # the old file was never written to
+    # written in full, THEN synced, THEN named - and a reader of the name saw the old line until that instant
+    assert steps == [('synced', len(newer), steps[0][2]),
+                     ('replaced', str(tmp_path), True, newer, '0o644', LINE, 'upstream_state')]
+    assert sorted(p.name for p in tmp_path.iterdir()) == ['the file that is there now', 'upstream_state']
+
+
 def test_only_the_tail_of_a_long_restart_log_is_read(tmp_path):
     writer = MarkerWriter(str(tmp_path))
     lines = [f'mmr-restart-v1 at={1796000000 + index} cause=api-port action=restart gateway=paper policy=restart '
@@ -467,6 +524,26 @@ def test_with_a_running_loop_the_caller_never_waits_for_the_disk(tmp_path):
     asyncio.run(scenario())
     assert (tmp_path / 'upstream_state').read_text() == LINE
     assert seen and seen[0]['error'] is None                        # handed to the loop when the write completed
+
+
+def test_what_a_write_found_is_handed_to_the_loop_not_called_in_from_the_writer_thread(tmp_path):
+    """The listener is the Trader (what the watchdog left beside the statement:
+    its state, its restarts, the hold), and Trader state belongs to the event
+    loop. The writer thread hands its result over; it does not call in."""
+    writer = MarkerWriter(str(tmp_path))
+    seen = []
+    writer.on_seen = lambda result: seen.append((threading.get_ident(), result['error']))
+
+    async def scenario():
+        writer.submit(LINE)
+        for _ in range(6000):
+            await asyncio.sleep(0.01)
+            if seen:
+                break
+        return threading.get_ident()
+    loop_thread = asyncio.run(scenario())
+    assert seen == [(loop_thread, None)]
+    assert (tmp_path / 'upstream_state').read_text() == LINE
 
 
 def test_a_writer_whose_loop_closes_with_a_write_outstanding_keeps_writing(tmp_path):

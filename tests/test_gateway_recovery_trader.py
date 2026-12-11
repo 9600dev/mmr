@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from pathlib import Path
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -861,6 +862,14 @@ def test_connect_states_down_before_it_connects(tmp_path, monkeypatch):
     first = gr.parse(seen_at_connect[0])
     assert first == gr.Statement('down', 'paper', runtime._BOOT_ID, 0, 1, first.at, 0, 0, 600)
     assert trader._gateway_marker.directory == str(directory)
+    # ... and what that write found reached the Trader: connect() is where the
+    # writer is wired to it. Unwired, a running service reports `statement:
+    # off`, its ERROR says "NO statement is being written" beside a file that
+    # is, `mmr verify` WARNs, and no watchdog restart is ever announced.
+    assert trader._gateway_seen['error'] is None and trader._gateway_seen['read_at'] > 0
+    block = trader._gateway_status()
+    assert (block['state'], block['statement']) == ('down', 'written')
+    assert block['prospect'].startswith('NO gateway watchdog is reading it')        # not "NO statement is being written"
     # connect() is retried by backoff: the writer is built once, and the first word is not said twice
     with pytest.raises(TraderConnectionException):
         trader.connect()
@@ -894,6 +903,53 @@ def test_shutdown_leaves_down_on_disk(tmp_path, monkeypatch):
     assert trader._gateway_marker.drain(60.0)
     last = _statement(directory)
     assert (last.state, last.boot, last.seq) == ('down', runtime._BOOT_ID, 2)
+
+
+def test_shutdown_returns_only_when_its_last_word_is_on_disk(tmp_path):
+    """The process exits next. A `down` still out on the writer's daemon
+    thread dies with it and leaves the statement of the last pulse behind -
+    which, if that was `lost`, the watchdog goes on believing for two minutes
+    and may act on at its next check. So shutdown() WAITS for the write (the
+    test above waits for it itself, and passed without that)."""
+    directory = tmp_path / '.mmr-recovery'
+    directory.mkdir()
+    trader = _real_trader(tmp_path, paper_trading=True)
+    ib = _EventIB()
+    ib.connected = True
+
+    async def client_shutdown():
+        return None
+    trader.client = SimpleNamespace(ib=ib, shutdown=client_shutdown, _md_last_tick_at=0.0)
+    trader.zmq_rpc_server = SimpleNamespace(close=lambda: None)
+    writer = trader._gateway_marker = gateway_marker.MarkerWriter(str(directory), logging.getLogger('test'))
+    writer.on_seen = trader._gateway_files_seen
+    write, drain = writer.write, writer.drain
+    somebody_waits, waited = threading.Event(), []
+
+    def write_when_somebody_waits(text):
+        somebody_waits.wait(120)
+        return write(text)
+
+    def waited_for(timeout=2.0):
+        waited.append(timeout)
+        somebody_waits.set()                     # nothing else lets the write through
+        return drain(120.0)                      # 2 s is the production budget; a busy machine gets what it needs
+
+    async def scenario():
+        trader._publish_gateway_state()
+        await asyncio.to_thread(drain, 120.0)
+        assert _statement(directory).state == 'ok'
+        writer.write, writer.drain = write_when_somebody_waits, waited_for
+        await trader.shutdown()
+        return _statement(directory)             # what is on disk at the moment shutdown() returns
+
+    try:
+        left = asyncio.run(scenario())
+    finally:
+        somebody_waits.set()                     # never leave the writer thread waiting
+        drain(120.0)
+    assert waited == [2.0]
+    assert (left.state, left.boot, left.seq) == ('down', runtime._BOOT_ID, 2)
 
 
 # ---------------------------------------------------------------- end to end, without a service or a gateway
@@ -975,3 +1031,48 @@ def test_a_report_only_gateway_is_named_in_the_trader_s_error(tmp_path, monkeypa
     result, _ = guard.run(texts, mode='live', now=[int(clock.wall) - 600, int(clock.wall) - 300, int(clock.wall)])
     assert result.returncode == 0 and 'a restart would be requested now; not intervening' in result.stdout
     assert not guard.stamp.exists()
+
+
+# ---------------------------------------------------------------- closed loop: the trader and the watchdog, check by check
+
+@pytest.mark.parametrize('last_word_s,restarted', [(23, True), (83, True), (113, True), (143, False), (203, False)])
+def test_a_trader_that_dies_before_the_third_check_has_still_stated_it_for_two_minutes(tmp_path, monkeypatch,
+                                                                                      last_word_s, restarted):
+    """Two checks counted, and trader_service is KILLED (no shutdown: nothing
+    is withdrawn) so that its last statement is ``last_word_s`` old when the
+    third check reads it. A statement is believed for 120 s: inside that the
+    restart IS requested, on what the trader said while it lived - the gateway
+    was logged out by its account a minute or two ago, and nothing has said
+    otherwise. Beyond it the statement is stale and nothing happens. (A
+    trader_service that is STOPPED writes `down` before it exits -
+    ``test_shutdown_returns_only_when_its_last_word_is_on_disk`` - and is in
+    no window at all.)
+
+    2026-12-11: the documents said a dead trader_service is never acted on.
+    Killed 60 s and 1 s before the check (statements 83 s and 23 s old) it was."""
+    from gateway_watchdog_sandbox import Guard, said
+    guard = Guard(tmp_path)
+    clock = Clock(monkeypatch)
+    trader = _trader(guard.state)
+    _incident(trader, clock)
+    silent_pulses = (last_word_s - 23) // 30                                 # pulses it no longer made
+    texts, clocks = [], []
+    for check in range(3):
+        pulses = 10 - (silent_pulses if check == 2 else 0)
+        for _ in range(pulses):
+            clock.advance(30)
+            trader._publish_gateway_state()
+        texts.append(guard.marker.read_text())
+        clock.advance(30 * (10 - pulses))                                    # time goes on without it
+        clocks.append(int(clock.wall) + 23)                                  # the check falls 23 s after a pulse
+    assert clocks[2] - gr.parse(texts[2]).at == last_word_s and gr.parse(texts[2]).held >= 600
+    result, _ = guard.run(texts, now=clocks)
+    if restarted:
+        assert result.returncode == 42, said(result)
+        assert '3 checks); requesting gateway container restart' in said(result)
+        assert int(guard.stamp.read_text()) == clocks[2]
+    else:
+        assert result.returncode == 0, said(result)
+        assert (f'IBKR-session statement is {last_word_s}s from this clock (limit 120s): trader_service is not '
+                'reporting, or the two clocks disagree; not counting') in said(result)
+        assert guard.echo_fields()['verdict'] == 'stale' and not guard.stamp.exists()

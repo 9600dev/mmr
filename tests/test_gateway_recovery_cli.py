@@ -218,6 +218,60 @@ def test_text_from_the_service_cannot_smuggle_markup_into_the_terminal():
     assert '\\[bold red]x' in lines[0]
 
 
+def _status(monkeypatch, capsys, result, argv=('status',)):
+    """`mmr status` as the CLI runs it: the parser, the dispatcher, the console."""
+    monkeypatch.delenv('MMR_ROLE', raising=False)
+    mmr = Mock()
+    mmr.status.return_value = result
+    assert mmr_cli.dispatch(mmr, mmr_cli.build_parser().parse_args(list(argv))) is True
+    captured = capsys.readouterr()
+    return ' '.join(captured.out.split()), captured.err          # (the console wraps long lines)
+
+
+RESTARTED = {'at': 1_796_924_697, 'cause': 'upstream', 'gateway': 'live', 'age_s': 180}
+
+
+def test_mmr_status_prints_the_recovery_lines(monkeypatch, capsys):
+    """The command the operator's guide names before approving an IBKR Mobile
+    login request nobody expected: a restart by the watchdog in the last few
+    minutes, with its reason - approve; nothing there - deny. The lines were
+    built and tested; that `status` PRINTED them was not."""
+    block = _block(watchdog=_watchdog(gateway='live'), last_restart=RESTARTED)
+    out, _ = _status(monkeypatch, capsys, {'connected': True, 'account': 'DU0000000', 'ib_upstream_connected': True,
+                                           'positions': 0, 'gateway_recovery': block})
+    assert ('Gateway recovery: armed; the watchdog restarted the gateway 180s ago for a lost IBKR session - read '
+            '.mmr-recovery/restart_log') in out
+    assert 'last watchdog restart: 2026-12-10 17:44:57 UTC (the IBKR session was lost with the API port up)' in out
+    # a gateway that is logged out NOW: what the watchdog is doing about it, as the trader has it
+    lost = _block(state='lost', held_s=930, prospect='the watchdog is withholding the restart: P')
+    out, _ = _status(monkeypatch, capsys, {'connected': True, 'ib_upstream_connected': False,
+                                           'ib_upstream_error': 'Connectivity between IBKR and Trader Workstation '
+                                                                'has been lost.', 'gateway_recovery': lost})
+    assert 'IB Gateway is not connected to IBKR servers' in out                    # the existing block stays
+    assert ('Gateway recovery: IB reported the IBKR session lost (lost, 930s): the watchdog is withholding the '
+            'restart: P') in out
+
+
+def test_mmr_status_says_nothing_about_a_recovery_that_is_in_place(monkeypatch, capsys):
+    out, _ = _status(monkeypatch, capsys, {'connected': True, 'ib_upstream_connected': True, 'positions': 0,
+                                           'gateway_recovery': _block()})
+    assert 'Gateway recovery' not in out and 'last watchdog restart' not in out
+    # ... and nothing at all when trader_service did not answer: there is no block to read
+    out, _ = _status(monkeypatch, capsys, {'connected': False, 'gateway_recovery': _block(watchdog=LIVE_UNARMED)})
+    assert 'Gateway recovery' not in out
+
+
+def test_mmr_status_json_carries_the_block_and_no_prose(monkeypatch, capsys):
+    import json
+    block = _block(watchdog=LIVE_UNARMED, last_restart=RESTARTED)
+    out, err = _status(monkeypatch, capsys, {'connected': True, 'ib_upstream_connected': True,
+                                             'gateway_recovery': block}, argv=('--json', 'status'))
+    assert json.loads(out)['data']['gateway_recovery'] == block
+    # --json: stdout is the document alone, and the console (which goes to
+    # stderr then) is not given the human lines either
+    assert 'Gateway recovery' not in err and 'last watchdog restart' not in err
+
+
 # ---------------------------------------------------------------- mmr verify / preflight
 
 def _checks(monkeypatch, tmp_path, service_status):
