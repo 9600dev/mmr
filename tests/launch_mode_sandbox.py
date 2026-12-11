@@ -24,6 +24,11 @@ How a script is run here
       sandbox is torn down (the whole process group is killed), so the launcher's supervision
       loop sits where it sits in production and nothing depends on timing.
 
+Two shapes of trader.yaml: ``write_yaml`` (the mode on the first line, four other keys) and
+``write_template`` (the shipped config_defaults/trader.yaml - the file a deployment has - with
+a chosen mode line). ``install_config_defaults`` puts the repository's defaults beside the
+launcher, where the scripts copy them from on a first run.
+
 docker, uv, the ``mmr`` command and the network are never touched.
 """
 from __future__ import annotations
@@ -39,6 +44,8 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Optional
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[1]
 START_MMR = REPO / 'start_mmr.sh'
@@ -68,6 +75,59 @@ SHELL_SPECIAL = '$`"\'\\*?[]{}()<>|&;!#~'
 REST_OF_THE_YAML = ('# trading_mode: live     <- the other mode, commented out (start_mmr.sh rewrites the line above)\n'
                     'ib_paper_account: DU111\nib_live_account: U999\n'
                     'ib_paper_port: 7497\nib_live_port: 7496\n')
+
+# ── the file a deployment has ────────────────────────────────────────────────────────────────
+# The file above is small on purpose and has its `trading_mode:` on the FIRST line. No
+# deployment has that file: theirs is config_defaults/trader.yaml, which start_mmr.sh and the
+# entrypoint copy into ~/.config/mmr on a first run - the key on line 19, below a comment block
+# and six other keys, 200 lines in all - with whatever its mode line has come to hold. A rewrite
+# that only works on line 1, or only on a line it wrote itself, is "no rewrite" for every real
+# file and passes every test that uses the small one.
+TEMPLATE = REPO / 'config_defaults' / 'trader.yaml'
+SHIPPED_MODE_LINE = 'trading_mode: paper'
+
+
+def shipped_template(mode_line: str = SHIPPED_MODE_LINE) -> str:
+    """config_defaults/trader.yaml with its one `trading_mode:` line saying ``mode_line``
+    instead. Every other byte is the repository's."""
+    lines = TEMPLATE.read_text().split('\n')
+    at = [number for number, line in enumerate(lines) if line.startswith('trading_mode:')]
+    assert [lines[number] for number in at] == [SHIPPED_MODE_LINE] and at[0] >= 10, (
+        'config_defaults/trader.yaml no longer has exactly one `trading_mode: paper` line, well below its first')
+    lines[at[0]] = mode_line
+    return '\n'.join(lines)
+
+
+def mode_lines(path) -> list:
+    """Every line of the file that states the key, in order (a YAML reader takes the LAST)."""
+    return [line for line in Path(path).read_text().split('\n') if line.startswith('trading_mode:')]
+
+
+def lines_that_do_not_state_the_mode(text: str) -> list:
+    """(line number, line) of everything else: what a rewrite of the mode must leave alone."""
+    return [(number, line) for number, line in enumerate(text.split('\n')) if not line.startswith('trading_mode:')]
+
+
+def identity_resolved_without_a_variable(yaml_path, home) -> tuple:
+    """(mode, account, port, paper flag) a service started by hand, with no variable of its
+    own, resolves from the file.
+
+    Asked of the reader such a service uses - ``Container``, which reads the file through
+    ``MMRConfig.from_yaml`` - with every variable that reader consults out of the way, and
+    with HOME the sandbox's: the shipped template names its paths under ``~``."""
+    from trader.config import MMRConfig
+    from trader.container import Container
+    with pytest.MonkeyPatch.context() as patch:
+        for name in ('TRADER_CONFIG', *(key.upper() for key in MMRConfig()._FLAT_KEY_MAP)):
+            patch.delenv(name, raising=False)
+        patch.setenv('HOME', str(home))
+        config = Container(str(yaml_path)).config()
+        return (config['trading_mode'], config['ib_account'], config['ib_server_port'], config['paper_trading'])
+
+
+def mode_resolved_without_a_variable(yaml_path, home) -> str:
+    """The mode alone (see ``identity_resolved_without_a_variable``)."""
+    return identity_resolved_without_a_variable(yaml_path, home)[0]
 
 _RECORDER = r'''
 import json, os, sys, time
@@ -184,6 +244,20 @@ class Sandbox:
         path = path or self.trader_yaml
         path.write_text(f'{first_line}\n' + REST_OF_THE_YAML)
         return path
+
+    def write_template(self, mode_line: str = SHIPPED_MODE_LINE, path: Optional[Path] = None, below: str = '') -> Path:
+        """A trader.yaml shaped like the one a deployment has: the shipped template with its
+        mode line (line 19) saying ``mode_line``, and ``below`` after its last line - what a
+        hand appends."""
+        path = path or self.trader_yaml
+        path.write_text(shipped_template(mode_line) + below)
+        return path
+
+    def install_config_defaults(self) -> None:
+        """The repository's config_defaults/ beside the launcher, as in a checkout and in the
+        image: what start_mmr.sh and the entrypoint copy into ~/.config/mmr when a file is
+        not there yet. (Without it both copies find nothing and say nothing.)"""
+        shutil.copytree(REPO / 'config_defaults', self.app / 'config_defaults')
 
     def close_ports(self, *ports) -> None:
         (self.root / 'closed_ports').write_text(' '.join(str(port) for port in ports))
