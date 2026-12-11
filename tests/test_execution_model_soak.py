@@ -6,10 +6,11 @@ sequence over an alphabet, and so stops at three symbols. A walk is thirty: the 
 through the same entry points, in the same worlds, judged after every step by the same
 specification (``tests/invariants/execution_spec.py``), with the socket dropped under it, the
 market trading while nobody is connected, production's own reconnect loop getting through
-when time is let pass, the process shut down and started again on its files, and the gateway
-restarted. A SEED is eighty of them (``WALKS`` x ``STEPS``: "80 x 30"). Nothing a walk shows
-is a claim about every sequence, and nothing here gates: what is sampled can tell that
-something is wrong, and never that nothing is.
+when time is let pass, the process shut down and started again on its files, the gateway
+restarted, and production's start-up reconciliation running eight seconds into every process
+that lives so long. A SEED is eighty of them (``WALKS`` x ``STEPS``: "80 x 30"). Nothing a
+walk shows is a claim about every sequence, and nothing here gates: what is sampled can tell
+that something is wrong, and never that nothing is.
 
 WHAT IS WALKED (``SOAKED``). Every scenario the catalogue explores, read off its declarations
 and not chosen again: 111 of them (a family, a world, a starting inventory, a broker of one
@@ -23,6 +24,34 @@ which the broker does something meanwhile), the process (a restart), time (a sec
 minute), and the market trading, which it does whether or not anybody is connected. One
 family, the link and the process (``PACED``), is walked with ib_async's request throttle ON;
 see PACING.
+
+THE START-UP RECONCILIATION RUNS, in every world this file builds. Tiers 1 and 2 leave it
+out (the design's fake 10: report-only, and nothing three symbols deep lasts the eight
+seconds production gives it); the design has it run in the boot test and in this tier. It is
+not on the order path, and it is on the order path's connection: it asks the broker for every
+open order and every execution, under the request key the order paths' own reads of the open
+orders share. ``run`` is the one function here that makes a world, and it makes every world
+with the reconciliation on: a walk's in the tier, and equally the world of every sequence the
+DEFAULT SUITE replays (the positives of what the soak found, their strict xfails, the
+printing), so that a sequence replayed is in the world its walk was in. What a walk keeps of
+it is how many runs returned their report (``COUNTED``), counted by one tap that goes in
+through the world's ``Runtime`` and alters nothing; a floor holds it for every seed, the
+record for the fixed one, and a test of the default suite pins when production runs it (once
+a process, in its eighth second, never again for a reconnection). What a run REPORTS nobody
+reads: its findings are log lines, and logging is off.
+    What it was SEEN TO CHANGE in the walks of the fixed seed is one thing, and it is said
+here because it is theirs to say: against a broker that HOLDS ITS ACKNOWLEDGEMENTS BACK (the
+dispositions ack-held and quiet), the reconciliation's listing of the open orders is an
+acknowledgement. Asked for the open orders, the simulated gateway lists every transmitted
+working order, the one whose acknowledgement it holds back among them, as Submitted
+(``sync.open-orders``, a row of ``UNVERIFIED.md``: from the documentation, and measured by
+nobody), and once a process has run its reconciliation there is no order left that the
+broker has not acknowledged. So in those worlds a walk exercises the unacknowledged order
+only in the first eight seconds of a process (the exploration, three symbols deep, has it
+everywhere): with the reconciliation on, FN-B answers 6 times in the fixed seed where it
+answered 12, and the four walks that draw other symbols than they did with it off are walks
+of four such worlds; in the other seventy-six the same symbols are drawn and every finding
+answers as often as it did. A test of the default suite pins it.
 
 HOW A WALK IS DRAWN. The state machine is the catalogue's: a symbol says whether it applies
 where the world has got to, and what it does. What is left to draw is one decision a step:
@@ -55,7 +84,10 @@ body looks at the environment and no test is skipped. The whole mechanism is in 
                     marker out of what was collected and hands them to pytest as deselected
     held by         a test of the default suite, which collects this file in three more
                     processes (no tier named, the default suite's, the soak's) and compares
-                    what each selects
+                    what each selects; and one that reads this file's text, and finds no
+                    test without the marker that can reach a function that starts a walk
+                    (so that a test ADDED without it does not run in the default suite as
+                    one more test among its hundred)
 
     A seed that is not the fixed one is NAMED, never drawn: ``MMR_EXEC_MODEL_SOAK_SEEDS=7,8``
 (with the tier at 3; named without it, the file refuses to be imported, because nothing would
@@ -70,18 +102,36 @@ WHAT A WALK IS HELD TO.
     THE FIXED SEED (``FIXED``: 1, named before anything was run) is green and is its
 RECORD (``RECORD``, at the foot): per walk the scenario and the lap, a digest of the symbols
 that were drawn, a SHA-256 over everything the caller, the judge and the broker saw at every
-step, the judgments, what ``COUNTED`` counts, and what every finding answered for. One test a
-walk. A finding answers for no more than is on record for it IN THAT WALK: one verdict more
-stands and fails it. Taking the record again is a reviewed act (RECORDING, at the foot).
+step, the judgments, what ``COUNTED`` counts, what every finding answered for, and its TRAIL
+(below). One test a walk. A finding answers for no more than is on record for it IN THAT
+WALK: one verdict more stands and fails it (a test of the tier holds that the walks ARE
+judged so, by taking one against a record with one verdict fewer: on the unmodified code
+nothing else would tell). Taking the record again is a reviewed act (RECORDING, at the
+foot).
     A NAMED SEED (and one that is kept) has no record. Every verdict is put to every finding
 of the register, a finding answers for whatever has its exact shape, and what stands fails
 the seed. So a named seed cannot see one more verdict of a shape that is already pinned; what
-it can see is a verdict of NO finding's shape, a verdict two findings answer for, and a fault
-of the harness.
+it can see is a verdict of NO finding's shape, a verdict two findings answer for, a fault of
+the harness, and a floor it did not reach.
     THE FLOORS (``FLOORS``) are asserted of every seed: a seed's walks have to have had so
 many fills, drops of the socket, reconnections by production's own loop, restarts of the
-process, answers the broker was late with, conversions to market and broker events during an
-outage. A walk that quietly stopped exercising what this tier is for is a number that fell.
+process, answers the broker was late with, conversions to market, broker events during an
+outage, runs of the start-up reconciliation, and caller actions made with the link UP. A
+walk that quietly stopped exercising what this tier is for is a number that fell. A seed is
+told the floors it did not reach FIRST, and whatever else stands in it: they are computed
+before anything is failed (``Soaked.told``; of the fixed seed, in the test of its walks as
+they are walked). A named seed has always had walks standing on the unmodified code, so a
+floor that is only asserted of a seed in which nothing stands is asserted of none.
+
+WHERE A WALK PARTED FROM ITS RECORD (``Trail``). A walk can be its record in everything but
+the digest: the same symbols, judgments, counts and findings, and one line somewhere that is
+not the record's. So every walk leaves a trail: a mark after what is given, after every
+symbol and at the end, each the first six digits of one running SHA-256 over the very lines
+the digest is of. The record holds the trail of every walk of the fixed seed, and a walk that
+is not its record is told the first mark that differs, as a place: "at symbol 13
+(long-wait)". Which LINES differ there is what the ``transcript`` command prints, symbol by
+symbol under its mark: every line the judge wrote and every message the broker's socket
+carried. Run on two trees, a ``diff`` of it names them.
 
 A WALK IN WHICH SOMETHING STANDS IS PRINTED AS THE BODY OF A PINNED TEST. It is made short
 first (``minimized``: everything after the symbol the verdict first stands at goes, then one
@@ -89,9 +139,14 @@ symbol at a time for as long as a verdict of that rule and clause still stands),
 printed is a test function, whole: the scenario by name, the symbols one a line, and the
 assertion that nothing stands, with what does stand and what of the broker's unmeasured
 behaviour the sequence rests on in its docstring (``pinned_test``). Pasted into this file it
-runs, and fails, until whoever triages it has fixed the code or pinned the finding. A fault
-of the harness (a verdict two findings answer for, a world that did not end clean) is
-printed the same way, as the sequence that raises it.
+runs, and fails, until whoever triages it has fixed the code or pinned the finding. (One
+process makes six walks short and prints the rest as they were walked: making one short is
+up to 120 more worlds, and a defect can fail thirty walks.)
+    A FAULT OF THE HARNESS (a verdict two findings answer for, a world that did not end
+clean) is printed the same way: a test function, whole, of THE SEQUENCE THAT RAISES IT
+(``a_fault_as_a_pinned_test``). That is the symbols that had been performed AND the one that
+was being performed when the harness gave up: without the last they replay clean and name
+nothing. Pasted, it raises what the walk raised, for as long as the fault is there.
 
 WHAT THE SOAK FOUND on the unmodified code (2026-12-12, the fixed seed: sixty-five of its
 eighty walks were clean on the exploration's register, and what stood in the other fifteen
@@ -132,29 +187,42 @@ the finding.
     FN-L    further: a direct flip AS REPORTED loses the record of what it cancelled.
 
     WHAT NAMED SEEDS LEFT STANDING is not pinned here: nobody has triaged it, and a walk of
-another seed is nobody's record. Seven seeds (2 to 8) left three to ten of their eighty
-walks standing apiece (forty in all) and raised no fault of the harness. What was looked at
-of them is in the report of this component: for the most part compounds of findings that
-are pinned (FN-A where the broker holds its position reports back, FN-W where it leaves a
-read unanswered, each beside another finding's orders); further shapes of FN-D, FN-H and
-FN-M; and three things that are about the MODEL and not the code (a request asked again
-through an approval whose proposal has ended; two undelivered fills that cancel out in the
-position and not in the orders; an order the broker rejects while nobody is connected).
+another seed is nobody's record. Seven seeds (2 to 8), walked with the reconciliation
+running, left four to ten of their eighty walks standing apiece (forty-two in all), reached
+every floor and raised no fault of the harness. So a nightly job that names a seed is red on
+the unmodified code until an owner has triaged what its seeds show (the design's C15). What
+was looked at of them, before the reconciliation was turned on, is in the report of the
+component that built this file: for the most part compounds of findings that are pinned
+(FN-A where the broker holds its position reports back, FN-W where it leaves a read
+unanswered, each beside another finding's orders); further shapes of FN-D, FN-H and FN-M; and
+three things that are about the MODEL and not the code (a request asked again through an
+approval whose proposal has ended; two undelivered fills that cancel out in the position and
+not in the orders; an order the broker rejects while nobody is connected). With it on they
+were walked and counted again, and not looked at again.
 
-WHAT IS IN THE DEFAULT SUITE, where nothing is drawn: the mechanism; the arithmetic of a
-walk (the numbers, the plan, the weights); what is walked, read off the catalogue; the record,
-read without running anything (it is of the fixed seed's plan, it meets the floors, nothing
-stands in it); the register and every positive, near-miss and strict xfail of what the soak
-found; a sequence replayed is the walk it was; the printing of a walk in which something
-stands, on real sequences; and what a seed that fails is told, on walks that are given. A
-quarter to half a minute.
+WHAT IS IN THE DEFAULT SUITE, where NO WALK IS TAKEN: nothing that is drawn is put through a
+world there, and every sequence a test of it replays is given, symbol for symbol, in the
+text of the test. (What a chooser draws is looked at there, as arithmetic, on symbols that
+are given and with no world: that is all. A drawn sequence depends on the seed, on the
+alphabets of the catalogue and on where every symbol applies, and would gate the suite on
+all three.) A test holds this by the text of this file: every test that can reach a function
+that starts a walk carries the marker, and none without it hands a drawn chooser to a world.
+What is there: the mechanism; the arithmetic of a walk (the numbers, the plan, the weights);
+what is walked, read off the catalogue; the record, read without running anything (it is of
+the fixed seed's plan, it meets the floors, nothing stands in it); the register and every
+positive, near-miss and strict xfail of what the soak found; a sequence replayed is the walk
+it was; when production runs its reconciliation; the trail, and what a walk that parted from
+its record is told; the printing of a walk in which something stands and of a fault of the
+harness, on real sequences; and what a seed that fails is told, on walks that are given.
 
 DETERMINISM. Nothing drawn that is not a SHA-256 of what names it, no set or dict iterated
 in an order a hash decides, every file a world's own, no sleep, and no clock but the one
 the model itself keeps real, the DATE: no walk begins in the last half minute of a day
 (``WALK_MARGIN``), as no world boots in its last five seconds. The record is held in two
 more processes under two other values of ``PYTHONHASHSEED`` (a test of the tier), and a walk
-taken twice in one process is the same walk.
+taken twice in one process, or replayed by name from the symbols it drew, is the same walk,
+to the trail (a test of the tier on walks that are drawn, and one of the default suite on a
+sequence that is given).
 
 PACING. Every other world has ib_async's request throttle off (``Client.MaxRequests = 0``):
 under a clock that only jumps, a throttle that engages re-arms itself for the instant it runs
@@ -167,14 +235,20 @@ same digest with it on and off. Where it does engage, the walk ENDS there, by na
 (``Walked.ended``): what was judged until then stands as judged, and is no failure. A test
 of the default suite makes it engage, to show both.
 
-WHAT IT COSTS (2026-12-12, a shared sixteen-core machine at load averages of 25 to 85). A
-walk is 1.2 to 2.5 s at the lower loads, and the fixed seed some 110 s of CPU. This file
-with the tier on, in one process: two and a half to three minutes at loads of 25 to 40,
-five at loads of 50 to 75 (with another run of it beside). In four shards, two at a time:
-three to three and a half minutes each at loads of 55 to 85. A shard is not a quarter of
-the file: every shard runs the file's other tests as well. A named seed is its walks again,
-and what it takes to make short the walks in which something stands (seed 2, with six:
-three to four minutes in all). The design gives the tier five to ten minutes.
+WHAT IT COSTS (as it was timed on 2026-12-12, on a shared sixteen-core machine at load
+averages of 10 to 60, with the reconciliation running: every figure moves with the load). A
+walk is 1 to 2.5 s, and the fixed seed some 110 s of CPU: taken in four processes, its
+eighty walks were half a minute. This file with the tier on, in one process: three to five
+and a half minutes in the runs that were timed. Its default suite: twenty seconds to a
+minute and a quarter. In four shards, one at a time: two minutes each. A shard is not a
+quarter of the file: every shard runs the file's other tests as well. A named seed is its
+walks again, and what it takes to make short the walks in which something stands (seed 9,
+with three: two and three quarter minutes). A RED fixed seed costs about what a green one
+does: a walk whose every standing verdict has a pinned finding's shape is not made short,
+and of the others one process makes six short (production with its reconnect loop taken
+out: sixty-six walks failing, the eighty and their floors in a minute and three quarters;
+with trades frozen by a reconnect believed: twenty-nine failing, three minutes). The design
+gives the tier five to ten minutes.
 
 WHAT IT DOES NOT DO. One request at a time, graceful restarts only, the date real: the
 model's limits are the soak's. A walk never changes its world on the way (the environment,
@@ -182,7 +256,14 @@ the broker's disposition): those multiply scenarios, and a walk is taken in one.
 answers for nothing it did not walk: eighty walks of 111 scenarios. The alphabets are the
 families', and what the soak adds: a symbol the catalogue has in no family is in no walk, and
 a broker event of a family's own (an acknowledgement, a rejection, a status with no
-quantities) is in a walk only where its scenario has it.
+quantities) is in a walk only where its scenario has it. What the start-up reconciliation
+REPORTS is read by nobody, and a run of it that raised would be a number that fell and no
+verdict: the specification has no rule about it. Fresh seeds exist only where somebody
+names them: with none named, the tier walks the fixed seed and no other. And a seed
+SAMPLES: what its walks do not happen to draw it sees as a digest that moved, if at all,
+and never as a rule. (One such sequence, which a seeded defect pointed at, is a test of the
+default suite now, given symbol for symbol: a restart on slow ZMQ servers, thirty seconds,
+and then an open.)
 
 Run as a script, see RECORDING at the foot.
 """
@@ -198,6 +279,7 @@ import subprocess
 import sys
 import textwrap
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable, Mapping, NamedTuple, Optional, Sequence
@@ -208,7 +290,7 @@ if __name__ == '__main__':                      # run alone: what tests/conftest
 import pytest
 from ib_async.client import Client
 
-from execution_model import catalogue, explored, findings
+from execution_model import catalogue, explored, findings, observe
 from execution_model.catalogue import EVENTS, SCENARIOS, Scenario, Scene, named
 from execution_model.explore import EPILOGUE, GENEROUS, SEPARATOR
 from execution_model.findings import (
@@ -217,9 +299,10 @@ from execution_model.findings import (
 )
 from execution_model.gateway import BEHAVIOURS, DISPOSITIONS, X, Y
 from execution_model.observe import S
-from execution_model.runtime import SENTRY, Runtime, wait_out_midnight
+from execution_model.runtime import REPLACED, SENTRY, Replaced, Runtime, wait_out_midnight
 from execution_model.vloop import Livelock, VirtualLoop
 from execution_model.world import World
+from trader.trading.trading_runtime import Trader      # (after the model: it says where ``trader`` may log)
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 
@@ -451,13 +534,33 @@ def drawn(seed: int, scenario: str, lap: int) -> Callable[[int, Sequence[str]], 
 
 class SoakError(Exception):
     """A walk could not be taken as it is defined. A fault in the harness, never a verdict.
-    ``scenario`` and ``names``: where it was, and the symbols that had been performed."""
+    Where it was: ``scenario``; ``names``, the symbols that had been performed, whole; and
+    ``performing``, the symbol that was being performed when the harness gave up ('' where
+    none was: the world was being made, what is given was being run, the second that ends
+    a walk was passing, or the world was being closed). The sequence that RAISES it is the
+    two together (``faulting``): the symbols before the fault alone replay clean.
+    (``findings.Ambiguous``, raised out of a walk, carries the same three.)"""
     scenario: str = ''
     names: tuple = ()
+    performing: str = ''
 
 
 class NotASequence(SoakError):
-    """A symbol of a sequence that was to be replayed does not apply when its turn comes."""
+    """A symbol of a sequence that was to be replayed does not apply when its turn comes:
+    ``performing`` is that symbol."""
+
+
+def faulting(error: BaseException) -> tuple:
+    """(the scenario, the sequence that raises it) of a fault a walk was raised with: the symbols
+    that had been performed and, after them, the one that was being performed, if one was."""
+    performing = getattr(error, 'performing', '')
+    return getattr(error, 'scenario', ''), tuple(getattr(error, 'names', ())) + ((performing,) if performing else ())
+
+
+def _whereabouts(names: Sequence[str], performing: str) -> str:
+    """Where in a sequence a fault was raised, for the message it is raised with."""
+    after = f'after {SEPARATOR.join(names)}' if names else 'at the start'
+    return f'{performing} ({after})' if performing else after
 
 
 # REAL seconds before a change of date, local or UTC, in which no walk begins. The date is the one
@@ -468,10 +571,27 @@ class NotASequence(SoakError):
 # run is the one most likely to be running at midnight.
 WALK_MARGIN = 30.0
 
+# THE START-UP RECONCILIATION RUNS in every world of this file. Production starts it once a
+# process, eight seconds after the first connect handler of that process has done its work:
+# report-only, but it asks the broker for every open order and every execution, on the
+# connection the order paths use, under the request key their own reads of the open orders
+# share. Tiers 1 and 2 leave it out (``World(reconcile=False)``: nothing three symbols deep
+# lasts eight seconds); the design has it run in the boot test and HERE. ``run`` builds every
+# world with it on: a walk's, and a replay's in the default suite. What a walk keeps of it is
+# how many runs RETURNED their report (``COUNTED``: 'reconciliations'), through one tap of this
+# file's own, installed with the world's ``Runtime`` as the model's taps are, which records and
+# alters nothing. (The model's own boot test taps the same method the same way.) What a run
+# REPORTS is read by nobody: its findings are log lines, and logging is off.
+RECONCILES_AFTER = 8.0              # virtual seconds after a process's first connect (production's literal)
+RECONCILIATION = Replaced('trader.trading.trading_runtime.Trader', 'reconcile_with_broker',
+                          'a pass-through that counts the runs of the start-up reconciliation that returned',
+                          'tap', 'Nothing.')
+
 INSTRUMENT = {X.conid: X.symbol, Y.conid: Y.symbol}
 LATE_BY_EVENT = ('ack', 'cancelled', 'cancel-refused', 'positions')     # classes: an answer the broker HELD, delivered
 COUNTED = ('orders', 'fills', 'drops', 'reconnects', 'restarts', 'late answers', 'to-markets', 'outage events',
-           'outage calls')
+           'outage calls', 'reconciliations', 'replacements', 'connected calls')
+MARK = 6                            # the hexadecimal digits of one mark of a walk's trail (``Trail``)
 
 
 def stated(verdict, step) -> str:
@@ -506,6 +626,7 @@ class Walked:
     ended: str = ''                 # '': it ran to its end. 'throttle': the request throttle engaged (PACING)
     told: str = ''                  # every step of its world for a person, if anything stands
     rests_on: tuple = ()            # if anything stands: the unmeasured broker behaviours its world exercised
+    trail: tuple = ()               # its marks (``Trail``): after what is given, after every symbol, at the end
 
     def count(self, what: str) -> int:
         return dict(self.counts)[what]
@@ -514,12 +635,62 @@ class Walked:
         return tuple(kind for _place, kind, _pin, _shaped in self.stands)
 
     def where(self, place: int) -> str:
-        """A place of ``stands``, for a person."""
+        """A place of ``stands`` (or of the trail: its n-th mark is the place n - 1), for a person."""
         if place < 0:
             return 'in what is given'
         if place >= len(self.names):
-            return 'in the second that ends it'
+            return 'after its last symbol (the throttle ended it)' if self.ended else 'in the second that ends it'
         return f'at symbol {place + 1} ({self.names[place]})'
+
+
+class Trail:
+    """THE TRAIL of a walk: where its world has got to, marked after what is given, after every
+    symbol, and at the end. A mark is the first ``MARK`` digits of ONE running SHA-256 over
+    every line the judge has written of its steps (``Step.lines``) and every message the
+    broker's socket has carried in either direction (``SimGateway.transcript_lines``), up to
+    there: the very lines the walk's digest is of. So two walks of the same symbols whose
+    digests differ have a first mark that differs, and it names the symbol at which the two
+    worlds parted (a mark is twenty-four bits: once in sixteen million walks it names the
+    symbol after). ``kept``: a list that is handed, mark by mark, (where, the mark, the
+    judge's lines since the last, the broker's lines since the last): what the ``transcript``
+    command prints, and what a diff between two trees names the lines of."""
+
+    def __init__(self, judge, gateway, kept: Optional[list] = None):
+        self.judge, self.gateway, self.kept = judge, gateway, kept
+        self.marks: list = []
+        self._running, self._judged, self._carried = hashlib.sha256(), 0, 0
+
+    def mark(self, where: str) -> None:
+        judged = [line for step in self.judge.steps[self._judged:] for line in step.lines()]
+        carried = self.gateway.transcript_lines(self._carried)
+        self._judged, self._carried = len(self.judge.steps), self._carried + len(carried)
+        self._running.update('\n'.join(judged + carried + ['']).encode())
+        self.marks.append(self._running.copy().hexdigest()[:MARK])
+        if self.kept is not None:
+            self.kept.append((where, self.marks[-1], judged, carried))
+
+
+def digest_of_lines(kept: Sequence) -> str:
+    """The digest of a walk, from the lines its trail was handed: what ``Judge.digest`` makes of
+    the same lines. (Held equal to the walk's own digest by a test: what the ``transcript``
+    command prints is everything the digest is of, and nothing else.)"""
+    judged = [line for _where, _mark, lines, _carried in kept for line in lines]
+    carried = [line for _where, _mark, _lines, each in kept for line in each]
+    return hashlib.sha256('\n'.join(judged + [hashlib.sha256('\n'.join(carried).encode()).hexdigest()]).encode()
+                          ).hexdigest()
+
+
+def transcribed(title: str, found: Walked, kept: Sequence) -> str:
+    """A walk, for a ``diff``: under a heading for what is given, for every symbol and for the
+    end (each with its mark of the trail), every line the judge wrote there and every message
+    the broker's socket carried. Two walks of the same symbols are the same text above the
+    heading of the symbol at which their worlds part."""
+    out = [f'== {title}: {found.scenario}; digest {found.digest}']
+    for index, (where, mark, judged, carried) in enumerate(kept):
+        heading = where if index in (0, len(kept) - 1) else f'symbol {index}: {where}'
+        out.append(f'-- {heading} [{mark}]')
+        out += [f'  judge  {line}' for line in judged] + [f'  broker {line}' for line in carried]
+    return '\n'.join(out)
 
 
 def _changed(before, after) -> bool:
@@ -528,23 +699,28 @@ def _changed(before, after) -> bool:
     return any(then.get(order.order_id) != (order.filled, order.done) for order in after.orders)
 
 
-def _counts(names: Sequence[str], steps: Sequence, scene: Scene) -> tuple:
+def _counts(names: Sequence[str], steps: Sequence, scene: Scene, reconciled: int) -> tuple:
     """What a walk exercised of what this tier is for (``COUNTED``):
 
-        orders          order frames on the wire, margin previews left out
-        fills           every fill there was at the broker, what is given included
-        drops           judgments in which the link went: it was up before, and down after
-        reconnects      ... in which it came back, and no process was started: production's own loop
-        restarts        the process was shut down and started again
-        late answers    what the broker was LATE with: every acknowledgement, cancel confirmation,
-                        execution report and position report it sent 0.3 s (0.5 s) after the
-                        fact, and every one it held back and was then made to deliver
-        to-markets      conversions asked of the SDK
-        outage events   broker events with nobody connected that changed its book: a fill, an order's end
-        outage calls    caller actions that began with the link down
+        orders           order frames on the wire, margin previews left out
+        fills            every fill there was at the broker, what is given included
+        drops            judgments in which the link went: it was up before, and down after
+        reconnects       ... in which it came back, and no process was started: production's own loop
+        restarts         the process was shut down and started again
+        late answers     what the broker was LATE with: every acknowledgement, cancel confirmation,
+                         execution report and position report it sent 0.3 s (0.5 s) after the
+                         fact, and every one it held back and was then made to deliver
+        to-markets       conversions ASKED of the SDK
+        outage events    broker events with nobody connected that changed its book: a fill, an order's end
+        outage calls     caller actions that began with the link down
+        reconciliations  runs of production's start-up reconciliation that returned their report
+                         (``reconciled``: what the tap counted)
+        replacements     conversions that PLACED something: an order frame of theirs reached the broker
+        connected calls  caller actions that began with the link up
     """
     gateway = scene.world.gateway
     classes = Counter(named(name).cls for name in names)
+    calls = [step for step in steps if step.kind == 'call']
     found = {
         'orders': scene.judge.tally.orders,
         'fills': len(gateway.executions),
@@ -557,7 +733,11 @@ def _counts(names: Sequence[str], steps: Sequence, scene: Scene) -> tuple:
         'to-markets': classes['to-market'],
         'outage events': sum(1 for step in steps if step.kind == 'event' and not step.before.session_up
                              and _changed(step.before, step.after)),
-        'outage calls': sum(1 for step in steps if step.kind == 'call' and not step.before.session_up),
+        'outage calls': sum(1 for step in calls if not step.before.session_up),
+        'reconciliations': reconciled,
+        'replacements': sum(1 for step in calls if step.action.kind == 'replace'
+                            and any(not wire.what_if for wire in step.received)),
+        'connected calls': sum(1 for step in calls if step.before.session_up),
     }
     return tuple((what, found[what]) for what in COUNTED)
 
@@ -568,46 +748,64 @@ def _throttled(scene: Scene) -> bool:
 
 
 def run(scenario: Scenario, choose: Callable[[int, Sequence[str]], str], steps: int = STEPS, *,
-        pinned: Sequence = (), ceilings: Optional[Mapping] = None, judged: Optional[list] = None) -> Walked:
+        pinned: Sequence = (), ceilings: Optional[Mapping] = None, judged: Optional[list] = None,
+        lines: Optional[list] = None) -> Walked:
     """One walk of a scenario of the soak, in a world of its own: what its family says is given,
     then ``steps`` symbols, each the one ``choose(step, the symbols that apply)`` names, each
     judged as every step of the model is, and one judgment more ``EPILOGUE`` seconds after
-    the last. ``pinned``: the register it is judged with. ``ceilings``: {finding: the verdicts
-    it may answer for in this walk}; None: as much as it matches. ``judged``: a list that is
-    handed every judged step of its world.
+    the last. The world is the scenario's, with production's start-up reconciliation left to
+    run (THE START-UP RECONCILIATION, above). ``pinned``: the register it is judged with.
+    ``ceilings``: {finding: the verdicts it may answer for in this walk}; None: as much as it
+    matches. ``judged``: a list that is handed every judged step of its world. ``lines``: a
+    list that is handed what the walk's trail was made of, mark by mark (``Trail``).
 
-    Whatever the harness raises is raised as a ``SoakError`` that says in which scenario and
-    after which symbols (a verdict two findings answer for: as the ``findings.Ambiguous`` it is)."""
+    Whatever the harness raises is raised as a ``SoakError`` that says in which scenario,
+    after which symbols and AT which (a verdict two findings answer for: as the
+    ``findings.Ambiguous`` it is), and carries all three (``faulting``)."""
     held = {finding.id: GENEROUS for finding in pinned} if ceilings is None else dict(ceilings)
     attribution = findings.Attribution(pinned, held, findings.Tally())
-    symbols, names, upto, ended = alphabet(scenario), [], [], ''
+    symbols, names, upto, ended, performing = alphabet(scenario), [], [], '', ''
+    reconciled: list = []                               # the virtual instant every reconciliation returned at
     try:
         wait_out_midnight(WALK_MARGIN)
         scene = Scene(scenario.environment, scenario.start, disposition=scenario.disposition, events=TABLE,
-                      attribution=attribution, zmq_start=scenario.zmq_start, pacing=paced(scenario))
+                      attribution=attribution, zmq_start=scenario.zmq_start, pacing=paced(scenario), reconcile=True)
         with scene:
-            judge = scene.judge
+            judge, world = scene.judge, scene.world
+            if not world.loop.elapsed() < RECONCILES_AFTER:
+                # The tap below goes in once the world exists. A world that took this long to be made may
+                # have run a reconciliation already, and that one would be on no record.
+                raise SoakError(f'the world took {world.loop.elapsed():g} virtual seconds to be made, and a process '
+                                f'runs its reconciliation {RECONCILES_AFTER:g}s after it connects: one may have run '
+                                f'before it could be counted')
+            world.runtime.tap(Trader, RECONCILIATION.name,
+                              after=lambda _args, _kwargs, _report: reconciled.append(world.loop.elapsed()))
+            trail = Trail(judge, world.gateway, lines)
             for name in scenario.family.given:
                 if named(name).run(scene) is None:
                     raise SoakError(f'{name} is given, and does not apply at the start')
             upto.append(len(judge.steps))               # the judgments of what is given, and of the world being made
+            trail.mark('what is given')
             for step in range(steps):
                 applying = tuple(name for name in symbols if named(name).applies(scene))
-                name = choose(step, applying)
-                if name not in applying:
-                    raise NotASequence(f'{name} does not apply after {SEPARATOR.join(names) or "the start"}')
+                performing = choose(step, applying)     # from here on the fault, if there is one, is AT this symbol
+                if performing not in applying:
+                    raise NotASequence('it does not apply there')
                 try:
-                    if named(name).run(scene) is None:
-                        raise SoakError(f'{name} was to apply, and did not run')
+                    if named(performing).run(scene) is None:
+                        raise SoakError('it was to apply, and did not run')
                 except Livelock:
                     if not (paced(scenario) and _throttled(scene)):
                         raise
-                    ended = 'throttle'                  # the throttle engaged, and under this clock it spins: PACING
+                    ended, performing = 'throttle', ''  # the throttle engaged, and under this clock it spins: PACING
                     break
-                names.append(name)
+                names.append(performing)
+                performing = ''
                 upto.append(len(judge.steps))
+                trail.mark(names[-1])
             if not ended:
                 judge.wait(EPILOGUE, f'{EPILOGUE:g}s later')
+            trail.mark('the end')
             record = tuple(judge.steps)
             if judged is not None:
                 judged.extend(record)
@@ -622,37 +820,41 @@ def run(scenario: Scenario, choose: Callable[[int, Sequence[str]], str], steps: 
                             shaped(verdict, step)) for step in record for verdict in step.unattributed)
             answered = Counter(finding for step in record for finding, _verdict in step.attributed)
             found = Walked(
-                soak_name(scenario), tuple(names), judge.digest(), len(record), _counts(names, record, scene),
-                tuple(sorted(answered.items())), stands, ended, judge.explain() if stands else '',
-                tuple(scene.world.gateway.unverified_exercised()) if stands else ())
+                soak_name(scenario), tuple(names), judge.digest(), len(record),
+                _counts(names, record, scene, len(reconciled)), tuple(sorted(answered.items())), stands, ended,
+                judge.explain() if stands else '',
+                tuple(scene.world.gateway.unverified_exercised()) if stands else (), tuple(trail.marks))
             if ended:
                 scene.world.close(strict=False)         # the loop is spinning: nothing more can be asked of this world
         return found
     except (SoakError, findings.Ambiguous) as error:
-        cause, raised = error, type(error)(f'{soak_name(scenario)}: {SEPARATOR.join(names) or "at the start"}: {error}')
+        cause, raised = error, type(error)(f'{soak_name(scenario)}: {_whereabouts(names, performing)}: {error}')
     except Exception as error:      # noqa: BLE001 - whatever the harness raised, it is said of WHICH sequence
-        cause, raised = error, SoakError(f'{soak_name(scenario)}: {SEPARATOR.join(names) or "at the start"}: '
+        cause, raised = error, SoakError(f'{soak_name(scenario)}: {_whereabouts(names, performing)}: '
                                          f'{type(error).__name__}: {error}')
     finally:
         World.abandon()
-    raised.scenario, raised.names = soak_name(scenario), tuple(names)
+    raised.scenario, raised.names, raised.performing = soak_name(scenario), tuple(names), performing
     raise raised from cause
 
 
 def walk(seed: int, index: int, *, pinned: Sequence = (), ceilings: Optional[Mapping] = None,
-         judged: Optional[list] = None) -> Walked:
+         judged: Optional[list] = None, lines: Optional[list] = None) -> Walked:
     """The ``index``-th walk of a seed."""
     scenario, lap = plan(seed, max(WALKS, index + 1))[index]
-    return run(SOAKED[scenario], drawn(seed, scenario, lap), pinned=pinned, ceilings=ceilings, judged=judged)
+    return run(SOAKED[scenario], drawn(seed, scenario, lap), pinned=pinned, ceilings=ceilings, judged=judged,
+               lines=lines)
 
 
 def replay(scenario: str, names, *, pinned: Sequence = (), ceilings: Optional[Mapping] = None,
-           judged: Optional[list] = None) -> Walked:
+           judged: Optional[list] = None, lines: Optional[list] = None) -> Walked:
     """A sequence of a scenario of the soak, by name: its symbols in a string (with spaces or
-    lines between) or in a list. Every one has to apply when its turn comes (``NotASequence``)."""
+    lines between) or in a list. Every one has to apply when its turn comes (``NotASequence``).
+    Its world is a walk's own (``run``), the reconciliation included: a sequence replayed is
+    the walk it was."""
     names = tuple(names.split()) if isinstance(names, str) else tuple(names)
     return run(SOAKED[scenario], lambda step, _applying: names[step], len(names), pinned=pinned, ceilings=ceilings,
-               judged=judged)
+               judged=judged, lines=lines)
 
 
 # ---------------------------------------------------------------------------
@@ -1050,6 +1252,16 @@ def minimized(scenario: str, names: Sequence[str], kind: str, *, pinned: Sequenc
     return names, spent
 
 
+def _wrapped(text: str, indent: str = '    ', then: Optional[str] = None) -> str:
+    return textwrap.fill(text, width=110, initial_indent=indent, subsequent_indent=indent if then is None else then,
+                         break_long_words=False, break_on_hyphens=False)
+
+
+def function_name(title: str) -> str:
+    """The name of the test function a walk is printed as."""
+    return 'test_soak_' + re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_')
+
+
 def pinned_test(found: Walked, title: str, why: str, register: str = 'PINNED') -> str:
     """A sequence in which something stands, as a PINNED TEST: a test function, whole, that
     replays it in its scenario and asserts that nothing stands. ``title`` names the test,
@@ -1057,17 +1269,13 @@ def pinned_test(found: Walked, title: str, why: str, register: str = 'PINNED') -
     it is judged with. Pasted into this file it runs as it is, and fails for as long as the
     sequence shows what it shows; whoever triages it then fixes the code, or pins the finding
     (a strict xfail that names it, and its shape in the register)."""
-    def wrapped(text: str, indent: str = '    ') -> str:
-        return textwrap.fill(text, width=110, initial_indent=indent, subsequent_indent=indent,
-                             break_long_words=False, break_on_hyphens=False)
-    name = 'test_soak_' + re.sub(r'[^a-z0-9]+', '_', title.lower()).strip('_')
     symbols = '\n'.join(f'        {symbol}' for symbol in found.names)
-    stands = '\n'.join(wrapped(f'{found.where(place)}: {pin}', '        ').replace('\n        ', '\n            ')
+    stands = '\n'.join(_wrapped(f'{found.where(place)}: {pin}', '        ', '            ')
                        for place, _kind, pin, _shaped in found.stands)
-    rests = wrapped('Its world rested on broker behaviour nobody has measured: '
-                    + (', '.join(found.rests_on) or 'nothing') + '.')
-    return (f'def {name}():\n'
-            f'{wrapped(chr(34) * 3 + why)}\n'
+    rests = _wrapped('Its world rested on broker behaviour nobody has measured: '
+                     + (', '.join(found.rests_on) or 'nothing') + '.')
+    return (f'def {function_name(title)}():\n'
+            f'{_wrapped(chr(34) * 3 + why)}\n'
             f'    What stands in it:\n{stands or "        nothing"}\n'
             f'{rests}"""\n'
             f"    played = replay('{found.scenario}', '''\n{symbols}\n    ''', pinned={register})\n"
@@ -1105,13 +1313,34 @@ def what_stands(found: Walked) -> str:
     return '\n'.join(f'  {found.where(place)}: {pin}   [{said(shaped)}]' for place, _kind, pin, shaped in found.stands)
 
 
-def a_fault_as_a_sequence(error: Exception, register: str = 'PINNED') -> str:
-    """A walk the harness could not take, as the sequence that raises it."""
-    scenario, names = getattr(error, 'scenario', ''), getattr(error, 'names', ())
+FAULT_LINES = 12                    # the most lines of what a fault said that are printed with it
+
+
+def a_fault_as_a_pinned_test(error: BaseException, title: str, register: str = 'PINNED') -> str:
+    """A walk the harness could not take, as a PINNED TEST: a test function, whole, that replays
+    THE SEQUENCE THAT RAISES THE FAULT and then asserts that nothing stands. The sequence is
+    the symbols that had been performed and, last, the one that was being performed when the
+    harness gave up (``faulting``): without that one the symbols replay clean, and name
+    nothing. Pasted into this file it raises what the walk raised, for as long as the fault
+    is there. What the fault said goes in as comments, where its words can break nothing."""
+    scenario, names = faulting(error)
+    performing = getattr(error, 'performing', '')
+    where = (f'at its last symbol ({performing})' if performing else
+             'after its last symbol (in the second that ends it, or as its world is closed)' if names else
+             'before its first symbol (as its world is made, or in what is given)')
+    why = (f'{title}: a walk the harness could not take. Replayed, this sequence raises {type(error).__name__} '
+           f'{where}: a fault of the harness, or a verdict two findings answer for, and never a verdict that '
+           f'stands. What it said is in the comment.')
+    spoken = [line.strip() for line in str(error).splitlines() if line.strip()]
+    if len(spoken) > FAULT_LINES:
+        spoken[FAULT_LINES:] = [f'... and {len(spoken) - FAULT_LINES} more lines']
+    said = ''.join(_wrapped(line, '    # ', '    #   ') + '\n' for line in spoken)
     symbols = '\n'.join(f'        {symbol}' for symbol in names)
-    return (f"    replay('{scenario}', '''\n{symbols}\n    ''', pinned={register})\n"
-            f'    # ... and the symbol after these raises {type(error).__name__} (a fault of the harness, or a\n'
-            f'    # verdict two findings answer for: never a verdict that stands)')
+    return (f'def {function_name(title)}():\n'
+            f'{_wrapped(chr(34) * 3 + why)}"""\n'
+            f'{said}'
+            f"    played = replay('{scenario}', '''\n{symbols}\n    ''', pinned={register})\n"
+            f'    assert played.stands == (), played.told\n')
 
 
 # ---------------------------------------------------------------------------
@@ -1128,12 +1357,32 @@ class Recorded(NamedTuple):
     counts: tuple                   # ``COUNTED``, in that order: the numbers alone
     answered: tuple                 # ((finding, verdicts it answered for), ...)
     ended: str
+    trail: str                      # ``Walked.trail``, its marks one after the other (``MARK`` digits each)
 
 
 def recorded_of(found: Walked, lap: int) -> Recorded:
     return Recorded(found.scenario, lap, hashlib.sha256(' '.join(found.names).encode()).hexdigest()[:16],
                     found.digest, found.judged, tuple(count for _what, count in found.counts), found.answered,
-                    found.ended)
+                    found.ended, ''.join(found.trail))
+
+
+def marks_of(trail: str) -> tuple:
+    """The marks of a trail as it is on record."""
+    return tuple(trail[at:at + MARK] for at in range(0, len(trail), MARK))
+
+
+def parted(found: Walked, held: Recorded) -> str:
+    """WHERE a walk's world first differs from the one on record, for a person: the first mark
+    of its trail that is not the record's (in what is given, at which symbol, at the end).
+    '' where the two trails are the same."""
+    recorded = marks_of(held.trail)
+    at = next((index for index, (now, then) in enumerate(zip(found.trail, recorded)) if now != then), None)
+    if at is not None:
+        return found.where(at - 1)
+    if len(found.trail) != len(recorded):
+        return (f'after symbol {min(len(found.trail), len(recorded)) - 1}: the two are the same that far, and one '
+                f'trail has {abs(len(found.trail) - len(recorded))} more marks than the other')
+    return ''
 
 
 def digest_of(lines: Sequence[Recorded]) -> str:
@@ -1151,12 +1400,17 @@ def totals(lines: Sequence[Recorded]) -> tuple:
 
 
 # What a seed's walks have to have exercised, all of them together. Half of the least that
-# eight seeds came to (1 to 8, measured 2026-12-12: 299 fills, 149 drops, 100 reconnections, 92
-# restarts, 26 late answers, 6 conversions, 85 broker events during an outage), in round
-# numbers: a floor is there to notice a walk that stopped doing something, and not to fail a
-# seed for its luck.
-FLOORS = {'fills': 150, 'drops': 75, 'reconnects': 50, 'restarts': 45, 'late answers': 12, 'to-markets': 3,
-          'outage events': 40}
+# eight seeds came to (1 to 8, measured 2026-12-12 with the reconciliation running: 298 fills,
+# 149 drops, 100 reconnections, 92 restarts, 26 late answers, 6 conversions asked, 85 broker
+# events during an outage, 107 runs of the reconciliation, 920 caller actions with the link
+# up), taken down to a round number: a floor is there to notice a walk that stopped doing
+# something, and not to fail a seed for its luck.
+#     No floor is under 'replacements' (conversions that PLACED what they were asked for): the
+# eight seeds had 2 to 11 of them, and half of two is a floor that a seed would miss by luck
+# a few times a year. The fixed seed's record holds its own, walk by walk. Nor under 'outage
+# calls' and 'orders', which nothing here is for.
+FLOORS = {'fills': 145, 'drops': 70, 'reconnects': 50, 'restarts': 45, 'late answers': 12, 'to-markets': 3,
+          'outage events': 40, 'reconciliations': 50, 'connected calls': 450}
 
 
 def below(counts: Mapping) -> list:
@@ -1185,10 +1439,13 @@ def walked(seed: int, index: int) -> Walked:
 
 
 def not_its_record(index: int, found: Walked, held: Recorded) -> str:
-    """What a walk of the fixed seed that is not its record is told: which fields differ."""
+    """What a walk of the fixed seed that is not its record is told: which fields differ, and
+    WHERE its world parted from the one on record (``parted``: the first mark of its trail that
+    is not the record's). A walk that differs in its digest alone is told that much too: at
+    which symbol, and how to see the lines."""
     now, lines = recorded_of(found, held.lap), []
     for field in Recorded._fields:
-        if getattr(now, field) == getattr(held, field):
+        if getattr(now, field) == getattr(held, field) or field == 'trail':
             continue
         if field == 'counts':
             lines += [f'  {what}: walked {new}, recorded {old}'
@@ -1198,10 +1455,23 @@ def not_its_record(index: int, found: Walked, held: Recorded) -> str:
                          'or where one of its symbols applies):\n    ' + SEPARATOR.join(found.names))
         else:
             lines.append(f'  {field}: walked {getattr(now, field)!r}, recorded {getattr(held, field)!r}')
+    where = parted(found, held)
+    if where:
+        lines.append(f'  ITS WORLD FIRST DIFFERS FROM THE ONE ON RECORD {where}: everything the judge and the broker '
+                     f'saw before that is the record\'s, to the line')
+    elif now.digest != held.digest:
+        lines.append('  its trail is the record\'s, mark for mark, and its digest is not: two marks of twenty-four '
+                     'bits have collided, and only the lines themselves tell the two worlds apart')
     return (f'walk {index} of the fixed seed ({held.scenario}, lap {held.lap}) is not its record:\n'
             + '\n'.join(lines)
-            + '\n  (`python tests/test_execution_model_soak.py walks` prints every walk of the seed: a diff of '
-              'that between this tree and the one the record was taken on names the first symbol that differs)')
+            + f'\n  (`python tests/test_execution_model_soak.py transcript {FIXED} {index}` prints the walk symbol by '
+              f'symbol, under each symbol\'s mark every line the judge wrote and every message the broker\'s socket '
+              f'carried: run on this tree and on the tree the record was taken on, a diff of the two names the '
+              f'lines that differ)')
+
+
+SHORTENED = 6                       # the walks ONE process makes short: of a named seed, and of the fixed one
+_made_short: list = []              # the walks of the fixed seed THIS process has made short, by number
 
 
 @dataclasses.dataclass
@@ -1212,12 +1482,27 @@ class Soaked:
     standing: list                  # (index, Walked): a walk in which something stands
     faults: list                    # (index, the exception): a walk the harness could not take
 
-    def told(self, shorten: int = 6, *, pinned: Sequence = PINNED, register: str = 'PINNED') -> str:
-        """Every walk in which something stands, as the body of a pinned test (the first
-        ``shorten`` of them made short first), and every fault as the sequence that raises it.
-        ``pinned``: the register the walks were judged with, and ``register`` its name in this file."""
-        out = [f'seed {self.seed}: something stands in {len(self.standing)} of {WALKS} walks, and '
-               f'{len(self.faults)} could not be taken']
+    def below(self) -> list:
+        """The floors the walks that could be taken did not reach, all together (``below``)."""
+        return below(totals(self.lines)[0])
+
+    def green(self) -> bool:
+        """Nothing stands in any walk, every walk could be taken, and every floor was reached."""
+        return not (self.standing or self.faults or self.below())
+
+    def told(self, shorten: int = SHORTENED, *, pinned: Sequence = PINNED, register: str = 'PINNED') -> str:
+        """What a seed that is not green fails with. FIRST the floors it did not reach, whatever
+        else stands: a seed that never reconnected is told so, and not only the two walks in
+        which something unrelated stands. Then every walk in which something stands, as the
+        body of a pinned test (the first ``shorten`` of them made short first), and every
+        fault of the harness as the pinned test of the sequence that raises it. ``pinned``:
+        the register the walks were judged with, and ``register`` its name in this file."""
+        short = self.below()
+        out = [f'seed {self.seed}: {len(short)} of its floors were not reached, something stands in '
+               f'{len(self.standing)} of {WALKS} walks, and {len(self.faults)} could not be taken']
+        if short:
+            out += [f'\n--- seed {self.seed} is BELOW ITS FLOORS (what its {len(self.lines)} walks that could be '
+                    f'taken exercised, all together):'] + [f'  {line}' for line in short]
         for position, (index, found) in enumerate(self.standing):
             scenario, lap = plan(self.seed)[index]
             title = f'seed {self.seed} walk {index} {scenario} lap {lap}'
@@ -1228,16 +1513,20 @@ class Soaked:
                 out.append(pinned_test(found, title, f'{title}: as it was walked ({len(found.names)} symbols; only '
                                                      f'the first {shorten} walks of a seed are made short).', register))
         for index, error in self.faults:
-            out += [f'\n--- seed {self.seed} walk {index}: {error}', a_fault_as_a_sequence(error, register)]
+            scenario, lap = plan(self.seed)[index]
+            title = f'seed {self.seed} walk {index} {scenario} lap {lap}'
+            out += [f'\n--- {title}: the harness could not take it', f'  {error}', '',
+                    a_fault_as_a_pinned_test(error, title, register)]
         return '\n'.join(out)
 
 
-def soaked(seed: int) -> Soaked:
-    """Every walk of a named seed. A walk the harness cannot take does not end the seed."""
+def gathered(seed: int, take: Callable[[int], Walked]) -> Soaked:
+    """What the walks of a seed come to, each taken by ``take(index)``. A walk the harness
+    cannot take does not end the seed: it is a fault on its record."""
     found = Soaked(seed, [], [], [])
     for index in range(WALKS):
         try:
-            each = walked(seed, index)
+            each = take(index)
         except (SoakError, findings.Ambiguous) as error:
             found.faults.append((index, error))
             continue
@@ -1247,8 +1536,14 @@ def soaked(seed: int) -> Soaked:
     return found
 
 
+def soaked(seed: int) -> Soaked:
+    """Every walk of a named seed, as it is walked."""
+    return gathered(seed, lambda index: walked(seed, index))
+
+
 # ---------------------------------------------------------------------------
-# THE DEFAULT SUITE (nothing below this line draws anything until THE TIER)
+# THE DEFAULT SUITE (no test below this line takes a walk until THE TIER: every sequence a
+# test replays is given in its text, and a test holds that of all of them)
 #
 # The mechanism
 # ---------------------------------------------------------------------------
@@ -1281,7 +1576,7 @@ def test_the_walks_are_deselected_by_their_marker_unless_the_tier_is_the_soaks()
     in any of the three: the walks are not there, or they run."""
     walking = tests_that_walk()
     fixed = [name for name in walking if 'named_seed' not in name]      # (the test of the seeds that are kept or
-    assert len(fixed) == 4 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
+    assert len(fixed) == 6 and len(walking) - len(fixed) == bool(MINE)  # named is there only where there is one)
     assert 'test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it' in fixed
     runs = {tier: collected(tier) for tier in (None, '1', '3')}
     told = {}
@@ -1309,12 +1604,132 @@ def test_the_walks_are_deselected_by_their_marker_unless_the_tier_is_the_soaks()
 def test_the_marker_is_registered_and_the_module_is_its_own_plugin(request):
     """The two halves of the mechanism, each where pytest keeps it: the marker is one the
     session knows (so that an unknown marker stays a warning that means something), and this
-    module is registered with the session's plugin manager, which is why its hooks are called."""
+    module is registered with the session's plugin manager, which is why its hooks are called.
+
+    FOR WHOEVER UPGRADES PYTEST. The marker is registered through ``pytest.mark._config``, the
+    session's configuration as the marker generator holds it while tests are collected: a
+    private attribute (pytest 9 has it; it is the one object a test MODULE can reach before
+    its first decorator is evaluated). If a pytest renames it, ``_SESSION`` is None when this
+    module is imported, the marker is not registered, and this test says so here, by name,
+    before anything else goes wrong: register it some other way (a ``markers`` line of the
+    project's pytest configuration is one) and delete the two lines that read the attribute."""
     config = request.config
+    assert _SESSION is config, ('pytest.mark._config is no longer the session\'s configuration: the marker '
+                                f'`{MARKER}` was registered with nothing (see this test\'s docstring)')
     assert any(line.startswith(f'{MARKER}:') for line in config.getini('markers'))
     assert config.pluginmanager.get_plugin(__name__) is sys.modules[__name__]
     assert pytest_plugins == (__name__,)
     assert all(mark.name == MARKER for mark in [walks.mark])
+
+
+# ---------------------------------------------------------------------------
+# No test of the default suite takes a walk
+#
+# "Nothing sampled gates." A walk is DRAWN: which symbols it has depends on the seed, on the
+# alphabets of the catalogue and on where every symbol applies, and a drawn sequence that a
+# test of the default suite put through a world would gate the suite on all three. So a test
+# that takes a walk carries the marker, and that is held by the text of this file and not by
+# a count of the tests that do: a test ADDED without the marker would otherwise run in the
+# default suite unnoticed.
+# ---------------------------------------------------------------------------
+
+STARTS_A_WALK = ('walk', 'walking_elsewhere')   # in this process, and in another interpreter
+BUILDS_A_WORLD = 'run'                           # the one function of this file that makes a Scene
+
+
+def _at_the_top(body: Sequence[ast.stmt]):
+    """The functions and classes at the top of a module, the ones under an ``if`` there included."""
+    for node in body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            yield node
+        elif isinstance(node, ast.If):
+            yield from _at_the_top(node.body + node.orelse)
+
+
+def reaching(refers: Mapping, *targets: str) -> set:
+    """The names through which one of ``targets`` can be reached: the targets, whatever refers
+    to one of them, whatever refers to that, and so on. ``refers``: name -> the names it uses."""
+    found = set(targets)
+    while True:
+        new = {name for name, uses in refers.items() if uses & found} - found
+        if not new:
+            return found
+        found |= new
+
+
+def unmarked_walkers(source: str) -> list:
+    """The tests in the text of a module that take a walk and do not carry the marker: a test
+    function, at the top of the module, that is not decorated ``@walks`` and that
+
+        can reach a function that STARTS A WALK (by any chain of the module's own functions
+        and classes), or
+        uses ``drawn`` and can reach the function that BUILDS A WORLD: what the chooser of a
+        walk draws may be looked at (its arithmetic is a test of the default suite), and may
+        not be put through a world there."""
+    units = list(_at_the_top(ast.parse(source).body))
+    refers = {node.name: {each.id for each in ast.walk(node) if isinstance(each, ast.Name)} for node in units}
+    starts, builds = reaching(refers, *STARTS_A_WALK), reaching(refers, BUILDS_A_WORLD)
+    marked = {node.name for node in units if isinstance(node, ast.FunctionDef) and any(
+        ast.unparse(decorator) in ('walks', f'pytest.mark.{MARKER}') for decorator in node.decorator_list)}
+    return sorted(name for name in refers if name.startswith('test_') and name not in marked
+                  and (name in starts or ('drawn' in refers[name] and name in builds)))
+
+
+def test_no_test_of_the_default_suite_takes_a_walk_or_puts_what_is_drawn_through_a_world():
+    """Held by the text of this file: every test that can reach a function that starts a walk
+    carries the marker, and no test without it hands a drawn chooser to a world. With teeth:
+    the same reading of a module in which four tests do, each in its own way, and of this
+    file with the marker taken off each test that walks, one at a time.
+
+    A reading of NAMES, and so a guard and no proof: it sees a test that uses the name of a
+    function that walks, and through that function whatever uses it in turn; it does not see
+    a walk reached through ``getattr``. And it is strict: a test that only has a local
+    variable of such a name is told to carry the marker, or to call its variable something
+    else."""
+    text = Path(__file__).read_text()
+    assert unmarked_walkers(text) == []
+    units = {node.name: node for node in _at_the_top(ast.parse(text).body)}
+    refers = {name: {each.id for each in ast.walk(node) if isinstance(each, ast.Name)} for name, node in units.items()}
+    starts, builds = reaching(refers, *STARTS_A_WALK), reaching(refers, BUILDS_A_WORLD)
+    assert {'walk', 'walked', 'soaked', 'walking_elsewhere', 'record_command', 'walks_command',
+            'transcript_command', 'minimize_command'} <= starts
+    assert {'run', 'replay', 'minimized', 'as_a_pinned_test', 'Soaked', 'gathered'} <= builds
+    assert 'gathered' not in starts and 'replay' not in starts and 'plan' not in starts | builds
+    # Every test that carries the marker is one this reading catches as soon as it has lost it ...
+    walking = [name for name in tests_that_walk() if name in starts]
+    assert walking == tests_that_walk() and len(walking) >= 5
+    lines = text.splitlines(keepends=True)
+    for name in walking:
+        (decorator,) = [each for each in units[name].decorator_list if ast.unparse(each) == 'walks']
+        assert lines[decorator.lineno - 1].strip() == '@walks'
+        without = ''.join(lines[:decorator.lineno - 1] + lines[decorator.lineno:])
+        assert unmarked_walkers(without) == [name]
+    # ... the drawn chooser alone is looked at by a test of the default suite, with no world:
+    arithmetic = 'test_whose_turn_it_is_goes_by_the_weights_among_the_groups_that_have_a_symbol_that_applies'
+    assert 'drawn' in refers[arithmetic] and arithmetic not in builds
+    # ... and a module in which four tests take a walk unmarked, each in its own way:
+    module = textwrap.dedent('''
+        def run(chooser): ...
+        def drawn(): ...
+        def walk(): return run(drawn())
+        def walked(): return walk()
+        def replay(names): return run(lambda step: names[step])
+        def walking_elsewhere(): ...
+        @walks
+        def test_marked(): walked()
+        @pytest.mark.soak
+        def test_marked_in_full(): walked()
+        def test_replays_what_is_given(): replay('a b')
+        def test_looks_at_what_is_drawn(): drawn()
+        def test_walks(): walked()
+        def test_puts_what_is_drawn_through_a_world(): replay([drawn()])
+        def test_walks_in_another_process(): walking_elsewhere()
+        if SEEDS:
+            def test_walks_where_a_seed_is_named(): walk()
+    ''')
+    assert unmarked_walkers(module) == [
+        'test_puts_what_is_drawn_through_a_world', 'test_walks', 'test_walks_in_another_process',
+        'test_walks_where_a_seed_is_named']
 
 
 def test_seeds_are_named_as_whole_numbers_and_only_where_the_soak_is_on():
@@ -1477,24 +1892,105 @@ def test_what_the_soak_adds_to_every_alphabet_is_the_link_the_process_time_and_t
 
 def test_a_sequence_replayed_is_the_walk_it_was_and_a_symbol_that_does_not_apply_is_no_sequence():
     """A walk is its scenario and its symbols: replayed by name it is the same walk, to the
-    digest, the judgments and every count (so the body of a pinned test, which is a scenario
-    and symbols, is the walk that was printed). A walk taken twice is the same walk. And a
-    sequence in which a symbol does not apply when its turn comes is refused by name."""
+    digest, the trail, the judgments and every count (so the body of a pinned test, which is a
+    scenario and symbols, is the walk that was printed). A walk taken twice is the same walk.
+    And a sequence in which a symbol does not apply when its turn comes is refused by name,
+    with that symbol as the one it was at.
+
+    On a sequence that is GIVEN, symbol for symbol: nothing here is drawn. (What is drawn
+    depends on the seed and on the catalogue's alphabets, and may gate nothing in the default
+    suite. That a DRAWN walk replayed by its symbols is the walk it was is a test of the tier.)"""
     name = 'out-of-a-long/nominal/long-100/prompt'
-    first = run(SOAKED[name], drawn(FIXED, name, 0), 8, pinned=PINNED)
-    again = run(SOAKED[name], drawn(FIXED, name, 0), 8, pinned=PINNED)
-    assert first == again and len(first.names) == 8 and first.stands == () and first.ended == ''
-    assert replay(name, first.names, pinned=PINNED) == first
-    assert replay(name, ' '.join(first.names), pinned=PINNED) == first == replay(
-        name, '\n    '.join(first.names) + '\n', pinned=PINNED)
-    assert run(SOAKED[name], drawn(FIXED, name, 1), 8, pinned=PINNED).names != first.names
+    given = 'approve.sell-100-mkt retry simple.sell-40-mkt long-wait drop settle restart cancel.oldest'.split()
+    first = run(SOAKED[name], lambda step, _applying: given[step], len(given), pinned=PINNED)
+    again = run(SOAKED[name], lambda step, applying: [each for each in applying if each == given[step]][0],
+                len(given), pinned=PINNED)
+    assert first == again and first.names == tuple(given) and first.stands == () and first.ended == ''
+    assert replay(name, given, pinned=PINNED) == first
+    assert replay(name, ' '.join(given), pinned=PINNED) == first == replay(
+        name, '\n    '.join(given) + '\n', pinned=PINNED)
     assert first.judged > 8 and len(first.digest) == 64 and [what for what, _count in first.counts] == list(COUNTED)
-    with pytest.raises(NotASequence, match=f'{name}: at the start: fill does not apply after the start') as refused:
+    assert len(first.trail) == len(given) + 2 == len(set(first.trail))             # what is given, each symbol, the end
+    assert all(len(mark) == MARK and int(mark, 16) >= 0 for mark in first.trail)
+    with pytest.raises(NotASequence,
+                       match=re.escape(f'{name}: fill (at the start): it does not apply there')) as refused:
         replay(name, 'fill')
-    assert (refused.value.scenario, refused.value.names) == (name, ())
-    with pytest.raises(NotASequence, match='simple.sell-40-mkt > fill: fill does not apply after') as refused:
+    assert (refused.value.scenario, refused.value.names, refused.value.performing) == (name, (), 'fill')
+    with pytest.raises(NotASequence,
+                       match=re.escape('fill (after simple.sell-40-mkt > fill): it does not apply there')) as refused:
         replay(name, 'simple.sell-40-mkt fill fill')
-    assert refused.value.names == ('simple.sell-40-mkt', 'fill') and World.current is None
+    assert (refused.value.names, refused.value.performing) == (('simple.sell-40-mkt', 'fill'), 'fill')
+    assert faulting(refused.value) == (name, ('simple.sell-40-mkt', 'fill', 'fill')) and World.current is None
+
+
+def test_the_start_up_reconciliation_runs_in_every_world_of_this_file_once_a_process(monkeypatch):
+    """THE START-UP RECONCILIATION (the design's fake 10: left out of tiers 1 and 2, run in the
+    boot test and in tier 3). ``run`` builds every world with it on, a replay's in the default
+    suite as a walk's in the tier; and what production does with it is pinned here on
+    sequences whose every number is known. It runs ONCE A PROCESS, eight seconds after that
+    process's first connect: not in a world that lasts seven; in the eighth second; again
+    after a restart, eight seconds into the new process; never for a process that was ended
+    before its eighth second; and not again when the link drops and production's loop
+    reconnects. What a walk keeps of it is the count. And what it changes for the order path
+    is shown where it shows: against a broker that holds its acknowledgements back, its
+    listing of the open orders acknowledges them.
+
+    Counted by one tap, which goes in through the world's ``Runtime`` after the three the
+    judge's observer puts there, records and alters nothing, and is gone with the world."""
+    name = 'out-of-a-long/nominal/long-100/prompt'
+    real, tapped, built = Runtime.tap, [], []
+
+    def tapping(self, owner, method, **how):
+        tapped.append((self._owner_name(owner), method, sorted(how)))
+        return real(self, owner, method, **how)
+
+    class Seen(Scene):
+        def __init__(self, *args, **boot):
+            built.append(boot.get('reconcile'))
+            super().__init__(*args, **boot)
+    monkeypatch.setattr(Runtime, 'tap', tapping)
+    monkeypatch.setattr(sys.modules[__name__], 'Scene', Seen)
+    before = Trader.__dict__['reconcile_with_broker']
+
+    def reconciliations(names: str) -> int:
+        found = replay(name, names, pinned=PINNED)
+        assert found.stands == ()
+        return found.count('reconciliations')
+    # (A sequence is its symbols and the second that ends it: six seconds and one are seven.)
+    assert reconciliations('settle settle settle settle settle settle') == 0
+    assert reconciliations('settle settle settle settle settle settle settle') == 1
+    assert reconciliations('long-wait') == 1 and reconciliations('long-wait long-wait') == 1
+    assert reconciliations('restart long-wait') == 1                    # the first process ended before its eighth
+    assert reconciliations('long-wait restart long-wait') == 2          # ... and here both lived to theirs
+    assert reconciliations('long-wait drop long-wait') == 1             # a reconnection is no new process
+    # NOT ON THE ORDER PATH, and not without effect on what the order path knows. Where the broker HOLDS its
+    # acknowledgements back, the reconciliation's listing of the open orders IS one: the gateway lists the
+    # order as Submitted, and from the eighth second of a process on, the order is no longer one the broker
+    # has not acknowledged (there is nothing left for the broker to acknowledge late).
+    held = 'slow-broker/nominal/long-100/ack-held'
+    assert replay(held, 'simple.sell-40-mkt settle ack', pinned=PINNED).count('late answers') == 1
+    with pytest.raises(NotASequence, match=re.escape('ack (after simple.sell-40-mkt > long-wait): it does not')):
+        replay(held, 'simple.sell-40-mkt long-wait ack', pinned=PINNED)
+    assert built == [True] * 9 and RECONCILES_AFTER == 8.0
+    # Every pass-through in the world of a walk is one the model declares, and one more: this file's, last.
+    declared = {(entry.owner, entry.name) for entry in REPLACED + observe.TAPS if entry.design == 'tap'}
+    each_world = len(tapped) // 9
+    assert len(tapped) == 9 * each_world and each_world > len(observe.TAPS) + 1
+    for taps in (tapped[at:at + each_world] for at in range(0, len(tapped), each_world)):
+        assert taps[-1] == ('trader.trading.trading_runtime.Trader', 'reconcile_with_broker', ['after'])
+        assert [(owner, method) for owner, method, _how in taps[-4:-1]] == [
+            (entry.owner, entry.name) for entry in observe.TAPS]
+        assert {(owner, method) for owner, method, _how in taps[:-1]} <= declared
+    assert (RECONCILIATION.owner, RECONCILIATION.name) not in declared
+    assert (RECONCILIATION.owner, RECONCILIATION.name, RECONCILIATION.design, RECONCILIATION.hides) == (
+        'trader.trading.trading_runtime.Trader', 'reconcile_with_broker', 'tap', 'Nothing.')
+    assert Trader.__dict__['reconcile_with_broker'] is before and World.current is None
+    # Production's own words for it, where they are: eight seconds, and then the reconciliation.
+    tree = ast.parse(Path(sys.modules[Trader.__module__].__file__).read_text())
+    (delayed,) = [node for node in ast.walk(tree)
+                  if isinstance(node, ast.AsyncFunctionDef) and node.name == '_delayed_reconcile']
+    assert [ast.unparse(node.value) for node in ast.walk(delayed) if isinstance(node, ast.Await)] == [
+        f'asyncio.sleep({RECONCILES_AFTER:g})', 'self.reconcile_with_broker()']
 
 
 def test_no_walk_begins_in_the_last_half_minute_of_a_day(monkeypatch):
@@ -1527,14 +2023,43 @@ def test_a_walk_counts_what_the_tier_is_for():
                    'simple.sell-40-mkt drop fill simple.sell-40-mkt long-wait restart gateway-restart settle',
                    pinned=PINNED)
     assert dict(found.counts) == {'orders': 1, 'fills': 1, 'drops': 2, 'reconnects': 2, 'restarts': 1,
-                                  'late answers': 0, 'to-markets': 0, 'outage events': 1, 'outage calls': 1}
+                                  'late answers': 0, 'to-markets': 0, 'outage events': 1, 'outage calls': 1,
+                                  'reconciliations': 1, 'replacements': 0, 'connected calls': 1}
     assert found.stands == () and dict(found.answered) == {'FN-I': 1}
     # Late answers: what a broker that is 0.3 s late with a cancel sends, and what one that holds its
-    # acknowledgements back is made to deliver. And a conversion.
+    # acknowledgements back is made to deliver. And a conversion: one that is ASKED and places its
+    # replacement, and one that is asked and places nothing (the broker holds the cancel's confirmation
+    # back, and production's five seconds run out with the limit order still working).
     late = replay('conversions/nominal/long-100/cancel-late', 'simple.sell-100-lmt to-market settle', pinned=PINNED)
-    assert (late.count('late answers'), late.count('to-markets'), late.count('orders')) == (1, 1, 2)
+    assert (late.count('late answers'), late.count('to-markets'), late.count('replacements'),
+            late.count('orders')) == (1, 1, 1, 2)
+    unconfirmed = replay('conversions/nominal/long-100/cancel-held', 'simple.sell-100-lmt to-market settle',
+                         pinned=PINNED)
+    assert (unconfirmed.count('to-markets'), unconfirmed.count('replacements'),
+            unconfirmed.count('orders')) == (1, 0, 1)
     held = replay('slow-broker/nominal/long-100/ack-held', 'simple.sell-40-mkt ack', pinned=PINNED)
-    assert held.count('late answers') == 1 and held.stands == late.stands == ()
+    assert held.count('late answers') == 1 and held.stands == late.stands == unconfirmed.stands == ()
+    assert (late.count('connected calls'), late.count('outage calls')) == (2, 0)
+
+
+def test_thirty_seconds_after_a_restart_with_slow_zmq_servers_the_replay_retry_has_repaired_the_tracker():
+    """TIME, on a sequence that is given: a process restarted with slow ZMQ servers on a database
+    with executions comes up with its lifecycle tracker asking for a replay (FN-T), and an
+    open asked then is refused; production's replay retry runs thirty seconds on, and the
+    same open, asked after a minute, is placed. The walks of a seed reach this only by luck (a
+    restart there, then a wait, then an open, and no restart between): with the retry never
+    scheduled the fixed seed differed from its record in one walk's digest and in nothing a
+    rule could name. Here the rule names it: the second open would stand as I12, outside the
+    window FN-T answers for."""
+    steps: list = []
+    found = replay('boot-interleavings/nominal/long-100/prompt/zmq-2s',
+                   'restart simple.buy-40-mkt.y long-wait simple.buy-40-mkt.y', pinned=PINNED, judged=steps)
+    assert found.stands == () and dict(found.answered) == {'FN-T': 1}
+    refused, placed = [step for step in steps if step.kind == 'call' and step.action.conid == Y.conid]
+    assert refused.said() == [('I12', 'unplaced')] and not refused.received and not refused.report.ok
+    assert placed.said() == [] and placed.report.ok and [wire.side for wire in placed.received
+                                                         if not wire.what_if] == ['BUY']
+    assert placed.at - refused.at > 60.0 > 30.0                         # the retry came in between
 
 
 class _Stood(NamedTuple):
@@ -1636,67 +2161,193 @@ def test_a_verdict_over_what_is_on_record_stands_in_its_walk_and_is_not_made_sho
     assert World.current is None
 
 
-def test_a_fault_of_the_harness_is_printed_as_the_sequence_that_raises_it():
+def printed_symbols(text: str) -> list:
+    """The symbols of the sequence a printed test replays: the second argument of its one call
+    of ``replay``, read off the function as Python reads it."""
+    (function,) = ast.parse(text).body
+    (call,) = [node for node in ast.walk(function) if isinstance(node, ast.Call) and ast.unparse(node.func) == 'replay']
+    return call.args[1].value.split()
+
+
+def test_a_fault_of_the_harness_is_printed_as_the_sequence_that_raises_it_and_replayed_it_raises_it():
     """A walk the harness cannot take (here: a verdict two findings answer for) is no verdict,
-    and is not lost either: it is raised with its scenario and the symbols that had been
-    performed, and printed as the sequence that raises it."""
+    and is not lost either. It is raised with its scenario, the symbols that had been
+    performed and the symbol it was AT, and printed as a test function whose sequence ENDS
+    WITH THAT SYMBOL. So what is printed raises the fault when it is run: the same exception,
+    at the same symbol. The symbols before it alone replay clean, and name nothing: printed
+    without the last, the fault would be reported as a sequence in which nothing happens.
+    And once the fault is gone (here: the register has one finding fewer) the same function
+    runs to its end, and asserts what every pinned test asserts."""
     greedy = Finding('FN-X', 'anything final', ('nowhere.py:1',), (
         Shape('I3', 'final', lambda verdict, step, record: True, 'any refusal for good'),))
+    register = PINNED + (greedy,)
     name = 'out-of-a-long/nominal/long-100/prompt'
     with pytest.raises(findings.Ambiguous, match=r"has the shape of \['FN-I', 'FN-X'\]") as raised:
-        replay(name, 'simple.sell-40-mkt drop fill simple.sell-40-mkt settle', pinned=PINNED + (greedy,))
-    assert (raised.value.scenario, raised.value.names) == (name, ('simple.sell-40-mkt', 'drop', 'fill'))
-    assert a_fault_as_a_sequence(raised.value).splitlines()[:5] == [
-        f"    replay('{name}', '''", '        simple.sell-40-mkt', '        drop', '        fill',
-        "    ''', pinned=PINNED)"]
-    assert 'raises Ambiguous' in a_fault_as_a_sequence(raised.value) and World.current is None
+        replay(name, 'simple.sell-40-mkt drop fill simple.sell-40-mkt settle', pinned=register)
+    fault = raised.value
+    assert (fault.scenario, fault.names, fault.performing) == (
+        name, ('simple.sell-40-mkt', 'drop', 'fill'), 'simple.sell-40-mkt')
+    assert faulting(fault) == (name, ('simple.sell-40-mkt', 'drop', 'fill', 'simple.sell-40-mkt'))
+    assert str(fault).startswith(f'{name}: simple.sell-40-mkt (after simple.sell-40-mkt > drop > fill): I3/final in ')
+    printed = a_fault_as_a_pinned_test(fault, f'seed 7 walk 5 {name} lap 0', register='REGISTER')
+    (function,) = ast.parse(printed).body
+    assert function.name == 'test_soak_seed_7_walk_5_out_of_a_long_nominal_long_100_prompt_lap_0'
+    assert 'this sequence raises Ambiguous at its last symbol (simple.sell-40-mkt)' in ' '.join(
+        ast.get_docstring(function).split())
+    assert printed_symbols(printed) == ['simple.sell-40-mkt', 'drop', 'fill', 'simple.sell-40-mkt']    # the FOURTH
+    assert "    ''', pinned=REGISTER)\n    assert played.stands == (), played.told\n" in printed
+    comments = [line for line in printed.splitlines() if line.startswith('    #')]
+    assert comments[0].startswith(f'    # {name}: simple.sell-40-mkt (after simple.sell-40-mkt > drop > fill):')
+    assert "has the shape of ['FN-I', 'FN-X']" in ' '.join(comments)
+    assert all(len(line) <= 120 for line in printed.splitlines())
+    space = {'replay': replay, 'REGISTER': register}
+    exec(compile(printed, '<a pinned test>', 'exec'), space)                            # noqa: S102 - its own text
+    with pytest.raises(findings.Ambiguous, match=r"has the shape of \['FN-I', 'FN-X'\]") as again:
+        space[function.name]()
+    assert (again.value.names, again.value.performing) == (fault.names, fault.performing)
+    assert replay(name, fault.names, pinned=register).stands == ()      # the symbols BEFORE the fault: clean
+    space['REGISTER'] = PINNED                                          # the fault is gone with the greedy finding:
+    space[function.name]()                                              # the printed function runs, and passes
+    assert World.current is None
 
 
-def test_a_seed_that_fails_is_told_every_walk_in_which_something_stands_as_the_body_of_a_pinned_test(monkeypatch):
-    """A SEED THAT FAILS, without walking one: ``soaked`` over walks that are GIVEN (two in which
-    a verdict stands, one the harness could not take, the rest clean), and what the seed's
-    test then fails with. Every walk in which something stands is there as a test function,
-    whole: the first made short, the other as it was walked, which it says; each, run, fails
-    with the verdict. The walk that could not be taken is there as the sequence that raises
-    it, and did not end the seed. (The walks given are judged with the exploration's register,
-    which has no shape for a link that is down after the broker has traded: with the soak's
-    nothing stands in them, and there would be nothing to print.)"""
+def test_a_fault_between_two_symbols_is_printed_with_the_symbols_that_were_performed_and_says_where(monkeypatch):
+    """A fault is not always AT a symbol. One that is raised in the second that ends a walk (or
+    as its world is closed) is printed with every symbol that was performed and no other, and
+    says it comes after the last; one that is raised before the first (the world could not be
+    made, what is given did not apply) is printed with none. Each, replayed, raises it again.
+    And whatever a fault SAID is printed as comments: quotes, backslashes and lines of its
+    own break nothing of the function it is printed in."""
+    name = 'out-of-a-long/nominal/long-100/prompt'
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[__name__], 'EPILOGUE', -1.0)          # the second that ends a walk cannot pass
+        with pytest.raises(SoakError, match='time does not run backwards') as raised:
+            replay(name, 'simple.sell-40-mkt settle', pinned=PINNED)
+        ended = raised.value
+        assert (ended.names, ended.performing) == (('simple.sell-40-mkt', 'settle'), '')
+        assert str(ended) == f'{name}: after simple.sell-40-mkt > settle: ValueError: time does not run backwards'
+        printed = a_fault_as_a_pinned_test(ended, 'seed 7 walk 6')
+        assert printed_symbols(printed) == ['simple.sell-40-mkt', 'settle']
+        assert 'raises SoakError after its last symbol (in the second that ends it, or as its world is closed)' in \
+            ' '.join(ast.get_docstring(ast.parse(printed).body[0]).split())
+        space = {'replay': replay, 'PINNED': PINNED}
+        exec(compile(printed, '<a pinned test>', 'exec'), space)                        # noqa: S102 - its own text
+        with pytest.raises(SoakError, match='time does not run backwards'):
+            space['test_soak_seed_7_walk_6']()
+    space['test_soak_seed_7_walk_6']()                                  # with a second to end it in, it passes
+    with monkeypatch.context() as patch:
+        def no_world(margin):
+            raise RuntimeError('the clock does not move past midnight')
+        patch.setattr(sys.modules[__name__], 'wait_out_midnight', no_world)
+        with pytest.raises(SoakError, match='the clock does not move') as raised:
+            replay(name, 'simple.sell-40-mkt settle', pinned=PINNED)
+        unmade = raised.value
+        assert (unmade.names, unmade.performing, faulting(unmade)) == ((), '', (name, ()))
+        assert str(unmade) == f'{name}: at the start: RuntimeError: the clock does not move past midnight'
+        printed = a_fault_as_a_pinned_test(unmade, 'seed 7 walk 8')
+        assert printed_symbols(printed) == [] and 'raises SoakError before its first symbol (as its world is made, ' \
+            'or in what is given)' in ' '.join(ast.get_docstring(ast.parse(printed).body[0]).split())
+    # A world that took as long to be made as production waits before its reconciliation is a fault of that
+    # kind too: a run could have gone uncounted, before the tap that counts them was there. (No world of the
+    # catalogue takes so long: four virtual seconds at the most, where the ZMQ servers are slow to start.)
+    with monkeypatch.context() as patch:
+        patch.setattr(sys.modules[__name__], 'RECONCILES_AFTER', 0.0)
+        with pytest.raises(SoakError, match='one may have run before it could be counted') as raised:
+            replay(name, 'settle', pinned=PINNED)
+        assert (raised.value.names, raised.value.performing) == ((), '') and str(raised.value).startswith(
+            f'{name}: at the start: the world took 0 virtual seconds to be made, and a process runs its '
+            f'reconciliation 0s after it connects')
+    slow = replay('boot-interleavings/nominal/long-100/prompt/zmq-2s', 'settle', pinned=PINNED)
+    assert slow.stands == () and SOAKED[slow.scenario].zmq_start == 2.0 < RECONCILES_AFTER / 2
+    # What a fault said, whatever it said, is a comment of the function and nothing else of it.
+    said = ('a scenario: a (after b): it said """this""", \'\'\'that\'\'\', a \\ and\n'
+            '    a line of its own\n\nand # one more')
+    made = SoakError(said)
+    made.scenario, made.names, made.performing = name, ('b',), 'a'
+    printed = a_fault_as_a_pinned_test(made, 'seed 7 walk 9')
+    (function,) = ast.parse(printed).body
+    assert printed_symbols(printed) == ['b', 'a'] and len(function.body) == 3           # a docstring and two statements
+    assert [line.strip() for line in printed.splitlines() if line.startswith('    #')] == [
+        '# a scenario: a (after b): it said """this""", \'\'\'that\'\'\', a \\ and', '# a line of its own',
+        '# and # one more']
+    wordy = SoakError('\n'.join(f'line {at}' for at in range(FAULT_LINES + 8)))
+    wordy.scenario, wordy.names, wordy.performing = name, (), ''
+    comments = [line.strip() for line in a_fault_as_a_pinned_test(wordy, 'seed 7 walk 10').splitlines()
+                if line.startswith('    #')]
+    assert comments == [f'# line {at}' for at in range(FAULT_LINES)] + ['# ... and 8 more lines']
+    assert World.current is None
+
+
+def test_a_seed_that_fails_is_told_its_floors_first_and_every_walk_as_the_body_of_a_pinned_test():
+    """A SEED THAT FAILS, without walking one: what the walks of a seed come to (``gathered``)
+    over walks that are GIVEN (two in which a verdict stands, one the harness could not take,
+    the rest clean), and what the seed's test then fails with (``Soaked.told``).
+
+    THE FLOORS COME FIRST, whatever else stands: the seed is told every floor its walks did
+    not reach before it is told of any walk. (They used to be asserted only of a seed in
+    which nothing stood, and no named seed has ever been one: a seed whose socket never came
+    back failed for two unrelated walks and never said so.) Then every walk in which something
+    stands, as a test function, whole: the first made short, the other as it was walked,
+    which it says; each, run, fails with the verdict. The walk that could not be taken is a
+    test function too, of the sequence that raises its fault, and did not end the seed.
+    (The walks given are judged with the exploration's register, which has no shape for a
+    link that is down after the broker has traded: with the soak's nothing stands in them,
+    and there would be nothing to print.)"""
     name = 'out-of-a-long/nominal/long-100/prompt'
     long = 'simple.sell-40-mkt settle drop fill simple.sell-40-mkt settle'
     stood = replay(name, long, pinned=explored.PINNED)
     clean = replay(name, 'simple.sell-40-mkt settle', pinned=explored.PINNED)
     assert stood.kinds() == ('I3/final',) and clean.stands == ()
-    fault = SoakError(f'{name}: simple.sell-40-mkt: RuntimeError: a world that did not end clean')
-    fault.scenario, fault.names = name, ('simple.sell-40-mkt',)
+    fault = SoakError(f'{name}: settle (after simple.sell-40-mkt): RuntimeError: a world that did not end clean')
+    fault.scenario, fault.names, fault.performing = name, ('simple.sell-40-mkt',), 'settle'
 
-    def given(seed: int, index: int) -> Walked:
+    def given(index: int) -> Walked:
         if index == 5:
             raise fault
         return stood if index in (3, 40) else clean
-    monkeypatch.setattr(sys.modules[__name__], 'walked', given)
-    found = soaked(7)
+    found = gathered(7, given)
     assert [index for index, _walk in found.standing] == [3, 40] and found.faults == [(5, fault)]
     assert found.seed == 7 and len(found.lines) == WALKS - 1 and totals(found.lines)[0]['orders'] == WALKS - 1
+    assert not found.green() and found.below() == below(totals(found.lines)[0]) and len(found.below()) == len(FLOORS)
     told = found.told(shorten=1, pinned=explored.PINNED, register='explored.PINNED')
-    assert told.splitlines()[0] == 'seed 7: something stands in 2 of 80 walks, and 1 could not be taken'
-    titles = [f'seed 7 walk {index} {plan(7)[index][0]} lap {plan(7)[index][1]}' for index in (3, 40)]
-    assert all(f'\n--- {title}:\n  at symbol 5 (simple.sell-40-mkt): I3/final SIMX ' in told for title in titles)
+    assert told.splitlines()[0] == (f'seed 7: {len(FLOORS)} of its floors were not reached, something stands in '
+                                    f'2 of 80 walks, and 1 could not be taken')
+    assert told.splitlines()[1:4] == [
+        '', '--- seed 7 is BELOW ITS FLOORS (what its 79 walks that could be taken exercised, all together):',
+        f'  fills: 2, and the floor is {FLOORS["fills"]}']
+    assert f'  reconnects: 2, and the floor is {FLOORS["reconnects"]}' in told.splitlines()[3:3 + len(FLOORS)]
+    assert told.index('BELOW ITS FLOORS') < told.index('--- seed 7 walk 3 ')            # before any walk
+    titles = [f'seed 7 walk {index} {plan(7)[index][0]} lap {plan(7)[index][1]}' for index in (3, 5, 40)]
+    assert all(f'\n--- {title}:\n  at symbol 5 (simple.sell-40-mkt): I3/final SIMX ' in told
+               for title in (titles[0], titles[2]))
     bodies = re.findall(r'^def test_soak_.*?^    assert played\.stands == \(\), played\.told$', told, re.M | re.S)
-    short, as_walked = [ast.parse(body).body[0] for body in bodies]
-    assert [function.name for function in (short, as_walked)] == [
-        'test_soak_' + re.sub(r'[^a-z0-9]+', '_', title) for title in titles]
+    short, as_walked, faulted = [ast.parse(body).body[0] for body in bodies]
+    assert [function.name for function in (short, faulted, as_walked)] == [function_name(title) for title in titles]
     assert 'a verdict of I3/final stands. 6 symbols, made short to 4 in' in ' '.join(ast.get_docstring(short).split())
     assert 'as it was walked (6 symbols; only the first 1 walks of a seed are made short)' in ' '.join(
         ast.get_docstring(as_walked).split())
-    symbols = [[line.strip() for line in body.split("'''")[1].splitlines() if line.strip()] for body in bodies]
-    assert symbols == [['simple.sell-40-mkt', 'drop', 'fill', 'simple.sell-40-mkt'], long.split()]
+    assert [printed_symbols(body) for body in bodies] == [
+        ['simple.sell-40-mkt', 'drop', 'fill', 'simple.sell-40-mkt'], long.split(), ['simple.sell-40-mkt', 'settle']]
     space = {'replay': replay, 'explored': explored, 'PINNED': PINNED}
     for body, function in zip(bodies, (short, as_walked)):
         exec(compile(body, '<a pinned test>', 'exec'), space)                           # noqa: S102 - its own text
         with pytest.raises(AssertionError, match='I3 a reduction of 40 was owed and not placed'):
             space[function.name]()
-    assert f'\n--- seed 7 walk 5: {fault}\n' in told and 'raises SoakError' in told
-    assert f"    replay('{name}', '''\n        simple.sell-40-mkt\n    ''', pinned=explored.PINNED)\n" in told
+    # The walk that could not be taken: named, with what its fault said, and as the sequence that raises it.
+    assert f'\n--- {titles[1]}: the harness could not take it\n  {fault}\n' in told
+    assert 'this sequence raises SoakError at its last symbol (settle)' in ' '.join(ast.get_docstring(faulted).split())
+    # A seed in which NOTHING stands and no walk faulted is told its floors all the same, and is not green ...
+    quiet = gathered(8, lambda index: clean)
+    assert quiet.standing == quiet.faults == [] and not quiet.green()
+    assert quiet.told().splitlines() == [
+        f'seed 8: {len(FLOORS)} of its floors were not reached, something stands in 0 of 80 walks, and 0 could not '
+        f'be taken', '', '--- seed 8 is BELOW ITS FLOORS (what its 80 walks that could be taken exercised, all '
+                         'together):'] + [f'  {line}' for line in quiet.below()]
+    assert f'  reconnects: 0, and the floor is {FLOORS["reconnects"]}' in quiet.told().splitlines()
+    # ... one that reaches them all and has nothing standing is: the fixed seed, as it is on record.
+    recorded = Soaked(FIXED, held_lines(), [], [])
+    assert recorded.green() and recorded.below() == []
+    assert not Soaked(FIXED, held_lines()[:20], [], []).green()                         # (a quarter of it is not)
     assert World.current is None
 
 
@@ -1716,9 +2367,14 @@ def test_where_the_throttle_engages_a_paced_walk_ends_there_by_name_and_no_other
     # (The world being made, two judgments a caller action, and the arrival of the caller whose request the
     # throttle then held. No second that ends the walk: it did not end.)
     assert throttled.judged == 1 + 2 * len(throttled.names) + 1
+    # Its trail ends where it ended: a mark for what is given, one a symbol that was performed, and one for
+    # the end, which is no second here; and a place after its last symbol says so.
+    assert len(throttled.trail) == len(throttled.names) + 2
+    assert throttled.where(len(throttled.names)) == 'after its last symbol (the throttle ended it)'
     free = replay('out-of-a-long/nominal/long-100/prompt', 'simple.sell-40-mkt protect.stp simple.sell-40-mkt '
                                                            'protect.stp simple.sell-40-mkt', pinned=PINNED)
     assert free.ended == '' and len(free.names) == 5 and free.stands == ()
+    assert free.where(5) == 'in the second that ends it' and free.where(-1) == 'in what is given'
     assert World.current is None
 
 
@@ -2205,21 +2861,36 @@ def test_the_record_is_of_the_fixed_seeds_plan_and_nothing_stands_in_it():
     assert len({line.digest for line in lines}) == WALKS and len({line.drawn for line in lines}) == WALKS
     assert set(answered) <= {finding.id for finding in PINNED} and all(count > 0 for count in answered.values())
     assert all(len(line.counts) == len(COUNTED) and line.judged > STEPS for line in lines)
+    # A trail a walk: a mark for what is given, one a symbol, and one for the end.
+    assert all(len(marks_of(line.trail)) == STEPS + 2 for line in lines)
+    assert all(len(line.trail) == MARK * (STEPS + 2) and int(line.trail, 16) >= 0 for line in lines)
     assert sorted(held) == ['answered', 'counts', 'digest', 'seed', 'steps', 'walked', 'walks']
 
 
 def test_the_fixed_seed_walked_what_the_tier_is_for_and_met_every_floor():
     """THE FLOORS, of the fixed seed, read off its record (each walk of the seed is held to its
     line of it): fills, drops of the socket, reconnections by production's own loop, restarts,
-    answers the broker was late with, conversions to market and broker events during an
-    outage. And what the record says besides: every family was walked, two or three times;
-    the one family with pacing on was; walks were taken in worlds that refuse new exposure as
-    well as where it is allowed; and against a broker of nearly every disposition."""
+    answers the broker was late with, conversions to market, broker events during an outage,
+    runs of the start-up reconciliation and caller actions made with the link up. And what
+    the record says besides: every family was walked, two or three times; the one family with
+    pacing on was; walks were taken in worlds that refuse new exposure as well as where it is
+    allowed; against a broker of nearly every disposition; the reconciliation ran in most of
+    the walks; and some conversion placed its replacement."""
     lines = held_lines()
     counts, answered = totals(lines)
     assert below(counts) == [] and set(FLOORS) <= set(COUNTED)
     assert {'fills', 'drops', 'restarts', 'late answers', 'to-markets'} <= set(FLOORS)       # the design's five
+    assert {'reconnects', 'outage events', 'reconciliations', 'connected calls'} <= set(FLOORS)    # ... and this file's
     assert all(2 * counts[what] >= 3 * floor for what, floor in FLOORS.items())        # ... with half as much again
+    # The reconciliation: more runs than walks (a restarted process runs its own), and in most of the walks.
+    reconciled = [line.counts[COUNTED.index('reconciliations')] for line in lines]
+    assert sum(reconciled) == counts['reconciliations'] > WALKS and sum(1 for runs in reconciled if runs) >= 60
+    assert max(reconciled) >= 3 and min(reconciled) == 0                # (a walk whose processes never lived 8 s)
+    # Conversions: asked, and (far fewer) placing what they were asked for. No floor is under the second:
+    # the least a seed has had is too small to halve (FLOORS says so).
+    assert counts['to-markets'] > counts['replacements'] >= 1 and 'replacements' not in FLOORS
+    # Caller actions: with the link up and with it down, and every one of them is one or the other.
+    assert counts['connected calls'] > 2 * counts['outage calls'] > 0
     walked_ = [SOAKED[line.scenario] for line in lines]
     families = Counter(scenario.family.name for scenario in walked_)
     assert set(families) == set(FAMILIES) and set(families.values()) == {2, 3}
@@ -2231,7 +2902,7 @@ def test_the_fixed_seed_walked_what_the_tier_is_for_and_met_every_floor():
     # What the floors are of, as it was walked (the numbers themselves are the record's):
     assert counts['outage calls'] > 100 and counts['orders'] > 500 and answered['FN-AK'] >= 1
     # A seed that walked too little is told which floor it did not reach.
-    assert below({**counts, 'fills': 3, 'to-markets': 0}) == ['fills: 3, and the floor is 150',
+    assert below({**counts, 'fills': 3, 'to-markets': 0}) == ['fills: 3, and the floor is 145',
                                                               'to-markets: 0, and the floor is 3']
 
 
@@ -2243,15 +2914,89 @@ def test_a_record_is_rendered_as_it_is_written_and_a_walk_that_differs_is_told_f
     begin, end = block_of(text)
     assert text[begin:end] == render(held)
     assert text.count(f'\n{BEGIN}\n') == text.count(f'\n{END}\n') == 1          # one block, and no other
+    assert all(len(row) <= 120 for row in text[begin:end].splitlines())
     line = held_lines()[0]
     found = Walked(line.scenario, ('simple.buy-100-mkt', 'fill'), line.digest, line.judged + 1,
-                   tuple(zip(COUNTED, (line.counts[0] + 2,) + line.counts[1:])), line.answered, ())
+                   tuple(zip(COUNTED, (line.counts[0] + 2,) + line.counts[1:])), line.answered, (),
+                   trail=marks_of(line.trail))
     told = not_its_record(0, found, line)
     assert told.splitlines()[0] == f'walk 0 of the fixed seed ({line.scenario}, lap 0) is not its record:'
     assert f'  judged: walked {line.judged + 1}, recorded {line.judged}' in told
     assert f'  orders: walked {line.counts[0] + 2}, recorded {line.counts[0]}' in told
     assert '  drawn: OTHER SYMBOLS were drawn than are on record' in told and 'simple.buy-100-mkt > fill' in told
-    assert '  digest:' not in told and '  answered:' not in told
+    assert '  digest:' not in told and '  answered:' not in told and '  trail:' not in told
+    assert 'ITS WORLD FIRST DIFFERS' not in told                        # (its trail is the record's, mark for mark)
+    assert f'`python tests/test_execution_model_soak.py transcript {FIXED} 0`' in told.splitlines()[-1]
+    # A line as JSON holds it (what ``walks`` prints, and another process reads) is the line.
+    assert as_recorded(json.loads(json.dumps(line))) == line and ''.join(marks_of(line.trail)) == line.trail
+    # What is written is Python, and read back it is the record: as it is, and with a walk in which so many
+    # findings answered that they go over several lines (no walk of this record has so many).
+    for findings_ in (line.answered, tuple((f'FN-A{chr(65 + at)}', 100 + at) for at in range(16))):
+        wide = dict(held, walked=(tuple(line._replace(answered=findings_)),) + tuple(held['walked'][1:]))
+        written, read = render(wide), {}
+        exec(compile(written, '<the record>', 'exec'), read)                            # noqa: S102 - its own text
+        assert read['RECORD'] == wide and all(len(row) <= 120 for row in written.splitlines())
+        rows = _pairs(findings_, '         ')
+        assert ast.literal_eval('\n'.join(rows).strip()) == findings_ and len(rows) == (3 if len(findings_) > 9 else 1)
+
+
+def test_a_walk_that_differs_from_its_record_in_its_digest_alone_is_told_the_symbol_at_which_its_world_parted():
+    """THE TRAIL, on real worlds. A walk can be its record in every field but the digest: the
+    same symbols, judgments, counts and findings, and something else on the wire or in the
+    judge's lines. (Seventeen of the fifty-six mismatches a reviewer's seeded defects
+    produced were of that kind, and all the failure then said was two digests.) The trail says
+    WHERE: here two worlds of the same five symbols are the same, to the line, up to the
+    fourth, and part there; a record that is the one world's line in every field but its
+    digest and trail, which are the other's, is told ``digest`` and the fourth symbol. And
+    what the ``transcript`` command prints of the two is the same above that symbol's
+    heading and differs from that heading on: a diff of it names the lines.
+
+    (The two worlds are one sequence judged under two ceilings. What a finding answers for
+    is part of what the judge writes, and nothing but that differs.)"""
+    name, names = 'out-of-a-long/nominal/long-100/prompt', 'simple.sell-40-mkt drop fill simple.sell-40-mkt settle'
+    ours, theirs = [], []
+    walked_ = replay(name, names, pinned=PINNED, ceilings={'FN-I': 1}, lines=ours)
+    other = replay(name, names, pinned=PINNED, ceilings={}, lines=theirs)
+    assert walked_.digest != other.digest and (walked_.names, walked_.judged, walked_.counts) == (
+        other.names, other.judged, other.counts)
+    assert len(walked_.trail) == len(other.trail) == 5 + 2
+    assert [now == then for now, then in zip(walked_.trail, other.trail)] == [True] * 4 + [False] * 3
+    assert [each[1:] for each in ours[:4]] == [each[1:] for each in theirs[:4]]         # the same, to the line ...
+    assert ours[4][2] != theirs[4][2] and ours[4][3] == theirs[4][3]    # ... at the fourth symbol the JUDGE's differ
+    assert [where for where, _mark, _judged, _carried in ours] == ['what is given'] + names.split() + ['the end']
+    assert all(mark == each[1] for mark, each in zip(walked_.trail, ours))
+    # Everything the digest is of is in those lines, and nothing else is: the walk's digest, made again of them.
+    assert digest_of_lines(ours) == walked_.digest and digest_of_lines(theirs) == other.digest
+    assert sum(len(judged) for _where, _mark, judged, _carried in ours) > walked_.judged
+    assert sum(len(carried) for _where, _mark, _judged, carried in ours) > 40           # the broker's side is there
+    # A record that differs from the walk in its digest (and so in its trail) ALONE:
+    record = recorded_of(walked_, 0)._replace(digest=other.digest, trail=''.join(other.trail))
+    assert [field for field in Recorded._fields if getattr(record, field) != getattr(recorded_of(walked_, 0), field)
+            ] == ['digest', 'trail']
+    told = not_its_record(13, walked_, record).splitlines()
+    assert told[0] == f'walk 13 of the fixed seed ({name}, lap 0) is not its record:'
+    assert told[1] == f'  digest: walked {walked_.digest!r}, recorded {other.digest!r}'
+    assert told[2] == ('  ITS WORLD FIRST DIFFERS FROM THE ONE ON RECORD at symbol 4 (simple.sell-40-mkt): everything '
+                       'the judge and the broker saw before that is the record\'s, to the line')
+    assert len(told) == 4 and f'transcript {FIXED} 13`' in told[3] and 'a diff of the two names the lines' in told[3]
+    assert parted(walked_, record) == 'at symbol 4 (simple.sell-40-mkt)'
+    assert parted(walked_, recorded_of(walked_, 0)) == ''
+    # ... in what is given, in the second that ends it, and where two marks have collided:
+    marks = walked_.trail
+    assert parted(walked_, record._replace(trail='0' * MARK + ''.join(marks[1:]))) == 'in what is given'
+    assert parted(walked_, record._replace(trail=''.join(marks[:-1]) + '0' * MARK)) == 'in the second that ends it'
+    assert parted(walked_, record._replace(trail=''.join(marks[:5]))) == (
+        'after symbol 4: the two are the same that far, and one trail has 2 more marks than the other')
+    collided = not_its_record(13, walked_, record._replace(trail=''.join(marks)))
+    assert 'two marks of twenty-four bits have collided' in collided and 'ITS WORLD FIRST DIFFERS' not in collided
+    # What the ``transcript`` command prints of each: the same above the heading of the fourth symbol.
+    mine, others = transcribed('ours', walked_, ours).splitlines(), transcribed('ours', other, theirs).splitlines()
+    assert mine[0] == f'== ours: {name}; digest {walked_.digest}' and mine[1] == f'-- what is given [{marks[0]}]'
+    first = next(index for index, (now, then) in enumerate(zip(mine, others)) if now != then and index)
+    assert mine[first] == f'-- symbol 4: simple.sell-40-mkt [{marks[4]}]' and mine[:first][1:] == others[:first][1:]
+    assert [row for row in mine if row.startswith('-- ')][-1] == f'-- the end [{marks[-1]}]'
+    assert {row[:9] for row in mine if not row.startswith(('-- ', '== '))} == {'  judge  ', '  broker '}
+    assert World.current is None
 
 
 # ---------------------------------------------------------------------------
@@ -2271,14 +3016,26 @@ def test_a_walk_of_the_fixed_seed_is_its_record_and_nothing_stands_in_it(index):
     soak adds, in a world of its own, each judged, every finding answering for what is on
     record for it in this walk and no more. Nothing stands, and the walk is its line of the
     record: the symbols that were drawn, the digest over everything the caller, the judge and
-    the broker saw, the judgments, what it exercised, what each finding answered for. A walk
-    in which something stands is printed as the body of a pinned test."""
+    the broker saw, its trail mark for mark, the judgments, what it exercised, what each
+    finding answered for. A walk in which something stands is printed as the body of a pinned
+    test; one that is not its record is told in which fields; and either is told the symbol
+    at which its world parted from the one on record."""
     held = on_record(index)
     found = walked(FIXED, index)
     if found.stands:
         title = f'seed {FIXED} walk {index} {held.scenario} lap {held.lap}'
-        pytest.fail(f'{title}: {len(found.stands)} verdict(s) stand\n{what_stands(found)}\n\n'
-                    f'{as_a_pinned_test(found, title)}', pytrace=False)
+        if len(_made_short) < SHORTENED:                    # (as for a named seed: making a walk short is up to
+            _made_short.append(index)                       # ``REPLAYS`` more worlds, and a defect can fail thirty)
+            printed = as_a_pinned_test(found, title)
+        else:
+            printed = pinned_test(found, title, (
+                f'{title}: as it was walked ({len(found.names)} symbols; this process had made {SHORTENED} walks '
+                f'short already: {_made_short}. `python tests/test_execution_model_soak.py minimize {FIXED} '
+                f'{index}` makes this one short).'))
+        where = parted(found, held)
+        pytest.fail(f'{title}: {len(found.stands)} verdict(s) stand\n{what_stands(found)}\n'
+                    + (f'  (its world first differs from the one on record {where})\n' if where else '')
+                    + f'\n{printed}', pytrace=False)
     assert recorded_of(found, held.lap) == held, not_its_record(index, found, held)
     assert len(found.names) == STEPS or found.ended         # (thirty symbols, unless the throttle ended it: PACING)
 
@@ -2288,16 +3045,29 @@ def test_the_walks_of_the_fixed_seed_meet_the_floors_as_they_are_walked():
     """THE FLOORS, of the walks themselves: every walk of the fixed seed this process takes (each
     once, whoever asks first), and what the eighty exercised between them. In a shard, a
     process takes its own walks and reads the others as they are on record: the shard that
-    takes each of those holds it to that line."""
+    takes each of those holds it to that line. The floors are told FIRST, of the walks as they
+    were walked, whether or not each is its record; then the walks that are not, by number."""
     mine, held = set(catalogue.shard(range(WALKS))), held_lines()
     lines = [recorded_of(walked(FIXED, index), plan(FIXED)[index][1]) if index in mine else held[index]
              for index in range(WALKS)]
-    assert mine and all(lines[index] == held[index] for index in mine)
     counts, answered = totals(lines)
-    assert below(counts) == [], below(counts)
+    print(f'the fixed seed: {counts}; answered {answered}')
+    differ = [index for index in sorted(mine) if lines[index] != held[index]]
+    problems = [f'below a floor: {line}' for line in below(counts)]
+    if differ:
+        problems.append(f'walks {differ} are not their lines of the record (the test of each says in what)')
+    assert mine and not problems, 'the fixed seed, as it was walked:\n  ' + '\n  '.join(problems)
     record = the_record()
     assert (counts, answered, digest_of(lines)) == (record['counts'], record['answered'], record['digest'])
-    print(f'the fixed seed: {counts}; answered {answered}')
+
+
+def walking_elsewhere(seed: int, indices: Sequence[int], **environment: str) -> subprocess.Popen:
+    """Walks of a seed taken in ANOTHER interpreter (the ``walks`` command of this file: one line
+    of JSON a walk on its standard output), with ``environment`` over this process's own."""
+    return subprocess.Popen(
+        [sys.executable, str(Path(__file__)), 'walks', str(seed), *map(str, indices)], cwd=REPOSITORY,
+        env={**os.environ, 'PYTHONPATH': os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)]), **environment},
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
 
 @walks
@@ -2314,17 +3084,57 @@ def test_two_more_processes_with_other_hash_seeds_walk_the_same_walks():
                       or line.counts[COUNTED.index('late answers')] >= 8})[:12]
     chosen = sorted(special + [index for index in range(WALKS) if index not in special][:12 - len(special)])
     assert len(chosen) == 12 and len(special) >= 6 and any(lines[index].answered for index in chosen)
-    environment = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)])}
-    children = [subprocess.Popen(
-        [sys.executable, str(Path(__file__)), 'walks', str(FIXED), *map(str, chosen)], cwd=REPOSITORY,
-        env={**environment, 'PYTHONHASHSEED': seed}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        for seed in ('1', '20261212')]
-    for child in children:
-        out, err = child.communicate(timeout=1800)
+    assert sum(lines[index].counts[COUNTED.index('reconciliations')] for index in chosen) >= 6
+    children = [walking_elsewhere(FIXED, chosen, PYTHONHASHSEED=seed) for seed in ('1', '20261212')]
+    with ThreadPoolExecutor(len(children)) as readers:
+        answers = list(readers.map(lambda child: child.communicate(timeout=1800), children))
+    for child, (out, err) in zip(children, answers):
         assert child.returncode == 0, err[-3000:]
         told = [json.loads(line) for line in out.splitlines()]
         assert [each['index'] for each in told] == chosen
-        assert [_line(each['recorded']) for each in told] == [lines[index] for index in chosen]
+        assert [as_recorded(each['recorded']) for each in told] == [lines[index] for index in chosen]
+
+
+@walks
+def test_a_walk_replayed_by_its_symbols_is_the_walk_it_was_and_taken_again_is_the_same_walk():
+    """A DRAWN walk is its scenario and its symbols (what the default suite holds of a sequence
+    that is given): two walks of the fixed seed, one of them with restarts on slow ZMQ
+    servers, each taken again, and each replayed by name from the symbols it drew, are the
+    same walk as the one this process walked: the digest, the trail mark for mark, the
+    judgments, the counts (the reconciliations among them), what answered and what stands.
+    And the lines its trail was made of are everything its digest is of."""
+    lines = held_lines()
+    slow = next(index for index, line in enumerate(lines) if SOAKED[line.scenario].zmq_start
+                and line.counts[COUNTED.index('restarts')] and not paced(SOAKED[line.scenario]))
+    for index in (0, slow):
+        found, ceilings, kept = walked(FIXED, index), dict(lines[index].answered), []
+        assert walk(FIXED, index, pinned=PINNED, ceilings=ceilings) == found
+        assert replay(found.scenario, found.names, pinned=PINNED, ceilings=ceilings, lines=kept) == found
+        assert digest_of_lines(kept) == found.digest and [each[1] for each in kept] == list(found.trail)
+        assert len(found.names) == STEPS and len(found.trail) == STEPS + 2
+
+
+@walks
+def test_a_finding_answers_in_a_walk_of_the_fixed_seed_for_what_is_on_record_for_it_and_no_more(monkeypatch):
+    """THE CEILINGS OF THE FIXED SEED are its record's, walk by walk, and this is what shows that
+    its walks are judged under them at all. On the unmodified code nothing else does: with no
+    ceiling every finding answers for whatever has its shape, and the eighty walks are their
+    record all the same (judged so, every other test of this tier passes). So a walk is taken
+    against a record that has ONE verdict fewer for one finding in it: as the test of that
+    walk takes it, exactly one verdict stands, of that finding's shape, and the finding has
+    answered for one fewer. The world is the same world: the same symbols were drawn."""
+    lines = held_lines()
+    index = next(at for at, line in enumerate(lines) if line.answered)
+    finding, count = lines[index].answered[0]
+    fewer = tuple((each, held - (each == finding)) for each, held in lines[index].answered if held - (each == finding))
+    doctored = dict(the_record(), walked=tuple(
+        tuple(line._replace(answered=fewer) if at == index else line) for at, line in enumerate(lines)))
+    monkeypatch.setattr(sys.modules[__name__], 'RECORD', doctored)
+    assert on_record(index).answered == fewer != lines[index].answered
+    found = walked.__wrapped__(FIXED, index)            # (not the walk this process keeps: that one is the record's)
+    assert [shaped for _place, _kind, _pin, shaped in found.stands] == [finding]
+    assert dict(found.answered).get(finding, 0) == count - 1
+    assert recorded_of(found, lines[index].lap).drawn == lines[index].drawn and found.digest != lines[index].digest
 
 
 @walks
@@ -2338,7 +3148,7 @@ def test_a_walk_that_fails_is_made_short_and_printed_and_what_is_printed_fails_t
     assert found.kinds() and found.kinds()[0] == 'I3/final' and len(found.names) == STEPS
     printed = as_a_pinned_test(found, 'seed 1 walk 7', pinned=explored.PINNED, register='explored.PINNED')
     (function,) = ast.parse(printed).body
-    symbols = [line.strip() for line in printed.split("'''")[1].splitlines() if line.strip()]
+    symbols = printed_symbols(printed)
     assert 2 <= len(symbols) <= 5 and set(symbols) <= set(found.names)
     assert f'{STEPS} symbols, made short to {len(symbols)} in' in ast.get_docstring(function)
     space = {'replay': replay, 'explored': explored, 'PINNED': PINNED}
@@ -2358,17 +3168,17 @@ if MINE:
     def test_every_walk_of_a_named_seed_is_judged_and_what_stands_is_printed_as_a_pinned_test(seed):
         """A NAMED SEED: its eighty walks, each judged with the soak's register, every finding
         answering for whatever has its exact shape. Nothing may stand, no walk may fail to be
-        taken, and the seed has to meet the floors. Every walk in which something stands is
+        taken, and the seed has to meet the floors. What it fails with says the floors it did
+        not reach FIRST, whatever else stands; then every walk in which something stands,
         printed as the body of a pinned test (the first six of a seed made short first), and
-        every fault of the harness as the sequence that raises it."""
+        every fault of the harness as the pinned test of the sequence that raises it."""
         found = soaked(seed)
         counts, answered = totals(found.lines)
         throttled = sum(1 for line in found.lines if line.ended)
         print(f'seed {seed}: {len(found.lines)} walks ({throttled} ended by the throttle); {counts}; '
               f'answered {answered}')
-        if found.standing or found.faults:
+        if not found.green():
             pytest.fail(found.told(), pytrace=False)
-        assert below(counts) == [], f'seed {seed}: {below(counts)}'
 
 
 # ---------------------------------------------------------------------------
@@ -2376,6 +3186,7 @@ if MINE:
 #
 #   python tests/test_execution_model_soak.py record [--write] [--jobs N]
 #   python tests/test_execution_model_soak.py walks SEED [INDEX ...]
+#   python tests/test_execution_model_soak.py transcript SEED INDEX
 #   python tests/test_execution_model_soak.py replay SCENARIO SYMBOL [SYMBOL ...]
 #   python tests/test_execution_model_soak.py minimize SEED INDEX
 #
@@ -2384,24 +3195,32 @@ if MINE:
 # (between the two marker lines below). It REFUSES to do either if a verdict stands in any
 # walk, or if a walk could not be taken: a record is of a green seed. ``--jobs`` walks in
 # that many processes. Taking it is a reviewed act: what changed, and why, is read before it
-# is committed (``git diff`` of the block names the walks whose lines differ).
+# is committed (``git diff`` of the block names the walks whose lines differ; the test of a
+# walk that is not its line says at which symbol its world parted from the one on record;
+# and ``transcript``, on the two trees, says in which lines).
 #
 # ``walks`` prints one line of JSON a walk of a seed (all of them, or the ones named): its
-# scenario, its lap, its symbols, its line as it would be recorded, and what stands in it.
-# Two trees that disagree about a digest are told apart by a diff of that. ``replay`` plays
-# a sequence by name and says what stands in it, step by step; ``minimize`` makes a walk in
-# which something stands short and prints it as a pinned test.
+# scenario, its lap, its symbols, its line as it would be recorded (its trail in it: a mark a
+# symbol), and what stands in it. ``transcript`` prints ONE walk symbol by symbol: under a
+# heading for each symbol, with its mark, every line the judge wrote and every message the
+# broker's socket carried in either direction; of the fixed seed, judged as its test judges
+# it (each finding answering for what is on record for it in that walk). Two trees that
+# disagree about a walk's digest and about nothing else are told apart by a ``diff`` of
+# that: the first heading that differs is the symbol, and what follows it are the lines.
+# ``replay`` plays a sequence by name and says what stands in it, step by step;
+# ``minimize`` makes a walk in which something stands short and prints it as a pinned test.
 # ---------------------------------------------------------------------------
 
 BEGIN = '# --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---'
 END = '# --- THE RECORD OF THE FIXED SEED: end ---'
+TRAILED = 16                        # the marks of a trail on one line of the record
 
 
-def _line(recorded: Sequence) -> Recorded:
+def as_recorded(recorded: Sequence) -> Recorded:
     """A line as JSON holds it (lists), as it is on record (tuples)."""
-    scenario, lap, drawn_, digest, judged, counts, answered, ended = recorded
+    scenario, lap, drawn_, digest, judged, counts, answered, ended, trail = recorded
     return Recorded(scenario, lap, drawn_, digest, judged, tuple(counts),
-                    tuple((finding, count) for finding, count in answered), ended)
+                    tuple((finding, count) for finding, count in answered), ended, trail)
 
 
 def block_of(text: str) -> tuple:
@@ -2424,6 +3243,19 @@ def _mapping(name: str, mapping: Mapping, width: int = 112) -> list:
     return lines + [line.rstrip().rstrip(',') + '},']
 
 
+def _pairs(answered: tuple, indent: str, width: int = 112) -> list:
+    """What answered in a walk, as lines of this file: its ``repr``, broken between two of its
+    pairs wherever a line would be longer than ``width``."""
+    text, lines = repr(answered), []
+    while len(indent) + len(text) > width:
+        cut = text.rfind('), (', 0, width - len(indent))
+        if cut < 0:
+            break
+        lines.append(indent + text[:cut + 2])
+        text = text[cut + 3:]
+    return lines + [indent + text]
+
+
 def render(held: Mapping) -> str:
     """The record as it is written into this file, between its two marker lines."""
     lines = [BEGIN, 'RECORD = {', f"    'seed': {held['seed']}, 'walks': {held['walks']}, 'steps': {held['steps']},",
@@ -2431,13 +3263,18 @@ def render(held: Mapping) -> str:
              *_mapping('answered', held['answered']), "    'walked': ("]
     for each in held['walked']:
         line = Recorded(*each)
+        marks = marks_of(line.trail)
+        trail = [repr(''.join(marks[at:at + TRAILED])) for at in range(0, len(marks), TRAILED)] or ["''"]
+        answered = _pairs(line.answered, '         ')
         lines += [f'        ({line.scenario!r}, {line.lap}, {line.drawn!r},',
                   f'         {line.digest!r},',
-                  f'         {line.judged}, {line.counts!r}, {line.answered!r}, {line.ended!r}),']
+                  f'         {line.judged}, {line.counts!r},',
+                  *answered[:-1], f'{answered[-1]}, {line.ended!r},',
+                  *(f'         {part}' for part in trail[:-1]), f'         {trail[-1]}),']
     return '\n'.join(lines + ['    ),', '}', END])
 
 
-def _walks(arguments: list) -> None:
+def walks_command(arguments: list) -> None:
     seed, indices = int(arguments[0]), [int(index) for index in arguments[1:]] or list(range(WALKS))
     for index in indices:
         scenario, lap = plan(seed)[index]
@@ -2446,22 +3283,30 @@ def _walks(arguments: list) -> None:
                           'recorded': recorded_of(found, lap), 'stands': found.stands}), flush=True)
 
 
-def _record(arguments: list) -> None:
+def transcript_command(arguments: list) -> None:
+    seed, index = int(arguments[0]), int(arguments[1])
+    scenario, lap = plan(seed)[index]
+    kept: list = []
+    ceilings = dict(on_record(index).answered) if seed == FIXED else None       # (as the test of that walk judges it)
+    found = walk(seed, index, pinned=PINNED, ceilings=ceilings, lines=kept)
+    print(transcribed(f'seed {seed} walk {index} (lap {lap})', found, kept))
+
+
+def record_command(arguments: list) -> None:
     jobs = int(arguments[arguments.index('--jobs') + 1]) if '--jobs' in arguments else 1
-    children = [subprocess.Popen([sys.executable, str(Path(__file__)), 'walks', str(FIXED),
-                                  *map(str, range(job, WALKS, jobs))], stdout=subprocess.PIPE, text=True)
-                for job in range(jobs)]
+    children = [walking_elsewhere(FIXED, range(job, WALKS, jobs)) for job in range(jobs)]
+    with ThreadPoolExecutor(len(children)) as readers:      # (every child is read as it writes: none waits on a pipe)
+        answers = list(readers.map(lambda child: child.communicate(), children))
     told: dict = {}
-    for child in children:
-        out, _err = child.communicate()
+    for child, (out, err) in zip(children, answers):
         if child.returncode:
-            raise SystemExit('a walk of the fixed seed could not be taken: no record is taken of it')
+            raise SystemExit(f'a walk of the fixed seed could not be taken: no record is taken of it\n{err[-3000:]}')
         told.update((each['index'], each) for each in map(json.loads, out.splitlines()))
     standing_ = {index: each['stands'] for index, each in sorted(told.items()) if each['stands']}
     if standing_ or sorted(told) != list(range(WALKS)):
         raise SystemExit(f'the fixed seed is not green, and no record is taken of it: something stands in walks '
                          f'{sorted(standing_)} ({standing_})')
-    lines = [_line(told[index]['recorded']) for index in range(WALKS)]
+    lines = [as_recorded(told[index]['recorded']) for index in range(WALKS)]
     counts, answered = totals(lines)
     held = {'seed': FIXED, 'walks': WALKS, 'steps': STEPS, 'digest': digest_of(lines), 'counts': counts,
             'answered': answered, 'walked': tuple(tuple(line) for line in lines)}
@@ -2476,13 +3321,13 @@ def _record(arguments: list) -> None:
           file=sys.stderr)
 
 
-def _replay(arguments: list) -> None:
+def replay_command(arguments: list) -> None:
     found = replay(arguments[0], arguments[1:], pinned=PINNED)
     print(f'{found.scenario}: {SEPARATOR.join(found.names)}\n  {dict(found.counts)}; answered {dict(found.answered)}')
     print(what_stands(found) + '\n' + found.told if found.stands else '  nothing stands')
 
 
-def _minimize(arguments: list) -> None:
+def minimize_command(arguments: list) -> None:
     seed, index = int(arguments[0]), int(arguments[1])
     scenario, lap = plan(seed)[index]
     found = walk(seed, index, pinned=PINNED)
@@ -2495,253 +3340,494 @@ def _minimize(arguments: list) -> None:
 # --- THE RECORD OF THE FIXED SEED: begin (written by `record --write`: see RECORDING) ---
 RECORD = {
     'seed': 1, 'walks': 80, 'steps': 30,
-    'digest': 'b4865343972884694cb6bdfa98eaef8c5a042e2f0e5b52531ec1f95a6eee71f6',
-    'counts': {'orders': 785, 'fills': 310, 'drops': 149, 'reconnects': 100, 'restarts': 106,
-        'late answers': 51, 'to-markets': 15, 'outage events': 92, 'outage calls': 399},
-    'answered': {'FN-A': 40, 'FN-AB': 5, 'FN-AD': 17, 'FN-AE': 1, 'FN-AF': 1, 'FN-AK': 6, 'FN-B': 12,
-        'FN-C': 45, 'FN-D': 1, 'FN-H': 86, 'FN-I': 95, 'FN-J': 59, 'FN-K': 6, 'FN-L': 11, 'FN-M': 17,
+    'digest': '0a68540fe3931ba090a2d85ebd11529b318d6fbceddc20fce62613fd3427d840',
+    'counts': {'orders': 788, 'fills': 315, 'drops': 149, 'reconnects': 100, 'restarts': 106,
+        'late answers': 49, 'to-markets': 15, 'outage events': 93, 'outage calls': 398, 'reconciliations': 115,
+        'replacements': 3, 'connected calls': 1023},
+    'answered': {'FN-A': 40, 'FN-AB': 5, 'FN-AD': 16, 'FN-AE': 1, 'FN-AF': 1, 'FN-AK': 6, 'FN-B': 6,
+        'FN-C': 47, 'FN-D': 1, 'FN-H': 86, 'FN-I': 95, 'FN-J': 59, 'FN-K': 7, 'FN-L': 11, 'FN-M': 17,
         'FN-T': 13, 'FN-W': 230},
     'walked': (
         ('in-from-flat/nominal/flat/prompt', 0, '90d715c693c67c09',
          '7b032dfeba035a4b25b9adf35cae751aa43ec4e68b777ca846b66899b2a755a8',
-         50, (10, 2, 3, 1, 2, 0, 0, 0, 10), (('FN-C', 2), ('FN-L', 1)), ''),
+         50, (10, 2, 3, 1, 2, 0, 0, 0, 10, 0, 0, 8),
+         (('FN-C', 2), ('FN-L', 1)), '',
+         '212ffed87dfd8494d422a573b0adf8886a8f25f502c73f3b51380dd67b7a98b67674598ff2d8026d067017ff38f0af5b'
+         '08f5597126d06031f68e625c2b38aa8ca770f05ad92a3191c5e686c6dd6f9ecc19a28bbb17a63820e72631767ebad9a4'),
         ('lag/nominal/long-100/position-held', 0, '03bf15fc486326ae',
-         '80177524fe35437574d84ce553ba347268fea6993598d7df437ad989683d12fe',
-         48, (13, 6, 2, 2, 0, 3, 0, 3, 2), (('FN-A', 1), ('FN-I', 1), ('FN-J', 2)), ''),
+         '9d8de4cb423978167ad4221c207ee457435b32282b29bcb739e39cefd038a2f3',
+         48, (13, 6, 2, 2, 0, 3, 0, 3, 2, 1, 0, 12),
+         (('FN-A', 1), ('FN-I', 1), ('FN-J', 2)), '',
+         '61d6ae91fa8ce28efdd934a7c0968c83ea8868c5c24187b6d9f022678d417a95c97aaef1af1adfcf3eead560899f3f6f'
+         '905f5ca054c916adc370238c4d6ce8638e4093134e166f9234529ecec92e4a67cae27aad80261583b8fa46b087bb4b60'),
         ('out-of-a-long/daily-loss/long-100/prompt', 0, '3d11e9245cbdac85',
-         'df053eb7d9d9adc3949a78765102b6649c82f1522b9246373fe98a7869bc260f',
-         53, (7, 4, 2, 2, 1, 0, 0, 1, 9), (('FN-I', 7), ('FN-J', 3)), ''),
+         '4758d4cd58679602b49eb77caf97b1ff76504722ac8dc45e8fcac3d968f7bc5a',
+         53, (7, 4, 2, 2, 1, 0, 0, 1, 9, 2, 0, 10),
+         (('FN-I', 7), ('FN-J', 3)), '',
+         'df4035a9b874ae6f06075c67256431b5f920cefc1f29971c203b6e8cb7dcd73e43f79801fc8932071a463350de91a295'
+         '6b3431092304385d58c130f231614ebd4141ec679dcef4f5ee9d590770a26cd011b33b14360780e12fe1de41cd2ab99a'),
         ('refused-from-flat/restore-marker/flat/prompt', 0, '7b9d55213e48ed15',
-         '3d5753cf83dfca5144f10ca21a3e0ae826cb8c9038e0994f3b4c602cf467d7f6',
-         50, (0, 0, 3, 1, 2, 0, 0, 0, 7), (), ''),
+         '149c1068eaaafa72e5751eaac54b216a91667df4f687cfd24ca5c93da11890c2',
+         50, (0, 0, 3, 1, 2, 0, 0, 0, 7, 2, 0, 11),
+         (), '',
+         '27bc1c7da4f448ff25e4d47552a2c884989355c82bafd2ef7a5cfa1d55b46743ca1ac00b7094f184f8067a996932db98'
+         '34bbb590cf0334f03caa087aada46a2db349fa9d45115dfa3f2ea4a3ce935906d4434bf61c5cc4190902f01d63b8dc88'),
         ('every-class.unacknowledged/nominal/long-100/ack-held', 0, '12dc65f74663d004',
-         '875f48633a2984c9a9b63a0257b7eb403733e81a20882b22887171093aa036cd',
-         55, (17, 4, 1, 1, 1, 1, 2, 4, 3), (('FN-AD', 2), ('FN-B', 2), ('FN-H', 4), ('FN-J', 3)), ''),
+         '1c91b23a1e96f386a42409727874b361cf2396e30d43b8fdb6d829b5e0f1074f',
+         55, (17, 4, 1, 1, 1, 1, 2, 4, 3, 2, 0, 18),
+         (('FN-AD', 2), ('FN-B', 2), ('FN-H', 4), ('FN-J', 3)), '',
+         '47f8f9b8e5acdeeda5ee737e1c76a2875f02cc33ce2250450567ee0df33f1c9d36b84617858ca92e24b90fbb576218c6'
+         '7bf0fc1dc188ded945e4bae87c62ded1f8193bb6c1297262fd9e488420343387b7bc35a5f180fc221cfc32ea112b3e43'),
         ('two-owners/nominal/long-100/prompt', 0, '812c6b4f02abcdd7',
-         'c2ff5d8d87d81040ee21a8dd09211efa36d2fe40c824b98e18f5088d62858915',
-         49, (7, 1, 3, 2, 1, 0, 0, 0, 9), (('FN-I', 7),), ''),
+         '18c83c0ff91093f95b60aba6b2c28b91c544c465c2bdf1fee63348639b9eba39',
+         49, (7, 1, 3, 2, 1, 0, 0, 0, 9, 1, 0, 8),
+         (('FN-I', 7),), '',
+         '5c1451f26a9cd9b37758027d75ed00869aeade02a07552f2f17f6367298289ec158e41d96b3ee898f120ad924519e981'
+         'cdc5fab79402b9118b404d998cd94e24acf76bbbc1711bd40ffad0345ed75ecf4724ff06206860184d4f1022b3a43176'),
         ('approver-tier/approver-tier/long-100/prompt', 0, 'ff06449faa31e6f8',
-         '7bf3df039b12ea6ee3bb8617fc6698675a622a1364d49882451bd0cb890b2a11',
-         48, (4, 5, 2, 2, 2, 0, 0, 1, 3), (), ''),
+         '6011eb06de5cc9fccae79b23e2a2cdf37b2c662a5c9c3f8f0f9c4aaf23046a8d',
+         48, (4, 5, 2, 2, 2, 0, 0, 1, 3, 3, 0, 11),
+         (), '',
+         '3a615aaa0335da3f30dc58be59e553a4c9ebf5adfa640a0aa6bae813752ee73dd6fb3aa45faafbfa74f86b22a853825a'
+         '1f4d0c60f709de960bec17ab6b0f6a230d280e9b9662c29221dfa8fe3924549b81a0dde709b4f87e04249f691441c25e'),
         ('slow-broker/nominal/long-100/cancel-held', 0, 'f65842257aeb94c0',
-         'ee3434db033a377248458e9e222961ebb1c41bec6c395718932fcbaddf64b0b3',
-         45, (5, 5, 2, 1, 2, 1, 0, 2, 5), (('FN-I', 4),), ''),
+         '649d7f91902424eb83d8ebc81d1400ac6939c6ee81bc7ef995930d329e0a585e',
+         45, (5, 5, 2, 1, 2, 1, 0, 2, 5, 3, 0, 8),
+         (('FN-I', 4),), '',
+         '75c9fd9c68582edd94d4936146563f4837614abcc5048648ba55986a9215f4798aafcf91c452d3cf4cc0bb42960a2151'
+         '1e4dcbc158d6d3b6a63e3d1961beb8ab9af24fa98e2bf5e379c8c7fceda9eb95f1a9621e10e940454d08cb1eca1abd71'),
         ('link-and-process/no-gate/long-100/prompt', 0, 'c19ec2796b20189c',
          'f08b2f07eb1ff76c2e0b06595eb6a35f991bc64ef4d121aa70e639e1ca74a138',
-         53, (0, 0, 1, 1, 1, 0, 0, 0, 17), (('FN-I', 10),), ''),
+         53, (0, 0, 1, 1, 1, 0, 0, 0, 17, 0, 0, 4),
+         (('FN-I', 10),), '',
+         'e25f22c6487f5f4b621f3a3e252787f7e6ac022f4b47a62b328d90be4fd22a42dcbfcc01ca22346297cb642531d7b57b'
+         '46a3ecc6f6001eabc355e1c7dd5a2b71c1ff60b6b6ed2ab6e2de04c186d7b6acb34046044fb50fe61d56b409fd2cb51e'),
         ('every-class/nominal/long-100/prompt', 0, '8fdb7086c6adb941',
-         '0eb3f8c5e1763e03768efcadd73a8dc386d71034e296d3f4b64d21601badaf0b',
-         52, (20, 5, 1, 1, 0, 0, 1, 0, 1), (('FN-C', 1), ('FN-H', 22), ('FN-J', 2)), ''),
+         '9702e35b52972d01ebeb106a303f26d9e266e0743e262ac047d4945b69950340',
+         52, (20, 5, 1, 1, 0, 0, 1, 0, 1, 1, 1, 17),
+         (('FN-C', 1), ('FN-H', 22), ('FN-J', 2)), '',
+         '6fec543f741a7b7d7a59900558fd79be91096706a3f6c8816cf7cd7c0dab09a1a662188ac3d80a1e083681a0356ecfda'
+         'f4438e3e2700780cc08786b898471a74d1f0826df06171bb1c631dc05676902c530e732652d2ec817e46158bbd3efb3d'),
         ('beside-an-exit/quote-unset/long-100/prompt', 0, '294650b0ccdbdb5e',
-         '610febd45c96cdec3c0cbcf5e0f2b5da53b8fce22f1b847c5a048b1d86ff6c75',
-         52, (3, 1, 3, 1, 2, 0, 0, 0, 10), (('FN-J', 1),), ''),
+         '9ff82a0dc56a487d8e7302ac657dd850e54b8a18c13c6858cbbe3e637bb8f04f',
+         52, (3, 1, 3, 1, 2, 0, 0, 0, 10, 1, 0, 9),
+         (('FN-J', 1),), '',
+         '357109f32984fe7b346f3d9a992a3483de8aef851bfab35893941e47c57b578b6bd76e56015261c9c4c020562c5106e5'
+         '596ebcfea0917b50b49d4f26ee9a145904bc04ee8d56c56917bb539bce8542b525c49dfb85d216575f9ac1d97375657d'),
         ('proposals/approval-required/flat/prompt', 0, 'a4f6cc2b2e76121a',
-         'a3b35ffe34c2c61e6d2f9843eadc8a1847cc6337717ec2c5688fd4853b32e460',
-         54, (6, 4, 1, 1, 1, 0, 2, 1, 0), (('FN-J', 1),), ''),
+         'd8bd98f26790b4fcda2f7feb79f7da74204c6da4c5b957ad542803f90b6e001b',
+         54, (6, 4, 1, 1, 1, 0, 2, 1, 0, 2, 0, 20),
+         (('FN-J', 1),), '',
+         '0c9f33df74bbb246a6481355cad38efd96a4c9987c069ee57b8f314eb1b67fac17f7322695d89993ca98301485c1f935'
+         'e69e17302b92eaddf9aa222619b6b42659671b8036c04bbece0767d80b0618f278c69313cee76f5ded3cbef22bbe2015'),
         ('conversions/nominal/long-100/cancel-held', 0, 'bd2690ac8e8fd8f7',
-         '019c9b211659d52e435f13e973b6eee23312318017164156d5d3c5aae76ef11a',
-         52, (14, 1, 0, 0, 3, 3, 2, 0, 0), (('FN-C', 16), ('FN-K', 2)), ''),
+         '7bc3f1eb2945d8ad8ae0d6d5254edb05aa73de7e85b991028fce40c951ac88db',
+         52, (14, 1, 0, 0, 3, 3, 2, 0, 0, 3, 0, 20),
+         (('FN-C', 16), ('FN-K', 2)), '',
+         '75c9fd199b73c12fe368c7503d9128ab9302df40424a0f99a40fbcddcab4b984451096fca75c26055c044098c66e8eba'
+         'f4262a9bdc4cb643d1f0cc35cedf29c240c0a87a26adb820492b371e51cdfe02fec8654691d2911eda9e0abb88f493be'),
         ('boot-interleavings/nominal/long-100/prompt/zmq-2s', 0, '889318e62337098d',
-         '01b67714ea690b74613fb0c398710a8ef7388462a69156a698692a32647cbd85',
-         56, (14, 7, 2, 2, 3, 0, 0, 2, 0), (('FN-L', 3), ('FN-T', 9)), ''),
+         '89839fb8c87be3c1c85338ddaa73700d6afc622f0581f7066da2dd52b1134719',
+         56, (14, 7, 2, 2, 3, 0, 0, 2, 0, 2, 0, 18),
+         (('FN-L', 3), ('FN-T', 9)), '',
+         '2477b8f80d3ba1769103095b01caa06c557633153035198f69a83872bdc5e2e8c5f8bbf0ea75366663b538c38d1563fe'
+         '7b7fc38b8daa40f0fd75476d18878d15baca55a16e2b26c417a38907006173ba394c5aaa58053d2f5266c6b2d74aa488'),
         ('attached-legs/nominal/long-100/prompt', 0, 'db446418e76057d9',
-         'df36f4446b4f3dfe7a836e7e5895e26aada3b9d94f6110357a21760c18ae448e',
-         45, (13, 2, 1, 1, 0, 0, 0, 0, 0), (), ''),
+         '8f8c5051b5a91830947f4e2f4766a5002705c3ec34974c327fea65f5000b8ac4',
+         45, (13, 2, 1, 1, 0, 0, 0, 0, 0, 1, 0, 13),
+         (), '',
+         '5c145112b05f966d1146018fadd09faf6f77d653abe52052faef89c7f3f66ba578c98fc7c9cbd21d92cd3de7d87f45ae'
+         'ba31c4ab52ca68dc23167fffb009738c7da0d5304099c3958aa0ca24964e01b1579e54b5d9f26228333376963d019e75'),
         ('sessions/overnight/flat/prompt', 0, 'e6c4559388800751',
-         'e5e67207307266b4b9d36f90bcecf7ed5c34c47c22b590d81892549319e090d1',
-         54, (7, 0, 3, 1, 2, 0, 0, 1, 5), (), ''),
+         'ce77b090a30484e886a8ae3a658b8758188d4616df8d1dd830b6abd7a57f69a6',
+         54, (7, 0, 3, 1, 2, 0, 0, 1, 5, 3, 0, 15),
+         (), '',
+         '5255b9eaaac866ab1fcc6a9c7c9cd0e7bb28dcf86bb511f27ef5f14934baa6f1c137b3a826063912ec4d5925774f1012'
+         '3f3320a64dddad575ea47cd1810578a21e03a0f3943d17f558536225d07c5ae975c04c4477057b79d33c19d96c8f6a70'),
         ('second-instrument/nominal/long-100+y/prompt', 0, '09e59b366cbe5116',
-         '42396cbbd4d91cfb84ef6036426e01bc6d932065ed12bae3f7698f8407257091',
-         49, (6, 4, 3, 2, 2, 0, 0, 3, 8), (('FN-AD', 1), ('FN-I', 5)), ''),
+         '07e6a89aca899be3e8411da3ccae58bebdb40d25e9a3b179bfe037bb740549cd',
+         49, (6, 4, 3, 2, 2, 0, 0, 3, 8, 3, 0, 7),
+         (('FN-AD', 1), ('FN-I', 5)), '',
+         'e28d58db6026749ae24d235a45dfcae456afaba1d40cd40eff2f6cab362ebd1472ef7736e610fca4ac615b8122e5c525'
+         '2d6932ebdb3b0b051def6a1746f7875487ab78359e5b5bf1fc26d0809ed895ce8065f8d6d263a9c401089b25c8e12185'),
         ('turnover/turnover-cap/flat/prompt', 0, '1a4f504c67e98867',
-         'c2fd1d6e11ae425f6fda3ea7d09424b1fac92b0aa1835eadad8b62851131b7ad',
-         53, (1, 0, 1, 1, 2, 0, 0, 0, 13), (('FN-M', 6),), ''),
+         '5ec7f17147c9939eb273441f34ada48dbe9a1c7de293cff051f10a4b7c23630a',
+         53, (1, 0, 1, 1, 2, 0, 0, 0, 13, 1, 0, 8),
+         (('FN-M', 6),), '',
+         '26526d794c80ad2f3bd77493a231e72ebf11441bc636adf7a31d5aaf8175fa5283471c14319aa954db7ceccba7e3ae12'
+         '72e095a26432198121209b14cdd63f8f8cef72440a4f7d0e2b60706753a0e3a08b5ea4863390db4fd586fc51441cccc6'),
         ('outage/nominal/long-100/prompt', 0, '6bca4368af89ed1a',
-         'f9c2023ec3bbab90f3fc3d32459713144f30c81f348ceac9c849ad0722d7fbbe',
-         54, (18, 2, 3, 1, 4, 0, 0, 1, 1), (), ''),
+         '86b9086f6e9d0103cb53764551091a1ebffe145b1e63e453fbf9625bb85e8dbe',
+         54, (18, 2, 3, 1, 4, 0, 0, 1, 1, 2, 0, 18),
+         (), '',
+         'b5bbaa40a443b8c4658db2c8797dbcfaa25d4c81039e379ef4a5549bf05f83e9fb91ace24570d08a3a9caddf87c77c55'
+         '7c92c7376fd7df3d747b2041a06bb9ae7e6f8db3ac4c431e623d75e368619d630ed823eee264ee7dc10bafd6934fd1e7'),
         ('unreadable-quote/quote-unset/long-100/prompt', 0, 'c69e492e5e1a8a74',
-         'ebd65c1e6d47227942eedf232c6b847b787cc839577c42bf5fecf76928dc2e68',
-         55, (7, 2, 2, 1, 0, 0, 0, 1, 3), (('FN-J', 1),), ''),
+         '100b7e34bb145bfcec93af3a04314d9a15d3d1dab54ccdbc8799e0a2a4872bf7',
+         55, (7, 2, 2, 1, 0, 0, 0, 1, 3, 1, 0, 18),
+         (('FN-J', 1),), '',
+         '4c3a7b0d1f3d75406e02d8715ca9f7bec4f594ec523f7959f23884c52f9fbcd17b577326861c3a9d8ff5023846ae2427'
+         '32a98771e57f5e9e51694159a17b153c569890ed6857f273def3f0df612278923fdad58e6673ce366e87d8cfa1dbed25'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 0, '4390ec5b2d37a9e9',
-         '347d35fb258ae7f8bb99e7707acf38b1f14b17849731d71f75339039ed870469',
-         50, (8, 6, 3, 2, 2, 0, 0, 1, 5), (('FN-A', 2), ('FN-I', 2), ('FN-J', 1)), ''),
+         'a8d8b9d6ab36dac932512a8d54ab1359591efd1d757323d195c78ba6b6454df4',
+         50, (8, 6, 3, 2, 2, 0, 0, 1, 5, 2, 0, 10),
+         (('FN-A', 2), ('FN-I', 2), ('FN-J', 1)), '',
+         '2231baada60c9807fb0a9b90a4140c0518868c66f4906db7eb959dde1e48ae4d2d4b6d2e183f98a687988e11d57312cf'
+         '12b7e5c9ce8b8bfd6d32aeeb171ac421801f5c8964c23c2dfb6bd067a7753ced79543497e30781d9e17f05d0c6e8a610'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 0, 'ba506e7bfc583d62',
-         '9903e2607a40ba5bac9f6e3d4de502236ab6d346540e305651ec8c67cdc63868',
-         55, (12, 10, 1, 1, 2, 1, 0, 1, 0), (('FN-K', 1),), ''),
+         'd145ec3bc97210f793fd791ea05f1c988ba50ccb0b44fcf7e2e7f321b73e7fec',
+         55, (12, 10, 1, 1, 2, 1, 0, 1, 0, 3, 0, 17),
+         (('FN-K', 1),), '',
+         '3c27b9d7d6de9bc82f1c676ae95d5159da61f85c9ac8ef6f33d2fcd3b158c9f71cbb1b7986a1a6b342b0272bd98d5eb9'
+         '24a592f80d97262a1d42d603ad9da701fafbcf31ca6e93997444e3a2c3875158bde923564a3a8de2080b8c61260a3f1b'),
         ('contract-shapes/nominal/long-100/prompt', 0, '8b42602d864b1b46',
-         '7c896e9eb82f39f6a7f6c2f9bc0fb239c7b607390d8b252e67450711e7627f99',
-         48, (10, 4, 4, 3, 1, 0, 0, 1, 2), (('FN-I', 1),), ''),
+         '81b3fa7c293710f6cb2f1e76550a4b49ac441ea00bd91bbaf9dcafb138476ddc',
+         48, (10, 4, 4, 3, 1, 0, 0, 1, 2, 2, 0, 12),
+         (('FN-I', 1),), '',
+         '5c1451892560c8207dfcaf2ac4b585991058508ca9a59c7234a1493ed51148ea49659d5d4df0db67ae5719113e6aa863'
+         '4df919cc68a9f5a7273b1c4d7dc4af005cf00dfb6e882a1069d81109f96dc2c18dab159cdc4a0272a599eaa7bbe0b7cf'),
         ('concentration/concentration-cap/flat/prompt', 0, 'c8b7bc823d043093',
-         'faec77bf37992b501ec3b59b608592ed73e22abc3e670ddf529a67fe665a8d0d',
-         51, (14, 8, 1, 1, 1, 0, 0, 1, 0), (('FN-D', 1), ('FN-J', 2), ('FN-L', 3)), ''),
+         'a6eb83d1f5230baa088de0c607549a87f26dad855a9e64b50ef68214557de582',
+         51, (14, 8, 1, 1, 1, 0, 0, 1, 0, 1, 0, 17),
+         (('FN-D', 1), ('FN-J', 2), ('FN-L', 3)), '',
+         '0930810b0e7fc00c32236fea7413573c20c30b797cbe89f04cbc5ff239b67f55fcb2d385b3bbdefedbd910d62e5726a0'
+         '1c56be35665f41a92d3f5bc8618da4650252578265122b4d180c77311a890ae3d258c339519277eed2bff5f9e0d330e2'),
         ('malformed/nominal/long-100/prompt', 0, '1ab2f4f23ed68ac3',
-         'e17881863e99c24012c622efd73185c6c5714a153fffe583ad0b83bacd6c7a7d',
-         51, (6, 3, 2, 2, 0, 0, 0, 1, 7), (('FN-I', 2), ('FN-L', 1)), ''),
+         '2ec02fd374365feeb4f166568317cf5bf6d44e74187c5a5f30acd2a7ed6d7def',
+         51, (6, 3, 2, 2, 0, 0, 0, 1, 7, 1, 0, 12),
+         (('FN-I', 2), ('FN-L', 1)), '',
+         '5c1451f26a9cb0ad2f4d10477b58083be332d390339d245a826106d800b035f9f69b3cc2796cfbbd4aa657ad75726b57'
+         'f17da930dd2f870e3d8e666ddc93e69432b3d86d6811c72abc1781cb665c29e903064549d95b278d0ff9a88786b3114c'),
         ('blank-statuses/nominal/long-100/prompt', 0, '3705418b7d27f05f',
-         '0e2ccc5eb73e56e09383d665ebe3799cd34a45bf159dadc7afe4f1b8cfa1089a',
-         49, (8, 3, 4, 3, 3, 0, 0, 2, 2), (('FN-I', 2), ('FN-J', 1)), ''),
+         '581ec0d15731be4e5d1d22faa5e6043b764efa9aeeeff3cc3f6f3cbd04d4af81',
+         49, (8, 3, 4, 3, 3, 0, 0, 2, 2, 2, 0, 11),
+         (('FN-I', 2), ('FN-J', 1)), '',
+         '5c145118b7e7b9062707900aa871fc5cdff9b2198653b3270d80e4a01d1bcdc3533eaa5a2731e06d7da2a0ac018183f1'
+         'e9695365e2315850b446ac7922d2ca2f433e6d7374ebddcbdf46f88c53169d4f3364d23c1e0bbd1faadb26414a1b1745'),
         ('rejections/nominal/long-100/prompt', 0, '0c1a899cbeb7b937',
-         'dd2ba5e217e3f3afc9ae30d0e94d6c3ff108b0118664b09302a0046817ad23b3',
-         51, (33, 3, 2, 2, 1, 0, 0, 1, 2), (('FN-C', 13),), ''),
+         '5bee1483f9cf418a53dda3bf8f7744431d366f577264e00ccb686e17156c97be',
+         51, (33, 3, 2, 2, 1, 0, 0, 1, 2, 1, 0, 15),
+         (('FN-C', 13),), '',
+         '5c14516d17505f82b64459e0b0443c9926b07651cde2f591ce11e6245d1387d51548c12199f73fc59c1d94fb8682876b'
+         'bb5378cb3d1a16c81f43a3c76a8dd10e5b2b7139d2c92072ce39f3f1b4fc11e086a224c3d60868cd38f3db0f89c6d837'),
         ('out-of-a-short/nominal/short-100/prompt', 0, '58d5f3bcc297697c',
-         'ea71fa5a7f12c83085f3151975480dc83eaf9a214763f5b8261995bad589198b',
-         54, (7, 3, 2, 1, 0, 0, 0, 2, 8), (('FN-I', 1),), ''),
-        ('asked-again/nominal/long-100/ack-held', 0, 'e52f02896e37ef2e',
-         'a72332eddc2be385a7b46cbd71e87e5c135555a7506b6a2b3eb920b89962062f',
-         50, (8, 3, 1, 0, 2, 1, 0, 1, 1), (('FN-AD', 1),), ''),
+         '1b7b78d5544bcaa7e42e22dbbb5fa8a390905d3020f530d3494175e6cfea9f3b',
+         54, (7, 3, 2, 1, 0, 0, 0, 2, 8, 1, 0, 12),
+         (('FN-I', 1),), '',
+         'ae5f737be130681b86a5c7bdefb86849b6b3b1734ca1f9b22b1278cbe5148b587e516183ab0e80b914971deeec03e4ee'
+         'b7bc2b2cdf567981785fada05f2d63307ed17feb7aa5944319cc0dc285c8c7418c70836a297db11baaf635f903a24234'),
+        ('asked-again/nominal/long-100/ack-held', 0, '2c7e2534314baf61',
+         'afe33b8351bba7b8b87eb1001939e944ebbeea0c096d2bf6610b849d499b7285',
+         49, (8, 4, 1, 0, 2, 1, 0, 2, 0, 2, 0, 17),
+         (), '',
+         '2edabf04df2b230ae699992a252d25076e61fae5c7d0acbbf0039acf88a4709f73903f84d78bafe0324d18890c9f9ad3'
+         'fcff3a79239572786bdbdb8cc3ae590b55efc74e155e77146e655e18537e3b3b803e268b088841ef62044ecd372ac42e'),
         ('in-from-flat/open-orders-unanswered/flat/prompt', 1, '0c2ed5b87d1f522b',
-         'dc2ee167a170472b8fb46476b407a6b0f61429ea04bff4e2682efde3df8f7d4d',
-         53, (13, 4, 0, 0, 2, 0, 0, 0, 0), (('FN-AK', 2), ('FN-W', 77)), ''),
+         '750eedd7afb5ba772a95250e5e16899879c3255de7f93afaf93c7de1f98b2c9e',
+         53, (13, 4, 0, 0, 2, 0, 0, 0, 0, 1, 0, 21),
+         (('FN-AK', 2), ('FN-W', 77)), '',
+         'bd89d52bfe7c84f2d500cf6890dabf8ec134928b82b3efba39630e45d73e4be30183932a95c06d11c2b3d28fa7a39331'
+         'd59abc95788db2b2a663e6ab1e9607b52bdbd9f3eea3a5b2239ebbcf834e72a9609e843e8a2efb348c00387fbd788f3e'),
         ('lag/nominal/long-100/exec-late', 1, '1cab1aba6b0aa718',
-         '5596a44bcae3ae6f7fc7860c4826f93bfc383dd380399f811a632e2cd1aebfcc',
-         53, (13, 8, 2, 2, 1, 8, 0, 2, 0), (('FN-AB', 5), ('FN-J', 2)), ''),
+         '6b9e84c0ca74ec175ba9eaea80074370288c0cae2ffe893dfde09a0e2e9c9d15',
+         53, (13, 8, 2, 2, 1, 8, 0, 2, 0, 2, 0, 17),
+         (('FN-AB', 5), ('FN-J', 2)), '',
+         'a74f9d07c20d844f06fa9faaa117712d8e5cc5f162f3a806c1905636e3a181f401efb5e081f7da42a0712a0bbccce234'
+         'ac4fcf3b34aef0abde4a712b84135a37842d0e2c9e41d892a21187a25d0e577232eba49e08d96668434e29d4b131c2cf'),
         ('out-of-a-long/pnl-unreadable+netliq-unreadable/long-100/prompt', 1, '4b4c97e7760f3cb7',
-         'b8f772f1de6d1a3ad34c3f3f9cabef20c6d187b1829ac113c05ad6d6c119980c',
-         50, (3, 2, 3, 1, 1, 0, 0, 0, 10), (), ''),
+         '43b15fc1cb8192628c5f1718feb09a3610445e90e0b03e328dad5b5e05108f40',
+         50, (3, 2, 3, 1, 1, 0, 0, 0, 10, 1, 0, 8),
+         (), '',
+         '66a9c340da8d4c7f22a9de4afd977d5ef09999a9e42eb4978b3f67f4886091080c79676a68a456f4bf1f1ba7383359f8'
+         '227947a856b5c4695ea185a7bd99347d4b32276358603e574d70ad8e91f47cbd59c8a50d3cb3e4c0ce677c3b88ce72f6'),
         ('refused-from-flat/margin-refused/flat/prompt', 1, 'bd6c2aace02bdc9b',
-         '41e4e599b472ec599b09b6ec88230c2ad47e65e233a0c61d640b94d7fc9ca30c',
-         52, (0, 0, 2, 1, 2, 0, 0, 0, 6), (), ''),
-        ('every-class.unacknowledged/nominal/long-100/ack-held', 1, '46bcd5f7a4db47aa',
-         '7b9533d5a5fa0a0538862924db8d5f452d42c97908817bed534fa0c6343b9b2e',
-         61, (24, 3, 2, 2, 0, 0, 0, 2, 0), (('FN-B', 4), ('FN-C', 2), ('FN-H', 18), ('FN-J', 2)), ''),
+         '5394b399a3c6836cfee201d7918cc1ad13d80e2cd53599e75bec3c918b491007',
+         52, (0, 0, 2, 1, 2, 0, 0, 0, 6, 2, 0, 14),
+         (), '',
+         '1b7bba0ee8f12bdc3ef88b0b0aae51ca4b1e5838d8320d26a971ce9725358ea632eceb09c9f03aa9df71b8d79cd22f96'
+         '29dc69073e379728fdee178105c55403dbe458d5f31fddf8f9e181f30eba01c121894ea8ad8e6122260829624f93b038'),
+        ('every-class.unacknowledged/nominal/long-100/ack-held', 1, '145efc0e95f26914',
+         '73f5fca711cc860e27cb35b7e7e7bf9872df68b614c3818df5b0656a7bbbc897',
+         61, (24, 4, 2, 2, 0, 0, 0, 2, 0, 1, 0, 23),
+         (('FN-B', 4), ('FN-C', 2), ('FN-H', 18), ('FN-J', 2)), '',
+         '47f8f9b970eef8aa923604c9c04f15aa0c31caa36ad1b0e2599a80de61323cc6d7f37ca83f954565a090bf907b50555d'
+         '9fbc050924b7bc8542477521b126a37596021dd6b42ddd1bcc2c79f0dead9e568a67d7b9ed29bc3b16eb81ec9bdc5a5d'),
         ('two-owners/nominal/long-100/prompt', 1, '8f4228667fc01677',
-         'c0f01d51601b711f00239e881f7427223d7a53563d5b8c5ac0b7ec3018fee653',
-         49, (6, 2, 1, 0, 2, 0, 0, 1, 8), (('FN-J', 1),), ''),
+         '2848e643f28156f5edcee5d5542814f7deef6b4a263e38dd55164256aa35b889',
+         49, (6, 2, 1, 0, 2, 0, 0, 1, 8, 2, 0, 9),
+         (('FN-J', 1),), '',
+         '5c1451987d49b1b561e0d0c3ad8bfb4e97db77d00491f35acaea068bd2c873f4d9591459e83bca167de6b2e883485ba5'
+         '00639330e2bd92cff401b5d1d44dd9fd57ef05a072bc910bdfb685f5672dea03ac03e8fc3eb1b81505bd50a552a8cead'),
         ('approver-tier/approver-tier/long-100/prompt', 1, '9f027cc7869217ed',
-         'fd58dcc984ca5ecd590e185640bf8074b94183bca4c9796200e793f7e8ddffe1',
-         48, (9, 10, 1, 1, 1, 0, 0, 1, 0), (), ''),
+         '8a21db79ab082c01bde76d2faf6f2a7830063a7550dabe8ef806aaa57754ae84',
+         48, (9, 10, 1, 1, 1, 0, 0, 1, 0, 2, 0, 14),
+         (), '',
+         '3a615a9571f335f9f6943f8d40edf8fb5f67a9eff4055910bea244aee5a9495e3fb3e4ab4047569fbbddf3bccf7295a7'
+         '5322a2295ee6ecd0165d97e92cd5ffe57933460573ec0310bacaf0d5d893e9dc060f85d4dcb9e935197f681b53a0cb9b'),
         ('slow-broker/nominal/long-100/ack-held', 1, '8a8db79e9aecec06',
-         '48b1021953c0a314fec0eae109293217498e707007ea80e386582ccfc518c0f3',
-         55, (18, 4, 2, 2, 0, 2, 0, 2, 0), (('FN-J', 2),), ''),
+         '66fd07109a6ba1088dbe313bc44532db2a5b045ebaffe2634801caca4fe1751e',
+         55, (18, 4, 2, 2, 0, 2, 0, 2, 0, 1, 0, 19),
+         (('FN-J', 2),), '',
+         '2edabf204effbc0369446d86661a4be52df8833600604ea2ac0c746b3ffcd6a4dba90a9b5c090658bacb14e1affdbc80'
+         'fc9b58d978357fa3d5f6a68ff1e2319aab3112cb71250d1bda411ad3801d58995fb33596c7a925724d7384bebc465c5d'),
         ('link-and-process/nominal/long-100/prompt', 1, '3c5921cc54f98a49',
-         '29cd60ca84a61d1c8e353d56f7507ed6f19674aa3839e9c2ff66cc492dd23f47',
-         47, (8, 4, 2, 0, 1, 0, 0, 2, 5), (), ''),
+         'b939bd9f80e9cb676ff17c38f11c04f3c3eb9b48623bc785384dac90bbc2d484',
+         47, (8, 4, 2, 0, 1, 0, 0, 2, 5, 2, 0, 10),
+         (), '',
+         '5c1451f26a9c607bb52a5a6436477fed032dea08b493325522231410e1457060aac6481ffa0a736eee8e9dbc1bccf7cd'
+         '613f46d49b9bdc1ce7e5ca83f274798835f7910973531d53e4673253166060dcde12bb4218a84fcdbc75b79abe56f47b'),
         ('every-class/nominal/long-100/prompt', 1, '0029c041829cbdfd',
-         'e6010446b8453d74a4bb89171aec2586be6322ad552d57b82afe6dc4dbbaf6c4',
-         52, (12, 4, 2, 1, 2, 0, 0, 1, 0), (('FN-H', 8), ('FN-J', 1)), ''),
+         '64b6db66a35dc02dd1ce14e582eefb0f33ddd98069d15e4d66534e3d05ac5417',
+         52, (12, 4, 2, 1, 2, 0, 0, 1, 0, 2, 0, 16),
+         (('FN-H', 8), ('FN-J', 1)), '',
+         '6fec543f741ad40855dda6336d0995400167a08f3542cbdff9b5e5e73a23094bbd022ad27bb462cd9057e5fbcde2f5a8'
+         'fcda47a1960617f6606af6036881c19d8ba6662dbda9053e56a8e3e9ffb96595ec63fe5d0ddf02a95bc35b2712d8e881'),
         ('beside-an-exit/daily-loss/long-100/prompt', 1, '22b2491e7796ff96',
          '1b5715116858b327dbbcdfdd08c81e0776ad2be8c4297b1765a1704e6b1ea865',
-         55, (1, 3, 2, 1, 0, 0, 0, 0, 19), (), ''),
+         55, (1, 3, 2, 1, 0, 0, 0, 0, 19, 0, 0, 3),
+         (), '',
+         '6ada799d7b65cea242e1b902c5e249155f425d1950da27ebf16cba2193b37aa11ee340bebd6138c5d1b5834fe18d893b'
+         'a032f36b81fe1abf8da10611f92e594c9cdbe03b6d49f3080e10daacda84d49dc734e155e9c544d545527bc9e5071144'),
         ('proposals/approval-required/long-100/prompt', 1, '927903fb7ed6c4ae',
-         '92ae70fdcd29a27117b5ed4b81b51ffec981af018bbd9ba7c9ec1e85399e7ecb',
-         50, (7, 4, 2, 1, 3, 0, 3, 3, 7), (('FN-AD', 1), ('FN-J', 2)), ''),
+         'b80819703d70c226bee154bc15ee51bb9dd363ac3591c306445f5f9769f8d310',
+         50, (7, 4, 2, 1, 3, 0, 3, 3, 7, 2, 0, 9),
+         (('FN-AD', 1), ('FN-J', 2)), '',
+         '90bcdbd43d2e29d64ccd7d815d3ddccaf103a2b962392921ad3a757242355090455e4f6b77b262f69673aa2c94640015'
+         '27a520bab5c94ee6f3e2d8b72939c20c294eae1496f64e21e1cb15d52285a055b295c3381ec1ed8c49b90e3e6b76dcb6'),
         ('conversions/nominal/long-100/prompt', 1, '4fb547ee07d70549',
-         'a44c5c4d99e6d6533a22c639ea52a68a6f83724feaf4111d8897f005ae8a1c8b',
-         48, (10, 7, 2, 2, 1, 0, 0, 1, 2), (('FN-I', 1),), ''),
+         '0c96c96008991fd6a2518a4723bc64c8d06b3532a6e768ca67085230742a4fbc',
+         48, (10, 7, 2, 2, 1, 0, 0, 1, 2, 1, 0, 12),
+         (('FN-I', 1),), '',
+         '5c1451ea60e4b10756a8ea9b320587aad2483c6b7ff028f8db49a8e459039333d5534ee7d09a35c7e7878764999ca756'
+         '0bee9e64ceb6f3f7c3f81bb512053d425b85bd6960ec935a433ef74675e903fb565fabecdb363e96973162f57bb442be'),
         ('boot-interleavings/nominal/long-100/prompt', 1, '2bebda34462a2d7a',
          '5c261c10039b2ba1f2ea0444fb4332f5890fc59ceb5c1a030f5d5ff7cb66a9bb',
-         48, (10, 7, 1, 0, 4, 0, 0, 3, 5), (('FN-I', 1),), ''),
+         48, (10, 7, 1, 0, 4, 0, 0, 3, 5, 0, 0, 9),
+         (('FN-I', 1),), '',
+         'cac167812c26930fb5071f01933a37bb602d64e5518bcb1243c5c186bb3e3d4feadd1134d2b2f46c98c2748ce0e710a0'
+         '6eb098f0733c6b0dc0f23c58d82c44f68ceeb5f2821c0f731866ec51a03bde23cd5e4f0228a51eb96e847afab1844b10'),
         ('attached-legs/nominal/flat/prompt', 1, '2e78155cba396846',
-         'b60a037b7b9541fab6f29bec4e7afc32f8384cb454b1fcea7ae9e8c539454f5f',
-         52, (18, 6, 3, 2, 1, 0, 0, 2, 2), (('FN-AD', 1), ('FN-AF', 1), ('FN-C', 3), ('FN-J', 3)), ''),
+         '4e31291bc2ae1e0de478ae2e12bc09b4bffb84c08f093a5d1262e5b2596e29c3',
+         52, (18, 6, 3, 2, 1, 0, 0, 2, 2, 2, 0, 14),
+         (('FN-AD', 1), ('FN-AF', 1), ('FN-C', 3), ('FN-J', 3)), '',
+         '212ffe15a779b9794dfa40c6bcd31a5fe914aa896f9921a924938d476e6a5f8189b985f4c37980e32ccf591aea1fe6e5'
+         'f2ecaa2d87b506bf469d14fc91b9869f9b51c4b1a467acd04a2ee16d41dc6aa01381f49376980840a7c8bee1a87f9f84'),
         ('sessions/overnight/long-100/prompt', 1, '9d9e783f7e74cf63',
-         'e430e7d96b1a97d1d105f0da4584705170bbfceee0cacd092f15bc7c6b50834c',
-         55, (12, 6, 3, 3, 1, 0, 0, 4, 6), (('FN-J', 2),), ''),
+         '234975b9df5a23160c858eac48c3b6acddcf2b4d8914a1a71b87ff0d4028b8f5',
+         55, (12, 6, 3, 3, 1, 0, 0, 4, 6, 2, 0, 13),
+         (('FN-J', 2),), '',
+         'e01d1dca99c05b4dba2e9db1386132cf162dcdaf128625f56237b2ffb92e1971903fd47c4876fe26be639979b8c0da37'
+         '6dd0417b17f19e0826551888db1a7147fda60e9d4bd70c384f34645bb4ed197864bb7afefad3081a300777e1d63ead80'),
         ('second-instrument/nominal/long-100+y/prompt', 1, 'e8032935902f3be4',
-         '00df5cdc751b73c310432b1a786a8fee00dddb552b9df6c704fd5312931000bf',
-         51, (17, 2, 1, 1, 1, 0, 0, 0, 5), (('FN-AD', 1), ('FN-H', 13), ('FN-I', 2), ('FN-J', 2)), ''),
+         'ea6c1df1d73cc340e1eaf45fefee816bf80c269ffffc1e5bef9c9b747ffe3fd1',
+         51, (17, 2, 1, 1, 1, 0, 0, 0, 5, 2, 0, 14),
+         (('FN-AD', 1), ('FN-H', 13), ('FN-I', 2), ('FN-J', 2)), '',
+         'e28d583bf48684076f6ec2638ac820e672bfc775396962ee611a400cea85477a674ccd2dd10f74cb86bf6a1bdae4dc32'
+         'a860b8add1d80390b55983cc2dac6fea082d19ae1a77056a085f6c1375dcc7d41dcf1360fab9f340f73d0252422d82ae'),
         ('turnover/turnover-cap/flat/prompt', 1, '901569c09db26cb3',
-         'bf01fc1b1045c5137179656d2de6922e6e0081bfb0df540f4acb603620171ea2',
-         53, (7, 4, 1, 1, 0, 0, 0, 1, 0), (('FN-J', 1), ('FN-M', 10)), ''),
+         'bad4ce45f4645ca825ff36b7a603f07b053f521564e1ecb1bf207caa747d8ef2',
+         53, (7, 4, 1, 1, 0, 0, 0, 1, 0, 1, 0, 19),
+         (('FN-J', 1), ('FN-M', 10)), '',
+         '26526d684fb6d8cb6c8683941bdd68ec90a144bdc7bb079bc3f717e17b111aa78ac1ee5ff4a16c53c77193d4b44a34f6'
+         'e79d9d902262f9d08c7f4a8aff9deb2003148030a4b5cc8e676078a48319c5b2e499ef26545cb02921225241076d7b7f'),
         ('outage/nominal/long-100/prompt', 1, '694632972956f4a0',
-         'd7f0f9b51b3cce498ad279d5717d7c0f6c6ea257489b8e0fa46552e1ab4d3d0d',
-         50, (15, 5, 1, 1, 2, 0, 0, 1, 0), (), ''),
+         'b22c9889cd9593487bed8bede511163e76cd632bd92e4d9dbafbabb90c6e5348',
+         50, (15, 5, 1, 1, 2, 0, 0, 1, 0, 2, 0, 15),
+         (), '',
+         'b5bbaa8d2bb2d9f1e5ab0033771bca600bbb1bb46da0a5850c9e3a2fa643c8a6892da92a38074428e8f87cd65ac76427'
+         '2967574252fe1bc0f4a765dfe9b543df7219cf32436e0c6e74cfeab01bf5a055460453942c80e9a43a22bf560d5aaf7b'),
         ('unreadable-quote/quote-silent/long-100/prompt', 1, 'b8c224e563b1f113',
-         '36a3273f0822e1ea7ca430b65758d7b8807749ea51008adbb865e20f964d3465',
-         54, (0, 0, 2, 2, 0, 0, 0, 0, 21), (('FN-I', 15),), ''),
+         'f18ef1841c703e6f3ac2d84b877735fdede7568ca5225883dddb9723bf0c7394',
+         54, (0, 0, 2, 2, 0, 0, 0, 0, 21, 1, 0, 1),
+         (('FN-I', 15),), '',
+         '55cfab2139497896f35af4c4c441c7d367ef809f655f3b784558d0f86121ed47f68227fc8b9f18203b5671fe549e704a'
+         'bb01c8608aa550cba055343ce4cb2ae6c7b2411062fbd3fd8f9ab749ae7ecacbc405ca2696d8699c0488ba5cdfaac3f4'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 1, 'cf99b97ca4719230',
-         '049e58c6016fc0ed9b4e06afa2939cc8b9f69fbaeb5fcf4d49336b56e60ec2a0',
-         54, (15, 5, 2, 2, 3, 2, 0, 2, 4), (('FN-A', 7), ('FN-I', 1), ('FN-J', 1)), ''),
+         'a59a23e3f0fb48ad7ae6c7aef00fb3a2687783095557384a81f5f814194d4953',
+         54, (15, 5, 2, 2, 3, 2, 0, 2, 4, 2, 0, 13),
+         (('FN-A', 7), ('FN-I', 1), ('FN-J', 1)), '',
+         '2231baada60c4e77f4a6646d99acca7a2b8f482d972be046a561a872e2fd2bc424d0c5fbc430df010bae91377e4545e8'
+         '5225bd04808f3f44e13340ce19b5b2d901bc8c6ed8e714f8d25c7ee27da70c2aceb18240536b67f24909193e293c85fa'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 1, 'd29f516ca7246de9',
-         '96aef03ba0058c0f83cef56426bbc9b80d219d6b3f1f97c3ba82ff0709d6feb2',
-         58, (7, 7, 4, 3, 2, 0, 2, 5, 6), (('FN-AD', 3), ('FN-I', 1)), ''),
+         'b46b910e88b8ed2071772c3a49ec9d22718cd73a8698cf35618b69dee2d95dc9',
+         58, (7, 7, 4, 3, 2, 0, 2, 5, 6, 2, 0, 10),
+         (('FN-AD', 3), ('FN-I', 1)), '',
+         '3c27b9d3d050278cd93259638d2570df8f1d647cef405fab2a32093597f65af9423708cefaab3f3223c2c7456a84b774'
+         'e2f40473a59437cde8a2a6c9d0ab93d537b54ee44b65acaaf505430015e9576c933ea75a8293d2719045eb03179d58d9'),
         ('contract-shapes/nominal/long-100/prompt', 1, 'e8c7f3a1409cfead',
-         '87afc9342786cae1ded05e2e1c9d3cf76e5a762bdd7fb2ef6ae1593729e664c9',
-         52, (12, 5, 3, 3, 0, 0, 0, 3, 3), (), ''),
+         '7fde24b40a579d417a9a88796e93d26de931e498938776e32c58695fc525c0b7',
+         52, (12, 5, 3, 3, 0, 0, 0, 3, 3, 1, 0, 13),
+         (), '',
+         '5c14513add1eca178c69477056b5e4b81203569aa21a0f3029adb977912a3a1448a4797e40b94368e5fc0c149e0b399b'
+         'cf4e8d4054d081e661e2502f5fe55258b182b44383a366c6a9cb8255014b7d8f700d0a33f2aaae99ec9988f2fcad7bc2'),
         ('concentration/concentration-cap/flat/prompt', 1, '48926e396ad85181',
-         'dd79526491e0eaf1d2e3d29fa4749e978fb0937cf54d8b7f444a05004d873c3e',
-         49, (5, 3, 3, 2, 0, 0, 0, 3, 10), (('FN-J', 1), ('FN-L', 1)), ''),
+         'e9c97bbcf38ec014a52a4fc4714c8996c6b266e0cc140a2fd39bfb5f11b08479',
+         49, (5, 3, 3, 2, 0, 0, 0, 3, 10, 1, 0, 7),
+         (('FN-J', 1), ('FN-L', 1)), '',
+         '093081be6a482000332de5370e38010d15b359097239b88457a751e5b6400012584c9a2143d25ca1db7c6e94393f4cb8'
+         'a7d17d14c77a45d707058aae87b6e97159b1df142e6f328b6a0cfd51c55e24b51eda0032a5007fc9de3ddff12c45f7e3'),
         ('malformed/nominal/flat/prompt', 1, '34c91d71e7d03df9',
-         '071fff38d6e980da69976f30e2199b1c64ddca43de17724707217bce2c2b3643',
-         51, (2, 1, 2, 2, 2, 0, 0, 0, 7), (), ''),
+         '33a0ae4bef2a8a23ed050d5e370f90363cc7fec71d2d8e6a8d0bb662f9ae75c8',
+         51, (2, 1, 2, 2, 2, 0, 0, 0, 7, 2, 0, 12),
+         (), '',
+         '212ffeba055f05b9513db291dd1dd1679ac6f58a6d7531ea0a4d75c4904b7f5220b321e360f79d4a563524e9497512a4'
+         '182817805cf81075b68086ca3403d26dc99bacfb71a4aeb9ec00f66a8f3acb7eac17cca73753422c760002492bdefde2'),
         ('blank-statuses/nominal/long-100/prompt', 1, 'a948723e6a0fc902',
-         'f33e45772f41fd95bc7486fa00648a29898ad3692615b5f79eb187f52fa5e7e3',
-         50, (13, 2, 1, 1, 0, 0, 0, 1, 1), (('FN-I', 1), ('FN-J', 3)), ''),
-        ('rejections/nominal/long-100/ack-held', 1, '81f5c1d7601f934f',
-         '2f1615fe5965cb6fb42ed671104d6f1325d5bcee570260c66f03ec61ab64e36b',
-         55, (6, 0, 1, 1, 1, 0, 0, 0, 19), (('FN-B', 2), ('FN-I', 12)), ''),
+         '693ebd922a2f06417494bea6e468147c25b8a4cfcb2f65837033a5d989aca69b',
+         50, (13, 2, 1, 1, 0, 0, 0, 1, 1, 1, 0, 17),
+         (('FN-I', 1), ('FN-J', 3)), '',
+         '5c145118b7e7b90627e53f4a706e546df23e97045b40eea48a797f80ca1e2a4da91c9418369918790671e38f75fdf452'
+         'ae44ba4c52ad16e5abba0184f959bf72f9ac0f9835d29da7378f5817626ce2ef95775e02e8c6c0a68c81afc245af7720'),
+        ('rejections/nominal/long-100/ack-held', 1, 'f588b19f04246a16',
+         'c3c4be492af772109355f7d43486a6b8aa90ede0889dbc3eacaa05ac46c4ad12',
+         55, (8, 1, 1, 1, 1, 0, 0, 0, 19, 2, 0, 4),
+         (('FN-C', 2), ('FN-I', 12)), '',
+         '2edabf9696fa6259b6558f4d91bb172e415940d6a5369a756adc81a10fb2d427c39eb0d5adc0e76ef1a2827e6de57633'
+         '24a7cc87d3ef2af1ac3e7b89327e52ea755413159b808c45fc6552c7524c6227ea4ef5343e7cbce021fa720f4a2edcee'),
         ('out-of-a-short/overnight/short-100/prompt', 1, '450b333bdceabfbc',
-         '192da827f3be5de07a783a0942d582861c61a6a4f45079e1e39a36f0a7c92eee',
-         46, (0, 0, 2, 1, 0, 0, 0, 0, 12), (('FN-I', 9),), ''),
+         'd6d3b7751a95499434637838ca66e3055bde9eb8f2a0dccfb7a15c43bc953f27',
+         46, (0, 0, 2, 1, 0, 0, 0, 0, 12, 1, 0, 2),
+         (('FN-I', 9),), '',
+         'f56248cbfdd9c8bf050f83c726f07b830cfee6c577c41774e5d9bf82413c8b73540f6300c95c9858012b496473432dc3'
+         'b6b591e2737a637a122b697c0114f2e7bd50276202c5b0da2067547e5df625b12db55cdff1bd81efedf37cc3941d0ecd'),
         ('asked-again/nominal/long-100/prompt', 1, '872bfdd68a18bc18',
-         'b4c4b16a27d023d33960d2f6ba161b01338edad18b989ce5d306b1ca8dcc8a87',
-         49, (13, 2, 1, 0, 1, 0, 0, 0, 1), (('FN-AE', 1), ('FN-I', 1), ('FN-J', 1)), ''),
+         '8c18ca3ddfbc779fcccc75149780a59f99be9c07cd26a90262ea5e3058ab47a9',
+         49, (13, 2, 1, 0, 1, 0, 0, 0, 1, 1, 0, 16),
+         (('FN-AE', 1), ('FN-I', 1), ('FN-J', 1)), '',
+         '5c145112b05f966d113d0d846832a987d8262d6f40cc1656b9f7c2710fe4d6ae6e13ddd63b00874607ec81f869245dff'
+         '5f4c66225f78d8eed2d81715e927b78200910647f85a4ecc5c7c17e3363e57c7fec4bc432d8834b6e4ce5bd0c911de6a'),
         ('in-from-flat/positions-unanswered/flat/prompt', 2, '0d080a66c355cd64',
          'a3098aced375e1f9d457d774e992a13c2f9c06c319717c5191193ceae593ad71',
-         49, (10, 5, 1, 0, 2, 0, 0, 1, 4), (('FN-AD', 1), ('FN-AK', 2), ('FN-I', 2), ('FN-W', 94)), ''),
+         49, (10, 5, 1, 0, 2, 0, 0, 1, 4, 0, 0, 13),
+         (('FN-AD', 1), ('FN-AK', 2), ('FN-I', 2), ('FN-W', 94)), '',
+         'f6f7bf97b6f93ef1362d9a94543f81fa45cb0abd583390290114145bf5c1a7b52dee39443c4a69b26895f5b8c00d773f'
+         '77e8076210224173f489044e20e2b78151194c9f6ae5a31b20e147183b8cfc230b22f4e1f06c9dea2c90505f1d3e4982'),
         ('lag/nominal/long-100/position-late', 2, 'bf3f3a148b7499a2',
-         'a6288011151607004497dbcb3ca9c68e5e7884da343e6f7e757b4442182bd933',
-         51, (14, 10, 3, 2, 1, 10, 0, 2, 1), (('FN-A', 13), ('FN-J', 1), ('FN-L', 1)), ''),
+         '12b8fa07c850d9d50b268128ea8bdc5f8b50d48d6c10f8b14c55728c1c7fb980',
+         51, (14, 10, 3, 2, 1, 10, 0, 2, 1, 1, 0, 14),
+         (('FN-A', 13), ('FN-J', 1), ('FN-L', 1)), '',
+         'ed2d0c1a2852c34152ea3354e20632f0fe4a04bfbc03d2fe0e40ecfd4a05c6902ec36a0ff427feab6148a079010d95e0'
+         'b887f64c2a594a8f7957ce279d9103f2b8a3769602848a08428b5f7b72b65d60c588af8f6db7d356125dfc59d8d3faf2'),
         ('out-of-a-long/filter-denies/long-100/prompt', 2, '9fc23ffdd96fd64c',
-         '9249af93a433802c2677cbbd52000ecedc589b8273eed9f444f79cff7dccdfb7',
-         54, (2, 2, 2, 1, 0, 0, 0, 0, 12), (), ''),
+         'ee842799d5f423cdb4531e105dc2919589bdb8b1099762723467d358924cf794',
+         54, (2, 2, 2, 1, 0, 0, 0, 0, 12, 1, 0, 10),
+         (), '',
+         '6d54cc5de39a3c688a6cbc0fb5c4b46e8a60a6c9deaf133079ce273fe8316526b12f2e4e7d12fe0ce21d3c3786fc3ab4'
+         'd9ec22281e6ced4d889bcb7e45e6335e16cd2bc0cae04b32f42791f98155c9c474f5e05f37fa430d03deab5a3064736b'),
         ('refused-from-flat/no-gate/flat/prompt', 2, '80847656e2d12666',
-         'd054f36150bac98e6bab1168ccc5edf9c361ca6161370a30b6013b37c8ec04d9',
-         55, (0, 0, 2, 2, 0, 0, 0, 0, 15), (), ''),
+         'c5d544acf0b9fa1181c62e141cc914cd00cab2da712a7b1e6cdb82c3997b8bbd',
+         55, (0, 0, 2, 2, 0, 0, 0, 0, 15, 1, 0, 8),
+         (), '',
+         'bbf1a2eca8a8ec0a2f99fe24da4f07efad9c70be78ff813af2b9fdd9c28b6858dfc21c951bfcb74ed033d2c3f307ec20'
+         '05a38944a2f052b86676e65d5a946b1c701211a6913b81697919888c395e72f2453f874b2c82e58d5e447c4d4e4bb910'),
         ('every-class.unacknowledged/nominal/long-100/ack-held', 2, 'fe6c61750cc1164d',
-         'dd29bb2d2752a513fe2ea2480a4707faf223f00f20b76b0e3ab48f020b222c83',
-         54, (18, 1, 2, 2, 2, 3, 0, 2, 0), (('FN-C', 3), ('FN-H', 4), ('FN-J', 2)), ''),
+         'ed012fd160de1819c462cce7761b8eacba7662de20b4f935e181f89c552a14dc',
+         54, (18, 1, 2, 2, 2, 3, 0, 2, 0, 3, 0, 16),
+         (('FN-C', 3), ('FN-H', 4), ('FN-J', 2)), '',
+         '47f8f96d43b4cf8c2678298f56b127d020b9a4a43e11921aff19f548dab2e11104986cd863ccdf345a00f8cd816e0722'
+         '09a7ae450e336f44d000de5800989295e98a67a23b048b5027ad193607f2508977d5d769fd96f96d668d0705a8f99eb1'),
         ('two-owners/nominal/long-100/prompt', 2, 'c3bd7ef32e081f80',
-         'e126d8622140020179e0ecf664a86fb2614c03e9415637591d59ba912219470b',
-         48, (10, 3, 2, 2, 2, 0, 0, 0, 6), (('FN-J', 2),), ''),
+         'f9da4d8fc29cda926ee7cf1c7262323b5b8fc573070e72d7408d8ca7201ea0d8',
+         48, (10, 3, 2, 2, 2, 0, 0, 0, 6, 1, 0, 10),
+         (('FN-J', 2),), '',
+         '5c145118b7e75844b6644e0b91b6cc6b632e542f070620f327bda8ebe267bac9b2ac30ae691c8c8ea606739482a0d280'
+         '1b20a4a634b4010f8ba8dc45a385ab8779dd706dc03165b771b0189adf9ed6aac868e4659e0af1c728cad288ce618be1'),
         ('approver-tier/approver-tier/long-100/prompt', 2, '98e61f5e76447d9e',
          '767ca6356067d1165861a3a3dca9be4c766cb6f0637cafa4e27a6823432f8507',
-         50, (10, 6, 1, 0, 3, 0, 0, 0, 2), (), ''),
-        ('slow-broker/nominal/long-100/quiet', 2, 'd645d6433e46b1a9',
-         '5f476c86b279e5848a56bf11c2ac02767ac71c1aed51e2b60d79d4af85755caf',
-         48, (10, 1, 0, 0, 2, 4, 0, 0, 0), (('FN-B', 4), ('FN-K', 2)), ''),
+         50, (10, 6, 1, 0, 3, 0, 0, 0, 2, 0, 0, 16),
+         (), '',
+         '3a615a91a88fd49da89192d35706928a708f20080fffe5454c89917e55331fec06c95960edf1e54235b8213294e51101'
+         'b750a3aca5c11f2ed1148c0a0467377f4bff7943c90038b395761a58b4493a3cc7fdce69874d4f7ce3d1e92885372b0b'),
+        ('slow-broker/nominal/long-100/quiet', 2, '98ffebfe1540f611',
+         'd4e15c2fa01d02352e2ebc7f013189d15b2434f0b14bb8c2b7205683a625c2e6',
+         48, (11, 3, 0, 0, 2, 2, 0, 0, 0, 3, 0, 16),
+         (('FN-K', 3),), '',
+         'fe2059e6fc544a927f009da2ef58f5b4bdc6eca59d83c59f631860a54938e0394936e3348b2c7494b7e8adcd762aac66'
+         '2c3823fd54853f8284b97508eefdad5839eaf8aaf7c6415ceb5b2f18525ddb88adadd6239300257bd499d0addb83a51f'),
         ('link-and-process/no-gate/long-100/prompt', 2, '65f63af628090b06',
-         'f9257b7128aba76df7809e11c455f10c069d03213d9186a9fa013890afced21f',
-         51, (6, 3, 2, 1, 3, 0, 0, 1, 2), (), ''),
+         'efbad88274da78fb212d3afe1b9851f065b2086f8dcce05ead577799f7d16442',
+         51, (6, 3, 2, 1, 3, 0, 0, 1, 2, 1, 0, 17),
+         (), '',
+         'e25f22c6487fb914fa11454d48fef791eb0b66ece946ce13553caabb9e611cad0bc7b2c4384247ee9af525780375ee7d'
+         '919d8b1d20d01bf610df6d6be6f39fff481750a4fe9f6d3df664f02435625b11ea8f1d6b272804aa8115ac78f1538fbf'),
         ('every-class/nominal/long-100/prompt', 2, '4620d41ed7b82cd5',
-         '135752cd7aec6e01dbd3d1cce2e0a8b323c78d8791d16b67200a4651d86c86fa',
-         56, (17, 4, 2, 1, 0, 0, 1, 3, 3), (('FN-C', 1), ('FN-H', 7), ('FN-I', 2), ('FN-J', 2)), ''),
+         '1b4af36f4fb5b476bd741d9fd649e5fb6516e98f2408e34f8c149b86288fbeef',
+         56, (17, 4, 2, 1, 0, 0, 1, 3, 3, 1, 1, 17),
+         (('FN-C', 1), ('FN-H', 7), ('FN-I', 2), ('FN-J', 2)), '',
+         '6fec5489369a9e631df9e7912ef2c00deb9712db5ceaf59c23b81c964a91fef9d363d90f5c7f6796bec7ae1eff932cc0'
+         'f39dde351ad8e5876d9e65792d73822301ec14c39a049a2c2e39330c1d914cc0b6e877b020b21770ba99e71433370c22'),
         ('beside-an-exit/open-orders-unanswered/long-100/prompt', 2, 'd7e9ad5bf0c42965',
-         '537925ad0e12d0914252a2130d5255a50e17b8762744811f5446c3d04d0b8581',
-         53, (18, 7, 0, 0, 2, 0, 0, 0, 0), (('FN-AK', 2), ('FN-J', 2), ('FN-W', 59)), ''),
+         '8fcaa42d5966f1e8799e007dc7a89656ae1283487e8c96e3429a360644e78718',
+         53, (18, 7, 0, 0, 2, 0, 0, 0, 0, 1, 0, 20),
+         (('FN-AK', 2), ('FN-J', 2), ('FN-W', 59)), '',
+         '783bfa03e17165af59246caf87eedc6ed7611e685cb5d33013ce9d288b3ba8d723302fd68417a6e1df1d52a1e442398f'
+         '82c9173c6d53c7956dd2589e6ad0ecffc2eff8e25de132b1a02687a265aed3d593a50fd67e3a365399fb629bd7081dc0'),
         ('proposals/approval-required/flat/prompt', 2, '3aa3f6b11b349e38',
-         '5781f321c9f7f16655c18b4226db17d2a9c59c591d39970e16604f74dd129c36',
-         50, (6, 10, 2, 2, 0, 0, 0, 1, 0), (), ''),
+         '9cecc3574aa59301414c59d52e00ebbcfe9804dcda7c26e56bae0bbf923f951e',
+         50, (6, 10, 2, 2, 0, 0, 0, 1, 0, 1, 0, 16),
+         (), '',
+         '0c9f33616f01b0feab6caf95ab0cdcba98f5fa32bc2a1cdb905a57a84b158ea0588af12fd4ec8021bdf042fde228cb27'
+         'cd4d0852bcc7f9b86f4098a30b5a61687064bc1e4f93dd5ce348ee478ba9ec6396cba1afa60929018eb7caadbbbd2e2f'),
         ('conversions/nominal/long-100/cancel-late', 2, 'fd5fbfed88cba2cf',
-         '4d34a3b150428a82bfeca8ac5f37b3a50df2abf672576eb7a9f9aa085087b4bb',
-         53, (14, 4, 2, 1, 3, 10, 1, 1, 1), (('FN-C', 2),), ''),
+         'bcd754a9ef0f70ea312dd5f42da0564670d81de936bec893738f70444b3da0e0',
+         53, (14, 4, 2, 1, 3, 10, 1, 1, 1, 1, 0, 18),
+         (('FN-C', 2),), '',
+         '22b9e6597b046868b18dfc4e44f2871e89acebf2e856280470a150ca93dd6f8c16cd86568130f789b29c97af5f99ed76'
+         'a9ffc8a6bf4875f76081077503805bc4681d6b22dddbb606fb73be2ddc3d72decabc6b5fe37a7b873a44049354d8ed31'),
         ('boot-interleavings/nominal/long-100/prompt/zmq-2s', 2, '7cf86174c7c661c8',
          '48ceee536bd7e972ac76dc42ab355e607d56d121292c8a2a941288727ae476af',
-         57, (8, 4, 1, 0, 1, 0, 0, 0, 13), (('FN-T', 4),), ''),
+         57, (8, 4, 1, 0, 1, 0, 0, 0, 13, 0, 0, 10),
+         (('FN-T', 4),), '',
+         '2477b88739ccca81eb23d8e46405da6685a65225028ba5410dc31ae4e28f85711d1c4008ff9229447c9d2eca6b447355'
+         'e372de207b63e4f84b054a17bece3a463937f33b4092de4389608b03b22f5882aa14ee222a5e347c48792d7c4c70b8bb'),
         ('attached-legs/nominal/long-100/prompt', 2, 'd50f253b30ab785d',
-         '7172a023cfa2b82ee8e30820d4121223a9af43d705c6437242c6bfcec0d871ce',
-         52, (5, 1, 2, 1, 0, 0, 0, 1, 13), (('FN-AD', 4),), ''),
+         '5166ca32993ca290414bf4e926741b3f07bef39602f3f911728365722f64a380',
+         52, (5, 1, 2, 1, 0, 0, 0, 1, 13, 1, 0, 5),
+         (('FN-AD', 4),), '',
+         '5c145118b7e7dd7f084b2b514d4c289c86d41f937b83e70e34e37badb78d325e826d2c0b231dda7deca85476e293a6cc'
+         '3fcfc346f6fbfe2726e6e3c22d769a546ef940fabae760a3c81684301e97318bf6d32cb700918bbdadcfdc5b725ba15a'),
         ('sessions/extended/long-100/prompt', 2, 'acfb6ce2aa30a21d',
-         '1198f3145b7e9b7619d3e0506219ebdf9d9a294134bb51b264985d43693c189c',
-         53, (18, 9, 2, 1, 1, 0, 0, 1, 1), (('FN-J', 2),), ''),
+         '3fc328c824a84a8c4d3338156acf38460814a71352e3df226958c005e6450b3d',
+         53, (18, 9, 2, 1, 1, 0, 0, 1, 1, 1, 0, 18),
+         (('FN-J', 2),), '',
+         'b73bf5d5226af5c9bf742af26726d8ef726f379bf053283ab11a762e0e52281030c079e85aa4b30e008a5f2aaad95a4a'
+         '114d072f14b7aea0e0c3f3d41b4e06ed296a8ce1de287fc83084c972351fbe2ddce60bb30efd061b81fb7a6775d2d1ad'),
         ('second-instrument/nominal/long-100+y/prompt', 2, 'ceb4d23d3d55c5fd',
-         '6ca7e5a8648e5d2fe35e5d2c97943c622606e4e6599adcd2da128d045eeedec2',
-         49, (15, 6, 0, 0, 0, 0, 0, 0, 0), (('FN-L', 1),), ''),
+         'e6a4901d6e8ad0eaa2891c12ef3b94ffd9b02fc017cc8690dad76aeeb6ce4148',
+         49, (15, 6, 0, 0, 0, 0, 0, 0, 0, 1, 0, 17),
+         (('FN-L', 1),), '',
+         'e28d58e6e00ac86a65dc9d0f207e2e5d6899bd2b912a61fb25837667b7c9e398a314d4113b371a3720aca106d7143c47'
+         '36d6cf68e925a88aff4a430dd3e057a6a68722ec5406f773e4274b57beab709b3b8812ad7f100d148c76604890bb0e48'),
         ('turnover/turnover-cap/flat/prompt', 2, '9913921aa932c1ad',
-         'e1deffe6ca10b39e70cdce68ad1e80ba55b8f5c0198078dae4a2787cb95af35e',
-         45, (3, 3, 2, 1, 3, 0, 0, 1, 8), (('FN-AD', 2), ('FN-I', 1), ('FN-M', 1)), ''),
+         '3ae98c78e5fc9979add5157911235f2a133dccc663677ba08dd552d2d2fc2ad2',
+         45, (3, 3, 2, 1, 3, 0, 0, 1, 8, 1, 0, 5),
+         (('FN-AD', 2), ('FN-I', 1), ('FN-M', 1)), '',
+         '26526d794c809dfdddabcd9378198decd766c3228efff1277a6b6c9368c344957051958604aec79d86e5c0441f3b1861'
+         '102403abebc01415d04e65f7169fd69872e7e0dfb35aed81ef774c392bed366bab73be4c67d616c36ae005ea84d16bec'),
         ('outage/nominal/long-100/prompt', 2, '619aa3ff647a6392',
-         '360e81cfb85811e6b95a336a96e8b97c9cd78cf7bfacf5881384f6dd934a3d5d',
-         55, (10, 5, 3, 1, 1, 0, 0, 2, 10), (), ''),
+         'eabfa10b4a39f49e1ca8fa8a27a328f3911f96c74c394b554e3a3b117c2e72c8',
+         55, (10, 5, 3, 1, 1, 0, 0, 2, 10, 1, 0, 10),
+         (), '',
+         'b5bbaa40a443a5a41cbf735ea651e46f41e960e9c86954e14c6763f7d7d1d17cffd9c0b0e33cce34f33efa334c2c38d1'
+         '125115e35aa1a0c36bcc74b5c07d8c9e1ca35c7ccb11cd0d5ec5dc3e4bb2b9819833a8540faa399a852411db043f5232'),
         ('unreadable-quote/quote-minus-one/long-100/prompt', 2, 'c2baff44079a87f5',
-         'd390ed403420b64dcfb830f1922d942b8fdf3c24fdb67c7bfd2c89b560f13d1f',
-         49, (3, 3, 2, 0, 3, 0, 0, 0, 11), (('FN-I', 3),), ''),
+         '6ac5507539ee75cd0abf7d98dfd9c16436603ca05020dc8f618e5baddfd75066',
+         49, (3, 3, 2, 0, 3, 0, 0, 0, 11, 2, 0, 6),
+         (('FN-I', 3),), '',
+         'dc95d5006f64588b5411ec483108ff22b115c3c489084b94c08e0587678044ca95b519469749f4ead8b7d7cdc4c16fa5'
+         '81ce9981c13538046da1cd0df935f2eb612f5e72594cc0f9aef387e88ccfbec5c15140cfd604592c06eb7149a2e4d3d5'),
         ('every-class.fill-unreported/nominal/long-100/position-held', 2, '4fb7bc5a0e844f61',
-         'ecc8f77d90308244bfcdeadde18b74e6e251ff546adf6caa1e4fea24a0dcd156',
-         54, (24, 9, 1, 1, 0, 1, 1, 3, 3), (('FN-A', 17), ('FN-C', 2), ('FN-H', 10), ('FN-J', 7)), ''),
+         '14883d60fbdf28fe1588d858b98a01b18363e5a8674659776eb1b0fc515cf528',
+         54, (24, 9, 1, 1, 0, 1, 1, 3, 3, 1, 1, 16),
+         (('FN-A', 17), ('FN-C', 2), ('FN-H', 10), ('FN-J', 7)), '',
+         '2231bad6712920ed9dbec11ca3315de6ff260f56bc2f84f312e509f65f810380a0055dc487464ae925a5f346cbefb5ed'
+         'e97b1dd9307019d461c19ce94f8899198428ce718b33de1e8ad72d319e636e3bda4d19c06b0b74fa93bd0b95549d55ae'),
         ('every-class.cancel-outstanding/nominal/long-100/cancel-held', 2, '0c7b62485961d215',
-         'fc326c7f3b4418f0353fae3b81198fb57b7a4c9702a8d420be6a494310017d90',
-         55, (10, 6, 2, 2, 0, 1, 0, 2, 2), (('FN-I', 1), ('FN-K', 1)), ''),
+         '616f4d6207b734858aeb34225e74e5b9c2b886d7a613187639b750c1c7ba6f10',
+         55, (10, 6, 2, 2, 0, 1, 0, 2, 2, 1, 0, 15),
+         (('FN-I', 1), ('FN-K', 1)), '',
+         '3c27b9c3994cd36fb8edde18eb2631e2ae0f39ae7fb346c36f01095a74e44de0b84e6e50faa9e959020edfce404ddeae'
+         '22d25232ffd6efe711380685eabc87facf7fc425090eaa4b08fdf31565a14a6754f65cc0c22a7e00c2fbe08baedabe7e'),
     ),
 }
 # --- THE RECORD OF THE FIXED SEED: end ---
@@ -2749,4 +3835,5 @@ RECORD = {
 
 if __name__ == '__main__':
     command, *rest = sys.argv[1:] or ['walks', str(FIXED)]
-    {'record': _record, 'walks': _walks, 'replay': _replay, 'minimize': _minimize}[command](rest)
+    {'record': record_command, 'walks': walks_command, 'transcript': transcript_command, 'replay': replay_command,
+     'minimize': minimize_command}[command](rest)
