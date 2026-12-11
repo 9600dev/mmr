@@ -379,6 +379,22 @@ def test_a_stop_and_a_blind_spot_reach_the_model_in_one_message():
     assert 'STOP-LOSS BHP' in message and 'MONITORING DEGRADED: no current price for PLS' in message
 
 
+def test_today_the_monitors_message_is_the_alerts_and_one_instruction_to_propose():
+    """TODAY, word for word: a heading, the alerts exactly as the check returned
+    them, and one instruction - to review, and to PROPOSE. Nothing else is said to
+    the model: a sentence added on the way ("then approve it", "sell at market")
+    would be in this message, and it is the whole of it."""
+    batch = {'data': [{'symbol': 'BHP', 'last': 48.00}]}
+    positions = [('BHP', 'LONG', 50.00, 350, -1.5, 2.0), ('PLS', 'SHORT', 4.58, 3800)]
+    alerts, _, _ = _monitor(batch, positions)
+    (message,) = _hook(batch, positions).inject
+    assert len(alerts) == 2
+    assert message == ('[Position Monitor] 2 alert(s) detected:\n\n' + '\n'.join(alerts) + '\n\n'
+                       'Review these alerts and take action if needed. '
+                       'Use `await MMRHelpers.propose(...)` to create proposals. Be concise — save context.')
+    assert 'approve' not in message.lower()
+
+
 def test_between_two_checks_the_monitor_asks_for_nothing_and_the_hook_sleeps():
     """One check per monitor interval. A pass of the hook before the interval is up
     asks for no quote and injects nothing; it sleeps instead - 30 s at most, and not

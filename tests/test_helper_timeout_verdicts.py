@@ -17,6 +17,13 @@ which names a cause the helper cannot know and is silent about the order that ma
 be live; skills/mmr-skill/SKILL.md then sends the agent to `status()` and a retry,
 and a retried `buy` is a second order. Only `approve` says UNKNOWN (BUG-75).
 
+The three helpers that answer with a document (propose, strategy_deploy,
+strategy_undeploy) say `{"data": null, "error": "timed out after 30s",
+"timed_out": true}`: no cause is guessed, and no verdict and no next step are
+given either. That is not the text BUG-75 registers, so it is xfail(strict)
+under a marker of its own. (Repeating these three does less harm than repeating
+an order: a second PENDING proposal, or a refusal by the CLI.)
+
 What a repair looks like is not this file's to decide: UNKNOWN in prose (as
 `approve` does today) or a typed verdict in place of prose (what the plan
 announces for the helpers). The judge below accepts either, so the strict xfails
@@ -41,6 +48,11 @@ from trader.common.reactivex import SuccessFail
 BUG_75 = pytest.mark.xfail(strict=True, reason=(
     'BUG-75: a state-changing helper whose command ends without a verdict reports "trader_service may be '
     'unresponsive (check IB Gateway connectivity)" (or nothing at all) instead of UNKNOWN and the reconcile step'))
+
+BUG_75_DOCUMENTS = pytest.mark.xfail(strict=True, reason=(
+    'BUG-75, for the helpers that answer with a document (WP-29 finding): propose, strategy_deploy and '
+    'strategy_undeploy answer a budget expiry with a bare `timed_out: true` and a silent death with "Failed to '
+    'parse JSON" - no UNKNOWN verdict and no step that settles it'))
 
 DECISION_22 = pytest.mark.xfail(strict=True, reason=(
     'decision needed: 22 - a caller-supplied intent id on buy / sell so that a retry is idempotent: neither the '
@@ -212,17 +224,24 @@ def test_what_counts_as_an_unknown_verdict(answer, expected):
     assert _is_an_unknown_that_names_the_next_step(answer) is expected
 
 
-_PROSE = [name for name in STATE_CHANGING if name not in STRUCTURED]
+def _without_a_verdict():
+    """Every state-changing helper, both ways its command can end with nothing said.
+    `approve` on a budget expiry is the one case that is right today. The helpers
+    that answer with a document carry a marker of their own: their timeout answer
+    names no connectivity problem (BUG-75 as registered) - it names nothing at all."""
+    for name in STATE_CHANGING:
+        for ending in ('the budget expires', 'the child dies silently'):
+            marks = ([] if (name, ending) == ('approve', 'the budget expires')
+                     else [BUG_75_DOCUMENTS] if name in STRUCTURED else [BUG_75])
+            yield pytest.param(name, ending, marks=marks, id=f'{name}: {ending}')
 
 
-@pytest.mark.parametrize('name,ending', [
-    pytest.param(name, ending, marks=[] if (name, ending) == ('approve', 'the budget expires') else [BUG_75],
-                 id=f'{name}: {ending}')
-    for name in _PROSE for ending in ('the budget expires', 'the child dies silently')])
+@pytest.mark.parametrize('name,ending', list(_without_a_verdict()))
 def test_a_state_changing_command_that_ended_without_a_verdict_is_unknown(name, ending):
-    """What the agent must be told: UNKNOWN - the command may have completed - and the
-    step that settles it (orders / portfolio / proposals / strategies). Not a
-    connectivity diagnosis, and not an empty string."""
+    """What the agent must be told, by every state-changing helper: UNKNOWN - the
+    command may have completed - and the step that settles it (orders / portfolio /
+    proposals / strategies). Not a connectivity diagnosis, not an empty string, and
+    not a document that only says the time ran out."""
     assert _is_an_unknown_that_names_the_next_step(_told(name, ending))
 
 
