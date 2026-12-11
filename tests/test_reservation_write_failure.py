@@ -515,8 +515,12 @@ async def test_an_open_whose_claim_cannot_be_written_is_not_sent(servers, path):
 
 @pytest.mark.asyncio
 async def test_a_resize_whose_claim_cannot_be_written_is_refused_and_sends_nothing(servers):
-    """Only the three order operations fall back to a claim in memory. A
-    resize is a trim, but an optional one: without a durable claim it waits."""
+    """A resize is a trim, but an optional one: without a durable claim it
+    waits. What is pinned is that outcome, not the rule behind it. Two rules
+    give it today: the fallback to a claim in memory names the three order
+    operations, and it judges the request's side and size as a reduction - a
+    resize states neither, so it would be turned away without the list too.
+    Deleting the list alone changes nothing a test can see today."""
     server = servers(held=100)
     _claims_cannot_be_written(server, sqlite3.OperationalError('database is locked'))
 
