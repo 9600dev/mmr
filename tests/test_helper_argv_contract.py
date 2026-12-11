@@ -35,6 +35,8 @@ import subprocess
 from types import SimpleNamespace
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import trader.mmr_cli as cli
 from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGING_HELPERS,  # noqa: F401 (fixtures)
@@ -93,6 +95,27 @@ ORDER_HELPERS = {
     'sell_option: market, a put': (
         lambda h: h.sell_option('AAPL', '2027-01-15', 245.0, 'P', 3, market=True),
         'sell_option', ('AAPL', '2027-01-15', 245.0, 'P', 3.0), dict(limit_price=None, market=True)),
+    # Both option helpers, both rights, both price types: a put is not a call and a
+    # limit is not a market order, whichever of the two helpers was asked. (The
+    # statement for ALL option orders is tests/invariants/test_helper_order_argv.py.)
+    'buy_option: market, a call': (
+        lambda h: h.buy_option('SPY', '2027-03-19', 600.0, 'C', 2, market=True),
+        'buy_option', ('SPY', '2027-03-19', 600.0, 'C', 2.0), dict(limit_price=None, market=True)),
+    'buy_option: market, a put': (
+        lambda h: h.buy_option('SPY', '2027-03-19', 540.0, 'P', 2, market=True),
+        'buy_option', ('SPY', '2027-03-19', 540.0, 'P', 2.0), dict(limit_price=None, market=True)),
+    'buy_option: limit, a put': (
+        lambda h: h.buy_option('AAPL', '2027-01-15', 245.0, 'P', 5, limit_price=2.85),
+        'buy_option', ('AAPL', '2027-01-15', 245.0, 'P', 5.0), dict(limit_price=2.85, market=False)),
+    'sell_option: market, a call': (
+        lambda h: h.sell_option('AAPL', '2027-01-15', 250.0, 'C', 3, market=True),
+        'sell_option', ('AAPL', '2027-01-15', 250.0, 'C', 3.0), dict(limit_price=None, market=True)),
+    'sell_option: limit, a call': (
+        lambda h: h.sell_option('AAPL', '2027-01-15', 250.0, 'C', 3, limit_price=3.5),
+        'sell_option', ('AAPL', '2027-01-15', 250.0, 'C', 3.0), dict(limit_price=3.5, market=False)),
+    'sell_option: limit, a put': (
+        lambda h: h.sell_option('AAPL', '2027-01-15', 245.0, 'P', 3, limit_price=2.0),
+        'sell_option', ('AAPL', '2027-01-15', 245.0, 'P', 3.0), dict(limit_price=2.0, market=False)),
     'enable_strategy': (lambda h: h.enable_strategy('orb_googl'), 'enable_strategy', ('orb_googl',), {}),
     'disable_strategy': (lambda h: h.disable_strategy('orb_googl'), 'disable_strategy', ('orb_googl',), {}),
     'reload_strategies': (lambda h: h.reload_strategies(), 'reload_strategies', (), {}),
@@ -135,6 +158,61 @@ def test_propose_reaches_the_store_with_what_the_caller_named():
     assert (execution.order_type, execution.limit_price, execution.exit_type) == ('LIMIT', 41.5, 'NONE')
     assert answer['data']['proposal_id'] == 7 and answer['data']['order_type'] == 'LIMIT'
     assert [call.name for call in sdk.calls if call.name in CAPABILITIES] == ['propose']
+
+
+_proposed_sizes = st.one_of(st.integers(min_value=1, max_value=2_000_000),
+                            st.floats(min_value=1e-4, max_value=5e6, allow_nan=False, allow_infinity=False))
+
+
+@settings(max_examples=100, deadline=None)
+@given(action=st.sampled_from(['BUY', 'SELL']),
+       symbol=st.sampled_from(['BHP', 'GOOGL', 'BRK B', '0700', 'EUR', 'wds']),
+       # no size at all (the proposal is sized at approval), shares, or an amount of money
+       size=st.one_of(st.just({}), st.fixed_dictionaries({'quantity': _proposed_sizes}),
+                      st.fixed_dictionaries({'amount': _proposed_sizes})),
+       limit_price=st.one_of(st.none(), st.floats(min_value=1e-4, max_value=1e6, allow_nan=False)),
+       venue=st.sampled_from([('', ''), ('ASX', 'AUD'), ('SEHK', 'HKD'), ('', 'USD')]),
+       confidence=st.sampled_from([0.0, 0.25, 0.7, 1.0]), mode=st.sampled_from(['host', 'container']))
+def test_whatever_is_proposed_is_what_the_sdk_is_asked_to_record(action, symbol, size, limit_price, venue,
+                                                                 confidence, mode):
+    """For EVERY proposal an agent names through the helper - both sides, with a size
+    in either unit or none, at the market or at a limit, for a venue or none, from
+    the host and through the container: `MMR.propose` is asked once, for that side
+    of that instrument, that size in that unit and that price type, and the answer
+    the agent gets names the same side. (A SELL recorded as a BUY is approved, by
+    whoever reviews the list, as the opposite of what was decided.)"""
+    exchange, currency = venue
+    sdk = _recording_sdk(propose=lambda **kw: (7, None, None), proposal_detail=lambda proposal_id: {})
+    helpers, fake = _helpers(sdk, mode)
+    answer = asyncio.run(helpers.propose(symbol, action, limit_price=limit_price, confidence=confidence,
+                                         exchange=exchange, currency=currency, **size))
+    (call,) = sdk.made('propose')
+    sent = dict(call.kwargs)
+    execution = sent.pop('execution')
+    assert sent == dict(symbol=symbol, action=action, reasoning='', confidence=confidence, thesis='', source='manual',
+                        sec_type='STK', exchange=exchange, currency=currency, group='',
+                        quantity=float(size['quantity']) if 'quantity' in size else None,
+                        amount=float(size['amount']) if 'amount' in size else None)
+    assert (execution.order_type, execution.limit_price) == (
+        ('MARKET', None) if limit_price is None else ('LIMIT', float(limit_price)))
+    assert (answer['data']['proposal_id'], answer['data']['action'], answer['data']['symbol']) == (7, action, symbol)
+    assert [made.name for made in sdk.calls if made.name in CAPABILITIES] == ['propose'] and len(fake.runs) == 1
+
+
+@pytest.mark.parametrize('action,held', [('BUY', 'F'), ('SELL', 'F'), ('BUY', 'BHP'), ('SELL', 'BHP')])
+def test_the_proposal_that_is_recorded_is_for_the_side_that_was_named(desk, action, held):
+    """The same, down to the proposal store, through the real `MMR.propose`: for a
+    long (F) and a short (BHP) holding and both sides, what is PENDING afterwards
+    is that side of that instrument at that limit - and proposing placed nothing."""
+    helpers, fake = _helpers(desk.sdk)
+    venue = dict(exchange='ASX', currency='AUD') if held == 'BHP' else {}
+    answer = asyncio.run(helpers.propose(held, action, quantity=120, limit_price=41.5, reasoning='range break',
+                                         **venue))
+    stored = desk.proposals.get(answer['data']['proposal_id'])
+    assert (stored.symbol, stored.action, stored.quantity, stored.status) == (held, action, 120.0, 'PENDING')
+    assert (stored.execution.order_type, stored.execution.limit_price) == ('LIMIT', 41.5)
+    assert answer['data']['action'] == action and len(fake.runs) == 1
+    assert not {'place_order_simple', 'place_expressive_order', 'cancel_order', 'cancel_all'} & set(desk.rpc.names)
 
 
 def _plausible_arguments():
