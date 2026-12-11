@@ -121,10 +121,23 @@ def test_only_the_shares_still_open_are_marked(ledger_cli):
     assert row['realized_total'] == pytest.approx(4 * 3.0)
 
 
-def test_the_figure_is_rounded_to_the_cent(ledger_cli):
+@pytest.mark.parametrize('mark, shown', [
+    ('10.337', 1.01),            # 1.011: to the dollar it is 1, to a tenth 1.0, unrounded 1.011
+    ('10.339', 1.02),            # 1.017: the nearest cent is the one above
+    ('9.663', -1.01),            # -1.011
+    ('9.661', -1.02),            # -1.017
+    ('10.0017', 0.01),           # 0.0051: half a cent and a hair is a cent
+    ('10.0013', 0.0),            # 0.0039: less than half a cent is nothing
+    ('10.3333', 1.0),            # 0.9999 is a dollar to the cent
+])
+def test_the_figure_is_rounded_to_the_cent(ledger_cli, mark, shown):
+    """Three shares bought at 10.00. The first five marks tell the cent from
+    the dollar, from a tenth and from the unrounded figure. The last was the
+    only one this test had: 0.9999 is 1.00 rounded to the cent, to the dollar
+    or to a tenth, so rounding to the dollar passed every test."""
     _buy(ledger_cli.store, 1, 3, 10.0)
-    ledger_cli.portfolio.append(_mark(1, '10.3333'))
-    assert _rows(ledger_cli)['orb_a']['unrealized'] == 1.0               # 0.9999 -> 1.00
+    ledger_cli.portfolio.append(_mark(1, mark))
+    assert _rows(ledger_cli)['orb_a']['unrealized'] == shown
 
 
 def test_each_strategy_is_marked_on_its_own_lots_at_the_instrument_s_price(ledger_cli):

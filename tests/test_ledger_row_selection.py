@@ -207,7 +207,10 @@ def test_a_fill_whose_annotation_cannot_be_read_stays_in_the_ledger(store, metad
     assert report['strategies']['orb_a']['closed_trades'] == 1
 
 
-@pytest.mark.parametrize('metadata', ['{"excluded": true}', '{"excluded": 1}', '{"excluded": "yes"}'])
+@pytest.mark.parametrize('metadata', [
+    '{"excluded": true}', '{"excluded": 1}', '{"excluded": "yes"}',
+    # what `set_fill_exclusion` writes when no reason is given, and with one
+    '{"excluded": true, "exclude_reason": ""}', '{"excluded": true, "exclude_reason": "UTC bug"}'])
 def test_a_fill_annotated_excluded_is_counted_and_not_paired(store, metadata):
     _raw_fill(store, 'BUY', 10, 100.0, 0, metadata=metadata)
     _raw_fill(store, 'SELL', 10, 110.0, 1)
@@ -430,6 +433,50 @@ def test_an_exit_whose_last_share_was_sold_yesterday_is_not_today_s(store, today
     assert bucket['realized_today'] == 0.0
 
 
+def test_the_rest_of_an_exit_order_that_finds_the_lot_flat_does_not_move_its_trade_to_another_day(
+        store, today_is):
+    """An exit order for 15 against the 10 shares the strategy holds. Its first
+    fill sells the 10 at 23:59:59; the rest of the order - 5 shares the
+    strategy never held, the capped excess - fills at 00:00:01. The trade is
+    the 10 shares, in one fill, closed when they were sold: yesterday's.
+    Re-dated by a fill that sold none of its shares, +100.00 would be reported
+    under today, and counted among its fills that row would make it two."""
+    today_is(dt.date(2026, 11, 13))
+    midnight = int((dt.datetime(2026, 11, 13) - T0).total_seconds())         # negative offset
+    store.append(_fill('BUY', 10, 100.0, midnight - 300, order_id=1))
+    store.append(_fill('SELL', 10, 110.0, midnight - 1, order_id=2))         # 23:59:59: closes the lot
+    store.append(_fill('SELL', 5, 110.0, midnight + 1, order_id=2))          # 00:00:01: the rest of order 2
+
+    report = store.realized_pnl_by_strategy()
+    trade, = report['closed_trades']
+    assert (trade['quantity'], trade['fills'], trade['closed_at']) == (
+        10.0, 1, T0 + dt.timedelta(seconds=midnight - 1))
+    bucket = report['strategies']['orb_a']
+    assert bucket['closed_trades'] == 1
+    assert bucket['realized_total'] == pytest.approx(100.0)
+    assert bucket['realized_today'] == 0.0
+    assert report['unmatched_sells'] == 0                     # the order's own excess: capped, not counted
+
+
+def test_a_trade_dated_after_today_is_not_today_s(store, today_is):
+    """The journal is stamped by another process than the one that asks what
+    day it is. A fill stamped tomorrow is in the total and not in today's
+    column: "today" is the trades dated today, not those dated today or later."""
+    today_is(dt.date(2026, 11, 13))
+    tomorrow = 86_400
+    store.append(_fill('BUY', 10, 100.0, 0, order_id=1))
+    store.append(_fill('SELL', 4, 105.0, 1, order_id=2))                     # +20, today
+    store.append(_fill('SELL', 6, 110.0, tomorrow, order_id=3))              # +60, dated tomorrow
+    store.append(_fill('BUY', 5, 99.0, tomorrow + 1, order_id=4, price_evaluable=False))
+    store.append(_fill('SELL', 5, 110.0, tomorrow + 2, order_id=5))          # unknown, dated tomorrow
+
+    bucket = store.realized_pnl_by_strategy()['strategies']['orb_a']
+    assert bucket['realized_today'] == pytest.approx(20.0)
+    assert bucket['realized_total'] is None
+    assert bucket['closed_trades'] == 3
+    assert bucket['unevaluable_trades'] == 1 and bucket['unevaluable_trades_today'] == 0
+
+
 def test_one_unpriced_trade_withholds_the_total_of_its_own_period_only(store, today_is):
     today_is(dt.date(2026, 11, 13))
     yesterday = -86_400
@@ -447,10 +494,12 @@ def test_one_unpriced_trade_withholds_the_total_of_its_own_period_only(store, to
     assert report['unevaluable_trades'] == 1
 
 
+# Fills dated yesterday, today and tomorrow (a journal stamped ahead of the
+# clock that says what day it is): a trade dated after today is not today's.
 _LEDGER_FILL = st.tuples(
     st.sampled_from(['orb_a', 'vwap_b']), st.sampled_from([1, 2]), st.sampled_from(['BUY', 'SELL']),
     st.integers(1, 200), st.one_of(st.integers(1, 50_000).map(lambda cents: cents / 100.0), st.just(0.0)),
-    st.sampled_from([-86_400, 0]), st.integers(1, 4))
+    st.sampled_from([-86_400, 0, 86_400]), st.integers(1, 4))
 
 
 # The pinned "today" is the same for every example, so the function-scoped
@@ -561,6 +610,18 @@ def test_a_batch_of_exclusions_removes_the_round_trip_and_says_how_many(store):
     assert restored['strategies']['orb_a']['realized_total'] == pytest.approx(-50.0)
     assert all('excluded' not in e.metadata and 'exclude_reason' not in e.metadata
                for e in store.list_fills())
+
+
+def test_an_exclusion_with_no_reason_given_is_an_exclusion(store):
+    """`set_fill_exclusion` writes an empty reason when none is given. The
+    ledger reads the annotation, not the reason beside it."""
+    buy_id, sell_id = _round_trip(store)
+    assert store.set_fill_exclusion([buy_id, sell_id], True) == 2
+    assert {e.metadata['exclude_reason'] for e in store.list_fills()} == {''}
+
+    report = store.realized_pnl_by_strategy()
+    assert report['excluded_fills'] == 2 and report['strategies'] == {}
+    assert report['closed_trades'] == [] and report['unmatched_sells'] == 0
 
 
 @pytest.mark.xfail(strict=True, reason='BUG-57: a batch of exclusions is one transaction per id, '
@@ -684,36 +745,96 @@ def test_a_strategy_s_row_shows_each_figure_of_its_bucket_in_its_own_column(ledg
     accident: with today's column showing the all-time total, or the win rate
     showing the share of losses, nothing failed.
 
-        gap_c   yesterday's trade has no proven basis; today +50
-        orb_a   yesterday +100; today -30 and +45; four shares still open
-        vwap_b  today's only trade has no proven basis"""
+        gap_c   yesterday's trade has no proven basis; today +12.34
+        orb_a   yesterday +100; today -29.339 and +45; four shares still open
+        vwap_b  today's only trade has no proven basis
+
+    The money columns are shown to the cent: 15.661 and 115.661 are 15.66 and
+    115.66. With every figure a whole number of dollars, rounding the two
+    realized columns to the dollar passed every test."""
     today_is(dt.date(2026, 11, 13))
     ledger, rendered, _said, cli = ledger_cli
     yesterday = -86_400
     ledger.append(_fill('BUY', 10, 100.0, yesterday, order_id=1))
     ledger.append(_fill('SELL', 10, 110.0, yesterday + 1, order_id=2))                   # +100, yesterday
     ledger.append(_fill('BUY', 10, 100.0, 0, order_id=3))
-    ledger.append(_fill('SELL', 10, 97.0, 1, order_id=4))                                # -30, today
+    ledger.append(_fill('SELL', 10, 97.0661, 1, order_id=4))                             # -29.339, today
     ledger.append(_fill('BUY', 9, 20.0, 2, order_id=5, conid=2))
     ledger.append(_fill('SELL', 9, 25.0, 3, order_id=6, conid=2))                        # +45, today
     ledger.append(_fill('BUY', 4, 50.0, 4, order_id=7))                                  # stays open
     ledger.append(_fill('BUY', 10, 99.0, yesterday, order_id=8, strategy='gap_c', price_evaluable=False))
     ledger.append(_fill('SELL', 10, 110.0, yesterday + 1, order_id=9, strategy='gap_c'))  # unknown, yesterday
     ledger.append(_fill('BUY', 5, 100.0, 5, order_id=10, strategy='gap_c'))
-    ledger.append(_fill('SELL', 5, 110.0, 6, order_id=11, strategy='gap_c'))             # +50, today
+    ledger.append(_fill('SELL', 5, 102.468, 6, order_id=11, strategy='gap_c'))           # +12.34, today
     ledger.append(_fill('BUY', 5, 99.0, 7, order_id=12, strategy='vwap_b', price_evaluable=False))
     ledger.append(_fill('SELL', 5, 110.0, 8, order_id=13, strategy='vwap_b'))            # unknown, today
 
     cli._handle_strategy_pnl(SimpleNamespace(all=False))
     assert rendered[0]['rows'] == [
-        {'strategy': 'gap_c', 'realized_today': 50.0, 'realized_total': None, 'trades': 2,
+        {'strategy': 'gap_c', 'realized_today': 12.34, 'realized_total': None, 'trades': 2,
          'win_rate': None, 'unevaluable_trades': 1, 'open_qty': 0, 'unrealized': None},
-        {'strategy': 'orb_a', 'realized_today': 15.0, 'realized_total': 115.0, 'trades': 3,
+        {'strategy': 'orb_a', 'realized_today': 15.66, 'realized_total': 115.66, 'trades': 3,
          'win_rate': '67%', 'unevaluable_trades': 0, 'open_qty': 4, 'unrealized': None},
         {'strategy': 'vwap_b', 'realized_today': None, 'realized_total': None, 'trades': 1,
          'win_rate': None, 'unevaluable_trades': 1, 'open_qty': 0, 'unrealized': None},
     ]
     assert rendered[0]['unevaluable_trades'] == 2 and rendered[0]['unmatched_sells'] == 0
+    # The buckets beside the rows keep what the ledger computed, unrounded.
+    assert rendered[0]['strategies']['orb_a']['realized_today'] == pytest.approx(15.661, abs=1e-9)
+    assert rendered[0]['strategies']['orb_a']['realized_total'] == pytest.approx(115.661, abs=1e-9)
+
+
+@pytest.mark.parametrize('exit_price, shown', [
+    (104.1137, 12.34),           # +12.3411: to the dollar 12, to a tenth 12.3, unrounded 12.3411
+    (104.1163, 12.35),           # +12.3489: the nearest cent is the one above
+    (95.8863, -12.34),           # -12.3411
+    (100.0013, 0.0),             # +0.0039: less than half a cent
+    (100.0017, 0.01),            # +0.0051
+])
+def test_the_realized_columns_are_rounded_to_the_cent(ledger_cli, today_is, exit_price, shown):
+    """Three shares bought at 100.00 and sold today, in today's column and in
+    the total."""
+    today_is(dt.date(2026, 11, 13))
+    ledger, rendered, _said, cli = ledger_cli
+    ledger.append(_fill('BUY', 3, 100.0, 0, order_id=1))
+    ledger.append(_fill('SELL', 3, exit_price, 1, order_id=2))
+
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    row, = rendered[0]['rows']
+    assert (row['realized_today'], row['realized_total']) == (shown, shown)
+
+
+def test_the_command_says_how_many_sells_found_nothing_to_sell(ledger_cli, monkeypatch):
+    """A SELL attributed to a strategy that holds nothing is in no trade and
+    in no figure; the count of them is all the report says about it. It is in
+    the JSON output and under the table - and only when there is one."""
+    ledger, rendered, _said, cli = ledger_cli
+    printed = []
+
+    def table():
+        monkeypatch.setattr(cli, '_json_mode', False)
+        monkeypatch.setattr(cli, 'print_df', lambda frame, **kwargs: None)
+        monkeypatch.setattr(cli.console, 'print',
+                            lambda *args, **kwargs: printed.append(' '.join(map(str, args))))
+        del printed[:]
+        cli._handle_strategy_pnl(SimpleNamespace(all=False))
+        monkeypatch.setattr(cli, '_json_mode', True)
+        return [line for line in printed if 'had no matching attributed BUY' in line]
+
+    ledger.append(_fill('BUY', 10, 100.0, 0, order_id=1))
+    ledger.append(_fill('SELL', 10, 110.0, 1, order_id=2))
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    assert rendered[-1]['unmatched_sells'] == 0
+    assert table() == []
+
+    ledger.append(_fill('SELL', 4, 111.0, 2, order_id=3))                     # nothing left to sell
+    ledger.append(_fill('SELL', 2, 9.0, 3, order_id=4, strategy='vwap_b'))    # never held anything
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    assert rendered[-1]['unmatched_sells'] == 2
+    assert [row['strategy'] for row in rendered[-1]['rows']] == ['orb_a']     # a strategy that only sold has no row
+    assert rendered[-1]['rows'][0]['realized_total'] == 100.0
+    line, = table()
+    assert line.startswith('[dim]2 SELL fill(s) had no matching attributed BUY')
 
 
 def test_a_ledger_of_manual_orders_only_says_there_is_nothing_attributed(ledger_cli):
