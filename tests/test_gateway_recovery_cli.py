@@ -44,7 +44,8 @@ def _block(watchdog=True, **kw):
 
 LIVE_UNARMED = _watchdog(gateway='live', policy='report', reason='live-not-armed')
 
-# The twelve rows of the design, in order: the first that matches wins.
+# The twelve rows of the design, in order, and the one added on 2026-12-11
+# (5b): the first that matches wins.
 ROWS = [
     # 1. nothing to read
     (None, 'WARN', 'not assessed: gateway_lost_after_s is 0, or this trader_service predates the IBKR-session '
@@ -80,6 +81,25 @@ ROWS = [
     (_block(watchdog=_watchdog(verdict='clock')), 'WARN',
      "the gateway watchdog cannot use this statement (it reads it as clock): the gateway container's clock cannot "
      'be read'),
+    # 5b. at its last check the watchdog met something that stops it acting on ANY statement, and that only an
+    #     operator ends. (Until 2026-12-11 these read "armed ... PASS".)
+    (_block(watchdog=_watchdog(verdict='reach-unknown', checks=3)), 'WARN',
+     "the gateway watchdog could not act at its last check (reach-unknown): it cannot tell whether IBKR's login "
+     "server is reachable from the gateway container (no usable Peer in the gateway's jts.ini, or its probe cannot "
+     'run), so it restarts nothing for a lost IBKR session'),
+    (_block(watchdog=_watchdog(verdict='bad-restart-state', checks=3)), 'WARN',
+     'the gateway watchdog could not act at its last check (bad-restart-state): .mmr-recovery/last_restart is not '
+     'a valid cooldown stamp, so neither of its triggers restarts the gateway until that file is repaired or '
+     'removed'),
+    (_block(watchdog=_watchdog(verdict='restart-state-unavailable', checks=3)), 'WARN',
+     'the gateway watchdog could not act at its last check (restart-state-unavailable): it cannot write its '
+     'cooldown stamp in .mmr-recovery, so neither of its triggers restarts the gateway until it can'),
+    (_block(watchdog=_watchdog(verdict='probe-unavailable')), 'WARN',
+     'the gateway watchdog could not act at its last check (probe-unavailable): its probe of the API port cannot '
+     'run, so neither of its triggers can act'),
+    (_block(watchdog=_watchdog(policy='report', reason='live-not-armed', gateway='live', verdict='probe-unavailable')),
+     'WARN', 'the gateway watchdog could not act at its last check (probe-unavailable): its probe of the API port '
+             'cannot run, so neither of its triggers can act'),
     # 6. a drill left switched on
     (_block(watchdog=_watchdog(interval=45, age_s=30)), 'WARN',
      'DRILL: the gateway watchdog checks every 45s (MMR_GATEWAY_RECOVERY_DRILL_INTERVAL is set)'),
@@ -93,6 +113,11 @@ ROWS = [
     (_block(), 'PASS', 'armed on this paper gateway; watchdog checked 12s ago (says-ok)'),
     (_block(watchdog=_watchdog(gateway='live', verdict='no-statement', age_s=299)), 'PASS',
      'armed on this live gateway; watchdog checked 299s ago (no-statement)'),
+    # ... also just after a loss it withheld a restart for, for a reason that ends by itself: the session is back
+    (_block(watchdog=_watchdog(verdict='unreachable', checks=3)), 'PASS',
+     'armed on this paper gateway; watchdog checked 12s ago (unreachable)'),
+    (_block(watchdog=_watchdog(verdict='cooldown', checks=3)), 'PASS',
+     'armed on this paper gateway; watchdog checked 12s ago (cooldown)'),
     # 10. the operator's stated choice
     (_block(watchdog=_watchdog(policy='report', reason='set-report')), 'PASS',
      "report by MMR_GATEWAY_UPSTREAM_RECOVERY (the operator's choice): the gateway is not restarted for a lost "
@@ -136,6 +161,8 @@ def test_the_order_of_the_rows():
     assert gateway_recovery_row(everything)[1] == 'IB reported the IBKR session lost (lost, 700s): P'
     everything['state'] = 'ok'
     assert gateway_recovery_row(everything)[1].startswith('the gateway watchdog cannot use this statement')
+    everything['watchdog']['verdict'] = 'bad-restart-state'
+    assert gateway_recovery_row(everything)[1].startswith('the gateway watchdog could not act at its last check')
     everything['watchdog']['verdict'] = 'says-ok'
     assert gateway_recovery_row(everything)[1].startswith('DRILL: the gateway watchdog checks every 45s')
     everything['watchdog']['interval'] = 300

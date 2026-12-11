@@ -117,6 +117,61 @@ _RESTART = re.compile(r'mmr-restart-v1 at=([0-9]{1,10}) cause=(upstream|api-port
                       r'gateway=(paper|live|both|unknown) policy=(restart|report|off) checks=([0-9]) :: (.{1,220})')
 
 
+_UNUSABLE = ('the watchdog cannot use this statement (it last read it as %s): nothing will be restarted until '
+             'that is fixed')
+# Every verdict the gateway's monitor can publish in ``watchdog_state``, and
+# what it means for a statement that is DUE (lost, old enough, read at three
+# checks): '' = nothing stands in the way that the policy and the hold file do
+# not already say; a text = the restart is being withheld, and why. This is
+# what trader_service tells the operator the watchdog will do, so it has to be
+# what the watchdog does: until 2026-12-11 the trader went on saying "the
+# watchdog restarts the gateway container once it has read this at 3
+# consecutive checks" while the watchdog said `not intervening` at every one
+# of them - for good, with no `Peer` in jts.ini or an invalid cooldown stamp.
+# tests/test_gateway_watchdog_reference.py holds this table to the verdicts
+# the script can publish: a new one there fails until it is classified here.
+WATCHDOG_UNUSABLE = ('stale', 'foreign', 'invalid', 'clock')
+WATCHDOG_VERDICTS: Dict[str, str] = {
+    'started': '', 'off': '', 'no-statement': '', 'says-ok': '', 'says-down': '', 'says-partial': '',
+    'counting': '', 'would-restart': '', 'restart-requested': '',
+    # Read from the hold file itself, which may have gone since the check.
+    'held': '',
+    'stale': _UNUSABLE % 'stale', 'foreign': _UNUSABLE % 'foreign', 'invalid': _UNUSABLE % 'invalid',
+    'clock': _UNUSABLE % 'clock',
+    'unreachable': (
+        "the watchdog is withholding the restart: at its last check IBKR's login server could not be reached from "
+        'the gateway container, so a restart - also one made by hand - could not log in. It restarts the gateway '
+        'once the server has answered at %d consecutive checks' % recovery.REACH_CHECKS),
+    'reach-unknown': (
+        "the watchdog is withholding the restart and will go on doing so: it cannot tell whether IBKR's login "
+        "server is reachable from the gateway container (no usable Peer in the gateway's jts.ini, or its probe "
+        'cannot run; the gateway log says which). Nothing will be restarted until that is fixed'),
+    'settling': (
+        "the watchdog is giving the gateway one more check to recover by itself, because IBKR's login server has "
+        'only just become reachable from its container: it restarts the gateway at its next check if this still '
+        'stands'),
+    'bad-restart-state': (
+        'the watchdog cannot read its cooldown stamp (.mmr-recovery/last_restart is not a valid stamp): nothing '
+        'will be restarted, by either of its triggers, until that file is repaired or removed'),
+    'restart-state-unavailable': (
+        'the watchdog cannot write its cooldown stamp in .mmr-recovery: nothing will be restarted, by either of '
+        'its triggers, until it can'),
+    'cooldown': (
+        "the watchdog's 30-minute cooldown since its last restart of the gateway is holding this one back: it "
+        'restarts the gateway when the cooldown ends, if this still stands'),
+    'api-port-closed': (
+        "the watchdog found the gateway's API port closed at its last check, and it reads this statement only "
+        'while the port is open: its API-port trigger restarts the gateway after three such checks'),
+    'probe-unavailable': (
+        "the watchdog's own probe of the API port cannot run (`probe unavailable` in the gateway log), so it is "
+        'not reading this statement: nothing will be restarted, by either of its triggers, until that is fixed'),
+}
+# With a watchdog that only reports: the one finding that changes what a
+# restart BY HAND would do.
+WATCHDOG_UNREACHABLE_NOTE = ("At its last check IBKR's login server could not be reached from the gateway container: "
+                             'a restart - also one made by hand - could not log in')
+
+
 def parse_watchdog_state(text: Any) -> Optional[WatchdogState]:
     """``watchdog_state`` read strictly: exactly one line of the format, or None."""
     if not isinstance(text, str):

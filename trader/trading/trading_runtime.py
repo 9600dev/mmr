@@ -341,11 +341,20 @@ class Trader():
         _need = gateway_marker.lost_after_seconds(gateway_lost_after_s, live=not paper_trading)
         self._gateway_watch: Optional[gateway_marker.UpstreamWatch] = (
             gateway_marker.UpstreamWatch(_BOOT_ID, 'paper' if paper_trading else 'live', _need) if _need else None)
+        if not _need:
+            # Otherwise only `mmr verify` shows that this half is off.
+            logging.warning(
+                'gateway recovery: gateway_lost_after_s is 0 - this trader_service states nothing for the '
+                'gateway watchdog, so a gateway logged out of IBKR with its API port up will NOT be restarted')
         self._gateway_marker: Optional[gateway_marker.MarkerWriter] = None
         self._gateway_observation: Optional[gateway_marker.Observation] = None
         self._gateway_seen: Dict[str, Any] = {}
         self._gateway_restart_seen: Optional[gateway_marker.RestartRecord] = None
         self._gateway_restart_read: bool = False
+        # What the standing ERROR "the gateway has been logged out of IBKR ..."
+        # has said the watchdog will do (None: no such line stands).
+        self._gateway_prospects_said: Optional[set] = None
+        self._gateway_status_problem: Optional[str] = None
 
         self.disposables: List[DisposableBase] = []
 
@@ -855,27 +864,32 @@ class Trader():
         elif code in (1101, 1102):
             if watch is not None:
                 watch.restored()            # first: nothing below may leave it asserting
-            self._invalidate_account_pnl()
-            self._ib_upstream_ib = getattr(getattr(self, 'client', None), 'ib', None)
-            self._ib_upstream_connected = True
-            self._ib_upstream_error = ''
-            self._ensure_account_pnl_subscription()
-            logging.info('IB upstream connection restored (code %d): %s', code, msg)
-            if code == 1101:
-                # 1101 is NOT 1102. "Restored — data LOST" means every market
-                # and account data subscription was dropped and must be
-                # resubmitted; the API socket never closed, so nothing here
-                # would re-request them (tickers are re-published only from
-                # connected_event, and the 10197 retry loop only runs on
-                # 10197). Treated like 1102 the service came back with every
-                # flag green and ticks, positions and PnL frozen until someone
-                # restarted it. Bounce the socket: the reconnect path
-                # resubscribes everything.
-                logging.error(
-                    'IB restored upstream connectivity with DATA LOST (1101) — forcing a '
-                    'reconnect so market data, positions and PnL are resubscribed')
-                self._schedule_reconnect()
-            self._publish_gateway_state()   # withdrawn at once, not at the next pulse
+            try:
+                self._invalidate_account_pnl()
+                self._ib_upstream_ib = getattr(getattr(self, 'client', None), 'ib', None)
+                self._ib_upstream_connected = True
+                self._ib_upstream_error = ''
+                self._ensure_account_pnl_subscription()
+                logging.info('IB upstream connection restored (code %d): %s', code, msg)
+                if code == 1101:
+                    # 1101 is NOT 1102. "Restored — data LOST" means every market
+                    # and account data subscription was dropped and must be
+                    # resubmitted; the API socket never closed, so nothing here
+                    # would re-request them (tickers are re-published only from
+                    # connected_event, and the 10197 retry loop only runs on
+                    # 10197). Treated like 1102 the service came back with every
+                    # flag green and ticks, positions and PnL frozen until someone
+                    # restarted it. Bounce the socket: the reconnect path
+                    # resubscribes everything.
+                    logging.error(
+                        'IB restored upstream connectivity with DATA LOST (1101) — forcing a '
+                        'reconnect so market data, positions and PnL are resubscribed')
+                    self._schedule_reconnect()
+            finally:
+                # Withdrawn at once, not at the next pulse - also when one of
+                # the account calls above raised: a "lost" left on disk for the
+                # rest of a pulse is a statement the watchdog may still act on.
+                self._publish_gateway_state()
         elif farms.note(code, msg, time.monotonic()):
             # A farm's state, by name. Informational: one farm hiccuping is
             # routine and ``_ib_upstream_connected`` is left alone. The names
@@ -903,10 +917,10 @@ class Trader():
             # What THIS connection has already said is kept; only an older
             # connection's list is dropped. Until 2026-12-11 the reset here was
             # unconditional and wiped the report it had just been given.
+            # (Whose report the tracker holds is decided in one place,
+            # _farm_epoch, at the first message of a connection.)
             if getattr(self, '_ib_farms_ib', None) is not ib:
                 self._farms().reset()
-        if ib.isConnected() is True:
-            self._ib_farms_ib = ib
         self._publish_gateway_state()       # a 1100 belongs to the IB object that delivered it
         # Replacement IB objects can arrive while a prior setup is unwinding.
         # Bind the account feed before coalescing or awaiting other setup work.
@@ -4585,6 +4599,11 @@ class Trader():
         unanswered = int(time.monotonic() - since[0]) if since is not None else 0
         if alert == 'lost':
             at = dt.datetime.fromtimestamp(since[1], dt.timezone.utc).strftime('%H:%M:%S UTC') if since else '?'
+            prospect = self._gateway_prospect()
+            # What this line says the watchdog will do is the watchdog's word
+            # at this moment. While the line stands, _gateway_files_seen says
+            # it when that word changes.
+            self._gateway_prospects_said = {prospect}
             logging.error(
                 'the gateway has been logged out of IBKR for %ds with its API port up: IB reported the '
                 'connection lost (1100) at %s and has not restored it, every class of data farm is reported '
@@ -4592,31 +4611,42 @@ class Trader():
                 'By hand: `docker restart` the ib-gateway container (on a live account the new login needs '
                 'the IBKR Mobile approval).',
                 statement.held, at, ', '.join(self._farms().down()), statement.boot[:8], statement.spell,
-                self._gateway_prospect())
+                prospect)
         elif alert == 'unasserted':
-            if assessment.state == gateway_recovery.PARTIAL and assessment.why == gateway_recovery.WHY_LINK:
-                reason = 'IB is not answering live requests on this socket, so a restored session could not be heard'
-            elif assessment.state == gateway_recovery.PARTIAL:
-                reason = ('not every class of data farm is reported broken (broken: %s)'
-                          % (', '.join(self._farms().down()) or 'none'))
-            elif assessment.why == gateway_recovery.WHY_TICK:
-                reason = 'market data arrived %ds ago' % int(assessment.held_s)
-            elif assessment.why == gateway_recovery.WHY_FARM_OK:
-                reason = 'a data farm was reported OK %ds ago' % int(assessment.held_s)
-            else:
-                reason = 'every class of data farm has been reported broken for only %ds' % int(assessment.held_s)
+            self._gateway_prospects_said = None
             logging.error(
                 'IB reported its IBKR connection lost (1100) %ds ago and has not restored it, but this is NOT '
                 'being stated for automatic recovery: %s. Check the gateway (VNC) and restart it by hand if it '
-                'is logged out.', unanswered, reason)
+                'is logged out.', unanswered, self._gateway_unstated_reason(assessment))
         elif alert == 'over':
+            self._gateway_prospects_said = None
             logging.warning('the IBKR-session loss (1100) reported above is over: %s',
                             'the gateway socket closed' if statement.state == gateway_recovery.DOWN
                             else 'IB restored the connection, or this is a new connection')
 
+    def _gateway_unstated_reason(self, assessment: 'gateway_recovery.Assessment') -> str:
+        """Why a 1100 that stands unanswered is not a statement the watchdog
+        would act on: what is missing (``partial``), or what restarted the
+        count (``lost``, and not for long enough)."""
+        if assessment.state == gateway_recovery.PARTIAL and assessment.why == gateway_recovery.WHY_LINK:
+            return 'IB is not answering live requests on this socket, so a restored session could not be heard'
+        if assessment.state == gateway_recovery.PARTIAL:
+            return ('not every class of data farm is reported broken (broken: %s)'
+                    % (', '.join(self._farms().down()) or 'none'))
+        if assessment.why == gateway_recovery.WHY_TICK:
+            return 'market data arrived %ds ago' % int(assessment.held_s)
+        if assessment.why == gateway_recovery.WHY_FARM_OK:
+            return 'a data farm was reported OK %ds ago' % int(assessment.held_s)
+        return 'every class of data farm has been reported broken for only %ds' % int(assessment.held_s)
+
     def _gateway_prospect(self) -> str:
         """What the gateway-side watchdog will do with a mature statement, from
-        what the writer last read beside it."""
+        what the writer last read beside it: its policy, the hold file, and -
+        since 2026-12-11 - what it CONCLUDED at its last check. A restart that
+        is being withheld is said as that, with the reason; until then this
+        went on promising the restart beside a watchdog that logged `not
+        intervening` at every check (for good, with no ``Peer`` in jts.ini or
+        an invalid cooldown stamp)."""
         seen = getattr(self, '_gateway_seen', None) or {}
         error = seen.get('error')
         if error == 'off' or not seen:
@@ -4627,25 +4657,52 @@ class Trader():
         if state is None or time.time() - state.at > gateway_marker.WATCHDOG_SILENT_CHECKS * state.interval + 60:
             return ('NO gateway watchdog is reading it (the gateway container has not been restarted since '
                     'this was deployed, or its monitor is not running): nothing will be restarted')
-        if state.verdict in ('stale', 'foreign', 'invalid', 'clock'):
-            return ('the watchdog cannot use this statement (it last read it as %s): nothing will be restarted '
-                    'until that is fixed' % state.verdict)
+        withheld = gateway_marker.WATCHDOG_VERDICTS.get(state.verdict, '')
+        if state.verdict in gateway_marker.WATCHDOG_UNUSABLE:
+            return withheld
         if state.policy == 'restart':
             if seen.get('hold'):
                 return 'an operator hold file is present: nothing will be restarted until it is removed'
+            if withheld:
+                return withheld
             return ('the watchdog restarts the gateway container once it has read this at %d consecutive checks '
                     '(one every %ds; at most one restart per 30 minutes)'
                     % (gateway_recovery.WATCH_CHECKS, state.interval))
         if state.policy == 'report':
-            return ('the watchdog is REPORT ONLY on this gateway (%s) and will restart nothing%s'
+            return ('the watchdog is REPORT ONLY on this gateway (%s) and will restart nothing%s%s'
                     % (state.reason, '; MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it'
-                       if state.reason == 'live-not-armed' else ''))
+                       if state.reason == 'live-not-armed' else '',
+                       '. ' + gateway_marker.WATCHDOG_UNREACHABLE_NOTE if state.verdict == 'unreachable' else ''))
         return "the watchdog's IBKR-session recovery is off (%s): nothing will be restarted" % state.reason
+
+    def _say_gateway_prospect_change(self) -> None:
+        """While "the gateway has been logged out of IBKR ..." stands: say it
+        (once per answer) when what the watchdog will do is no longer what
+        that line said - above all when the restart is being WITHHELD. The
+        line itself is only repeated every half hour, and it is said before
+        the watchdog's deciding check, which can be five minutes later."""
+        said = getattr(self, '_gateway_prospects_said', None)
+        observation = getattr(self, '_gateway_observation', None)
+        # (The line stands exactly as long as the statement is a mature
+        # `lost`: every way out of that is an alert, and each alert that is
+        # not this line forgets it - see _say_gateway_state.)
+        if said is None or observation is None:
+            return
+        prospect = self._gateway_prospect()
+        if prospect in said:
+            return
+        said.add(prospect)
+        logging.error(
+            'the gateway is still logged out of IBKR (spell %s/%d, %ds), and what its watchdog will do is no '
+            'longer what was said above: %s',
+            observation.statement.boot[:8], observation.statement.spell, observation.statement.held, prospect)
 
     def _gateway_files_seen(self, result: Dict[str, Any]) -> None:
         """Called when a statement write completes, with what the watchdog left
-        beside it. Says once that the watchdog restarted the gateway."""
+        beside it. Says once that the watchdog restarted the gateway, and when
+        what it will do about a standing loss has changed."""
         self._gateway_seen = result
+        self._say_gateway_prospect_change()
         if result.get('error'):
             return                          # nothing was read beside a statement that was not written
         record = gateway_marker.last_restart_record(result.get('restart_log'))
@@ -4657,12 +4714,19 @@ class Trader():
         self._gateway_restart_seen = record
         if first_read and time.time() - record.at > 900:
             return                          # an old restart, read by a new process
-        logging.warning(
-            'gateway recovery: the gateway container was restarted by its watchdog at %s (%s) - that is why '
-            'the IB socket disconnected',
-            dt.datetime.fromtimestamp(record.at, dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC'),
-            'the IBKR session was lost with the API port up: ' + record.statement if record.cause == 'upstream'
-            else 'the native API port was closed on three checks')
+        when = dt.datetime.fromtimestamp(record.at, dt.timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')
+        if record.cause == 'upstream':
+            logging.warning(
+                'gateway recovery: the gateway container was restarted by its watchdog at %s (the IBKR session '
+                'was lost with the API port up: %s) - that is why the IB socket disconnected',
+                when, record.statement)
+        else:
+            # Not "that is why the socket disconnected": the port had been
+            # closed for three checks before the watchdog acted.
+            logging.warning(
+                'gateway recovery: the gateway container was restarted by its watchdog at %s (the native API '
+                'port was closed on three checks) - the IB socket disconnected before this restart, not '
+                'because of it', when)
 
     def _gateway_pulse_text(self) -> str:
         """`` gateway=lost:540s`` on the pulse while a 1100 stands unanswered."""
@@ -4689,7 +4753,11 @@ class Trader():
             'statement': 'off' if (error == 'off' or not seen) else ('unwritable: %s' % error if error else 'written'),
             'hold': bool(seen.get('hold')),
             'unanswered_s': None,
-            'prospect': self._gateway_prospect(),
+            # A `partial` is never acted on, whatever the watchdog would do
+            # with a statement that said `lost`.
+            'prospect': ('this is NOT being stated for automatic recovery - %s - so nothing will be restarted'
+                         % self._gateway_unstated_reason(observation.assessment)
+                         if statement.state == gateway_recovery.PARTIAL else self._gateway_prospect()),
         }
         ib = getattr(getattr(self, 'client', None), 'ib', None)
         since = watch.lost_since(ib)
@@ -5009,7 +5077,17 @@ class Trader():
         # The gateway's IBKR session as this connection shows it, and what the
         # gateway-side watchdog last said (cached by the writer: never a file
         # read here). Absent on a service that does not assess it.
-        _recovery = self._gateway_status()
+        try:
+            _recovery = self._gateway_status()
+            self._gateway_status_problem = None
+        except Exception as ex:
+            # Every client polls status(); this block is information.
+            _recovery = None
+            _problem = '%s: %s' % (type(ex).__name__, ex)
+            if _problem != getattr(self, '_gateway_status_problem', None):
+                self._gateway_status_problem = _problem
+                logging.warning('gateway recovery: the status block could not be built (%s); status() carries '
+                                'none until it can', _problem)
         if _recovery is not None:
             status['gateway_recovery'] = _recovery
             if _recovery.get('unanswered_s') is not None:

@@ -6766,6 +6766,21 @@ _WATCHDOG_CANNOT_USE = {
     'invalid': 'it cannot read the file as a statement (check the permissions of .mmr-recovery/upstream_state)',
     'clock': "the gateway container's clock cannot be read",
 }
+# What the watchdog met at its last check that stops it acting on ANY statement,
+# and that nothing but an operator ends. (The verdicts that end by themselves -
+# a cooldown, a login server that is out of reach or has only just come back -
+# are in the trader's `prospect` while a loss stands, and in the PASS row's
+# parentheses otherwise.)
+_WATCHDOG_COULD_NOT_ACT = {
+    'reach-unknown': "it cannot tell whether IBKR's login server is reachable from the gateway container (no usable "
+                     "Peer in the gateway's jts.ini, or its probe cannot run), so it restarts nothing for a lost "
+                     'IBKR session',
+    'bad-restart-state': '.mmr-recovery/last_restart is not a valid cooldown stamp, so neither of its triggers '
+                         'restarts the gateway until that file is repaired or removed',
+    'restart-state-unavailable': 'it cannot write its cooldown stamp in .mmr-recovery, so neither of its triggers '
+                                 'restarts the gateway until it can',
+    'probe-unavailable': 'its probe of the API port cannot run, so neither of its triggers can act',
+}
 
 
 def gateway_recovery_row(block: Any) -> Tuple[str, str]:
@@ -6801,6 +6816,9 @@ def gateway_recovery_row(block: Any) -> Tuple[str, str]:
     if verdict in _WATCHDOG_CANNOT_USE:
         return ('WARN', f'the gateway watchdog cannot use this statement (it reads it as {verdict}): '
                         f'{_WATCHDOG_CANNOT_USE[verdict]}')
+    if verdict in _WATCHDOG_COULD_NOT_ACT:
+        return ('WARN', f'the gateway watchdog could not act at its last check ({verdict}): '
+                        f'{_WATCHDOG_COULD_NOT_ACT[verdict]}')
     if interval != 300:
         return ('WARN', f'DRILL: the gateway watchdog checks every {int(interval)}s '
                         '(MMR_GATEWAY_RECOVERY_DRILL_INTERVAL is set)')

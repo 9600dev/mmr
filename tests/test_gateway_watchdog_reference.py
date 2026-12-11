@@ -114,6 +114,10 @@ def test_every_verdict_the_script_can_publish_has_a_scenario_here():
     assert 'due' in published
     published.discard('due')                # internal: replaced before anything is published
     assert published == set(_ECHOES)
+    # ... and trader_service has decided what each of them means for a
+    # statement that is due: what it tells the operator the watchdog will do
+    # is read from this verdict (Trader._gateway_prospect).
+    assert set(gateway_marker.WATCHDOG_VERDICTS) == published
 
 
 @pytest.mark.parametrize('verdict', sorted(_ECHOES))
