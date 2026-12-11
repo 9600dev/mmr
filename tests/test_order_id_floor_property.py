@@ -191,9 +191,9 @@ def desk(tmp_path):
 #                       as "no id" - and places at most two orders, so the ids
 #                       stay at the bottom of the range;
 #   any gateway         ('exactly', n): the counter says n, whatever was used
-#                       before; ('beside', k): it says (the highest id used so
-#                       far) + k - the last id again, the one before it, the
-#                       one after.
+#                       before; ('beside', k), k from -2 to 1: it says (the
+#                       highest id used so far) + k - the last id again, the
+#                       two before it, the one after.
 # The first cut of this property drew every counter from 0..45. In its 120
 # histories no restart needed the floor while the highest id used was below 10
 # and none placed a second order on a session that began at zero: a floor
@@ -261,7 +261,7 @@ _EVERY_SITUATION = (
     # ... the id of an order that had finished, or of one still working
     'the id that would have been repeated was that of an order that had finished',
     'the id that would have been repeated was that of an order still working',
-    # ... the last one, when the gateway says again what it said last
+    # ... the last id itself: the gateway announces the id it gave out last
     'the gateway announced exactly the highest id used',
     # nothing to repeat
     'the gateway announced a counter above every id used',
@@ -309,6 +309,56 @@ def _met(record):
         used.update((order_id, process) for order_id in ids)
         over.update(finished)
     return met
+
+
+def test_the_situations_are_read_from_what_was_announced_and_what_went_to_the_wire():
+    """The reach asserted below is only as good as the reading of it. Six
+    histories read by hand; a session is (trader process, what its gateway
+    announced, the ids placed on it, the ids of those that finished)."""
+    read = [
+        # One order, id 1, which finishes. The trader restarts, its gateway says 1 again, one order.
+        ([(0, 1, [1], [1]), (1, 1, [2], [])], {
+            'an id would have been repeated while the only id used was 1',
+            'the id that would have been repeated was sent by an earlier trader process',
+            'the id that would have been repeated was that of an order that had finished',
+            'the gateway announced exactly the highest id used'}),
+        # Ids 1 and 2, working. The gateway restarts and says 1.
+        ([(0, 1, [1, 2], []), (0, 1, [3], [])], {
+            'an id would have been repeated while the highest id used was 2 or 3',
+            'the id that would have been repeated was sent by this trader process',
+            'the id that would have been repeated was that of an order still working'}),
+        # A gateway that says 0 and places ONE order (zero is passed over: id 1), then one that says 0 again:
+        # left alone it would give 1 a second time.
+        ([(0, 0, [1], []), (0, 0, [2], [])], {
+            'an id would have been repeated while the only id used was 1',
+            'the id that would have been repeated was sent by this trader process',
+            'the id that would have been repeated was that of an order still working'}),
+        # Ids 5 and 6. The next gateway says 4: its first order repeats nothing, the second and third
+        # would be 5 and 6 again. The one after says 3, for one order: 3 was never used.
+        ([(0, 5, [5, 6], []), (0, 4, [7, 8, 9], []), (0, 3, [10], [])], {
+            'an id would have been repeated while the highest id used was 4 to 9',
+            'the id that would have been repeated was sent by this trader process',
+            'the id that would have been repeated was that of an order still working'}),
+        # Twelve ids, of which the third finished. A new process places nothing; the next one's gateway says 0.
+        ([(0, 1, list(range(1, 13)), [3]), (1, 40, [], []), (2, 0, [13], [])], {
+            'a session placed no order',
+            'an id would have been repeated while the highest id used was 10 or more',
+            'the id that would have been repeated was sent by an earlier trader process',
+            'the id that would have been repeated was that of an order still working'}),
+        # A gateway that says 0 with nothing used, two orders; a session with none; a gateway that says 9.
+        ([(0, 0, [1, 2], []), (0, 7, [], []), (0, 9, [9], [])], {
+            'a session began at zero with nothing used and placed two or more orders',
+            'a session placed no order',
+            'the gateway announced a counter above every id used'}),
+    ]
+    for record, situations in read:
+        assert _met(record) == situations, record
+    assert set().union(*(situations for _, situations in read)) == set(_EVERY_SITUATION)
+    # Where one band of the range ends and the next begins.
+    bands = [situation for situation in _EVERY_SITUATION if situation.startswith('an id would have been repeated')]
+    for highest, band in ((1, 0), (2, 1), (3, 1), (4, 2), (9, 2), (10, 3), (48, 3)):
+        met = _met([(0, 1, list(range(1, highest + 1)), []), (0, 1, [highest + 1], [])])
+        assert [situation for situation in bands if situation in met] == [bands[band]], highest
 
 
 def _no_order_id_reaches_the_broker_twice(sessions):
