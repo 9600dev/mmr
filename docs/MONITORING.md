@@ -243,14 +243,14 @@ live era); with every farm class broken as well, 32 s. The incident lasted
 
 **The 120 s are also how long a dead trader_service is still believed.** A
 statement is believed while it is at most 120 s from the gateway's clock, so a
-trader_service that DIES
-(killed, crashed, wedged - nothing withdraws its statement) is still believed
-for two minutes. If that falls on the deciding check - two checks already
-counted, the statement mature, and the third check less than 120 s after its
-last pulse - the restart is requested on what it said while it lived. Closed
-loop, 2026-12-11: killed 60 s and 1 s before the third check (last statements
-83 s and 23 s old) the gateway was restarted; killed 143 s before it, nothing
-happened. That is the design's choice: the trader's own account of the gateway
+trader_service that DIES (killed, crashed, wedged - nothing withdraws its
+statement) is still believed for two minutes. If that falls on the deciding
+check - two checks already counted, the statement mature, and the third check
+less than 120 s after its last pulse - the restart is requested on what it said
+while it lived. Closed loop, 2026-12-11: killed 60 s and 1 s before the third
+check (last statements 83 s and 23 s old) the gateway was restarted; killed
+143 s before it (a statement older than 120 s) the statement was stale and
+nothing happened. That is the design's choice: the trader's own account of the gateway
 is at most two minutes old and nothing has contradicted it. The age rule is
 what keeps the window at two minutes - by the heartbeat alone (a larger `seq`
 than at the previous check) a trader that died just after a check would be
