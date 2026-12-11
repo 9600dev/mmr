@@ -280,6 +280,23 @@ def _strategy_service(stage, script=None):
     return ended
 
 
+# How long after the policy's answer a restart shows, in TURNS of the service loop (no clock is
+# involved). The policy is asked in the done-callback of the generation's task. A restart is a
+# timer - which ``Generations`` makes fire at once: it runs in the next turn and creates the next
+# generation's task; that task builds the generation in its first step, the turn after. A script
+# that saw the answer in the very turn it was given runs AHEAD of the timer in the next turn and
+# ahead of the new task in the one after: only three turns later is it past the build. One turn
+# sooner the task exists and has not run, and a stop cancels it before it has built anything
+# (both are asserted in TestAStopThatComesBetweenAnAnswerAndItsRestart).
+A_RESTART_IS_BUILT_WITHIN_TURNS = 3
+
+
+async def _turns(count: int) -> None:
+    """Let the service loop turn ``count`` times."""
+    for _turn in range(count):
+        await asyncio.sleep(0)
+
+
 class TestStrategyServiceRunsOneGeneration:
     def test_a_generation_is_resolved_connected_off_the_loop_and_then_run(self, stage):
         generations = Generations(stage, 'park')
@@ -432,6 +449,62 @@ class TestStrategyServiceDoesNotRestartWhatDidNotCrash:
         assert ended.code == 0
 
 
+class TestAStopThatComesBetweenAnAnswerAndItsRestart:
+    """Between a crash and the restart the service waits: five seconds per crash. The restart is
+    a TIMER of the loop, not a task. A stop cancels the tasks that are pending and keeps the loop
+    running until they have finished (up to thirty seconds); it does not cancel the timer, and
+    ``_start_runtime`` does not look at whether the service is stopping.
+
+    Here the stop is sent a chosen number of TURNS of the loop after a crash was answered with a
+    restart, each time ahead of whatever else that turn holds (the timer fires at once, as
+    everywhere in this file). One turn after the answer the restart has not come due: it does
+    while the service is stopping. In production that needs the loop to be kept running for what
+    is left of the restart's wait - a task that takes that long over its cancellation; no such
+    task of strategy_service is known. Found 2026-12-11 while making the delegation test below
+    wait for an event: the same gap decided, by the timing of a 5 ms poll, whether its
+    replacement generation was built.
+    """
+
+    def _stop_so_many_turns_after_a_crash_was_answered_with_a_restart(self, stage, turns: int):
+        generations = Generations(stage, 'crash', 'park')
+        fire_at_once, seen = stage.on_timer, {}
+
+        def in_turns(count, act):
+            """Call ``act`` ``count`` turns from now, first among what is queued meanwhile."""
+            stage.loop.call_soon(act if count == 1 else lambda: in_turns(count - 1, act))
+
+        def timer(delay, callback):
+            if getattr(callback, '__name__', '') == '_start_runtime' and not seen:
+                # The service is asking its loop for the restart: this is the turn of the answer.
+                seen['built in the turn of the answer'] = len(generations.built)
+                in_turns(turns, lambda: stage.deliver(signal.SIGTERM))
+            return fire_at_once(delay, callback)
+
+        stage.on_timer = timer
+
+        async def until_it_is_stopped():
+            # Bounded: a service that never asks for the restart is not stopped by this test.
+            await stage.wait_until(lambda: False)
+
+        ended = _strategy_service(stage, until_it_is_stopped)
+        assert seen == {'built in the turn of the answer': 1} and generations.delays == [5]
+        assert ended.code == 0 and stage.loop.is_running() is False
+        return generations
+
+    def test_three_turns_after_the_answer_the_replacement_is_built(self, stage):
+        generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(
+            stage, A_RESTART_IS_BUILT_WITHIN_TURNS)
+        assert len(generations.built) == 2 and generations.of(2)[0] == 'built'
+
+    def test_a_stop_one_turn_sooner_cancels_the_restart_before_anything_is_built(self, stage):
+        """Why three, and why a script may not stop the service on the answer alone: two turns
+        after it the restart's task exists and has not run. A stop cancels it there, and the
+        generation it was to build never is."""
+        generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(
+            stage, A_RESTART_IS_BUILT_WITHIN_TURNS - 1)
+        assert len(generations.built) == 1 and generations.of(2) == []
+
+
 # --------------------------------------------------------------------------------------------
 # The stop budgets, read from their four sources
 # --------------------------------------------------------------------------------------------
@@ -549,10 +622,19 @@ class TestTheServiceAsksThePolicyAndDoesWhatItSays:
         asked = self._recorded(stage)
         generations = Generations(stage, ending, 'park')
 
-        async def a_while_later():
-            await stage.wait_until(lambda: len(asked) >= 1)
+        async def once_the_answer_was_acted_on():
+            """Not "once the policy was asked": the last assertion is about what the service
+            DID with the answer, and a stop that comes between the answer and its effect undoes
+            it. (Until 2026-12-11 the script stopped the service as soon as the policy had been
+            asked; with the generation's off-loop connect returning late - a loaded machine -
+            its 5 ms poll could fall in that gap, and 'crash' failed with one generation built.)
+            So: the event itself where there is one - the replacement is built - and then, for
+            every ending, the turns a restart needs to show: where none should be made, that is
+            what gives a wrong one the time to be seen."""
+            await stage.wait_until(lambda: len(asked) >= 1 and len(generations.built) >= (2 if crashed else 1))
+            await _turns(A_RESTART_IS_BUILT_WITHIN_TURNS)
 
-        assert _strategy_service(stage, a_while_later).code == 0
+        assert _strategy_service(stage, once_the_answer_was_acted_on).code == 0
         first = asked[0][0]
         assert (first['stopping'], first['cancelled'], first['crashed']) == (stopping, cancelled, crashed)
         assert len(generations.built) == (2 if crashed else 1)
