@@ -28,9 +28,14 @@ risk gate and placement chokepoint, on BOTH order paths (the direct
      stated here: it is today's behaviour and the owner's decision 18, and
      it is pinned by name in tests/test_forex_order_gates.py. Here an exempt
      order is placed or refused, and the answer says which.
+     All of it holds as well for an order that ADDS to what is already held
+     on its own side - a purchase beside a long, a sale beside a short, with
+     less held than the order is for and with more. Nothing is reduced and
+     every unit opens: a holding is not an authorization to add to it.
   2. For every security type and every gate state, an order that only
      reduces the broker's position in that exact contract is placed, as
      requested: no gate state refuses an exit, whatever the instrument.
+     Up to and including an order for exactly the whole position.
   3. The same two statements for any size, any same-side holding and any
      limit price (Hypothesis), so they do not rest on the table's quantities.
   4. Neither statement depends on what is held in OTHER contracts that carry
@@ -124,7 +129,6 @@ QUANTITY = {'STK': 7, 'OPT': 3, 'FUT': 2, 'FOP': 4, 'CASH': 3_000}
 PAIR_UNIT = 500
 
 
-
 def _inside_the_default_size_cap(pair_units):
     """True when a position of ``pair_units`` in the pair - at the highest
     price a case can put on it, a limit 3% above the ask - is worth less than
@@ -140,6 +144,12 @@ def _inside_the_default_size_cap(pair_units):
 # cap should apply to a pair is the owner's decision 18; "placed when every
 # check passes" is true of these orders either way.
 assert _inside_the_default_size_cap(max(QUANTITY['CASH'], 16 * PAIR_UNIT))
+
+# What an order ADDS to when it is not sent from flat: a holding on its own
+# side that is smaller than the order, and one that is larger.
+ALREADY_HELD = {'STK': (4, 20), 'OPT': (2, 5), 'FUT': (1, 6), 'FOP': (3, 9), 'CASH': (2_000, 5_000)}
+assert all(smaller < QUANTITY[sec_type] < larger for sec_type, (smaller, larger) in ALREADY_HELD.items())
+assert _inside_the_default_size_cap(QUANTITY['CASH'] + max(ALREADY_HELD['CASH']))
 
 
 @pytest.fixture(autouse=True)
@@ -208,6 +218,49 @@ def test_an_opening_order_reaches_the_broker_only_past_every_check_that_applies_
     assert not wrong, '\n'.join(wrong)
 
 
+def _opening_fault(sec_type, state, action, quantity, limit, result, placed):
+    """What is wrong with the outcome of an order of which every unit opens,
+    judged as the table above judges an order from flat - or None."""
+    this_order = [(action, float(quantity), _order_type(limit))]
+    if sec_type in REFUSES[state]:
+        if placed or result.is_success():
+            return f'PLACED {placed} although "{state}" applies to {sec_type}'
+        if not str(result.error or result.exception or '').strip():
+            return 'refused without saying why'
+    elif state != 'every check passes':
+        # an exemption (decision 18): placed or refused, and the answer says which
+        if (placed, result.is_success()) not in ((this_order, True), ([], False)):
+            return f'answered success={result.is_success()} with {placed} at the broker'
+    elif not result.is_success() or placed != this_order:
+        return f'expected exactly this order at the broker, got {placed} ({result.error})'
+    return None
+
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_an_order_that_adds_to_a_holding_on_its_own_side_meets_every_check_an_opening_order_meets(sec_type, state):
+    """A purchase beside a long in the same contract, a sale beside a short,
+    with less held than the order is for and with more; on each path, at
+    market and at a limit. Nothing is reduced: every unit of the order opens,
+    so it reaches the broker only past every check that applies to its type.
+    A holding is not an authorization to add to it."""
+    wrong = []
+    quantity = QUANTITY[sec_type]
+    for already in ALREADY_HELD[sec_type]:
+        for path in PATHS:
+            for action in ('BUY', 'SELL'):
+                for limit in (None, _limit(sec_type, action)):
+                    if state == 'no quote' and limit is not None:
+                        continue        # a limit order carries its own price
+                    held = already if action == 'BUY' else -already
+                    result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
+                    fault = _opening_fault(sec_type, state, action, quantity, limit, result, placed)
+                    if fault:
+                        wrong.append(f'{path} {action} {quantity} {sec_type} {_order_type(limit)} beside '
+                                     f'{held} already held: {fault}')
+    assert not wrong, '\n'.join(wrong)
+
+
 # --------------------------------------------------------------------------
 # 2. Reductions: the whole table
 # --------------------------------------------------------------------------
@@ -228,6 +281,26 @@ def test_an_order_that_only_reduces_the_position_is_placed_in_every_gate_state(s
         if not result.is_success() or placed != [(action, float(quantity), _order_type(limit))]:
             wrong.append(f'{path} {action} {quantity} {sec_type} {_order_type(limit)} against {held}: '
                          f'expected exactly this reduction at the broker, got {placed} ({result.error})')
+    assert not wrong, '\n'.join(wrong)
+
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_an_order_for_exactly_the_whole_position_is_placed_in_every_gate_state(sec_type, state):
+    """The edge of "only reduces": the order is for all that is held and not
+    one unit more. It closes the position and opens nothing, so no gate state
+    refuses it and nothing is left over for one to refuse."""
+    wrong = []
+    quantity = QUANTITY[sec_type]
+    # The order types the table above does not send on each path and side.
+    cases = [('direct', 'SELL', _limit(sec_type, 'SELL')), ('direct', 'BUY', None),
+             ('expressive', 'SELL', None), ('expressive', 'BUY', _limit(sec_type, 'BUY'))]
+    for path, action, limit in cases:
+        held = quantity if action == 'SELL' else -quantity
+        result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
+        if not result.is_success() or placed != [(action, float(quantity), _order_type(limit))]:
+            wrong.append(f'{path} {action} {quantity} {sec_type} {_order_type(limit)} against exactly {held}: '
+                         f'expected the whole position closed by one order, got {placed} ({result.error})')
     assert not wrong, '\n'.join(wrong)
 
 
