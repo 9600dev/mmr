@@ -90,6 +90,7 @@ from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops ever
 from non_stock_harness import same_name_as, stock
 from non_stock_harness import ACCOUNT_VALUE, FX_TO_BASE
 from non_stock_harness import limits_at_the_broker
+from non_stock_harness import one_calendar_day  # noqa: F401  (autouse: "today" does not change during a test)
 from trader.trading.risk_gate import RiskLimits
 
 SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
@@ -579,6 +580,7 @@ def test_a_written_put_is_judged_on_what_it_obliges_or_is_refused(path):
     = 200,000 of stock: twice a 100,000 account, twenty times its size cap."""
     strike, contracts, multiplier = 200.0, 10, 100
     value, placed = _value_the_size_check_saw(path, option(right='P', strike=strike), contracts, premium=0.50)
+    assert placed == [] or value is not None, 'an order is at the broker that the size check was never asked about'
     assert placed == [] or value >= strike * multiplier * contracts
 
 
@@ -590,6 +592,7 @@ def test_the_value_of_a_written_option_never_falls_as_its_premium_falls(path, ri
     values = []
     for premium in (5.00, 0.50, 0.05):                          # the same ten contracts, further out of the money
         value, placed = _value_the_size_check_saw(path, option(right=right), 10, premium, account=10_000_000)
+        assert not placed or value is not None, 'an order is at the broker that the size check was never asked about'
         values.append(None if not placed else value)
     judged = [value for value in values if value is not None]   # a refusal is always acceptable
     assert judged == sorted(judged)
@@ -627,6 +630,7 @@ def test_a_written_call_is_judged_on_what_it_obliges_or_is_refused(path):
     underlying_price, contracts, multiplier = 10.0, 10, 100
     value, placed = _value_the_size_check_saw_beside_the_underlying(
         path, option(right='C'), contracts, premium=0.50, underlying_price=underlying_price)
+    assert placed == [] or value is not None, 'an order is at the broker that the size check was never asked about'
     assert placed == [] or value >= underlying_price * multiplier * contracts
 
 
