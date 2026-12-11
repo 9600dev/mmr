@@ -44,6 +44,9 @@ HOW
     and twenty, the key moved to the end of the file, the key stated twice, and generated
     lines above and below.
 
+    A fourth failing statement was found there: Enter at the mode prompt of a file that
+    states the mode twice ends the wizard (NEW-WP-20-2).
+
     Last: what keeps the sandbox itself closed, and what it reports of a script it tore down.
 """
 import os
@@ -950,6 +953,38 @@ class TestTheSetupWizardWhereverTheModeLineIs:
             f'the mode line was line {where_the_mode_is_stated(text)}; the wizard reported "Trading mode: {expected}" '
             f'and the file says {lines}')
         assert resolved_without_a_variable(box) == expected
+
+    # ── a file that states the mode twice, and Enter ────────────────────────────────────────────
+
+    @pytest.mark.parametrize('line_19, last_line', [('paper', 'live'), ('live', 'paper')])
+    def test_enter_on_a_file_that_states_the_mode_twice_never_changes_the_mode_a_service_resolves(
+            self, box, line_19, last_line):
+        """YAML reads the LAST line, so that is the installation's mode. Whatever else the
+        wizard does with such a file when it is handed Enter - today it stops (NEW-WP-20-2,
+        below) - the mode a service resolves afterwards is the one it resolved before. A
+        wizard that kept the FIRST line's mode would turn a live installation into a paper
+        one, or a paper one live, on Enter."""
+        box.trader_yaml.write_text(stated_twice(f'trading_mode: {line_19}', f'trading_mode: {last_line}'))
+        assert resolved_without_a_variable(box) == last_line
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert run.launches() == {} and run.probes() == []
+        assert resolved_without_a_variable(box) == last_line
+        assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+    @pytest.mark.parametrize('line_19, last_line', [('paper', 'live'), ('live', 'paper')])
+    @pytest.mark.xfail(strict=True, reason='NEW-WP-20-2: on a trader.yaml that states trading_mode twice, Enter at the '
+                                           'setup wizard\'s mode prompt makes its "current mode" two words with a newline '
+                                           'between them; sed refuses the replacement and, under set -e, the wizard ends '
+                                           'with status 1 at its first prompt - no other prompt is reached')
+    def test_enter_on_a_file_that_states_the_mode_twice_keeps_that_mode_and_the_wizard_goes_on(self, box, line_19, last_line):
+        """The right behaviour: Enter keeps the mode the installation has, and the wizard
+        carries on to its other prompts and its summary - as it does on a file that states
+        the mode once. (That the mode is not CHANGED is the passing test above, so this
+        cannot fail for that reason unseen.)"""
+        box.trader_yaml.write_text(stated_twice(f'trading_mode: {line_19}', f'trading_mode: {last_line}'))
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        assert resolved_without_a_variable(box) == last_line
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
