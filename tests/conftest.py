@@ -28,9 +28,37 @@ os.environ['MMR_CACHE_DIR'] = tempfile.mkdtemp(prefix='mmr-pytest-cache-')
 # fixture conId 12345. In-process test servers use ephemeral ports; unaffected.
 os.environ.setdefault('MMR_PYTEST', '1')
 
+# Keep tests away from the container runtime. On a Docker install the host CLI
+# re-executes DuckDB-backed commands inside the running container, and the only
+# thing that kept a test's `mmr <argv>` on the host was a variable PRODUCTION
+# code reads. On 2026-12-11 a mutation run edited that line and 220 test
+# commands ran in the live paper container. `docker` and `podman` now resolve to
+# refusing stubs for this process and every child it starts, the proxy's opt-out
+# is set for the session, and a session in which a stub was called FAILS (the
+# two hooks below). See tests/container_runtime_guard.py. Installed before any
+# `trader` import, like the two guards above.
+import container_runtime_guard
+
+container_runtime_guard.install()
+
 import numpy as np
 import pandas as pd
 import pytest
+
+
+def pytest_sessionfinish(session, exitstatus):
+    """A run that reached a container runtime is a failed run, even though the
+    stub refused it: on a host with the stack up it was a command in the live
+    container."""
+    if container_runtime_guard.recorded_calls() and session.exitstatus == 0:
+        session.exitstatus = 1
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    calls = container_runtime_guard.recorded_calls()
+    if calls:
+        terminalreporter.section('container runtime reached', sep='=', red=True, bold=True)
+        terminalreporter.write_line(container_runtime_guard.failure_report(calls))
 
 
 # ---------------------------------------------------------------------------
