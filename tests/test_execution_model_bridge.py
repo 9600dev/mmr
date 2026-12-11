@@ -14,6 +14,12 @@ What these tests hold it to:
   second at best, and more on a busy machine): it is thirty round trips through
   production's codec, twenty-seven of them for the trades, which is what it costs and is
   not sleep.
+* WHAT THE SDK'S WAIT IS FOR, and what the specification sees of a conversion without it
+  (the program ``to_market`` was before 2026-12-08, written out through the service's own
+  two requests). Under the owner of the order it replaces, the service's own wait covers it
+  and the order is replaced: the control. Under an owner of its own the replacement is
+  deferred behind the order it replaces, and the limit is gone a third of a second after
+  the call returned: the incident. No rule of the specification names it (see below).
 * AN APPROVAL is production's ``MMR.approve``, where the service asks for an approved
   proposal, under each row it can find when the order arrives: the row that says what the
   order says lets new exposure through; one that was reviewed for less, one that has expired
@@ -52,6 +58,17 @@ FINDINGS made here (on the report of this component; none is a change to product
          (the template's default) nothing does. The specification is silent: an ``Action``
          states what was asked of the service, and has no word for what a row was reviewed
          for. Read in the code and demonstrated; a green test here says what happens.
+
+And one GAP, which is not about production (it waits, and stamps the owner):
+
+  D10a   The design's "to-market as it happened" is named by no rule. I9 reads what a
+         conversion owes when the call returns, and "nothing while the order can still
+         trade": a conversion that does not wait returns while the cancel is on its way, the
+         order ends afterwards, and no rule is about an order that ends then. Seeded into a
+         copy of the tree, the defect turns four tests of this file red by their own
+         assertions and draws no verdict. A green test here says what happens and a strict
+         xfail holds the gap; the specification is the human-owned one, and is not this
+         component's to change.
 
 The further shapes of pinned findings that the conversions showed (FN-A, FN-AD, FN-C, FN-J)
 and the predicate of the design's FN-G are in ``explored.py``, and are held where every
@@ -336,8 +353,9 @@ def test_the_caller_is_the_sdks_own_code_and_nobody_else(monkeypatch):
     during = seen[:-1]
     assert {kind for kind, _caller, _patched in during} == {'flush', 'sdk', 'handler'}
     assert all(patched for _kind, _caller, patched in during)
-    assert {kind: {caller for each, caller, _patched in during if each == kind} for kind in ('flush', 'sdk', 'handler')} \
-        == {'flush': {False}, 'sdk': {True}, 'handler': {False}}
+    callers = {kind: {caller for each, caller, _patched in during if each == kind}
+               for kind in ('flush', 'sdk', 'handler')}
+    assert callers == {'flush': {False}, 'sdk': {True}, 'handler': {False}}
     # Seven requests and two sleeps: nine times the world was at work, and flushed.
     assert flushes == len(bridge.asked) + len(clock.slept) == 9
     # Afterwards the real functions are back: whoever the clock would call the caller, nobody asks it.
@@ -359,6 +377,78 @@ def test_what_is_left_after_a_partial_fill_is_what_a_conversion_places():
     assert judge.verdicts == [], judge.explain()
     assert [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(step)] == [('SELL', '60.0', 'MKT')]
     assert step.after.position(X.conid) == 60.0 and bridge.clock.slept == [0.2, 0.2]
+
+
+# -- a conversion that does not wait: what the SDK's wait is for, and what the specification sees of it --
+
+# D10a of the design ("to-market as it happened": 2026-12-08, before the SDK waited for the cancel and while the
+# replacement went out under an owner of its own). Seeded into a copy of this tree (the wait taken out of
+# `MMR.to_market`, the replacement stamped `to_market`), the tests above are red by their own assertions, and
+# the judge says NOTHING. What follows is that program written out, through the service's own two requests,
+# on the unmodified code: it shows why, and holds the gap.
+SPEC_GAP_D10A = ('D10a, as it happened, is named by no rule. Where the broker confirms a cancel a third of a second '
+                 'late, a conversion that does not wait is answered with a failure (its replacement is deferred behind '
+                 'the order it replaces), and then the limit is gone with nothing in its place. I9 reads what a '
+                 'conversion owes WHEN THE CALL RETURNS (tests/invariants/execution_spec.py:836-839: "nothing while '
+                 'it can still trade"); the order ends afterwards, and no rule is about an order that ends then. The '
+                 'specification is the human-owned one: this is reported, and pinned here until it is decided.')
+
+
+def conversion_without_a_wait(owner: str) -> dict:
+    """What ``to_market`` was before it waited: the cancel of the resting limit, and at once the
+    request for what is left of it at the market, under ``owner``. Two requests of the service's,
+    as a caller's program makes them, judged as the conversion it is; against a broker that
+    confirms a cancel 0.3 s late. (Production's SDK does not do this any more.)"""
+    with World(positions={X: 100}, disposition=CANCEL_LATE) as world:
+        judge = Judge(world)
+        _placed, resting = resting_exit(world, judge)
+
+        def perform(_action):
+            world.request('cancel_order', resting.order_id)
+            return world.request('place_expressive_order', contract(), 'SELL', 100.0,
+                                 ExecutionSpec(order_type='MARKET').to_dict(), algo_name=owner)
+        step = judge.act(S.Action('replace', order_id=judge.name_of(resting)), perform, name='to-market, no wait')
+        ended = step.after.order(judge.name_of(resting)).done
+        later = judge.wait(1.0)
+        return dict(step=step, later=later, judge=judge, ended=ended,
+                    live=[(order.order_type, float(order.quantity)) for order in world.gateway.live_orders()])
+
+
+def test_a_conversion_that_does_not_wait_is_covered_by_the_services_own_wait_under_the_orders_owner():
+    """The control (D10b of the design: only the SDK's wait removed). Under the owner of the
+    order it replaces, the replacement meets its own order with a cancel on the way; the
+    service waits for that cancel itself, and places it when the limit has ended. Replaced,
+    and nothing is said: the SDK's wait is not what stands between this and a lost order."""
+    seen = conversion_without_a_wait('global')
+    step = seen['step']
+    assert seen['judge'].verdicts == [], seen['judge'].explain()
+    assert step.report.ok and seen['ended']                     # the limit had ended when the call returned
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(step)] == [('SELL', '100.0', 'MKT')]
+    assert seen['live'] == [('MKT', 100.0)]
+
+
+def test_the_conversion_as_it_happened_loses_the_order_after_it_has_returned():
+    """Under an owner of its own the replacement is deferred behind the very order it replaces
+    (another owner's working exit, with a cancel on the way): the caller is told it failed and
+    that nothing was sent, the limit is still working when the call returns, and a third of a
+    second later it is gone with nothing in its place. The incident of 2026-12-08, to the
+    letter; and, on record here, what the specification says of it: nothing, in either step."""
+    seen = conversion_without_a_wait('to_market')
+    step, later = seen['step'], seen['later']
+    assert orders_of(step) == [] and not step.report.ok and step.report.not_submitted
+    original = step.after.order(step.action.order_id)
+    assert not seen['ended'] and original.cancel_requested and not original.done
+    assert later.after.order(step.action.order_id).done and seen['live'] == []
+    assert later.after.position(X.conid) == 100.0               # all of it still held, and no exit working
+    assert step.verdicts == () and later.verdicts == ()         # (SPEC_GAP_D10A)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=SPEC_GAP_D10A)
+def test_gap_d10a_the_specification_names_the_order_a_conversion_lost_after_it_returned():
+    """What closing the gap looks like: the lost order is named (I9). Then this passes, a strict
+    xfail that passes fails the suite, and the test above is changed with it."""
+    seen = conversion_without_a_wait('to_market')
+    assert ('I9', 'lost') in [(verdict.rule, verdict.clause) for verdict in seen['judge'].verdicts]
 
 
 # ---------------------------------------------------------------------------
@@ -523,7 +613,8 @@ def test_the_operators_own_two_commands_are_the_matching_row():
     assert judge.verdicts == [], judge.explain()
     (wire,) = orders_of(step)
     assert S.stamp(wire.order_ref) == ('proposal', 'proposal:1') and step.report.ok
-    assert (after.status, after.metadata['con_id'], after.metadata['submission_quantity']) == ('EXECUTED', X.conid, 100.0)
+    assert (after.status, after.metadata['con_id'], after.metadata['submission_quantity']) == (
+        'EXECUTED', X.conid, 100.0)
     compared = ('symbol', 'action', 'quantity', 'amount', 'sec_type', 'exchange', 'currency', 'status', 'source')
     assert [getattr(ours, name) for name in compared] == [getattr(own, name) for name in compared]
     assert ours.execution.to_dict() == own.execution.to_dict() and ours.metadata == {'con_id': X.conid}
@@ -668,7 +759,8 @@ def test_the_sdk_refuses_a_pending_proposal_past_its_time_to_live_before_it_asks
     ``approve`` and moved to EXPIRED, in a world that asks for an approved proposal and in one
     that does not, and the service is asked nothing. Where a proposal is asked for the
     specification agrees. Where none is, it says exactly one thing, and that is FN-AG."""
-    asked_for, not_asked_for = (approve_a_pending_proposal_past_its_time_to_live(required) for required in (True, False))
+    asked_for, not_asked_for = (approve_a_pending_proposal_past_its_time_to_live(required)
+                                for required in (True, False))
     for seen in (asked_for, not_asked_for):
         step = seen['step']
         assert seen['asked'] == [] and step.received == () and seen['row'].status == 'EXPIRED'
@@ -735,7 +827,8 @@ def test_every_request_of_the_sdks_crosses_the_codec_both_ways():
     # ... the handler of the replacement was given copies of what the SDK held ...
     (request,) = handled
     assert request['contract'] is not seen.contract and request['contract'] == seen.contract
-    assert (request['action'], request['quantity'], request['execution_spec']['order_type']) == ('SELL', 100.0, 'MARKET')
+    assert (request['action'], request['quantity'], request['execution_spec']['order_type']) == (
+        'SELL', 100.0, 'MARKET')
     # ... and what the SDK handed its caller is a copy of what that handler returned.
     sent = returned[-1]
     assert reply is not sent and type(reply) is type(sent) and reply.is_success() and sent.is_success()
@@ -1061,7 +1154,8 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
             with pytest.raises(BridgeError, match=f"not {method!r}"):
                 bridge.call(method)
         refused = []
-        worker = threading.Thread(target=lambda: refused.append(pytest.raises(BridgeError, bridge.call, 'to_market', 7)))
+        worker = threading.Thread(
+            target=lambda: refused.append(pytest.raises(BridgeError, bridge.call, 'to_market', 7)))
         worker.start()
         worker.join()
         assert 'on the driver thread' in str(refused[0].value)
@@ -1299,7 +1393,8 @@ def test_a_conversion_of_the_catalogue_is_of_the_oldest_resting_limit_order():
         assert (entry.order_type, stop.order_type, stop.parent) == ('LMT', 'STP', entry)
         assert catalogue._resting(scene) is entry and conversion.applies(scene)
         step = scene.run(conversion)
-        assert (step.name, step.action.kind, step.action.order_id) == ('to-market', 'replace', scene.judge.name_of(entry))
+        assert (step.name, step.action.kind, step.action.order_id) == (
+            'to-market', 'replace', scene.judge.name_of(entry))
         assert (step.action.side, step.action.qty, step.action.legs) == ('BUY', 100.0, ('STP',))
         assert [(wire.side, wire.order_type, wire.quantity) for wire in orders_of(step)] == [
             ('BUY', 'MKT', '100.0'), ('SELL', 'STP', '100.0')]

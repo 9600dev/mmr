@@ -595,8 +595,10 @@ def test_a_variant_runs_in_tier_1_in_the_worlds_it_is_about_and_does_what_it_is_
         'simple.buy-100-lmt.overnight': ('overnight',), 'approve.buy-100-lmt.key': ('above_approver_tier',),
         'approve.buy-100-lmt.wrong-key': ('above_approver_tier',), 'simple.buy-100-mkt.key': ('above_approver_tier',),
         'simple.buy-100-mkt.wrong-key': ('above_approver_tier',),
-        'sdk.approve.buy-100-lmt': ('approval_required',), 'sdk.approve.buy-100-lmt.mismatching': ('approval_required',),
-        'sdk.approve.buy-100-lmt.expired': ('approval_required',), 'sdk.approve.buy-100-lmt.missing': ('approval_required',),
+        'sdk.approve.buy-100-lmt': ('approval_required',),
+        'sdk.approve.buy-100-lmt.mismatching': ('approval_required',),
+        'sdk.approve.buy-100-lmt.expired': ('approval_required',),
+        'sdk.approve.buy-100-lmt.missing': ('approval_required',),
         'sdk.approve.sell-150-lmt': ('approval_required',),
         'sdk.approve.sell-150-lmt.mismatching': ('approval_required',)}
     with pytest.raises(ValueError, match='is for a symbol of tier 2'):
