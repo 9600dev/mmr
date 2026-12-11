@@ -150,6 +150,16 @@ _ORACLE_EXCLUSIONS = {
     # function on the order path would pay it, for a file whose statements are
     # about a module that is not mutated.
     'tests/invariants/test_placement_fault_table.py',
+    # WP-24 (G76), statements 5 and 6 of test_unreadable_order_history.py where
+    # an order path CALLS the gate: every kind of opening order in every way a
+    # history read fails, a hundred opens in one outage, an outage that lasts a
+    # day. What it constrains is the two call sites, in trading_runtime.py and
+    # executioner.py, which are outside the mutation scope; it says it by
+    # sending some five thousand orders through the whole kernel (about 40 s),
+    # which every mutant of a kernel function on the order path would pay. The
+    # gate's half of both statements is in test_unreadable_order_history.py,
+    # which IS in the oracle.
+    'tests/invariants/test_unreadable_order_history_at_the_broker.py',
     # WP-26: an exhaustive table and a sampled property over journal states,
     # each state built by two or three real trader starts (about 20 s). Its
     # subject - the reservation classifier in trading_runtime.py - is outside
