@@ -19,11 +19,15 @@ risk gate and placement chokepoint, on BOTH order paths (the direct
 ``place_order_simple`` and the expressive ``place_expressive_order``):
 
   1. For every security type and every gate state, an opening order from a
-     flat position reaches the broker if and only if no check that APPLIES to
-     its type refuses it. The table ``REFUSES`` below is the specification:
-     which types each state refuses. The one exemption is the documented one
-     - a currency pair is not margin-previewed and not size-capped, and so
-     needs neither the account's value nor a price to be admitted.
+     flat position reaches the broker only if no check that APPLIES to its
+     type refuses it, and does reach it when every check passes. The table
+     ``REFUSES`` below is the specification: which types each state refuses.
+     The one exemption is the documented one - a currency pair is not
+     margin-previewed and not size-capped, and so needs neither the
+     account's value nor a price. That an exempt order IS placed is not
+     stated here: it is today's behaviour and the owner's decision 18, and
+     it is pinned by name in tests/test_forex_order_gates.py. Here an exempt
+     order is placed or refused, and the answer says which.
   2. For every security type and every gate state, an order that only
      reduces the broker's position in that exact contract is placed, as
      requested: no gate state refuses an exit, whatever the instrument.
@@ -145,6 +149,14 @@ def test_an_opening_order_reaches_the_broker_only_past_every_check_that_applies_
                         wrong.append(f'{case}: PLACED {placed} although "{state}" applies to {sec_type}')
                     elif not str(result.error or result.exception or '').strip():
                         wrong.append(f'{case}: refused without saying why')
+                elif state != 'every check passes':
+                    # An exemption (today: a pair's). That the exempt order IS placed is today's
+                    # behaviour and the owner's decision 18: it is pinned by name in
+                    # tests/test_forex_order_gates.py and deliberately not stated here. What is
+                    # stated: the answer says what happened.
+                    this_order = [(action, float(quantity), _order_type(limit))]
+                    if (placed, result.is_success()) not in ((this_order, True), ([], False)):
+                        wrong.append(f'{case}: answered success={result.is_success()} with {placed} at the broker')
                 elif not result.is_success() or placed != [(action, float(quantity), _order_type(limit))]:
                     wrong.append(f'{case}: expected exactly this order at the broker, got {placed} '
                                  f'({result.error})')
@@ -203,6 +215,10 @@ def test_an_opening_order_of_any_size_meets_the_checks_of_its_type(
     result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
     if sec_type in REFUSES[state]:
         assert not result.is_success() and placed == []
+    elif state != 'every check passes':
+        # an exemption (decision 18): placed or refused, and the answer says which
+        this_order = [(action, float(quantity), _order_type(limit))]
+        assert (placed, result.is_success()) in ((this_order, True), ([], False)), result.error
     else:
         assert result.is_success(), result.error
         assert placed == [(action, float(quantity), _order_type(limit))]
