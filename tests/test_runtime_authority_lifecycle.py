@@ -18,14 +18,20 @@ disable; an edit of the file or of the source is neither.
 Real ``StrategyRuntime`` loader, reconcile, enable / disable and persistence over
 temporary files and a temporary DuckDB. No broker, no socket, no child process.
 
-Two regressions are pinned as ``xfail(strict)`` and name their defect: BUG-14 (a
-disable whose persistence write fails is reported as done and undone by a
-restart - or, with no restart at all, by the next edit of the entry or of the
-source) and BUG-15 (one malformed entry stops every later entry, including a
-disarm; an emptied file is a silent no-op). BUG-15 is about an entry that RAISES
-out of the loader. An entry that fails inside it is recorded and the pass goes
-on; that the entries behind such an entry are applied is pinned here as working
-behaviour, for every way the loader can fail.
+One regression is pinned as ``xfail(strict)`` and names its defect: BUG-15 (one
+malformed entry stops every later entry, including a disarm; an emptied file is
+a silent no-op). BUG-15 is about an entry that RAISES out of the loader. An
+entry that fails inside it is recorded and the pass goes on; that the entries
+behind such an entry are applied is pinned here as working behaviour, for every
+way the loader can fail.
+
+BUG-14 was pinned the same way (a disable whose persistence write fails was
+reported as done, and undone by a restart - or, with no restart at all, by the
+next edit of the entry or of the source). Its tests state "either the operator
+is told the disable did not stick, or it sticks", and pass since the failed
+write became the answer: the operator is told. The disable still does not
+stick; tests/test_runtime_disable_not_saved.py says what is and is not true
+after such a disable.
 """
 import asyncio
 import logging
@@ -439,9 +445,6 @@ class TestEnableAndDisableSurviveARestart:
         service.database = str(tmp_path / 'another.duckdb')
         assert service.start().get_strategy('review').state == StrategyState.INSTALLED
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-14: _persist_enabled swallows a failed write and disable_strategy answers DISABLED; '
-        'the next start loads the strategy RUNNING and authorized to open'))
     def test_a_disable_that_could_not_be_stored_is_not_reported_as_done(self, service, monkeypatch):
         """Either the operator is told the disable did not stick, or it sticks."""
         runtime, strategy, generation = _armed(service)
@@ -460,9 +463,6 @@ class TestEnableAndDisableSurviveARestart:
             f'the RPC answered {answer} and after a restart the strategy is {again.state.name}, '
             f'authorized to open: {reopened}')
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-14: the same lost write needs no restart to be undone - the store still says ENABLED, so '
-        'the next edit of the entry or of the source reloads the strategy RUNNING and authorized to open'))
     @pytest.mark.parametrize('edit', ['a parameter edit', 'a source edit'])
     def test_a_disable_that_could_not_be_stored_is_not_undone_by_the_next_edit(self, service, monkeypatch, edit):
         """Either the operator is told the disable did not stick, or it sticks -

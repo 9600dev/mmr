@@ -676,22 +676,26 @@ class StrategyRuntime():
     @log_method
     def _persist_enabled(self, name: str, enabled: bool) -> None:
         """Persist a strategy's enabled/disabled state so it survives a restart
-        (otherwise a runtime disable is silently undone when the config reloads)."""
-        try:
-            from trader.data.duckdb_store import DuckDBConnection
-            db = DuckDBConnection.get_instance(self.duckdb_path)
+        (otherwise a runtime disable is silently undone when the config reloads).
 
-            def _w(conn):
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS strategy_state "
-                    "(name VARCHAR PRIMARY KEY, enabled BOOLEAN, updated_at TIMESTAMP)")
-                conn.execute("DELETE FROM strategy_state WHERE name = ?", [name])
-                conn.execute(
-                    "INSERT INTO strategy_state (name, enabled, updated_at) VALUES (?, ?, ?)",
-                    [name, bool(enabled), dt.datetime.now()])
-            db.execute_atomic(_w)
-        except Exception as ex:
-            logging.warning('could not persist enabled-state for %s: %s', name, ex)
+        RAISES when the write fails. What an instruction that was not saved
+        means is the caller's to say: an enable that is lost is undone by a
+        restart (the closed direction, a warning); a disable that is lost is a
+        strategy that trades again after one, and must not be answered as done.
+        This swallowed every failure at WARNING until 2026-12-11.
+        """
+        from trader.data.duckdb_store import DuckDBConnection
+        db = DuckDBConnection.get_instance(self.duckdb_path)
+
+        def _w(conn):
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS strategy_state "
+                "(name VARCHAR PRIMARY KEY, enabled BOOLEAN, updated_at TIMESTAMP)")
+            conn.execute("DELETE FROM strategy_state WHERE name = ?", [name])
+            conn.execute(
+                "INSERT INTO strategy_state (name, enabled, updated_at) VALUES (?, ?, ?)",
+                [name, bool(enabled), dt.datetime.now()])
+        db.execute_atomic(_w)
 
     def _load_enabled(self, name: str):
         """Return the persisted enabled state for *name* (True/False), or None if
@@ -782,19 +786,46 @@ class StrategyRuntime():
                         self._revoke_opening(implementation)
                         logging.exception('strategy worker failed to enable %s', name)
                         return StrategyState.ERROR
-                self._persist_enabled(name, True)
+                try:
+                    self._persist_enabled(name, True)
+                except Exception as ex:
+                    # An enable that was not saved is undone by a restart: the
+                    # strategy comes back in the state stored before it, which
+                    # never opens more than this enable allowed. Said, not raised.
+                    logging.warning('could not persist enabled-state for %s: %s', name, ex)
                 return state
         return StrategyState.ERROR
 
     @log_method
     @_serialized_deployment
     def disable_strategy(self, name: str) -> StrategyState:
+        """Disable a strategy in this process, then save the instruction.
+
+        The in-process steps come first and always happen: opening authority is
+        revoked, the worker stopped, the strategy DISABLED. A disable whose
+        state write then fails is NOT answered as done: the stored state still
+        says what it said before, so the next start of the service - or the
+        next reload of the entry or of its source - would bring the strategy
+        back RUNNING and authorized. That is raised (``RuntimeError``, a builtin
+        type: it crosses the RPC's restricted unpickler as itself) with a text
+        that leads with the state, because the CLI prints it after
+        'Disable failed:'. It used to be a WARNING and the answer DISABLED.
+        """
         for implementation in self.strategy_implementations:
             if name == implementation.name:
                 self._revoke_opening(implementation)
                 self._stop_callback_worker(implementation)
                 state = implementation.disable()
-                self._persist_enabled(name, False)
+                try:
+                    self._persist_enabled(name, False)
+                except Exception as ex:
+                    message = (
+                        f'{name} IS disabled in this process (no new entries); the disable was NOT saved '
+                        f'({type(ex).__name__}: {ex}): a service restart, or a reload after an edit of its '
+                        f'entry or source, restores its previous state - retry the disable, or set '
+                        f'auto_execute: false / remove the entry in strategy_runtime.yaml')
+                    logging.error('%s', message)
+                    raise RuntimeError(message) from ex
                 return state
         return StrategyState.ERROR
 
