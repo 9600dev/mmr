@@ -39,6 +39,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -1593,3 +1594,189 @@ def test_any_intent_that_had_ended_asked_about_again_after_any_write_to_it_is_re
     _asked_again(ServerOrderJournal, ended, _every_read_of_the_server_journal, change,
                  f'another connection wrote {write} to {intent_id}, which had ended {status} with the broker order '
                  f'ids {orders} ({settled}) and the outcome {outcome}')
+
+
+# ── the executor's intents, asked for again when they had ended ──────────────
+#
+# The same for `IntentStore`. A memory of the intents it has read in a final
+# status passed this file four runs in six: a field is added to an intent
+# that has filled, or it is recorded resolved, and the connection that
+# remembers reads neither. The four statuses an executor intent ends in are
+# written out here, not taken from the store.
+#
+# Asked besides the questions further up: the whole history of a holding and
+# kind, ended intents included, because a list of nothing but ended intents
+# is the answer a memory of ended intents would keep; and the question the
+# cooldown asks of that history - has this holding had an open sent in the
+# last five minutes - which is the third read the store has, and was asked
+# across two connections by nothing: answered from what the connection
+# remembers of its intents, it passed this file and the executor's own tests.
+
+_AN_EXECUTOR_INTENT_ENDS = ['CANCELLED', 'FILLED', 'REJECTED', 'RESOLVED']
+
+
+def _every_read_of_the_executors_intents(intents: dict) -> dict:
+    asked = _intent_questions(intents)
+    for strategy, conid in OWNERS:
+        asked['submitted_recently', (strategy, conid)] = lambda store, owner=(strategy, conid): (
+            store.submitted_recently(owner[0], owner[1], 300.0))
+        for kind in KINDS:
+            asked['all', (strategy, conid, kind, 'ended or not')] = lambda store, owner=(strategy, conid, kind): (
+                store.all(strategy=owner[0], conid=owner[1], kind=owner[2]))
+    return asked
+
+
+def _an_exit_that_has_ended(status: str):
+    def prepare(store: IntentStore) -> dict:
+        intents = _an_exit_and_an_open_outstanding(store)
+        store.update({'intent_id': intents['the exit']}, status=status, cumulative_filled=40.5)
+        return intents
+    return prepare
+
+
+@pytest.mark.parametrize('ended', _AN_EXECUTOR_INTENT_ENDS)
+@pytest.mark.parametrize('write', ['added a field to it, and no status', 'recorded it in another final status'])
+def test_an_executor_intent_that_had_ended_asked_for_again_after_another_connection_wrote_is_read_from_the_file(
+        write, ended):
+    """An answer from memory is, here: an exit that has ended read without
+    what another connection has recorded about it since - the proposal it
+    belongs to, that an operator resolved it."""
+    def change(store, intents):
+        if write == 'added a field to it, and no status':
+            store.update({'intent_id': intents['the exit']}, proposal_id=78)
+        else:
+            store.update({'intent_id': intents['the exit']}, status='CANCELLED' if ended == 'RESOLVED' else 'RESOLVED',
+                         resolution='operator')
+
+    _asked_again(IntentStore, _an_exit_that_has_ended(ended), _every_read_of_the_executors_intents, change,
+                 f'another connection {write} (an exit that had ended {ended})')
+
+
+def test_the_writes_above_change_what_is_read_of_an_executor_intent_that_had_ended_and_of_its_history():
+    changed = _answers_it_changes(
+        IntentStore, _an_exit_that_has_ended('FILLED'), _every_read_of_the_executors_intents,
+        lambda store, intents: store.update({'intent_id': intents['the exit']}, proposal_id=78))
+    assert {('get', 'the exit'), ('all', None), ('all', ('orb_amd', 4391, 'CLOSE', 'ended or not'))} <= set(changed)
+
+
+# What an executor intent may carry when it has ended, and what is added to
+# one afterwards (a proposal number it did not have; what an operator did).
+_RECORDED_WITH_AN_ENDING = _FIELDS + [('never_submitted', True)]
+_ADDED_AFTERWARDS = [('proposal_id', 79), ('operator_resolved', True), ('reconciled_at', '2026-12-08T16:10:00+00:00')]
+
+
+@st.composite
+def an_executor_intent_that_had_ended_and_a_write_to_it(draw):
+    """(its holding and kind; the final status it ended in and the fields
+    recorded with it; a write to it that changes what is read of it)."""
+    status = draw(st.sampled_from(_AN_EXECUTOR_INTENT_ENDS))
+    fields = draw(st.lists(st.sampled_from(_RECORDED_WITH_AN_ENDING), max_size=3, unique_by=lambda field: field[0]))
+    another = st.sampled_from([final for final in _AN_EXECUTOR_INTENT_ENDS if final != status])
+    write = draw(st.one_of(
+        st.tuples(st.just('a field and no status'), st.sampled_from(_ADDED_AFTERWARDS)),
+        st.tuples(st.just('another final status'), another),
+        st.tuples(st.just('another final status and a field'), another, st.sampled_from(_ADDED_AFTERWARDS))))
+    return draw(st.sampled_from(OWNERS)), draw(st.sampled_from(KINDS)), (status, fields), write
+
+
+@example((('orb_amd', 4391), 'CLOSE', ('FILLED', [('cumulative_filled', 40.5)]),
+          ('a field and no status', ('proposal_id', 79))))
+@example((('orb_bhp', 4036812), 'OPEN', ('RESOLVED', [('never_submitted', True)]),
+          ('a field and no status', ('operator_resolved', True))))
+@example((('orb_amd', 4391), 'PROTECTIVE', ('CANCELLED', []), ('another final status', 'RESOLVED')))
+@example((('orb_bhp', 4036812), 'OPEN', ('REJECTED', [('proposal_id', 77), ('order_ids', [1901])]),
+          ('another final status and a field', 'RESOLVED', ('reconciled_at', '2026-12-08T16:10:00+00:00'))))
+@settings(max_examples=40, deadline=None, suppress_health_check=list(HealthCheck))
+@given(an_executor_intent_that_had_ended_and_a_write_to_it())
+def test_any_executor_intent_that_had_ended_asked_for_again_after_any_write_to_it_is_read_from_the_file(case):
+    """For ALL holdings and kinds, ALL four final statuses, whatever fields
+    were recorded with the ending, and ALL writes to the intent through
+    another connection that change what is read of it - a field and no
+    status, another final status, both: every read the store has, asked
+    again by the connection that had ended the intent and had asked before,
+    is answered as the journal holds it."""
+    (strategy, conid), kind, (status, fields), write = case
+
+    def ended(store):
+        intent = store.create(strategy, conid, kind, {'reason': 'signal'})
+        store.update(intent, status=status, **dict(fields))
+        return {'the one that ended': intent['intent_id']}
+
+    def change(store, intents):
+        handle = {'intent_id': intents['the one that ended']}
+        if write[0] == 'a field and no status':
+            store.update(handle, **dict([write[1]]))
+        elif write[0] == 'another final status':
+            store.update(handle, status=write[1])
+        else:
+            store.update(handle, status=write[1], **dict([write[2]]))
+
+    _asked_again(IntentStore, ended, _every_read_of_the_executors_intents, change,
+                 f'another connection wrote {write} to a {kind} intent of {strategy} that had ended {status} with '
+                 f'{fields}')
+
+
+# The other first answer no case above gives the executor's `get`: "no such
+# intent". An exit placed while the journal could not be written is known
+# only by the reference its broker order carries, and is put into the journal
+# from that reference by whichever connection finds the order.
+
+def _an_exit_ended_and_one_known_only_to_the_broker(store: IntentStore) -> dict:
+    return dict(_an_exit_that_has_ended('FILLED')(store), **{'the exit known only to the broker': 'emergency-close-1'})
+
+
+def test_an_executor_intent_that_was_not_there_asked_for_again_after_another_connection_recovered_it_is_read():
+    """An answer from memory is, here: "no such intent" for an exit that is
+    working at the broker, and that the journal holds."""
+    def recover(store, intents):
+        store.restore_exit(intents['the exit known only to the broker'], 'orb_bhp', 4036812,
+                           {'reason': 'recovered from the broker order', 'order_ids': [1907], 'quantity': 60.5})
+
+    assert ('get', 'the exit known only to the broker') in _answers_it_changes(
+        IntentStore, _an_exit_ended_and_one_known_only_to_the_broker, _every_read_of_the_executors_intents, recover)
+    _asked_again(IntentStore, _an_exit_ended_and_one_known_only_to_the_broker, _every_read_of_the_executors_intents,
+                 recover, 'another connection recovered an exit from the reference its broker order carries')
+
+
+# The cooldown's question, changed in each direction by a write through the
+# other connection: an open that was not yet sent is recorded sent; and an
+# open whose fate was unknown is recorded as proven never to have been sent,
+# which holds no cooldown.
+
+def _an_open_whose_fate_is_unknown_a_moment_after_it_was_sent(store: IntentStore) -> dict:
+    intents = _an_exit_and_an_open_outstanding(store)
+    store.update({'intent_id': intents['the open']}, status='UNKNOWN', submitted_at=time.time())
+    return intents
+
+
+_THE_COOLDOWN = {
+    # the state, what another connection then records of the open, and the cooldown's answer before and after
+    'an open not yet sent is recorded sent': (
+        _an_exit_and_an_open_outstanding,
+        lambda store, intents: store.update({'intent_id': intents['the open']}, status='WORKING',
+                                            submitted_at=time.time(), order_ids=[1903]),
+        (False, True)),
+    'an open whose fate was unknown is recorded as never sent': (
+        _an_open_whose_fate_is_unknown_a_moment_after_it_was_sent,
+        lambda store, intents: store.update({'intent_id': intents['the open']}, status='RESOLVED',
+                                            never_submitted=True, never_submitted_proof='no order at the broker'),
+        (True, False)),
+}
+
+
+@pytest.mark.parametrize('case', sorted(_THE_COOLDOWN))
+def test_the_cooldown_asked_about_again_after_another_connection_wrote_is_answered_from_the_file(case):
+    """An answer from memory is, here: no cooldown for a holding whose open
+    another connection has just recorded sent - it is opened a second time;
+    or a cooldown still held for an open that was proven never to have been
+    sent."""
+    prepare, change, (before, after) = _THE_COOLDOWN[case]
+    with _a_journal_of_its_own() as connect:
+        store = connect(IntentStore)
+        intents = prepare(store)
+        asked_first = store.submitted_recently('orb_bhp', 4036812, 300.0)
+        change(connect(IntentStore), intents)
+        assert (asked_first, connect(IntentStore).submitted_recently('orb_bhp', 4036812, 300.0)) == (before, after), (
+            f'{case}: the cooldown was to answer {before} and then {after}')
+
+    _asked_again(IntentStore, prepare, _every_read_of_the_executors_intents, change, f'another connection: {case}')
