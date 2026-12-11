@@ -291,3 +291,181 @@ class TestOnlyARealNumberLandsOnAnOrder:
         set_order_number(order, 'competeAgainstBestOffset', float('inf'))      # "up to the midpoint"
         set_order_number(order, 'lmtPrice', float('inf'))
         assert order.competeAgainstBestOffset == Decimal('Infinity') and order.lmtPrice is None
+
+
+# --- an account row: NetLiquidation and the exchange rates ---------------------
+#
+# A fifth reader, for a different kind of value. The account's NetLiquidation
+# and its exchange rates arrive as TEXT (``AccountValue.value``), and IBKR has
+# shipped its unset sentinels in them: ib_async's own typed reader exists
+# because of "a fake 1.8e308 / 2.1B NetLiquidation". ``float()``, the reader
+# these rows had, believes each one.
+#
+# THE HARM
+#     An account row with no number in it read as money: an account worth 2.1
+#     billion or 1.8e308, against which the concentration and leverage checks
+#     pass for an order of any size; a currency converting at 2.1 billion.
+#     And the reverse: a healthy balance read as "could not be read", which
+#     refuses every opening order on an account that is fine.
+#
+# THE PROPERTIES (for ALL texts and values a row can hold)
+#     6. No number in, None out: for IBKR's unset sentinels as this field
+#        spells them, a NaN, an infinity, a magnitude of 1e300 or more, text
+#        that is no number, and anything that is not text and prints as one of
+#        those.
+#     7. A number in, that number out, as a ``float``: zero and negatives
+#        included, and the sentinels' neighbours, and the sentinels written
+#        any other way (the match is by exact spelling).
+#     8. It reads nothing its predecessor did not read: whatever comes back is
+#        None or exactly what ``float()`` made of the same text. And it never
+#        raises, whatever it is handed.
+
+from trader.common.ib_compat import account_money  # noqa: E402
+
+# As they are spelled in a monetary account row. Written out, not imported.
+_UNSET_AS_SPELLED = ['2147483647', '9223372036854775807', '-9223372036854775808',
+                     '1.7976931348623157E308', '1.7976931348623157e+308', '1.7976931348623157e308']
+_MONEY_BOUND = 1e300
+
+
+class _StrRaises:
+    def __str__(self):
+        raise RuntimeError('this row cannot be printed')
+
+
+@st.composite
+def _a_row_with_a_number(draw):
+    """``(text as the row holds it, the float it means)``. The number is drawn
+    first and then written down, so what it means is known without parsing."""
+    kind = draw(st.sampled_from(['float', 'money', 'integer', 'neighbour']))
+    if kind == 'integer':
+        whole = draw(st.integers(min_value=-10 ** 18, max_value=10 ** 18))
+        text, number = str(whole), float(whole)
+    elif kind == 'neighbour':
+        whole = draw(st.sampled_from([2 ** 31 - 2, 2 ** 31, -(2 ** 31 - 1), 2 ** 63 - 2, 2 ** 63, -(2 ** 63 - 1)]))
+        text, number = str(whole), float(whole)
+    elif kind == 'money':
+        # A balance as IB writes one: units and two decimals. cents / 100 is
+        # the double nearest to that decimal (both integers are exact).
+        cents = draw(st.integers(min_value=-10 ** 13, max_value=10 ** 13))
+        units, hundredths = divmod(abs(cents), 100)
+        text, number = f'{"-" if cents < 0 else ""}{units}.{hundredths:02d}', cents / 100
+    else:
+        number = draw(st.floats(allow_nan=False, allow_infinity=False).filter(lambda f: abs(f) < _MONEY_BOUND))
+        text = draw(st.sampled_from([repr(number), repr(number).upper(), format(number, '.17g')]))
+    assume(text not in _UNSET_AS_SPELLED)
+    form = draw(st.sampled_from(['as is', 'padded', 'plus sign', 'as a float', 'as a Decimal']))
+    if form == 'padded':
+        return f' {text}\t', number
+    if form == 'plus sign' and not text.startswith('-'):
+        return f'+{text}', number
+    if form == 'as a float':
+        assume(repr(number) not in _UNSET_AS_SPELLED and str(number) not in _UNSET_AS_SPELLED)
+        return number, number
+    if form == 'as a Decimal':
+        assume(str(Decimal(text)) not in _UNSET_AS_SPELLED)
+        return Decimal(text), number
+    return text, number
+
+
+_BEYOND_THE_BOUND = st.one_of(
+    st.floats(min_value=_MONEY_BOUND, allow_nan=False, allow_infinity=False),
+    st.floats(max_value=-_MONEY_BOUND, allow_nan=False, allow_infinity=False),
+).flatmap(lambda number: st.sampled_from([repr(number), repr(number).upper(), number, Decimal(repr(number))]))
+
+_A_ROW_WITH_NO_NUMBER = st.one_of(
+    st.sampled_from(_UNSET_AS_SPELLED),
+    # values that are not text and PRINT as the sentinels
+    st.sampled_from([2 ** 31 - 1, 2 ** 63 - 1, -(2 ** 63), SENTINEL, -SENTINEL, Decimal('1.7976931348623157E308')]),
+    # the unset double written any other way, its negative, and everything else at or past the bound
+    st.sampled_from(['1.7976931348623157E+308', '-1.7976931348623157E308', '17976931348623157E292',
+                     ' 1.7976931348623157E308 ', '1e300', '-1e300', '1E400', '-1E400', '1' + '0' * 300]),
+    _BEYOND_THE_BOUND,
+    _A_NAN, _AN_INFINITY.map(lambda pair: pair[0]),
+    st.none(), st.booleans(), _TEXT_WITH_NO_NUMBER,
+    st.sampled_from([Decimal('sNaN'), 10 ** 400, -(10 ** 400), 1 + 2j, b'250000']),
+    st.builds(_NoFloat), st.builds(_StrRaises), st.just([]), st.just([1.5]), st.just({}), st.just((1.0,)),
+)
+
+
+def _spelled_so_that_only_the_library_reads_it(text: str, how: str) -> str:
+    """``text`` (a plain number) written in a way ``Decimal`` accepts and
+    ``float()`` refuses: an underscore where a float literal allows none, or a
+    control character 0x1c-0x1f as padding."""
+    if how == 'leading underscore':
+        return '_' + text
+    if how == 'trailing underscore':
+        return text + '_'
+    if how == 'doubled underscore':
+        return text[:1] + '__' + text[1:] if len(text) > 1 and text[0].isdigit() and text[1].isdigit() else text + '__'
+    if how == 'padded with 0x1c':
+        return '\x1c' + text
+    return text + '\x1f'
+
+
+class TestAnAccountRowWithNoNumberIsNeverMoney:
+    @_SETTINGS
+    @given(value=_A_ROW_WITH_NO_NUMBER)
+    def test_no_number_in_none_out(self, value):
+        assert account_money(value) is None
+
+    @pytest.mark.parametrize('text', _UNSET_AS_SPELLED)
+    def test_the_reader_these_rows_had_believed_each_sentinel(self, text):
+        # Why the property above is not vacuous: float() reads every one as a number.
+        assert math.isfinite(float(text)) and abs(float(text)) >= 2 ** 31 - 1
+        assert account_money(text) is None
+
+    @_SETTINGS
+    @given(number=st.floats(allow_nan=False, allow_infinity=False, min_value=0.01, max_value=1e15),
+           how=st.sampled_from(['leading underscore', 'trailing underscore', 'doubled underscore',
+                                'padded with 0x1c', 'padded with 0x1f']))
+    def test_text_only_the_library_reads_is_no_money(self, number, how):
+        text = _spelled_so_that_only_the_library_reads_it(repr(number), how)
+        with pytest.raises(ValueError):
+            float(text)                       # unreadable to the reader these rows had
+        assert account_money(text) is None    # and still unreadable
+
+
+class TestAnAccountRowWithANumberIsReadAsThatNumber:
+    @_SETTINGS
+    @given(pair=_a_row_with_a_number())
+    def test_as_a_float_equal_to_it(self, pair):
+        value, means = pair
+        answer = account_money(value)
+        assert type(answer) is float
+        assert answer == means
+
+    @pytest.mark.parametrize('text, means', [
+        ('0', 0.0), ('0.00', 0.0), ('-5000', -5000.0), ('-0.01', -0.01),
+        ('2147483646', 2147483646.0), ('2147483648', 2147483648.0),
+        (' 2147483647', 2147483647.0), ('+2147483647', 2147483647.0), ('2147483647.0', 2147483647.0),
+        ('2147483647.00', 2147483647.0), ('9223372036854775807.0', 9223372036854775807.0),
+        ('1020304.05', 1020304.05), ('1.3774216', 1.3774216),
+    ])
+    def test_zero_a_negative_a_neighbour_and_a_sentinel_written_otherwise_are_numbers(self, text, means):
+        assert account_money(text) == means and type(account_money(text)) is float
+
+    @pytest.mark.parametrize('text, means', [
+        (repr(math.nextafter(_MONEY_BOUND, 0.0)), math.nextafter(_MONEY_BOUND, 0.0)),
+        (repr(-math.nextafter(_MONEY_BOUND, 0.0)), -math.nextafter(_MONEY_BOUND, 0.0)),
+        ('1e300', None), ('-1e300', None), (repr(math.nextafter(_MONEY_BOUND, math.inf)), None),
+    ])
+    def test_the_bound_is_1e300_exactly(self, text, means):
+        assert account_money(text) == means
+
+
+class TestAnAccountRowIsReadNoWiderThanBefore:
+    @settings(max_examples=2000, deadline=None)
+    @given(value=st.one_of(
+        st.text(alphabet='0123456789.eE+-_ \t\x1cnaifNAIFxX,', max_size=14),
+        st.text(max_size=10),
+        st.floats(allow_nan=True, allow_infinity=True).map(repr),
+        st.integers(min_value=-2 ** 70, max_value=2 ** 70).map(str),
+        _A_ROW_WITH_NO_NUMBER, _a_row_with_a_number().map(lambda pair: pair[0])))
+    def test_the_answer_is_none_or_what_float_made_of_the_same_text_and_it_never_raises(self, value):
+        answer = account_money(value)                    # must not raise, whatever this is
+        if answer is None:
+            return
+        assert type(answer) is float and abs(answer) < _MONEY_BOUND
+        assert answer == float(str(value)), 'a number the previous reader did not read'
+        assert str(value) not in _UNSET_AS_SPELLED

@@ -985,3 +985,79 @@ def test_an_evaluable_net_liquidation_is_never_the_unset_sentinel(text):
         shut_down(trader)
     if inputs.portfolio_value_evaluable:
         assert abs(inputs.portfolio_value) < SENTINEL
+
+
+# ---------------------------------------------------------------------------
+# What "evaluable" means for the NetLiquidation row, in both directions
+# ---------------------------------------------------------------------------
+#
+# The property above forbids one value. It would not notice a reader that
+# believed IBKR's unset INTEGER (2147483647: a balance, to float()), a row of
+# 1e300, or - the opposite harm - one that called a healthy balance unreadable
+# and so refused every opening order on an account that is fine.
+
+# IBKR's unset sentinels as a monetary account row spells them (ib_async's
+# list). Written out, not imported.
+_UNSET_AS_SPELLED = frozenset({
+    '2147483647', '9223372036854775807', '-9223372036854775808',
+    '1.7976931348623157E308', '1.7976931348623157e+308', '1.7976931348623157e308'})
+
+
+def _the_number_a_row_carries(text):
+    """The number an account row carries, or None. The rule, written out: the
+    text is not one of the unset sentinels as spelled, it is a number, and
+    that number is finite and below 1e300 in magnitude. (``float()`` is what
+    reads a number here, and is all the row ever had.)"""
+    if text in _UNSET_AS_SPELLED:
+        return None
+    try:
+        number = float(text)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) and abs(number) < 1e300 else None
+
+
+_account_row_text = st.one_of(
+    _net_liquidation_text,
+    st.sampled_from(sorted(_UNSET_AS_SPELLED)),
+    # the sentinels' neighbours and the sentinels written any other way: numbers
+    st.sampled_from(['2147483646', '2147483648', '2147483647.0', '2147483647.00', ' 2147483647', '+2147483647',
+                     '9223372036854775806', '9223372036854775807.0', '-9223372036854775807']),
+    # the unset double written other ways, and the bound from both sides
+    st.sampled_from(['1.7976931348623157E+308', '-1.7976931348623157E308', '17976931348623157E292',
+                     '1e300', '-1e300', '9.99e299', '-9.99e299', '1E400']),
+    # text float() cannot read although a decimal parser can
+    st.sampled_from(['250000_', '_250000', '25__0000', '2.5e_5', '\x1c250000', '250000\x1f', '1,000', '$5', ' ']),
+    st.text(alphabet='0123456789.eE+-_ ', max_size=12),
+    st.decimals(min_value=-10 ** 9, max_value=10 ** 9, places=2).map(str))
+
+
+@settings(max_examples=400, deadline=None, suppress_health_check=list(HealthCheck))
+@example(text='2147483647')
+@example(text='9223372036854775807')
+@example(text='-9223372036854775808')
+@example(text='1.7976931348623157e+308')
+@example(text='1e300')
+@example(text='250000_')
+@example(text='2147483646')
+@example(text='2147483647.00')
+@example(text='1020304.05')
+@given(text=_account_row_text)
+def test_net_liquidation_is_evaluable_exactly_when_its_row_carries_a_number(text):
+    """For ALL texts the account feed can carry: the reader calls the portfolio
+    value evaluable exactly when the row carries a number — and then the value
+    is that number, zero and negatives included. A row that is empty, is not a
+    number, is NaN or an infinity, is one of IBKR's unset sentinels as this row
+    spells them, or is 1e300 or beyond, is "could not be read": not evaluable,
+    and no value stands in for it."""
+    trader, books = gate_trader()
+    use_real_account_reader(trader)
+    books.net_liquidation_text = text
+    try:
+        inputs = trader.gather_risk_inputs()
+    finally:
+        shut_down(trader)
+    carried = _the_number_a_row_carries(text)
+    assert inputs.portfolio_value_evaluable is (carried is not None), (
+        f'row {text!r}: evaluable={inputs.portfolio_value_evaluable}, the row carries {carried!r}')
+    assert inputs.portfolio_value == (0.0 if carried is None else carried)
