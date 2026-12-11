@@ -28,9 +28,10 @@ row. To repeat it: copy this file into a checkout of 768b2d5 and run it; the
 seven scenarios with a marked row fail on that row's limit price (16.2 or
 1.62 where 18.0 or 1.8 is written), the other forty-one pass.
 
-What the fixes newly REFUSE is not here (these are exits, and the bracket whose
-legs are exits by construction): see ``tests/test_notional_underflow_paths.py``
-and ``tests/test_debug_limit_shading.py``.
+What the fixes newly REFUSE is not here: these are exits, the flips that
+contain one (with the opening half the gates let through), and the bracket
+whose legs are exits by construction. For the refusals see
+``tests/test_notional_underflow_paths.py`` and ``tests/test_debug_limit_shading.py``.
 """
 import asyncio
 import datetime as dt
