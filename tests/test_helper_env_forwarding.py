@@ -21,10 +21,12 @@ from __future__ import annotations
 
 import asyncio
 import os
+from pathlib import Path
 
 import pytest
 
-from agent_surface_harness import InProcessMmr, RecordingSdk, child_environment, environment, load_helpers
+from agent_surface_harness import (NO_SUCH_MARKER, InProcessMmr, RecordingSdk, child_environment,  # noqa: F401
+                                   environment, load_helpers, no_role_from_the_shell)
 
 BUG_101 = pytest.mark.xfail(strict=True, reason=(
     'BUG-101: the helper builds the -e names from the live environment but hands every child the '
@@ -137,6 +139,30 @@ def test_a_forced_exec_mode_decides_where_a_command_runs_without_asking_docker(f
         module._run_cli_sync('portfolio')
     (run,) = fake.runs                                   # the one command; no `docker inspect` before it
     assert run.argv[0] == expected
+
+
+def test_the_helper_under_test_never_looks_into_the_developers_own_mmr_directories(monkeypatch):
+    """`exec_mode()` stats the container-volume marker whatever the mode, and auto
+    mode decides by it. The module's own constant is a file in
+    ~/.local/share/mmr/data: under test it is a path that cannot exist, so that no
+    result here depends on - or touches - the machine the suite runs on."""
+    asked = []
+    real = os.stat
+
+    def recording(path, *args, **kwargs):
+        asked.append(path if isinstance(path, int) else os.fspath(path))
+        return real(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, 'stat', recording)
+    module, fake = load_helpers()
+    report = asyncio.run(module.MMRHelpers.exec_mode())
+    module._exec_mode_cache = None                       # auto mode: the decision is made from the marker
+    assert module._exec_mode() == 'host'
+    assert report['db_marker_present'] is False and report['mode'] == 'host'
+    private = (str(Path.home() / '.local' / 'share' / 'mmr'), str(Path.home() / '.config' / 'mmr'))
+    assert [path for path in asked if isinstance(path, str) and path.startswith(private)] == []
+    assert str(NO_SUCH_MARKER) in asked and not str(NO_SUCH_MARKER).startswith(str(Path.home()))
+    assert all(run.argv[:2] == ['docker', 'inspect'] for run in fake.runs)     # all it "ran": a recorded probe
 
 
 # --------------------------------------------------------------------------- BUG-101

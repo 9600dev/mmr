@@ -14,7 +14,16 @@ Nothing here starts docker, a container, a service or a child process:
 * the SDK, where a test wants it real, is a real ``trader.sdk.MMR`` whose only fake
   is the RPC client under it (:func:`sdk_over`, :class:`RecordingRpc`);
 * the loop engine is imported with two stub modules standing in for its runtime
-  (:func:`load_loop_engine`).
+  (:func:`load_loop_engine`);
+* where a command needs more than an SDK - a proposal to approve, a roster to
+  deploy into - the :func:`desk` fixture gives it one under the test's temporary
+  directory, and the CLI's configuration names nothing else for that test.
+
+Nothing of the machine it runs on is used either: the helper module's
+container-volume marker is moved to a path that cannot exist
+(:data:`NO_SUCH_MARKER`), and a role or an approver key the shell happens to carry
+is absent for the length of each test (:func:`no_role_from_the_shell`, imported by
+every test module of the package).
 
 The docker semantics modelled in :func:`child_environment` are docker's documented
 ones (``-e NAME`` copies the value from the client's environment); docker itself
@@ -40,6 +49,8 @@ from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Optional
 from unittest import mock
 
+import pytest
+
 import trader.mmr_cli as cli
 from trader.common.reactivex import SuccessFail
 from trader.sdk import MMR
@@ -52,10 +63,27 @@ _serial = itertools.count()
 
 # These tests are about what MMR_ROLE and its companions do, so none of them may
 # come from the shell the suite happens to be started in (a developer who works as
-# `MMR_ROLE=proposer` would otherwise see every in-process command refused). A test
-# that wants one sets it with `environment(...)`.
-for _ambient in ('MMR_ROLE', 'MMR_APPROVER_KEY', 'MMR_SKILL_EXEC', 'MMR_CONTAINER', 'MMR_ALLOW_HOST_DB',
-                 'MMR_NO_CONTAINER_PROXY'):
+# `MMR_ROLE=proposer` would otherwise see every in-process command refused).
+AMBIENT = ('MMR_ROLE', 'MMR_APPROVER_KEY', 'MMR_SKILL_EXEC', 'MMR_CONTAINER', 'MMR_ALLOW_HOST_DB',
+           'MMR_NO_CONTAINER_PROXY')
+
+
+@pytest.fixture(autouse=True)
+def no_role_from_the_shell():
+    """For the length of ONE test, the six variables above are absent whatever the
+    shell had; afterwards they are back. A test that wants one sets it with
+    :func:`environment`.
+
+    Autouse, but only where it is visible: every test module of this package imports
+    it by name. (Removing the variables when this module is imported would do it for
+    the whole session - every other test file included.)"""
+    with environment(**dict.fromkeys(AMBIENT)):
+        yield
+
+
+# Kept for now: not every test module of the package imports the fixture above yet.
+# (This removes the variables for the whole session; it goes when the last one does.)
+for _ambient in AMBIENT:
     os.environ.pop(_ambient, None)
 
 
@@ -120,6 +148,26 @@ def cli_rows() -> list:
                 rows.append(Row(name, action, (name, *_required_arguments(parser),
                                                action, *_required_arguments(action_parser))))
     return rows
+
+
+def command_of(argv) -> tuple:
+    """(command, sub-action or None) of an `mmr` argv, as the real parser reads it."""
+    args = PARSER.parse_args(list(argv))
+    nested = _subparsers(_subparsers(PARSER).choices[args.command])
+    return args.command, (getattr(args, nested.dest, None) if nested is not None else None)
+
+
+# The CLI commands that change something at the broker, in the proposal store or
+# in the strategy roster (aliases included). What a helper is - a read or a change
+# - is decided by the command it starts.
+STATE_CHANGING_COMMANDS = frozenset(
+    {(command, None) for command in ('buy', 'sell', 'cancel', 'cancel-all', 'to-market', 'close', 'c', 'protect',
+                                     'close-all-positions', 'resize-positions', 'resize', 'propose', 'approve',
+                                     'reject', 'restore-ack')}
+    | {(command, action) for command in ('strategies', 'strat')
+       for action in ('enable', 'disable', 'reload', 'adopt', 'resolve-intent', 'deploy', 'undeploy')}
+    | {(command, action) for command in ('options', 'opt') for action in ('buy', 'sell')}
+    | {('proposals', 'expire'), ('reservations', 'settle')})
 
 
 # --------------------------------------------------------------------------- the subprocess layer
@@ -193,10 +241,17 @@ def outlives_its_budget(run: Run):
     raise subprocess.TimeoutExpired(run.argv, run.timeout)
 
 
+# Where the helper module looks for the container-volume marker while it is under
+# test: a path that cannot exist. Its own constant is a file in the developer's
+# ~/.local/share/mmr/data, and `MMRHelpers.exec_mode()` stats it whatever the mode.
+NO_SUCH_MARKER = Path('/nonexistent/wp29/.db_in_container_volume')
+
+
 def load_helpers(mode: str = 'host', respond: Optional[Callable[[Run], Any]] = None):
     """The helper module, loaded by path as the skill loader does, with its
     subprocess layer replaced. ``mode`` pins where commands "run" (host: `uv run`;
-    container: `docker exec`) so nothing probes docker or looks for the DB marker.
+    container: `docker exec`) so nothing probes docker, and the DB marker is moved
+    to :data:`NO_SUCH_MARKER` so nothing looks into the developer's data directory.
 
     Returns ``(module, FakeSubprocess)``. The module snapshots the environment when
     it is loaded (that is BUG-101's subject): set variables before calling this to
@@ -204,11 +259,26 @@ def load_helpers(mode: str = 'host', respond: Optional[Callable[[Run], Any]] = N
     spec = importlib.util.spec_from_file_location(f'mmr_helpers_under_test_{next(_serial)}', HELPERS_PATH)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    module._DB_MARKER = NO_SUCH_MARKER
     module._exec_mode_cache = mode
     module._exec_mode_host_fallback_at = None
     fake = FakeSubprocess(respond)
     module.subprocess = fake
     return module, fake
+
+
+# Every MMRHelpers method that changes something at the broker, in the proposal
+# store or in the strategy roster. (Reads are not here, and neither is `cli`, the
+# escape hatch: it is whatever command it is given.) Written out once: a test that
+# is stated "for every state-changing helper" checks its own table against this
+# one, so that a helper cannot be in one table and missing from the next - and
+# this list is itself checked against the command each helper really starts
+# (STATE_CHANGING_COMMANDS; tests/test_helper_argv_contract.py).
+STATE_CHANGING_HELPERS = frozenset({
+    'buy', 'sell', 'buy_option', 'sell_option', 'cancel', 'cancel_all', 'close_all_positions', 'resize_positions',
+    'propose', 'approve', 'reject', 'enable_strategy', 'disable_strategy', 'reload_strategies',
+    'strategy_deploy', 'strategy_undeploy',
+})
 
 
 # --------------------------------------------------------------------------- the mmr command, in process
@@ -493,13 +563,15 @@ class AccountRpc(RecordingRpc):
 
     A close of a conId in ``refuses`` is answered with a clean refusal; one in
     ``raises`` does not answer at all (the client's RPC timeout). Every order the
-    SDK ATTEMPTED is in :attr:`orders`, whether or not it was answered."""
+    SDK ATTEMPTED is in :attr:`orders`, whether or not it was answered, and every
+    refusal that was given is in :attr:`refusals` (conId -> the server's words)."""
 
     def __init__(self, holdings, *, refuses=(), raises=(), account: str = 'DU1234567', **answers):
         from ib_async import Contract
         from trader.data.data_access import PortfolioSummary
         self.holdings = list(holdings)
         self.refuses, self.raises = set(refuses), set(raises)
+        self.refusals: dict = {}
         summaries = [PortfolioSummary(
             contract=Contract(conId=h.con_id, symbol=h.symbol, secType='STK', exchange=h.exchange,
                               primaryExchange=h.primary, currency=h.currency),
@@ -518,8 +590,11 @@ class AccountRpc(RecordingRpc):
         if con_id in self.raises:
             raise TimeoutError('RPC place_order_simple timed out after 30s')
         if con_id in self.refuses:
-            return SuccessFail.fail(error=f'DEFERRED: {order["action"]} {order["quantity"]:g} not placed: all held '
-                                          f'are reserved by working reductions owned elsewhere')
+            # The conId is in the text so that every refusal reads differently: a
+            # test can then ask whether THIS position's refusal reached the caller.
+            self.refusals[con_id] = (f'DEFERRED: {order["action"]} {order["quantity"]:g} of conId {con_id} not '
+                                     f'placed: all held are reserved by working reductions owned elsewhere')
+            return SuccessFail.fail(error=self.refusals[con_id])
         return SuccessFail.success(obj=None)
 
     @property
@@ -528,6 +603,135 @@ class AccountRpc(RecordingRpc):
                           call.kwargs['action'], call.kwargs['quantity'], bool(call.kwargs['market_order']),
                           call.kwargs.get('limit_price'))
                 for call in self.made('place_order_simple')]
+
+
+@dataclass(frozen=True)
+class OrderRequest:
+    """One request as it reached trader_service's direct order entry, in the words
+    of whoever asked for it. ``quantity`` is shares or contracts and ``amount`` an
+    amount of money: a request carries one of them. ``also`` is whatever else rode
+    along with a value that is not the neutral one - a stop-loss percentage, the
+    debug flag, the overnight permission, a risk-gate bypass; it is empty for the
+    plain order."""
+    symbol: str
+    sec_type: str
+    side: str
+    quantity: Optional[float] = None
+    amount: Optional[float] = None
+    limit_price: Optional[float] = None
+    market: bool = False
+    also: tuple = ()
+
+
+# The arguments of the direct order entry (the `place_order_simple` RPC): which of
+# them are the order in the caller's words, which are bookkeeping (the resolved
+# instrument, the intent, the approver's key) and what the others hold when the
+# caller asked for nothing special. The wire's names are known HERE and nowhere in
+# the tests that speak of "the order that was sent"; an argument this table has
+# never heard of shows up in `OrderRequest.also` and so fails them loudly.
+_ORDER_WORDS = {'action': 'side', 'quantity': 'quantity', 'equity_amount': 'amount', 'limit_price': 'limit_price',
+                'market_order': 'market'}
+_ORDER_BOOKKEEPING = frozenset({'contract', 'client_intent_id', 'approver_key'})
+_ORDER_NEUTRAL = {'stop_loss_percentage': 0.0, 'debug': False, 'allow_overnight': False, 'skip_risk_gate': False}
+
+
+def _neutral(name: str, value) -> bool:
+    return name in _ORDER_NEUTRAL and type(value) is type(_ORDER_NEUTRAL[name]) and value == _ORDER_NEUTRAL[name]
+
+
+def order_requests(rpc: RecordingRpc) -> list:
+    """Every request the direct order entry received, oldest first."""
+    requests = []
+    for call in rpc.made('place_order_simple'):
+        wire = dict(call.kwargs)
+        contract = wire['contract']
+        words = {word: wire.pop(name) for name, word in _ORDER_WORDS.items()}
+        also = tuple(sorted((name, value) for name, value in wire.items()
+                            if name not in _ORDER_BOOKKEEPING and not _neutral(name, value)))
+        if not isinstance(words['market'], bool):        # "market" is yes or no, not something truthy
+            also += (('market_order', words['market']),)
+        requests.append(OrderRequest(symbol=contract.symbol, sec_type=contract.secType, also=also, **words))
+    return requests
+
+
+# --------------------------------------------------------------------------- a desk: everything a command finds
+
+DESK_BOOK = (Holding('F', 9599491, 100.0, primary='NYSE', price=11.2, daily_pnl=5.0),
+             Holding('BHP', 4036812, -34.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6, daily_pnl=-5.0))
+
+
+@dataclass
+class Desk:
+    """What a command of the real CLI finds when it is run in process by
+    :func:`run_mmr`: a trader_service (a recording RPC client under a real ``MMR``)
+    for an account that holds a long and a short, the real proposal store with one
+    PENDING proposal and one stale APPROVED one, and a strategy roster with one
+    signal-only strategy. All of it lives under the test's temporary directory."""
+    rpc: AccountRpc
+    sdk: MMR
+    proposals: Any
+    pending: int                 # a PENDING proposal: what `approve` is given
+    stale: int                   # APPROVED, no broker order ids: `reject` asks the broker before it retires it
+    roster: Path                 # strategy_runtime.yaml
+    deployed: str                # the one strategy in it
+
+    def roster_entries(self) -> list:
+        import yaml
+        return (yaml.safe_load(self.roster.read_text()) or {}).get('strategies', [])
+
+
+@pytest.fixture
+def desk(tmp_path, monkeypatch) -> Desk:
+    """A :class:`Desk`. The CLI's handlers read their configuration from
+    ``Container.instance()``; it is replaced, for the test, by one that names only
+    files under ``tmp_path`` - nothing of the developer's own configuration,
+    database or roster is read or written."""
+    import yaml
+    from ib_async import Contract
+    from trader import container as container_module
+    from trader.trading.proposal import ExecutionSpec, TradeProposal
+
+    roster = tmp_path / 'strategy_runtime.yaml'
+    deployed = {'name': 'smi_googl', 'module': 'strategies/smi_crossover.py', 'class_name': 'SMICrossOver',
+                'bar_size': '1 min', 'historical_days_prior': 5, 'universe': 'portfolio'}
+    roster.write_text(yaml.safe_dump({'strategies': [deployed]}, sort_keys=False))
+    config = {'duckdb_path': str(tmp_path / 'mmr.duckdb'), 'strategy_config_file': str(roster)}
+    container = SimpleNamespace(config=lambda: config)
+    monkeypatch.setattr(container_module.Container, 'instance', classmethod(lambda cls: container))
+
+    rpc = AccountRpc(DESK_BOOK, get_fx_rates=lambda: {'USD': 1.0, 'AUD': 0.66}, get_trades=lambda: {},
+                     execution_snapshot=lambda **query: {'orders': [], 'executions': []},
+                     resize_position=lambda **resize: SuccessFail.success(obj={'status': 'SUBMITTED',
+                                                                               'order_ids': [7001]}))
+    sdk = sdk_over(rpc)
+    sdk._container = container           # the proposal store, the TTL and the group store come from here
+    listed = {holding.symbol: holding for holding in DESK_BOOK}
+
+    def resolve(asked, sec_type='STK', exchange='', currency=''):
+        """The instrument that was asked for - by ticker, or by the conId of a holding."""
+        held = (next((h for h in DESK_BOOK if h.con_id == asked), None) if isinstance(asked, int)
+                else listed.get(str(asked)))
+        return Contract(conId=held.con_id if held else 265598, symbol=held.symbol if held else str(asked),
+                        secType=sec_type, exchange=exchange or 'SMART', primaryExchange=held.primary if held else '',
+                        currency=currency or (held.currency if held else 'USD'))
+
+    sdk._resolve_contract = resolve
+    sdk._resolve_option_contract = lambda symbol, expiration, strike, right: Contract(
+        conId=701234567, symbol=str(symbol), secType='OPT', exchange='SMART', currency='USD',
+        lastTradeDateOrContractMonth=str(expiration).replace('-', ''), strike=float(strike), right=str(right),
+        multiplier='100')
+
+    store = sdk._proposal_store()
+
+    def proposal():
+        return store.add(TradeProposal(symbol='BHP', action='BUY', quantity=300.0, exchange='ASX', currency='AUD',
+                                       execution=ExecutionSpec(order_type='LIMIT', limit_price=41.5),
+                                       reasoning='breakout above the range', metadata={'con_id': 4036812}))
+
+    pending, stale = proposal(), proposal()
+    assert store.try_transition(stale, 'PENDING', 'APPROVED')
+    return Desk(rpc=rpc, sdk=sdk, proposals=store, pending=pending, stale=stale, roster=roster,
+                deployed=deployed['name'])
 
 
 # --------------------------------------------------------------------------- the loop engine
