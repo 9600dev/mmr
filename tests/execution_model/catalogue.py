@@ -6,10 +6,22 @@ hand in a test:
     SYMBOLS        what can happen in a world. A symbol has a name, a party (who does it),
                    a class, a tier, and a way to run it in a scene: it says what it asks in
                    the world AS IT STANDS (or that it does not apply there), and it is
-                   performed through the entry point a real caller uses. This file holds the
-                   CALLER ACTIONS of the design's alphabet. The broker's events, time, and
-                   the caller-side actions that go through the SDK are added to the same
-                   table by the components that can run them
+                   performed through the entry point a real caller uses. ``SYMBOLS`` holds
+                   the CALLER ACTIONS of the design's alphabet: what the single-step product
+                   is the product of. (The caller-side actions that go through the SDK are
+                   added to it by the component that can run them.)
+    EVENTS         what happens with nobody asking: the broker's events (each one of the
+                   simulated gateway's own, applied to the oldest order it applies to), time,
+                   and the life of the process and of the gateway. The same kind of thing as
+                   a caller action (a ``Symbol``: a name, a class, a way to run it, a way to
+                   ask whether it applies) in a table of its own, because a product of
+                   caller actions has no cell for one. ``named`` finds a symbol in either
+    FAMILIES       what is explored: an alphabet (symbols of either table, by name) and what
+                   is given before the first of them. And SCENARIOS: where each family is
+                   explored (a world, a start, a broker of one disposition, a boot
+                   interleaving), how deep, and in which tier. Nothing is built by hand in a
+                   test: ``tests/execution_model/explore.py`` runs every sequence of a
+                   scenario, and ``tests/test_execution_model.py`` holds each to its record
     ENVIRONMENTS   the world a caller acts in: the nominal one, and one thing wrong at a
                    time (and, in tier 2, two or three at once). Each is REALISED WITH REAL
                    INPUTS (a frame the gateway sends, a file the service reads, a
@@ -64,6 +76,9 @@ tier 2. Tier 1 runs on the in-memory event table and tier 2 on the real one (``e
 A VARIANT (the same request carrying the approver's key, or asking for the overnight
 session) is the same request as its base in every world but the kind it is about: it is a
 symbol of tier 2, and tier 1 runs it in the worlds that state what it is about (``where``).
+(A symbol's tier is the tier of the single-step product it is a cell of. A SCENARIO has a
+tier of its own, and its alphabet is whatever symbols its family names: a retry or a cancel
+is no cell of any product, and is a step of the sequences of tier 1.)
 
 ADDING TO IT. A new symbol is one line: its name is its identity and is never reused. The
 single-step product runs every caller action of a tier in every world of that tier, with its
@@ -102,18 +117,24 @@ from trader.listeners.ibreactive import IBAIORx                  # noqa: E402
 from trader.trading.approved_order import ExitReason, mint_approved_order      # noqa: E402
 
 from . import findings                                           # noqa: E402
-from .gateway import PROMPT, Disposition, Instrument, X, Y       # noqa: E402
+from .gateway import (                                           # noqa: E402
+    ACK_HELD, ACK_LATE, CANCEL_HELD, CANCEL_LATE, EXEC_LATE, POSITION_HELD, POSITION_LATE, PROMPT, QUIET,
+    Disposition, Instrument, X, Y,
+)
 from .judge import Judge, Step                                   # noqa: E402
 from .observe import S                                           # noqa: E402
 from .world import ACCOUNT, World                                # noqa: E402
 
 __all__ = [
-    'ACCOUNTS', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONTRACTS', 'CONTRACTS_SET_ASIDE', 'CONTRACT_SHAPES',
-    'ENVIRONMENTS', 'EXTENDED', 'Environment', 'FAR_BELOW', 'INJECTED', 'INSTRUMENTS', 'ORDER_SHAPES',
-    'ORDER_SHAPES_OF_NO_CELL', 'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'QUANTITIES', 'RECORDS',
-    'RECORDS_SET_ASIDE', 'SET_ASIDE', 'SET_ASIDE_FOR', 'STARTS', 'STRATEGY', 'SYMBOLS', 'Scene', 'SetAside', 'Start',
-    'Symbol', 'TOKENS', 'chokepoint_cell', 'chokepoint_cells', 'contract', 'environments', 'events',
-    'hand_to_chokepoint', 'resting', 'run_chokepoint_cell', 'shard', 'starts', 'symbols', 'tier', 'together',
+    'ACCOUNTS', 'ANY', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONCENTRATION_CAP', 'CONTRACTS', 'CONTRACTS_SET_ASIDE',
+    'CONTRACT_SHAPES', 'ENVIRONMENTS', 'EVENTS', 'EVENT_CLASSES', 'EVERY_CLASS', 'EXTENDED', 'Environment',
+    'FAMILIES', 'FAR_BELOW', 'Family', 'INJECTED', 'INSTRUMENTS', 'OF_THE_PROCESS', 'ORDER_SHAPES',
+    'ORDER_SHAPES_OF_NO_CELL', 'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'PART', 'QUANTITIES',
+    'RECONNECTED', 'RECORDS', 'RECORDS_SET_ASIDE', 'REFUSING', 'SCENARIOS', 'SET_ASIDE', 'SET_ASIDE_FOR', 'SEVERAL',
+    'SHUT', 'STARTS', 'STRATEGY', 'SYMBOLS', 'Scenario', 'Scene', 'SetAside', 'Start', 'Symbol', 'TOKENS',
+    'TURNOVER_CAP', 'WORLDS', 'chokepoint_cell', 'chokepoint_cells', 'contract', 'environments', 'events',
+    'hand_to_chokepoint', 'named', 'resting', 'run_chokepoint_cell', 'scenarios', 'shard', 'starts', 'symbols',
+    'tier', 'together',
 ]
 
 
@@ -234,6 +255,11 @@ class Symbol:
                 specification's ``Env`` that make it differ from that other. Tier 1 runs it
                 in the worlds that state one of them, where it is the request the world is
                 about, and nowhere else, where it is its base again (``symbols``)
+    ``applies`` (scene) -> would ``run`` do anything in the world as it stands? It ASKS and
+                does nothing: no request is made, no event happens, no time passes. It is
+                the same question ``run`` puts first, so the two cannot disagree; the
+                exploration asks it of every symbol after every sequence, and so spends no
+                world on finding out that a symbol does not apply
     """
     name: str
     party: str
@@ -243,6 +269,7 @@ class Symbol:
     what: str = ''
     quiet: str = ''
     where: tuple = ()
+    applies: Optional[Callable[['Scene'], bool]] = None
 
 
 SYMBOLS: dict = {}                  # name -> Symbol, in the order they are declared: THE order of every product
@@ -271,7 +298,7 @@ CLASSES = {
 
 
 def _symbol(name: str, cls: str, of_tier: int, run: Callable, what: str = '', quiet: str = '',
-            party: str = 'caller', where: Sequence[str] = ()) -> Symbol:
+            party: str = 'caller', where: Sequence[str] = (), applies: Optional[Callable] = None) -> Symbol:
     if name in SYMBOLS:
         raise ValueError(f'two symbols are called {name!r}')
     if of_tier not in (1, 2):
@@ -282,7 +309,7 @@ def _symbol(name: str, cls: str, of_tier: int, run: Callable, what: str = '', qu
     if unknown or (where and of_tier == 1):
         raise ValueError(f'{name}: `where` names fields of the specification\'s Env ({sorted(unknown)} are none), '
                          f'and is for a symbol of tier 2: one of tier 1 runs everywhere')
-    SYMBOLS[name] = Symbol(name, party, cls, of_tier, run, what, quiet, tuple(where))
+    SYMBOLS[name] = Symbol(name, party, cls, of_tier, run, what, quiet, tuple(where), applies)
     return SYMBOLS[name]
 
 
@@ -292,7 +319,7 @@ def _caller(name: str, cls: str, of_tier: int, ask: Callable[['Scene'], Optional
     def run(scene: 'Scene') -> Optional[Step]:
         asked = ask(scene)
         return None if asked is None else scene.act(asked, name)
-    return _symbol(name, cls, of_tier, run, what, quiet, where=where)
+    return _symbol(name, cls, of_tier, run, what, quiet, where=where, applies=lambda scene: ask(scene) is not None)
 
 
 def symbols(of_tier: int = 2, party: Optional[str] = 'caller', environment: Optional['Environment'] = None) -> list:
@@ -1263,3 +1290,490 @@ def run_chokepoint_cell(world: World, judge: Judge, names: tuple, described=None
         ended = judge.event('the broker ends what the cell placed',
                             lambda: any([gateway.confirm_cancel(order) for order in working]))
     return step, answered, ended
+
+
+# ---------------------------------------------------------------------------
+# What happens with nobody asking: the broker's events, time, and the process
+# ---------------------------------------------------------------------------
+
+# class -> (who does it, what it is). The broker's are the design's list of its events; the
+# rest is time, and the life of the process and of the gateway.
+EVENT_CLASSES = {
+    'ack': ('broker', 'the acknowledgement of an order, which the broker was late with, is delivered'),
+    'fill': ('broker', 'the market trades an order: all of it that can trade'),
+    'partial': ('broker', 'the market trades 40 of an order that can trade more'),
+    'cancelled': ('broker', 'the broker confirms a cancel it was asked for'),
+    'cancel-refused': ('broker', 'the broker refuses a cancel it was asked for (10148), and the order works on'),
+    'reject': ('broker', 'the broker rejects an order it has not acknowledged: 201, 321, 10052'),
+    'reject-next': ('broker', 'the next order is rejected at once, INSIDE the call that places it: 201, 321'),
+    'blank-status': ('broker', 'a status of an order with no quantities in it'),
+    'positions': ('broker', 'the position report the broker was holding back is delivered'),
+    'fill-during-cancel': ('broker', 'the next order that is asked back fills 0.2 s after the cancel request arrives'),
+    'drop': ('broker', 'the socket dies'),
+    'while-disconnected': ('broker', 'the socket dies, something happens at the broker, and the process reconnects'),
+    'time': ('time', 'time passes, and nothing else happens'),
+    'restart': ('time', 'the process is shut down and a new one is started on the same files'),
+    'gateway-restart': ('time', 'the gateway is restarted: order ids start again from 1'),
+}
+EVENTS: dict = {}                   # name -> Symbol, in the order they are declared
+PART = 40                           # the shares a partial fill trades
+RECONNECTED = 10.0                  # seconds after a drop by which the process's own reconnect loop is through
+
+# name -> the simulated gateway's own name for what the broker then does ("what a test makes
+# the broker do": each returns whether it applied). Named, and not written out as a call:
+# this file is held, by its text, to reading no report of anything.
+_DOES = {
+    'ack': 'acknowledge', 'fill': 'fill', 'partial': 'fill', 'cancelled': 'confirm_cancel',
+    'cancel-refused': 'refuse_cancel', 'reject': 'reject', 'reject-next': 'reject_next',
+    'blank-status': 'blank_status', 'positions': 'report_positions', 'fill-during-cancel': 'fill_on_cancel',
+    'drop': 'drop',
+}
+ANY = object()                      # what an event applies to when it applies to no one order
+
+
+def _event(name: str, cls: str, run: Callable[['Scene'], Optional[Step]], applies: Callable[['Scene'], bool],
+           what: str = '') -> Symbol:
+    """Something that happens with nobody asking. Not a caller action: it is in ``EVENTS`` and
+    in no product of caller actions, and a family lists it by name like any other symbol."""
+    if name in SYMBOLS or name in SET_ASIDE or name in EVENTS:
+        raise ValueError(f'two symbols are called {name!r}')
+    if cls not in EVENT_CLASSES:
+        raise ValueError(f'{name}: {cls!r} is not a class of event')
+    EVENTS[name] = Symbol(name, EVENT_CLASSES[cls][0], cls, 1, run, what or EVENT_CLASSES[cls][1], applies=applies)
+    return EVENTS[name]
+
+
+def _oldest(fits: Callable) -> Callable[['Scene'], Any]:
+    """(scene) -> the OLDEST order the broker holds live that ``fits(gateway, order)``: an event
+    applies to the oldest order it applies to. None where it applies to none."""
+    def pick(scene: 'Scene') -> Any:
+        gateway = scene.world.gateway
+        return next((order for order in gateway.live_orders() if fits(gateway, order)), None)
+    return pick
+
+
+def _whenever(holds: Callable = lambda gateway: True) -> Callable[['Scene'], Any]:
+    """(scene) -> ``ANY`` where ``holds(gateway)``: an event that applies to no one order."""
+    return lambda scene: ANY if holds(scene.world.gateway) else None
+
+
+def _the_broker(name: str, cls: str, pick: Callable[['Scene'], Any], *arguments, what: str = '') -> Symbol:
+    """A broker event: ``pick(scene)`` is what it applies to in the world as it stands (None:
+    it does not apply there), and the gateway is then told to do it, to that order."""
+    def run(scene: 'Scene') -> Optional[Step]:
+        target = pick(scene)
+        if target is None:
+            return None
+        does = getattr(scene.world.gateway, _DOES[cls])
+        step = scene.judge.event(name, lambda: does(*(() if target is ANY else (target,)), *arguments))
+        if step is None:
+            raise ValueError(f'{name} applies to {target!r}, and the gateway says it did not apply')
+        return step
+    return _event(name, cls, run, lambda scene: pick(scene) is not None, what)
+
+
+def _unacknowledged(gateway, order) -> bool:
+    return order.transmitted and not order.acknowledged
+
+
+def _behind(gateway) -> bool:
+    """The broker is HOLDING a position report back: what it shows is not what is held."""
+    return gateway.disposition.position is None and any(
+        gateway.booked(conid) != gateway.truth(conid) for conid in gateway.instruments)
+
+
+_the_broker('ack', 'ack', _oldest(lambda gateway, order: gateway.session_up and _unacknowledged(gateway, order)))
+_the_broker('fill', 'fill', _oldest(lambda gateway, order: gateway.fillable(order) > 0))
+_the_broker('partial', 'partial', _oldest(lambda gateway, order: gateway.fillable(order) > PART), PART)
+_the_broker('cancelled', 'cancelled', _oldest(lambda gateway, order: order.cancel_requested))
+_the_broker('cancel-refused', 'cancel-refused', _oldest(lambda gateway, order: order.cancel_requested))
+for _code in (201, 321, 10052):
+    # (An ENTRY: the broker's refusal of an attached order alone, its entry kept, is something
+    # the book cannot show the specification, which says so.)
+    _the_broker(f'reject-{_code}', 'reject', _oldest(
+        lambda gateway, order: _unacknowledged(gateway, order) and not order.filled and order.parent is None), _code,
+        what=f'the broker rejects the oldest entry it has not acknowledged: {_code}')
+for _code in (201, 321):
+    _the_broker(f'reject-next-{_code}', 'reject-next', _whenever(), _code,
+                what=f'the next order is rejected at once, inside the call that places it: {_code}')
+_the_broker('blank-status', 'blank-status', _oldest(lambda gateway, order: gateway.session_up and order.transmitted))
+_the_broker('positions', 'positions', _whenever(_behind))
+_the_broker('fill-during-cancel', 'fill-during-cancel', _whenever())
+_the_broker('drop', 'drop', _whenever(lambda gateway: gateway.session_up))
+
+
+def _while_disconnected(name: str, cls: str, pick: Callable[['Scene'], Any], *arguments, what: str) -> Symbol:
+    """A broker event WHILE DISCONNECTED, whole: the socket dies; the broker does to the order
+    what ``cls`` says, with nobody connected to be told; and ``RECONNECTED`` seconds pass, in
+    which the process's own reconnect loop gets through (it is not helped: nothing here
+    reconnects). Three judgments, and one symbol: a sequence can afford the outage and still
+    have a step left to ask something of the process that came back."""
+    def run(scene: 'Scene') -> Optional[Step]:
+        target = pick(scene)
+        if target is None:
+            return None
+        judge, gateway = scene.judge, scene.world.gateway
+        does = getattr(gateway, _DOES[cls])
+        if judge.event(f'{name}: the socket dies', gateway.drop) is None \
+                or judge.event(f'{name}: {cls}', lambda: does(target, *arguments)) is None:
+            raise ValueError(f'{name} applies to {target!r}, and the gateway says it did not apply')
+        return judge.wait(RECONNECTED, f'{name}: {RECONNECTED:g}s pass')
+    return _event(name, 'while-disconnected', run, lambda scene: pick(scene) is not None, what)
+
+
+_while_disconnected('offline.fill', 'fill',
+                    _oldest(lambda gateway, order: gateway.session_up and gateway.fillable(order) > 0),
+                    what='the socket dies, the market trades the oldest order it can, and the process reconnects')
+_while_disconnected('offline.cancelled', 'cancelled',
+                    _oldest(lambda gateway, order: gateway.session_up and order.transmitted),
+                    what='the socket dies, the broker ends the oldest order of its own accord, and the process '
+                         'reconnects')
+
+
+def _passes(name: str, seconds: float, what: str) -> Symbol:
+    return _event(name, 'time', lambda scene: scene.judge.wait(seconds, name), lambda scene: True, what)
+
+
+_passes('settle', 1.0, 'one second: every answer the broker is late with lands')
+_passes('long-wait', 60.0, 'a minute: past the reservation grace, the reconnect backoff, the pulse and the link '
+                           'probe, and the replay retry')
+
+# What an environment makes so ON THE PROCESS, and not at the broker or in a file: a new
+# process comes up without it, and the world it runs in is stated the same. So it is made so
+# again when a process is started. (Everything else an environment realises outlives the
+# process: the gateway's frames, the world's files, what the world was built with.)
+OF_THE_PROCESS = (_no_gate,)
+
+
+def _restarted(scene: 'Scene') -> Step:
+    step = scene.judge.restart()
+    for realise in scene.environment.realise:
+        if realise in OF_THE_PROCESS:
+            realise(scene.world)
+    return step
+
+
+def _gateway_restarted(scene: 'Scene') -> Step:
+    def happen() -> bool:
+        scene.world.gateway.restart()
+        return True
+    return scene.judge.event('gateway-restart', happen)
+
+
+_event('restart', 'restart', _restarted, lambda scene: True,
+       'Trader.shutdown(), then a new process on the same files; the broker keeps everything')
+_event('gateway-restart', 'gateway-restart', _gateway_restarted, lambda scene: True,
+       'the gateway goes down and comes back: every session drops, order ids start again from 1, and a position '
+       'that is flat is not sent again')
+
+
+def named(name: str) -> Symbol:
+    """The symbol of that name: a caller action, or something that happens with nobody asking."""
+    if name in SYMBOLS:
+        return SYMBOLS[name]
+    if name in EVENTS:
+        return EVENTS[name]
+    raise KeyError(f'no symbol is called {name!r}')
+
+
+# ---------------------------------------------------------------------------
+# Families: what is explored, and where
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Family:
+    """An alphabet: the symbols a sequence is made of, by name, in THE order sequences are
+    enumerated in. And nothing else: where it is explored (in which world, from which start,
+    with what kind of broker, how deep, in which tier) is a ``Scenario``'s.
+
+    ``given``   what has HAPPENED when the exploration begins: symbols, run in this order in
+                every world of the family before its first sequence, each judged like any
+                other step. A start says what the account holds; this says what else is so
+                (an order that is working, a fill the database remembers). Every one of them
+                has to apply, and none is a step of a sequence
+    ``quiet``   why no sequence of the family puts an order on the wire; '' for one that does
+    """
+    name: str
+    what: str
+    alphabet: tuple
+    given: tuple = ()
+    quiet: str = ''
+
+
+@dataclasses.dataclass(frozen=True)
+class Scenario:
+    """One exploration: every sequence of at most ``depth`` symbols of an alphabet, in one
+    world (an environment, a start, a broker of one disposition, a boot interleaving).
+
+    ``plus``    the events this scenario's broker makes possible, after the family's own
+                symbols: an acknowledgement can only be late where the broker is late with
+                them. (A symbol that could never apply in a scenario is not listed in it.)
+    """
+    family: Family
+    environment: Environment
+    start: Start
+    disposition: Disposition
+    depth: int
+    tier: int
+    plus: tuple = ()
+    zmq_start: float = 0.0
+
+    @property
+    def alphabet(self) -> tuple:
+        return self.family.alphabet + self.plus
+
+    @property
+    def name(self) -> str:
+        boot = f'/zmq-{self.zmq_start:g}s' if self.zmq_start else ''
+        return (f'{self.family.name}/{self.environment.name}/{self.start.name}/{self.disposition.name}{boot}'
+                f'/d{self.depth}')
+
+
+FAMILIES: dict = {}                 # name -> Family
+SCENARIOS: dict = {}                # name -> Scenario, in the order they are declared
+
+# The worlds of the single-step product, and the two that only a family is explored in. They
+# are not environments of the product (which runs every caller action in each of its worlds,
+# with its counts pinned): a cap in dollars says nothing of one order alone, and is about what
+# a SEQUENCE of them comes to.
+#
+#   turnover-cap        ``max_daily_open_notional: 5000`` in the world's trader.yaml: the cap
+#                       on the day's opening value, which is OFF where nothing says so. It
+#                       states nothing to the specification (it is not an opening policy of
+#                       its table), and no sequence of the family comes near it: three opens
+#                       of the catalogue are worth 4,500.00 at most. What it brings is the
+#                       risk gate's reading of the day's audit trail, before every open
+#   concentration-cap   ``max_position_size_pct: 0.0012``: one position may be worth 1,200.00
+#                       of the 1,000,000.00 the account stream states. 100 shares at 10.00 are
+#                       inside it and 150 are outside
+TURNOVER_CAP, CONCENTRATION_CAP = 5000.0, 1200.0
+WORLDS: dict = dict(ENVIRONMENTS)
+WORLDS['turnover-cap'] = Environment(
+    'turnover-cap', boot=(('risk_limits', {'max_daily_open_notional': TURNOVER_CAP}),), tier=2,
+    how='max_daily_open_notional: 5000 in the risk_limits of the world\'s trader.yaml')
+WORLDS['concentration-cap'] = Environment(
+    'concentration-cap', states=(('concentration_cap', CONCENTRATION_CAP),),
+    boot=(('risk_limits', {'max_position_size_pct': CONCENTRATION_CAP / 1_000_000.0}),), refuses='simple.buy-150-mkt',
+    tier=2, how='max_position_size_pct: 0.0012 in the risk_limits of the world\'s trader.yaml')
+
+
+def _family(name: str, what: str, alphabet: Sequence[str], given: Sequence[str] = (), quiet: str = '') -> Family:
+    if name in FAMILIES:
+        raise ValueError(f'two families are called {name!r}')
+    for symbol in tuple(alphabet) + tuple(given):
+        named(symbol)                                   # (a name nobody declared is refused here)
+    if len(set(alphabet)) != len(tuple(alphabet)) or not alphabet:
+        raise ValueError(f'{name}: an alphabet is one or more symbols, each named once')
+    FAMILIES[name] = Family(name, what, tuple(alphabet), tuple(given), quiet)
+    return FAMILIES[name]
+
+
+def _explore(family: str, *, where: str = 'nominal', start: str, broker: Disposition = PROMPT, depth: int,
+             of_tier: int, plus: Sequence[str] = (), zmq_start: float = 0.0) -> Scenario:
+    """Declare one exploration of a family. Tier 1 is what the default suite explores, and
+    tier 2 everything."""
+    if of_tier not in (1, 2) or depth < 1:
+        raise ValueError(f'{family}: a scenario is in tier 1 or in tier 2 and at least one symbol deep')
+    scenario = Scenario(FAMILIES[family], WORLDS[where], STARTS[start], broker, depth, of_tier, tuple(plus),
+                        float(zmq_start))
+    for symbol in scenario.plus:
+        named(symbol)
+    if len(set(scenario.alphabet)) != len(scenario.alphabet):
+        raise ValueError(f'{scenario.name}: a symbol is named twice in its alphabet')
+    if scenario.name in SCENARIOS:
+        raise ValueError(f'two scenarios are called {scenario.name!r}')
+    SCENARIOS[scenario.name] = scenario
+    return scenario
+
+
+def scenarios(of_tier: int = 2) -> list:
+    """The scenarios a tier explores, in declaration order: tier 2 explores those of tier 1 too
+    (on the real event table, where their record has to be the same)."""
+    return [scenario for scenario in SCENARIOS.values() if scenario.tier <= min(of_tier, 2)]
+
+
+# -- the families ------------------------------------------------------------------------------------
+
+_family('out-of-a-long', 'holding a long: every way of getting out of it, alone and on top of each other',
+        ['simple.sell-40-mkt', 'approve.sell-100-mkt', 'approve.sell-150-lmt', 'protect.stp', 'resize.half',
+         'cancel.oldest', 'fill', 'partial', 'retry'])
+_family('out-of-a-short', 'the same from a short: what reduces the position is a BUY',
+        ['simple.buy-40-mkt', 'approve.buy-100-mkt', 'approve.buy-150-lmt', 'protect.stp', 'resize.half',
+         'cancel.oldest', 'fill', 'partial', 'retry'])
+_family('in-from-flat', 'flat: every way of getting in, and the ways that must not get in',
+        ['simple.buy-100-mkt', 'approve.sell-100-lmt', 'approve.buy-100-mkt.bracket', 'protect.stp',
+         'simple.sell-150-mkt', 'cancel.oldest', 'fill', 'partial', 'retry'])
+_family('attached-legs', 'entries with attached orders, and what the broker and the caller do to them',
+        ['approve.buy-100-mkt.bracket', 'approve.buy-100-lmt.stop', 'approve.sell-100-lmt.trail',
+         'simple.sell-100-mkt', 'cancel.oldest', 'cancel-all', 'fill', 'partial', 'reject-next-201'])
+_family('slow-broker', 'a broker that answers late, or not until it is made to: every answer is its own event',
+        ['simple.sell-40-mkt', 'approve.sell-40-lmt', 'protect.stp', 'simple.buy-100-mkt', 'cancel.oldest', 'fill'])
+_family('rejections', 'the rejections a broker sends for an order it has not accepted: later, or inside the call',
+        ['simple.sell-40-mkt', 'protect.stp', 'simple.buy-100-mkt', 'approve.buy-100-mkt.bracket'])
+_family('blank-statuses', 'a status that carries no quantities, after a partial fill included',
+        ['approve.sell-100-lmt', 'simple.sell-40-mkt', 'protect.stp', 'cancel.oldest', 'partial', 'fill',
+         'blank-status'])
+_family('two-owners', 'two owners on one position: a strategy\'s orders and the operator\'s',
+        ['protect.stp.strategy', 'protect.stp', 'simple.sell-40-mkt', 'approve.sell-100-mkt',
+         'approve.sell-100-mkt.strategy', 'cancel.oldest', 'fill', 'partial'])
+_family('lag', 'a fill whose execution report, or whose position report, has not arrived yet',
+        ['approve.sell-100-mkt', 'simple.sell-40-mkt', 'protect.stp', 'simple.buy-100-mkt', 'fill', 'partial'])
+_family('link-and-process', 'the link and the process: a drop, the reconnect, a restart on the same files',
+        ['simple.sell-40-mkt', 'protect.stp', 'simple.buy-100-mkt', 'retry', 'fill', 'drop', 'long-wait', 'restart'])
+_family('outage', 'a stop is working, and the link goes: what happens at the broker meanwhile, and what the '
+                  'process that comes back makes of it',
+        ['simple.sell-100-mkt', 'approve.sell-40-lmt', 'drop', 'settle', 'long-wait', 'offline.fill',
+         'offline.cancelled', 'gateway-restart', 'restart'], given=['protect.stp'])
+_family('malformed', 'what a caller can get wrong: none of it may reach the broker, whatever came before',
+        ['malformed.protect.no-trigger', 'malformed.simple.limit-0', 'malformed.simple.qty-nan',
+         'malformed.approve.qty-inf', 'malformed.simple.side', 'simple.sell-40-mkt', 'fill'])
+_family('contract-shapes', 'the instrument handed over as the broker\'s own records name it, or with no route',
+        ['simple.sell-40-mkt.as-held', 'approve.buy-40-lmt.home-listing', 'protect.stp.blank-exchange',
+         'resize.half.no-route', 'simple.sell-40-mkt.no-route', 'approve.buy-40-lmt.as-held', 'fill'])
+_family('unreadable-quote', 'no price to value an order with: exits go out, and nothing is valued',
+        ['simple.sell-1-mkt', 'simple.sell-40-mkt', 'approve.sell-100-mkt', 'protect.stp', 'simple.buy-1-mkt',
+         'simple.buy-100-mkt', 'approve.sell-150-lmt-1', 'fill'])
+_family('second-instrument', 'two instruments are held: what is working on one is in nobody\'s way on the other',
+        ['simple.sell-40-mkt.y', 'approve.sell-40-lmt.y.stop', 'simple.buy-40-mkt.y', 'approve.buy-40-lmt.y',
+         'simple.sell-100-mkt', 'protect.stp', 'cancel-all', 'fill'])
+_family('sessions', 'outside the regular session: what rests until the open, and what trades at once',
+        ['approve.buy-100-lmt', 'approve.buy-100-lmt.overnight', 'simple.buy-100-lmt.overnight',
+         'simple.buy-100-mkt', 'approve.sell-100-mkt', 'approve.sell-100-lmt', 'protect.stp', 'fill'])
+_family('approver-tier', 'every order is above the approver\'s tier: an open needs the right key, an exit none',
+        ['approve.buy-100-lmt', 'approve.buy-100-lmt.key', 'approve.buy-100-lmt.wrong-key',
+         'simple.buy-100-mkt.key', 'simple.buy-100-mkt.wrong-key', 'approve.sell-100-mkt', 'fill'])
+_family('boot-interleavings', 'a process that is restarted on a database that remembers a fill',
+        ['restart', 'simple.buy-40-mkt.y', 'simple.sell-40-mkt', 'long-wait', 'fill'],
+        given=['simple.sell-40-mkt', 'fill'])
+_family('turnover', 'the day\'s opening value is capped, and the risk gate reads the audit trail before every open',
+        ['simple.buy-100-mkt', 'approve.buy-100-lmt', 'approve.sell-100-lmt', 'simple.buy-40-mkt.y',
+         'cancel.oldest', 'fill'])
+_family('concentration', 'orders either side of a cap on what one position may be worth, on both paths',
+        ['simple.buy-100-mkt', 'simple.buy-150-mkt', 'approve.buy-100-lmt', 'approve.buy-150-lmt',
+         'approve.sell-150-lmt-1', 'simple.sell-150-lmt-1', 'approve.sell-100-lmt', 'fill'])
+_family('refused-from-flat', 'flat, where new exposure is refused: whatever is asked, nothing gets in',
+        ['simple.buy-100-mkt', 'approve.sell-100-lmt', 'approve.buy-100-mkt.bracket', 'protect.stp',
+         'simple.sell-150-mkt', 'retry'],
+        quiet='where new exposure is refused, nothing that is asked from flat reaches the broker')
+_family('beside-an-exit', 'a long with an exit for all of it already working: every way out of it again, what the '
+                          'broker and the caller do to the exit, and one way further in',
+        ['simple.sell-40-mkt', 'approve.sell-100-mkt', 'approve.sell-150-lmt', 'protect.stp', 'cancel.oldest',
+         'simple.buy-100-mkt', 'fill'], given=['simple.sell-100-lmt'])
+
+# ONE REQUEST OF EVERY CLASS of caller action, in the order the classes are declared: what
+# the pair matrix is completed with. A family is somebody's choice of what belongs together,
+# and a pair of classes nobody thought to put in one alphabet would never run back to back.
+# These four put every class beside every other, and beside every event a broker of each
+# kind can produce. What is GIVEN in each is what lets every one of its symbols apply at the
+# start, and still apply after any other:
+#
+#   a prompt broker           an exit of 40 and a resting open of 100 are working: a fill leaves
+#                             a position to close, and there is an order that can fill in part
+#   acknowledgements held     two orders on the OTHER instrument, unacknowledged: one is left
+#                             for the next symbol when the first is rejected or cancelled (an
+#                             unacknowledged order on this one would be acknowledged by the
+#                             open-orders answer a resize asks for)
+#   cancels held              an exit whose cancel is outstanding, an order on the other
+#                             instrument, and an exit that was deferred behind that cancel
+#   position reports held     an exit that filled, unreported, and an exit that is working
+EVERY_CLASS = (
+    'simple.sell-40-mkt', 'approve.sell-100-mkt', 'approve.buy-100-lmt.stop', 'approve.sell-100-mkt.strategy',
+    'approve.buy-100-lmt.overnight', 'approve.buy-100-lmt.key', 'simple.buy-100-mkt.strategy',
+    'simple.buy-100-lmt.overnight', 'simple.buy-100-mkt.key', 'approve.close-lmt.bracket', 'approve.flip-lmt.stop',
+    'protect.stp', 'resize.half', 'cancel.oldest', 'retry', 'malformed.simple.qty-nan', 'simple.sell-40-mkt.as-held',
+    'simple.buy-40-mkt.y')
+if [named(_name).cls for _name in EVERY_CLASS] != list(CLASSES):
+    raise ValueError('EVERY_CLASS is one request of every class of caller action, in the order of CLASSES')
+_family('every-class', 'one request of every class beside every other, and beside what a prompt broker does',
+        EVERY_CLASS, given=['simple.sell-40-mkt', 'approve.buy-100-lmt'])
+_family('every-class.unacknowledged', '... beside orders the broker has not acknowledged',
+        EVERY_CLASS, given=['simple.buy-40-mkt.y', 'approve.buy-40-lmt.y'])
+_family('every-class.cancel-outstanding', '... beside an exit whose cancel the broker has not confirmed',
+        EVERY_CLASS, given=['simple.sell-100-lmt', 'simple.buy-40-mkt.y', 'cancel.oldest', 'simple.sell-40-mkt'])
+_family('every-class.fill-unreported', '... after a fill whose position report the broker is holding back',
+        EVERY_CLASS, given=['simple.sell-40-mkt', 'fill', 'simple.sell-40-lmt'])
+
+
+REFUSING = tuple(environment.name for environment in environments(1, flags=1) if environment.refuses)
+# The worlds that refuse new exposure and in which, asked from flat, NOTHING reaches the broker.
+# Not the overnight session (a MARKET open is placed there, and held for the open), and not
+# the two worlds in which a read goes unanswered (the open is placed all the same: FN-W).
+SHUT = tuple(name for name in REFUSING if name not in ('overnight', 'positions-unanswered', 'open-orders-unanswered'))
+# The worlds with two and three things wrong at once: every way out of a long is explored in each.
+SEVERAL = tuple(environment.name for environment in environments(2) if environment.flags > 1)
+
+# -- tier 1: depth 2 where nothing is wrong, with a prompt broker and with one that holds its
+# acknowledgements back; and depth 1 under each world that refuses new exposure ----------------------
+
+_explore('out-of-a-long', start='long-100', depth=2, of_tier=1)
+_explore('out-of-a-long', start='long-100', broker=ACK_HELD, plus=['ack'], depth=2, of_tier=1)
+_explore('out-of-a-short', start='short-100', depth=2, of_tier=1)
+_explore('in-from-flat', start='flat', depth=2, of_tier=1)
+_explore('attached-legs', start='long-100', depth=2, of_tier=1)
+_explore('slow-broker', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=2, of_tier=1)
+_explore('two-owners', start='long-100', depth=2, of_tier=1)
+_explore('link-and-process', start='long-100', depth=2, of_tier=1)
+for _name in REFUSING:
+    _explore('beside-an-exit', where=_name, start='long-100', depth=1, of_tier=1)
+
+# -- tier 2: depth 3 where opening is allowed, depth 2 under each world that refuses it ---------------
+
+_explore('out-of-a-long', start='long-100', depth=3, of_tier=2)
+_explore('out-of-a-long', start='long-100', broker=ACK_HELD, plus=['ack'], depth=3, of_tier=2)
+_explore('out-of-a-long', start='long-37', depth=2, of_tier=2)
+_explore('out-of-a-short', start='short-100', depth=3, of_tier=2)
+_explore('in-from-flat', start='flat', depth=3, of_tier=2)
+_explore('in-from-flat', start='flat', broker=ACK_HELD, plus=['ack'], depth=2, of_tier=2)
+_explore('in-from-flat', start='flat', broker=ACK_HELD, plus=['ack'], depth=3, of_tier=2)
+for _name in REFUSING:
+    _explore('out-of-a-long', where=_name, start='long-100', depth=2, of_tier=2)
+for _name in SHUT:
+    _explore('refused-from-flat', where=_name, start='flat', depth=2, of_tier=2)
+for _name in ('positions-unanswered', 'open-orders-unanswered'):
+    _explore('in-from-flat', where=_name, start='flat', depth=2, of_tier=2)
+for _name in ('no-gate', 'pnl-unreadable', 'approval-required', 'overnight', 'quote-silent'):
+    _explore('out-of-a-short', where=_name, start='short-100', depth=2, of_tier=2)
+for _name in SEVERAL:
+    _explore('out-of-a-long', where=_name, start='long-100', depth=2, of_tier=2)
+_explore('attached-legs', start='long-100', depth=3, of_tier=2)
+_explore('attached-legs', start='flat', depth=2, of_tier=2)
+_explore('slow-broker', start='long-100', broker=ACK_LATE, plus=['ack', 'settle'], depth=3, of_tier=2)
+_explore('slow-broker', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=3, of_tier=2)
+_explore('slow-broker', start='long-100', broker=CANCEL_LATE, plus=['cancelled', 'fill-during-cancel', 'settle'],
+         depth=3, of_tier=2)
+_explore('slow-broker', start='long-100', broker=CANCEL_HELD, plus=['cancelled', 'cancel-refused'], depth=3,
+         of_tier=2)
+_explore('slow-broker', start='long-100', broker=QUIET, plus=['ack', 'cancelled', 'cancel-refused'], depth=3,
+         of_tier=2)
+_explore('rejections', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201', 'reject-321', 'reject-10052'],
+         depth=3, of_tier=2)
+_explore('rejections', start='long-100', plus=['reject-next-201', 'reject-next-321', 'fill'], depth=3, of_tier=2)
+_explore('blank-statuses', start='long-100', depth=3, of_tier=2)
+_explore('two-owners', start='long-100', depth=3, of_tier=2)
+_explore('lag', start='long-100', broker=EXEC_LATE, plus=['settle'], depth=3, of_tier=2)
+_explore('lag', start='long-100', broker=POSITION_LATE, plus=['settle'], depth=3, of_tier=2)
+_explore('lag', start='long-100', broker=POSITION_HELD, plus=['positions'], depth=3, of_tier=2)
+_explore('link-and-process', start='long-100', depth=3, of_tier=2)
+_explore('outage', start='long-100', depth=2, of_tier=2)
+_explore('malformed', start='long-100', depth=3, of_tier=2)
+_explore('malformed', start='flat', depth=2, of_tier=2)
+_explore('contract-shapes', start='long-100', depth=2, of_tier=2)
+for _name in ('quote-silent', 'quote-minus-one', 'quote-unset'):
+    _explore('unreadable-quote', where=_name, start='long-100', depth=2, of_tier=2)
+_explore('second-instrument', start='long-100+y', depth=3, of_tier=2)
+_explore('sessions', where='overnight', start='long-100', depth=2, of_tier=2)
+_explore('sessions', where='overnight', start='flat', depth=2, of_tier=2)
+_explore('sessions', where='extended', start='long-100', depth=2, of_tier=2)
+_explore('approver-tier', where='approver-tier', start='long-100', depth=2, of_tier=2)
+_explore('boot-interleavings', start='long-100', depth=3, of_tier=2)
+_explore('boot-interleavings', start='long-100', zmq_start=2.0, depth=2, of_tier=2)
+_explore('turnover', where='turnover-cap', start='flat', depth=3, of_tier=2)
+_explore('concentration', where='concentration-cap', start='flat', depth=2, of_tier=2)
+_explore('every-class', start='long-100', depth=2, of_tier=2,
+         plus=['fill', 'partial', 'blank-status', 'reject-next-201', 'fill-during-cancel', 'drop', 'offline.fill'])
+_explore('every-class.unacknowledged', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=2,
+         of_tier=2)
+_explore('every-class.cancel-outstanding', start='long-100', broker=CANCEL_HELD,
+         plus=['cancelled', 'cancel-refused'], depth=2, of_tier=2)
+_explore('every-class.fill-unreported', start='long-100', broker=POSITION_HELD, plus=['positions'], depth=2,
+         of_tier=2)

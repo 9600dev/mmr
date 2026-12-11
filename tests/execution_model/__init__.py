@@ -68,6 +68,25 @@ every combination of its six columns through the real placement chokepoint, agai
 rule restated in the specification, and what the broker then received against the order
 that was handed over; what the columns leave out is said there).
 
+SEQUENCES, every one of them:
+
+    catalogue.py   (again) the broker's events, time and the life of the process, as
+                   symbols like the caller actions; the FAMILIES (an alphabet, and what is
+                   given before its first symbol) and the SCENARIOS each is explored in
+    explore.py     the explorer: every sequence over a scenario's alphabet to its depth,
+                   shortest first, each in a world of its own, each step judged; a prefix
+                   that ends in a symbol that does not apply is dead, and so is everything
+                   that extends it; what a scenario comes to is counted and digested
+    explored.py    what the exploration found that the findings' own register has no
+                   predicate for: further shapes of pinned findings, and findings of its own
+    expected_counts.json
+                   the record: per scenario, the counts and the digest it is held to
+
+Their tests are ``tests/test_execution_model.py``: one test per scenario. Tier 1 (the default
+suite) is depth 2 where nothing is wrong and depth 1 under each world that refuses new
+exposure; tier 2 (``MMR_EXEC_MODEL_TIER=2``, in shards with ``MMR_EXEC_MODEL_SHARD=i/n``) is
+every scenario, on production's own event table.
+
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
 """
