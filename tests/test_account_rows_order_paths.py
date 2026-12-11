@@ -26,7 +26,11 @@ What is asserted:
     data dark. An exit never reads the row at all;
   * a currency conversion (CASH) is unaffected;
   * a row that IS a number stays one: the sentinels' neighbours, and the
-    sentinels written any other way.
+    sentinels written any other way;
+  * the one kind of row ``float()`` read that the reader does not - a zero
+    written with an exponent no ``Decimal`` can hold - changes nothing an
+    order can tell: the open is refused in the words a row of '0' gets, the
+    exit is placed.
 
 HARM, one way: an opening order sized against an account value that was never
 set. The other way: an exit that does not go out because an account row is
@@ -241,6 +245,67 @@ def test_three_rows_of_the_account_and_the_first_is_the_value():
 
 
 # --------------------------------------------------------------------------
+# A zero written with an exponent no Decimal can hold
+# --------------------------------------------------------------------------
+#
+# The one kind of row float() read, below the bound and not a sentinel, that
+# the reader does not: it asks the library first, and the library's Decimal
+# cannot hold an exponent past 999999999999999999 (or below
+# -1999999999999999997). float() made a zero of each of these, so the account
+# was "worth nothing" and is now "could not be read". Nothing an order can
+# tell apart: the opening order is refused in the same words, and an exit
+# never reads the row.
+A_ZERO_FAR_OUT = ['0e1000000000000000000', '-0e+99999999999999999999', '-6E-78049024703215312753',
+                  '250000e-1999999999999999998']
+
+
+@pytest.mark.parametrize('text', A_ZERO_FAR_OUT)
+def test_a_zero_with_an_exponent_no_decimal_can_hold_is_not_evaluable_and_the_log_quotes_it(text, caplog):
+    assert float(text) == 0.0, 'float(), the reader this row had, read a zero'
+    trader, books = _trader()
+    books.net_liquidation_text = text
+    with caplog.at_level(logging.WARNING):
+        inputs = trader.gather_risk_inputs()
+    shut_down(trader)
+    assert inputs.portfolio_value_evaluable is False
+    assert inputs.portfolio_value == 0.0
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any('NetLiquidation' in line and repr(text) in line for line in warnings), warnings
+
+
+@pytest.mark.parametrize('text', ['0e999999999999999999', '0e-1999999999999999997', '250000e-1999999999999999997'])
+def test_a_zero_at_the_last_exponent_a_decimal_can_hold_stays_the_number_zero(text):
+    trader, books = _trader()
+    books.net_liquidation_text = text
+    inputs = trader.gather_risk_inputs()
+    shut_down(trader)
+    assert inputs.portfolio_value_evaluable is True and inputs.portfolio_value == 0.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('cushion', [0.10, 0.0], ids=['default-cushion', 'cushion-0'])
+@pytest.mark.parametrize('text', A_ZERO_FAR_OUT)
+async def test_an_open_on_such_a_row_is_refused_in_the_words_a_row_of_zero_gets(path, cushion, text):
+    """BUY 100 at 10.00 under the row, and under '0' - what float() made of
+    it: refused both times, nothing sent, nothing charged to the audit trail,
+    and the same reply word for word."""
+    replies = []
+    for row in (text, '0'):
+        trader, books = _trader(limits=RiskLimits(min_margin_cushion=cushion))
+        books.net_liquidation_text = row
+        trader.check_order_margin = AsyncMock(return_value={
+            'initMarginAfter': 2_500.0, 'equityWithLoanAfter': NET_LIQUIDATION})
+        result = await place(trader, path, audit(), 'BUY', 100, limit=10.0)
+        shut_down(trader)
+        assert not result.is_success()
+        assert _sent(trader) == [] and submissions(trader.event_store.events) == []
+        replies.append(result.error or '')
+    assert replies[0] == replies[1]
+    assert 'netliquidation' in replies[0].lower(), replies[0]
+
+
+# --------------------------------------------------------------------------
 # An opening order is refused, naming the row
 # --------------------------------------------------------------------------
 
@@ -344,8 +409,21 @@ def test_an_exit_is_placed_whole_whatever_the_net_liquidation_row_carries(path, 
         shut_down(trader)
 
 
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('name', list(EXITS))
+@pytest.mark.parametrize('text', A_ZERO_FAR_OUT)
+def test_an_exit_is_placed_whole_on_a_zero_with_an_exponent_no_decimal_can_hold(path, name, text):
+    trader, books = _trader()
+    books.net_liquidation_text = text
+    try:
+        _an_exit_is_placed_whole(trader, books, path, name)
+    finally:
+        shut_down(trader)
+
+
 _any_row_text = st.one_of(
-    st.sampled_from(list(NO_NUMBER.values()) + ['', ' ', 'garbage', 'nan', 'inf', '-inf', '0', '-5000', '250000']),
+    st.sampled_from(list(NO_NUMBER.values()) + A_ZERO_FAR_OUT
+                    + ['', ' ', 'garbage', 'nan', 'inf', '-inf', '0', '-5000', '250000']),
     st.text(max_size=12),
     st.floats(allow_nan=True, allow_infinity=True).map(repr),
     st.integers(-2 ** 64, 2 ** 64).map(str))

@@ -162,9 +162,12 @@ def account_money(text: Any) -> Optional[float]:
     ``None`` means "could not be read", and a caller must treat it as that: an
     account worth an unknown amount, a currency with no rate. It is answered
     for a row that is empty or not a number, for NaN and both infinities, for
-    one of IBKR's unset sentinels as it is spelled in this field, and for a
-    magnitude of 1e300 or more (``ACCOUNT_MONEY_BOUND``). Zero and negative
-    numbers ARE numbers; what they mean is the caller's to judge.
+    one of IBKR's unset sentinels as it is spelled in this field, for a
+    magnitude of 1e300 or more (``ACCOUNT_MONEY_BOUND``), and for text only
+    ONE of the two parsers below reads. That last class includes text whose
+    exponent no ``Decimal`` can hold, which ``float()`` reads as a zero. Any
+    other zero, and every negative number, IS a number; what they mean is the
+    caller's to judge.
 
     The sentinels are ib_async's own list, not a copy of it: the text is put to
     the library's typed reader, ``AccountValue.decimalValue``, which exists
@@ -183,11 +186,23 @@ def account_money(text: Any) -> Optional[float]:
     The library decides WHETHER the text is a number; the number itself is
     ``float()``'s, the reader these rows had before. So the answer is always
     ``None`` or exactly what ``float()`` made of the same text: nothing is
-    read that was not read before. The two do not agree on what a number is.
-    The library's ``Decimal`` drops every underscore and strips the control
-    characters 0x1c-0x1f, so it reads ``'1_'``, ``'_1'``, ``'1__0'``,
-    ``'1e_5'`` and ``'\\x1c12.5'`` as numbers; ``float()`` refuses each of
-    them, and so does this.
+    read that was not read before. The two do not agree on what a number is,
+    in either direction, and text only one of them reads is no number here:
+
+    * Only the library reads it. Its ``Decimal`` drops every underscore and
+      strips the control characters 0x1c-0x1f, so it reads ``'1_'``, ``'_1'``,
+      ``'1__0'``, ``'1e_5'`` and ``'\\x1c12.5'`` as numbers; ``float()``
+      refuses each of them, and so does this.
+    * Only ``float()`` reads it. A ``Decimal`` cannot hold an exponent beyond
+      ``decimal.MAX_EMAX`` (999999999999999999) or below ``decimal.MIN_ETINY``
+      (-1999999999999999997), so the library answers None for
+      ``'0e1000000000000000000'``, ``'-0e+99999999999999999999'`` and
+      ``'-6E-78049024703215312753'``, and so does this. To ``float()`` such
+      text is only ever a zero (or, upwards and with digits that are not
+      zero, an infinity - no number in any case). So what is refused here
+      that ``float()`` read is a balance of exactly zero written with an
+      exponent of nineteen digits or more, and a NetLiquidation of zero
+      refuses an opening order as one that could not be read does.
 
     A value that is not text is read through its ``str()``: a float or a
     ``Decimal`` as the number it prints, ``None`` and a bool as no number

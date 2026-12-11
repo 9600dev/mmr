@@ -149,6 +149,32 @@ MONEY_TAGS = ['NetLiquidation', 'ExchangeRate', '$LEDGER-ExchangeRate']
 # Text the library reads as a number and float() refuses: Decimal drops every
 # underscore and strips the control characters 0x1c-0x1f.
 ONLY_THE_LIBRARY_READS = ['1_', '_1', '1__0', '1e_5', '1_000_', '+_1', '\x1c12.5', '12.5\x1f']
+# The other way round: text float() reads and the library does not. A Decimal
+# cannot hold an exponent beyond decimal.MAX_EMAX (999999999999999999) or
+# below decimal.MIN_ETINY (-1999999999999999997). To float() such text is a
+# zero whatever its digits (upwards, with digits that are not zero, it is an
+# infinity: no number to anyone).
+ONLY_FLOAT_READS = [
+    # the three the review of this reader found
+    '0e1000000000000000000', '-0e+99999999999999999999', '-6E-78049024703215312753',
+    # one past the upper end, in the ways a zero can be written
+    '0E1000000000000000000', '00e1000000000000000000', '+0e1000000000000000000', ' 0e1000000000000000000 ',
+    '0_0e1_000_000_000_000_000_000', '0.00e1000000000000000002',
+    # one past the lower end: a zero, and digits float() underflows to one
+    '0e-1999999999999999998', '-0e-1999999999999999998', '0.0e-1999999999999999997',
+    '1e-1999999999999999998', '2.5e-1999999999999999997', '250000e-1999999999999999998',
+    # far past either end
+    '0e9223372036854775808', '0e-9223372036854775809', '0e' + '9' * 40, '1e-' + '9' * 40,
+]
+# ... and the same spellings at the last exponent a Decimal can hold: text both
+# parsers read, and float() reads each as a zero.
+BOTH_READ_AS_A_ZERO = [
+    '0e999999999999999999', '00e999999999999999999', '+0e999999999999999999', '0.0e1000000000000000000',
+    '0.00e1000000000000000001',
+    '0e-1999999999999999997', '-0e-1999999999999999997', '0.0e-1999999999999999996',
+    '1e-1999999999999999997', '2.5e-1999999999999999996', '250000e-1999999999999999997',
+    '0e400', '-0e-400', '1e-400',
+]
 
 
 def _library(text, tag='NetLiquidation'):
@@ -193,6 +219,35 @@ class TestTheLibraryReaderAccountMoneyReliesOn:
         assert _library(text) is not None
         with pytest.raises(ValueError):
             float(text)
+
+    @pytest.mark.parametrize('text', ONLY_FLOAT_READS)
+    def test_it_answers_none_for_an_exponent_no_decimal_can_hold_where_float_reads_a_zero(self, text):
+        # ... which is why account_money answers None for a row float() read:
+        # the library is asked first. What float() read there is only a zero.
+        assert _library(text) is None
+        assert float(text) == 0.0
+
+    @pytest.mark.parametrize('text', BOTH_READ_AS_A_ZERO)
+    def test_it_reads_text_up_to_the_last_exponent_a_decimal_can_hold(self, text):
+        assert _library(text) is not None and float(_library(text)) == 0.0
+        assert float(text) == 0.0
+
+    @pytest.mark.parametrize('text', ['1e1000000000000000000', '-250000e999999999999999999', '10e999999999999999999'])
+    def test_past_the_upper_end_digits_that_are_not_zero_are_an_infinity_to_float(self, text):
+        assert _library(text) is None
+        assert math.isinf(float(text))
+
+    def test_the_exponents_a_decimal_can_hold_are_those_of_the_c_module_on_a_64_bit_build(self):
+        # What the two tables above rest on. The pure-Python decimal module has
+        # no such ends (it would read every text of ONLY_FLOAT_READS, as a
+        # zero), and a 32-bit build has nearer ones.
+        import decimal
+        assert decimal.MAX_EMAX == 999999999999999999
+        assert decimal.MIN_ETINY == -1999999999999999997
+        assert Decimal('0e999999999999999999') == 0 and Decimal('0e-1999999999999999997') == 0
+        for text in ('0e1000000000000000000', '0e-1999999999999999998'):
+            with pytest.raises(decimal.InvalidOperation):
+                Decimal(text)
 
 
 class _StrRaises:
@@ -255,6 +310,26 @@ class TestAccountMoney:
     def test_what_float_cannot_read_is_no_money_although_the_library_reads_it(self, text):
         # Nothing is read that was not read before: these rows were unreadable
         # to float(), and an open was refused on them.
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text', ONLY_FLOAT_READS)
+    def test_an_exponent_no_decimal_can_hold_is_no_money_although_float_reads_a_zero(self, text):
+        # The one kind of text float() read, below the bound and not a
+        # sentinel, that this does not: the library is asked first, and its
+        # Decimal cannot hold the exponent. It was only ever a zero - and on a
+        # NetLiquidation of zero an opening order is refused as on one that
+        # could not be read (tests/test_account_rows_order_paths.py).
+        assert float(text) == 0.0, 'the reader these rows had read it, as a zero'
+        assert account_money(text) is None
+
+    @pytest.mark.parametrize('text', BOTH_READ_AS_A_ZERO)
+    def test_a_zero_up_to_the_last_exponent_a_decimal_can_hold_is_the_number_zero(self, text):
+        answer = account_money(text)
+        assert type(answer) is float and answer == 0.0
+
+    @pytest.mark.parametrize('text', ['1e1000000000000000000', '-250000e999999999999999999', '10e999999999999999999'])
+    def test_an_infinity_to_float_is_no_money_whatever_its_exponent(self, text):
+        assert math.isinf(float(text))
         assert account_money(text) is None
 
     @pytest.mark.parametrize('text', [
