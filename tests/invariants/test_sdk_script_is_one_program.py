@@ -35,7 +35,7 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agent_surface_harness import REPO, environment, load_helpers
+from agent_surface_harness import REPO, environment, load_helpers, no_role_from_the_shell  # noqa: F401 (fixture)
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -210,7 +210,17 @@ def _expected(argument: str, root: str, home: str = HOME) -> str:
     return argument
 
 
+def _continues_the_root_without_a_boundary(argument: str, root: str) -> bool:
+    """`<root>-verify/x`, `<root>x`: the root's text followed by something that is not
+    a path separator. Not under the root - and today rewritten as if it were."""
+    return argument.startswith(root) and argument != root and not argument.startswith(root + '/')
+
+
 _free_text = st.text(alphabet=st.characters(blacklist_categories=('Cs',), blacklist_characters='\x00'), max_size=30)
+# What may stand in front of a root inside an argument: anything that does not make
+# the argument an absolute path itself.
+_lead = st.text(alphabet=st.characters(blacklist_categories=('Cs',), blacklist_characters='\x00'), min_size=1,
+                max_size=12).filter(lambda lead: not lead.startswith('/'))
 _tail = st.text(alphabet='abcdefghijklmnopqrstuvwxyz0123456789/._- ', max_size=24)
 _roots = st.sampled_from(ROOTS)
 
@@ -235,8 +245,58 @@ class TestContainerPathTranslation:
         """On a path boundary the rule is exact, for every root it can be given: the
         tail of the path is kept, only the prefix changes, the root wins over home."""
         arguments = [data.draw(st.sampled_from([root, HOME, '/tmp'])) + '/' + tail for tail in tails] + [root]
+        # A path under home can spell the root and go on without a separator
+        # (<home>/dev/mmr-verify/x when the root is <home>/dev/mmr). That is not a
+        # path boundary: what it must become is stated - and fails today - under the
+        # BOUNDARY marker below, with this same `_expected`.
+        arguments = [argument for argument in arguments if not _continues_the_root_without_a_boundary(argument, root)]
         module, _ = _translator(root)
         assert module._translate_paths(list(arguments)) == [_expected(argument, root) for argument in arguments]
+
+    @pytest.mark.parametrize('root', ROOTS)
+    def test_only_the_prefix_changes_when_the_tail_spells_a_root_again(self, root):
+        """A path under the root - or under home - whose tail contains the root's or
+        home's text a second time (a backup tree that mirrors absolute paths): the
+        prefix is translated and the rest of the argument is left exactly as it was."""
+        module, _ = _translator(root)
+        mirrored = root + '/backups' + root + '/strategies/orb.py'
+        archived = '/Users/agent/archive' + HOME + '/notes/bhp.md'
+        assert module._translate_paths([mirrored, archived]) == [
+            CONTAINER_ROOT + '/backups' + root + '/strategies/orb.py',
+            CONTAINER_HOME + '/archive' + HOME + '/notes/bhp.md']
+
+    @pytest.mark.parametrize('root', ROOTS)
+    @pytest.mark.parametrize('text', [
+        'see {root}/strategies/orb.py for the rule',
+        '--strategy={root}/strategies/orb.py',
+        '{{"path": "{root}/x"}}',
+        'thesis: copied from {home}/notes/bhp.md',
+        'file://{home}/mmr-sweeps/nightly.yaml',
+        '{{"module": "{root}/strategies/orb.py", "notes": "{home}/notes/bhp.md"}}',
+        ' {root}/strategies/orb.py',
+        '"{home}/x"',
+    ])
+    def test_a_root_inside_an_argument_is_text_and_is_left_alone(self, root, text):
+        """Only an argument that IS a path under the repository or under home is
+        translated. Reasoning text that quotes a path, `--flag=<path>` in one word, a
+        JSON value, a URL: the root (or home) occurs in them, they are not paths, and
+        what the caller wrote arrives as it was written."""
+        module, _ = _translator(root)
+        argument = text.format(root=root, home=HOME)
+        assert module._translate_paths([argument, 'BHP']) == [argument, 'BHP']
+
+    @_SETTINGS
+    @given(root=_roots, lead=_lead, inside=st.sampled_from(['the root', 'home']), tail=_tail,
+           rest=st.lists(_free_text, max_size=3))
+    def test_whatever_stands_in_front_of_a_root_the_argument_is_not_a_path(self, root, lead, inside, tail, rest):
+        """For every argument that only CONTAINS the root or home - after anything
+        that does not itself begin a path - nothing in it is rewritten, wherever in
+        the command it stands."""
+        module, _ = _translator(root)
+        argument = lead + (root if inside == 'the root' else HOME) + '/' + tail
+        outside = [text for text in rest if not text.startswith(root) and not text.startswith(HOME + '/')]
+        command = outside + [argument] + outside
+        assert module._translate_paths(list(command)) == command
 
     @_SETTINGS
     @given(root=_roots, arguments=st.lists(st.one_of(
@@ -264,6 +324,10 @@ class TestContainerPathTranslation:
         ('/Users/agent/dev/mmr', '/Users/agent/dev/mmr-verify/strategies/orb.py',
          '/home/trader/dev/mmr-verify/strategies/orb.py'),
         ('/opt/mmr', '/opt/mmr-verify/strategies/orb.py', '/opt/mmr-verify/strategies/orb.py'),
+        # The point at which the passing property above was false before it excluded
+        # it (found in review): a path under home whose tail goes on past the root.
+        ('/Users/agent/dev/mmr', '/Users/agent/dev/mmr-verify/x', '/home/trader/dev/mmr-verify/x'),
+        ('/Users/agent/dev/mmr/skills', '/Users/agent/dev/mmr/skills-old/x', '/home/trader/dev/mmr/skills-old/x'),
     ])
     def test_a_sibling_checkout_is_not_the_repository(self, root, argument, expected):
         """Pinned: the repository at .../mmr beside a second checkout at .../mmr-verify
