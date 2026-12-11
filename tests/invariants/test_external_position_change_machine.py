@@ -29,6 +29,15 @@ that reports what it is told:
     delivered and the event loop has run. FAILS TODAY: strict xfail naming
     BUG-79. Who re-checks working exits, and when, is the owner's decision 18;
     whatever is decided, it has to make this machine pass.
+    The machine gives a reaction five turns of the event loop after the
+    report. The Trader has no periodic pass today, so there is nothing else
+    to run; if the decision is such a pass rather than a reaction to the
+    report, the shrink rule has to run it before the invariant is read
+    ("never for longer than one management pass").
+  * In both machines a position report that changes nothing changes nothing:
+    the same exits are working afterwards, for the same quantities. Whatever
+    re-checks exits must not withdraw protection every time IB re-sends a
+    position.
 
 Fixtures are not unit: the instrument is an option (multiplier 100), the
 position may be SHORT (exits are then BUYs), orders belong to two owners (the
@@ -123,12 +132,21 @@ class OurOrdersOnly(RuleBasedStateMachine):
         self.trader.held[int(self.contract.conId)] = sign * magnitude
         _deliver_position(self.trader, self.contract)
 
+    def _working(self) -> list:
+        """The exits working at the broker: (order id, quantity still to trade)."""
+        return sorted((trade.order.orderId, float(trade.orderStatus.remaining))
+                      for trade in _working_exits(self.trader, self.contract, self.side))
+
     # -- rules ---------------------------------------------------------------
 
     @rule()
     def the_broker_reports_the_position_again(self):
         """IB re-sends positions at will; an unchanged report changes nothing."""
+        before = self._working()
         _deliver_position(self.trader, self.contract)
+        assert self._working() == before, (
+            f'a position report that changed nothing withdrew or resized working exits: '
+            f'{before} before, {self._working()} after')
 
     @precondition(lambda self: self.trader is not None and abs(self.held) > 0)
     @rule(size=st.integers(min_value=1, max_value=12), kind=st.sampled_from(EXIT_KINDS),
