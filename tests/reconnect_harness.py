@@ -75,6 +75,7 @@ from __future__ import annotations
 import asyncio
 import collections
 import contextlib
+import gc
 import importlib
 import logging
 import selectors
@@ -773,6 +774,28 @@ def stock(con_id: int, symbol: Optional[str] = None, exchange: str = 'SMART', cu
                     exchange=exchange, currency=currency)
 
 
+@contextlib.contextmanager
+def collector_off():
+    """Around a SYNCHRONOUS ib_async call made in a test (``IBAIORx.connect``).
+
+    ib_async cancels the synchronous call in progress whenever ANY IB object
+    in the process is torn down (``util.globalErrorEvent``), and an IB object
+    that was left connected is torn down when the garbage collector finds it
+    (``IB.__del__``). The worlds of this harness disconnect what they opened
+    (``Wire.close``); the IB objects other tests leave behind are not this
+    harness's to close. So: what can be collected is collected before the
+    call begins, and nothing is collected until it is over. Inside, a test
+    that wants a collection at a named instant runs one by hand."""
+    gc.collect()
+    was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if was_enabled:
+            gc.enable()
+
+
 def _current_thread_loop() -> Optional[asyncio.AbstractEventLoop]:
     """The loop set for this thread, without creating one."""
     policy = asyncio.get_event_loop_policy()
@@ -911,6 +934,19 @@ class Wire:
                 wrapper._shutdown = True
             for session in list(self.gateway.live):
                 session.open = False
+            # The client is told too, here, by the world itself. An IB object left
+            # believing it is connected tears itself down when it is garbage-
+            # collected (IB.__del__) - somewhere inside a LATER test - and ib_async
+            # announces every teardown on a process-wide event that cancels whatever
+            # synchronous ib_async call is in progress at that moment: a later
+            # test's synchronous connect failed with "Socket disconnect" or not,
+            # depending on when the collector ran
+            # (tests/test_reconnect_harness_alone.py). The gateway's record does not
+            # change: its connections were marked closed just above. And the
+            # reconnect this starts in a trader is among the tasks cancelled next.
+            for wrapper in self.wrappers:
+                with contextlib.suppress(Exception):
+                    wrapper.ib.disconnect()
             pending = [task for task in asyncio.all_tasks(self.loop) if not task.done()]
             for task in pending:
                 task.cancel()

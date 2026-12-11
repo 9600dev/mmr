@@ -20,7 +20,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from reconnect_harness import CLIENT_ID_IN_USE, Wire, handler_count, stock
+from reconnect_harness import CLIENT_ID_IN_USE, Wire, collector_off, handler_count, stock
 from trader.listeners.ibreactive import _PRESERVED_IB_EVENTS
 
 AAPL = stock(265598, 'AAPL')
@@ -223,7 +223,8 @@ def test_the_synchronous_connect_of_a_starting_service_is_made_as_the_same_wrapp
         wire.gateway.positions.append((BHP, -40.0, 45.5))
         client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
 
-        assert client.connect() is client                   # synchronous: it drives the loop itself
+        with collector_off():                               # see reconnect_harness.collector_off
+            assert client.connect() is client               # synchronous: it drives the loop itself
 
         me = ('ib-gateway', 4004, 23, ['DU5550001'])
         assert client.ib.isConnected() is True
