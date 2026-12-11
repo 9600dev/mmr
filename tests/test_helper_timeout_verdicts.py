@@ -17,6 +17,11 @@ which names a cause the helper cannot know and is silent about the order that ma
 be live; skills/mmr-skill/SKILL.md then sends the agent to `status()` and a retry,
 and a retried `buy` is a second order. Only `approve` says UNKNOWN (BUG-75).
 
+What a repair looks like is not this file's to decide: UNKNOWN in prose (as
+`approve` does today) or a typed verdict in place of prose (what the plan
+announces for the helpers). The judge below accepts either, so the strict xfails
+expire under both.
+
 The helpers are real; their subprocess layer is a recorder that ends the command
 the way each case describes.
 """
@@ -29,7 +34,8 @@ import subprocess
 
 import pytest
 
-from agent_surface_harness import PARSER, InProcessMmr, RecordingRpc, load_helpers, outlives_its_budget, sdk_over
+from agent_surface_harness import (PARSER, STATE_CHANGING_HELPERS, InProcessMmr, RecordingRpc, load_helpers,
+                                   no_role_from_the_shell, outlives_its_budget, sdk_over)  # noqa: F401 (fixture)
 from trader.common.reactivex import SuccessFail
 
 BUG_75 = pytest.mark.xfail(strict=True, reason=(
@@ -62,6 +68,14 @@ STATE_CHANGING = {
 }
 # The ones that answer with a dict (or its JSON text) instead of prose.
 STRUCTURED = ('propose', 'strategy_deploy', 'strategy_undeploy')
+ESCAPE_HATCH = 'cli: an order through the escape hatch'
+
+
+def test_the_table_is_every_state_changing_helper():
+    """Every helper that changes something has a row here. The liquidation helper is
+    the one exception, and only because it does not ANSWER a budget expiry: it
+    raises (pinned below). The escape hatch is a row of its own."""
+    assert set(STATE_CHANGING) - {ESCAPE_HATCH} == STATE_CHANGING_HELPERS - {'close_all_positions'}
 
 
 def _died_without_a_word(run):
@@ -83,13 +97,32 @@ def _told(name: str, ending: str):
     return asyncio.run(STATE_CHANGING[name](module.MMRHelpers))
 
 
+def _document(answer):
+    """The answer as a document when it is one - a mapping, an object with fields,
+    or the JSON text of a mapping - and None when it is prose."""
+    if isinstance(answer, dict):
+        return answer
+    if isinstance(answer, str):
+        try:
+            parsed = json.loads(answer)
+        except ValueError:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+    fields = getattr(answer, '__dict__', None)
+    return dict(fields) if isinstance(fields, dict) else None
+
+
 def _as_text(answer) -> str:
-    return answer if isinstance(answer, str) else json.dumps(answer)
+    return answer if isinstance(answer, str) else json.dumps(_document(answer) or answer, default=str)
 
 
 def _claims_nothing_happened(answer) -> bool:
+    """In words - or, for a document, in a field: a command that ended without a
+    verdict cannot have `success` / `ok` set either."""
     text = _as_text(answer).lower()
+    document = _document(answer) or {}
     return (text.lstrip().startswith(('ok', 'success'))
+            or document.get('success', document.get('ok')) is True
             or any(phrase in text for phrase in (
                 'nothing was sent', 'not sent', 'not placed', 'was not submitted', 'never sent', 'no order was',
                 'safe to retry', 'safely retry', 'can be retried', 'did not run', 'was not executed')))
@@ -106,23 +139,77 @@ def test_an_answer_without_a_verdict_never_says_that_nothing_happened(name, endi
 
 @pytest.mark.parametrize('name', STATE_CHANGING)
 def test_a_budget_expiry_is_reported_as_one(name):
-    """The answer is recognisably not a result: prose that opens with ERROR or
-    UNKNOWN and says the command timed out, or a document with `timed_out: true`."""
+    """The answer is recognisably not a result, in whichever shape it comes: prose
+    that opens with UNKNOWN, or with ERROR and the words "timed out"; or a document
+    that says `timed_out: true` and carries no data."""
+    answer = _told(name, 'the budget expires')
+    document = _document(answer)
+    if document is not None:
+        assert document['timed_out'] is True and document.get('data') is None
+    else:
+        assert answer.startswith('UNKNOWN') or (answer.startswith('ERROR') and 'timed out' in answer.lower())
+
+
+@pytest.mark.parametrize('name', STATE_CHANGING)
+def test_today_a_budget_expiry_is_prose_from_a_text_helper_and_this_document_from_a_json_helper(name):
+    """TODAY's two shapes, by name. (A typed verdict for the text helpers is what the
+    plan announces; the statements above and below hold for either.)"""
     answer = _told(name, 'the budget expires')
     if name in STRUCTURED:
-        document = answer if isinstance(answer, dict) else json.loads(answer)
-        assert document['timed_out'] is True and document['data'] is None and 'timed out' in document['error']
+        assert _document(answer) == {'data': None, 'error': 'timed out after 30s', 'timed_out': True}
     else:
-        assert answer.startswith(('ERROR', 'UNKNOWN')) and 'timed out' in answer.lower()
+        assert isinstance(answer, str) and _document(answer) is None
+
+
+_VERDICT_FIELDS = ('verdict', 'status', 'outcome', 'state', 'result')
 
 
 def _is_an_unknown_that_names_the_next_step(answer) -> bool:
-    """UNKNOWN as the verdict (not a guessed cause), and what to look at before acting again."""
+    """UNKNOWN as the verdict (not a guessed cause), and what to look at before
+    acting again - in either shape a repair may take:
+
+    * prose whose first line opens with UNKNOWN, names no connectivity diagnosis as
+      the verdict, and says to reconcile;
+    * a document (see :func:`_document`) with UNKNOWN in a verdict field - or
+      ``unknown: true`` - that is not also marked a success, and that carries the
+      step: the word `reconcile` anywhere in it, or a non-empty `next...` field."""
+    document = _document(answer)
+    if document is not None:
+        verdict = next((document[name] for name in _VERDICT_FIELDS if isinstance(document.get(name), str)), '')
+        says_unknown = verdict.strip().upper().startswith('UNKNOWN') or document.get('unknown') is True
+        succeeded = document.get('success', document.get('ok')) is True
+        names_the_step = ('reconcile' in json.dumps(document, default=str).lower()
+                          or any(str(name).lower().startswith('next') and value for name, value in document.items()))
+        return says_unknown and not succeeded and names_the_step
     if not isinstance(answer, str):
         return False
     verdict = answer.strip().splitlines()[0] if answer.strip() else ''
     return (verdict.startswith('UNKNOWN') and 'reconcile' in answer.lower()
             and 'unresponsive' not in verdict.lower() and 'connectivity' not in verdict.lower())
+
+
+@pytest.mark.parametrize('answer,expected', [
+    ('UNKNOWN: buy BHP did not return in time; reconcile with `orders` before acting again', True),
+    ('UNKNOWN: approve #42 did not return in time.\nReconcile with `orders` / `portfolio`.', True),
+    ({'ok': False, 'verdict': 'UNKNOWN', 'timed_out': True, 'text': 'UNKNOWN: reconcile with orders'}, True),
+    ({'success': False, 'status': 'unknown', 'next_step': 'look at `orders` and `portfolio`'}, True),
+    ({'unknown': True, 'reconcile': ['orders', 'portfolio']}, True),
+    ('{"verdict": "UNKNOWN", "reconcile": "orders"}', True),
+    ('ERROR: Command timed out after 30s — trader_service may be unresponsive (check IB Gateway connectivity)',
+     False),
+    ('UNKNOWN: trader_service may be unresponsive (check IB Gateway connectivity); reconcile', False),
+    ('UNKNOWN: the command timed out', False),                                   # no step named
+    ('', False),
+    ({'data': None, 'error': 'timed out after 30s', 'timed_out': True}, False),     # says neither
+    ({'verdict': 'UNKNOWN', 'timed_out': True}, False),                            # no step named
+    ({'verdict': 'UNKNOWN', 'ok': True, 'reconcile': 'orders'}, False),            # a success cannot be unknown
+    ({'verdict': 'REJECTED', 'reconcile': 'orders'}, False),
+    (None, False), (42, False),
+], ids=lambda value: None if isinstance(value, bool) else repr(value)[:48])
+def test_what_counts_as_an_unknown_verdict(answer, expected):
+    """The judge the xfails below are decided by, on answers it must and must not
+    accept: a repair in prose and a repair with a typed verdict both satisfy it."""
+    assert _is_an_unknown_that_names_the_next_step(answer) is expected
 
 
 _PROSE = [name for name in STATE_CHANGING if name not in STRUCTURED]
