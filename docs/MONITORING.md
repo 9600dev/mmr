@@ -488,6 +488,32 @@ shows whether a monitor is reading (`gateway_recovery` row). Mixed versions are
 harmless both ways: a new trader with an old watchdog writes a file nobody
 reads, and says so; an old trader with a new watchdog writes none.
 
+**A restart too soon after the script file changes comes back with NO monitor**
+(found 2026-12-12, on paper). Each script is mounted as a single FILE. `git
+pull` / `git checkout` REPLACE a changed file, and for a while Docker Desktop's
+file sharing still answers for the old one: a gateway container restarted then
+is bound to a file that no longer exists. Its log says
+
+    bash: /home/ibgateway/scripts/mmr-watchdog.sh: No such file or directory
+    .> Recovery monitor exited (127); restarting monitor after 300s.
+
+and it stays that way - the retry every 300 s meets the same missing file, so
+NEITHER trigger is watching until the container restarts again. The gateway
+itself logs in and is healthy; `mmr verify` shows `gateway_recovery` WARN `no
+gateway watchdog is reading the statement` once `watchdog_state` is stale.
+After any change of `scripts/ib_gateway_watchdog.sh` in the checkout:
+
+1. wait a few minutes, or make Docker look at the directory again
+   (`docker run --rm --entrypoint sh -v "$PWD/scripts":/s:ro mmr-mmr:latest -c 'sha256sum /s/ib_gateway_watchdog.sh'`
+   must print the hash `shasum -a 256 scripts/ib_gateway_watchdog.sh` prints);
+2. `docker restart` the gateway container;
+3. check its log for `[gateway recovery] monitor started` and that
+   `docker exec <gateway> sha256sum /home/ibgateway/scripts/mmr-watchdog.sh`
+   prints the same hash. If it says "No such file", repeat from 1.
+
+A restart the port trigger (or the session trigger) makes by itself after a
+pull can hit the same thing with nobody watching: `docs/AUDIT_ROADMAP.md` J19.
+
 After changing the script run its tests under BOTH shells (macOS has bash 3.2,
 the gateway image 5.x, and they differ) and the wrong-script list, which fails
 if a rule is no longer held by a test:

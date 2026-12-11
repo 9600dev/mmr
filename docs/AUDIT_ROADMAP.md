@@ -760,6 +760,24 @@ the paper gateway, several should be answered before a live gateway is armed.
   host-run trader is told at start that its statement cannot be read (it can
   see the watchdog's `invalid` verdicts). The same sharing delays what the
   container sees of a host `rm` (the `hold` file: up to about a minute).
+- **J19. A gateway container restarted soon after a watchdog script change runs
+  with no monitor at all.** Found 2026-12-12 on paper, minutes after the drill:
+  the checkout had just replaced `scripts/ib_gateway_watchdog.sh` (a branch
+  switch), the gateway was restarted two minutes later, and it came back with
+  `mmr-watchdog.sh: No such file or directory` / `Recovery monitor exited
+  (127); restarting monitor after 300s` - bound to the replaced file, for the
+  life of that container run. A second restart, after another container had
+  listed the directory, loaded the script. This is older than the session
+  trigger (the port trigger's script is mounted the same way) and it is worst
+  unattended: after a `git pull` on the live host, the first restart either
+  trigger makes can leave the gateway unwatched, and the only sign is the WARN
+  row of `mmr verify` and two lines in the gateway log. Ways to close it, none
+  built: mount `scripts/` as a directory instead of three files (a lookup at
+  exec time, not an inode fixed at start; changes compose and needs a recreate);
+  have `run.sh` say at ERROR, through a file the trader reads, that the monitor
+  could not start; make the trader's pulse name a stale `watchdog_state` (today
+  only `status` / `verify` do). Until then: the three steps under "Deploying a
+  change to the watchdog" in `docs/MONITORING.md`.
 
 ## Recommended sequence
 
