@@ -39,7 +39,11 @@ string annotation, and every string that is exactly the name of a trading member
 The trees are parsed from the files' BYTES and no file may declare a source encoding: under
 ``# coding: unicode_escape`` a line that reads as a comment is code, and every rule here reads the
 source. The same rules are applied to ``scripts/sleeve_upkeep.py``, which holds no SDK handle but
-holds ``subprocess``. And because a rule nobody has ever seen fail is a rule nobody knows works,
+holds ``subprocess``. There the lists are not enough, because a command line is made of strings: an
+edit that builds a ninth command only for a sleeve no drawn run has, out of strings the script already
+holds, needs no name that is not listed. So the definitions that stand between a targets file and a
+process are also held to the TEXT the rules were established for (section 10).
+And because a rule nobody has ever seen fail is a rule nobody knows works,
 ``tests/test_rebalance_allowlist_evasions.py`` runs all of them against what was tried, written into a
 scratch copy: each evasion must be refused by the rules named for it, and of the unmodified copy every
 rule must say what it says of the package itself.
@@ -69,7 +73,9 @@ from __future__ import annotations
 
 import ast
 import builtins
+import copy
 import datetime as dt
+import difflib
 import json
 import re
 import tempfile
@@ -1457,3 +1463,222 @@ def test_the_only_file_the_upkeep_script_writes_is_the_dry_run_it_saves():
     assert [ast.unparse(node.value) for node in ast.walk(tree)
             if isinstance(node, ast.keyword) and node.arg == 'save_output_to'] == [
         "reports_dir / f'sleeve_{sleeve}_{day}_plan.txt'"]
+
+
+# ---------------------------------------------------------------------------
+# 10. ... and the text those rules were established for
+# ---------------------------------------------------------------------------
+#
+# The rule that draws runs shows what the job plans for the sessions, sleeves and decisions it draws,
+# and the rules after it bound what the script can NAME. Neither sees a branch that no drawn run takes
+# and that needs nothing new. `(python, 'scripts/fetch_splits.py', sleeve)` in place of the reconcile
+# command, for a sleeve whose name is forty characters long, is built from strings the script already
+# holds; so is one more flag on the last session of a year; and `('sh', '-c', ...)` is three strings
+# that are the name of nothing. Until 2026-12-11 six such edits passed every rule of this file, and
+# every test of the job (the bench has them: "upkeep: ... for one sleeve", "... on one day").
+#
+# So the definitions that stand between a targets file and a process are held to the text those rules
+# were established for: what a step is, where a sleeve's candidate, capital and parameters are read,
+# the plan, the loop that runs it and the function that starts a process. They are compared as syntax
+# trees - layout, comments and docstrings stay free. And the names that text reads cannot be given
+# another meaning behind its back: each name of the module is bound once in the whole file, the module
+# binds no builtin, and nothing assigns an attribute or an item. (Two edits that leave the text alone
+# passed everything as well: a `def tuple(parts)` for the whole module, which is what the plan builds
+# a command with, and `sys.executable = '/bin/sh'`, which is the program every command is run with.)
+#
+# The branches of that text are few, and the drawn runs take each of them both ways: the bars are
+# skipped or not; a sleeve is due (a month's first session and no decision yet) or not; any sleeve is
+# due or none; a decision has parameters or none. Reading a targets file either raises or takes one
+# path. The loop's branches (a failed step, a step that may fail, a saved dry run) are the subject of
+# tests/test_sleeve_upkeep.py::TestRunning and can skip a planned step, never add one.
+#
+# To change one of these definitions: change it, read the rules of section 9 against the new text (is
+# every branch of it taken by a drawn run? is every command it can build one of COMMANDS, about its
+# own sleeve?), then bring the text below into line - the failure prints the difference.
+UPKEEP_CHAIN = '''
+@dataclass(frozen=True)
+class Step:
+    name: str
+    argv: Sequence[str]
+    sleeve: str = ''
+    save_output_to: Optional[Path] = None
+    continue_on: Sequence[int] = ()
+
+
+@dataclass(frozen=True)
+class SleeveSpec:
+    sleeve: str
+    candidate: str
+    capital: float
+    params: dict = field(default_factory=dict)
+    newest_as_of: Optional[dt.date] = None
+
+
+def _as_of(path: Path) -> Optional[dt.date]:
+    try:
+        return dt.date.fromisoformat(path.stem)
+    except ValueError:
+        return None
+
+
+def sleeve_spec(targets_dir: Path, sleeve: str) -> SleeveSpec:
+    dated = sorted((when, path) for path in (targets_dir / sleeve).glob('*.json')
+                   if (when := _as_of(path)) is not None)
+    if not dated:
+        raise ValueError(f'sleeve {sleeve!r} has no <as_of>.json under {targets_dir / sleeve}')
+    newest_as_of, newest = dated[-1]
+    document = json.loads(newest.read_text(encoding='utf-8'))
+    strategy = document.get('strategy') or {}
+    family, candidate_id = strategy.get('family'), strategy.get('id')
+    capital = document.get('capital_usd')
+    if not family or not candidate_id:
+        raise ValueError(f'{newest} names no strategy family/id')
+    if not isinstance(capital, (int, float)) or isinstance(capital, bool) or not capital > 0:
+        raise ValueError(f'{newest} carries no positive capital_usd')
+    return SleeveSpec(sleeve=sleeve, candidate=f'{family}/{candidate_id}', capital=float(capital),
+                      params=dict(strategy.get('params') or {}), newest_as_of=newest_as_of)
+
+
+def plan_steps(session: dt.date, sleeves: Sequence[str], targets_dir: Path, *, first_of_month: bool,
+               python: str = sys.executable, reports_dir: Path = REPORTS, skip_bars: bool = False) -> List[Step]:
+    day = session.isoformat()
+    steps: List[Step] = []
+    if not skip_bars:
+        steps.append(Step('bars', (python, 'scripts/build_pit_universe.py', '--incremental', '--end', day)))
+        steps.append(Step('splits', (python, 'scripts/fetch_splits.py')))
+        steps.append(Step('adjust', (python, 'scripts/pit_split_adjust.py', '--apply', '--accept-refusals'),
+                          continue_on=(ADJUST_SOMETHING_REFUSED,)))
+    due = [sleeve for sleeve in sleeves
+           if first_of_month and not (targets_dir / sleeve / f'{day}.json').exists()]
+    for sleeve in sleeves:
+        steps.append(Step('reconcile', (python, '-m', 'trader.rebalance', 'reconcile', '--sleeve', sleeve), sleeve))
+        steps.append(Step('track', (python, '-m', 'trader.lowfreq_live', 'track', '--sleeve', sleeve), sleeve))
+    if due:
+        steps.append(Step('fundamentals', (python, 'scripts/fetch_fundamentals.py', '--incremental'),
+                          continue_on=(FUNDAMENTALS_SOME_NAMES_FAILED,)))
+    for sleeve in due:
+        spec = sleeve_spec(targets_dir, sleeve)
+        argv = [python, '-m', 'trader.lowfreq_live', 'targets', spec.candidate, '--sleeve', sleeve,
+                '--capital', f'{spec.capital:g}', '--as-of', day]
+        if spec.params:
+            argv += ['--params', json.dumps(spec.params, sort_keys=True)]
+        steps.append(Step('targets', tuple(argv), sleeve))
+        steps.append(Step('plan', (python, '-m', 'trader.rebalance', 'plan', '--sleeve', sleeve), sleeve,
+                          save_output_to=reports_dir / f'sleeve_{sleeve}_{day}_plan.txt'))
+    return steps
+
+
+def run_steps(steps: Sequence[Step], runner: Runner) -> List[Outcome]:
+    outcomes: List[Outcome] = []
+    failed_sleeves: set = set()
+    shared_failure = ''
+    for step in steps:
+        if shared_failure:
+            outcomes.append(Outcome(step, None, skipped_because=f'{shared_failure} failed'))
+            continue
+        if step.sleeve and step.sleeve in failed_sleeves:
+            outcomes.append(Outcome(step, None, skipped_because=f'an earlier step for {step.sleeve} failed'))
+            continue
+        code, output = runner(step)
+        outcomes.append(Outcome(step, code, output))
+        if code != 0 and code in step.continue_on:
+            continue
+        if code != 0:
+            if step.sleeve:
+                failed_sleeves.add(step.sleeve)
+            else:
+                shared_failure = step.name
+        elif step.save_output_to is not None:
+            step.save_output_to.parent.mkdir(parents=True, exist_ok=True)
+            step.save_output_to.write_text(output, encoding='utf-8')
+    return outcomes
+
+
+def _subprocess_runner(environment: dict) -> Runner:
+    def run(step: Step) -> 'tuple[int, str]':
+        done = subprocess.run(list(step.argv), cwd=str(REPO), env=environment, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL)
+        return done.returncode, done.stdout or ''
+    return run
+'''
+
+
+def _without_docstrings(definition: ast.AST) -> ast.AST:
+    """A copy with no docstring in it or in anything defined inside it (the parsed module is cached and
+    is left as it is)."""
+    definition = copy.deepcopy(definition)
+    for node in ast.walk(definition):
+        if isinstance(node, (ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node, clean=False) is not None:
+            node.body = node.body[1:] or [ast.Pass()]
+    return definition
+
+
+def _module_scope(node: ast.AST):
+    """Every node Python evaluates in the MODULE's scope. The body of a function or of a class is a
+    scope of its own; its decorators, the default values of its parameters and its base classes are
+    not - `def f(x=(tuple := other))` gives `tuple` another meaning for the whole module."""
+    for child in ast.iter_child_nodes(node):
+        yield child
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            evaluated_outside = [*getattr(child, 'decorator_list', []), *child.args.defaults,
+                                 *[default for default in child.args.kw_defaults if default is not None]]
+        elif isinstance(child, ast.ClassDef):
+            evaluated_outside = [*child.decorator_list, *child.bases, *child.keywords]
+        else:
+            yield from _module_scope(child)
+            continue
+        for part in evaluated_outside:
+            yield part
+            yield from _module_scope(part)
+
+
+def _binds(node: ast.AST) -> list[str]:
+    """The names a node gives a meaning to: a definition, an assignment of any kind, an import, `except
+    ... as name`."""
+    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        return [node.name]
+    if isinstance(node, ast.Name) and not isinstance(node.ctx, ast.Load):
+        return [node.id]
+    if isinstance(node, ast.alias):
+        return [node.asname or node.name.split('.')[0]]
+    if isinstance(node, ast.ExceptHandler) and node.name:
+        return [node.name]
+    return []
+
+
+def test_what_stands_between_a_targets_file_and_a_process_is_the_text_these_rules_were_established_for():
+    tree = _tree(UPKEEP_KEY)
+    reviewed = {node.name: node for node in ast.parse(UPKEEP_CHAIN).body}
+    assert set(reviewed) == {'Step', 'SleeveSpec', '_as_of', 'sleeve_spec', 'plan_steps', 'run_steps',
+                             '_subprocess_runner'}
+    here = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.ClassDef))}
+    found, differences = [], []          # everything that is wrong, one line; then what differs, in full
+    for name, text in reviewed.items():
+        if name not in here:
+            found.append(f'{name} is not defined at the top level of the module')
+            continue
+        now = _without_docstrings(here[name])
+        if ast.dump(now) != ast.dump(text):
+            lines = list(difflib.unified_diff(ast.unparse(text).splitlines(), ast.unparse(now).splitlines(),
+                                              f'{name}, as it is held here', f'{name}, in {UPKEEP_KEY}', lineterm=''))
+            found.append(f'{name} is not the text the rules about the upkeep job were established for '
+                         f'({sum(line[:1] in ("+", "-") for line in lines[2:])} lines differ)')
+            differences += lines
+    # ... and the names that text reads mean what they meant. A name of the module has ONE binding in
+    # the whole file: not a second one in the module, and not a parameter, a local or a nested function
+    # of that name either - `def run_steps(planned, runner)` inside main() is what main() would then call.
+    # And the module binds no builtin: `def tuple(parts)` is what plan_steps would build a command with.
+    of_the_module = {name for node in _module_scope(tree) for name in _binds(node)}
+    bound: dict[str, int] = {}
+    for node in ast.walk(tree):
+        for name in (*_binds(node), *([node.arg] if isinstance(node, ast.arg) else [])):
+            bound[name] = bound.get(name, 0) + 1
+    for name in sorted(of_the_module):
+        if bound[name] != 1:
+            found.append(f'{name} is bound {bound[name]} times')
+        if name in dir(builtins):
+            found.append(f'the builtin {name} is given another meaning')
+    # ... nor is anything they are read off changed in place: `json.dumps = ...`, `sys.executable = ...`
+    found += [f'assigned in place: {ast.unparse(node)}' for node in ast.walk(tree)
+              if isinstance(node, (ast.Attribute, ast.Subscript)) and not isinstance(node.ctx, ast.Load)]
+    assert not found, '; '.join(found) + '\n' + '\n'.join(differences)

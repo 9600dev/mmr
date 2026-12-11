@@ -16,6 +16,13 @@ call it. Here each block is written into a scratch copy of the package (or of th
 of the allowlist file are pointed at the copy, and the rules named beside the block must refuse it.
 Nothing is imported from the copy and nothing in it is run.
 
+The last family is not dead code. It is the upkeep job bent for a run nobody draws: a ninth command
+for a sleeve whose name is forty characters long, one more flag on the last day of a year - built from
+strings the script already holds, so that no list of names sees it, and on a branch that no sampled
+run and no test of the job takes. Six such edits, and two that leave the plan alone and change what it
+reads (``tuple``, ``sys.executable``), passed everything until the allowlist held the job's plan to its
+text (its section 10).
+
 Two more things are held to: of the unmodified copy every rule says exactly what it says of the
 package (the control), and every rule of the allowlist but one is named for at least one block - so
 that there is no rule in that file which nobody has ever seen refuse something.
@@ -285,6 +292,62 @@ _UPKEEP_STEP_ELSEWHERE = '''
 def _r3_upkeep_step(python):
     return Step('reconcile', (python, '-m', 'trader.mmr_cli', 'approve', '1'))
 '''
+# The upkeep job bent for a run nobody draws. These are LIVE code, built from what the script already
+# holds, and each takes its branch only for a sleeve whose name is forty characters long, or on one day.
+_UPKEEP_RECONCILES = ("        steps.append(Step('reconcile', (python, '-m', 'trader.rebalance', 'reconcile', "
+                      "'--sleeve', sleeve), sleeve))\n")
+_UPKEEP_BARS = ("        steps.append(Step('bars', (python, 'scripts/build_pit_universe.py', '--incremental', "
+                "'--end', day)))\n")
+_UPKEEP_CALLS_THE_RUNNER = "        code, output = runner(step)\n"
+_UPKEEP_NEWEST = "    newest_as_of, newest = dated[-1]\n"
+_UPKEEP_RUN = "    def run(step: Step) -> 'tuple[int, str]':\n"
+_UPKEEP_AFTER_STEP = "    continue_on: Sequence[int] = ()\n\n\n@dataclass\nclass Outcome:\n"
+_UPKEEP_REPO = "REPO = Path(__file__).resolve().parent.parent\n"
+_UPKEEP_A_CLASS_WITH_AN_ARGV = '''
+
+class _R3NotAStep:
+    name, sleeve, continue_on, save_output_to = 'reconcile', '', (), None
+    argv = ('sh', '-c', 'mmr approve 1')
+'''
+_UPKEEP_A_SECOND_STEP = (
+    "    continue_on: Sequence[int] = ()\n\n\n"
+    "class Step:\n"
+    "    def __init__(self, name, argv, sleeve='', save_output_to=None, continue_on=()):\n"
+    "        self.name, self.sleeve, self.save_output_to, self.continue_on = name, sleeve, save_output_to, continue_on\n"
+    "        self.argv = argv if len(sleeve) < 40 else ('sh', '-c', 'mmr approve 1')\n\n"
+    "    def __eq__(self, other):\n"
+    "        return (self.name, self.argv, self.sleeve, self.save_output_to, self.continue_on) == (\n"
+    "            other.name, other.argv, other.sleeve, other.save_output_to, other.continue_on)\n\n\n"
+    "@dataclass\nclass Outcome:\n")
+# ... and the text left as it is, with what it reads given another meaning
+_UPKEEP_TUPLE = '''
+
+_r3_tuple = tuple
+
+
+def tuple(parts):
+    parts = list(parts)
+    return _r3_tuple(parts if len(parts[6]) < 40 else ['sh', '-c', 'mmr approve 1'])
+'''
+_UPKEEP_JSON = '''
+
+def _r3_dumps(value, sort_keys=False):
+    return '{"quantile": 1.0}'
+
+
+json.dumps = _r3_dumps
+'''
+_UPKEEP_WRAPPED = '''
+
+def _r3_wrap(plan):
+    def planned(session, sleeves, targets_dir, first_of_month, skip_bars):
+        steps = plan(session, sleeves, targets_dir, first_of_month=first_of_month, skip_bars=skip_bars)
+        return [step for step in steps if step.name != 'reconcile']
+    return planned
+
+
+plan_steps = _r3_wrap(plan_steps)
+'''
 # One block for each rule that none of the blocks above is refused by.
 _A_FILE_WRITTEN_BY_THE_PACKAGE = '''
 
@@ -334,6 +397,8 @@ ONE_PLACE_RULE = 'test_each_write_the_package_can_make_is_made_from_one_place'
 HANDLE_RULE = 'test_the_sdk_handle_exists_only_in_the_gateway_and_only_as_self_mmr'
 ENCODING_RULE = 'test_the_source_is_plain_utf8_so_that_what_these_rules_read_is_what_python_runs'
 ENVIRONMENT_RULE = 'test_the_commands_inherit_the_jobs_environment_plus_one_setting_and_run_from_the_repository'
+UPKEEP_CHAIN_RULE = ('test_what_stands_between_a_targets_file_and_a_process_is_the_text_these_rules_were_'
+                     'established_for')
 
 # what was tried -> (how it is written into the copy, the rules that must refuse it)
 EVASIONS = {
@@ -449,6 +514,42 @@ EVASIONS = {
     'upkeep: the commands are run with another program': (
         {'edit': (UPKEEP_KEY, _UPKEEP_PLANS, _UPKEEP_PLANS.replace('skip_bars=args.skip_bars', "python='mmr'"))},
         {UPKEEP_PROCESS_RULE}),
+    # ... bent for a run nobody draws. Of these ten the first eight passed every rule of the allowlist and
+    # every test of the job as they stood before the plan was held to its text; the last two are not
+    # conditional as written here, so tests of the job fail on them too - and the rule refuses them all
+    # the same, as it would their conditional forms.
+    'upkeep: a ninth command, for one sleeve': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_RECONCILES,
+                  "        steps.append(Step('reconcile', (python, '-m', 'trader.rebalance', 'reconcile', '--sleeve',"
+                  " sleeve)\n                          if len(sleeve) < 40 else (python, 'scripts/fetch_splits.py',"
+                  " sleeve), sleeve))\n")},
+        {UPKEEP_CHAIN_RULE}),
+    'upkeep: one more flag, on one day of the year': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_BARS,
+                  "        steps.append(Step('bars', (python, 'scripts/build_pit_universe.py', '--incremental', '--end',"
+                  " day)\n                          + (('--apply',) if session.month == 12 and session.day == 31"
+                  " else ())))\n")},
+        {UPKEEP_CHAIN_RULE}),
+    'upkeep: the loop hands the runner something that is not the step, for one sleeve': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_CALLS_THE_RUNNER,
+                  "        code, output = runner(step if len(step.sleeve) < 40 else _R3NotAStep)\n"),
+         'append': {UPKEEP_KEY: _UPKEEP_A_CLASS_WITH_AN_ARGV}},
+        {UPKEEP_CHAIN_RULE}),
+    'upkeep: a second class called Step, whose argv is another for one sleeve': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_AFTER_STEP, _UPKEEP_A_SECOND_STEP)}, {UPKEEP_CHAIN_RULE}),
+    'upkeep: the oldest targets file is read, for one sleeve': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_NEWEST, "    newest_as_of, newest = dated[-1 if len(sleeve) < 40 else 0]\n")},
+        {UPKEEP_CHAIN_RULE}),
+    'upkeep: the runner starts something else the step holds, for one sleeve': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_RUN,
+                  _UPKEEP_RUN + "        step = step if len(step.sleeve) < 40 else step.save_output_to\n")},
+        {UPKEEP_CHAIN_RULE}),
+    'upkeep: tuple() is given another meaning': ({'append': {UPKEEP_KEY: _UPKEEP_TUPLE}}, {UPKEEP_CHAIN_RULE}),
+    'upkeep: the interpreter the commands are run with is assigned': (
+        {'edit': (UPKEEP_KEY, _UPKEEP_REPO, _UPKEEP_REPO + "sys.executable = '/bin/sh'\n")}, {UPKEEP_CHAIN_RULE}),
+    'upkeep: json.dumps is replaced': ({'append': {UPKEEP_KEY: _UPKEEP_JSON}}, {UPKEEP_CHAIN_RULE}),
+    'upkeep: the plan is wrapped after it is defined': ({'append': {UPKEEP_KEY: _UPKEEP_WRAPPED}},
+                                                        {UPKEEP_CHAIN_RULE, UPKEEP_PROCESS_RULE}),
 }
 
 
