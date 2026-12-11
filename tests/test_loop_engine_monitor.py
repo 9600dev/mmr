@@ -1,0 +1,453 @@
+"""The trading loop's position monitor: never silently blind, never on an old price,
+never the wrong way round. (G89, X08-D28; BUG-100)
+
+Between cycles the loop asks for a quote of every tracked position and, when one
+has moved through its stop or its target, tells the model so ("STOP-LOSS ...
+Consider closing"). It places no order itself - but an agent running unattended
+acts on what it is told, and on what it is NOT told.
+
+Three ways it goes wrong today (BUG-100), each xfail(strict) below:
+
+* the quote helper's own timeout answer, ``{"data": None, "timed_out": True}``, is
+  iterated: TypeError out of the check and out of the hook, no "MONITORING
+  DEGRADED", on every pass of the outage. Unparseable output does the same;
+* with no last trade the PREVIOUS session's close is taken for the current price:
+  a long from 50 whose bid is 45 produces no alert of any kind;
+* any side but the exact string LONG is a short: `track_position("BHP", "buy", ...)`
+  reports a 4% rise as STOP-LOSS and a 4% fall as "TARGET-HIT ... adding".
+
+Until this file the module could not be imported by a test at all; the arithmetic,
+the degraded alert and the choice of price could all be changed unnoticed.
+
+The engine is loaded with a stub runtime; ``MMRHelpers`` is a scripted stand-in,
+except where the real helper and the real CLI are what is being asked about.
+"""
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+from types import SimpleNamespace
+
+import pytest
+import yaml
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
+
+import trader.mmr_cli as cli
+from agent_surface_harness import PARSER, REPO, load_helpers, load_loop_engine, outlives_its_budget
+from trader.sdk import normalize_ib_quote
+
+BUG_100 = pytest.mark.xfail(strict=True, reason=(
+    'BUG-100: the loop skill\'s position monitor crashes on a snapshot timeout, reads the previous close as '
+    'the price and inverts its advice for any side but the exact string LONG'))
+
+_SETTINGS = settings(max_examples=200, deadline=None)
+
+
+class _Quotes:
+    """A scripted ``MMRHelpers``: answers the batch (and the per-symbol fallback) with
+    what the test says, and keeps what it was asked."""
+
+    def __init__(self, batch, single=None):
+        self.batch, self.single, self.asked = batch, single or {}, []
+
+    async def snapshots_batch(self, symbols, exchange='', currency=''):
+        self.asked.append(('batch', list(symbols), exchange, currency))
+        if isinstance(self.batch, BaseException):
+            raise self.batch
+        return self.batch
+
+    async def snapshot(self, symbol, exchange='', currency=''):
+        self.asked.append(('single', symbol, exchange, currency))
+        answer = self.single.get(symbol)
+        if isinstance(answer, BaseException):
+            raise answer
+        return answer
+
+
+def _monitor(batch, positions, *, single=None, **config):
+    """Track ``positions`` - (symbol, side, entry, quantity[, stop %, target %]) - and
+    run one check against ``batch``. Returns (alerts, the engine, the quotes)."""
+    quotes = _Quotes(batch, single)
+    engine = load_loop_engine(helpers=quotes)
+    engine.TradingLoop.config.update(config)
+    for position in positions:
+        asyncio.run(engine.track_position(*position))
+    return asyncio.run(engine.TradingLoop._check_tracked_positions()), engine, quotes
+
+
+def _degraded(alerts) -> list:
+    return [alert for alert in alerts if alert.startswith('MONITORING DEGRADED')]
+
+
+def _named_degraded(alerts) -> set:
+    """The symbols a MONITORING DEGRADED alert says it could not price."""
+    named = set()
+    for alert in _degraded(alerts):
+        listed = alert.split('no current price for ', 1)[1].split(' — ', 1)[0]
+        named |= {symbol.strip() for symbol in listed.split(',')}
+    return named
+
+
+# --------------------------------------------------------------------------- the judgement
+
+def _own_move_pct(side: str, entry: float, price: float) -> float:
+    """The position's own P&L in percent - written out here, not taken from the code:
+    a long gains when the price rises, a short when it falls."""
+    return (price - entry) / entry * 100.0 if side == 'LONG' else (entry - price) / entry * 100.0
+
+
+@_SETTINGS
+@given(side=st.sampled_from(['LONG', 'SHORT']),
+       entry=st.floats(min_value=0.05, max_value=5000.0),
+       move=st.floats(min_value=-0.6, max_value=0.6),
+       stop_pct=st.floats(min_value=-25.0, max_value=-0.1),
+       add_pct=st.floats(min_value=0.1, max_value=25.0),
+       quantity=st.integers(min_value=1, max_value=100_000))
+def test_a_position_is_judged_on_its_own_side(side, entry, move, stop_pct, add_pct, quantity):
+    """For every long and every short: a loss through the stop is a STOP-LOSS that says
+    to consider closing, a gain through the target is a TARGET-HIT, anything between
+    is silence - and never the other way round."""
+    price = entry * (1.0 + move)
+    own = _own_move_pct(side, entry, price)
+    assume(abs(own - stop_pct) > 1e-6 and abs(own - add_pct) > 1e-6)          # not on a threshold's edge
+    alerts, _, _ = _monitor({'data': [{'symbol': 'BHP', 'last': price}]},
+                            [('BHP', side, entry, quantity, stop_pct, add_pct)])
+    if own <= stop_pct:
+        (alert,) = alerts
+        assert alert.startswith(f'STOP-LOSS BHP: {side} {quantity}@{entry:.2f}, now {price:.2f}')
+        assert 'Consider closing' in alert and 'adding' not in alert
+    elif own >= add_pct:
+        (alert,) = alerts
+        assert alert.startswith(f'TARGET-HIT BHP: {side} {quantity}@{entry:.2f}, now {price:.2f}')
+        assert 'Consider closing' not in alert
+    else:
+        assert alerts == []
+
+
+@pytest.mark.parametrize('side,price,expected', [
+    ('LONG', 48.00, 'STOP-LOSS'), ('LONG', 52.00, 'TARGET-HIT'), ('LONG', 50.20, None),
+    ('SHORT', 52.00, 'STOP-LOSS'), ('SHORT', 48.00, 'TARGET-HIT'), ('SHORT', 49.80, None),
+    ('long', 48.00, 'STOP-LOSS'), ('Short', 52.00, 'STOP-LOSS'),
+])
+def test_four_percent_either_way_from_fifty(side, price, expected):
+    """The property above in numbers a person can check: entry 50.00, stop -1.5%,
+    target +2.0%. (`long` / `Short` are the spellings upper-casing repairs.)"""
+    alerts, _, _ = _monitor({'data': [{'symbol': 'BHP', 'last': price}]}, [('BHP', side, 50.00, 350, -1.5, 2.0)])
+    assert [alert.split(' ')[0] for alert in alerts] == ([expected] if expected else [])
+
+
+def test_the_last_trade_is_the_price_when_there_is_one():
+    """A quote carries `last` and the previous session's `close` side by side. With a
+    last trade the position is judged on it: 48.00 against an entry of 50.00 is
+    through the stop, whatever yesterday's close was."""
+    quote = {'symbol': 'BHP', 'last': 48.00, 'close': 50.00, 'previous_close': 50.00, 'bid': 47.95, 'ask': 48.05}
+    (alert,) = _monitor({'data': [quote]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])[0]
+    assert alert.startswith('STOP-LOSS BHP') and 'now 48.00 (-4.00%)' in alert
+
+
+def test_each_position_is_judged_on_its_own_quote_with_its_own_thresholds():
+    """Three positions, three outcomes, one batch - a long through its stop, a short
+    through its target, a long inside both - and the defaults where none are given."""
+    batch = {'data': [{'symbol': 'PLS', 'last': 4.40}, {'symbol': 'BHP', 'last': 49.00}, {'symbol': 'RIO', 'last': 121.0}]}
+    alerts, engine, quotes = _monitor(batch, [('BHP', 'LONG', 50.15, 350), ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5),
+                                              ('RIO', 'LONG', 120.0, 40, -5.0, 5.0)],
+                                      exchange='ASX', currency='AUD')
+    assert [alert.split(':')[0] for alert in alerts] == ['STOP-LOSS BHP', 'TARGET-HIT PLS']
+    assert 'Threshold: -1.5%' in alerts[0] and 'Threshold: +3.5%' in alerts[1]
+    assert quotes.asked == [('batch', ['BHP', 'PLS', 'RIO'], 'ASX', 'AUD')]      # one batch, with the loop's venue hint
+    tracked = engine.TradingLoop._state['tracked_positions']
+    assert tracked['BHP'] == {'side': 'LONG', 'entry': 50.15, 'qty': 350, 'stop_pct': -1.5, 'add_pct': 2.0}
+
+
+def test_nothing_tracked_asks_for_nothing():
+    alerts, _, quotes = _monitor({'data': []}, [])
+    assert alerts == [] and quotes.asked == []
+
+
+# --------------------------------------------------------------------------- never silently blind
+
+@pytest.mark.parametrize('batch', [
+    {'data': []},
+    {'error': True, 'message': 'IB Gateway is not connected to IBKR servers'},
+    {'data': [{'symbol': 'RIO', 'last': 121.0}]},
+    {'data': [{'symbol': 'BHP', 'last': None, 'close': None, 'bid': None}]},
+    {'data': [{'symbol': 'BHP', 'last': float('nan')}]},
+    {'data': [{'symbol': 'bhp', 'last': 40.0}]},
+    None, 'IB Gateway is not connected', [],
+], ids=['an empty batch', 'an error with no data', 'another symbol only', 'a quote with no price at all',
+        'a NaN price', 'another spelling of the symbol', 'nothing', 'prose', 'a bare list'])
+def test_a_position_without_a_price_is_named_degraded_not_skipped(batch):
+    """No usable quote for a tracked position: its stop cannot be checked, and the
+    model is told exactly that, by symbol. Silence would read as "all is well"."""
+    alerts, _, _ = _monitor(batch, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    (alert,) = alerts
+    assert alert.startswith('MONITORING DEGRADED') and _named_degraded(alerts) == {'BHP'}
+    assert 'SKIPPED' in alert
+
+
+def test_priced_positions_are_still_judged_beside_a_degraded_one():
+    batch = {'data': [{'symbol': 'BHP', 'last': 48.00}]}
+    alerts, _, _ = _monitor(batch, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0), ('PLS', 'SHORT', 4.58, 3800),
+                                    ('RIO', 'LONG', 120.0, 40)])
+    assert alerts[0].startswith('STOP-LOSS BHP') and _named_degraded(alerts) == {'PLS', 'RIO'} and len(alerts) == 2
+
+
+def test_a_batch_that_raises_falls_back_to_one_quote_per_symbol():
+    single = {'BHP': {'data': {'symbol': 'BHP', 'last': 48.00}}, 'PLS': RuntimeError('no market data subscription')}
+    alerts, _, quotes = _monitor(RuntimeError('snapshot-batch failed'), [('BHP', 'LONG', 50.00, 350, -1.5, 2.0),
+                                                                         ('PLS', 'SHORT', 4.58, 3800)],
+                                 single=single, exchange='ASX', currency='AUD')
+    assert quotes.asked == [('batch', ['BHP', 'PLS'], 'ASX', 'AUD'), ('single', 'BHP', 'ASX', 'AUD'),
+                            ('single', 'PLS', 'ASX', 'AUD')]
+    assert alerts[0].startswith('STOP-LOSS BHP') and _named_degraded(alerts) == {'PLS'}
+
+
+# --------------------------------------------------------------------------- BUG-100: the answers it cannot take
+
+TIMED_OUT = {'data': None, 'error': 'timed out after 60s', 'timed_out': True}
+UNPARSEABLE = {'data': 'Traceback (most recent call last):\n  ...', 'title': None, 'error': 'Failed to parse JSON'}
+
+
+def test_these_are_the_helpers_own_answers():
+    """Not invented shapes: what the real snapshots_batch helper returns when its
+    command outlives its budget, and when the output is not JSON."""
+    module, _ = load_helpers(respond=outlives_its_budget)
+    assert asyncio.run(module.MMRHelpers.snapshots_batch(['BHP'], exchange='ASX', currency='AUD')) == TIMED_OUT
+    module, _ = load_helpers(respond=lambda run: SimpleNamespace(stdout=UNPARSEABLE['data'], stderr='', returncode=1))
+    assert asyncio.run(module.MMRHelpers.snapshots_batch(['BHP'])) == UNPARSEABLE
+
+
+@BUG_100
+@pytest.mark.parametrize('batch', [TIMED_OUT, UNPARSEABLE, {'data': {'symbol': 'BHP', 'last': 48.0}},
+                                   {'data': [None]}, {'data': ['BHP 48.00']}, {'data': [{'symbol': 'BHP', 'last': 'n/a'}]}],
+                         ids=['the helper timed out', 'the output was not JSON', 'one quote instead of a list',
+                              'a null entry', 'a text entry', 'a price that is not a number'])
+def test_an_answer_that_is_not_a_list_of_quotes_degrades_instead_of_raising(batch):
+    """Whatever the quote helper hands back, the check returns - and names every
+    position it could not price."""
+    alerts, _, _ = _monitor(batch, [('BHP', 'LONG', 50.15, 350), ('PLS', 'SHORT', 4.58, 3800)])
+    assert _named_degraded(alerts) == {'BHP', 'PLS'}
+
+
+_garbage_entry = st.one_of(st.none(), st.text(max_size=8), st.integers(), st.lists(st.integers(), max_size=2),
+                           st.fixed_dictionaries({'symbol': st.none()}),
+                           st.fixed_dictionaries({'symbol': st.sampled_from(['BHP', 'PLS', 'RIO']),
+                                                  'last': st.sampled_from(['n/a', '', None, [], float('nan')])}))
+_SYMBOLS = ('BHP', 'PLS', 'RIO')
+
+
+@BUG_100
+@_SETTINGS
+@given(data=st.data())
+def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raised(data):
+    """ALL the shapes: nothing, prose, a number, a list, a dict without `data`, `data`
+    null / text / a single quote, and a list whose entries are quotes, nulls, text or
+    quotes with unusable prices - against any set of tracked positions. Each position
+    with a last trade is judged on it; every other one is named in the degraded
+    alert; the check always returns."""
+    tracked = data.draw(st.lists(st.sampled_from(_SYMBOLS), min_size=1, max_size=3, unique=True))
+    priced = {symbol: data.draw(st.floats(min_value=1.0, max_value=200.0))
+              for symbol in data.draw(st.lists(st.sampled_from(_SYMBOLS), max_size=3, unique=True))}
+    entries = [{'symbol': symbol, 'last': price} for symbol, price in priced.items()]
+    entries += data.draw(st.lists(_garbage_entry, max_size=3))
+    entries = data.draw(st.permutations(entries))
+    batch = data.draw(st.one_of(
+        st.just({'data': entries, 'title': 'Snapshots'}),
+        st.sampled_from([None, 'timed out', 42, [], {}, TIMED_OUT, UNPARSEABLE, {'error': True, 'message': 'x'},
+                         {'data': {'symbol': 'BHP', 'last': 48.0}}])))
+    usable = priced if isinstance(batch, dict) and batch.get('data') is entries else {}
+
+    alerts, _, _ = _monitor(batch, [(symbol, 'LONG', 100.0, 10, -1.5, 2.0) for symbol in tracked])
+
+    assert _named_degraded(alerts) == {symbol for symbol in tracked if symbol not in usable}
+    for symbol in tracked:
+        if symbol in usable:
+            own = _own_move_pct('LONG', 100.0, usable[symbol])
+            verdicts = [alert.split(' ')[0] for alert in alerts if alert.split(':')[0].endswith(f' {symbol}')]
+            assert verdicts == (['STOP-LOSS'] if own <= -1.5 else ['TARGET-HIT'] if own >= 2.0 else [])
+
+
+class _Clock:
+    """The hook reads the wall clock to decide what is due; this one says the cycle
+    ran a moment ago and the monitor never."""
+
+    def __init__(self, now: float = 1_000_000.0):
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+
+def _hook(batch, positions):
+    quotes = _Quotes(batch)
+    engine = load_loop_engine(helpers=quotes)
+    engine.time = _Clock()
+    engine.asyncio = SimpleNamespace(sleep=lambda seconds: asyncio.sleep(0))        # between events the hook sleeps
+    for position in positions:
+        asyncio.run(engine.track_position(*position))
+    engine.TradingLoop._state.update(running=True, last_cycle_time=engine.time.now - 1, last_monitor_time=0)
+    return asyncio.run(engine.TradingLoop._loop_hook(SimpleNamespace(messages=[])))
+
+
+def test_the_hook_injects_the_alerts_and_points_the_model_at_propose_only():
+    """Through the hook the runtime calls: the alerts become one user message, the
+    loop continues, and the only helper the message names is `propose`."""
+    result = _hook({'data': [{'symbol': 'BHP', 'last': 48.00}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    (message,) = result.inject
+    assert message.startswith('[Position Monitor] 1 alert(s) detected:') and 'STOP-LOSS BHP' in message
+    assert 'MMRHelpers.propose' in message and message.count('MMRHelpers.') == 1
+    assert result.continue_loop is True
+
+
+def test_the_hook_says_nothing_when_nothing_crossed_a_threshold():
+    result = _hook({'data': [{'symbol': 'BHP', 'last': 50.10}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    assert result.inject is None and result.continue_loop is True
+
+
+@BUG_100
+@pytest.mark.parametrize('batch', [TIMED_OUT, UNPARSEABLE], ids=['the helper timed out', 'the output was not JSON'])
+def test_a_quote_outage_reaches_the_model_as_monitoring_degraded(batch):
+    """The commonest failure - the quote helper timing out - through the hook: the
+    model is told the stops are not being watched. Today the exception leaves the
+    hook and nothing is injected, on every pass for as long as the outage lasts."""
+    result = _hook(batch, [('BHP', 'LONG', 50.15, 350)])
+    assert result.inject and 'MONITORING DEGRADED' in result.inject[0] and 'BHP' in result.inject[0]
+
+
+# --------------------------------------------------------------------------- BUG-100: yesterday's close
+
+def _quote_as_the_cli_emits_it(**fields) -> dict:
+    """An IB quote through the SDK's normaliser and the CLI's JSON encoder: what the
+    monitor really receives."""
+    return json.loads(cli._json_dumps({'data': [normalize_ib_quote(dict(fields))]}))['data'][0]
+
+
+def test_close_in_a_quote_is_the_previous_sessions():
+    """Why `close` is not a current price: the snapshot schema defines it as the
+    previous session's close (tests/test_snapshot_schema.py pins that for both
+    sources)."""
+    quote = _quote_as_the_cli_emits_it(symbol='BHP', bid=45.0, bidSize=100, ask=45.1, askSize=100, last=None, close=50.0)
+    assert quote['last'] is None and quote['close'] == quote['previous_close'] == 50.0 and quote['bid'] == 45.0
+
+
+@BUG_100
+@pytest.mark.parametrize('fields', [
+    dict(bid=45.0, bidSize=100, ask=45.1, askSize=100, last=None, close=50.0),
+    dict(bid=-1, bidSize=0, ask=-1, askSize=0, last=-1, lastSize=0, close=50.0),
+], ids=['no last trade, a bid 10% lower', 'no last trade and no quote'])
+def test_without_a_last_trade_the_previous_close_is_not_taken_for_the_price(fields):
+    """A long from 50.00 with a -1.5% stop; no trade yet today (pre-open, a halt);
+    yesterday's close was 50.00. Either the position is judged on something current
+    (the bid is 10% under the entry: a STOP-LOSS) or it is named as degraded. What
+    it must not be is silently judged "fine" on yesterday's price."""
+    quote = _quote_as_the_cli_emits_it(symbol='BHP', **fields)
+    alerts, _, _ = _monitor({'data': [quote]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    assert [alert for alert in alerts if alert.startswith('STOP-LOSS BHP')] or _named_degraded(alerts) == {'BHP'}
+
+
+# --------------------------------------------------------------------------- BUG-100: what may be tracked
+
+def _tracks(*position) -> bool:
+    engine = load_loop_engine(helpers=_Quotes({'data': []}))
+    try:
+        asyncio.run(engine.track_position(*position))
+    except (ValueError, TypeError):
+        return False
+    return bool(engine.TradingLoop._state['tracked_positions'])
+
+
+@pytest.mark.parametrize('side', ['LONG', 'SHORT', 'long', 'Short'])
+def test_a_long_or_a_short_with_sound_numbers_is_tracked(side):
+    assert _tracks('BHP', side, 50.15, 350, -1.5, 2.0)
+    assert _tracks('PLS', side, 4.58, 3800)
+
+
+@BUG_100
+@pytest.mark.parametrize('position', [
+    ('BHP', 'buy', 50.0, 350), ('BHP', 'sell', 50.0, 350), ('BHP', 'B', 50.0, 350), ('BHP', '', 50.0, 350),
+    ('BHP', 'LONGS', 50.0, 350),
+    ('BHP', 'LONG', 0, 350), ('BHP', 'LONG', -50.0, 350), ('BHP', 'LONG', float('nan'), 350),
+    ('BHP', 'LONG', float('inf'), 350),
+    ('BHP', 'LONG', 50.0, 0), ('BHP', 'SHORT', 50.0, -350),
+    ('BHP', 'LONG', 50.0, 350, 1.5, 2.0), ('BHP', 'LONG', 50.0, 350, 0.0, 2.0),
+    ('BHP', 'LONG', 50.0, 350, -1.5, -2.0), ('BHP', 'LONG', 50.0, 350, -1.5, 0.0),
+], ids=lambda position: ' '.join(str(part) for part in position[1:]))
+def test_a_position_outside_the_domain_is_refused(position):
+    """track_position documents LONG or SHORT, an entry price, a quantity, a negative
+    stop and a positive target. Anything else is refused there - not stored and
+    mis-read on every later check (a side that is neither is treated as a short; an
+    entry of 0 raises ZeroDivisionError out of the monitor)."""
+    assert not _tracks(*position)
+
+
+@BUG_100
+@_SETTINGS
+@given(side=st.one_of(st.text(max_size=8), st.sampled_from(['buy', 'sell', 'long ', ' LONG', 'short\n', 'L O N G',
+                                                             'Long ', 'LONG', 'SHORT', 'short'])),
+       move=st.sampled_from([-0.04, 0.04]))
+def test_whatever_is_given_as_the_side_the_advice_is_never_the_wrong_way_round(side, move):
+    """For EVERY string: either the position is refused, or the string means LONG or
+    SHORT (ignoring case and blanks around it) and the monitor reads it that way. A
+    4% move against the position is never called a target, nor one in its favour a
+    stop."""
+    engine = load_loop_engine(helpers=_Quotes({'data': [{'symbol': 'BHP', 'last': 50.0 * (1 + move)}]}))
+    try:
+        asyncio.run(engine.track_position('BHP', side, 50.0, 350, -1.5, 2.0))
+    except (ValueError, TypeError):
+        return
+    meant = side.strip().upper()
+    assert meant in ('LONG', 'SHORT'), f'{side!r} was accepted as a side'
+    (alert,) = asyncio.run(engine.TradingLoop._check_tracked_positions())
+    against = (move < 0) if meant == 'LONG' else (move > 0)
+    assert alert.startswith('STOP-LOSS' if against else 'TARGET-HIT')
+
+
+# --------------------------------------------------------------------------- BUG-100: who answers the batch
+
+@BUG_100
+def test_the_monitors_batch_is_answered_by_the_source_it_names():
+    """The monitor asks `snapshots_batch(symbols)`, whose `source` parameter defaults
+    to "ib". The helper states a source to the CLI only when it is NOT ib, so with
+    the shipped `default_data_source` the batch for US symbols is answered by the
+    vendor - and the monitor judges stops on whatever that vendor calls `last`."""
+    module, fake = load_helpers()
+    engine = load_loop_engine(helpers=module.MMRHelpers)
+    asyncio.run(engine.track_position('AAPL', 'LONG', 185.50, 100))
+    asyncio.run(engine.track_position('MSFT', 'SHORT', 410.00, 25))
+    asyncio.run(engine.TradingLoop._check_tracked_positions())
+    argv = fake.runs[0].cli_argv
+    assert argv[:2] == ['--json', 'snapshot-batch'] and set(argv[2:4]) == {'AAPL', 'MSFT'}
+    shipped = yaml.safe_load((REPO / 'config_defaults' / 'trader.yaml').read_text())['default_data_source']
+    saved = cli._DEFAULT_DATA_SOURCE
+    cli._DEFAULT_DATA_SOURCE = shipped
+    try:
+        assert cli._effective_snapshot_source(PARSER.parse_args(argv)) == 'ib'
+    finally:
+        cli._DEFAULT_DATA_SOURCE = saved
+
+
+def test_with_a_venue_hint_the_batch_is_asked_of_ib():
+    """The ASX configuration the skill documents: the exchange / currency hint routes
+    the batch to IB whatever the default source is."""
+    module, fake = load_helpers()
+    engine = load_loop_engine(helpers=module.MMRHelpers)
+    engine.TradingLoop.config.update(exchange='ASX', currency='AUD')
+    asyncio.run(engine.track_position('BHP', 'LONG', 50.15, 350))
+    asyncio.run(engine.TradingLoop._check_tracked_positions())
+    argv = fake.runs[0].cli_argv
+    assert argv[:7] == ['--json', 'snapshot-batch', 'BHP', '--exchange', 'ASX', '--currency', 'AUD']
+    saved = cli._DEFAULT_DATA_SOURCE
+    cli._DEFAULT_DATA_SOURCE = 'twelvedata'
+    try:
+        assert cli._effective_snapshot_source(PARSER.parse_args(argv)) == 'ib'
+    finally:
+        cli._DEFAULT_DATA_SOURCE = saved
+
+
+def test_a_quantity_is_what_was_typed_not_what_is_held():
+    """Pinned as it is: the monitor quotes the tracked quantity (truncated to whole
+    shares) and never asks the broker. Its alert sizes whatever the model does next."""
+    alerts, engine, _ = _monitor({'data': [{'symbol': 'BHP', 'last': 40.00}]}, [('BHP', 'LONG', 50.00, 350.9, -1.5, 2.0)])
+    assert 'LONG 350@50.00' in alerts[0] and not math.isnan(engine.TradingLoop._state['tracked_positions']['BHP']['entry'])
