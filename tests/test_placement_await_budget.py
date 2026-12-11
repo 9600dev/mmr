@@ -27,7 +27,10 @@ can be made three times: a retry loop around the quote request leaves every
 row of the list as it was and turns its 15 s into 45. So, beside it (1b): the
 awaits under the lock that sit inside a loop are a list of their own, with what
 bounds the repetition, and it only shrinks too; no function of the census is
-wrapped in a decorator the census cannot read.
+wrapped in a decorator the census cannot read; and the functions under the
+lock that can reach THEMSELVES - a wait made again by a function that calls
+itself is neither a loop nor a new wait - are a list as well, with what ends
+the recursion.
 And (2b): each of the three quote waits, driven through the real Trader to
 the 17 s the census states - one request each, and the lock held for that one
 request and no longer.
@@ -471,6 +474,103 @@ def test_no_function_under_the_order_lock_is_wrapped_in_a_decorator_the_census_c
     assert 'log_method' in decorators, 'the reader of decorators is not seeing the placement path'
 
 
+# And the third way, with neither a loop nor a decorator in sight: a function
+# that calls ITSELF when what it waited for did not come - directly, or by way
+# of another function of the census. To the census that is an await of a
+# function of the census, which "has no time of its own"; to the reader of
+# loops it is no loop. The one quote request of an order sized from an amount,
+# asked again by ``return await self._place_order_simple(...)``, left every
+# list above as it was and held the lock 45 s on a silent stream. So the
+# functions under the lock that can reach themselves are a list as well, with
+# what ends the recursion - and it only shrinks.
+
+def _references_under_the_lock():
+    """{function: the functions of the census it refers to}. A reference is a
+    call, or a method handed on to be called (``_run_order_intent`` is given
+    the function that places the order)."""
+    scope = _lock_scope()
+    refers = {}
+    for (cls, name), statements in scope.items():
+        targets = {_method_referred_to(node, cls) for statement in statements for node in ast.walk(statement)}
+        refers[f'{cls}.{name}'] = {f'{target[0]}.{target[1]}' for target in targets if target in scope}
+    return refers
+
+
+def _circles(refers):
+    """The groups of functions that can reach themselves through ``refers``: a
+    function that refers to itself, or several that refer to each other in a
+    ring. Each group as a sorted tuple."""
+    def reached_from(start):
+        seen, pending = set(), list(refers.get(start, ()))
+        while pending:
+            function = pending.pop()
+            if function not in seen:
+                seen.add(function)
+                pending.extend(refers.get(function, ()))
+        return seen
+
+    reach = {function: reached_from(function) for function in refers}
+    return sorted({tuple(sorted(other for other in reached if function in reach.get(other, ())))
+                   for function, reached in reach.items() if function in reached})
+
+
+#: (the functions of the circle, what ends the recursion). This list only shrinks.
+CIRCLES = [
+    # an order through zero on the approve path is placed as its two halves, each by the function that
+    # was asked for the whole
+    (('Trader._place_expressive_order', 'Trader._place_flip_split', 'Trader.place_expressive_order'),
+     'one level deep: neither half crosses zero again - the reducing half is the position itself, and the '
+     'opening half carries force_open, which skips the split'),
+]
+
+
+def test_no_function_under_the_order_lock_can_reach_itself_that_is_not_on_the_list():
+    new = set(_circles(_references_under_the_lock())) - {circle for circle, _ends in CIRCLES}
+    assert not new, (
+        'a function that can run under the account order lock can now reach itself: every wait inside it can '
+        'be made again for the same placement, and the bound the census states for it is the bound of ONE '
+        f'of them. State what ends the recursion before adding it to CIRCLES: {sorted(new)}')
+
+
+def test_the_list_of_circles_lists_none_that_is_no_longer_there():
+    stale = {circle for circle, _ends in CIRCLES} - set(_circles(_references_under_the_lock()))
+    assert not stale, f'these no longer reach themselves under the order lock - remove from CIRCLES: {sorted(stale)}'
+
+
+def test_every_circle_says_what_ends_it_and_none_of_them_asks_market_data():
+    """A quote is asked for once per row of the census: the three functions
+    that ask are in no circle."""
+    assert all(ends.strip() for _circle, ends in CIRCLES)
+    ask_market_data = {function for function, wait, _count, _seconds, _who in CENSUS if 'get_snapshot' in wait}
+    assert ask_market_data == {'Trader._place_order_simple', 'Trader._marketable_price', 'Trader._tier_notional'}
+    in_a_circle = {function for circle, _ends in CIRCLES for function in circle}
+    assert not ask_market_data & in_a_circle
+
+
+def test_the_reader_of_circles_sees_a_function_that_calls_itself():
+    """Guards the reader, not the code: a reader that found nothing would make
+    the three tests above pass for ever."""
+    assert _circles({'a': {'a'}, 'b': set()}) == [('a',)]
+    assert _circles({'a': {'b'}, 'b': {'c'}, 'c': {'a'}, 'd': {'a'}, 'e': set()}) == [('a', 'b', 'c')]
+    assert _circles({'a': {'b'}, 'b': {'c'}, 'c': set()}) == []
+    assert _circles({'a': {'a', 'b'}, 'b': {'b'}}) == [('a',), ('b',)]
+    # ... and a call of a function to itself is a reference this file reads off the source, whichever
+    # of the two classes it is written in and however the function is reached
+    asks_again = ast.parse('async def _place_order_simple(self, attempt=0):\n'
+                           '    return await self._place_order_simple(attempt + 1)\n').body[0]
+    assert {_method_referred_to(node, 'Trader') for node in ast.walk(asks_again)} - {None} == {
+        ('Trader', '_place_order_simple')}
+    by_way_of_the_other_class = ast.parse('async def place_order(self):\n'
+                                          '    return await self.trader._place_order_simple()\n').body[0]
+    assert {_method_referred_to(node, 'TradeExecutioner') for node in ast.walk(by_way_of_the_other_class)} - {
+        None} == {('Trader', '_place_order_simple')}
+    refers = _references_under_the_lock()
+    assert 'TradeExecutioner.place_order' in refers['Trader._place_order_simple'], (
+        'the reader of references is not seeing the placement path')
+    assert 'Trader._place_expressive_order' in refers['Trader.place_expressive_order'], (
+        'a function handed on to be called is a reference too')
+
+
 # =========================================================================== 2. each timer at its maximum
 
 def _pending_forever(trader):
@@ -603,6 +703,10 @@ def test_a_margin_preview_that_never_answers_refuses_the_open_after_exactly_ten_
 # through the real Trader - and what is counted is the REQUESTS: one per row
 # on the order's path, and the lock held for those and no longer.
 # (A pure exit on the direct path is tests/test_exit_quote_wait.py.)
+# (So is the one order the first row's quote is FOR - an order sized from an
+# amount, which is nothing without a price: one request and the lock held for
+# exactly that one, for every market-data behaviour, opens and reductions.
+# The orders below all state their quantity.)
 
 def _market_data(kind, *contracts):
     quotes = Quotes()
