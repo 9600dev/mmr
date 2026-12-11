@@ -57,6 +57,9 @@ risk gate and placement chokepoint, on BOTH order paths (the direct
      which happened: it calls the order PARTIAL - the documented name of
      this outcome - exactly when the rest is not at the broker. And for any
      holding, any excess over it and any limit price (Hypothesis).
+     The rest goes out BEHIND the reduction, never instead of it: when the
+     broker does not take the reduction, nothing of the rest is sent, and
+     the answer is neither a success nor PARTIAL.
 
 Statements that need an owner decision (decision 18) are written as strict
 xfails with that reason: what a WRITTEN option is valued at (today the premium
@@ -91,6 +94,7 @@ from non_stock_harness import same_name_as, stock
 from non_stock_harness import ACCOUNT_VALUE, FX_TO_BASE
 from non_stock_harness import limits_at_the_broker
 from non_stock_harness import one_calendar_day  # noqa: F401  (autouse: "today" does not change during a test)
+from non_stock_harness import broker_drops_the_first_order
 from trader.trading.risk_gate import RiskLimits
 
 SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
@@ -553,6 +557,39 @@ def test_an_order_of_any_size_that_crosses_the_position_is_a_reduction_and_an_op
     result, placed, prices = _crossing(sec_type, state, path, action, across, quantity, limit)
     fault = _crossing_fault(sec_type, state, action, across, quantity, limit, result, placed, prices)
     assert fault is None, fault
+
+
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_when_the_reduction_does_not_reach_the_broker_nothing_of_the_rest_is_sent(sec_type):
+    """Every check passes, so the rest WOULD be placed - behind a reduction
+    that is at the broker. Here the broker loses the first order it is handed:
+    the link drops under it and no receipt comes back. An opening is never
+    what is left of an order whose close did not go out. The broker is handed
+    the reduction and nothing after it, on each path and side, at market and
+    at a limit; and the answer is neither a success nor PARTIAL, which would
+    say the reduction is working."""
+    wrong = []
+    across, quantity = CROSSING[sec_type]
+    for path in PATHS:
+        for action in ('SELL', 'BUY'):
+            for limit in (None, _limit(sec_type, action)):
+                contract = INSTRUMENTS[sec_type]()
+                trader = started_trader(contract, held=across if action == 'SELL' else -across)
+                handed = broker_drops_the_first_order(trader)
+                try:
+                    result = run(send(trader, path, contract, action, quantity, limit))
+                    placed = placed_orders(trader)
+                finally:
+                    retire(trader)
+                case = (f'{path} {action} {quantity} {sec_type} {_order_type(limit)} against {across} held on '
+                        f'the other side')
+                if handed != [(action, float(across), _order_type(limit))] or placed:
+                    wrong.append(f'{case}: the broker was handed {handed} and took {placed}; after a reduction '
+                                 f'it did not take it may be handed nothing')
+                elif result.is_success() or 'PARTIAL' in str(result.error or ''):
+                    wrong.append(f'{case}: nothing is at the broker and the answer reads as if something were '
+                                 f'(success={result.is_success()}: {result.error})')
+    assert not wrong, '\n'.join(wrong)
 
 
 # --------------------------------------------------------------------------
