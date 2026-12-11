@@ -8,8 +8,11 @@ hand in a test:
                    the world AS IT STANDS (or that it does not apply there), and it is
                    performed through the entry point a real caller uses. ``SYMBOLS`` holds
                    the CALLER ACTIONS of the design's alphabet: what the single-step product
-                   is the product of. (The caller-side actions that go through the SDK are
-                   added to it by the component that can run them.)
+                   is the product of. Two kinds of them are not one request to the service
+                   but a program of the caller's own, production's ``trader.sdk.MMR``, and
+                   are performed on the scene's SDK bridge (``bridge.py``): an approval
+                   under a proposal row (``mmr approve``) and a conversion to market
+                   (``mmr to-market``)
     EVENTS         what happens with nobody asking: the broker's events (each one of the
                    simulated gateway's own, applied to the oldest order it applies to), time,
                    and the life of the process and of the gateway. The same kind of thing as
@@ -123,6 +126,7 @@ from trader.listeners.ibreactive import IBAIORx                  # noqa: E402
 from trader.trading.approved_order import ExitReason, mint_approved_order      # noqa: E402
 
 from . import findings                                           # noqa: E402
+from .bridge import ROWS, Bridge                                 # noqa: E402
 from .gateway import (                                           # noqa: E402
     ACK_HELD, ACK_LATE, CANCEL_HELD, CANCEL_LATE, EXEC_LATE, POSITION_HELD, POSITION_LATE, PROMPT, QUIET,
     Disposition, Instrument, X, Y,
@@ -303,6 +307,10 @@ CLASSES = {
     'malformed': 'a request no broker could act on',
     'contract-shape': 'a contract handed over as a broker record holds it, or with no route at all',
     'second-instrument': 'any of the above on the other instrument',
+    'proposal': "an entry through the SDK's `approve`, under a proposal row: one that says what the order says, one "
+                "that was reviewed for less, one that has expired, one the service does not have",
+    'to-market': "a conversion through the SDK's `to-market`: a resting limit order is cancelled, and what is left "
+                 "of it is placed at the market",
 }
 
 
@@ -675,6 +683,88 @@ _approve('approve.buy-40-lmt.y', 'BUY', 40.0, 'LMT', of_tier=2, on='y', cls='sec
 _approve('approve.sell-40-lmt.y.stop', 'SELL', 40.0, 'LMT', of_tier=2, on='y', legs='stop',
          cls='second-instrument')
 
+# -- through the SDK: an approval under a proposal row, and a conversion to market --------------------
+#
+# Two things a caller does that are not one request but a PROGRAM of its own, with several
+# requests and decisions between them: production's ``MMR.approve`` and ``MMR.to_market``, run
+# on the scene's SDK bridge (``bridge.py``) as the CLI runs them.
+
+# What the specification is told of each row the SERVICE can find when the order arrives
+# (``bridge.ROWS``). A row it does not have at all is a request with no proposal.
+PROPOSAL = {'matching': 'matching', 'mismatching': 'mismatching', 'expired': 'expired', 'missing': 'none'}
+if tuple(PROPOSAL) != ROWS:
+    raise ValueError(f'the catalogue says what the specification is told of every proposal row a bridge writes, in '
+                     f'the bridge\'s own order: {ROWS}')
+_PROPOSAL = ('approval_required',)
+
+
+def _approval(scene: 'Scene', instrument: Instrument, legs: str, row: str) -> Callable:
+    """``MMR.approve``: what ``mmr approve`` runs, of a proposal row written for the request (one
+    of ``bridge.ROWS``). The row is written once for an intent: the request asked again is
+    the approval of the same row, again."""
+    written: dict = {}
+
+    def perform(action):
+        bridge = scene.bridge
+        if action.intent not in written:
+            spec = {'order_type': ENTRY[action.order_type], 'outside_rth': action.outside_rth,
+                    'allow_overnight': action.allow_overnight, **_legs_spec(legs, action.side, instrument.price)}
+            if action.limit is not None:
+                spec['limit_price'] = action.limit
+            written[action.intent] = bridge.propose(
+                row, symbol=instrument.symbol, conid=instrument.conid, side=action.side, quantity=action.qty,
+                execution=spec, intent=action.intent, owner=action.owner)
+        return bridge.approve(written[action.intent], approver_key=KEYS[action.approver_key] or None)
+    return perform
+
+
+def _proposed(name: str, side: str, qty: float, order_type: str, row: str, *, legs: str = 'none',
+              what: str = '') -> Symbol:
+    """An entry through the SDK's ``approve``, under a proposal row. The same request as its
+    base (``approve.<side>-<quantity>-<type>``) wherever no approved proposal is asked for: a
+    variant, of tier 2, that tier 1 runs in the world that asks for one."""
+    price = _limit_of(X, side, order_type, False)
+
+    def ask(scene: 'Scene') -> Ask:
+        action = S.Action('expressive', X.conid, side, qty, order_type, limit=price, legs=LEGS[legs],
+                          proposal=PROPOSAL[row])
+        return Ask(action, _approval(scene, X, legs, row))
+    return _caller(name, 'proposal', 2, ask, what, where=_PROPOSAL)
+
+
+_proposed('sdk.approve.buy-100-lmt', 'BUY', 100.0, 'LMT', 'matching',
+          what='a PENDING proposal for exactly this order, approved: the service finds the row APPROVED')
+_proposed('sdk.approve.buy-100-lmt.mismatching', 'BUY', 100.0, 'LMT', 'mismatching',
+          what='the proposal was reviewed for 40, and its metadata has the SDK submit 100')
+_proposed('sdk.approve.buy-100-lmt.expired', 'BUY', 100.0, 'LMT', 'expired',
+          what='an approval that was claimed and never placed, resumed after its time to live')
+_proposed('sdk.approve.buy-100-lmt.missing', 'BUY', 100.0, 'LMT', 'missing',
+          what="the proposal is in the caller's own database: the service has no such row")
+_proposed('sdk.approve.sell-150-lmt', 'SELL', 150.0, 'LMT', 'matching',
+          what='a proposal for a SELL of 150: held long, the close of the position and a short')
+_proposed('sdk.approve.sell-150-lmt.mismatching', 'SELL', 150.0, 'LMT', 'mismatching',
+          what='... reviewed for 60: the close goes out whatever the row says, and the short does not')
+
+
+def _resting(scene: 'Scene') -> Any:
+    """The oldest RESTING LIMIT order: one the broker holds live and has been told to work, of
+    type LMT, attached to no entry, with something left of it. None where there is none."""
+    return next((order for order in scene.world.gateway.live_orders()
+                 if order.order_type == 'LMT' and order.parent is None and order.transmitted
+                 and order.remaining > 0), None)
+
+
+def _conversion(scene: 'Scene') -> Optional[Ask]:
+    order = _resting(scene)
+    if order is None:
+        return None
+    action = S.Action('replace', order_id=scene.judge.name_of(order))
+    return Ask(action, lambda _action: scene.bridge.to_market(order.order_id))
+
+
+_caller('to-market', 'to-market', 2, _conversion,
+        'the oldest resting limit order, converted to market: an exit, an entry, an entry with its stop')
+
 
 # -- what is set aside from the product --------------------------------------------------------------
 
@@ -997,6 +1087,7 @@ class Scene:
         self.environment, self.start = environment, start
         self.last: Optional[Ask] = None                     # the request this scene made last, whatever it was
         self.last_with_intent: Optional[Ask] = None         # ... and the last one that was made under an intent id
+        self._bridge: Optional[Bridge] = None               # the caller's SDK, once a symbol has asked through it
         self.world = World(positions=start.positions(), disposition=disposition, events=events,
                            **{**dict(environment.boot), **boot})
         try:
@@ -1020,6 +1111,15 @@ class Scene:
     def position(self, instrument: Instrument = X) -> float:
         """What the broker really holds of an instrument."""
         return float(self.world.gateway.truth(instrument.conid))
+
+    @property
+    def bridge(self) -> Bridge:
+        """The SDK bridge of this scene's world: production's ``trader.sdk.MMR``, run as its
+        caller runs it. Made when a symbol first asks through the SDK, and one for the life
+        of the scene: what it puts in place comes out with the world."""
+        if self._bridge is None:
+            self._bridge = Bridge(self.world)
+        return self._bridge
 
     def run(self, symbol: Symbol) -> Optional[Step]:
         """Run a symbol and judge it; None if it does not apply in the world as it stands."""
@@ -1735,31 +1835,68 @@ _family('asked-again', 'a request made again under its intent id, after what bec
                        'cancelled it, the broker rejected it or ended it, or nothing did',
         ['simple.sell-40-lmt', 'approve.sell-100-lmt', 'protect.trail', 'cancel.oldest', 'cancel.newest',
          'cancel-all', 'retry.last-intent'])
+# THROUGH THE SDK (``bridge.py``): the two things a caller does that are programs of its own.
+#
+# CONVERSIONS. ``mmr to-market`` of the oldest resting limit order, which is what the sequence
+# before it made of it: an exit of all that is held; an entry with its stop; what is left of
+# either after a partial fill; an entry whose stop the caller has cancelled (the newest working
+# order is the stop: `approve.buy-100-lmt.stop > cancel.newest > to-market`), or whose stop an
+# exit has displaced. The conversion's own request states no intent id, so the request asked
+# again after it is asked as only a sequence can ask it: the last one that was made under an id,
+# which is the request whose order has just been converted. Against a prompt broker the SDK
+# never has to wait; against one that takes its time over a cancel it waits, a fifth of a
+# second at a time, and against one that holds cancels back it gives up after its five seconds
+# with the limit still working.
+#
+# PROPOSALS. ``mmr approve`` where the service asks for an approved proposal, under each row it
+# can find when the order arrives (``bridge.ROWS``), on both sides of a position: the row that
+# says what the order says lets new exposure through, the three that do not let only the close
+# of what is held through; beside them, the same entry made as one request that names no row.
+# And a conversion there, of what an approval left resting: an entry may not be converted at all
+# (its market replacement could never be authorised, so the SDK refuses before it cancels
+# anything), and the close of a position may.
+_family('conversions', 'a resting limit order converted to market by the SDK: an exit, an entry with its stop, '
+                       'what a partial fill left, an entry whose stop was cancelled; and its request asked again',
+        ['simple.sell-100-lmt', 'approve.buy-100-lmt.stop', 'to-market', 'cancel.newest', 'retry.last-intent', 'fill',
+         'partial'])
+_family('proposals', 'an approved proposal is asked for: the SDK\'s approve under each row the service can find, on '
+                     'both sides of a position, beside the same entry with no row',
+        ['sdk.approve.buy-100-lmt', 'sdk.approve.buy-100-lmt.mismatching', 'sdk.approve.buy-100-lmt.expired',
+         'sdk.approve.buy-100-lmt.missing', 'sdk.approve.sell-150-lmt', 'sdk.approve.sell-150-lmt.mismatching',
+         'approve.buy-100-lmt', 'to-market', 'fill', 'retry'])
 
 # ONE REQUEST OF EVERY CLASS of caller action, in the order the classes are declared: what
 # the pair matrix is completed with. A family is somebody's choice of what belongs together,
 # and a pair of classes nobody thought to put in one alphabet would never run back to back.
 # These four put every class beside every other, and beside every event a broker of each
-# kind can produce: every pair but ONE. Their retry is the product's (the request before),
-# which straight after a cancel is no request at all; a cancel and then a retry is the family
-# above's, where it is asked of the request whose order was cancelled. What is GIVEN in each
-# is what lets every one of its symbols apply at the start, and still apply after any other:
+# kind can produce: every pair but TWO. Their retry is the product's (the request before),
+# which straight after a cancel is no request at all, and no more is it after a conversion
+# (neither is made under an intent id). A cancel and then a retry is the family's that asks a
+# request again, where it is asked of the request whose order was cancelled; a conversion and
+# then a retry is the conversions', where it is asked of the request whose order was
+# converted. What is GIVEN in each is what lets every one of its symbols apply at the start,
+# and still apply after any other:
 #
 #   a prompt broker           an exit of 40 and a resting open of 100 are working: a fill leaves
 #                             a position to close, and there is an order that can fill in part
+#                             (and a limit order that rests, to be converted)
 #   acknowledgements held     two orders on the OTHER instrument, unacknowledged: one is left
 #                             for the next symbol when the first is rejected or cancelled (an
 #                             unacknowledged order on this one would be acknowledged by the
 #                             open-orders answer a resize asks for)
-#   cancels held              an exit whose cancel is outstanding, an order on the other
-#                             instrument, and an exit that was deferred behind that cancel
+#   cancels held              an exit whose cancel is outstanding, a resting limit order on the
+#                             other instrument, and an exit that was deferred behind that cancel.
+#                             (The order on the other instrument was a market order until the
+#                             conversions joined the alphabet: once the cancel is confirmed, the
+#                             exit is gone, and a limit order has to be resting still for "the
+#                             broker confirms a cancel, and then a conversion" to be a sequence)
 #   position reports held     an exit that filled, unreported, and an exit that is working
 EVERY_CLASS = (
     'simple.sell-40-mkt', 'approve.sell-100-mkt', 'approve.buy-100-lmt.stop', 'approve.sell-100-mkt.strategy',
     'approve.buy-100-lmt.overnight', 'approve.buy-100-lmt.key', 'simple.buy-100-mkt.strategy',
     'simple.buy-100-lmt.overnight', 'simple.buy-100-mkt.key', 'approve.close-lmt.bracket', 'approve.flip-lmt.stop',
     'protect.stp', 'resize.half', 'cancel.oldest', 'retry', 'malformed.simple.qty-nan', 'simple.sell-40-mkt.as-held',
-    'simple.buy-40-mkt.y')
+    'simple.buy-40-mkt.y', 'sdk.approve.buy-100-lmt', 'to-market')
 if [named(_name).cls for _name in EVERY_CLASS] != list(CLASSES):
     raise ValueError('EVERY_CLASS is one request of every class of caller action, in the order of CLASSES')
 _family('every-class', 'one request of every class beside every other, and beside what a prompt broker does',
@@ -1767,7 +1904,7 @@ _family('every-class', 'one request of every class beside every other, and besid
 _family('every-class.unacknowledged', '... beside orders the broker has not acknowledged',
         EVERY_CLASS, given=['simple.buy-40-mkt.y', 'approve.buy-40-lmt.y'])
 _family('every-class.cancel-outstanding', '... beside an exit whose cancel the broker has not confirmed',
-        EVERY_CLASS, given=['simple.sell-100-lmt', 'simple.buy-40-mkt.y', 'cancel.oldest', 'simple.sell-40-mkt'])
+        EVERY_CLASS, given=['simple.sell-100-lmt', 'approve.buy-40-lmt.y', 'cancel.oldest', 'simple.sell-40-mkt'])
 _family('every-class.fill-unreported', '... after a fill whose position report the broker is holding back',
         EVERY_CLASS, given=['simple.sell-40-mkt', 'fill', 'simple.sell-40-lmt'])
 
@@ -1791,6 +1928,7 @@ _explore('attached-legs', start='long-100', depth=2, of_tier=1)
 _explore('slow-broker', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=2, of_tier=1)
 _explore('two-owners', start='long-100', depth=2, of_tier=1)
 _explore('link-and-process', start='long-100', depth=2, of_tier=1)
+_explore('conversions', start='long-100', depth=2, of_tier=1)
 for _name in REFUSING:
     _explore('beside-an-exit', where=_name, start='long-100', depth=1, of_tier=1)
 
@@ -1880,6 +2018,17 @@ _explore('asked-again', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-
 # again would bring up a process WITH a gate in a world stated to have none, and the open
 # after it would be placed: `restart > simple.buy-100-mkt`.)
 _explore('link-and-process', where='no-gate', start='long-100', depth=2, of_tier=2)
+# (Through the SDK. A conversion against a prompt broker, against one that takes 0.3 s over a cancel
+# (and one whose limit FILLS 0.2 s after the cancel arrives: `... > fill-during-cancel > to-market`), and
+# against one that holds its cancels back until it is made to answer. And the proposals, from flat and
+# from a long, where an approved one is asked for.)
+_explore('conversions', start='long-100', depth=3, of_tier=2)
+_explore('conversions', start='long-100', broker=CANCEL_LATE, plus=['fill-during-cancel', 'settle'], depth=3,
+         of_tier=2)
+_explore('conversions', start='long-100', broker=CANCEL_HELD, plus=['cancelled', 'cancel-refused'], depth=3,
+         of_tier=2)
+_explore('proposals', where='approval-required', start='flat', depth=2, of_tier=2)
+_explore('proposals', where='approval-required', start='long-100', depth=2, of_tier=2)
 
 # THE EXCEPTION to "depth 3 where opening is allowed": the four that complete the pair matrix.
 PAIR_MATRIX = (

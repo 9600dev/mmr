@@ -473,14 +473,20 @@ class World:
         self.flush()
         return result
 
-    def request(self, method: str, *args, **kwargs):
-        """One RPC to the service, as a client makes it, without the socket.
+    def exchange(self, method: str, *args, **kwargs) -> dict:
+        """One RPC to the service, as a client makes it, without the socket: the REPLY, as
+        the client unpacks it (``{'req_id', 'result', 'error'}``, or the error reply).
 
         The request is packed as production's client packs it and handed to the RPC
         server ``connect()`` built, whose own dispatch does the rest (the codec, the
         refusal of anything that is not a registered ``@rpcmethod``, the handler in a task
-        on the loop, the error reply). The reply is unpacked: its result is returned, and
-        an error reply is raised as the exception production's client raises for it."""
+        on the loop, the error reply). The reply is unpacked, and is a reply to THIS
+        request or is refused. What is raised here is therefore never the service's
+        answer: there is no process, the request could not be packed, the dispatch hung,
+        sent no reply or was not serving, the reply could not be unpacked, or it is the
+        reply to something else. An answer that says the handler failed is RETURNED, as
+        the reply it is: whoever asked decides what its client makes of it (``request``;
+        the SDK bridge, which has to tell the two apart)."""
         if self.trader is None:
             raise WorldError('no process is running in this world')
         self._requests += 1
@@ -489,6 +495,13 @@ class World:
         reply = unpack(self.call(self.trader.zmq_rpc_server.dispatch(payload)))
         if not isinstance(reply, dict) or reply.get('req_id') != request_id:
             raise WorldError(f'the reply to request {request_id} is not a reply to it: {reply!r}')
+        return reply
+
+    def request(self, method: str, *args, **kwargs):
+        """One RPC to the service, as a client makes it, without the socket (``exchange``):
+        the result of the reply is returned, and an error reply is raised as the exception
+        production's client raises for it."""
+        reply = self.exchange(method, *args, **kwargs)
         if reply.get('error'):
             raise fakes.reconstruct_rpc_error(reply.get('exc_type', 'Exception'), reply.get('exc_args', ()))
         return reply.get('result')

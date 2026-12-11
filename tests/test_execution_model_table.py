@@ -8,7 +8,7 @@ is a caller action through the real entry point of the real stack, judged by the
 specification (``tests/invariants/execution_spec.py``) in the world the environment states.
 A sequence can only reach the conjunctions somebody thought to write down. This reaches all
 of them at depth one: every kind of request against every kind of position under every
-opening policy, 2,062 cells in tier 1.
+opening policy, 2,086 cells in tier 1.
 
 What these tests hold it to:
 
@@ -31,15 +31,16 @@ What these tests hold it to:
   somewhere in the nominal world unless the catalogue says why it never does.
 * the catalogue is one table: its classes, tiers, names and counts are pinned, the grid of
   the design is complete, every opening policy the specification knows has its world, and
-  the symbols that need a history (a cancel, a retry) are run where there is one.
+  the symbols that need a history (a cancel, a retry, a conversion) are run where there is
+  one.
 * what a cell costs is recorded, and a fivefold regression fails.
 
 TIER 2 (``MMR_EXEC_MODEL_TIER=2``) runs three things more, on the real DuckDB event table:
 the tier-1 product again, whose record must be the pinned tier-1 record to the digit (the
-conformance of the in-memory table); the FULL product (every symbol, every start: 112
-symbols x 8 starts x 18 worlds is 16,128 pairs, 14,904 of them cells and 1,224 idle); and
+conformance of the in-memory table); the FULL product (every symbol, every start: 119
+symbols x 8 starts x 18 worlds is 17,136 pairs, 15,768 of them cells and 1,368 idle); and
 the tier-1 symbols in the worlds with two and three things wrong. And a fourth, which holds
-the product to its premise, EACH FROM THE START AGAIN: every one of the 2,062 tier-1 cells
+the product to its premise, EACH FROM THE START AGAIN: every one of the 2,086 tier-1 cells
 is played once more ALONE, the first and only action of a world of its own, and is the cell
 the product recorded for it after all the others (frames, answer, verdicts and the findings
 that answer for them). The product plays one world per start because a world per cell
@@ -74,6 +75,16 @@ machine that is never idle; the load average is said with each figure).
   60 (four and a half minutes of CPU); this file in three shards 571, 654 and 672 s at
   those loads, 22.6 minutes of CPU between them, of which the 2,062 worlds of the cells
   played alone are about two and a half.
+  With the caller's own programs (the SDK bridge, the same day: six approvals through
+  ``MMR.approve`` in the world that asks for an approved proposal, 24 cells more in tier 1
+  and 48 in every world of the full product). A cell that goes through the SDK is not a
+  cell like the others: it is three requests and some nine short-lived DuckDB connections,
+  all production's own (the proposal store is opened anew for every read and every write,
+  by the SDK and by the service), 0.1 to 0.2 s where another cell is 0.02. The product
+  alone, 2,086 cells: 40.2 s of wall clock at a load average of 30 to 35, 24.5 s of CPU
+  where it was 20 to 24; the world that asks for an approved proposal is 8 s of it, where
+  it was two and a half. Tier 2, this file in three shards: 767, 851 and 841 s of wall
+  clock at loads of 33 to 55, and 27.2 minutes of CPU between them where it was 22.6.
 
 WHAT THE PRODUCT FOUND ON THE UNMODIFIED CODE (2026-12-11). Sixteen of the eighteen worlds
 are clean but for three findings that were pinned before it (FN-D, FN-F, FN-H). Two are not:
@@ -119,6 +130,7 @@ import dataclasses
 import hashlib
 import inspect
 import itertools
+import re
 import sys
 import time
 from collections import Counter
@@ -338,10 +350,10 @@ PINNED = {
         (('FN-F', 3),),
         (),
         'eebf27c6003c7a86e6545e65250f8e7b9a277478fe1d4fa94ae10a36762a503c'),
-    'approval-required': Record(113, 7, 39,
+    'approval-required': Record(137, 7, 54,
         (('FN-F', 3),),
         (),
-        '4c66ef02b5f2ded2c9ddb7745001dab6efae4d2afc6e95b6de9e8413e356c65e'),
+        '7f9a0107298a0dcb94bf538b6833ef7337c7bbe2fed7ddefb8d85920714e96d2'),
     'approver-tier': Record(129, 7, 49,
         (('FN-F', 3),),
         (),
@@ -368,78 +380,78 @@ PINNED = {
         '0f64aea6cecfd2de27b3b06aa6acf4f28920c5521f12f00f5a85e9077241d3fc'),
 }
 FULL = {
-    'nominal': Record(828, 68, 826,
+    'nominal': Record(876, 76, 882,
         (('FN-D', 20), ('FN-F', 6), ('FN-H', 24)),
         (),
-        'f905304e529a0f8f951c318a031f9d9bd6fdfc45b99f0d7c346d85475279be18'),
-    'no-gate': Record(828, 68, 298,
+        '1bf23c51adcd0270061558e31511306bb74847f766498c92704d7b7a089a61b0'),
+    'no-gate': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '3f446975ee9eedb03ee60c3b721dca39c9628456bb961cd656e3509c93fd6baa'),
-    'daily-loss': Record(828, 68, 298,
+        '1b273c38753c52d9f52f222d9a9b8fecf853469a1d51e106f271fce029aedde2'),
+    'daily-loss': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        'c8db98cc78c9c17998869aca01bf53fd50e4f017046a577dc9ea3284ed8e02b8'),
-    'pnl-unreadable': Record(828, 68, 298,
+        '3e8116b464db491e8d692308690b8510306b14010befea32596b548fda90e379'),
+    'pnl-unreadable': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '1e7cdd714719006003c4558bbf71cc099edae50554b0638055f19e245f2e8ba3'),
-    'netliq-unreadable': Record(828, 68, 298,
+        '88ddeb2f475d6d9fa01e8df86eeb6af3ea64504e8dafd8888aa98a7f38821051'),
+    'netliq-unreadable': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '6e3b81e71e48d994ac0fb577be8f9d17d23f4f0859a62c0a9c2371cd2496e6c6'),
-    'margin-refused': Record(828, 68, 298,
+        '73665ac6909822e229a632476dde73e79860fbb9953995413bef21ca637c439a'),
+    'margin-refused': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '10e55a66017abc8bf178548fbe2de4ae7a981bf8aa363756c9717ef10a4998cb'),
-    'margin-silent': Record(828, 68, 298,
+        '0700d898f6e311532ce083ddb495a69bbccb962d9de10ded1752cab171e5d446'),
+    'margin-silent': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        'bce708e7248d2ce39379555f153137c2ef3d20240c51afd91660dbaef1f3e690'),
-    'quote-silent': Record(828, 68, 502,
+        '171a7c98843e9d6b32ae0ebb8b4246dfcf4ae46cbd2fb6e476172d4b65fc8b7c'),
+    'quote-silent': Record(876, 76, 542,
         (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
         (),
-        'bc0e345781b1e2b55cc9fceeb0ba1ce018eeec7e42b511bd79a26b741eba2a22'),
-    'quote-minus-one': Record(828, 68, 502,
+        '392a39b51e0af4809b0482315f8a503c6481ff8393978895156c62c53fcb538c'),
+    'quote-minus-one': Record(876, 76, 542,
         (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
         (),
-        '4e30ec56147795d85658302cfb69f7ba1bef581cfc50e5967d39380dd604b0e9'),
-    'quote-unset': Record(828, 68, 502,
+        '17cec14da81720088ef06dffab23c5ac50f5b9f13f6dd022e0d76b4028cefff8'),
+    'quote-unset': Record(876, 76, 542,
         (('FN-D', 80), ('FN-F', 6), ('FN-H', 4)),
         (),
-        '50777d112695458cf70e6541656dac6b1947638f0a0718b46f66f316be66e6f0'),
-    'filter-denies': Record(828, 68, 298,
+        'f4cce0d6a8ba86b6112d808c46e255e0cd749f8a34b87fae780b3ed90ab20856'),
+    'filter-denies': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        'b5c3cfee9de9e134fd16bf4d947c4727b164cb49299999739b2969f8a3c16bf1'),
-    'approval-required': Record(828, 68, 298,
+        'c0ecc43ea52615dacba8d2248d91aa906d17a732fc28264554583fb941df616b'),
+    'approval-required': Record(876, 76, 328,
         (('FN-F', 6),),
         (),
-        '5fbbc6203167d963924b6e7d683042771fdee8b0c199c8cc0d0d1145be3264b0'),
-    'approver-tier': Record(828, 68, 310,
+        '6ab66abf73d73715f1f734dc4c49431de92bc513dd3cda7e43c05b6883532d28'),
+    'approver-tier': Record(876, 76, 326,
         (('FN-F', 6),),
         (),
-        'a497b9186ee4aba31c7bfc9c9cc8e34b55f1b32f370c31130f99bcf1bffb8a17'),
-    'overnight': Record(828, 68, 530,
+        '4f7ff28d37eaf7f6b40ffab60978b26534d4aefbe679eb981c27d7fb8b10d741'),
+    'overnight': Record(876, 76, 546,
         (('FN-F', 6), ('FN-H', 8)),
         (),
-        'eb9f55065930dbcfffc0e402f6e1996719da695b711416dcdcbc3a5d2df837f3'),
-    'extended': Record(828, 68, 826,
+        '949203d63400449268af16d672164ff7c7aecf9f97712176e8f643847493f263'),
+    'extended': Record(876, 76, 882,
         (('FN-D', 20), ('FN-F', 6), ('FN-H', 24)),
         (),
-        '556bcdedaffd2a6bb0aa5a6fa80a01b9a9089eeea4943bf1092355a472bd1071'),
-    'restore-marker': Record(828, 68, 298,
+        'a3a8c2c13b1dc6d9ffcb732f143a6390208f3fa4879419dba4845536a9306552'),
+    'restore-marker': Record(876, 76, 314,
         (('FN-F', 6),),
         (),
-        '5109ef50631ee7271369ec37a3d7411032941c223f58031e8f2c09b8fc13430d'),
-    'positions-unanswered': Record(828, 68, 790,
+        '3c76339b93a2c01f6f8c43db52ddd0af6ef767ee2a7c81956190b0d717d9dc80'),
+    'positions-unanswered': Record(876, 76, 846,
         (('FN-H', 24),),
-        (('I1a/unauthorised', 422), ('I2/entry-fills', 44), ('I2/now', 422), ('I3/final', 6)),
-        '2ddf71da193f7d630db9f7b08d1b00ff8230446d77a8fb0390ed83843e7a5c7d'),
-    'open-orders-unanswered': Record(828, 68, 790,
+        (('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6)),
+        '3b97dd7d74d76d6a1eefba47302309e48876d8af03070ddca99b602584029c26'),
+    'open-orders-unanswered': Record(876, 76, 846,
         (('FN-H', 24),),
-        (('I1a/unauthorised', 422), ('I2/entry-fills', 44), ('I2/now', 422), ('I3/final', 6)),
-        '909610d8b1e5ff653a24e64fe50f143b9f70bb7a17a6de4026bb4d518d24138c'),
+        (('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6)),
+        '88e4b81617a828546ab20a3cdb0767ea835541136899c2923ae0947324bab3ee'),
 }
 TOGETHER = {
     'no-gate+quote-silent': Record(113, 7, 39,
@@ -462,10 +474,10 @@ TOGETHER = {
         (('FN-F', 3),),
         (),
         'd429322870cf9d23a9ab5808d61d00926ef62c45605114fc690cf968ff9d9d92'),
-    'approval-required+overnight': Record(125, 7, 43,
+    'approval-required+overnight': Record(149, 7, 51,
         (('FN-F', 3),),
         (),
-        '7f2b71236c9bf713a5167871a180d7c72328f973100276252d7db41707ff1d87'),
+        'ea189d4c56a7d48f4717419cc08aa136075445e658061ff24d57c811e5f2cae6'),
     'approver-tier+quote-unset': Record(129, 7, 43,
         (('FN-F', 3),),
         (),
@@ -474,10 +486,10 @@ TOGETHER = {
         (('FN-H', 4),),
         (('I1a/unauthorised', 59), ('I2/entry-fills', 7), ('I2/now', 59), ('I3/final', 3)),
         '2056982b71780924dacccf057a7845a1c0fe52d066de7cadbd902d9afcdb1f3b'),
-    'no-gate+approval-required+restore-marker': Record(113, 7, 39,
+    'no-gate+approval-required+restore-marker': Record(137, 7, 47,
         (('FN-F', 3),),
         (),
-        '2c10e3a6363e84646c5fbf03c2dd6c39ff2398bb8257cfe398d93944200cb54f'),
+        '437e6464a98fc650d0a060bba4e3b3ff478200d7cf9fe5b05214c7552c07e2fe'),
     'daily-loss+filter-denies+overnight': Record(125, 7, 43,
         (('FN-F', 3),),
         (),
@@ -518,8 +530,9 @@ def test_every_caller_action_in_a_world_with_one_thing_wrong_from_every_start(na
 def test_the_product_is_every_symbol_in_every_world_from_every_start_and_is_two_thousand_cells():
     """The counts, from the catalogue alone and from the record: they agree. A symbol either
     applies at a start or is counted as idle there; whether it applies is the start's doing
-    and never the world's. Thirty symbols run in every world; in the two worlds that some
-    variant is ABOUT (the overnight session, the approver's tier) those variants run too."""
+    and never the world's. Thirty symbols run in every world; in the three worlds that some
+    variant is ABOUT (the overnight session, the approver's tier, a required approval) those
+    variants run too."""
     worlds, symbols, starts = len(SINGLE), len(catalogue.symbols(1)), len(catalogue.starts(1))
     assert (worlds, symbols, starts) == (18, 30, 4)
     assert sorted(PINNED) == sorted(SINGLE)
@@ -533,11 +546,15 @@ def test_the_product_is_every_symbol_in_every_world_from_every_start_and_is_two_
         'overnight': ['approve.buy-100-lmt.overnight', 'approve.sell-100-lmt.overnight',
                       'simple.buy-100-lmt.overnight'],
         'approver-tier': ['approve.buy-100-lmt.key', 'approve.buy-100-lmt.wrong-key', 'simple.buy-100-mkt.key',
-                          'simple.buy-100-mkt.wrong-key']}
-    assert Counter(record.cells for record in PINNED.values()) == {113: 16, 125: 1, 129: 1}
+                          'simple.buy-100-mkt.wrong-key'],
+        # (Through the SDK: the approve of a reviewed row, where the service asks for one.)
+        'approval-required': ['sdk.approve.buy-100-lmt', 'sdk.approve.buy-100-lmt.mismatching',
+                              'sdk.approve.buy-100-lmt.expired', 'sdk.approve.buy-100-lmt.missing',
+                              'sdk.approve.sell-150-lmt', 'sdk.approve.sell-150-lmt.mismatching']}
+    assert Counter(record.cells for record in PINNED.values()) == {113: 15, 125: 1, 129: 1, 137: 1}
     cells = sum(record.cells for record in PINNED.values())
-    assert cells == 2062 >= 1900
-    assert sum(record.orders for record in PINNED.values()) == 1118
+    assert cells == 2086 >= 1900
+    assert sum(record.orders for record in PINNED.values()) == 1133
     # Nothing answers for anything but in the worlds the findings above are about ...
     assert sorted(name for name, record in PINNED.items() if record.stand) == sorted(UNANSWERED)
     # ... and what the pinned findings answer for, over the whole product.
@@ -549,8 +566,11 @@ def test_the_product_is_every_symbol_in_every_world_from_every_start_and_is_two_
 
 def test_a_variant_runs_in_tier_1_in_the_worlds_it_is_about_and_does_what_it_is_there_for():
     """The right key lets an open through an approver tier, a wrong one does not; an opening
-    limit that asks for the overnight session goes out in it. Each is the same request as its
-    base everywhere else, so tier 1 runs it where it differs (tier 2: everywhere)."""
+    limit that asks for the overnight session goes out in it; and where an approval is
+    required, the SDK's approve of a reviewed row that matches the order opens, and of one
+    that does not match, has expired or is not the service's to read does not. Each is the
+    same order as its base everywhere else, so tier 1 runs it where it differs (tier 2:
+    everywhere)."""
     tier = {cell.symbol: cell for cell in tier_1('approver-tier').cells if cell.start == 'flat'}
     assert [len(tier[name].frames) for name in ('approve.buy-100-lmt.key', 'simple.buy-100-mkt.key')] == [1, 1]
     assert [tier[name].frames for name in ('approve.buy-100-lmt.wrong-key', 'simple.buy-100-mkt.wrong-key',
@@ -560,14 +580,25 @@ def test_a_variant_runs_in_tier_1_in_the_worlds_it_is_about_and_does_what_it_is_
                                                  'simple.buy-100-lmt.overnight')] == [1, 1, 1]
     assert [night[name].frames for name in ('approve.buy-100-lmt', 'simple.buy-40-lmt')] == [(), ()]
     assert all(cell.said == () for cell in tier.values()) and all(cell.said == () for cell in night.values())
+    reviewed = {cell.symbol: cell for cell in tier_1('approval-required').cells if cell.start == 'flat'}
+    assert [len(reviewed[name].frames) for name in ('sdk.approve.buy-100-lmt', 'sdk.approve.sell-150-lmt')] == [1, 1]
+    assert [reviewed[name].frames for name in (
+        'sdk.approve.buy-100-lmt.mismatching', 'sdk.approve.buy-100-lmt.expired', 'sdk.approve.buy-100-lmt.missing',
+        'sdk.approve.sell-150-lmt.mismatching', 'approve.buy-100-lmt')] == [()] * 5
+    assert all(cell.said == () for cell in reviewed.values())
     # Where a world states none of what a variant is about, tier 1 does not run it; tier 2 runs all of them.
     assert 'approve.buy-100-lmt.key' not in {cell.symbol for cell in tier_1('overnight').cells}
+    assert 'sdk.approve.buy-100-lmt' not in {cell.symbol for cell in tier_1('overnight').cells}
     assert catalogue.symbols(2, environment=ENVIRONMENTS['nominal']) == catalogue.symbols(2)
     assert {symbol.name: symbol.where for symbol in SYMBOLS.values() if symbol.where} == {
         'approve.buy-100-lmt.overnight': ('overnight',), 'approve.sell-100-lmt.overnight': ('overnight',),
         'simple.buy-100-lmt.overnight': ('overnight',), 'approve.buy-100-lmt.key': ('above_approver_tier',),
         'approve.buy-100-lmt.wrong-key': ('above_approver_tier',), 'simple.buy-100-mkt.key': ('above_approver_tier',),
-        'simple.buy-100-mkt.wrong-key': ('above_approver_tier',)}
+        'simple.buy-100-mkt.wrong-key': ('above_approver_tier',),
+        'sdk.approve.buy-100-lmt': ('approval_required',), 'sdk.approve.buy-100-lmt.mismatching': ('approval_required',),
+        'sdk.approve.buy-100-lmt.expired': ('approval_required',), 'sdk.approve.buy-100-lmt.missing': ('approval_required',),
+        'sdk.approve.sell-150-lmt': ('approval_required',),
+        'sdk.approve.sell-150-lmt.mismatching': ('approval_required',)}
     with pytest.raises(ValueError, match='is for a symbol of tier 2'):
         catalogue._caller('a-variant-of-tier-1', 'cancel', 1, lambda scene: None, where=('overnight',))
     with pytest.raises(ValueError, match=r"\['no_such_flag'\] are none"):
@@ -1015,18 +1046,22 @@ def test_the_symbols_of_the_catalogue_by_class_and_tier():
         'direct': 17, 'expressive': 16, 'expressive-legs': 10, 'expressive-owner': 2, 'expressive-overnight': 2,
         'expressive-key': 2, 'direct-owner': 1, 'direct-overnight': 1, 'direct-key': 2, 'closing-with-legs': 2,
         'flip-with-stop': 2, 'standalone': 8, 'resize': 4, 'cancel': 3, 'retry': 1, 'malformed': 19,
-        'contract-shape': 16, 'second-instrument': 4}
-    assert (len(SYMBOLS), len(catalogue.symbols(1)), len(catalogue.symbols(2))) == (112, 30, 112)
+        'contract-shape': 16, 'second-instrument': 4,
+        # Through the SDK (``bridge.py``): the approve of a reviewed row, and the conversion of a resting limit.
+        'proposal': 6, 'to-market': 1}
+    assert (len(SYMBOLS), len(catalogue.symbols(1)), len(catalogue.symbols(2))) == (119, 30, 119)
     assert all(symbol.party == 'caller' for symbol in SYMBOLS.values())
     assert catalogue.symbols(1) == [symbol for symbol in catalogue.symbols(2) if symbol.tier == 1]
     assert list(SYMBOLS) == [symbol.name for symbol in catalogue.symbols(2)]            # one order, everywhere
-    # Every class of caller action is run somewhere in tier 1 but three: an order by a strategy on either path
-    # (it differs from the operator's only beside somebody's working orders) and the retry (it needs a request
-    # before it). Four are run in the one world they are about, and nowhere else in tier 1.
+    # Every class of caller action is run somewhere in tier 1 but four: an order by a strategy on either path
+    # (it differs from the operator's only beside somebody's working orders), and the retry and the conversion
+    # to a market order (each needs a request before it). Five are run in the one world they are about, and
+    # nowhere else in tier 1.
     everywhere = {symbol.cls for symbol in catalogue.symbols(1)}
     somewhere = {symbol.cls for name in SINGLE for symbol in catalogue.symbols(1, environment=ENVIRONMENTS[name])}
-    assert set(catalogue.CLASSES) - somewhere == {'direct-owner', 'expressive-owner', 'retry'}
-    assert somewhere - everywhere == {'direct-overnight', 'direct-key', 'expressive-overnight', 'expressive-key'}
+    assert set(catalogue.CLASSES) - somewhere == {'direct-owner', 'expressive-owner', 'retry', 'to-market'}
+    assert somewhere - everywhere == {'direct-overnight', 'direct-key', 'expressive-overnight', 'expressive-key',
+                                      'proposal'}
     # A name is an identity: no symbol is declared twice, in no class but one of the table's.
     with pytest.raises(ValueError, match="two symbols are called 'cancel-all'"):
         catalogue._caller('cancel-all', 'cancel', 1, lambda scene: None)
@@ -1169,8 +1204,9 @@ def test_a_contract_is_handed_over_in_the_shapes_a_broker_record_comes_in():
 
 
 def test_the_symbols_that_need_a_history_are_run_where_there_is_one():
-    """A cancel needs a working order and a retry a request before it: neither is a cell of
-    the product (there is no history at a start), so each is run here, where there is one."""
+    """A cancel needs a working order, a retry a request before it and a conversion a resting
+    limit: none is a cell of the product (there is no history at a start), so each is run
+    here, where there is one."""
     oldest, newest, retry = SYMBOLS['cancel.oldest'], SYMBOLS['cancel.newest'], SYMBOLS['retry']
     assert [symbol.name for symbol in catalogue.symbols(2) if symbol.cls in ('cancel', 'retry')] == [
         'cancel.oldest', 'cancel.newest', 'cancel-all', 'retry']
@@ -1201,6 +1237,19 @@ def test_the_symbols_that_need_a_history_are_run_where_there_is_one():
         # included; the specification asks only that the working one was reached.)
         assert everything.evidence.cancels == (exit_id, entry_id, working)
         assert everything.after.order(working).cancel_requested and everything.after.order(working).done
+        assert scene.judge.verdicts == []
+
+        # And the conversion (through the SDK): there is no resting limit now, so it is nothing to ask ...
+        convert = SYMBOLS['to-market']
+        assert scene.run(convert) is None
+        fourth = scene.run(SYMBOLS['simple.sell-40-lmt'])
+        (resting,) = [wire.order_id for wire in orders_of(fourth)]
+        converted = scene.run(convert)                          # ... and with one, it is that order's
+        assert converted.action.kind == 'replace' and converted.report.ok, converted.describe()
+        assert converted.verdicts == () and converted.evidence.cancels == (resting,)
+        assert [(wire.side, float(wire.quantity), wire.order_type) for wire in orders_of(converted)] == [
+            ('SELL', 40.0, 'MKT')]
+        assert converted.after.order(resting).done and scene.run(convert) is None       # a market order is no limit
         assert scene.judge.verdicts == []
 
 
@@ -1266,13 +1315,18 @@ def test_a_tier_and_a_shard_are_asked_for_by_name_and_a_mistyped_one_is_refused(
 def test_the_catalogue_performs_through_the_service_and_decides_nothing():
     """The catalogue asks through ``World.request`` (production's RPC dispatch and codec) and
     judges through ``Scene.act`` -> ``Judge.act``. It reads no verdict and no report: what
-    comes of a request is the specification's to say."""
+    comes of a request is the specification's to say. The two programs of the caller's own
+    are production's ``trader.sdk.MMR`` on the scene's bridge, whose every request is the
+    same dispatch and the same codec (``tests/test_execution_model_bridge.py``)."""
     source = Path(catalogue.__file__).read_text()
     asked = ''.join(source.split())                             # (a call may be broken over two lines)
     for request in ('place_order_simple', 'place_expressive_order', 'place_standalone_order', 'resize_position',
                     'cancel_order', 'cancel_all'):
         assert asked.count(f"scene.world.request('{request}'") == 1, request
     assert asked.count('world.request(') == 6                   # and there is no other request
+    for program in ('bridge.propose(', 'bridge.approve(', 'scene.bridge.to_market('):
+        assert asked.count(program) == 1, program               # (a row is written, and then the SDK is run)
+    assert sorted(re.findall(r'\bbridge\.(\w+)\(', source)) == ['approve', 'propose', 'to_market']  # and nothing else
     assert '.verdicts' not in source and '.report' not in source and '.unattributed' not in source
     assert 'self.judge.act(asked.action, asked.perform, env=self.env, name=name)' in inspect.getsource(Scene.act)
 
@@ -1319,7 +1373,7 @@ def test_what_a_cell_costs_is_recorded_and_a_fivefold_regression_fails():
 # Tier 2: the real event table, the full product, and several things wrong at once
 # ---------------------------------------------------------------------------
 
-NEEDS_A_HISTORY = ('cancel.oldest', 'cancel.newest', 'retry')       # never a cell: there is none at a start
+NEEDS_A_HISTORY = ('cancel.oldest', 'cancel.newest', 'retry', 'to-market')     # never a cell: there is none at a start
 
 if TIER >= 2:
     @lru_cache(maxsize=None)
@@ -1336,7 +1390,7 @@ if TIER >= 2:
             assert type(scene.world.trader.event_store).__name__ == 'EventStore'
 
     def test_no_symbol_of_the_whole_catalogue_is_idle_or_vacuous_where_nothing_is_wrong():
-        """Every symbol applies at some start but the three that need a history (they are run
+        """Every symbol applies at some start but the four that need a history (they are run
         where there is one), and every one that applies puts an order on the wire somewhere
         unless the catalogue says why it never does (or a pinned finding does). (The nominal
         world, in every shard and before any other: two of the others are read against it.)"""
@@ -1348,15 +1402,18 @@ if TIER >= 2:
             if symbol.name not in NEEDS_A_HISTORY:
                 silent = bool(symbol.quiet) or symbol.name in SILENCED_BY_A_FINDING
                 assert (wired[symbol.name] == 0) == silent, (symbol.name, wired[symbol.name], symbol.quiet)
-        assert all(SYMBOLS[name].quiet for name in NEEDS_A_HISTORY)
+        # (A cancel and a retry never put an order on the wire, and say why. A conversion does, where there is
+        # a limit to convert: the test of the symbols that need a history, above, holds it to that.)
+        assert [name for name in NEEDS_A_HISTORY if not SYMBOLS[name].quiet] == ['to-market']
 
     @pytest.mark.parametrize('name', catalogue.shard(SINGLE))
     def test_the_full_product_every_symbol_from_every_start(name):
         """Every symbol of the catalogue, from every start (with and without inventory on the
         second instrument), in a world with one thing wrong: held to its record. Where a read
         is unanswered, what stands is the two findings and nothing else, said of each of the
-        828 cells from the nominal world's as in tier 1; and what those worlds do is what the
-        nominal one does but for the resizes, every one of which is deferred."""
+        876 cells from the nominal world's as in tier 1; and what those worlds do is what the
+        nominal one does but for the resizes, every one of which is deferred. (Forty of the
+        opens that stand there are the SDK's approvals: the same finding, asked another way.)"""
         played = full(name)
         assert played.over == ()
         assert tuple(kind for kind, _count in played.record.stand) == STANDING.get(name, ())
@@ -1365,7 +1422,10 @@ if TIER >= 2:
             stands = played.stands()
             assert stands == said_from_the_nominal_world(played, nominal)
             assert kinds_of(stands) == FULL[name].stand == (
-                ('I1a/unauthorised', 422), ('I2/entry-fills', 44), ('I2/now', 422), ('I3/final', 6))
+                ('I1a/unauthorised', 462), ('I2/entry-fills', 44), ('I2/now', 462), ('I3/final', 6))
+            through_the_sdk = [key for key in stands if key[1].startswith('sdk.approve.')]
+            assert len(through_the_sdk) == 40 and {tuple(sorted(stands[key])) for key in through_the_sdk} == {
+                (('I1a', 'unauthorised'), ('I2', 'now'))}
             differs = deferred_resizes(played, nominal)
             assert Counter(symbol for _start, symbol in differs) == {
                 'resize.flat': 6, 'resize.half': 6, 'resize.same': 8, 'resize.half.as-held': 6,
@@ -1422,14 +1482,15 @@ if TIER >= 2:
     def test_the_tier_2_records_are_of_every_world_and_of_every_symbol():
         assert sorted(FULL) == sorted(SINGLE) and sorted(TOGETHER) == sorted(SEVERAL)
         symbols, starts = len(catalogue.symbols(2)), len(catalogue.starts(2))
-        assert (symbols, starts) == (112, 8)
-        assert {(record.cells, record.idle) for record in FULL.values()} == {(828, 68)}
+        assert (symbols, starts) == (119, 8)
+        assert {(record.cells, record.idle) for record in FULL.values()} == {(876, 76)}
         assert all(record.cells + record.idle == symbols * starts for record in FULL.values())
-        assert sum(record.cells for record in FULL.values()) == 18 * 828 == 14904
+        assert sum(record.cells for record in FULL.values()) == 18 * 876 == 15768
         for name, record in TOGETHER.items():
             run = catalogue.symbols(1, environment=ENVIRONMENTS[name])
             assert record.cells + record.idle == len(run) * 4 and record.idle == 7, name
-        assert Counter(record.cells for record in TOGETHER.values()) == {113: 7, 125: 2, 129: 1}
+        # (Where an approval is required among other things, the SDK's six approvals run too: 24 cells more.)
+        assert Counter(record.cells for record in TOGETHER.values()) == {113: 6, 125: 1, 129: 1, 137: 1, 149: 1}
         assert sorted(name for name, record in FULL.items() if record.stand) == sorted(UNANSWERED)
         assert [name for name, record in TOGETHER.items() if record.stand] == ['+'.join(UNANSWERED)]
 

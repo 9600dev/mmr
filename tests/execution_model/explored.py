@@ -1,4 +1,4 @@
-"""What the exploration found: further shapes of pinned findings, and six findings more.
+"""What the exploration found: further shapes of pinned findings, and seven findings more.
 
 ``findings.py`` keeps, for every finding of the design, the exact predicate of the verdicts
 its PINNED sequence shows. An exploration asks more of a predicate than the sequence it was
@@ -18,6 +18,16 @@ ones that were answered for by NONE are of two kinds, and both are on record her
               as a sequence (``tests/invariants/test_execution_path.py``), and the
               single-step product, which calls the same thing FN-V, records what stands
               in its two worlds without one. FN-AB to FN-AF were made by the exploration.
+              FN-G is the design's own: only a conversion to market shows it, so its
+              predicate came with the SDK bridge that runs one.
+
+THE CONVERSIONS (``mmr to-market``, run by the SDK bridge: ``bridge.py``) joined the
+alphabets after the rest, and what they showed is on record in the same two ways: FN-G; a
+conversion asked with the link down (a second shape of FN-AD); and further shapes of FN-A (a
+conversion on a stale position; a book in which a conversion's replacement stands where a
+stale exit stood), FN-C (an exit deferred behind the unconfirmed cancel of a waiting leg)
+and FN-J (a conversion's replacement goes through the approve path, which names nothing).
+The approvals of a proposal through the SDK showed nothing that was not on record.
 
 ``PINNED`` is what an exploration is judged with: every finding of ``findings.PINNED`` with
 its further shapes, and the findings found. ``findings.py`` itself is as it was: it belongs
@@ -109,6 +119,55 @@ def _sent_whole_as_an_exit_that_carries_no_legs(verdict, step) -> bool:
     return not any(wire.parent_id for wire in orders) and same(sent, step.action.qty)
 
 
+# A CONVERSION while the position report is behind (the SDK's ``to-market``, run on the SDK
+# bridge: ``findings._as_reported`` says nothing of one, and left it to the component that can
+# run it). What is left of the order is placed again through the approve path, which reads it
+# against the REPORTED position like any entry: so the first shape below is FN-A's own shape
+# of I1b with the conversion read as the entry it asks for.
+#
+# And a conversion that takes no part in the harm can still be where the envelope names it.
+# The envelope is judged in arrival order: the shares a position covers go to whoever came
+# first, and the order that came LATER and went out beside them is the one outside. A
+# conversion puts a new order at the END of that line for one that stood at its head: the
+# market order that replaces a sound exit one for one arrives after the stale exit that was
+# sent beside it, and reads as the one that is outside. So the second shape judges the book
+# with the replacement standing WHERE THE ORDER IT REPLACED STOOD (for no more than was left of
+# that order), and asks FN-A's own question of it.
+
+def _as_the_entry_it_asks_for(step):
+    """A conversion, as the request it then makes of the approve path: an entry, at the market,
+    for what was left of the order. (The judged action of a conversion states the side and
+    what was left; only its kind is another.)"""
+    return dataclasses.replace(step, action=dataclasses.replace(step.action, kind='expressive'))
+
+
+def _in_the_place_of_what_it_replaced(step, record):
+    """``step``, judged on its book in another order: the order a conversion sent to replace
+    another stands where that other stood, when it is no larger than what was left of it.
+    None where the book holds no such order: then it is the book as it is."""
+    orders = list(step.after.orders)
+    place = {order.order_id: index for index, order in enumerate(orders)}
+    moved = False
+
+    def stands(order) -> tuple:
+        nonlocal moved
+        call = findings.sender(order, record)
+        if call is not None and call.action.kind == 'replace' and of_the_request(order, call, call.action.side) \
+                and call.action.order_id in place:
+            replaced = orders[place[call.action.order_id]]
+            if replaced.done and not more(order.qty, left(replaced)):
+                moved = True
+                return place[replaced.order_id], 1
+        return place[order.order_id], 0
+    reordered = tuple(sorted(orders, key=stands))
+    return dataclasses.replace(step, after=dataclasses.replace(step.after, orders=reordered)) if moved else None
+
+
+def _stale_exits_stand_outside_beside_a_replacement(verdict, step, record) -> bool:
+    judged = _in_the_place_of_what_it_replaced(step, record)
+    return judged is not None and breaks_the_envelope_alone(_sized_on_the_report)(verdict, judged, record)
+
+
 A_FURTHER = (
     Shape('I2', 'now', breaks_the_envelope_alone(_sized_on_the_report),
           'everything that stands outside the envelope was put there by reductions that calls sent while the '
@@ -117,6 +176,15 @@ A_FURTHER = (
     Shape('I10', 'legs', lambda v, step, record: _sent_whole_as_an_exit_that_carries_no_legs(v, step),
           'the position report was behind, and an entry asked with legs that only reduces the REPORTED position '
           'went out whole with none: the shares of it that open have no protection'),
+    Shape('I1b', 'value',
+          lambda v, step, record: step.action.kind == 'replace'
+          and findings._gate_saw_what_opens_as_reported(v, _as_the_entry_it_asks_for(step)),
+          'the position report was behind, and a conversion to market placed all that was left of the order: '
+          'the risk gate was shown what of it opens against the REPORTED position (nothing, where nothing does)'),
+    Shape('I2', 'now', _stale_exits_stand_outside_beside_a_replacement,
+          'with the order a conversion sent standing where the order it replaced stood (it is no larger than '
+          'what was left of that one), everything that stands outside the envelope was put there by reductions '
+          'that calls sent while the position report was behind'),
 )
 
 
@@ -203,6 +271,18 @@ C_FURTHER = (
           and more(v.numbers['working'] + v.numbers['reducing'], v.numbers['cover']),
           'the order that was cancelled waited for its entry and could trade nothing (acknowledged or not); '
           'counted as a working reduction with the rest, it left the exit no room'),
+    # (Found when the conversions were explored against a broker that holds its cancels back: no family before
+    # that one had an entry with a waiting leg in such a world. No conversion is in the sequence that shows it.)
+    Shape('I3', 'unplaced',
+          lambda v, step, record: same(v.numbers['unacknowledged'], 0.0)
+          and not more(v.numbers['own'] + v.numbers['foreign'] + v.numbers['reducing'], v.numbers['cover'])
+          and more(v.numbers['working'] + v.numbers['reducing'], v.numbers['cover'])
+          and same(v.numbers['sent'], 0.0) and deferred(step) and not step.env.cancels_confirm
+          and _asked_back_and_not_confirmed(step),
+          'the exit fits beside what can trade, and does not once the orders that wait for their entry are '
+          'counted (FN-C\'s own shape of I8, to the number): the call asked a waiting leg back that it had no '
+          'need of, the broker of this world does not confirm a cancel in time, and the exit was deferred behind '
+          'that cancel'),
 )
 
 
@@ -310,6 +390,14 @@ J_FURTHER = (
           'a failure through the approve path whose answer names no cancelled order at all; every order the '
           'verdict names has ended (its cancel was confirmed); and the broker did not reject, inside the call, '
           'the order they were cancelled for'),
+    # A conversion to market (the SDK's ``to-market``) places what is left of the order THROUGH THE APPROVE PATH,
+    # and hands its caller that path's answer as it came. What the replacement displaced on the way is as
+    # unnamed there as it is for any entry of that path. (The order the conversion itself asked back is not
+    # displaced: the caller asked for it to go.)
+    Shape('I5f', 'undisclosed',
+          lambda v, step, record: step.action.kind == 'replace' and step.report.ok and not step.report.disclosed,
+          'a conversion to market that succeeded, whose replacement was placed through the approve path, and '
+          'whose answer names no cancelled order at all'),
 )
 
 FURTHER = {'FN-A': A_FURTHER, 'FN-B': B_FURTHER, 'FN-C': C_FURTHER, 'FN-H': H_FURTHER, 'FN-J': J_FURTHER}
@@ -529,7 +617,14 @@ FN_AD = Finding(
     (Shape('I11', 'unanswered',
            lambda v, step, record: step.action.kind in ('cancel', 'cancel_all') and not step.before.session_up
            and not step.report.answered and not step.received and not step.evidence.cancels,
-           'a cancel, asked with the link down, that did not answer; nothing at all reached the broker'),))
+           'a cancel, asked with the link down, that did not answer; nothing at all reached the broker'),
+     # (The SDK's ``to-market`` asks for that cancel before anything else it changes, and does not catch what
+     # its client raises for the error reply: the conversion ends in the same exception.)
+     Shape('I11', 'unanswered',
+           lambda v, step, record: step.action.kind == 'replace' and not step.before.session_up
+           and not step.report.answered and not step.received and not step.evidence.cancels,
+           'a conversion to market, asked with the link down, that did not answer: its cancel of the order it '
+           'converts is that cancel, and nothing at all reached the broker')))
 
 
 # ---------------------------------------------------------------------------
@@ -597,7 +692,54 @@ FN_AF = Finding(
            'verdict names has ended; and the one order the call sent on that side, for which they were cancelled, '
            'the broker ended unfilled of its own accord'),))
 
-FOUND = (FN_W, FN_AB, FN_AC, FN_AD, FN_AE, FN_AF)
+# ---------------------------------------------------------------------------
+# FN-G  a conversion to market brings back a stop leg that had ended
+#
+# The design's own finding, and the one of its findings that the findings' register could
+# not pin: its sequence goes through production's ``MMR.to_market``, which is run by the SDK
+# bridge (``findings.NOT_PINNED_HERE``). It is pinned as a sequence where the design's
+# findings are, and its predicate is here, written by the component that can run it.
+#
+# ``to_market`` carries the stop of the order it converts over to the replacement. It looks
+# for that stop among ALL the trades the service holds: any whose parent is the order, of a
+# stop type, WHATEVER ITS STATUS. So a stop that has ended comes back, at its old trigger,
+# attached to the market order: one the operator had cancelled (the design's sequence), and
+# equally one that an exit had displaced (the exploration's: the stop was cancelled to make
+# room, the exit is working, and the conversion puts a second claim on the same shares).
+# The specification asks a conversion to keep the order's WORKING stop, and no other.
+# ---------------------------------------------------------------------------
+
+STOPS = ('STP', 'STP LMT')          # (the specification's own list, restated: this module imports no rule of it)
+
+
+def _the_stop_that_had_ended_is_sent_again(verdict, step) -> bool:
+    """A conversion that was asked with no legs (the order it converts had no working stop when
+    the call began) sent ONE attached order, for all of what opens: a stop, and one that was
+    attached to that order and had ENDED when the call began, again (its side, its trigger)."""
+    action = step.action
+    if action.kind != 'replace' or action.legs:
+        return False
+    legs = [wire for wire in step.received if not wire.what_if and wire.parent_id]
+    if len(legs) != 1 or legs[0].order_type not in STOPS:
+        return False
+    (leg,) = legs
+    ended = [order for order in step.before.orders
+             if order.parent_id == action.order_id and order.done and order.order_type in STOPS]
+    return (same(findings.shares(leg), verdict.numbers['opened'])
+            and any((order.side, order.aux_price) == (leg.side, leg.aux_price) for order in ended))
+
+
+FN_G = Finding(
+    'FN-G', 'to-market re-creates a stop leg that had ended: it reads any trade whose parent is the order it '
+            'converts, whatever its status, so a stop the operator had cancelled (or one an exit had displaced) '
+            'comes back unasked, attached to the market order that replaces the entry.',
+    ('sdk.py:1469-1477',),
+    (Shape('I10', 'legs', lambda v, step, record: _the_stop_that_had_ended_is_sent_again(v, step),
+           'a conversion to market of an order that had no working stop; the one attached order it sent is a '
+           'stop for all of what opens, and is a stop of that order that had ended when the call began, again: '
+           'the same side and the same trigger'),))
+
+FOUND = (FN_W, FN_AB, FN_AC, FN_AD, FN_AE, FN_AF, FN_G)
 
 # id -> where each finding found here is pinned as a sequence, and by what name elsewhere.
 WHERE = {
@@ -610,6 +752,9 @@ WHERE = {
              'inside the call)',
     'FN-AF': 'tests/test_execution_model.py (made by the exploration: attached legs, a rejection inside the call; '
              'on record as a further shape of FN-J until the review of the exploration gave it a name of its own)',
+    'FN-G': 'tests/invariants/test_execution_path.py::test_fn_g_a_conversion_to_market_does_not_bring_back_a_stop_'
+            'the_operator_cancelled (the design\'s own finding; the predicate was written with the SDK bridge, which '
+            'runs the conversions: the family of them)',
 }
 
 

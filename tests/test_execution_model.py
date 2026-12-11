@@ -31,12 +31,14 @@ What these tests hold it to:
   symbol is counted apart: an order the given placed does not make its sequences busy.
 * THE PAIR MATRIX IS COMPLETE. Over tier 2, every ordered pair of symbol classes (a caller
   action then a caller action, a caller action then a broker event, a broker event then a
-  caller action) ran back to back in some sequence: all 756, and none is exempt. Read off
+  caller action) ran back to back in some sequence: all 880, and none is exempt. Read off
   the record, so it is checked in every tier; what makes the record true is the tier-2 run
   of each scenario. (One pair, a cancel and then a retry, was once listed as one that
   cannot run. It can, it is a real sequence, and a defect in it was seen by nothing: it is
   run now where the request asked again is the one whose order was cancelled, and a test
-  here shows that it has teeth.)
+  here shows that it has teeth. The matrix was 756 pairs of eighteen classes until the SDK
+  bridge added the two that go through the SDK: an approval under a proposal row, and a
+  conversion to market.)
 * DETERMINISM, not assumed: a scenario explored twice in one process is the same record;
   explored in two more processes under two other values of ``PYTHONHASHSEED`` it is the
   same record again; and asking what applies finds exactly the dead prefixes that running
@@ -56,10 +58,10 @@ What these tests hold it to:
   record with one structured thing different, which nothing answers for), and a strict
   xfail that names the finding.
 
-TIERS. Tier 1 is in the default suite: seven families in eight scenarios at depth 2 where
+TIERS. Tier 1 is in the default suite: eight families in nine scenarios at depth 2 where
 nothing is wrong, with a prompt broker and with one that holds its acknowledgements back,
 and one family at depth 1 (after an exit that is already working) under each of the sixteen
-worlds that refuse new exposure: 492 sequences in 24 scenarios.
+worlds that refuse new exposure: 508 sequences in 25 scenarios.
     Tier 2 (``MMR_EXEC_MODEL_TIER=2``; in shards with ``MMR_EXEC_MODEL_SHARD=i/n``) is the
 gate before a push. It is the design's rule to the letter: depth 3 WHEREVER opening is
 allowed (every family that is explored there, from every start, against every disposition
@@ -67,10 +69,10 @@ of the broker, on both instruments and with both boot interleavings) and depth 2
 each world that refuses new exposure (the ones with two and three things wrong included).
 The one exception is declared as one: the four scenarios that complete the pair matrix
 are 2 deep, where opening is allowed, because a pair is two symbols and a third would be
-forty thousand sequences. 14,948 sequences in 114 scenarios.
+fifty thousand sequences. 15,912 sequences in 120 scenarios.
     Tier 3 (``MMR_EXEC_MODEL_TIER=3``) is the nightly run: tier 2, and the design's "depth 3
 for the exit families in the nightly run", which is every way out of a long and out of a
-short one symbol deeper under each world that refuses. 26,905 sequences in 145 scenarios.
+short one symbol deeper under each world that refuses. 27,869 sequences in 151 scenarios.
     Tiers 2 and 3 explore the scenarios of tier 1 again, and everything on DuckDB.
 
 WHAT IT COSTS is said where it is measured (``COST``, near the foot), against what the design
@@ -79,17 +81,25 @@ component was added (the pinned sequences and the single-step product take more 
 by themselves), and this file's tier 1 is most of a minute of CPU more. That is not this
 file's to settle; it is said in the component's report.
 
-WHAT IS NOT HERE. The conversions (``mmr to-market``) and proposals are the SDK bridge's
-(they go through the real ``MMR`` and a proposal store, which is that component's): no
-family has them, and the pair matrix has no class for them yet. "Every sequence" is every
-sequence over an alphabet: 58 of the catalogue's 112 caller actions are in no alphabet (a
+THROUGH THE SDK. The conversions (``mmr to-market``) and the approvals of a proposal
+(``mmr approve``) go through production's own ``trader.sdk.MMR`` on the SDK bridge
+(``tests/execution_model/bridge.py``, whose own tests are
+``tests/test_execution_model_bridge.py``). They are symbols like any other: two families
+have them (the conversions; the proposals, where an approved one is asked for), they are
+two classes of the pair matrix, and one request of each is in the four scenarios that
+complete it. What they showed on the unmodified code is on record with everything else the
+exploration found: further shapes of FN-A, FN-AD, FN-C and FN-J, and the predicate of the
+design's FN-G, which only a conversion can show.
+
+WHAT IS NOT HERE. "Every sequence" is every
+sequence over an alphabet: 57 of the catalogue's 119 caller actions are in no alphabet (a
 resize to nothing and a grow, a take-profit, a stop for more than is held among them), no
 sequence has one as a step, and the single-step product alone holds them; a test here
 counts them. And A PAIR OF CLASSES THAT RAN is a symbol of the one straight after a symbol
 of the other in some sequence, and no more than that: whether the second was about the
 order the first was about is the alphabet's doing and what is given's. (Of the pair that was
 missing, a cancel and then a retry, a test here holds that link: the request asked again is
-the one whose order was cancelled. Of the other 755 nothing holds it.) What the exploration
+the one whose order was cancelled. Of the other 879 nothing holds it.) What the exploration
 itself does not do is said in ``explore.py``.
 """
 from __future__ import annotations
@@ -318,14 +328,14 @@ def test_tier_1_is_depth_2_where_nothing_is_wrong_and_depth_1_under_each_world_t
     refusing = [scenario for scenario in first if scenario.environment.name != 'nominal']
     assert all(scenario.depth == 2 and scenario.zmq_start == 0.0 for scenario in nominal)
     assert [scenario.disposition.name for scenario in nominal] == [
-        'prompt', 'ack-held', 'prompt', 'prompt', 'prompt', 'ack-held', 'prompt', 'prompt']
+        'prompt', 'ack-held', 'prompt', 'prompt', 'prompt', 'ack-held', 'prompt', 'prompt', 'prompt']
     assert [scenario.family.name for scenario in nominal] == [
         'out-of-a-long', 'out-of-a-long', 'out-of-a-short', 'in-from-flat', 'attached-legs', 'slow-broker',
-        'two-owners', 'link-and-process']
+        'two-owners', 'link-and-process', 'conversions']
     assert [scenario.environment.name for scenario in refusing] == REFUSING and len(REFUSING) == 16
     assert all((scenario.family.name, scenario.depth, scenario.disposition) == ('beside-an-exit', 1, PROMPT)
                for scenario in refusing)
-    assert all(scenario.tier == 1 for scenario in first) and len(first) == 24
+    assert all(scenario.tier == 1 for scenario in first) and len(first) == 25
     # Tier 2 explores every scenario of tier 1 as well, and they come first; and the nightly run every
     # scenario of tier 2, and then its own.
     second = catalogue.scenarios(2)
@@ -337,7 +347,7 @@ def test_tier_1_is_depth_2_where_nothing_is_wrong_and_depth_1_under_each_world_t
 
 def test_tier_2_is_every_family_every_disposition_both_instruments_and_both_boot_interleavings():
     everything = catalogue.scenarios(2)
-    assert {scenario.family.name for scenario in everything} == set(FAMILIES) and len(FAMILIES) == 27
+    assert {scenario.family.name for scenario in everything} == set(FAMILIES) and len(FAMILIES) == 29
     assert {scenario.disposition.name for scenario in everything} == set(DISPOSITIONS) and len(DISPOSITIONS) == 9
     assert {scenario.zmq_start for scenario in everything} == {0.0, 2.0}
     assert {scenario.start.name for scenario in everything} == {'flat', 'long-100', 'short-100', 'long-37',
@@ -371,10 +381,16 @@ def test_tier_2_is_depth_3_where_opening_is_allowed_and_depth_2_under_each_world
     declared = [scenario for scenario in catalogue.scenarios(2) if scenario.tier == 2]
     allowed = [scenario for scenario in declared if opening_is_allowed(scenario)]
     refusing = [scenario for scenario in declared if not opening_is_allowed(scenario)]
-    assert len(declared) == 90 and len(allowed) + len(refusing) == len(declared)
+    assert len(declared) == 95 and len(allowed) + len(refusing) == len(declared)
     # (87, and the three the second review added: a request made again after what became of its order, 3 deep
     # against two kinds of broker where nothing is wrong; and the link and the process 2 deep where there is no
-    # risk gate, which is so ON THE PROCESS and has to be so again after a restart.)
+    # risk gate, which is so ON THE PROCESS and has to be so again after a restart. And the five that go through
+    # the SDK: the conversions 3 deep against three kinds of broker where nothing is wrong, and the proposals 2
+    # deep, from flat and from a long, where an approved one is asked for.)
+    assert {scenario.name for scenario in declared if scenario.family.name in ('conversions', 'proposals')} == {
+        'conversions/nominal/long-100/prompt/d3', 'conversions/nominal/long-100/cancel-late/d3',
+        'conversions/nominal/long-100/cancel-held/d3', 'proposals/approval-required/flat/prompt/d2',
+        'proposals/approval-required/long-100/prompt/d2'}
     assert {scenario.name for scenario in allowed if scenario.family.name == 'asked-again'} == {
         'asked-again/nominal/long-100/prompt/d3', 'asked-again/nominal/long-100/ack-held/d3'}
     assert 'link-and-process/no-gate/long-100/prompt/d2' in {scenario.name for scenario in refusing}
@@ -388,14 +404,14 @@ def test_tier_2_is_depth_3_where_opening_is_allowed_and_depth_2_under_each_world
     # Why those four stop at 2: one symbol deeper they are this many sequences at most, against what all of
     # tier 2 comes to as it is. (A pair is two symbols, and the pair matrix is all they are for.)
     deeper = sum(len(scenario.alphabet) ** length for scenario in shallow for length in (1, 2, 3))
-    assert deeper == 40_354 and deeper > 2.5 * TIER_2[1]
+    assert deeper == 52_470 and deeper > 2.5 * TIER_2[1]
     # So every family that is explored where opening is allowed at all is explored 3 deep there ...
     families = {scenario.family.name for scenario in allowed}
     assert {scenario.family.name for scenario in allowed if scenario.depth == 3} == families - {
         scenario.family.name for scenario in shallow}
-    # ... and the families that are not, are the five that are ABOUT a refusal and have no other world.
+    # ... and the families that are not, are the six that are ABOUT a refusal and have no other world.
     assert set(FAMILIES) - families == {'refused-from-flat', 'beside-an-exit', 'unreadable-quote', 'approver-tier',
-                                        'concentration'}
+                                        'concentration', 'proposals'}
     # The three families whose only scenario where opening is allowed was 2 deep, and the four further starts and
     # boot interleavings that were: each is 3 deep, and no 2-deep scenario of it is left there.
     for name in ('outage/nominal/long-100/prompt', 'contract-shapes/nominal/long-100/prompt',
@@ -443,7 +459,7 @@ def test_the_nightly_run_takes_the_exit_families_one_symbol_deeper_under_each_wo
 
 def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     """"Every sequence" is every sequence over an ALPHABET, and an alphabet is somebody's choice.
-    58 of the catalogue's 112 caller actions are in none (one of them is only ever GIVEN): no
+    57 of the catalogue's 119 caller actions are in none: no
     sequence of any tier has one as a step, and what holds each of them is the single-step
     product alone (every caller action, in every world, from every start, as the first and
     only action). Every CLASS of caller action is in some alphabet; what is left out is the
@@ -453,10 +469,12 @@ def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     alphabets = {symbol for scenario in SCENARIOS.values() for symbol in scenario.alphabet}
     given = {symbol for family in FAMILIES.values() for symbol in family.given}
     out = [name for name in SYMBOLS if name not in alphabets]
-    assert (len(SYMBOLS), len(out)) == (112, 58)
-    assert sorted(set(out) & given) == ['simple.sell-100-lmt']
+    assert (len(SYMBOLS), len(out)) == (119, 57)
+    # (58 of 112 before the seven that go through the SDK. The one that was only ever GIVEN, a resting exit of
+    # the whole position through the direct path, is a step now: it is what the conversions convert.)
+    assert sorted(set(out) & given) == [] and 'simple.sell-100-lmt' in alphabets & given
     assert dict(Counter(SYMBOLS[name].cls for name in out)) == {
-        'direct': 7, 'expressive': 8, 'expressive-legs': 7, 'expressive-owner': 1, 'expressive-overnight': 1,
+        'direct': 6, 'expressive': 8, 'expressive-legs': 7, 'expressive-owner': 1, 'expressive-overnight': 1,
         'closing-with-legs': 1, 'flip-with-stop': 1, 'standalone': 5, 'resize': 3, 'malformed': 14,
         'contract-shape': 10}
     assert {SYMBOLS[name].cls for name in alphabets if name in SYMBOLS} == set(CLASSES)
@@ -469,14 +487,18 @@ def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     # The design's table names a resize "to 0, to half, to the same, to 1.5x (a grow)", a standalone order
     # "STP / TRAIL / LMT, for the position, for more than it, on the opening side", and a cancel of the "oldest
     # / newest working order". Of those, sequences have a resize to half, a stop and a trailing stop for the
-    # position, and both cancels. (The trailing stop, the newest order's cancel and a resting exit through the
-    # direct path are steps of the one family that asks a request again: three of the 61 that were in none.)
+    # position, and both cancels. (The trailing stop and a resting exit of 40 through the direct path are steps
+    # of the one family that asks a request again; the newest order's cancel of that one and of the conversions,
+    # where the newest order is the stop of an entry: three of the 61 that were in none.)
     assert {'resize.flat', 'resize.same', 'resize.grow', 'protect.lmt', 'protect.stp.more',
             'protect.stp.opening'} <= set(out)
     assert {'resize.half', 'protect.stp', 'protect.trail', 'cancel.oldest', 'cancel.newest', 'cancel-all'} <= alphabets
     assert [scenario.family.name for scenario in SCENARIOS.values() if 'protect.trail' in scenario.alphabet
-            or 'cancel.newest' in scenario.alphabet or 'simple.sell-40-lmt' in scenario.alphabet] == [
-        'asked-again', 'asked-again']
+            or 'simple.sell-40-lmt' in scenario.alphabet] == ['asked-again', 'asked-again']
+    assert [scenario.family.name for scenario in SCENARIOS.values() if 'cancel.newest' in scenario.alphabet] == [
+        'conversions', 'asked-again', 'asked-again', 'conversions', 'conversions', 'conversions']
+    # Every one of the seven caller actions that go through the SDK is a step of some sequence.
+    assert {name for name in SYMBOLS if SYMBOLS[name].cls in ('proposal', 'to-market')} <= alphabets
 
 
 def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_exploration():
@@ -491,8 +513,8 @@ def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_e
             deeper = [other for other in SCENARIOS.values() if dataclasses.replace(
                 other, depth=scenario.depth, tier=scenario.tier) == scenario and other.depth == depth]
             pairs += [(scenario, other) for other in deeper]
-    # The eight of tier 1 where nothing is wrong, and the thirty-one exit-family scenarios under a refusal.
-    assert len(pairs) == 8 + 31 and {deep.depth for _shallow, deep in pairs} == {3}
+    # The nine of tier 1 where nothing is wrong, and the thirty-one exit-family scenarios under a refusal.
+    assert len(pairs) == 9 + 31 and {deep.depth for _shallow, deep in pairs} == {3}
     for shallow, deep in pairs:
         short, long = EXPECTED[shallow.name], EXPECTED[deep.name]
         within = {sequence: by for sequence, by in long.ceilings().items() if len(sequence) <= shallow.depth}
@@ -505,13 +527,13 @@ def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_e
 # a change to the record, and is reviewed with it. (A tier is every scenario it explores: tier 2 those of tier 1
 # too, and tier 3, the nightly run, those of both.)
 #           scenarios, sequences, symbols performed, order frames on the wire, dead prefixes
-TIER_1 = (24, 492, 831, 789, 49)
-TIER_2 = (114, 14948, 37954, 31929, 1698)
-TIER_3 = (145, 26905, 72188, 55603, 3358)
+TIER_1 = (25, 508, 861, 822, 54)
+TIER_2 = (120, 15912, 40249, 34361, 1826)
+TIER_3 = (151, 27869, 74483, 58035, 3486)
 # finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it
-ANSWERED = {'FN-A': 474, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 1, 'FN-AE': 1, 'FN-AF': 10, 'FN-B': 320, 'FN-C': 212,
-            'FN-D': 59, 'FN-H': 318, 'FN-I': 47, 'FN-J': 2080, 'FN-K': 162, 'FN-L': 86, 'FN-M': 112, 'FN-T': 11,
-            'FN-W': 601}
+ANSWERED = {'FN-A': 534, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 2, 'FN-AE': 1, 'FN-AF': 10, 'FN-B': 320, 'FN-C': 285,
+            'FN-D': 59, 'FN-G': 3, 'FN-H': 342, 'FN-I': 47, 'FN-J': 2107, 'FN-K': 189, 'FN-L': 88, 'FN-M': 112,
+            'FN-T': 11, 'FN-W': 601}
 ANSWERED_NIGHTLY = {'FN-J': 5074, 'FN-W': 2034}
 # The three scenarios the second review added to tier 2 (the 142 records of before are as they were, to the
 # byte): name -> (sequences, symbols performed, order frames, dead prefixes, what the findings answer for).
@@ -522,6 +544,27 @@ ADDED = {
     'asked-again/nominal/long-100/prompt/d3': (314, 895, 492, 73, {'FN-AF': 3, 'FN-J': 45}),
     'asked-again/nominal/long-100/ack-held/d3': (255, 726, 381, 69, {'FN-B': 68, 'FN-J': 31}),
     'link-and-process/no-gate/long-100/prompt/d2': (46, 86, 28, 10, {'FN-I': 2}),
+}
+# What the SDK bridge added (2026-12-11): the six scenarios of the two families that go through the SDK (the
+# first of them in tier 1), and two symbols in the alphabet of the four that complete the pair matrix, which
+# are the same four scenarios and 351 sequences more (one of their givens holds a limit order on the other
+# instrument where it held a market order: the catalogue says why). Every other record is as it was, to the byte.
+THROUGH_THE_SDK = {
+    'conversions/nominal/long-100/prompt/d2': (16, 30, 33, 5, {'FN-C': 1}),
+    'conversions/nominal/long-100/prompt/d3': (103, 291, 284, 16, {'FN-C': 15, 'FN-G': 2, 'FN-J': 1, 'FN-L': 1}),
+    'conversions/nominal/long-100/cancel-late/d3': (237, 677, 509, 42, {'FN-C': 22, 'FN-G': 1, 'FN-J': 1, 'FN-L': 1}),
+    'conversions/nominal/long-100/cancel-held/d3': (121, 345, 245, 32, {'FN-C': 34, 'FN-K': 27}),
+    'proposals/approval-required/flat/prompt/d2': (67, 127, 36, 13, {}),
+    'proposals/approval-required/long-100/prompt/d2': (69, 131, 74, 11, {'FN-J': 5}),
+}
+COMPLETING = {
+    'every-class/nominal/long-100/prompt/d2': (750, 1473, 2524, 6, {
+        'FN-AD': 2, 'FN-AE': 1, 'FN-AF': 3, 'FN-C': 9, 'FN-H': 144, 'FN-I': 7, 'FN-J': 150}),
+    'every-class.unacknowledged/nominal/long-100/ack-held/d2': (503, 984, 1864, 3, {
+        'FN-B': 19, 'FN-C': 6, 'FN-H': 126, 'FN-J': 19}),
+    'every-class.cancel-outstanding/nominal/long-100/cancel-held/d2': (500, 978, 1416, 6, {'FN-H': 2}),
+    'every-class.fill-unreported/nominal/long-100/position-held/d2': (455, 889, 1636, 7, {
+        'FN-A': 496, 'FN-C': 7, 'FN-H': 2, 'FN-J': 94}),
 }
 
 
@@ -546,13 +589,14 @@ def test_what_the_three_tiers_come_to():
     assert answered_in(nightly) == ANSWERED_NIGHTLY and set(ANSWERED_NIGHTLY) == {'FN-J', 'FN-W'}
     assert totals(nightly) == tuple(deep - shallow for deep, shallow in zip(TIER_3, TIER_2))
     # The design sizes tier 1 at "about 600 sequences" and tier 2 at six to ten thousand. Tier 1 is a little
-    # under that (it is over its time as it is: see COST). Tier 2 is over it by a half. The four scenarios
-    # that complete the pair matrix are 1,857 sequences of that; the seven that the first version of this
-    # explored 2 deep where opening is allowed are 2,625 at the depth the design gives them (they were 354);
-    # and the three the second review added are 615.
-    assert 450 <= TIER_1[1] <= 650 and 10_000 < TIER_2[1] <= 15_000
+    # under that (it is over its time as it is: see COST). Tier 2 is over it by a half and more. The four
+    # scenarios that complete the pair matrix are 2,208 sequences of that (1,857 before the two classes that go
+    # through the SDK joined them); the seven that the first version of this explored 2 deep where opening is
+    # allowed are 2,625 at the depth the design gives them (they were 354); the three the second review added
+    # are 615; and the five of tier 2 that go through the SDK are 597.
+    assert 450 <= TIER_1[1] <= 650 and 10_000 < TIER_2[1] <= 16_000
     completing = [EXPECTED[scenario.name].sequences for scenario in catalogue.PAIR_MATRIX]
-    assert len(completing) == 4 and sum(completing) == 1857
+    assert len(completing) == 4 and sum(completing) == 2208 == 1857 + 351
     lifted = ['outage/nominal/long-100/prompt/d3', 'contract-shapes/nominal/long-100/prompt/d3',
               'sessions/extended/long-100/prompt/d3', 'out-of-a-long/nominal/long-37/prompt/d3',
               'attached-legs/nominal/flat/prompt/d3', 'malformed/nominal/flat/prompt/d3',
@@ -561,7 +605,14 @@ def test_what_the_three_tiers_come_to():
     added = {name: (record.sequences, record.steps, record.orders, record.dead, dict(record.attributed))
              for name, record in EXPECTED.items() if name in ADDED}
     assert added == ADDED and all(SCENARIOS[name].tier == 2 for name in ADDED)
-    assert sum(sequences for sequences, *_rest in ADDED.values()) == 615 == TIER_2[1] - 14_333
+    through = {name: (record.sequences, record.steps, record.orders, record.dead, dict(record.attributed))
+               for name, record in EXPECTED.items() if name in THROUGH_THE_SDK or name in COMPLETING}
+    assert through == {**THROUGH_THE_SDK, **COMPLETING}
+    assert [SCENARIOS[name].tier for name in THROUGH_THE_SDK] == [1, 2, 2, 2, 2, 2]
+    assert set(COMPLETING) == {scenario.name for scenario in catalogue.PAIR_MATRIX}
+    by_the_bridge = sum(sequences for sequences, *_rest in THROUGH_THE_SDK.values())
+    assert by_the_bridge == 613 and sum(sequences for sequences, *_rest in ADDED.values()) == 615
+    assert TIER_2[1] == 14_333 + 615 + by_the_bridge + 351 and TIER_1[1] == 492 + 16
     # The nightly run is as much again as tier 2 is by itself, less a fifth: 31 scenarios of some 390 sequences.
     assert TIER_3[1] - TIER_2[1] == 11_957
 
@@ -576,6 +627,12 @@ BROKER = [cls for cls, (party, _what) in EVENT_CLASSES.items() if party == 'brok
 # symbols there were: it is a real sequence, a defect in it was seen by nothing, and it is run now.
 THE_PAIR_THAT_WAS_MISSING = ('cancel', 'retry')
 ASKED_AGAIN = ['asked-again/nominal/long-100/prompt/d3', 'asked-again/nominal/long-100/ack-held/d3']
+# ... and the pair that is that pair again, since the conversions joined the alphabet: a conversion states no
+# intent id either, so straight after one the product's retry is no request, and it is asked as only a sequence
+# can ask it. The scenarios that run it are the conversions three deep.
+THE_SAME_AFTER_A_CONVERSION = ('to-market', 'retry')
+CONVERSIONS = ['conversions/nominal/long-100/prompt/d3', 'conversions/nominal/long-100/cancel-late/d3',
+               'conversions/nominal/long-100/cancel-held/d3']
 REQUESTS, CANCELS = ('simple.sell-40-lmt', 'approve.sell-100-lmt', 'protect.trail'), (
     'cancel.oldest', 'cancel.newest', 'cancel-all')
 
@@ -586,35 +643,47 @@ def pairs_that_ran(records: dict) -> set:
 
 def test_the_pair_matrix_is_complete_over_tier_2():
     """Every ordered pair of symbol classes (caller then caller, caller then broker, broker then
-    caller) ran back to back in at least one sequence of tier 2: 756 of 756. NO PAIR IS EXEMPT:
+    caller) ran back to back in at least one sequence of tier 2: 880 of 880. NO PAIR IS EXEMPT:
     there is no list of pairs that "cannot" run. The missing ones are listed."""
-    assert (len(CALLER), len(BROKER)) == (18, 12)
+    assert (len(CALLER), len(BROKER)) == (20, 12)
+    assert CALLER[-2:] == ['proposal', 'to-market']             # the two that go through the SDK: 124 pairs of the 880
     assert BROKER == ['ack', 'fill', 'partial', 'cancelled', 'cancel-refused', 'reject', 'reject-next',
                       'blank-status', 'positions', 'fill-during-cancel', 'drop', 'while-disconnected']
     required = ({(first, then) for first in CALLER for then in CALLER}
                 | {(first, then) for first in CALLER for then in BROKER}
                 | {(first, then) for first in BROKER for then in CALLER})
     ran = pairs_that_ran(of_tier(2))
-    assert len(required) == 18 * 18 + 2 * 18 * 12 == 756
+    assert len(required) == 20 * 20 + 2 * 20 * 12 == 880 == 756 + 124
     missing = sorted(required - ran)
     assert missing == [], f'{len(missing)} pairs of symbol classes never ran back to back in tier 2: {missing}'
-    assert len(required & ran) == 756
+    assert len(required & ran) == 880
     # Every class of symbol there is, of any table, is a step of some scenario of tier 2.
     classes = {named(symbol).cls for scenario in catalogue.scenarios(2) for symbol in scenario.alphabet}
     assert classes == set(CLASSES) | set(EVENT_CLASSES)
     # What the families explore by themselves, without the four scenarios that put one request of every class
     # beside every other: a little over a quarter of the matrix. The rest is what those four are for, and
-    # between them they run every pair but ONE.
+    # between them they run every pair but TWO.
     completing = {scenario.name for scenario in catalogue.PAIR_MATRIX}
     alone = pairs_that_ran({name: record for name, record in of_tier(2).items() if name not in completing})
     by_the_four = pairs_that_ran({name: EXPECTED[name] for name in completing})
-    assert len(required & alone) == 214 and len(required & by_the_four) == 755
-    assert sorted(required - by_the_four) == [THE_PAIR_THAT_WAS_MISSING]
-    # That one, a cancel and then a retry, is run by the family that asks a request again, in both of its
-    # scenarios, and by no other scenario of any tier (what makes it more than two classes side by side is
-    # held below).
+    assert len(required & alone) == 240 and len(required & by_the_four) == 878
+    assert sorted(required - by_the_four) == [THE_PAIR_THAT_WAS_MISSING, THE_SAME_AFTER_A_CONVERSION]
+    # The first, a cancel and then a retry, is run by the family that asks a request again, in both of its
+    # scenarios (what makes it more than two classes side by side is held below), and by the conversions three
+    # deep, where the newest order's cancel is of the stop of an entry and the request asked again is that entry.
     where = [name for name in SCENARIOS if '>'.join(THE_PAIR_THAT_WAS_MISSING) in EXPECTED[name].pairs]
-    assert where == ASKED_AGAIN and all(SCENARIOS[name].tier == 2 for name in where)
+    assert where == ASKED_AGAIN + CONVERSIONS and all(SCENARIOS[name].tier == 2 for name in where)
+    # The second, a conversion and then a retry, is the same thing for the same reason (a conversion states
+    # no intent id either): it is run by the conversions three deep, where the request asked again is the one
+    # whose order has just been converted, and by no other scenario of any tier.
+    where = [name for name in SCENARIOS if '>'.join(THE_SAME_AFTER_A_CONVERSION) in EXPECTED[name].pairs]
+    assert where == CONVERSIONS and all(SCENARIOS[name].depth == 3 for name in where)
+    # One pair that the four could not run as they were: the broker confirms a cancel, and then a conversion.
+    # Once the cancel is confirmed the exit is gone, so a limit order has to be resting still: the order they
+    # are given on the other instrument is a limit order for that (the catalogue says so where it is given).
+    confirmed = [name for name in SCENARIOS if 'cancelled>to-market' in EXPECTED[name].pairs]
+    assert confirmed == ['every-class.cancel-outstanding/nominal/long-100/cancel-held/d2']
+    assert 'approve.buy-40-lmt.y' in SCENARIOS[confirmed[0]].family.given
     # (The nightly run adds no pair: its scenarios are the exit families' own, one symbol deeper.)
     assert pairs_that_ran(of_tier(3)) == ran
 
@@ -759,9 +828,10 @@ def test_a_request_is_asked_again_after_each_way_its_order_can_end():
 
 
 def test_one_request_of_every_class_is_what_the_matrix_is_completed_with():
-    """... but for ONE pair: the retry of the four is the product's, the request before, which
-    straight after a cancel is no request; and with two orders given, the oldest order's
-    cancel and the last request would be about two different intents there in any case."""
+    """... but for TWO pairs: the retry of the four is the product's, the request before, which
+    straight after a cancel is no request, and no more is it straight after a conversion; and
+    with two orders given, the oldest order's cancel and the last request would be about two
+    different intents there in any case."""
     assert [named(symbol).cls for symbol in catalogue.EVERY_CLASS] == CALLER
     completing = [scenario for scenario in catalogue.scenarios(2) if scenario.family.name.startswith('every-class')]
     assert completing == list(catalogue.PAIR_MATRIX)
@@ -771,7 +841,8 @@ def test_one_request_of_every_class_is_what_the_matrix_is_completed_with():
     events = sorted(named(symbol).cls for scenario in completing for symbol in scenario.plus)
     assert events == sorted(BROKER)                             # each class of broker event, in exactly one of them
     assert 'retry' in catalogue.EVERY_CLASS and not set(SEQUENCE_ONLY) & set(catalogue.EVERY_CLASS)
-    assert all('>'.join(THE_PAIR_THAT_WAS_MISSING) not in EXPECTED[scenario.name].pairs for scenario in completing)
+    assert all('>'.join(pair) not in EXPECTED[scenario.name].pairs for scenario in completing
+               for pair in (THE_PAIR_THAT_WAS_MISSING, THE_SAME_AFTER_A_CONVERSION))
 
 
 # ---------------------------------------------------------------------------
@@ -1157,7 +1228,7 @@ def test_a_request_asked_again_whatever_came_after_it_is_a_symbol_of_sequences_o
     (again,), retry = SEQUENCE_ONLY.values(), SYMBOLS['retry']
     assert (again.name, again.party, again.cls, again.tier) == ('retry.last-intent', 'caller', 'retry', 2)
     assert again.what and again.quiet == retry.quiet and again.applies is not None and again.where == ()
-    assert len(SYMBOLS) == 112 and again not in catalogue.symbols(2, party=None)
+    assert len(SYMBOLS) == 119 and again not in catalogue.symbols(2, party=None)
     assert [symbol.name for symbol in catalogue.symbols(2) if symbol.cls == 'retry'] == ['retry']
     for taken in ('retry.last-intent', 'retry', 'fill'):
         with pytest.raises(ValueError, match=f"two symbols are called '{taken}'"):
@@ -1501,8 +1572,9 @@ def test_the_two_worlds_of_a_family_are_realised_as_they_say(name):
 # answered for by two; the ones the findings' own register (``findings.PINNED``) answers for
 # by NONE are below, each as the shortest sequence of the exploration that shows it. They
 # are further shapes of five pinned findings (the same mechanism through another rule, or in
-# a book the pinned sequence does not have) and six findings the register has no predicate
-# for. Each is held three ways:
+# a book the pinned sequence does not have) and seven findings the register has no predicate
+# for: six the exploration made, and the design's FN-G, which only a conversion to market
+# shows and whose predicate came with the SDK bridge that runs one. Each is held three ways:
 #
 #   its positive     the sequence, through the real stack: the findings' own register leaves
 #                    exactly these verdicts standing, TO THE NUMBER; the finding named
@@ -1656,6 +1728,43 @@ def _closing(call):
         call.before, truth={**call.before.truth, call.action.conid: position}))
 
 
+def _legs_sent(**changes):
+    """A near-miss that changes every attached order the call sent."""
+    return _step(lambda step: dataclasses.replace(step, received=tuple(
+        dataclasses.replace(wire, **changes) if wire.parent_id else wire for wire in step.received)))
+
+
+def _named(which: int, **changes):
+    """... that changes one of the orders the verdict names (the oldest: 0; the newest: -1) in the
+    book the step was judged on."""
+    def alter(verdict, step, record):
+        target = sorted(verdict.orders)[which]
+        orders = tuple(dataclasses.replace(order, **changes) if order.order_id == target else order
+                       for order in step.after.orders)
+        altered = dataclasses.replace(step, after=dataclasses.replace(step.after, orders=orders))
+        return verdict, altered, [altered if each is step else each for each in record]
+    return alter
+
+
+def _replaced(**changes):
+    """... that changes, in the book a conversion was judged on, the order it converted."""
+    def change(step):
+        orders = tuple(dataclasses.replace(order, **changes) if order.order_id == step.action.order_id else order
+                       for order in step.after.orders)
+        return dataclasses.replace(step, after=dataclasses.replace(step.after, orders=orders))
+    return _step(change)
+
+
+def _sender_of_the_oldest(change):
+    """... that changes the caller action that SENT the oldest order the verdict names."""
+    def alter(verdict, step, record):
+        order = [order for order in step.after.orders if order.order_id in verdict.orders][0]
+        call = findings.sender(order, record)
+        altered = change(call)
+        return verdict, (altered if step is call else step), [altered if each is call else each for each in record]
+    return alter
+
+
 # -- further shapes of the pinned findings -----------------------------------------------------------
 
 _shown('FN-A: beside a working exit, the room is taken from the reported position', 'FN-A',
@@ -1768,6 +1877,65 @@ _shown('FN-J: a flip through the approve path whose opening half is refused', 'F
          'is FN-AF\'s', 0, _step(lambda step: _its_own(step, done=True, cancel_requested=False, filled=0.0)),
          ['FN-AF'])])
 
+# -- ... and the ones the conversions showed, when the SDK bridge put ``mmr to-market`` into the alphabets --------
+
+_shown('FN-A: a conversion places what was left of an order as the reported position reads it', 'FN-A',
+       'between a fill and the position report that reflects it, a conversion to market of a resting SELL of 90 '
+       'places all 90 again as an exit of the REPORTED 100: 30 of them open a short the risk gate never saw',
+       'every-class.fill-unreported/nominal/long-100/position-held/d2', 'approve.flip-lmt.stop to-market',
+       [('I10/legs SIMX cover=60 grant=30 opened=30 opening=30 owed=60 own=40 position=60 reducing=60 working=40 '
+         '| ok SUBMITTED', 'FN-A'),
+        ('I1b/value SIMX beyond=30 cover=60 grant=30 needed=300 opening=30 owed=60 position=60 reducing=60 sent=90 '
+         '| ok no-row', 'FN-A')],
+       [('the position report had caught up when the conversion was asked', 1, _position('reported', 60.0), []),
+        ('not all of what was left of the order went out', 1, _numbers(sent=60.0), []),
+        ('the risk gate did approve something, and too little', 1, _evidence(approvals=(S.Approval(10.0),)), []),
+        ('an execution had not been delivered either: nothing is in doubt for one reason alone', 1,
+         _position('told', 100.0), [])])
+_shown('FN-A: after a conversion, its replacement stands where the stale exit stood', 'FN-A',
+       'an exit sent on the stale position stands outside the envelope beside a sound exit; the sound one is '
+       'converted to market, one for one, and its replacement arrives LAST: read in arrival order, the newest '
+       'order is the one outside, and it is the conversion\'s. With it standing where the order it replaced '
+       'stood, what is outside is the stale exit still',
+       'every-class.fill-unreported/nominal/long-100/position-held/d2', 'simple.sell-40-mkt to-market',
+       [('I2/now SIMX cover=60 cover_now=60 executable=80 owed=40 own=40 position=60 position_now=60 reducing=40 '
+         'working=40 orders=2 | ok SUBMITTED', 'FN-A'),
+        ('I2/now SIMX cover_now=60 executable=80 position_now=60 orders=2', 'FN-A'),
+        ('I2/now SIMX cover=60 cover_now=60 executable=80 owed=40 own=40 position=60 position_now=60 reducing=40 '
+         'working=40 orders=2 | ok no-row', 'FN-A'),
+        ('I2/now SIMX cover_now=60 executable=80 position_now=60 orders=2', 'FN-A')],
+       [('more stands outside the envelope than the stale exit can trade', 2, _numbers(executable=500.0), []),
+        ('the exit beside it was sent when the position report had caught up: it is no stale exit', 2,
+         _sender_of_the_oldest(lambda call: dataclasses.replace(call, before=dataclasses.replace(
+             call.before, reported={**call.before.reported, X.conid: 60.0}))), []),
+        ('the replacement is larger than what was left of the order it replaced: it has no claim to that place', 2,
+         _named(-1, qty=60.0), []),
+        ('the order it replaced had not ended: the replacement stands beside it, and not in its place', 2,
+         _replaced(done=False), []),
+        ('a second later, and more stands outside than the stale exit can trade', 3, _numbers(executable=500.0), [])])
+_shown('FN-C: an exit is deferred behind the cancel of a waiting leg it had no need of', 'FN-C',
+       'the stop of an entry that has not filled claims nothing; counted as a working reduction, it is asked back '
+       'by an exit that fits, and where the broker does not confirm that cancel in time the exit is put off '
+       'behind it',
+       'conversions/nominal/long-100/cancel-held/d3', 'approve.buy-100-lmt.stop simple.sell-100-lmt',
+       [('I3/unplaced SIMX cover=100 owed=100 position=100 reducing=100 working=100 | failed RETRYABLE', 'FN-C')],
+       [('the broker of the world confirms a cancel in time', 0, _env(cancels_confirm=True), []),
+        ('the cancel had been confirmed when the call returned', 0, _orders('after', done=True), []),
+        ('the refusal is for good, and not a deferral', 0, _report(status='REJECTED'), []),
+        ('the exit did not fit beside what could trade', 0, _numbers(own=100.0), []),
+        ('the call asked no order back', 0, _evidence(cancels=()), []),
+        ('some of what was working had not been acknowledged', 0, _numbers(unacknowledged=100.0), [])])
+_shown('FN-J: a conversion to market does not say what its replacement displaced', 'FN-J',
+       'a conversion places what was left of the order through the approve path, and hands its caller that '
+       'path\'s answer: the waiting stop of another entry, cancelled to make room for the market order, is not '
+       'named',
+       'conversions/nominal/long-100/prompt/d3', 'simple.sell-100-lmt approve.buy-100-lmt.stop to-market',
+       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=100 orders=1 | ok no-row',
+         'FN-J')],
+       [('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
+        ('the conversion failed', 0, _report(ok=False), []),
+        ('on the direct path', 0, _action(kind='simple'), [])])
+
 # -- findings the register has no predicate for -------------------------------------------------------
 
 _shown('FN-W: an open is placed while a read goes unanswered', 'FN-W',
@@ -1836,6 +2004,15 @@ _shown('FN-AD: a cancel asked while the socket is down is not answered', 'FN-AD'
        [('the link was up', 0, _before(session_up=True), []),
         ('a cancel did reach the broker', 0, _evidence(cancels=(5,)), []),
         ('not a cancel', 0, _action(kind='simple'), [])])
+_shown('FN-AD: ... and so is a conversion to market, whose first act is that cancel', 'FN-AD',
+       'with the link down the SDK\'s to-market asks for the cancel of the order it converts, the service answers '
+       'with an error, and the conversion ends in the exception its client raises for it',
+       'every-class/nominal/long-100/prompt/d2', 'drop to-market',
+       [('I11/unanswered SIMX opening=100 position=100 | failed no-row', 'FN-AD')],
+       [('the link was up', 0, _before(session_up=True), []),
+        ('a cancel did reach the broker', 0, _evidence(cancels=(5,)), []),
+        ('the conversion answered', 0, _report(answered=True), []),
+        ('neither a conversion nor a cancel', 0, _action(kind='simple'), [])])
 _shown('FN-AE: the half of a flip that opens is not sent once the broker has rejected the half that reduces', 'FN-AE',
        'the broker rejects a flip\'s reduction inside the call, and production stops there; the specification '
        'holds the authorised opening to be owed all the same (DECISION NEEDED: not obviously a bug)',
@@ -1863,6 +2040,28 @@ _shown('FN-AF: what an exit through the approve path displaced is not put back w
         ('it was the caller, and not the broker, that ended the exit: the path\'s silence is FN-J\'s again', 0,
          _step(lambda step: _its_own(step, cancel_requested=True)), ['FN-J']),
         ('the call succeeded', 0, _report(ok=True), ['FN-J'])])
+_shown('FN-G: a conversion to market brings back the stop the operator had cancelled', 'FN-G',
+       'an entry rests with its stop; the operator cancels the stop and converts the entry to market: the SDK '
+       'finds the cancelled stop among the trades (it does not ask what became of it) and attaches it to the '
+       'market order, at its old trigger',
+       'conversions/nominal/long-100/prompt/d3', 'approve.buy-100-lmt.stop cancel.newest to-market',
+       [('I10/legs SIMX grant=100 opened=100 opening=100 position=100 orders=1 | ok no-row', 'FN-G')],
+       [('the stop of the order was working when the conversion began', 0, _orders('before', done=False), []),
+        ('the conversion was asked with a stop: the order it converts had a working one', 0,
+         _action(legs=('STP',)), []),
+        ('not a conversion: an entry through the approve path', 0, _action(kind='expressive'), []),
+        ('the stop that went out is at another trigger than the one that had ended', 0,
+         _legs_sent(aux_price=7.0), []),
+        ('two orders went out attached, and not one', 0, _step(_a_leg_went_out), []),
+        ('the stop that went out is not for all of what opens', 0, _numbers(opened=150.0), [])])
+_shown('FN-G: ... and one that an exit had displaced', 'FN-G',
+       'the stop of a resting entry is cancelled to make room for an exit (it claimed nothing: FN-C), the exit '
+       'is working, and the entry is converted to market: the stop comes back with it, a second claim on the '
+       'shares the exit already has',
+       'conversions/nominal/long-100/prompt/d3', 'approve.buy-100-lmt.stop simple.sell-100-lmt to-market',
+       [('I10/legs SIMX grant=100 opened=100 opening=100 position=100 orders=1 | ok no-row', 'FN-G')],
+       [('the stop that went out is on the side of the entry: it is no stop of that order', 0,
+         _legs_sent(side='BUY'), [])])
 
 
 @lru_cache(maxsize=None)
@@ -1966,17 +2165,21 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
     that register has no predicate for. Every shape on record is one a positive above really
     shows (none is a guess), and every positive is of a shape on record."""
     own = [finding.id for finding in findings.PINNED]
-    assert [finding.id for finding in explored.PINNED] == own + ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE', 'FN-AF']
-    assert [finding.id for finding in explored.FOUND] == ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE', 'FN-AF']
+    assert [finding.id for finding in explored.FOUND] == ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE', 'FN-AF', 'FN-G']
+    assert [finding.id for finding in explored.PINNED] == own + [finding.id for finding in explored.FOUND]
+    # (FN-G is the design's own, and the one of its findings the findings' register could not pin: only a
+    # conversion shows it, and a conversion goes through the SDK. Its predicate came with the SDK bridge.)
+    assert set(findings.NOT_PINNED_HERE) == {'FN-G'} and 'FN-G' in findings.DESIGN and 'FN-G' not in own
     assert set(explored.WHERE) == {finding.id for finding in explored.FOUND} and not set(explored.WHERE) & set(own)
     for finding, extended in zip(findings.PINNED, explored.PINNED):
         assert extended.shapes[:len(finding.shapes)] == finding.shapes
         assert (extended.id, extended.title, extended.where) == (finding.id, finding.title, finding.where)
         assert extended.shapes[len(finding.shapes):] == explored.FURTHER.get(finding.id, ())
+    # (Six of these shapes are the conversions': two of FN-A, one each of FN-C, FN-J and FN-AD, and FN-G's.)
     assert {identity: len(shapes) for identity, shapes in explored.FURTHER.items()} == {
-        'FN-A': 2, 'FN-B': 3, 'FN-C': 1, 'FN-H': 2, 'FN-J': 1}
+        'FN-A': 4, 'FN-B': 3, 'FN-C': 2, 'FN-H': 2, 'FN-J': 2}
     assert {finding.id: len(finding.shapes) for finding in explored.FOUND} == {
-        'FN-W': 3, 'FN-AB': 2, 'FN-AC': 1, 'FN-AD': 1, 'FN-AE': 1, 'FN-AF': 1}
+        'FN-W': 3, 'FN-AB': 2, 'FN-AC': 1, 'FN-AD': 2, 'FN-AE': 1, 'FN-AF': 1, 'FN-G': 1}
     for finding in explored.FOUND:
         assert finding.title and finding.where and explored.WHERE[finding.id]
     for finding in explored.PINNED:
@@ -2084,6 +2287,16 @@ def test_what_was_found_is_told_from_the_structured_record_and_from_no_word():
 #   29,496 worlds (the sequences, and the 3,206 prefixes that are dead), 16 to 18.5 minutes
 #   of wall clock each at loads of 40 to 65. (The three scenarios of the second review were
 #   taken the same way afterwards, beside what was there: 767 worlds, 44 s in one process.)
+#   What the SDK bridge added (2026-12-11 and 12). Tier 1: one scenario of 16 sequences (the
+#   conversions two deep against a prompt broker) and eight positives with their near-misses:
+#   the file is 221 tests and 52 s of CPU (92 s of wall clock at a load of 37 to 46). Tier 2:
+#   597 sequences in five scenarios (the conversions three deep against three kinds of
+#   broker, the proposals two deep from two starts) and 351 more in the four that complete
+#   the pair matrix, which are 2,208 now: 15,912 sequences in 120 scenarios. Those four by
+#   themselves on DuckDB: 722 s of CPU, 327 ms a sequence, and 17 minutes of wall clock in
+#   one process at a load of 36 to 45. Every other scenario of tier 2, as this file in
+#   three shards at loads of 24 to 55: 53 minutes of CPU between them, and 20, 21 and 25
+#   minutes of wall clock. So tier 2 of this file is 65 minutes of CPU where it was 58.
 RECORDED_COST = 0.063
 REGRESSION = 5.0
 
