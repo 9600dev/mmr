@@ -26,6 +26,7 @@ import msgpack
 import pytest
 import zmq
 from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import Phase
 
 from trader.messaging.clientserver import (EXT_OBJECT, RPCHandler, RPCServer, ext_pack, rpcmethod,
                                            unpack)
@@ -37,6 +38,7 @@ class _Service(RPCHandler):
     def __init__(self):
         self.hold_gate = None        # an asyncio.Event on the server's loop
         self.holding = 0
+        self.abandoned = 0           # how often ``abandon`` was entered
 
     @rpcmethod
     def add(self, a: int, b: int) -> int:
@@ -60,6 +62,17 @@ class _Service(RPCHandler):
         self.holding += 1
         await self.hold_gate.wait()
         return 'released'
+
+    @rpcmethod
+    async def abandon(self):
+        """Awaits work that something else cancels. Nobody cancels the request
+        and the server goes on serving, but the request ends in CancelledError:
+        what a handler sees when a broker request it waits for is withdrawn."""
+        self.abandoned += 1
+        loop = asyncio.get_running_loop()
+        work = loop.create_future()
+        loop.call_soon(work.cancel)
+        return await work
 
     def not_an_endpoint(self):
         return 'never reachable'
@@ -144,6 +157,8 @@ class _Server:
             body.update(method='pause', args=[0.002])
         elif kind == 'held':
             body.update(method='hold', args=[])
+        elif kind == 'cancelled':
+            body.update(method='abandon', args=[])
         if kind == 'garbage':
             self.socket.send_multipart([b'', b'\xc1 this is not msgpack'])
             return ''
@@ -301,3 +316,153 @@ def test_a_restart_with_requests_in_flight_starts_with_every_slot(rpc):
     assert rpc.free_slots() == CAPACITY - 1 and rpc.in_flight() == 0
     _send_and_collect(rpc, ['answered', 'raising', 'undecodable'])
     assert rpc.free_slots() == CAPACITY - 1
+
+
+# --------------------------------------------------------------------------- a request that ends cancelled
+#
+# The fourth way a request can end, without a close and without a restart: the
+# handler awaits work and something else cancels that work. ib_async 3 does
+# this to every awaiter of a broker request that is withdrawn (its registry's
+# ``cancel``: "the awaiter and all followers get asyncio.CancelledError"), and
+# the trader withdraws requests it has given up on. The handler's task then
+# ends in CancelledError while the server goes on serving - and the dispatcher
+# treats CancelledError apart from every other exception, so "gives its slot
+# back however it ends" has a branch of its own there. Until this part of the
+# file the only cancelled requests were those of a restart, where ``serve()``
+# starts with a new set of slots and hides whatever they kept.
+
+KINDS_WITH_CANCELLED = KINDS + ['cancelled']
+
+
+def _read_until_answered(rpc, awaited, unnamed=0) -> None:
+    """Read replies until every id of ``awaited`` (and ``unnamed`` replies
+    without one) has come; each is the answer its kind deserves. A request that
+    ends cancelled gets no reply today. Should it ever get one, it has to be
+    an error, and it is never read as another request's answer."""
+    named, anonymous = {}, []
+    deadline = time.monotonic() + 15
+    while (awaited - named.keys() or len(anonymous) < unnamed) and time.monotonic() < deadline:
+        if not rpc.poller.poll(50):
+            continue
+        reply = unpack(rpc.socket.recv_multipart()[-1])
+        deadline = time.monotonic() + 15
+        if not reply['req_id']:
+            anonymous.append(reply)
+        elif reply['req_id'].startswith('cancelled'):
+            assert reply['error'] is True, f'a request that ended cancelled was answered as a success: {reply}'
+        else:
+            named[reply['req_id']] = reply
+    unanswered = awaited - named.keys()
+    assert not unanswered, (
+        f'{len(unanswered)} of the {len(awaited)} requests that do not end cancelled were never answered: '
+        'the server stopped reading')
+    for req_id in awaited:
+        _check(named, req_id)
+    assert len(anonymous) == unnamed and all(reply['error'] is True for reply in anonymous)
+
+
+def _send_and_settle(rpc, kinds) -> None:
+    """Send the sequence and one ordinary request after it; return when every
+    request has ENDED and nothing of the sequence is left on the wire.
+
+    The server reads its socket in order, so once the last request is answered
+    all of them have been read; the ones that end cancelled do so a turn or
+    two of the loop later, which is waited for on the server's own count of
+    requests in flight. One more ordinary request then: whatever the server
+    sent for a request of this sequence is on the wire ahead of its reply."""
+    ids = [rpc.send(kind) for kind in kinds] + [rpc.send('answered')]
+    _read_until_answered(rpc, {req_id for req_id in ids if req_id and not req_id.startswith('cancelled')},
+                         unnamed=ids.count(''))
+    deadline = time.monotonic() + 10
+    while rpc.in_flight() and time.monotonic() < deadline:
+        time.sleep(0.005)
+    _read_until_answered(rpc, {rpc.send('answered')})
+
+
+def test_ten_requests_that_end_cancelled_give_ten_slots_back_and_not_one_more(rpc):
+    """Fewer than there are slots, so that the count itself is read: 63 free
+    before and 63 after - not 53 (each kept its slot) and not 73 (each gave it
+    back twice, and the limit of 64 is no limit any more)."""
+    idle = rpc.free_slots()
+    _send_and_settle(rpc, ['cancelled'] * 10)
+    assert rpc.on_loop(lambda: rpc.service.abandoned) == 10, 'the handler was not entered ten times: nothing is shown'
+    assert rpc.free_slots() == idle == CAPACITY - 1, (
+        f'{CAPACITY - 1} slots were free before ten requests ended cancelled inside their handler, '
+        f'{rpc.free_slots()} are free after')
+    assert rpc.in_flight() == 0, 'a request that ended cancelled is still listed as in flight'
+
+
+def test_more_requests_than_there_are_slots_end_cancelled_inside_their_handler_and_the_server_keeps_answering(rpc):
+    """Twice the capacity and two more, with no close and no restart; then an
+    ordinary request, which a server that had kept one slot per cancelled
+    request would never read."""
+    idle = rpc.free_slots()
+    _send_and_settle(rpc, ['cancelled'] * (2 * CAPACITY + 2))
+    assert rpc.on_loop(lambda: rpc.service.abandoned) == 2 * CAPACITY + 2
+    assert rpc.free_slots() == idle and rpc.in_flight() == 0
+    _send_and_collect(rpc, ['answered', 'raising', 'undecodable'])
+    assert rpc.free_slots() == idle
+
+
+def test_cancelled_requests_among_seventy_one_others_take_no_slot_from_them(rpc):
+    """The mixed case of the top of the file with a fourth kind in it: 18 of
+    each, in turn, and the request after them."""
+    idle = rpc.free_slots()
+    _send_and_settle(rpc, [('answered', 'cancelled', 'raising', 'undecodable')[n % 4] for n in range(72)])
+    assert rpc.on_loop(lambda: rpc.service.abandoned) == 18
+    assert rpc.free_slots() == idle and rpc.in_flight() == 0
+    _send_and_collect(rpc, ['answered'])
+
+
+# No shrinking: the server is one for every generated sequence, so a slot lost
+# in one example is still lost in the next and a "smaller" example proves
+# nothing - while each attempt on a server that has stopped reading costs the
+# whole wait for a reply that cannot come.
+@settings(max_examples=40, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate),
+          suppress_health_check=[HealthCheck.function_scoped_fixture, HealthCheck.too_slow])
+@given(kinds=st.lists(st.sampled_from(KINDS_WITH_CANCELLED + ['cancelled', 'cancelled']), min_size=0, max_size=90))
+def test_for_all_request_sequences_with_cancelled_requests_among_them_the_free_slots_return_to_idle(rpc, kinds):
+    """[X05 property 8] names four ways a request ends - answered, failing,
+    undecodable, cancelled. This is the property above with the fourth."""
+    idle = CAPACITY - 1
+    _send_and_settle(rpc, kinds)
+    assert rpc.free_slots() == idle and rpc.in_flight() == 0, (
+        f'after {kinds.count("cancelled")} request(s) of this sequence ended cancelled, {rpc.free_slots()} slots '
+        f'are free and {rpc.in_flight()} request(s) in flight; an idle server has {idle} and none')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-24-1: a request whose handler ends in CancelledError while the server keeps serving is never '
+    'answered, and nothing is logged: RPCServer._handle_request catches Exception only (clientserver.py:1432) '
+    'and _dispatch re-raises (1370-1371). The caller waits out its whole RPC timeout and is told "timed out ... '
+    'outcome UNKNOWN" about a request the server knows has failed'))
+def test_a_request_that_ends_cancelled_inside_its_handler_is_answered_with_an_error(rpc):
+    """An undecodable request is answered with an error rather than left to
+    time out (the dispatcher's ``_reject_request``); so is a handler that
+    raises. A handler whose awaited work was cancelled is the one failure the
+    caller is told nothing about.
+
+    How it is read without a timer: the request has ended (the server lists
+    nothing in flight) before a second ordinary request is sent, so a reply to
+    it - were there one - is on the wire ahead of that request's reply."""
+    received = {}
+
+    def answered(req_id):
+        """Read until ``req_id`` is answered. Not an assertion: a strict xfail
+        expects its own to fail, and must not hide a server that went deaf."""
+        while req_id not in received:
+            replies = rpc.replies(1)
+            if not replies:
+                raise LookupError(f'{req_id} was never answered: the server stopped reading')
+            received[replies[0]['req_id']] = replies[0]
+
+    cancelled = rpc.send('cancelled')
+    answered(rpc.send('answered'))
+    deadline = time.monotonic() + 10
+    while (rpc.in_flight() or not rpc.on_loop(lambda: rpc.service.abandoned)) and time.monotonic() < deadline:
+        time.sleep(0.005)
+    if rpc.on_loop(lambda: rpc.service.abandoned) != 1 or rpc.in_flight():
+        raise LookupError('the request did not end cancelled inside its handler: nothing is shown')
+    answered(rpc.send('answered'))
+    assert cancelled in received, 'the request ended cancelled inside its handler and its caller was never told'
+    assert received[cancelled]['error'] is True, received[cancelled]
