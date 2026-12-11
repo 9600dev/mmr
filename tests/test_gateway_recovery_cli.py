@@ -248,6 +248,10 @@ def test_text_from_the_service_cannot_smuggle_markup_into_the_terminal():
 def _status(monkeypatch, capsys, result, argv=('status',)):
     """`mmr status` as the CLI runs it: the parser, the dispatcher, the console."""
     monkeypatch.delenv('MMR_ROLE', raising=False)
+    # The dispatcher records --json in a module global and leaves it there:
+    # put back what was there, or every later test that prints for people
+    # (in whatever file runs next) prints JSON instead.
+    monkeypatch.setattr(mmr_cli, '_json_mode', mmr_cli._json_mode)
     mmr = Mock()
     mmr.status.return_value = result
     assert mmr_cli.dispatch(mmr, mmr_cli.build_parser().parse_args(list(argv))) is True
