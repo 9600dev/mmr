@@ -16,7 +16,12 @@ limit dropped, and with ``sell_option`` sending nothing at all and reporting
 success.
 
 What is stated, for ALL underlyings, expiry dates, strikes, rights, sizes and
-price instructions:
+price instructions - a price instruction being ONE of two: at market, or at a
+limit. An order that states both is two instructions, and what becomes of it
+is not stated here: it is the option twin of BUG-77 and the owner's decision
+22 (refuse the pair, and at which layer), and what happens today is pinned by
+name among the examples (tests/test_cli_options_dispatch.py and
+tests/test_option_reply_envelope.py).
 
   1. IB is asked for the option that was named.
      It is asked about a contract of the SIZE the order is then sent on:
@@ -65,10 +70,12 @@ _rights = st.sampled_from(['C', 'P', 'c', 'p'])
 _quantities = st.one_of(st.integers(min_value=1, max_value=5_000),
                         st.floats(min_value=0.01, max_value=5_000, allow_nan=False, allow_infinity=False))
 _limits = st.integers(min_value=1, max_value=500_000).map(lambda cents: cents / 100)
-# (limit price, market flag): at market, at a limit, and the pair that states both.
+# (limit price, market flag): at market, or at a limit - the two instructions
+# an order can carry. The pair that states both is left to the named pins
+# among the examples (owner decision 22): a statement here that it is
+# forwarded would go red against the implementation that refuses it.
 _prices = st.one_of(st.tuples(st.none(), st.just(True)),
-                    st.tuples(_limits, st.just(False)),
-                    st.tuples(_limits, st.just(True)))
+                    st.tuples(_limits, st.just(False)))
 _con_ids = st.integers(min_value=1, max_value=2**31 - 1)
 
 
