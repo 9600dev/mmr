@@ -4186,9 +4186,11 @@ class Trader():
     ) -> Observable[Trade]:
         """``allow_open=False`` means this path may reduce a position but may
         not open one. The RPC layer sets it when ``require_proposal_approval``
-        is on: a close must never be blocked behind a proposal, but the
-        OPENING half of a position-crossing order is a new trade and has to go
-        through propose → approve like any other."""
+        is on - for EVERY direct order, whatever its own earlier look at the
+        position concluded: a close must never be blocked behind a proposal,
+        but the OPENING half of a position-crossing order, and an order no
+        share of which reduces the position read below, are new trades and
+        have to go through propose → approve like any other."""
         # The snapshot is only NEEDED to size an amount without a limit price.
         # A quantity-specified order (every `mmr close`, `sell --quantity`)
         # does not use it for the order at all — yet a failed snapshot used to
@@ -4320,9 +4322,18 @@ class Trader():
             # open, and `allow_open=False` was only enforced inside the flip
             # branch — so it went on to the executioner without the approval
             # it requires.
+            #
+            # The text says what is known HERE and no more. The request need
+            # never have been a reduction: with `require_proposal_approval` on
+            # the RPC layer withholds the authority from every direct order,
+            # including one its own pre-check could not size (a quantity of
+            # 0 / '' sent with an amount, sized above). And the requirement is
+            # not the only caller that withholds it: the journal-outage
+            # override in `_run_order_intent` does too.
             return rx.throw(ValueError(
-                'Opening exposure requires an approved proposal matching this exact order '
-                '(the position this order was to reduce is no longer held)'))
+                'Opening exposure requires an approved proposal '
+                '(this request carries no authority to open): '
+                'no share of this order reduces the position held now'))
 
         if plan.open_qty > 0:
             # Every order this path builds carries the outside-regular-hours

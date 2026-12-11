@@ -154,6 +154,19 @@ class TraderServiceApi(RPCHandler):
         # split itself was written. One resolver now answers for both.
         allow_open = True
         if getattr(self.trader, 'require_proposal_approval', False):
+            # With the requirement on, this path never hands the server
+            # authority to open - whatever the pre-check below concludes. The
+            # pre-check reads the position ONCE, here; the server reads it
+            # again under the account order lock, after the journal claim and
+            # a quote wait, and places what reduces the position it finds
+            # THERE. Forwarding True for "a pure reduction, as seen here" let
+            # a close whose position had gone in between (its stop filled, a
+            # second close landed) go out as an open with no approved
+            # proposal, and let a request the pre-check cannot size - a
+            # quantity of 0 / 0.0 / False / '' sent with an amount - through
+            # to be sized from the amount and opened. The pre-check remains
+            # an early refusal; it is no longer what withholds the authority.
+            allow_open = False
             if quantity is None:
                 try:
                     tick = await self.trader.client.get_snapshot(contract)
