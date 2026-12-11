@@ -20,6 +20,22 @@ from hypothesis import example
 
 from trader.trading.order_math import reducible_quantity, whole_shares_for_notional
 
+# BUG-61, first half. Three properties of TestAValuationNeverSilentlyReadsZero are strict
+# xfails: the function still reports a product that underflows to zero as an evaluable $0.
+# The repair they describe was committed on 2026-12-11 and taken out again the same day,
+# because one reader of this valuation - the approved-amount match of the expressive RPC
+# handler - runs before an order is classified as an exit or an open, and with the repair it
+# refused an EXIT that today is placed (those requests are pinned, as they go out today, in
+# tests/test_notional_underflow_paths.py). Whether to accept that, to change the handler
+# together with the valuation, or to leave the valuation as it is, is the owner's decision.
+# The properties stay as they were written: they say what this class has always said, and
+# being strict they fail - loudly - the day the function is repaired, when the markers go.
+_BUG_61_UNDERFLOW = (
+    'decision needed: new, not yet numbered (second review of fix unit U07, 2026-12-11) - '
+    'BUG-61, first half: order_notional reports a product that underflows to zero as an '
+    'evaluable $0. Repairing it also changes what an approved amount covers, for an exit as '
+    'well as for an open; see tests/test_notional_underflow_paths.py')
+
 
 @settings(max_examples=500, deadline=None)
 @given(
@@ -306,16 +322,17 @@ class TestAValuationNeverSilentlyReadsZero:
         assert order_notional((1e200,), 1e200) == (0.0, False)
         assert order_notional((1e300,), 1e10, 1e10) == (0.0, False)
 
+    @pytest.mark.xfail(strict=True, reason=_BUG_61_UNDERFLOW)
     def test_an_underflowing_valuation_is_not_a_valuation(self):
         """The mirror of the overflow above. Pinned counterexample (2026-12-11,
         BUG-61).
 
         A price and a quantity that are each finite and positive can multiply
         to less than the smallest double, and the product rounds to 0.0. That
-        came back as ``(0.0, True)``: a $0 valuation reported with confidence,
+        comes back as ``(0.0, True)``: a $0 valuation reported with confidence,
         the one thing this class says never happens. A zero is free in a
         cumulative total and under every approval threshold, so with the
-        approver tier on such an order needed no key.
+        approver tier on such an order needs no key.
 
         The underflow returns ``(0.0, False)`` at the first usable candidate
         and does not go on to try the next one, exactly as the overflow does:
@@ -325,6 +342,7 @@ class TestAValuationNeverSilentlyReadsZero:
         from trader.trading.order_math import order_notional
         assert order_notional((1e-200,), 1e-200) == (0.0, False)
 
+    @pytest.mark.xfail(strict=True, reason=_BUG_61_UNDERFLOW)
     def test_half_of_the_smallest_double_is_not_a_valuation(self):
         """Pinned counterexample (2026-12-11, BUG-61): the smallest double
         there is, halved, sits exactly on the tie and the tie rounds to zero.
@@ -335,6 +353,17 @@ class TestAValuationNeverSilentlyReadsZero:
         assert order_notional((5e-324,), 0.5) == (0.0, False)
         assert order_notional((5e-324,), 1.0) == (5e-324, True)
 
+    def test_the_smallest_double_itself_is_a_valuation(self):
+        """The control of the property above, on its own so that it is checked
+        while that one is an expected failure (its first assertion is the one
+        that fails, so its second is not reached): a product that IS the
+        smallest double, or rounds up to it, is a number and a valuation -
+        whichever way the product that rounds to zero is decided."""
+        from trader.trading.order_math import order_notional
+        assert order_notional((5e-324,), 1.0) == (5e-324, True)
+        assert order_notional((5e-324,), 0.75) == (5e-324, True)
+
+    @pytest.mark.xfail(strict=True, reason=_BUG_61_UNDERFLOW)
     @settings(max_examples=1000, deadline=None)
     @given(
         candidates=st.lists(
