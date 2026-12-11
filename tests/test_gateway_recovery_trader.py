@@ -106,6 +106,35 @@ def _incident(trader, clock):
     _error(trader, 1100, LOST_TEXT)
 
 
+def _on_a_loop_until_handed_over(trader, event):
+    """Run one of the Trader's event coroutines on a loop, and keep that loop
+    alive until what its statement's write FOUND has been handed back to the
+    Trader - for a test that goes on to assert what the Trader did with it.
+
+    ``asyncio.run(trader.disconnected_event())`` followed by ``drain()`` does
+    not wait for that. The writer's thread hands its result to the loop with
+    ``call_soon_threadsafe``, which raises only once the loop is CLOSED: a
+    result that arrives after the loop's last iteration and before
+    ``close()`` is accepted and never run. The statement is on disk and
+    ``drain()`` returns True; ``_gateway_files_seen`` never happens. The
+    window is microseconds wide and a busy machine finds it (final review of
+    2026-12-11: twice in forty-five runs of this file, and with the write
+    delayed by 0.4 ms three times in fifty-six) - which made a mutation run
+    record two wrong watchdog scripts as killed that no test notices.
+
+    The service does not have the window: its loop does not close under a
+    write except at shutdown, and ``shutdown()`` waits for the write on the
+    loop, as this does. ``drain()`` returns after the writer's thread has
+    scheduled the hand-over, so the hand-over is ahead of it in the loop's
+    queue; the last line gives the loop one more turn all the same.
+    """
+    async def scenario():
+        await event()
+        assert await asyncio.to_thread(trader._gateway_marker.drain, 10.0)
+        await asyncio.sleep(0)
+    asyncio.run(scenario())
+
+
 def test_the_trader_s_part_is_the_nine_methods_the_documents_name():
     """CLAUDE.md ("Behaviours changed 2026-12-11", the bullet on what
     trader_service states) names the Trader's part of the recovery method by
@@ -1368,8 +1397,7 @@ def test_the_statement_the_trader_writes_is_the_one_the_watchdog_counts(tmp_path
     assert len(said) == 1 and f'(spell {BOOT[:8]}/1)' in said[0]             # the ERROR that preceded the restart
     clock.advance(13)
     trader.client.ib.connected = False                                       # the container restarts: the socket drops
-    asyncio.run(trader.disconnected_event())
-    assert trader._gateway_marker.drain(10.0)
+    _on_a_loop_until_handed_over(trader, trader.disconnected_event)          # what follows is what the write FOUND
     assert _statement(guard.state).state == 'down'
     announced = [r.getMessage() for r in caplog.records if 'was restarted by its watchdog' in r.getMessage()]
     assert announced == [

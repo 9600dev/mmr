@@ -297,6 +297,24 @@ MUTANTS = [
 ]
 
 
+def failed_tests(output: str) -> list:
+    """The tests pytest says failed (``FAILED file::test[case] - why``; an
+    ERROR counts too), as ``file::test[case]``. Printed with every result: a
+    selector can name several tests, and KILLED only says that one of them
+    failed - by the rule, or by itself (scripts/watchdog_shell_mutants.py has
+    the case that showed the difference)."""
+    names, summary = [], False
+    for line in output.splitlines():
+        # Only pytest's own summary: a captured log line starts with `ERROR `
+        # too, and these tests fail with the trader's ERROR lines in the output.
+        summary = summary or 'short test summary info' in line
+        if summary and line.startswith(('FAILED ', 'ERROR ')):
+            name = line.split(' ', 1)[1].split(' - ', 1)[0].strip()
+            path, separator, test = name.partition('::')
+            names.append(path.rsplit('/', 1)[-1] + separator + test)
+    return names
+
+
 def _copy_of_the_tracked_tree(target: Path) -> None:
     """The files git tracks (and the ones it does not ignore), as they are in
     the working tree. Not the virtualenv, not caches."""
@@ -359,7 +377,9 @@ def main() -> int:
                 killed += 1
             else:
                 problems.append(name)
-            print(f'{"KILLED  " if dead else "SURVIVED"} {name}  [-k {selector}] {" ".join(tail)}', flush=True)
+            by_what = failed_tests(proc.stdout)
+            print(f'{"KILLED  " if dead else "SURVIVED"} {name}  [-k {selector}] {" ".join(tail)}'
+                  + (f'  <- {", ".join(by_what)}' if by_what else ''), flush=True)
     print(f'{killed} of {len(chosen)} mutants killed by their named tests')
     if problems:
         print('NOT KILLED: ' + '; '.join(problems), file=sys.stderr)

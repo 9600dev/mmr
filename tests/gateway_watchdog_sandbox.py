@@ -16,6 +16,9 @@ with ``x='0+a[$(id)]'`` bash calls ``id`` and reads 0.)
 The probe stub also plays the world between two checks: before it answers it
 installs the statement trader_service would have written by then (or a FIFO or
 a directory in its place) and creates or removes the operator's hold file.
+Anything else that has to change between two checks of ONE run - ``jts.ini``,
+the cooldown stamp - is done by a probe that wraps the stub
+(``Guard.probe_that_first``).
 
 The ``date`` stub is the gateway's clock. It can fail (exit 1: no clock), and
 it can ANSWER with something that is not a time - the other half of "a
@@ -279,6 +282,28 @@ os.environ['PATH'] = os.pathsep.join(part for part in os.environ['PATH'].split(o
                                      if part != {str(self.bin)!r})
 os.execvp('mv', ['mv'] + sys.argv[1:])
 ''')
+
+    def probe_that_first(self, check, action):
+        """A probe for ``run(probe=...)`` that changes the world ITSELF before
+        it answers at check number ``check`` (1-based), and at every check
+        answers as the stub does (it runs the stub, so the statements, the
+        holds and ``published()`` work as usual).
+
+        ``action`` is one line of Python with the stubs' names in scope
+        (``os``, ``Path``, ``json``). For what the tables of ``run`` cannot
+        do between two checks of one run - they install statements and holds
+        - such as removing ``jts.ini`` or the cooldown stamp: what one check
+        FOUND there must not be what the next check believes.
+        """
+        world = self.root / 'world.py'
+        world.write_text(self.common + f'''
+if sum(row[0] == 'probe' for row in history) == {check - 1}:
+    {action}
+''')
+        wrapper = self.root / 'world probe.sh'
+        wrapper.write_text('#!/bin/bash\n' + shlex.quote(sys.executable) + ' ' + shlex.quote(str(world))
+                           + ' || exit 125\nexec bash ' + shlex.quote(str(self.probe)) + '\n')
+        return wrapper
 
     def log_lines(self):
         return self.restart_log.read_text().splitlines() if self.restart_log.exists() else []

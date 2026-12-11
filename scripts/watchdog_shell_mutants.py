@@ -42,8 +42,24 @@ run against a copy of it - tests/test_gateway_wrong_code_lists.py holds that
 list complete): about seven minutes for a survivor. The second leaves out the case written for the entry: an entry
 that is killed there too was already held, and one that survives is why its
 case exists (s60, s62-s64 and s67-s70 survived it on 2026-12-11; s48-s50,
-s53 under bash 3.2 and s54 are the second review's). A new line in the script
-gets its wrong version here, and both runs, in the same commit.
+s53 under bash 3.2 and s54 are the second review's; s75-s80 the final
+review's). A new line in the script gets its wrong version here, and both
+runs, in the same commit.
+
+READ WHICH TEST FAILED. Every line ends with the test(s) pytest named
+(`<- file::test[case]`). KILLED means "a test failed", and with --every-test
+that can be a test that fails by itself: the final review recorded two
+survivors as killed because the closed-loop test of the trader failed for a
+reason of its own, twice in forty-five runs of its file under load (a
+hand-off to an event loop that was being closed; fixed in the test). A kill
+by a test that has nothing to do with the change is a run to repeat.
+
+AND A CASE HOLDS A RULE ONLY AGAINST THE WRONG SCRIPTS IT WAS TRIED ON. s78
+and s79 are second wrong versions of rules that s67 and s69 already "held":
+the case written for s67 made the old state file unwritable, which stops `>`
+and not `cp -f`; the case for s69 used one trader_service, so a spell known
+by its number alone passed. When a case is written for an entry, ask what
+OTHER script would pass it.
 """
 from __future__ import annotations
 
@@ -337,6 +353,41 @@ MUTANTS = [
      'declined() {    # declined VERDICT\n    upstream_verdict=$1\n',
      'declined() {    # declined VERDICT\n    if [ "$cause" = upstream ]; then upstream_verdict=$1; fi\n',
      'declines_is_published or closed_checks_stop_at_three'),
+    # -- found by the final review of 2026-12-11, the same way once more (each passed EVERY test of the watchdog
+    #    under both shells; the script was right and is unchanged). Three ways in which what one check FOUND is
+    #    what the next check believes - the class of s62 - where no case changed the world between two checks --
+    ('s75 what one check found reachable is believed at the next (jts.ini gone at the deciding check: the restart '
+     'is requested at a check at which nothing was probed)',
+     "    local line section='' host='' port='' result=0\n    reach=unknown\n",
+     "    local line section='' host='' port='' result=0\n",
+     'found_reachable'),
+    ('s76 the stamp read at one check is the stamp at the next (one the operator removed still suppresses both '
+     'triggers, or is used as a number)',
+     '    last_restart=0\n    if [ -e "$STATE_FILE" ]; then',
+     '    last_restart=${last_restart:-0}\n    if [ -e "$STATE_FILE" ]; then',
+     'stamp_that_was_removed'),
+    ('s77 a restart is recorded against the last statement that was READ, whichever trigger requested it',
+     '    if [ "$cause" = upstream ]; then statement=$st_line; fi\n',
+     '    if [ -n "$st_line" ]; then statement=$st_line; fi\n',
+     'recorded_against_no_statement'),
+    # -- ... and three rules that had a case and a wrong script, and were held against that ONE wrong script,
+    #    not against the rule: another wrong script passed --
+    ('s78 the state file is copied over the old one (s67 writes with `>`, which an unwritable file stops; `cp -f` '
+     'replaces a file it cannot open and rewrites in place one it can - on a gateway, always)',
+     '&& chmod 0644 "$temporary" 2>/dev/null && mv -f "$temporary" "$WATCHDOG_FILE" 2>/dev/null; then',
+     '&& chmod 0644 "$temporary" 2>/dev/null && cp -f "$temporary" "$WATCHDOG_FILE" 2>/dev/null '
+     '&& rm -f "$temporary"; then',
+     'never_written_through'),
+    ('s79 a would-be restart is recorded once per spell NUMBER (s69 records the first and no later one; this one '
+     'drops the first loss stated by another trader_service, whose spells start at 1 again)',
+     '        if [ "$would_reported" != "$st_boot/$st_spell" ]; then\n            would_reported="$st_boot/$st_spell"\n',
+     '        if [ "$would_reported" != "$st_spell" ]; then\n            would_reported="$st_spell"\n',
+     'another_trader_service'),
+    ('s80 a statement whose need is the upper bound itself is refused (s47 drops the range; 86400 is what '
+     'gateway_recovery.parse accepts and what a trader_service set to it writes)',
+     '    if [ "$st_need" -lt 60 ] || [ "$st_need" -gt 86400 ]; then return 2; fi\n',
+     '    if [ "$st_need" -lt 60 ] || [ "$st_need" -ge 86400 ]; then return 2; fi\n',
+     'threshold_is_the_one and 86400'),
 ]
 
 
@@ -346,6 +397,31 @@ def _pytest(tests, expression, env, cwd):
     if expression:
         command += ['-k', expression]
     return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
+
+
+def failed_tests(output: str) -> list:
+    """The tests pytest says failed, from the lines of its short summary
+    (``FAILED file::test[case] - why``; an ERROR counts too), as
+    ``file::test[case]``.
+
+    A wrong script is KILLED when a test fails - any test. With --every-test
+    that is the point, and it is also how a kill can be said for a wrong
+    script that nothing notices: a test that fails by itself now and then.
+    The final review of 2026-12-11 recorded two survivors as killed that way
+    (the closed-loop test of the trader, at a rate of two in forty-five under
+    load) and found it only by running them again; `1 failed, 83 passed` does
+    not say which test it was. The name does: a kill by a test that has
+    nothing to do with the change is a run to repeat, not a result."""
+    names, summary = [], False
+    for line in output.splitlines():
+        # Only pytest's own summary: a captured log line starts with `ERROR `
+        # too, and the trader's tests fail with its ERROR lines in the output.
+        summary = summary or 'short test summary info' in line
+        if summary and line.startswith(('FAILED ', 'ERROR ')):
+            name = line.split(' ', 1)[1].split(' - ', 1)[0].strip()
+            path, separator, test = name.partition('::')
+            names.append(path.rsplit('/', 1)[-1] + separator + test)
+    return names
 
 
 def main() -> int:
@@ -401,7 +477,11 @@ def main() -> int:
             killed += 1
         else:
             problems.append(name)
-        print(f'{"KILLED  " if dead else "SURVIVED"} {name}  [{asked}] {" | ".join(tail[-len(runs):])}', flush=True)
+        # ... and WHICH test failed: `1 failed, 83 passed` is the same line for the
+        # case that holds the rule and for a test that fails by itself.
+        by_what = [test for run in runs for test in failed_tests(run.stdout)]
+        print(f'{"KILLED  " if dead else "SURVIVED"} {name}  [{asked}] {" | ".join(tail[-len(runs):])}'
+              + (f'  <- {", ".join(by_what)}' if by_what else ''), flush=True)
     by = 'some test of the watchdog' if args.every_test else 'their named table cases'
     print(f'{killed} of {len(chosen)} mutants killed by {by} ({args.bash})')
     if problems:

@@ -87,6 +87,45 @@ def test_the_runner_that_asks_every_test_names_the_files_that_run_the_script():
     assert executing == asked
 
 
+PYTEST_SAYS = '''\
+........................................................................ [ 85%]
+...........F
+=================================== FAILURES ===================================
+___ test_the_statement_the_trader_writes_is_the_one_the_watchdog_counts ___
+E       AssertionError: assert [] == ['gateway rec...disconnected']
+------------------------------ Captured log call -------------------------------
+ERROR    trading_runtime:trading_runtime.py:4568 the gateway has been logged out of IBKR for 600s with its API port up: IB reported the connection lost (1100) - and (spell cccccccc/1): the watchdog restarts the gateway container
+=========================== short test summary info ============================
+FAILED tests/test_gateway_recovery_trader.py::test_the_statement_the_trader_writes_is_the_one_the_watchdog_counts - AssertionError: assert [] == ['gateway rec...disconnected']
+FAILED tests/test_ib_gateway_watchdog_session.py::test_a_stamp_that_was_removed_is_no_stamp_at_the_next_check[in the future-session] - assert 0 == 42
+ERROR tests/test_gateway_recovery_drill.py - ImportError: no such module
+!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!
+1 failed, 83 passed in 3.93s
+'''
+
+
+@pytest.mark.parametrize('runner', [SHELL, GLUE], ids=['watchdog_shell_mutants', 'gateway_glue_mutants'])
+def test_the_runners_say_which_test_failed(runner):
+    """KILLED means that a test failed - and `1 failed, 83 passed` is the
+    same line for the case that holds the rule and for a test that fails by
+    itself. The final review of 2026-12-11 recorded two wrong scripts as
+    killed that no test notices: the closed-loop test of the trader failed
+    for a reason of its own (twice in forty-five runs of its file) and the
+    runner did not say that it was THAT test. Both runners end every line
+    with the names; a kill by a test that has nothing to do with the change
+    is a run to repeat."""
+    assert runner.failed_tests(PYTEST_SAYS) == [
+        'test_gateway_recovery_trader.py::test_the_statement_the_trader_writes_is_the_one_the_watchdog_counts',
+        'test_ib_gateway_watchdog_session.py::test_a_stamp_that_was_removed_is_no_stamp_at_the_next_check'
+        '[in the future-session]',
+        'test_gateway_recovery_drill.py']
+    # (not the trader's own ERROR lines, which pytest shows with a failure: only its summary)
+    assert runner.failed_tests('300 passed in 401.12s (0:06:41)\n') == []
+    # ... and it is what main() prints: the names are on the line of the result
+    source = (ROOT / 'scripts' / f'{runner.__name__}.py').read_text()
+    assert "<- {\", \".join(by_what)}" in source and 'failed_tests(' in source.split('def main()')[1]
+
+
 @pytest.mark.parametrize('document,sentence', [
     ('CLAUDE.md', 'holds {shell} wrong scripts'),
     ('CLAUDE.md', '({glue} changes, each made in a temporary copy of the checkout'),

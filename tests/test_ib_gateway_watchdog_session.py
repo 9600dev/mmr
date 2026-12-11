@@ -17,14 +17,24 @@ does not reach bash). ``tests/test_gateway_watchdog_reference.py`` samples
 histories against the reference model on top; it is not the guard.
 
 "Each rule has a case" is a claim about THESE TESTS, and reading them does not
-check it. Two reviews, and a pass made after them, each found rules that the
-script had and that no case held (2026-12-11): a clock that could only FAIL
-and never answer with something that is not a time; a count that survived a
-check at which nothing could be believed; what one check concluded, carried
-into the next; which of two reasons is named. It is checked by changing the
-script and running EVERY test against the change -
+check it. Three reviews, and a pass made after the second, each found rules
+that the script had and that no case held (2026-12-11): a clock that could
+only FAIL and never answer with something that is not a time; a count that
+survived a check at which nothing could be believed; what one check concluded,
+carried into the next; which of two reasons is named; and, by the last
+review, what one check FOUND - reachable, a stamp, a statement - believed at
+the next, where no case changed the world between two checks of one run
+(``Guard.probe_that_first`` does). It is checked by changing the script and
+running EVERY test against the change -
 ``scripts/watchdog_shell_mutants.py --every-test`` - and a rule added to the
 script gets its case here and its wrong version there in the same commit.
+
+A case holds its rule only against the wrong scripts it was tried on. Two
+rules here had a case and a wrong script and were not held: "the state file is
+replaced, never rewritten" by a case that made the old file unwritable (which
+stops ``>`` and not ``cp -f``), "one would-restart line per spell" by a case
+with one trader_service (so a spell known by its number alone passed). When a
+case is written, ask what OTHER script would pass it.
 
 ``tests/test_ib_gateway_watchdog.py`` (the API-port trigger) is not edited:
 the existing contract is shown intact by an untouched file.
@@ -134,8 +144,14 @@ def test_a_statement_that_is_not_old_enough_waits_and_keeps_its_place(guard):
 
 
 @pytest.mark.parametrize('held,need,fires', [(599, 600, False), (600, 600, True), (59, 60, False), (60, 60, True),
-                                             (700, 900, False), (900, 900, True)])
+                                             (700, 900, False), (900, 900, True), (86400, 86400, True)])
 def test_the_threshold_is_the_one_in_the_statement(guard, held, need, fires):
+    """60 and 86400 are the bounds of `need` themselves: what
+    ``gateway_recovery.parse`` accepts (NEED_MIN_S, NEED_MAX_S) and what a
+    trader_service configured at either end writes. A statement at a bound is
+    a statement. (Refused cases on each side of the range - 59, 86401 - and
+    an accepted one at 60 only left the script free to read every statement
+    of a trader_service set to 86400 as `invalid`, and never restart for it.)"""
     result, _ = guard.run([statement(seq=10, held=held, need=need), statement(seq=20, held=held, need=need),
                            statement(seq=30, held=held, need=need)])
     assert (result.returncode == 42) is fires, said(result)
@@ -491,6 +507,21 @@ def test_the_port_trigger_is_unchanged_by_a_lost_statement(guard):
     assert guard.echo_fields()['verdict'] == 'api-port-closed'
 
 
+def test_a_port_restart_is_recorded_against_no_statement_whatever_was_read_before(guard):
+    """One check counts a statement; then the port closes and stays closed.
+    The restart is the API-port trigger's, and its line in `restart_log` ends
+    ` :: -`: it was requested on no statement. trader_service reads that line
+    to say why its socket dropped. (A monitor that recorded the last statement
+    it had READ wrote `cause=api-port ... :: mmr-upstream-v1 state=lost ...`,
+    against a statement of three checks earlier. In every other case here a
+    port restart starts with no statement read at all.)"""
+    result, _ = guard.run(lost_run(1) + ['KEEP'] * 3, codes=[0, 1, 1, 1])
+    assert result.returncode == 42, said(result)
+    assert '1/3 checks' in said(result)                                  # a statement WAS read, at the first check
+    assert guard.log_lines() == [f'mmr-restart-v1 at={NOW} cause=api-port action=restart gateway=paper '
+                                 'policy=restart checks=3 :: -']
+
+
 def test_a_healthy_port_clears_the_port_streak_as_before(guard):
     result, _ = guard.run([None] * 5, codes=[1, 1, 0, 1, 1])
     assert result.returncode == 0 and 'native API listener recovered' in said(result)
@@ -686,6 +717,36 @@ def test_a_fifo_in_place_of_the_stamp_does_not_block_the_monitor(guard):
     assert guard.echo_fields()['verdict'] == 'bad-restart-state'
 
 
+@pytest.mark.parametrize('trigger', ['session', 'api-port'])
+@pytest.mark.parametrize('stamp', ['in the future', 'not a stamp'])
+def test_a_stamp_that_was_removed_is_no_stamp_at_the_next_check(guard, trigger, stamp):
+    """What the stamp said at one check is not what it says at the next. An
+    invalid stamp, and one in the future, stop BOTH triggers until a person
+    ends it, and the operator's guide says how: remove the file - "the
+    watchdog then restarts the gateway at its next check". Here it is removed
+    after the first check that was declined, and the next check requests the
+    restart. (A monitor that went on holding what it had READ kept both
+    triggers at `restart suppressed by 1800s cooldown` at every later check
+    for a stamp in the future, and for an invalid one used the text as a
+    number. No other case here changes the stamp between two checks of one
+    run.)"""
+    guard.stamp.write_text(f'{NOW + 86_400}\n' if stamp == 'in the future' else 'not a stamp\n')
+    probe = guard.probe_that_first(4, f'os.unlink({str(guard.stamp)!r})')
+    if trigger == 'session':
+        result, _ = guard.run(lost_run(5), probe=probe)
+    else:
+        result, _ = guard.run([None] * 5, codes=[1] * 5, probe=probe)
+    assert result.returncode == 42, said(result)                         # at the fourth check
+    declined = 'restart suppressed by 1800s cooldown' if stamp == 'in the future' else \
+        'invalid restart state; not intervening'
+    assert said(result).count(declined) == 1                             # at the third check, and only there
+    assert said(result).count('not intervening') == (1 if stamp == 'not a stamp' else 0)
+    assert guard.stamp.read_text() == f'{NOW}\n'
+    cause = 'upstream' if trigger == 'session' else 'api-port'
+    assert [line.split()[2:4] for line in guard.log_lines()] == [[f'cause={cause}', 'action=restart']]
+    assert result.stderr == '', result.stderr                            # and the shell had nothing to say about it
+
+
 def test_a_stamp_that_cannot_be_written_authorises_nothing(guard):
     guard._executable(guard.bin / 'mv', 'raise SystemExit(1)\n')
     result, _ = guard.run(lost_run(3))
@@ -876,6 +937,27 @@ def test_a_second_spell_seen_by_the_same_monitor_is_recorded_too(guard):
     assert not guard.stamp.exists()
 
 
+def test_the_first_spell_of_another_trader_service_is_recorded_too(guard):
+    """A spell is one trader_service's: `boot` AND `spell`. Every
+    trader_service numbers its spells from 1, so the first loss stated after
+    ANY trader restart is spell 1 again - and on a gateway that only reports
+    (one monitor for days) it is another line of `restart_log`, as the first
+    was. (The case above uses one boot, spells 1 and 2: a monitor that knew a
+    spell by its NUMBER alone passed it, and dropped the would-restart line
+    of the first outage after a trader restart from the file the operator
+    reads before arming.)"""
+    first = lost_run(3, mode='live')
+    second = lost_run(3, mode='live', boot=OTHER_BOOT, start_seq=5)       # spell 1 again, of another process
+    result, _ = guard.run(first + [statement(state='ok', seq=50, mode='live')] + second, mode='live')
+    assert result.returncode == 0, said(result)
+    assert said(result).count('a restart would be requested now; not intervening') == 2
+    assert '(spell aaaaaaaa/1 since' in said(result) and '(spell bbbbbbbb/1 since' in said(result)
+    lines = guard.log_lines()
+    assert len(lines) == 2 and all(' cause=upstream action=would-restart ' in line for line in lines), lines
+    assert lines[0].endswith(first[2].strip()) and lines[1].endswith(second[2].strip())
+    assert not guard.stamp.exists()
+
+
 def test_report_mode_reports_only_what_would_really_happen(guard):
     guard.stamp.write_text(f'{NOW - 60}\n')
     result, _ = guard.run(lost_run(3), policy='report')
@@ -980,6 +1062,29 @@ def test_only_a_regular_readable_jts_ini_is_ever_opened(guard, kind):
     finally:
         if kind == 'unreadable':
             guard.jts.chmod(0o644)
+
+
+@pytest.mark.parametrize('what', ['is removed', 'loses its Peer line'])
+def test_what_one_check_found_reachable_is_not_what_the_next_check_believes(guard, what):
+    """IBKR's login server answered at two counted checks. Before the third -
+    the deciding one - jts.ini is gone, or names no Peer any more: nothing can
+    be probed at that check, so the monitor cannot tell, says so, and restarts
+    nothing. It does not go on believing the check before. (A monitor that
+    kept the last answer REQUESTED THE RESTART at that check - exit 42, the
+    stamp written, `3/3 checks; IBKR login server: ok` logged for a check at
+    which nothing was probed. In every other case here jts.ini is one file
+    for a whole run.)"""
+    change = (f'os.unlink({str(guard.jts)!r})' if what == 'is removed'
+              else f"Path({str(guard.jts)!r}).write_text('[Communication]\\nRegion=usr\\n')")
+    result, events = guard.run(lost_run(4), probe=guard.probe_that_first(3, change))
+    assert result.returncode == 0, said(result)
+    assert said(result).count('IBKR login server: ok)') == 2 and said(result).count('IBKR login server: unknown)') == 2
+    assert said(result).count('cannot tell whether IBKR is reachable (no Peer in jts.ini); not intervening') == 2
+    assert sum(row[0] == 'reach' for row in events) == 2                # two probes for four counted checks
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['verdict'], fields['checks']) for fields in after] == [
+        ('started', '0'), ('counting', '1'), ('counting', '2'), ('reach-unknown', '3'), ('reach-unknown', '3')]
 
 
 def test_the_peer_is_read_with_windows_line_endings(guard):
@@ -1100,6 +1205,27 @@ def test_the_state_file_is_replaced_never_rewritten(guard):
     assert result.returncode == 0, said(result)
     assert guard.echo_fields()['verdict'] == 'says-ok'
     assert oct(guard.echo.stat().st_mode & 0o777) == '0o644'
+    assert [path.name for path in guard.state.iterdir() if path.name.startswith('.')] == []
+
+
+def test_the_state_file_is_never_written_through_the_old_one(guard):
+    """The same rule where it matters: on a gateway the old file is the
+    monitor's own, mode 0644, and CAN be written in place. A second name for
+    it shows what happened to it: a rename leaves the old file exactly as it
+    was and puts another in its place; anything written in place changes it
+    under whoever is reading. (The case above makes the old file unwritable,
+    and that only tells `>` from a rename: `cp -f` answers a file it cannot
+    open by removing it, which IS a replacement there - and it truncates and
+    rewrites the file at every check wherever it can open it, which on a
+    gateway is always.)"""
+    guard.echo.write_text('what an earlier monitor left\n')
+    old = guard.root / 'the old file by another name'
+    os.link(guard.echo, old)
+    result, _ = guard.run([statement(state='ok', seq=5)])
+    assert result.returncode == 0, said(result)
+    assert guard.echo_fields()['verdict'] == 'says-ok'
+    assert old.read_text() == 'what an earlier monitor left\n'           # never written through
+    assert old.stat().st_ino != guard.echo.stat().st_ino                 # replaced, not rewritten
     assert [path.name for path in guard.state.iterdir() if path.name.startswith('.')] == []
 
 
