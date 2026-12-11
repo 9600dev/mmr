@@ -38,7 +38,7 @@ risk gate and placement chokepoint, on BOTH order paths (the direct
 
 Statements that need an owner decision (decision 18) are written as strict
 xfails with that reason: what a WRITTEN option is valued at (today the premium
-it collects - two statements), and whether forex stays unbounded under the
+it collects - three statements), and whether forex stays unbounded under the
 shipped default limits (one order, and a sequence of them under a daily cap).
 
 Fixtures are not unit: multipliers 100 and 50, a pair whose two currencies are
@@ -56,7 +56,7 @@ from non_stock_harness import (
     started_trader,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
-from non_stock_harness import same_name_as
+from non_stock_harness import same_name_as, stock
 
 SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
 PATHS = ('direct', 'expressive')
@@ -363,6 +363,41 @@ def test_the_value_of_a_written_option_never_falls_as_its_premium_falls(path, ri
         values.append(None if not placed else value)
     judged = [value for value in values if value is not None]   # a refusal is always acceptable
     assert judged == sorted(judged)
+    # ... and a value that is nothing does not fall either: each is at least
+    # the premium the ten contracts collect, which is what is seen today
+    credits = [10 * premium * 100 for premium in (5.00, 0.50, 0.05)]
+    assert all(value is None or value >= credit * (1 - 1e-9) for value, credit in zip(values, credits)), values
+
+
+def _value_the_size_check_saw_beside_the_underlying(path, call, quantity, premium, underlying_price):
+    """As ``_value_the_size_check_saw``, in a book that also knows the
+    option's underlying stock and quotes it at ``underlying_price``: what a
+    written call obliges is measured against that price."""
+    underlying = stock()
+    assert underlying.symbol == call.symbol and underlying.secType == 'STK'
+    trader = started_trader(
+        call, held=0, quote=(premium, round(premium * 1.1, 4), premium),
+        beside=[(underlying, 0, (underlying_price - 0.02, underlying_price + 0.02, underlying_price))])
+    seen = {}
+    evaluate = trader.risk_gate.evaluate
+    trader.risk_gate.evaluate = lambda **kwargs: (seen.update(kwargs), evaluate(**kwargs))[1]
+    run(send(trader, path, call, 'SELL', quantity, premium))
+    return seen.get('position_value'), placed_orders(trader)
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 18 - a written call is valued at the premium it '
+                                       'collects, not at what it obliges (ten calls written on a stock at '
+                                       '10.00 count as 500 and oblige the delivery of 10,000 of stock)')
+@pytest.mark.parametrize('path', PATHS)
+def test_a_written_call_is_judged_on_what_it_obliges_or_is_refused(path):
+    """Ten calls written on a stock that trades at 10.00 oblige the account
+    to deliver 10.00 x 100 x 10 = 10,000 of stock at today's price - the
+    whole size cap of a 100,000 account, and more without limit as the stock
+    rises. An order that cannot be judged on that is refused."""
+    underlying_price, contracts, multiplier = 10.0, 10, 100
+    value, placed = _value_the_size_check_saw_beside_the_underlying(
+        path, option(right='C'), contracts, premium=0.50, underlying_price=underlying_price)
+    assert placed == [] or value >= underlying_price * multiplier * contracts
 
 
 @pytest.mark.xfail(strict=True, reason='decision needed: 18 - forex is bounded by nothing under the shipped '
