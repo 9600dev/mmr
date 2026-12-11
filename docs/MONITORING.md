@@ -356,14 +356,14 @@ The first that applies:
 | verdict `stale` / `foreign` / `invalid` / `clock` | `the watchdog cannot use this statement (it last read it as <verdict>): nothing will be restarted until that is fixed` |
 | policy `restart`, the hold file exists | `an operator hold file is present: nothing will be restarted until it is removed` |
 | policy `restart`, verdict `unreachable` | `the watchdog is withholding the restart: at its last check IBKR's login server could not be reached from the gateway container, so a restart - also one made by hand - could not log in. It restarts the gateway once the server has answered at 2 consecutive checks` |
-| ... `settling` | `the watchdog is giving the gateway one more check to recover by itself, because IBKR's login server has only just become reachable from its container: it restarts the gateway at its next check if this still stands` |
-| ... `cooldown` | `the watchdog's 30-minute cooldown since its last restart of the gateway is holding this one back: it restarts the gateway when the cooldown ends, if this still stands` |
-| ... `reach-unknown` | `the watchdog is withholding the restart and will go on doing so: it cannot tell whether IBKR's login server is reachable from the gateway container (no usable Peer in the gateway's jts.ini, or its probe cannot run; the gateway log says which). Nothing will be restarted until that is fixed` |
-| ... `bad-restart-state` | `the watchdog cannot read its cooldown stamp (.mmr-recovery/last_restart is not a valid stamp): nothing will be restarted, by either of its triggers, until that file is repaired or removed` |
-| ... `restart-state-unavailable` | `the watchdog cannot write its cooldown stamp in .mmr-recovery: nothing will be restarted, by either of its triggers, until it can` |
-| ... `probe-unavailable` / `api-port-closed` | the watchdog is not reading the statement: its own probe of the API port cannot run / found the port closed |
+| ... `settling` | `the watchdog is withholding the restart: IBKR's login server has only just become reachable from the gateway container, and the gateway gets one more check to recover by itself. It restarts the gateway at its next check if this still stands` |
+| ... `cooldown` | `the watchdog is withholding the restart: it is inside the 30-minute cooldown of its last restart of the gateway. It restarts the gateway when the cooldown ends, if this still stands` |
+| ... `reach-unknown` | `the watchdog is withholding the restart: it cannot tell whether IBKR's login server is reachable from the gateway container (no usable Peer in the gateway's jts.ini, or its probe cannot run; the gateway log says which). Nothing will be restarted until that is fixed` |
+| ... `bad-restart-state` | `the watchdog is withholding the restart: it cannot read its cooldown stamp (.mmr-recovery/last_restart is not a valid stamp). Nothing will be restarted, by either of its triggers, until that file is repaired or removed` |
+| ... `restart-state-unavailable` | `the watchdog is withholding the restart: it cannot write its cooldown stamp in .mmr-recovery. Nothing will be restarted, by either of its triggers, until it can` |
+| ... `probe-unavailable` / `api-port-closed` | `the watchdog is withholding the restart: its own probe of the API port cannot run ...` / `... it found the gateway's API port closed at its last check, and it reads this statement only while the port is open. Its API-port trigger restarts the gateway after three such checks` |
 | policy `restart`, anything else | `the watchdog restarts the gateway container once it has read this at 3 consecutive checks (one every 300s; at most one restart per 30 minutes)` |
-| policy `report` | `the watchdog is REPORT ONLY on this gateway (live-not-armed) and will restart nothing; MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it` - followed, with verdict `unreachable`, by `At its last check IBKR's login server could not be reached from the gateway container: a restart - also one made by hand - could not log in` |
+| policy `report` | `the watchdog is REPORT ONLY on this gateway (live-not-armed) and will restart nothing; MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it` - followed, when an ARMED watchdog would not be restarting either, by `Armed, it would be withholding the restart as well: <what is in the way>` (the same clauses as above) |
 | policy `off` | `the watchdog's IBKR-session recovery is off (<reason>): nothing will be restarted` |
 
 The line at 600 s is said BEFORE the watchdog's third check, so on an armed
@@ -376,6 +376,15 @@ restart for as long as the watchdog withheld it - for good, with no `Peer` in
 `jts.ini` or an invalid cooldown stamp.) For a `partial` the block's `prospect`
 is `this is NOT being stated for automatic recovery - <reason> - so nothing will
 be restarted`, whatever the watchdog would do with a `lost`.
+
+On a gateway that only reports - the live default - the `Armed, it would be
+withholding the restart as well: ...` sentence is the thing to read before
+arming: it names what would have stopped an armed watchdog in this very
+incident (no usable `Peer`, an invalid stamp), and for a login server that is
+out of reach it also says what a restart made by hand would meet. The
+watchdog's own log then has `... not intervening` where a report-only gateway
+that WOULD have restarted says `REPORT ONLY (...): ... a restart would be
+requested now`, and `restart_log` gets no `would-restart` line.
 
 **Gateway container log** (`[gateway recovery]`): the policy at start; one line
 per counted check - `trader_service reports the IBKR session lost for Ns with the
@@ -449,7 +458,9 @@ uv run python scripts/gateway_glue_mutants.py
 ```
 
 It makes each of its wrong changes in a temporary copy of the checkout and
-fails if a test does not notice one (27 today, about three minutes). The
+fails if a test does not notice one (48 today, about three minutes: the wiring
+the review found unheld, what the trader says the watchdog will do, and every
+place the statement is published or its evidence gathered). The
 decisions themselves (`trader/trading/gateway_recovery.py`) are in the mutation
 scope: `scripts/run_mutation.sh`.
 
@@ -641,8 +652,9 @@ arrives after the competing session is genuinely gone (~5+ min).
     could not complete either, and the session may resume by itself when the
     network returns. Fix the network; the watchdog restarts the gateway once
     the server has answered at two consecutive checks, if it is still logged
-    out then. (`... is giving the gateway one more check to recover by itself`
-    is the first of those two: wait for the next check.)
+    out then. (`... has only just become reachable ..., and the gateway gets
+    one more check to recover by itself` is the first of those two: wait for
+    the next check.)
   - `... cannot tell whether IBKR's login server is reachable` (`cannot tell
     whether IBKR is reachable (no Peer in jts.ini)` or `<host:port>`): the
     watchdog will NEVER act. There is no usable `Peer=<host>:<port>` line in
@@ -659,14 +671,19 @@ arrives after the competing session is genuinely gone (~5+ min).
     `.mmr-recovery` (a directory created under another uid, a full disk);
     neither trigger restarts anything. Fix that (the watchdog then acts at its
     next check), or restart the gateway by hand.
-  - `the watchdog's 30-minute cooldown ... is holding this one back` (`restart
+  - `... it is inside the 30-minute cooldown of its last restart` (`restart
     suppressed by 1800s cooldown`): the gateway was restarted less than half an
     hour ago and is logged out AGAIN (or `last_restart` holds a time in the
     future: a clock that went backwards keeps the cooldown). The watchdog
     restarts it when the cooldown ends; a state that survives a restart needs
     a person - look at the gateway over VNC now.
-  - `the watchdog's own probe of the API port cannot run`: neither trigger can
-    act until the healthcheck script runs again in the gateway container.
+  - `... its own probe of the API port cannot run`: neither trigger can act
+    until the healthcheck script runs again in the gateway container.
+
+  On a gateway that only reports, the same clauses follow `Armed, it would be
+  withholding the restart as well:` - nothing restarts that gateway either
+  way, but fix what is named before arming it, and do not restart by hand into
+  a login server that is out of reach.
 
   Escalate at once as well, because nothing will restart the gateway:
   - the ERROR `... NOT being stated for automatic recovery: <reason>`
