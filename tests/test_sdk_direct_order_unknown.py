@@ -24,7 +24,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from agent_surface_harness import RecordingRpc, run_mmr, sdk_over
+from agent_surface_harness import RecordingRpc, no_role_from_the_shell, run_mmr, sdk_over  # noqa: F401 (fixture)
 from trader.common.reactivex import SuccessFail
 
 

@@ -31,13 +31,15 @@ import functools
 import inspect
 import io
 import json
+import subprocess
 from types import SimpleNamespace
 
 import pytest
 
 import trader.mmr_cli as cli
-from agent_surface_harness import (PARSER, AccountRpc, Holding, InProcessMmr, RecordingRpc, RecordingSdk, SentOrder,
-                                   load_helpers, run_mmr, sdk_over)
+from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGING_HELPERS,  # noqa: F401 (fixtures)
+                                   AccountRpc, Holding, InProcessMmr, RecordingRpc, RecordingSdk, SentOrder, cli_rows,
+                                   command_of, desk, load_helpers, no_role_from_the_shell, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 BUG_65 = pytest.mark.xfail(strict=True, reason=(
@@ -201,6 +203,20 @@ def test_the_sweep_covers_the_whole_helper_class():
     assert {'buy', 'sell', 'approve', 'close_all_positions', 'resize_positions', 'cli'} <= set(_every_helper_called())
 
 
+def test_the_state_changing_helpers_are_exactly_those_whose_command_changes_state():
+    """The list that every "for every state-changing helper" table is checked
+    against (budgets, verdicts), checked itself: a helper is on it exactly when the
+    command it starts is one of the CLI's state-changing commands. A new helper that
+    sends `protect`, `to-market` or `close` joins the list - and with it those
+    tables - or this fails."""
+    starts = {name: {command_of(run.cli_argv) for run in runs if 'trader.mmr_cli' in run.argv}
+              for name, runs in _every_helper_called().items() if name != 'cli'}
+    assert {name for name, commands in starts.items() if commands & STATE_CHANGING_COMMANDS} == STATE_CHANGING_HELPERS
+    assert STATE_CHANGING_COMMANDS <= {(row.command, row.action) for row in cli_rows()}     # each is a real command
+    assert starts['close_all_positions'] == {('close-all-positions', None)}
+    assert starts['strategy_undeploy'] == {('strategies', 'undeploy')} and starts['portfolio'] == {('portfolio', None)}
+
+
 def test_the_helper_never_deploys_an_auto_executing_strategy():
     """A deployment made through the helper is signal-only: `--auto-execute` is the
     operator's flag (and the gauntlet's), not the agent's."""
@@ -218,6 +234,85 @@ def test_the_escape_hatch_splits_like_a_shell_and_keeps_a_quoted_argument_whole(
     module, fake = load_helpers()
     asyncio.run(module.MMRHelpers.cli('propose AMD BUY --limit 165 --reasoning "a b c"'))
     assert fake.last.cli_argv == ['propose', 'AMD', 'BUY', '--limit', '165', '--reasoning', 'a b c']
+
+
+# --------------------------------------------------------------------------- the strategy roster
+
+def test_the_deploy_helper_adds_the_entry_it_was_given_and_the_runtime_is_asked_to_load_it(desk):
+    """`strategy_deploy` through the real handler, into a roster that already holds a
+    strategy: one entry is added, with the name, module, class, bar size, history,
+    universe and params the caller gave - never armed - the entry that was there is
+    untouched, and the runtime is asked, once, to load the new roster."""
+    helpers, fake = _helpers(desk.sdk)
+    asyncio.run(helpers.strategy_deploy('smi_bhp', universe='portfolio', bar_size='5 mins', days=30, paper_only=True,
+                                        module='strategies/smi_crossover.py', class_name='SMICrossOver',
+                                        params={'SESSION_TZ': 'Australia/Sydney'}))
+    kept, added = desk.roster_entries()
+    assert kept['name'] == desk.deployed
+    assert added == {'name': 'smi_bhp', 'module': 'strategies/smi_crossover.py', 'class_name': 'SMICrossOver',
+                     'bar_size': '5 mins', 'historical_days_prior': 30, 'paper_only': True, 'universe': 'portfolio',
+                     'params': {'SESSION_TZ': 'Australia/Sydney'}}
+    assert desk.rpc.names == ['reload_strategies'] and len(fake.runs) == 1
+
+
+def test_the_undeploy_helper_removes_the_strategy_it_names_and_no_other(desk):
+    """`strategy_undeploy(name)`: that entry leaves the roster, the other stays, the
+    runtime is asked to drop it and - when the runtime's snapshot no longer lists it
+    - the agent is told it is gone. (Sent as `strategies deploy`, the helper would
+    answer "already deployed" and remove nothing.)"""
+    helpers, fake = _helpers(desk.sdk)
+    asyncio.run(helpers.strategy_deploy('smi_bhp', universe='portfolio', module='strategies/smi_crossover.py',
+                                        class_name='SMICrossOver'))
+    desk.rpc.calls.clear()
+    desk.rpc.answers['reload_strategies'] = lambda: SuccessFail.success(obj=[SimpleNamespace(name='smi_bhp')])
+    answer = json.loads(asyncio.run(helpers.strategy_undeploy(desk.deployed)))
+    assert [entry['name'] for entry in desk.roster_entries()] == ['smi_bhp']
+    assert desk.rpc.names == ['reload_strategies']
+    assert answer == {'success': True, 'message': f'Undeployed strategy: {desk.deployed}'}
+    assert fake.last.cli_argv == ['--json', 'strategies', 'undeploy', desk.deployed]
+
+
+def test_undeploying_a_name_that_is_not_in_the_roster_changes_nothing_and_says_so(desk):
+    helpers, _ = _helpers(desk.sdk)
+    answer = json.loads(asyncio.run(helpers.strategy_undeploy('orb_gld')))
+    assert [entry['name'] for entry in desk.roster_entries()] == [desk.deployed]
+    assert answer['success'] is False and 'orb_gld' in answer['message'] and desk.rpc.names == []
+
+
+# --------------------------------------------------------------------------- what a helper reads back
+
+def _printing(stdout: str, stderr: str = '', status: int = 0):
+    return lambda run: subprocess.CompletedProcess(run.argv, status, stdout=stdout, stderr=stderr)
+
+
+_UV_NOISE = ('warning: `VIRTUAL_ENV=/opt/other` does not match the project environment path `.venv`\n'
+             'Resolved 211 packages in 4ms\n')
+
+
+def test_a_json_helper_reads_its_document_from_stdout_whatever_is_on_stderr():
+    """uv, logging and Rich warnings go to stderr; the document is stdout alone. Read
+    together they are not JSON, and the agent would be handed "Failed to parse JSON"
+    for a command that worked."""
+    document = {'data': [{'symbol': 'BHP', 'position': -34.0}], 'title': 'Portfolio'}
+    module, _ = load_helpers(respond=_printing(json.dumps(document) + '\n', _UV_NOISE))
+    assert asyncio.run(module.MMRHelpers.portfolio()) == document
+    assert json.loads(asyncio.run(module.MMRHelpers.strategy_undeploy('orb_gld'))) == document
+
+
+def test_a_json_helper_hands_back_the_text_when_there_is_no_document():
+    """Not JSON on stdout: the text is handed back under an error - stdout's when
+    there is any, else what was on stderr - and never an empty success."""
+    module, _ = load_helpers(respond=_printing('usage: mmr [-h] ...\n', _UV_NOISE, status=2))
+    assert asyncio.run(module.MMRHelpers.portfolio()) == {
+        'data': 'usage: mmr [-h] ...', 'title': None, 'error': 'Failed to parse JSON'}
+    module, _ = load_helpers(respond=_printing('', 'Traceback (most recent call last):\n  ...\n', status=1))
+    assert asyncio.run(module.MMRHelpers.portfolio()) == {
+        'data': 'Traceback (most recent call last):\n  ...', 'title': None, 'error': 'Failed to parse JSON'}
+
+
+def test_a_text_helper_hands_back_everything_the_command_printed_without_colour_codes():
+    module, _ = load_helpers(respond=_printing('\x1b[32mCancelled order 12345\x1b[0m\n', 'note: 1 working exit left\n'))
+    assert asyncio.run(module.MMRHelpers.cancel(12345)) == 'Cancelled order 12345\nnote: 1 working exit left'
 
 
 # --------------------------------------------------------------------------- liquidation (BUG-65)
@@ -289,6 +384,18 @@ def test_the_same_cli_flattens_the_book_when_it_is_told_yes():
     assert rpc.names.index('cancel_all') < rpc.names.index('place_order_simple')
     assert all(call.kwargs['skip_risk_gate'] is True for call in rpc.made('place_order_simple'))
     assert text.count(': submitted') == 3
+
+
+def test_today_the_liquidation_reports_each_close_on_a_line_of_its_own():
+    """TODAY's wording, pinned here and not in the spec (which only asks that the
+    server's reason for a refused close reaches the caller): one line per position,
+    `Close <symbol>: submitted`, or `Close <symbol>: failed` with the reason."""
+    rpc = AccountRpc(BOOK, refuses={4036812})
+    result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
+    assert [result.flat.count(f'Close {symbol}: submitted') for symbol in ('F', 'BHP', 'GOOGL')] == [1, 0, 1]
+    assert [result.flat.count(f'Close {symbol}: failed') for symbol in ('F', 'BHP', 'GOOGL')] == [0, 1, 0]
+    assert f'Close BHP: failed — {rpc.refusals[4036812]}' in result.flat
+    assert 'All open orders cancelled' in result.flat and result.returncode == 1
 
 
 PLAN = {'current_total': 5293.0, 'target_total': 4000.0, 'scale_factor': 0.7557,

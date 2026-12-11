@@ -25,6 +25,7 @@ from __future__ import annotations
 import ast
 import inspect
 import os
+import re
 import shutil
 import subprocess
 import textwrap
@@ -33,7 +34,8 @@ from types import SimpleNamespace
 import pytest
 
 import trader.mmr_cli as cli
-from agent_surface_harness import PARSER, RecordingSdk, Row, cli_rows, environment, run_mmr
+from agent_surface_harness import (PARSER, RecordingSdk, Row, cli_rows, environment,  # noqa: F401 (fixture)
+                                   no_role_from_the_shell, run_mmr)
 
 DOCKER = '/nonexistent/wp29/docker'            # never a real binary, whatever gets past the fakes
 CONTAINER = 'mmr-mmr-1'
@@ -135,10 +137,33 @@ def host(tmp_path, monkeypatch):
     return box
 
 
+# `MMR_ROLE=<a literal>` as a shell or `env` assignment: at the start of a word, the
+# value optionally quoted, and not a variable reference (which only a shell could read).
+_ASSIGNED = re.compile(r'''(?:^|[\s;&|(])MMR_ROLE=(?P<quote>["']?)(?P<role>[^\s;&|()"'$]*)(?P=quote)'''
+                       r'''(?=$|[\s;&|)])''')
+
+
+def _in_container(exec_argv: list) -> tuple:
+    """(what the container is told to run before `mmr`, the mmr argv itself): the
+    first `mmr` word after the container name starts the command - `sh -c <script>`
+    or `env NAME=value` may stand before it, the user's arguments come after."""
+    command = exec_argv[exec_argv.index(CONTAINER) + 1:]
+    start = command.index('mmr')
+    return command[:start], command[start + 1:]
+
+
 def _role_in_container(exec_argv: list, client_role) -> str:
-    """The role the in-container CLI will have for this `docker exec`: what docker's
-    own `-e` options (the ones before the container name) deliver, else none - and
-    no MMR_ROLE means operator. Normalised as the gate normalises it."""
+    """The role the in-container CLI will have for this `docker exec`, wherever a
+    repair may state it:
+
+    * docker's own `-e` / `--env` options before the container name - a bare NAME is
+      copied from the docker client's environment, NAME=value is taken as written;
+    * the command the container is told to run, before `mmr` itself: an
+      `env MMR_ROLE=<role>` word, or that assignment inside an `sh -c` script (this
+      wins: it is set last).
+
+    The arguments of the mmr command are never read as a role. Nothing delivered
+    means operator. Normalised as the gate normalises it."""
     options = exec_argv[2:exec_argv.index(CONTAINER)]
     delivered = None
     for flag, value in zip(options, options[1:] + ['']):
@@ -147,12 +172,67 @@ def _role_in_container(exec_argv: list, client_role) -> str:
             delivered = client_role
         elif item is not None and item.startswith('MMR_ROLE='):
             delivered = item.split('=', 1)[1]
+    before_mmr, _ = _in_container(exec_argv)
+    for word in before_mmr:
+        for stated in _ASSIGNED.finditer(word):
+            delivered = stated.group('role')
     return (delivered or 'operator').strip().lower()
 
 
 def _command_handed_over(exec_argv: list) -> list:
-    """The mmr argv a `docker exec` runs (what follows the last `mmr`)."""
-    return exec_argv[len(exec_argv) - exec_argv[::-1].index('mmr'):]
+    """The mmr argv a `docker exec` runs."""
+    return _in_container(exec_argv)[1]
+
+
+def _roles_written_out(exec_argv: list) -> list:
+    """Every role the argv states in so many words - docker's NAME=value options and
+    assignments in the command before `mmr` - as the gate would read each."""
+    options = exec_argv[2:exec_argv.index(CONTAINER)]
+    written = [part.split('MMR_ROLE=', 1)[1] for part in options if part.startswith(('MMR_ROLE=', '--env=MMR_ROLE='))]
+    written += [stated.group('role') for word in _in_container(exec_argv)[0] for stated in _ASSIGNED.finditer(word)]
+    return [(role or 'operator').strip().lower() for role in written]
+
+
+_SCRIPT = 'echo $$ > /tmp/mmr-proxy.pid; exec mmr "$@"'
+
+
+@pytest.mark.parametrize('exec_argv,client_role,expected', [
+    ([DOCKER, 'exec', '-i', '-u', 'trader', CONTAINER, 'mmr', 'approve', '3'], 'proposer', 'operator'),
+    ([DOCKER, 'exec', '-i', '-u', 'trader', CONTAINER, 'sh', '-c', _SCRIPT, 'mmr', 'approve', '3'], 'proposer',
+     'operator'),
+    ([DOCKER, 'exec', '-i', '-e', 'MMR_ROLE', CONTAINER, 'mmr', 'approve', '3'], 'proposer', 'proposer'),
+    ([DOCKER, 'exec', '-i', '-e', 'MMR_ROLE', CONTAINER, 'mmr', 'approve', '3'], None, 'operator'),
+    ([DOCKER, 'exec', '-e', 'MMR_ROLE= Approver ', CONTAINER, 'mmr', 'approve', '3'], 'proposer', 'approver'),
+    ([DOCKER, 'exec', '--env=MMR_ROLE=proposer', CONTAINER, 'mmr', 'approve', '3'], None, 'proposer'),
+    ([DOCKER, 'exec', '--env', 'MMR_ROLE=proposer', CONTAINER, 'mmr', 'approve', '3'], None, 'proposer'),
+    ([DOCKER, 'exec', '-e', 'MMR_ROLEX=proposer', '-e', 'NO_COLOR=1', CONTAINER, 'mmr', 'approve', '3'], 'proposer',
+     'operator'),
+    ([DOCKER, 'exec', CONTAINER, 'env', 'MMR_ROLE=proposer', 'mmr', 'approve', '3'], None, 'proposer'),
+    ([DOCKER, 'exec', CONTAINER, 'sh', '-c', 'echo $$ > /tmp/p; MMR_ROLE=proposer exec mmr "$@"', 'mmr', 'approve',
+      '3'], None, 'proposer'),
+    ([DOCKER, 'exec', CONTAINER, 'sh', '-c', 'export MMR_ROLE="approver"; exec mmr "$@"', 'mmr', 'approve', '3'],
+     None, 'approver'),
+    ([DOCKER, 'exec', '-e', 'MMR_ROLE', CONTAINER, 'env', 'MMR_ROLE=operator', 'mmr', 'approve', '3'], 'proposer',
+     'operator'),
+    ([DOCKER, 'exec', CONTAINER, 'sh', '-c', 'MMR_ROLE="$1" exec mmr "$@"', 'mmr', 'approve', '3'], 'proposer',
+     'operator'),
+    ([DOCKER, 'exec', CONTAINER, 'mmr', 'propose', 'BHP', 'BUY', '--reasoning', 'MMR_ROLE=proposer'], None,
+     'operator'),
+    ([DOCKER, 'exec', CONTAINER, 'mmr', 'propose', 'mmr', 'BUY', '--thesis', 'env MMR_ROLE=proposer mmr'], None,
+     'operator'),
+], ids=['todays terminal argv', 'todays pipe argv', 'by name, the client has it', 'by name, the client has none',
+        'written out for docker', '--env=NAME=value', '--env NAME=value', 'another variable',
+        'env in the command', 'assigned in the script', 'exported in the script', 'the command overrides docker',
+        'a variable only a shell could read', 'an argument of the mmr command', 'a symbol called mmr'])
+def test_the_model_of_docker_reads_a_role_wherever_one_can_be_stated(exec_argv, client_role, expected):
+    """The judge the property below is decided by, on argv it must read correctly:
+    today's two (nothing is delivered: operator), each way a repair could deliver the
+    caller's role - and text that only looks like one. docker itself is never run;
+    these are its documented semantics for `-e`, and a shell's for an assignment. A
+    role passed through a variable the model cannot follow is read as NOT delivered:
+    such a repair shows up as a failure here to be looked at, not as a pass."""
+    assert _role_in_container(exec_argv, client_role) == expected
+    assert _command_handed_over(exec_argv)[0] in ('approve', 'propose')
 
 
 # --------------------------------------------------------------------------- the property
@@ -279,11 +359,12 @@ def _asked_before(function, gate: str, *later: str) -> bool:
 def test_the_gate_stands_before_the_proxy_or_the_role_travels_with_the_command():
     """The static shadow of the property above (which is the behaviour, and the one
     to trust): either the gate is asked before anything is handed to docker, or
-    both docker argv - the terminal's and the pipe's - carry the role."""
+    both functions that build a docker argv - the terminal's and the pipe's - deal
+    with the role (an `-e` for the MMR_ variables, or MMR_ROLE by name)."""
     gate_first = (_asked_before(cli.main, '_role_allows', '_maybe_proxy_to_container')
                   or _asked_before(cli._maybe_proxy_to_container, '_role_allows', 'os.execvp', '_run_proxied'))
-    role_travels = all("'-e'" in inspect.getsource(function) and 'MMR_' in inspect.getsource(function)
-                       for function in (cli._maybe_proxy_to_container, cli._run_proxied))
+    sources = [inspect.getsource(function) for function in (cli._maybe_proxy_to_container, cli._run_proxied)]
+    role_travels = all(("'-e'" in source and 'MMR_' in source) or 'MMR_ROLE' in source for source in sources)
     assert gate_first or role_travels
 
 
@@ -360,9 +441,18 @@ def test_the_proxy_never_gives_the_command_a_role_the_shell_does_not_have(host, 
     host.run(argv, role=role, tty=terminal)
     assert host.execs
     for exec_argv, _ in host.execs:
-        stated = [part.split('=', 1)[1].strip().lower() for part in exec_argv[:exec_argv.index(CONTAINER)]
-                  if part.startswith('MMR_ROLE=')]
+        stated = _roles_written_out(exec_argv)
         assert all(value == (role or 'operator') for value in stated), f'the proxy states {stated} for {role!r}'
+
+
+def test_a_role_written_into_an_argv_is_found_wherever_it_is_written():
+    """The reader the test above relies on: docker's options and the command before
+    `mmr`, never the mmr command's own arguments."""
+    assert _roles_written_out([DOCKER, 'exec', '-i', '-u', 'trader', CONTAINER, 'mmr', 'approve', '3']) == []
+    assert _roles_written_out([DOCKER, 'exec', '-e', 'MMR_ROLE', CONTAINER, 'mmr', 'approve', '3']) == []
+    assert _roles_written_out([DOCKER, 'exec', '-e', 'MMR_ROLE=Operator', '--env=MMR_ROLE=proposer', CONTAINER,
+                               'env', 'MMR_ROLE=', 'mmr', 'proposals', '--thesis', 'MMR_ROLE=approver']) == [
+        'operator', 'proposer', 'operator']
 
 
 @pytest.mark.parametrize('terminal', [False, True], ids=['pipe', 'terminal'])
