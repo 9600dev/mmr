@@ -645,6 +645,17 @@ class TestTheBooksBalance:
         assert fp._books_balance(rows, (result[0], result[1], 1)) is True
         assert fp._books_balance(rows, (result[0], result[1], 2)) is False
 
+    def test_a_book_of_exactly_one_share_balances(self):
+        # The smallest whole position. Nothing about the number one is special
+        # to the books: bought one, sold one, a trade; bought one more, a lot.
+        rows = [_row('BUY', 1.0, 10.0), _row('SELL', 1.0, 11.0, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert [(trade['quantity'], trade['pnl']) for trade in closed] == [(1.0, pytest.approx(1.0))]
+        assert open_lots == [] and unmatched == 0
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        closed, open_lots, unmatched = pair_fills_long_only([_row('BUY', 1.0, 10.0, strategy='vwap_b')])
+        assert open_lots == [{'strategy': 'vwap_b', 'conid': 1, 'quantity': 1.0, 'entry_price': 10.0}]
+
     def test_six_field_rows_balance_like_seven_field_rows(self):
         rows = [row[:6] for row in BOOK]
         closed, open_lots, unmatched = pair_fills_long_only(rows)
@@ -869,6 +880,100 @@ def test_a_wrong_step_is_refused_by_its_own_contract_first(monkeypatch, rows, er
     monkeypatch.setattr(fp, 'extended_lot', contracted)
     with pytest.raises(deal.PostContractError, match=error):
         pair_fills_long_only(rows)
+
+
+# ---------------------------------------------------------------------------
+# The statements are ATTACHED: a predicate nobody calls refuses nothing
+# ---------------------------------------------------------------------------
+
+# Every contract the module states, function by function. The tests above hand
+# wrong answers to the predicates; with the decorators deleted from
+# extended_lot, closed_against_lot, merged_exit or fill_quantity_or_none they
+# all still passed, CrossHair had nothing left to refute, and mutmut does not
+# mutate decorators.
+_LOT = 'a lot holds shares and a fill moves a finite number of them'
+STATED = {
+    'fill_price_or_none': [
+        ('Ensure', 'a fill price is positive, finite and below the unset sentinel, or it is unknown'),
+        ('Ensure', 'a price marked unproven, or a boolean, is never a price'),
+        ('Ensure', 'the price reported is the price given, never another number')],
+    'fill_quantity_or_none': [
+        ('Ensure', 'a boolean is never a quantity'),
+        ('Ensure', 'a fill quantity is positive and finite, or the row is not a fill')],
+    'extended_lot': [
+        ('Ensure', 'a buy filled in two halves must leave the lot one fill leaves'),
+        ('Ensure', 'adding to a lot must add exactly the shares bought and their cost'),
+        ('Pre', _LOT), ('Raises', None)],
+    'closed_against_lot': [
+        ('Ensure', 'a close must stay within the lot and realise the proceeds less the cost removed'),
+        ('Ensure', 'a sell filled in two halves must close and realise what one fill does'),
+        ('Pre', _LOT), ('Raises', None)],
+    'merged_exit': [
+        ('Ensure', 'merging a partial fill must add exactly its shares and its notional'),
+        ('Pre', 'an exit has closed shares and a partial fill closes a finite number of them'),
+        ('Raises', None)],
+    'summed_pnl': [
+        ('Ensure', 'merging a partial fill must add exactly its PnL, or leave the PnL unknown'),
+        ('Pre', 'the PnL of a partial fill is finite or it is unknown'),
+        ('Pre', 'the PnL of an exit is a number or it is unknown'),
+        ('Raises', None)],
+    '_paired': [
+        ('Ensure', 'the ledger does not balance: a share or a dollar appeared or disappeared '
+                   'between the fills and the report')],
+    # Undecorated on purpose: it takes any iterable and hands a tuple to _paired.
+    'pair_fills_long_only': [],
+    'fill_order_key': [],
+}
+
+
+def _attached(name):
+    return list(introspection.get_contracts(getattr(fp, name)))
+
+
+@pytest.mark.parametrize('name', sorted(STATED))
+def test_each_function_carries_every_contract_the_module_states(name):
+    carried = sorted((type(contract).__name__, contract.message) for contract in _attached(name))
+    assert carried == sorted(STATED[name])
+
+
+def test_the_steps_that_cannot_raise_say_so():
+    # deal.safe: no exception is allowed out of the four float steps.
+    for name in ('extended_lot', 'closed_against_lot', 'merged_exit', 'summed_pnl'):
+        raises = [contract for contract in _attached(name) if isinstance(contract, introspection.Raises)]
+        assert len(raises) == 1 and tuple(raises[0].exceptions) == (), name
+
+
+def _doctored_book():
+    closed, open_lots, unmatched = _paired_book()
+    closed[0]['quantity'] = 79.0                                    # a share lost
+    return closed, open_lots, unmatched
+
+
+@pytest.mark.parametrize('name, arguments, wrong, statement', [
+    ('fill_quantity_or_none', (0,), 0.0, 'a fill quantity is positive and finite'),
+    ('fill_quantity_or_none', (math.inf,), math.inf, 'a fill quantity is positive and finite'),
+    ('fill_quantity_or_none', (True,), 1.0, 'a boolean is never a quantity'),
+    ('extended_lot', (100.0, 10.0, 10.0, 20.0), (110.0, 15.0), 'adding to a lot must add exactly'),
+    ('extended_lot', (100.0, 10.0, 10.0, 20.0), (110.0, 15.0), 'a buy filled in two halves'),
+    ('closed_against_lot', (10.0, 100.0, 4.0, 105.0), (4.0, -20.0, 6.0), 'a close must stay within the lot'),
+    ('closed_against_lot', (10.0, 100.0, 15.0, 110.0), (15.0, 150.0, 0.0), 'a close must stay within the lot'),
+    ('closed_against_lot', (10.0, 100.0, 4.0, 105.0), (4.0, 21.0, 6.0), 'a sell filled in two halves'),
+    ('merged_exit', (30.0, 12.0, 50.0, 12.5), (80.0, 12.25), 'merging a partial fill must add exactly its shares'),
+    ('summed_pnl', (20.0, -5.5), 25.5, 'merging a partial fill must add exactly its PnL'),
+    ('summed_pnl', (20.0, None), 20.0, 'merging a partial fill must add exactly its PnL'),
+    ('_paired', (tuple(BOOK),), _doctored_book, 'the ledger does not balance'),
+])
+def test_each_attached_statement_refuses_a_wrong_answer_and_accepts_the_right_one(
+        name, arguments, wrong, statement):
+    """The contract as the function carries it - not the predicate beside it -
+    is handed a wrong answer. An attached statement that tested nothing, or
+    read its arguments in another order, would accept it."""
+    function = getattr(fp, name)
+    ensure, = [contract for contract in _attached(name)
+               if isinstance(contract, introspection.Ensure) and contract.message.startswith(statement)]
+    ensure.validate(*arguments, result=function(*arguments))        # the right answer: no objection
+    with pytest.raises(deal.PostContractError, match=statement):
+        ensure.validate(*arguments, result=wrong() if callable(wrong) else wrong)
 
 
 # ---------------------------------------------------------------------------
