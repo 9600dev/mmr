@@ -28,6 +28,7 @@ from catalogue_harness import (
     AAPL_PUT, AMD, ES_DEC, EURGBP, LIBRARY, TOKYO_4391, Service, catalogue_config, definition, json_cli,
     listings, run_cli, sdk_for, stored, stored_ids,
 )
+from trader.data.proposal_store import ProposalStore
 from trader.data.universe import Universe, UniverseAccessor
 
 SOFTBANK = dict(con_id=14084237, symbol='9984', exchange='TSEJ', primary='TSEJ', currency='JPY',
@@ -44,13 +45,16 @@ def stack(tmp_path, monkeypatch):
     """conId 4391 (AMD) in `us`; the Tokyo listing whose TICKER is 4391 in `jp`; an option, a
     future and a currency pair in `other`. IB lists all of them, and SoftBank (ticker 9984)."""
     db = str(tmp_path / 'catalogue.duckdb')
-    catalogue_config(monkeypatch, db)
+    config = catalogue_config(monkeypatch, db)
     accessor = UniverseAccessor(db, LIBRARY)
     accessor.update(Universe('us', [definition(**AMD)]))
     accessor.update(Universe('jp', [definition(**TOKYO_4391)]))
     accessor.update(Universe('other', [definition(**row) for row in (AAPL_PUT, ES_DEC, EURGBP)]))
     service = Service(accessor, ib=listings(AMD, TOKYO_4391, SOFTBANK, AAPL_PUT, ES_DEC, EURGBP))
-    return SimpleNamespace(db=db, accessor=accessor, service=service, sdk=sdk_for(service))
+    sdk = sdk_for(service)
+    # where `propose` would store a proposal: the same temp database, never the operator's
+    sdk._container = SimpleNamespace(config=lambda: config)
+    return SimpleNamespace(db=db, accessor=accessor, service=service, sdk=sdk)
 
 
 # ---------------------------------------------------------------------------
@@ -115,14 +119,43 @@ def test_a_universe_states_the_ticker_reading_too(stack):
     ('buy', '4391', '--limit', '171.5', '--amount', '5000'),
     ('snapshot', '4391', '--source', 'ib'),
     ('universe', 'add', 'jp_watch', '4391'),
+    ('propose', '4391', 'BUY', '--market', '--quantity', '1'),     # the incident: it pinned the Tokyo listing
+    ('propose', '4391', 'SELL', '--limit', '171.5', '--quantity', '10'),
+    # --no-chart: were the number ever resolved, the handler would write a PNG under the
+    # operator's data directory and open it; with the flag it can only print
+    ('depth', '4391', '--no-chart'),
+    ('depth', '4391', '--rows', '10', '--smart', '--no-chart'),
 ])
 def test_every_command_that_takes_a_symbol_refuses_the_number(stack, capsys, argv):
-    """No order, no quote and no catalogue row for the Tokyo listing - or for AMD - comes out
-    of a bare `4391`; the answer names AMD."""
+    """No order, no quote, no order book, no proposal and no catalogue row for the Tokyo
+    listing - or for AMD - comes out of a bare `4391`; the answer names AMD."""
     out = run_cli(stack.sdk, capsys, *argv)
     assert "'4391' is ambiguous: it is the conId of AMD" in out
     assert stack.service.orders == [] and stack.service.snapshots == []
     assert stored(stack.db, 'jp_watch') == []
+    assert ProposalStore(stack.db).query() == []
+    assert stack.service.ib_requests == []
+
+
+NOT_STOCKS = [AAPL_PUT, ES_DEC, EURGBP]
+
+
+@pytest.mark.parametrize('command', ['resolve', 'buy', 'universe add', 'propose'])
+@pytest.mark.parametrize('row', NOT_STOCKS, ids=[row['sec_type'] for row in NOT_STOCKS])
+def test_stating_the_security_type_does_not_make_a_stored_conid_a_ticker(stack, capsys, row, command):
+    """`--sectype` says what KIND of instrument is meant, not which reading of a number: the
+    conId of the stored option, future or currency pair, typed with its own security type, is
+    still a number that names a stored instrument. Refused naming it; nothing is ordered,
+    proposed, stored or asked of IB."""
+    number, sec_type = str(row['con_id']), row['sec_type']
+    argv = {'resolve': ('resolve', number, '--sectype', sec_type),
+            'buy': ('buy', number, '--sectype', sec_type, '--market', '--quantity', '1'),
+            'universe add': ('universe', 'add', 'typed', number, '--sectype', sec_type),
+            'propose': ('propose', number, 'BUY', '--sectype', sec_type, '--market', '--quantity', '1')}[command]
+    out = run_cli(stack.sdk, capsys, *argv)
+    assert f"'{number}' is ambiguous: it is the conId of {row['symbol']} " in out
+    assert stack.service.orders == [] and stored(stack.db, 'typed') == []
+    assert ProposalStore(stack.db).query() == []
     assert stack.service.ib_requests == []
 
 
