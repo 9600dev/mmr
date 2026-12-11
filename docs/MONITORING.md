@@ -353,6 +353,7 @@ The first that applies:
 
 | The trader reads | It says |
 |---|---|
+| no recovery directory configured / its own write failed | `NO statement is being written (no recovery directory): nothing will be restarted` / `the statement could NOT be written (<error>): nothing will be restarted` |
 | no fresh `watchdog_state` (three checks and a minute) | `NO gateway watchdog is reading it (the gateway container has not been restarted since this was deployed, or its monitor is not running): nothing will be restarted` |
 | verdict `stale` / `foreign` / `invalid` / `clock` | `the watchdog cannot use this statement (it last read it as <verdict>): nothing will be restarted until that is fixed` |
 | policy `restart`, the hold file exists | `an operator hold file is present: nothing will be restarted until it is removed` |
@@ -437,15 +438,18 @@ if a rule is no longer held by a test:
 
 ```
 uv run python -m pytest tests/test_ib_gateway_watchdog.py tests/test_ib_gateway_watchdog_session.py tests/test_gateway_watchdog_reference.py
-MMR_WATCHDOG_BASH=/path/to/bash5 uv run python -m pytest tests/test_ib_gateway_watchdog_session.py tests/test_gateway_watchdog_reference.py
+MMR_WATCHDOG_BASH=/path/to/bash5 uv run python -m pytest tests/test_ib_gateway_watchdog_session.py tests/test_gateway_watchdog_reference.py tests/test_gateway_recovery_trader.py
 uv run python scripts/watchdog_shell_mutants.py [--bash /path/to/bash5]
 ```
 
-`MMR_WATCHDOG_BASH` chooses the shell for the session and reference files (and
-`--bash` for the wrong-script list). **`tests/test_ib_gateway_watchdog.py` always
-runs `/bin/bash`**: it is the API-port trigger's original file, left unedited so
-that the existing contract is shown intact, and it does not read the variable -
-naming it on the second line would run it under the system shell again. Under
+`MMR_WATCHDOG_BASH` is read by the sandbox (`tests/gateway_watchdog_sandbox.py`),
+so it chooses the shell for the session file, the reference file and the
+closed-loop tests at the end of `tests/test_gateway_recovery_trader.py` (and
+`--bash` does for the wrong-script list). **`tests/test_ib_gateway_watchdog.py`
+always runs `/bin/bash`**: it is the API-port trigger's original file, left
+unedited so that the existing contract is shown intact, with a harness of its
+own that does not read the variable - naming it on the second line would run it
+under the system shell again. Under
 the other shell the API-port trigger is exercised by the session file's own
 cases (three closed checks, the stamp, the cooldown, the clock, the real
 healthcheck as the probe).
