@@ -18,6 +18,7 @@ Everything between the command line and the frames ib_async writes is production
 """
 from __future__ import annotations
 
+import ast
 import asyncio
 import contextlib
 import datetime as dt
@@ -29,6 +30,7 @@ from pathlib import Path
 
 import pytest
 
+import trader
 from rebalance_fakes import make_doc, write_targets
 from rebalance_real_stack import PRICE, Stack, _SleeveGateway
 from trader.rebalance.__main__ import main as rebalance_main
@@ -110,7 +112,7 @@ async def test_a_sleeve_order_held_for_the_open_refuses_plan_and_propose_until_i
 async def test_cancelling_the_resting_order_is_the_remedy_the_refusal_names(tmp_path):
     """`mmr cancel <order_id>`, then `reconcile`: the sleeve plans again, for the shares it still lacks."""
     async with a_sleeve_order_resting_at_the_broker(tmp_path, held=0) as stack:
-        assert f'`mmr cancel <order_id>`' in await _refused(stack)
+        assert '`mmr cancel <order_id>`' in await _refused(stack)
         calls = await stack.mmr('cancel', RESTING)
         assert [(call.method, call['order_id']) for call in calls] == [('cancel_order', RESTING)]
         assert stack.sent() == ['BUY 25 AUDIT MKT DAY', f'cancel {RESTING}']
@@ -203,6 +205,26 @@ async def test_the_rebalancer_sends_nothing_to_the_broker_whatever_it_answers(tm
         assert stack.sent() == ['BUY 25 AUDIT MKT DAY']
     finally:
         stack.stop()
+
+
+async def test_no_module_of_the_trading_stack_imports_the_rebalancer():
+    """The structural half of the same statement. What the rebalancer refuses is its own to refuse:
+    nothing under ``trader/`` outside the package imports it, so no order path can reach the check."""
+    package = Path(trader.__file__).resolve().parent
+    importers = []
+    for path in sorted(package.rglob('*.py')):
+        if path.relative_to(package).parts[0] == 'rebalance':
+            continue
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Import):
+                names = [alias.name for alias in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                names = [node.module or ''] + [f'{node.module}.{alias.name}' for alias in node.names]
+            else:
+                continue
+            if any(name == 'trader.rebalance' or name.startswith('trader.rebalance.') for name in names):
+                importers.append(str(path.relative_to(package)))
+    assert importers == []
 
 
 # ---------------------------------------------------------------------------

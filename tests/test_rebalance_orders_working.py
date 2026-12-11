@@ -589,9 +589,10 @@ class History:
     def not_ended(self) -> list:
         return sorted(order.order_id for order in self.orders if order.status not in ENDED)
 
-    def is_answered_as_its_own_orders_and_journal_say(self) -> None:
+    def is_answered_as_its_own_orders_and_journal_say(self):
         """Today's whole answer, with its code: UNRECONCILED_EXECUTIONS when a name is short - whatever is
-        working - else ORDERS_WORKING naming exactly the orders that have not ended, else nothing."""
+        working - else ORDERS_WORKING naming exactly the orders that have not ended, else nothing.
+        Returns the code (None: not refused)."""
         short, not_ended = self.short(), self.not_ended()
         try:
             check_journal_current(self.sleeve, self.gateway, now=NOW)
@@ -614,15 +615,40 @@ class History:
         else:
             event('current, and every order has ended')
             assert code is None, message
+        return code
+
+    def everything_a_command_could_change(self) -> tuple:
+        gateway = self.gateway
+        return (list(gateway.proposals), list(gateway.recorded), json.dumps(gateway.journal, sort_keys=True),
+                dict(gateway.groups))
+
+
+@pytest.fixture(scope='module')
+def three_names(tmp_path_factory):
+    return write_targets(tmp_path_factory.mktemp('targets'),
+                         make_doc(weights={'AAA': 0.25, 'BBB': 0.25, 'CCC': 0.25}))
 
 
 @settings(max_examples=300, deadline=None)
 @given(orders=st.lists(_proposals, min_size=1, max_size=5), journaled=_flags)
-def test_the_check_passes_exactly_when_no_name_is_short_and_every_order_has_ended(orders, journaled):
-    """(A journal that holds MORE than executed - an unjournaled sale - is neither short nor waiting, and
+def test_the_check_passes_exactly_when_no_name_is_short_and_every_order_has_ended(orders, journaled, three_names):
+    """... and whenever it does not pass, `plan` and `propose` exit 1 with that refusal having created no
+    proposal and no group, written no journal row and priced nothing.
+
+    (A journal that holds MORE than executed - an unjournaled sale - is neither short nor waiting, and
     passes: that is today's answer, pinned here with the rest; it is finding WP16-F3 of
     tests/test_rebalance_machine.py, not something the working-order check decided.)"""
-    History(orders, journaled).is_answered_as_its_own_orders_and_journal_say()
+    history = History(orders, journaled)
+    code = history.is_answered_as_its_own_orders_and_journal_say()
+    if code is None:
+        return
+    before = history.everything_a_command_could_change()
+    history.gateway.calls.clear()
+    for command in ('plan', 'propose'):
+        exit_code, out, err = run([command, str(three_names), *TODAY, '--band-pct', '0'], history.gateway)
+        assert (exit_code, out) == (1, '') and err.startswith(f'refused ({code}): '), (command, exit_code, err)
+    assert history.everything_a_command_could_change() == before
+    assert not {'price', 'propose', 'ensure_group', 'record_fills'} & history.gateway.method_names
 
 
 @settings(max_examples=150, deadline=None)
