@@ -19,25 +19,20 @@ orders or with everybody's. Above it runs the real stack of the review
 harness: ``Trader`` placement paths, the chokepoint, the coordinator, the
 reservation journal and the lifecycle tracker.
 
-Two defects are pinned as strict xfails:
+Three defects are pinned as strict xfails:
 
 * BUG-10 -- an order reported with order id 0 (a manual TWS / mobile order)
   is invisible to coordination, and several of them collapse into one row;
+* BUG-11 -- a cancel aimed at another client's order is written on our
+  connection and lands on our own order of that number;
 * BUG-34 -- other clients' orders are a connect-time snapshot: one that has
   ended keeps reserving shares, one placed later is never seen.
 
-A third was pinned here until it was fixed (2026-12): BUG-11 -- a cancel
-aimed at another client's order was written on our connection and landed on
-our own order of that number. Its two tests now pass; what the fix does
-instead (the exit waits behind such an order, or goes out for what it leaves
-free) is stated in ``tests/test_coordination_client_identity.py``.
-
-What holds is stated beside each (and over generated books at the bottom):
-no cancel is written for an order of another owner, for an order another
-client placed or for an order without an id, another client's order of
-ANOTHER owner defers the exit and is left alone, two clients' orders that
-share a number are two orders, and the connect-time read asks for every
-client's orders.
+What holds today is stated beside each (and over generated books at the
+bottom): no cancel is written for an order of another owner or for an order
+without an id, another client's order of ANOTHER owner defers the exit and is
+left alone, two clients' orders that share a number are two orders, and the
+connect-time read asks for every client's orders.
 
 A working order here is a stop, a trailing stop, a limit or a market order
 that has not filled: the cancel an exit writes for its owner's order does
@@ -532,6 +527,10 @@ async def test_two_clients_orders_that_share_a_number_are_two_orders(desk):
 # BUG-11: a cancel aimed at another client's order
 # ---------------------------------------------------------------------------
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "BUG-11: coordination picks the orders to displace by owner class only and calls "
+    "ib.cancelOrder on another client's order; the request carries the bare number and lands "
+    "on OUR order of that number (here another strategy's stop on another instrument)"))
 @pytest.mark.asyncio
 async def test_a_close_never_cancels_our_own_order_that_shares_a_number_with_another_clients(desk):
     """probe_b1 A / demo_cancel_other_client: the operator closes AAA beside
@@ -553,6 +552,9 @@ async def test_a_close_never_cancels_our_own_order_that_shares_a_number_with_ano
     assert d.gateway.cancels == []
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "BUG-11: without an id collision the cancel is still written for an order id this client "
+    "does not own, and the close then fails UNKNOWN waiting for a confirmation that cannot come"))
 @pytest.mark.asyncio
 async def test_a_close_never_writes_a_cancel_for_a_number_this_client_does_not_own(desk):
     """probe_b1 D: client 9's order is #55; we have no order 55."""
@@ -873,10 +875,9 @@ def _wire_books(draw):
     market order; and an exit of AAA -- a close at market, or a stop, a
     trailing stop or a take-profit limit placed through `protect`.
 
-    Domain: another client's order on the exit's side that carries a number
-    belongs to another owner class than the exit. The complement (such an
-    order under the exit's OWN owner name, the book of BUG-11 above) is
-    generated in ``tests/test_coordination_client_identity.py``."""
+    Supported domain: another client's order on the exit's side that carries
+    a number belongs to another owner class than the exit. The complement is
+    BUG-11, pinned above."""
     held = draw(st.integers(min_value=4, max_value=40)) * draw(st.sampled_from([1, -1]))
     bbb = draw(st.integers(min_value=4, max_value=40)) * draw(st.sampled_from([1, -1]))
     exit_owner = draw(st.sampled_from(_OWNERS))
