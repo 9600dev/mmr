@@ -10,6 +10,13 @@ Live ``plan`` and ``propose`` first check that the ``sleeve_fills`` journal is
 not behind the broker (``check_journal_current``): holdings are read from it,
 so an un-journaled execution is bought again. ``status`` reports the same
 condition as a warning instead of refusing.
+
+``plan`` / ``propose --sleeve NAME`` take the newest ``<as_of>.json`` in NAME's
+directory and refuse it (``WRONG_SLEEVE``, exit 1, before any gateway is built)
+when the file itself names another sleeve - the refusal ``status NAME`` gives
+the same file: what is planned follows the FILE's sleeve (its journal, its
+group, its batch source). A targets file given by path is planned for the
+sleeve the file names.
 """
 from __future__ import annotations
 
@@ -158,7 +165,16 @@ def _run(args, *, gateway_factory: Optional[GatewayFactory], limits: Optional[Po
         if args.cmd in ('plan', 'propose'):
             if args.offline and args.cmd == 'propose':
                 raise Refusal('OFFLINE', 'the offline dry run creates nothing; run propose with trader_service')
-            targets = load_targets(_resolve_targets_path(args))
+            path = _resolve_targets_path(args)
+            targets = load_targets(path)
+            if args.sleeve and targets.sleeve != args.sleeve:
+                # --sleeve NAME picks the newest file in NAME's directory, and everything after this
+                # line follows the FILE's sleeve: its journal, its group, its batch source. A file
+                # filed under NAME that says another sleeve would be sized from that sleeve's holdings
+                # and proposed into that sleeve's group. Refused here, before a gateway (live or
+                # offline) exists, with the code and wording `status NAME` gives the same file. A
+                # path given outright is not --sleeve: the file's own sleeve decides, as documented.
+                raise Refusal('WRONG_SLEEVE', f'{path} is for sleeve {targets.sleeve!r}, not {args.sleeve!r}')
             bars_db = _offline_bars_db(args) if args.offline else ''
             gateway = _offline_gateway(bars_db, targets.prices_as_of) if args.offline else factory()
             # Offline replays a (possibly historical) decision: without --today the staleness check

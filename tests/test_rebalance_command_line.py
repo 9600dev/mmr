@@ -12,13 +12,17 @@ directory at a temporary one, so even a wrong implementation reads nothing of th
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import io
 import json
 import logging
+import tempfile
+from pathlib import Path
 
 import duckdb
 import pytest
+from hypothesis import example, given, settings, strategies as st
 
 import trader.rebalance.__main__ as cli
 from rebalance_fakes import AS_OF, FakeGateway, evidence, executed, filled_order, held, make_doc, write_targets
@@ -214,6 +218,213 @@ def test_a_path_and_a_sleeve_are_one_or_the_other(argv, capsys):
     assert (code, out) == (2, '')
     assert capsys.readouterr().err == ('targets refused: give a targets file path or --sleeve NAME '
                                        '(not both, not neither)\n')
+
+
+# ---------------------------------------------------------------------------
+# --sleeve NAME, and a file in NAME's directory that names another sleeve (BUG-60)
+# ---------------------------------------------------------------------------
+#
+# `--sleeve NAME` only picks the FILE; what is planned follows the sleeve the file names - its journal,
+# its group, its batch source. Until the fix a file filed under s2p that said `other` was sized from
+# `other`'s holdings and proposed into `sleeve_other`, while `status s2p` refused the same file. Now
+# plan / propose refuse it too (WRONG_SLEEVE), before a gateway - live or offline - exists.
+
+def _filed(tmp_path, under, says, as_of=AS_OF, **over):
+    """``<dir>/<under>/<as_of>.json`` whose own ``sleeve`` field is ``says``: (the directory, the file)."""
+    folder = tmp_path / 'targets' / under
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / f'{as_of}.json'
+    path.write_text(json.dumps(make_doc(sleeve=says, as_of=as_of, prices_as_of=as_of, **over)), encoding='utf-8')
+    return tmp_path / 'targets', path
+
+
+def _two_sleeves_in_one_account():
+    """Sleeve s2p holds 25 AAPL and 7 MSFT; sleeve `other` 40 AAPL and 3 TSLA; the account, all of it.
+    Sleeve s2p also has a SELL of an earlier batch waiting for the operator (#9)."""
+    return FakeGateway(prices=PRICES, fills={**held('s2p', AAPL=25, MSFT=7), **held('other', AAPL=40, TSLA=3)},
+                       positions={'AAPL': 65.0, 'MSFT': 7.0, 'TSLA': 3.0},
+                       proposals=[executed(9, 'MSFT', 'SELL', 2, status='PENDING')])
+
+
+def _counted(gateway):
+    """(how often a gateway was asked for, the factory that counts)."""
+    built: list = []
+    return built, lambda: built.append(1) or gateway
+
+
+def _refusal(path, says, named) -> str:
+    return f"refused (WRONG_SLEEVE): {path} is for sleeve '{says}', not '{named}'\n"
+
+
+@pytest.mark.parametrize('argv', [['plan'], ['propose'], ['plan', '--json'], ['propose', '--json'],
+                                  ['plan', '--sells-only'], ['propose', '--sells-only'],
+                                  ['plan', '--band-pct', '0'], ['propose', '--config', '/etc/mmr/paper.yaml']])
+def test_a_file_under_the_named_sleeve_that_names_another_is_refused_and_no_gateway_is_built(
+        tmp_path, capsys, argv):
+    base, path = _filed(tmp_path, under='s2p', says='other')
+    gateway = _two_sleeves_in_one_account()
+    before = list(gateway.proposals)
+    built, factory = _counted(gateway)
+    command, *flags = argv
+    code, out = run([command, '--sleeve', 's2p', '--targets-dir', str(base), *TODAY, *flags], factory=factory)
+    assert (code, out) == (1, '')
+    assert capsys.readouterr() == ('', _refusal(path, 'other', 's2p'))
+    # Before anything exists that could read a journal, price a name or create a proposal: no gateway
+    # was asked for, so none was called and none is closed - and what the sleeve had waiting is as it was.
+    assert built == [] and gateway.calls == [] and gateway.closed is False
+    assert gateway.proposals == before and gateway.groups == {} and gateway.recorded == []
+
+
+def test_the_production_gateway_is_not_built_for_such_a_file_either(tmp_path, monkeypatch, capsys):
+    """Without an injected factory: SdkGateway.connect() (an RPC connection to trader_service) and the
+    account's net liquidation are not reached."""
+    base, path = _filed(tmp_path, under='s2p', says='other')
+    reached: list = []
+    monkeypatch.setattr(cli, '_default_gateway', lambda config: reached.append(('gateway', config)))
+    monkeypatch.setattr(cli, 'load_limits', lambda *a, **k: reached.append(('limits', a)))
+    out = io.StringIO()
+    for command in ('plan', 'propose'):
+        assert main([command, '--sleeve', 's2p', '--targets-dir', str(base), *TODAY], out=out) == 1
+        assert capsys.readouterr() == ('', _refusal(path, 'other', 's2p'))
+    assert reached == [] and out.getvalue() == ''
+
+
+@pytest.mark.parametrize('named_database', [True, False])
+def test_offline_such_a_file_is_refused_before_the_bars_database_is_looked_for_or_opened(
+        tmp_path, monkeypatch, capsys, named_database):
+    """The offline gateway is a gateway: an empty sleeve at stored closes, for whatever sleeve the
+    file names. Neither it nor the default database's location (a config read) is reached."""
+    base, path = _filed(tmp_path, under='s2p', says='other')
+    reached: list = []
+    monkeypatch.setattr(cli, '_offline_gateway', lambda *a, **k: reached.append(('gateway', a)))
+    monkeypatch.setattr(cli, '_offline_bars_db', lambda args: reached.append(('database', args.bars_db)))
+    bars = ['--bars-db', _bars_db(tmp_path)] if named_database else []
+    code, out = run(['plan', '--sleeve', 's2p', '--targets-dir', str(base), '--offline', *bars], factory=_never)
+    assert (code, out) == (1, '')
+    assert capsys.readouterr() == ('', _refusal(path, 'other', 's2p'))
+    assert reached == []
+
+
+def test_propose_offline_is_still_refused_as_offline_whatever_the_file_says(tmp_path, capsys):
+    """`propose --offline` creates nothing by definition and is refused before any file is read
+    (above: with a path). That order is kept: it is not turned into a WRONG_SLEEVE refusal."""
+    base, _ = _filed(tmp_path, under='s2p', says='other')
+    code, out = run(['propose', '--sleeve', 's2p', '--targets-dir', str(base), '--offline'], factory=_never)
+    assert (code, out) == (1, '')
+    assert capsys.readouterr().err == ('refused (OFFLINE): the offline dry run creates nothing; '
+                                       'run propose with trader_service\n')
+
+
+def test_the_refusal_is_word_for_word_the_one_status_gives_the_same_file(tmp_path, capsys):
+    base, path = _filed(tmp_path, under='s2p', says='other')
+    said = {}
+    for argv in (['status', 's2p', '--targets-dir', str(base)],
+                 ['plan', '--sleeve', 's2p', '--targets-dir', str(base), *TODAY],
+                 ['propose', '--sleeve', 's2p', '--targets-dir', str(base), *TODAY]):
+        code, out = run(argv, _two_sleeves_in_one_account())
+        said[argv[0]] = (code, out, capsys.readouterr().err)
+    assert said['status'] == said['plan'] == said['propose'] == (1, '', _refusal(path, 'other', 's2p'))
+
+
+# Names that differ by a prefix, a suffix, an underscore or a digit, and one that shares nothing.
+SLEEVES = ['s2p', 's2', 's2p_live', 'p2s', 's2p2', 'other']
+
+
+@pytest.mark.parametrize('command', ['plan', 'propose'])
+def test_for_every_pair_of_names_the_run_is_refused_exactly_when_the_file_names_another_sleeve(
+        tmp_path, capsys, command):
+    """All 36 ordered pairs (named on the command line, named by the file). A file that names the
+    sleeve it is filed under is planned for that sleeve, from that sleeve's journal; any other is
+    refused with both names, and nothing of either sleeve is read."""
+    for case, (named, says) in enumerate((named, says) for named in SLEEVES for says in SLEEVES):
+        base, path = _filed(tmp_path / str(case), under=named, says=says)
+        gateway = FakeGateway(prices=PRICES)
+        built, factory = _counted(gateway)
+        code, out = run([command, '--sleeve', named, '--targets-dir', str(base), *TODAY, '--json'], factory=factory)
+        err = capsys.readouterr().err
+        if named == says:
+            plan = json.loads(out)
+            assert (code, err, built) == (0, '', [1]), (named, says)
+            assert (plan['sleeve'], plan['group'], plan['targets_file']) == (named, f'sleeve_{named}', str(path))
+            assert ('sleeve_holdings', {'sleeve': named}) in gateway.calls
+            assert [p.group for p in gateway.proposals] == ([f'sleeve_{named}'] * 2 if command == 'propose' else [])
+        else:
+            assert (code, out, err) == (1, '', _refusal(path, says, named)), (named, says)
+            assert built == [] and gateway.calls == [] and gateway.proposals == []
+
+
+_sleeve_names = st.from_regex(r'[a-z][a-z0-9_]{0,11}', fullmatch=True)
+
+
+@settings(max_examples=60, deadline=None)                      # this file runs once per covered mutant: kept short
+@example(named='s2p', says='s2p_', command='plan', flags=[])
+@example(named='a', says='a0', command='propose', flags=['--json'])
+@given(named=_sleeve_names, says=_sleeve_names, command=st.sampled_from(['plan', 'propose']),
+       flags=st.lists(st.sampled_from(['--json', '--band-pct=0']), unique=True))
+def test_for_any_two_sleeve_names_and_either_command_the_refusal_is_decided_by_whether_they_differ(
+        named, says, command, flags):
+    """For ALL valid sleeve names: the run is refused, with both names and before any gateway call,
+    exactly when the file names a sleeve other than the one on the command line."""
+    for file_says in (says, named):                              # ... and the same directory, file corrected
+        with tempfile.TemporaryDirectory() as tmp:
+            base, path = _filed(Path(tmp), under=named, says=file_says)
+            gateway = FakeGateway(prices=PRICES)
+            built, factory = _counted(gateway)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                code, out = run([command, '--sleeve', named, '--targets-dir', str(base), *TODAY, *flags],
+                                factory=factory)
+            if file_says != named:
+                assert (code, out, err.getvalue()) == (1, '', _refusal(path, file_says, named))
+                assert built == [] and gateway.calls == [] and gateway.proposals == []
+            else:
+                assert (code, err.getvalue(), built) == (0, '', [1])
+                assert ('sleeve_holdings', {'sleeve': named}) in gateway.calls
+                assert {p.group for p in gateway.proposals} == ({f'sleeve_{named}'} if command == 'propose' else set())
+
+
+def test_the_file_that_is_judged_is_the_one_that_would_be_planned_the_newest(tmp_path, capsys):
+    """An OLDER file in the directory that names another sleeve refuses nothing: it is not what is
+    planned. A NEWER one does, and the refusal names that file."""
+    base, _ = _filed(tmp_path, under='s2p', says='other', as_of='2026-08-31', weights={'TSLA': 0.5})
+    _, newest = _filed(tmp_path, under='s2p', says='s2p')
+    code, out = run(['plan', '--sleeve', 's2p', '--targets-dir', str(base), *TODAY, '--json'], FakeGateway(prices=PRICES))
+    plan = json.loads(out)
+    assert code == 0 and (plan['sleeve'], plan['targets_file'], plan['as_of']) == ('s2p', str(newest), AS_OF)
+    assert capsys.readouterr().err == ''
+
+    later = tmp_path / 'later'
+    base, _ = _filed(later, under='s2p', says='s2p', as_of='2026-08-31')
+    _, newest = _filed(later, under='s2p', says='other')
+    for command in ('plan', 'propose'):
+        gateway = FakeGateway(prices=PRICES)
+        code, out = run([command, '--sleeve', 's2p', '--targets-dir', str(base), *TODAY], gateway)
+        assert (code, out, gateway.calls) == (1, '', [])
+        assert capsys.readouterr().err == _refusal(newest, 'other', 's2p')
+
+
+@pytest.mark.parametrize('extra', [[], ['--sleeve', '']], ids=['a path alone', 'a path and an empty --sleeve'])
+def test_a_file_given_by_path_is_planned_and_proposed_for_the_sleeve_the_file_names(tmp_path, capsys, extra):
+    """The mis-filed file itself, given outright: nothing compares its sleeve with a directory. It is
+    planned from the journal of the sleeve it names and proposed into that sleeve's group, as before -
+    which is also how a file refused under --sleeve can still be planned."""
+    _, path = _filed(tmp_path, under='s2p', says='other')
+    gateway = _two_sleeves_in_one_account()
+    code, out = run(['plan', str(path), *extra, *TODAY, '--json'], gateway)
+    plan = json.loads(out)
+    assert code == 0 and (plan['sleeve'], plan['group'], plan['source']) == (
+        'other', 'sleeve_other', f'rebalance:other:{AS_OF}')
+    assert plan['holdings_before'] == {'AAPL': 40, 'TSLA': 3}                    # `other`'s journal, not s2p's
+    assert [(o['action'], o['symbol'], o['quantity']) for o in plan['orders']] == [
+        ('SELL', 'AAPL', 15), ('SELL', 'TSLA', 3), ('BUY', 'MSFT', 7)]
+    assert ('sleeve_holdings', {'sleeve': 's2p'}) not in gateway.calls
+
+    code, out = run(['propose', str(path), *extra, *TODAY], gateway)
+    assert code == 0 and capsys.readouterr().err == ''
+    assert [(c['action'], c['symbol'], c['quantity'], c['group'], c['source']) for c in gateway.propose_calls] == [
+        ('SELL', 'AAPL', 15.0, 'sleeve_other', f'rebalance:other:{AS_OF}'),
+        ('SELL', 'TSLA', 3.0, 'sleeve_other', f'rebalance:other:{AS_OF}'),
+        ('BUY', 'MSFT', 7.0, 'sleeve_other', f'rebalance:other:{AS_OF}')]
 
 
 # ---------------------------------------------------------------------------

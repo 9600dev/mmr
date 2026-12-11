@@ -9,6 +9,8 @@ Two places copy them and neither was pinned beyond the round numbers the fixture
   then plans for whatever sleeve the file itself names (S14-D73).
 
 BUG-60 is both: the capital is written with six significant digits, and the sleeve is never compared.
+The sleeve half is fixed: ``plan`` / ``propose --sleeve NAME`` now refuse such a file (``WRONG_SLEEVE``),
+as ``status NAME`` always did, and its test below passes. The capital half is still pinned (strict xfail).
 """
 from __future__ import annotations
 
@@ -229,10 +231,6 @@ def _run(argv, gateway):
     return code, out.getvalue()
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="BUG-60: plan / propose --sleeve X never compare X with the file's own sleeve, so a "
-                          "mis-filed targets file is sized from another sleeve's journal and proposed into "
-                          "another sleeve's group (status refuses the same file as WRONG_SLEEVE)")
 @pytest.mark.parametrize('command', ['plan', 'propose'])
 def test_a_targets_file_written_for_another_sleeve_is_not_planned_or_proposed_under_this_ones_name(
         tmp_path, command):
