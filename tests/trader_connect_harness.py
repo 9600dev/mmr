@@ -26,6 +26,21 @@ NOT real, and recorded instead:
 
 Nothing replaces the pin predicate, the gate, the filter or the tracker.
 
+ALONE IN ITS PROCESS, as a service is. ib_async closes an ``IB`` object when the garbage collector
+frees it (``IB.__del__``), and when an API-ready one closes it tells every ``ib_async.util.run`` of
+the PROCESS (``util.globalErrorEvent``): the run is cancelled and raises ``ConnectionError('Socket
+disconnect')``. ``Trader.connect()`` runs three awaitables through ``util.run``. Other test files
+leave API-ready ``IB`` objects behind, and the cycle collector frees them at whatever allocation it
+happens to run on - on 2026-12-11, once in a run of 109 files, inside a stage's ``connect()``, and
+that start "lost its socket". A service process holds no connection but its own, so:
+    * inside a stage, an ``IB`` object that the stage's gateway never accepted is freed WITHOUT
+      ib_async's teardown (it is counted in ``Stage.kept_out`` when it was API-ready): nothing of
+      an earlier test runs inside a stage;
+    * a connection of the stage itself closes exactly as ib_async closes it;
+    * ``Stage.close()`` disconnects every connection the stage made, so a stage leaves nothing
+      behind for the tests that come after it.
+``tests/test_trader_connect_harness.py`` holds the harness to all three.
+
 The configuration directory is a sandbox (``trader.container.MMR_CONFIG_DIR``): nothing is read
 from or written to ``~/.config/mmr``. The stage's ``trader.yaml`` is written at the sandbox's
 DEFAULT path, which is how ``start_mmr.sh`` and the container launch the services (no
@@ -301,6 +316,7 @@ class Stage:
         self.endpoints: dict[str, list] = {}     # the ZMQ recorders that were constructed
         self.resolved: list = []                 # everything the Container was asked to build
         self.unhandled: list[dict] = []          # what asyncio reported to the loop's handler
+        self.kept_out = 0                        # API-ready IB objects of other tests, freed in here
         self.signal_handlers: dict[int, tuple] = {}
         self.gateway = Gateway([PAPER_ACCOUNT])
         self.managed_accounts_failure: Optional[BaseException] = None
@@ -349,7 +365,7 @@ class Stage:
                       _recorder(RPCClient, 'StrategyRPCClient', log, built, coroutines=('connect',),
                                 calls=('close',)))
 
-        real_managed, real_disconnect = IB.managedAccounts, IB.disconnect
+        real_managed, real_disconnect, real_finalizer = IB.managedAccounts, IB.disconnect, IB.__del__
 
         def connect(ib, host='127.0.0.1', port=7497, clientId=1, timeout=4, readonly=False, account='', **_):
             log.append('ib.connect')
@@ -371,11 +387,23 @@ class Stage:
             return real_managed(ib)
 
         def disconnect(ib):
-            # Only a connection of THIS stage that exists is recorded as closed (ib_async
-            # disconnects in __del__, so an IB of an earlier stage can be closed at any time).
-            if any(ib is accepted for accepted in stage.gateway.accepted) and ib.isConnected():
+            # Only a connection of THIS stage that exists is recorded as closed (disconnect() is
+            # also called on IB objects that never were one: the object IBAIORx holds before it
+            # connects, a client that never connected).
+            if stage.owns(ib) and ib.isConnected():
                 log.append('ib.disconnect')
             return real_disconnect(ib)
+
+        def finalizer(ib):
+            # What the garbage collector calls when it frees an IB object (ALONE IN ITS PROCESS,
+            # in the module docstring). A connection of this stage is closed as ib_async closes
+            # it; any other IB object is some other test's and goes without that teardown.
+            if stage.owns(ib):
+                real_finalizer(ib)
+                return
+            with contextlib.suppress(Exception):         # a finalizer never raises
+                if ib.client.isReady():
+                    stage.kept_out += 1
 
         self._real_disconnect = real_disconnect
 
@@ -383,7 +411,12 @@ class Stage:
         patch.setattr(IB, 'connectAsync', connect_async)
         patch.setattr(IB, 'managedAccounts', managed_accounts)
         patch.setattr(IB, 'disconnect', disconnect)
+        patch.setattr(IB, '__del__', finalizer)
         patch.setattr(asyncio, 'new_event_loop', self._new_event_loop)
+
+    def owns(self, ib: IB) -> bool:
+        """Whether ``ib`` is a connection of this stage: one that its gateway accepted."""
+        return any(ib is accepted for accepted in self.gateway.accepted)
 
     @staticmethod
     def _environment_names() -> list[str]:
