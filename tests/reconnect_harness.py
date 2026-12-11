@@ -22,12 +22,18 @@ What is not:
     the client id of its start-API message, the account of every request
     that names one (``Wire.connections()``, ``Session.accounts_named()``).
 
-    The login it stands for manages TWO accounts, as an IB login can (the
+    The login it stands for manages FOUR accounts, as an IB login can (the
     case ``Trader._assert_account_pinned`` exists for): a master, listed
-    first, beside the account the trader is pinned to. Each holds positions
-    of its own. A positions request is answered with both accounts' (as IB
-    answers it); an account-update request with the portfolio of the one
-    account it names.
+    first; a sibling sub-account; the account the trader is pinned to; and
+    another sibling, listed last (``login()``). Each holds positions of its
+    own. So the trader's account is not the only one the login manages, nor
+    the first it lists, nor the last, nor the first or the last that is not
+    a master: an account taken from the login's list by its place or by its
+    prefix is somebody else's. A positions request is answered with every
+    account's (as IB answers it); an account-update request with the
+    portfolio of the one account it names. A test that needs another login
+    sets ``gateway.managed`` (and ``gateway.other_positions``) before it
+    connects.
 
 ``VirtualClockLoop``
     is an ordinary selector event loop whose clock is a number. It moves only
@@ -65,10 +71,10 @@ real gateway that is merely slow answers late, which ib_async treats
 differently). Message contents are the minimum each decoder path needs.
 IB streams ONE account's updates per connection and lets a second request
 replace the first; this gateway answers every such request it gets, so a
-test reads which accounts were asked for, not which one "won". The master
-account has no orders, no executions and no PnL. And the gateway says "client
-id in use" when a test tells it to: it does not find out by itself that two of
-its connections share an id.
+test reads which accounts were asked for, not which one "won". The accounts
+beside the trader's have no orders, no executions and no PnL. And the gateway
+says "client id in use" when a test tells it to: it does not find out by
+itself that two of its connections share an id.
 """
 from __future__ import annotations
 
@@ -124,6 +130,16 @@ ACCOUNT = 'DU_FAKE'
 # connection that does not NAME its account gets no portfolio at all (with
 # several accounts and none chosen ib_async asks for no account updates).
 MASTER_ACCOUNT = 'DF_MASTER'
+# ... and a THIRD and a FOURTH: two sibling sub-accounts, one listed between
+# the master and the trader's account and one after it, each with a position
+# of its own (the second in an instrument most tests hold short in the pinned
+# account). With the master alone the trader's account was the LAST the login
+# lists and the only one that is not a master, so an account picked from the
+# list by its place or by its prefix was the right one. Now it is not the
+# first, nor the last, nor the first or the last that is not a master (and
+# under the harness's own name, DU_FAKE, it is neither the first nor the last
+# of the sub-accounts in alphabetical order either).
+SIBLING_ACCOUNTS = ('DU_SIBLING', 'DU_ELDER')
 CLIENT_ID = 7
 # Where a wrapper is told the gateway is, unless a test says otherwise.
 HOST, PORT = '127.0.0.1', 4002
@@ -175,6 +191,14 @@ SETUP_REQUESTS = ('pnl', 'completedOrders', 'executions', 'positions', 'marketDa
 
 def _pb(name: str):
     return getattr(importlib.import_module(f'ib_async._pb.{name}_pb2'), name)
+
+
+def login(account: str = ACCOUNT) -> List[str]:
+    """The accounts the gateway's login manages, in the order it lists them,
+    when the trader is pinned to ``account``: the master, a sibling, the
+    trader's own, another sibling."""
+    assert account != MASTER_ACCOUNT and account not in SIBLING_ACCOUNTS, account
+    return [MASTER_ACCOUNT, SIBLING_ACCOUNTS[0], account, SIBLING_ACCOUNTS[1]]
 
 
 # --------------------------------------------------------------------------------------------- time
@@ -419,8 +443,9 @@ class FakeGateway:
         # The account the tests speak of: the one the trader is pinned to.
         self.account = account
         # Every account the login manages, as the gateway lists them: the
-        # master first (see MASTER_ACCOUNT).
-        self.managed: List[str] = [MASTER_ACCOUNT, account]
+        # master first, and a sibling sub-account on either side of the
+        # trader's (see MASTER_ACCOUNT, SIBLING_ACCOUNTS).
+        self.managed: List[str] = login(account)
         self.sessions: List[Session] = []
         self.attempts: List[float] = []            # loop time of every connection attempt
         self.attempt_addresses: List[Tuple[str, int]] = []     # (host, port) each attempt was made to
@@ -451,7 +476,9 @@ class FakeGateway:
         # managed account's positions, as IB does; the account-update stream
         # reports ONE account's portfolio - the one it was asked for.
         self.other_positions: Dict[str, List[Tuple[Contract, float, float]]] = {
-            MASTER_ACCOUNT: [(stock(265598, 'AAPL'), 9_000.0, 171.4), (stock(272093, 'MSFT'), -310.0, 402.15)]}
+            MASTER_ACCOUNT: [(stock(265598, 'AAPL'), 9_000.0, 171.4), (stock(272093, 'MSFT'), -310.0, 402.15)],
+            SIBLING_ACCOUNTS[0]: [(stock(4815747, 'NVDA'), 700.0, 131.2)],
+            SIBLING_ACCOUNTS[1]: [(stock(4036818, 'BHP', exchange='ASX', currency='AUD'), 1_250.0, 44.9)]}
         # conId -> prices a SNAPSHOT request for it is answered with.
         self.quotes: Dict[int, Dict[str, float]] = {}
         # Whether a placed order is acknowledged 'Submitted' and a cancel 'Cancelled'.

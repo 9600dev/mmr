@@ -144,8 +144,9 @@ def test_every_reconnect_subscribes_the_new_connection_completely(world, reconne
         assert ib is not dead and ib.isConnected() and not dead.isConnected()
         # it is made as the trader the first one was: to the same address, under the
         # same client id, for the same account - the login manages a master account
-        # too and lists it first - and every request of the trader's own that names
-        # an account names that one
+        # too and lists it first, and a sibling sub-account on either side of the
+        # trader's - and every request of the trader's own that names an account
+        # names that one
         assert world.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
         assert set(session.accounts_named('pnl', 'pnlSingle')) == {'DU_FAKE'}
         # what setup asks IB for, each exactly once on this connection
@@ -229,13 +230,16 @@ def test_however_a_connection_ends_the_next_is_made_to_the_same_gateway_as_the_s
     nor on what the last attempt met. A reconnect that comes back under
     another client id is up and subscribed while its order journal goes on
     reserving under the old one; one that names no account - the login here
-    manages two, as an IB login can - is given no portfolio; one that names
-    the first managed account watches the master's book. Each of them is
-    "connected, subscribed, every flag green".
+    manages four, as an IB login can - is given no portfolio; one that names
+    the first managed account watches the master's book, and one that names
+    the last, or the first that is not a master, a sibling's. Each of them
+    is "connected, subscribed, every flag green".
 
     The trader here is none of the harness's defaults: client 23 of the
     gateway at ib-gateway:4004, pinned to DU5550001. The master account,
-    listed first, holds 9,000 AAPL and a short in MSFT."""
+    listed first, holds 9,000 AAPL and a short in MSFT; the sibling listed
+    before the trader's account holds 700 NVDA, and the one listed after it
+    1,250 BHP - where the trader is short 40."""
     world = LinkWorld(tmp_path, monkeypatch, account='DU5550001', client_id=23, host='ib-gateway', port=4004)
     try:
         world.hold(AAPL, 100.0, 150.25)
@@ -276,12 +280,17 @@ def test_however_a_connection_ends_the_next_is_made_to_the_same_gateway_as_the_s
             told_in_use = ('ib-gateway', 4004, 23, [])
             assert made == [me, told_in_use, told_in_use, me, told_in_use, told_in_use, me]
         # and what the trader asks for and holds on the connection it has now is that
-        # account's: its two positions (not the master's 9,000 AAPL beside its own 100)
+        # account's: its two positions (not the master's 9,000 AAPL beside its own 100,
+        # not a sibling's 1,250 BHP for its own short 40, and no NVDA)
         session = gateway.session
+        assert world.ib.managedAccounts() == ['DF_MASTER', 'DU_SIBLING', 'DU5550001', 'DU_ELDER']
         assert set(session.accounts_named('pnl', 'pnlSingle')) == {'DU5550001'}
         assert sorted(session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
-        assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == [
-            ('DU5550001', AAPL.conId, 100.0), ('DU5550001', BHP.conId, -40.0)]
+        mine = [('DU5550001', AAPL.conId, 100.0), ('DU5550001', BHP.conId, -40.0)]
+        assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == mine
+        # ... and the portfolio the account-update stream of this connection delivered is that account's
+        assert sorted((item.account, item.contract.conId, float(item.position))
+                      for item in world.ib.portfolio()) == mine
         assert world.set_up() and world.errors == []
         assert gateway.session.streams() == {NVDA.conId: 1}
     finally:

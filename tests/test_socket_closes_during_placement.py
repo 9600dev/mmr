@@ -414,7 +414,9 @@ def test_an_exit_after_a_reconnect_is_sent_as_the_client_and_for_the_account_it_
 
     The order also names the account the journal names. The login manages a
     master account beside the trader's, listed first, and that account holds
-    9,000 AAPL of its own."""
+    9,000 AAPL of its own; a sibling sub-account, listed last, is LONG 1,250
+    BHP where the trader is short 40 (so the cover below is an exit only for
+    the account it is sent for)."""
     world.drop()
     world.reconnected()
 

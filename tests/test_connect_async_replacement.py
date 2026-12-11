@@ -62,9 +62,17 @@ def test_it_connects_as_this_client_and_asks_for_this_accounts_updates(wire):
     assert session.client_id == 11
     assert session.asked('accountUpdates') == [wire.account]
     assert 'openOrders' in session.names(), 'a wrapper that places orders must not connect read-only'
-    # The login manages two accounts and lists the master first: the updates
-    # asked for above are the wrapper's own account's because it NAMED it.
-    assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_FAKE'] and wire.account == 'DU_FAKE'
+    # The login manages four accounts - the master first, and a sibling on
+    # either side of the wrapper's own: the updates asked for above are that
+    # account's because the wrapper NAMED it. No rule of thumb finds it in this
+    # list: it is not the first, nor the last, nor the first or the last that is
+    # not a master, nor the first or the last of those in alphabetical order.
+    managed = client.ib.managedAccounts()
+    assert managed == ['DF_MASTER', 'DU_SIBLING', 'DU_FAKE', 'DU_ELDER'] and wire.account == 'DU_FAKE'
+    sub_accounts = [account for account in managed if not account.startswith(('F', 'DF'))]
+    for rule_of_thumb in (managed[0], managed[-1], sub_accounts[0], sub_accounts[-1],
+                          min(managed), max(managed), min(sub_accounts), max(sub_accounts)):
+        assert rule_of_thumb != wire.account
     # ... and the history client beside it is made once, on the next client id
     assert client.history_worker is not None and client.history_worker.ib_client_id == 12
 
@@ -76,14 +84,19 @@ def test_every_connection_it_makes_is_to_this_gateway_as_this_client_for_this_ac
     journals them under; coming back under another one is the tempting answer
     to IB 326 "client id is already in use"), and its account.
 
-    The login manages two accounts and lists the master first, as an IB
-    login can. A connect that names NO account then gets no portfolio at all
-    (with one managed account ib_async picks it by itself - which is how
-    ``account=''`` used to pass here), and one that names the first managed
-    account gets the master's. So the account is asserted where it shows: the
-    account-update request of every connection, and the portfolio the wrapper
-    ends up holding. Neither the address, the id nor the account is the
-    harness's default, and the host is not ib_async's own default either."""
+    The login manages four accounts, as an IB login can: the master, listed
+    first, and a sibling sub-account on either side of the wrapper's own. A
+    connect that names NO account then gets no portfolio at all (with one
+    managed account ib_async picks it by itself - which is how ``account=''``
+    used to pass here); one that names the first managed account gets the
+    master's; one that names the last, or the first that is not a master
+    (which is how "the account the login lists last" and "the first
+    sub-account" used to pass here, when the master was the only other
+    account), gets a sibling's. So the account is asserted where it shows:
+    the account-update request of every connection, and the portfolio the
+    wrapper ends up holding. Neither the address, the id nor the account is
+    the harness's default, and the host is not ib_async's own default
+    either."""
     wire = Wire(monkeypatch, account='DU5550001')
     try:
         wire.gateway.positions.append((BHP, -40.0, 45.5))
@@ -94,13 +107,15 @@ def test_every_connection_it_makes_is_to_this_gateway_as_this_client_for_this_ac
             wire.settle()
             wire.run(client.connect_async())
 
-        assert client.ib.managedAccounts() == ['DF_MASTER', 'DU5550001']
+        assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_SIBLING', 'DU5550001', 'DU_ELDER']
         assert wire.gateway.attempt_addresses == [('ib-gateway', 4004)] * 4
         assert wire.connections() == [('ib-gateway', 4004, 23, ['DU5550001'])] * 4
         for session in wire.gateway.sessions:
             assert 'openOrders' in session.names(), f'connection {session.index} was made read-only'
         # what the last of them was given is that account's portfolio - not the
-        # master's 9,000 AAPL and short MSFT, and not nothing
+        # master's 9,000 AAPL and short MSFT, not the 700 NVDA of the sibling
+        # listed before it, not the 1,250 BHP of the one listed after (where this
+        # account is SHORT 40), and not nothing
         assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
             ('DU5550001', BHP.conId, -40.0)]
         # ... and the history client beside it is still the one made at first, on the next id
@@ -204,7 +219,8 @@ def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_tha
             seen_as = {'ok': me, 'hangup': said_nothing, 'mute': said_nothing, 'in_use': refused}
             assert wire.gateway.attempt_addresses == [(host, port)] * (len(attempts) + 1)
             assert wire.connections() == [seen_as[outcome] for outcome in attempts + ['ok'] if outcome in seen_as]
-            assert client.ib.isConnected() and client.ib.managedAccounts() == ['DF_MASTER', account]
+            assert client.ib.isConnected()
+            assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_SIBLING', account, 'DU_ELDER']
         finally:
             wire.close()
 
@@ -218,9 +234,9 @@ def test_the_synchronous_connect_of_a_starting_service_is_made_as_the_same_wrapp
     after it. Everything else here connects the asynchronous way, and the
     tests of ``Trader.connect()`` put a fake where ib_async's connect is - so
     a synchronous connect that named no account (no portfolio from the first
-    minute of a start, with two managed accounts) or no address passed them
-    all. The same statement, then, for the connection a real start makes -
-    and for the one that replaces it."""
+    minute of a start, when the login manages more than one) or no address
+    passed them all. The same statement, then, for the connection a real
+    start makes - and for the one that replaces it."""
     wire = Wire(monkeypatch, account='DU5550001')
     try:
         wire.gateway.positions.append((BHP, -40.0, 45.5))
@@ -608,9 +624,11 @@ def test_today_the_answer_to_the_next_request_is_taken_for_the_abandoned_start_u
     from trader.common.ib_compat import forget_unanswered
     assert forget_unanswered(client.ib, 'positions') is True
     positions = wire.run(asyncio.wait_for(client.ib.reqPositionsAsync(), 30))
-    # (the library's answer is every managed account's positions, the master's first)
+    # (the library's answer is every managed account's positions, in the order the
+    # login lists the accounts: the master's, a sibling's, this account's, the other sibling's)
     assert [(p.account, p.contract.conId, float(p.position)) for p in positions] == [
-        ('DF_MASTER', AAPL.conId, 9000.0), ('DF_MASTER', 272093, -310.0), ('DU_FAKE', BHP.conId, -40.0)]
+        ('DF_MASTER', AAPL.conId, 9000.0), ('DF_MASTER', 272093, -310.0), ('DU_SIBLING', 4815747, 700.0),
+        ('DU_FAKE', BHP.conId, -40.0), ('DU_ELDER', BHP.conId, 1250.0)]
 
 
 def test_an_unqualified_contract_is_refused_by_the_library_before_anything_is_sent(wire):
