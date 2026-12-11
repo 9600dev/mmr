@@ -55,6 +55,27 @@ class TestFarmName:
     def test_it_is_what_follows_the_last_colon(self, message, name):
         assert farm_name(message) == name
 
+    # IB's "inactive" messages as the gateway sends them (38 in three weeks of
+    # logs): no colon, the farm after "upon demand.", and a name that can hold
+    # a period itself.
+    @pytest.mark.parametrize(('message', 'name'), [
+        ('HMDS data farm connection is inactive but should be available upon demand.ushmds', 'ushmds'),
+        ('Market data farm connection is inactive but should be available upon demand.cashfarm', 'cashfarm'),
+        ('Market data farm connection is inactive but should be available upon demand.cafarm', 'cafarm'),
+        ('Market data farm connection is inactive but should be available upon demand.usfarm.nj', 'usfarm.nj'),
+        ('HMDS data farm connection is inactive but should be available upon demand. ushmds ', 'ushmds'),
+        ('HMDS data farm connection is inactive but should be available upon demand.', ''),
+        ('HMDS data farm connection is inactive but should be available upon demand', ''),
+    ])
+    def test_an_inactive_message_names_its_farm_after_upon_demand(self, message, name):
+        assert farm_name(message) == name
+
+    def test_a_colon_still_wins_over_upon_demand(self):
+        # the invented form older tests use, and what ib_async would deliver
+        # if IB ever appended the farm the way it does for the other codes
+        assert farm_name('Market data farm connection is inactive but should be available '
+                         'upon demand.usfarm:afarm') == 'afarm'
+
 
 class TestFarmStatus:
     def test_nothing_reported_nothing_down(self):
@@ -92,6 +113,27 @@ class TestFarmStatus:
         farms.note(2103, 'Market data farm connection is broken:usfarm', 1.0)
         assert farms.note(code, message, 2.0) is True
         assert farms.down() == []
+
+    @pytest.mark.parametrize(('code', 'message', 'left'), [
+        (2107, 'HMDS data farm connection is inactive but should be available upon demand.ushmds',
+         ['afarm', 'apachmds', 'secdefil', 'usfarm']),
+        (2108, 'Market data farm connection is inactive but should be available upon demand.usfarm',
+         ['afarm', 'apachmds', 'secdefil', 'ushmds']),
+        # a farm that is not listed broken: nothing changes
+        (2108, 'Market data farm connection is inactive but should be available upon demand.cashfarm',
+         ['afarm', 'apachmds', 'secdefil', 'usfarm', 'ushmds']),
+        (2108, 'Market data farm connection is inactive but should be available upon demand.usfarm.nj',
+         ['afarm', 'apachmds', 'secdefil', 'usfarm', 'ushmds']),
+    ])
+    def test_a_real_inactive_message_ends_only_the_farm_it_names(self, code, message, left):
+        """Read as naming no farm, it spoke for its whole class: with all five
+        farms broken one real 2108 for cashfarm left no market-data farm
+        listed, and "every class broken" stopped being true."""
+        farms = FarmStatus()
+        _replay(farms, CUT)
+        assert farms.note(code, message, 70.0) is True
+        assert farms.down() == left
+        assert farms.every_class_down_for(120.0) is not None
 
     def test_connecting_is_not_connected(self):
         # what a farm says between broken and OK, after every 1100
@@ -315,9 +357,10 @@ class TestTheTraderShowsThem:
         errors = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
         assert errors == [
             'every class of IB data farm (market data, historical data, security definitions) has been '
-            'reported broken for 61s: afarm, apachmds, secdefil, usfarm, ushmds. The gateway still answers, '
-            'so every status flag reads healthy - but it has probably lost its connection to IBKR, and IB '
-            'says so (1100) only when it reconnects.']
+            'reported broken for 61s: afarm, apachmds, secdefil, usfarm, ushmds. The gateway has probably '
+            "lost its connection to IBKR. It still answers the liveness probe, and IB's own word for the "
+            'loss (1100) can come a minute after the farms or only when the network returns - until then '
+            'every status flag reads healthy.']
 
     def test_the_end_of_it_is_one_warning_naming_what_is_still_broken(self, caplog):
         trader = _trader()

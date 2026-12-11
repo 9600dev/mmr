@@ -3,20 +3,25 @@
 IB Gateway reaches IBKR through several "farms" - market data (``usfarm``,
 ``afarm``), historical data (``ushmds``, ``apachmds``) and security
 definitions (``secdefil``) - and reports each one's state through the error
-callback: 2103 / 2105 / 2157 broken, 2104 / 2106 / 2158 OK, 2108 / 2119
-inactive-but-available. One farm hiccuping is routine and is NOT a lost
-connection, which is why none of these codes touches
+callback: 2103 / 2105 / 2157 broken, 2104 / 2106 / 2158 OK, 2107 / 2108
+inactive-but-available, 2119 connecting. One farm hiccuping is routine and is
+NOT a lost connection, which is why none of these codes touches
 ``ib_upstream_connected``. 2119 "is connecting" is neither: a broken farm
 that says it stays broken until it says OK.
 
-But they were tracked and shown nowhere, and they are the ONLY signal there is
-while the gateway cannot reach IBKR at all. Measured on the paper gateway
-(10.53.1b), 2026-12-09, with the gateway's internet cut for five minutes and
-the API link left up: every farm was reported broken within a minute; the
-gateway kept answering the liveness probe (``reqCurrentTime`` is answered
-locally); and 1100 "connectivity lost" arrived 40 seconds AFTER the network
-came back, followed by 1102. For those five minutes ``status`` read
-connected, upstream connected, answering.
+But they were tracked and shown nowhere, and they are the FIRST signal there
+is when the gateway loses IBKR - and, while its own network is cut, the only
+one. Measured on the paper gateway (10.53.1b):
+
+* 2026-12-09, the gateway's internet cut for five minutes and the API link
+  left up: every farm was reported broken within a minute; the gateway kept
+  answering the liveness probe (``reqCurrentTime`` is answered locally); and
+  1100 "connectivity lost" arrived 40 seconds AFTER the network came back,
+  followed by 1102. For those five minutes ``status`` read connected,
+  upstream connected, answering.
+* 2026-12-10, the gateway logged out of IBKR with its network up: every farm
+  was reported broken, and the 1100 followed 64 seconds later - and was never
+  answered, because the gateway sat behind a login dialog for 1 h 45 min.
 
 So: the names of the broken farms are part of ``status`` and the pulse, and
 every CLASS of farm being broken at once, for a while, is said once at ERROR.
@@ -47,13 +52,26 @@ ENDS = {2104: MARKET_DATA, 2108: MARKET_DATA,
 ALL_CLASSES_DOWN_ALERT_S = 60.0
 
 
+# IB's "inactive" messages (2107 / 2108) carry no colon: the farm follows this
+# phrase, and its name may itself hold a period (``usfarm.nj``).
+_ON_DEMAND = 'upon demand.'
+
+
 def farm_name(message: str) -> str:
-    """``usfarm`` from ``Market data farm connection is broken:usfarm``; ''
-    when the message names none."""
+    """The farm a message is about; '' when it names none.
+
+    ``usfarm`` from ``Market data farm connection is broken:usfarm``, and
+    ``ushmds`` from ``HMDS data farm connection is inactive but should be
+    available upon demand.ushmds``. The second form was read as naming no
+    farm until 2026-12-11, and a message that names none speaks for its whole
+    class: one real "inactive" message cleared every broken farm of its class.
+    """
     text = str(message or '')
-    if ':' not in text:
-        return ''
-    return text.rsplit(':', 1)[1].strip()
+    if ':' in text:
+        return text.rsplit(':', 1)[1].strip()
+    if _ON_DEMAND in text:
+        return text.rsplit(_ON_DEMAND, 1)[1].strip()
+    return ''
 
 
 class FarmStatus:

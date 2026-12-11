@@ -4505,11 +4505,16 @@ class Trader():
         current = time.monotonic() if now is None else now
         change = farms.alert(current)
         if change == 'lost':
+            # The last clause said "IB says so (1100) only when it reconnects"
+            # until 2026-12-11. True of a network cut (2026-12-09: the 1100
+            # came 40 s after the network returned); on 2026-12-10, with the
+            # gateway logged out, the 1100 arrived two seconds BEFORE this line.
             logging.error(
                 'every class of IB data farm (market data, historical data, security definitions) '
-                'has been reported broken for %ds: %s. The gateway still answers, so every status '
-                'flag reads healthy - but it has probably lost its connection to IBKR, and IB says '
-                'so (1100) only when it reconnects.',
+                'has been reported broken for %ds: %s. The gateway has probably lost its connection '
+                'to IBKR. It still answers the liveness probe, and IB\'s own word for the loss (1100) '
+                'can come a minute after the farms or only when the network returns - until then '
+                'every status flag reads healthy.',
                 int(farms.every_class_down_for(current) or 0), ', '.join(farms.down()))
         elif change == 'back':
             logging.warning('IB data farms are no longer all reported broken%s',

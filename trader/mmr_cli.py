@@ -2754,7 +2754,7 @@ def _dispatch(mmr: MMR, args: argparse.Namespace) -> bool:
                     f'\n[bold yellow]IB data farms reported broken:[/bold yellow] '
                     f'{", ".join(str(name) for name in result["ib_farms_down"])}\n'
                     f'[dim]One farm is routine. Every farm at once means the gateway has probably lost '
-                    f'IBKR - IB reports that (1100) only when it reconnects.[/dim]'
+                    f'IBKR - IB\'s own 1100 can follow a minute later, or only when the network returns.[/dim]'
                 )
             if not _json_mode and not result.get('ib_upstream_connected', True):
                 console.print(
@@ -6790,8 +6790,8 @@ def _collect_stack_checks(exchanges: str = 'NYSE,ASX',
                    'upstream unverified: live IB round-trip failed')
         elif service_status.get('ib_farms_down'):
             # Not a FAIL: one farm hiccuping is routine. Every farm at once is
-            # the gateway cut off from IBKR, which IB reports (1100) only when
-            # it reconnects.
+            # the gateway cut off from IBKR, which IB itself reports (1100) a
+            # minute later at best and only once the network returns at worst.
             record('ib_upstream', 'WARN',
                    'gateway reports upstream connected, with data farms broken: '
                    + ', '.join(str(name) for name in service_status['ib_farms_down']))
