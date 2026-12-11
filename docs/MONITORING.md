@@ -102,28 +102,298 @@ needed. Pycron remains responsible for scheduled MMR jobs and preflight reports;
 it starts after gateway readiness, so it cannot recover a gateway stuck during
 initial login.
 
-The monitor checks Java's native API ports (paper 4002, live 4001; both in dual
-mode) every five minutes, beginning five minutes after startup. Three consecutive
-failed observations trigger recovery — approximately 10–15 minutes after the
-listener disappears. The monitor records a 30-minute cooldown in
-`tws_settings/.mmr-recovery/last_restart`, then exits with code 42. The gateway
-entrypoint exits and Docker's existing `restart: unless-stopped` policy restarts
-it. The cooldown survives container recreation through the existing settings
+**Two triggers, one restart path.** Every five minutes, beginning five minutes
+after startup, the monitor probes Java's native API ports (paper 4002, live
+4001; both in dual mode). What it looks at next depends on the answer:
+
+| Trigger | The state | What it reads | Acts after |
+|---|---|---|---|
+| `api-port` | the API port is **closed** (a login that hung or was refused, a dead JVM) | the probe | three consecutive failed checks: 10-15 minutes after the listener disappears |
+| `upstream` (since 2026-12-11) | the API port is **open** and the gateway behind it is logged out of IBKR | the statement trader_service writes | three consecutive checks of one live, advancing statement that says so and has held for 600 s: 10 to 15½ minutes after IB's 1100 |
+
+Then both do the same thing: the monitor records a 30-minute cooldown in
+`tws_settings/.mmr-recovery/last_restart` and exits with code 42; the gateway
+entrypoint exits; Docker's existing `restart: unless-stopped` restarts the
+container; IBC logs in from nothing. **One stamp, one cooldown, one exit: at
+most one restart per 30 minutes from both triggers together.** The two are
+disjoint by construction - one counts only when the probe finds the port closed,
+the other is only evaluated when it finds it open - and each clears the other's
+count. The cooldown survives container recreation through the existing settings
 mount. A stopped container remains stopped. Probe/tool failures and invalid or
 unwritable recovery state are logged without requesting a gateway restart;
 unexpected monitor exits restart only the monitor after five minutes.
 
 Use `docker compose logs --since 30m ib-gateway` and look for
-`[gateway recovery]`. The monitor starts automatically when the gateway is
-recreated on this Compose configuration. Do not also schedule the old host cron
-version of the watchdog.
+`[gateway recovery]`. Do not also schedule the old host cron version of the
+watchdog.
 
-Docker's gateway health check uses the same native API probe. Socat forwarding
-ports 4004/4003 may accept connections while Java is stuck at login. A native
-listener still does not establish upstream broker readiness: `mmr verify`
-performs an actual IB round-trip, while MMR's own Docker health check reports
-service RPC availability. A login requiring human intervention can still need
-attention; the cooldown bounds automated retries.
+Docker's gateway health check uses the same native API probe, and it is
+**unchanged**: socat forwarding ports 4004/4003 may accept connections while
+Java is stuck at login, so the native port is what it tests. An open native port
+is not a session with IBKR - a gateway that is logged out with its port open
+still reads `(healthy)` in `docker ps`. That state is the second trigger's, not
+the health check's (folding it in would turn the container unhealthy, and
+`docker.sh -u` recreates an unhealthy stack). `mmr verify` performs an actual IB
+round-trip, and MMR's own Docker health check reports service RPC availability.
+A login requiring human intervention can still need attention; the cooldown
+bounds automated retries.
+
+### The second trigger: logged out of IBKR while the API port is up
+
+**What it is for (2026-12-10, paper, US regular session open; gateway clock):**
+
+| Time | What happened |
+|---|---|
+| 10:33:25 - 10:33:45 | the gateway reported its data farms broken, one by one (2157 secdefil, 2103 usfarm, afarm, 2105 ushmds, apachmds) |
+| 10:34:47 | IB 1100 "Connectivity between IBKR and Trader Workstation has been lost"; `ib_upstream=False` from the next pulse |
+| 10:34:49 | the ERROR `every class of IB data farm ... has been reported broken for 65s` |
+| 10:36:21 | the gateway's own reconnect reached "Attempt 5: Authenticating..." and put up a dialog titled "IBKR Gateway". IBC logged it and did not dismiss it. The gateway made no further attempt |
+| 10:36 - 12:19 | nothing. The API port was open, so the container was `(healthy)` and the watchdog's only trigger was silent. The gateway answered `reqCurrentTime` locally, so `ib_answering=True`. The socket to trader_service never dropped, so there was nothing to reconnect; by design MMR does not bounce the local socket on 1100 (it cannot bring IBKR back) |
+| 12:19:13 | `docker restart` of the gateway by hand: login at the first attempt in 5 s, trader_service reconnected in 50 s |
+
+1 h 45 min. The next automatic event would have been IBC's nightly auto-restart
+at 23:59 gateway time, about thirteen hours after the drop.
+
+**Who knows what.** trader_service is the only party that hears IB say the
+session is lost; the watchdog inside the gateway container is the only one that
+can restart it. They meet in a directory both containers already share - the
+gateway's settings directory, which the mmr container sees under
+`~/.local/share/mmr/tws_settings` (and a host-run trader_service at the same
+path):
+
+| File in `tws_settings/.mmr-recovery/` | Written by | Read by | What it is |
+|---|---|---|---|
+| `last_restart` | watchdog | watchdog | the cooldown stamp (epoch seconds). Format and meaning unchanged |
+| `upstream_state` | trader_service | watchdog | the statement: one line, replaced atomically every pulse |
+| `hold` | you (`touch` / `rm`) | watchdog | exists = the second trigger restarts nothing |
+| `watchdog_state` | watchdog, at start and at every check | trader_service, you | what the monitor last concluded. Information only: never read by the watchdog |
+| `restart_log` | watchdog, appended | trader_service, you | one line per restart request of either trigger (with the trader's statement, verbatim, for this one) and one per spell for a `would-restart`. Information only |
+
+trader_service **never creates the directory**: it is the watchdog's (a directory
+created first under another uid would lock the watchdog out of its own cooldown
+stamp, for both triggers). The watchdog creates it at start; until it exists the
+trader writes nothing and says so once.
+
+**The statement.** At every 30 s pulse - and at once on a 1101 / 1102, on a farm
+reported OK while it says `lost`, on a closed socket and on a new connection,
+the moments something has to be withdrawn without waiting - trader_service
+assesses its CURRENT connection and writes:
+
+```
+mmr-upstream-v1 state=lost mode=paper boot=<32 hex> spell=1 seq=1284 at=<epoch s> since=<epoch s> held=602 need=600
+```
+
+| `state` | Means |
+|---|---|
+| `ok` | connected, and no unanswered 1100 on this connection |
+| `down` | the socket is not connected. Says nothing about the session: this is the port trigger's state |
+| `lost` | connected, the last live probe was **answered**, a 1100 delivered by this connection has had no 1101 / 1102 since, **and every class of data farm** (market data, historical, sec-def) is reported broken on it. `held` is how long ALL of that has been true with nothing contradicting it: the youngest of the 1100, the farms going down, the last farm reported OK and the last market-data tick. A farm OK or a tick starts the count again; it does not veto for ever |
+| `partial` | a 1100 is unanswered but the rest does not hold: the probe is not being answered (a dead link could not deliver the 1102 either), or not every farm class is reported broken. Never acted on |
+
+`mode` is the trader's trading mode, `boot` identifies the trader_service
+process, `spell` changes whenever a `lost` run was interrupted (also by more
+than 90 s between two looks), `seq` rises by one with every statement, `need` is
+`gateway_lost_after_s`. Epoch seconds and counters only.
+
+**What the watchdog requires, in this order.** Every "no" restarts nothing.
+
+1. the API-port probe returned 0, and the policy is not `off`;
+2. `upstream_state` is a regular, readable file holding exactly one
+   newline-terminated line of that format (one anchored pattern; no NUL byte)
+   whose fields tell one story - before any of it is used as a number;
+3. its `mode` is this gateway's `TRADING_MODE`;
+4. it is within **120 s** of the gateway's clock, either way;
+5. it says `lost`;
+6. it is the previous check's statement advanced - same `boot`, same `spell`, a
+   larger `seq` - for the **third check running** (the first sighting counts 1);
+7. `held >= need`;
+8. there is no `hold` file;
+9. IBKR's login server (the `Peer` of `[Communication]` in the gateway's
+   `jts.ini`) accepts a TCP connection from the gateway container at this check
+   **and did at the check before** - a restart that could not log in is not
+   made, and a gateway whose network has only just returned gets one more check
+   to recover by itself;
+10. the shared block agrees: `last_restart` absent or a valid stamp, the clock
+    readable, 1800 s since the last restart of either kind;
+11. the policy is `restart` (next section).
+
+An absent, damaged, stale, future-dated, other-mode or non-advancing statement
+authorises nothing and clears the count; the reason is logged when it changes,
+not at every check.
+
+**Why 600 s, and what it leaves alone.** Over 21.5 days of paper logs the
+longest unanswered 1100 that healed by itself lasted 94 s (100 s once in the
+live era); with every farm class broken as well, 32 s. The incident lasted
+6,267 s.
+
+| State | Statement | Restart? |
+|---|---|---|
+| logged out behind a dialog, API port up (2026-12-10) | `lost`, mature 600 s after the 1100 | **yes**, 600-930 s after the 1100 |
+| the gateway's internet cut (measured 2026-12-09: 1100 only 40 s AFTER the network returned, 1102 half a minute later) | `ok` during the cut, `partial` / `lost` for under a minute after | no |
+| a cut during which a 1100 does stand | `lost` | not while the login server is unreachable, and not at the first check after it returns |
+| IBKR's nightly reset | `partial` for about a minute (no farm is reported broken) | no |
+| the nightly IBC auto-restart; a refused token; a pending phone prompt; the API port down | `down` | by the port trigger only, as before |
+| a competing session (10197) | `ok` (no 1100) | no |
+| a dead or half-open API link | `partial`; the silent-link reconnect owns it | no |
+| trader_service down, restarting or wedged | stale, or a new `boot` | no |
+| just restarted by this recovery | `down`, then `ok` on a new connection; the new monitor starts at zero | no |
+| an operator at the gateway (`hold`) | whatever | no |
+
+**What it does not recover** - each is an alert or silence, never a restart:
+a trader_service that started or reconnected DURING the outage (it never heard
+the 1100; evidence belongs to one connection); the state reached without every
+farm class reported broken (said at ERROR, below); a gateway that has also
+stopped answering the live probe; a host-run trader whose clock is more than two
+minutes from the Docker VM's (`mmr verify` shows it beforehand). The residual
+wrong firing: an IBKR-side outage of more than ten minutes that shows as 1100
+with every farm broken while the login server still accepts TCP. None is on
+record.
+
+### Paper restarts; a live gateway only reports until it is armed
+
+trader_service does the same on paper and on live. What the watchdog may DO
+comes only from the **gateway container's environment** (`.env`, through the
+existing `env_file`) - nothing in the shared directory can arm a gateway or
+change the policy. A file there can ask (`upstream_state`) and can withhold
+(`hold`); only the environment can permit.
+
+| `TRADING_MODE` | `MMR_GATEWAY_UPSTREAM_RECOVERY` | `MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE` | The second trigger |
+|---|---|---|---|
+| `paper` | unset, empty or `restart` | (ignored) | **restarts** |
+| `live` | unset, empty or `restart` | exactly `1` | **restarts** |
+| `live` | unset, empty or `restart` | anything else | **reports only** (the live default) |
+| either | `report` | (ignored) | reports only |
+| either | `off` | (ignored) | does not read the statement |
+| either | anything else | (ignored) | reports only, and says at start that the setting is not one of the three |
+| `both`, or `DUAL_MODE=yes` | (ignored) | (ignored) | off (one monitor and one statement cannot serve two gateways) |
+
+Values are compared exactly (`Restart`, ` restart` and `1 ` arm nothing), and a
+`restart` written while on paper never arms live by itself. The monitor's first
+lines say which it is: `IBKR-session recovery: ARMED on this paper gateway
+(...)` / `REPORT ONLY on this live gateway (MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1
+arms it)` / `off (...)`.
+
+**Report only** evaluates everything and, where it would have restarted, says
+`REPORT ONLY (<reason>): IBKR session lost with the API port up (...); a restart
+would be requested now; not intervening` at every check, appends one
+`would-restart` line per spell to `restart_log`, and writes no stamp. The outage
+lasts until you act, as before.
+
+**Armed on live**, a firing is a full login: IBC types the password and IBKR
+Mobile must approve. Unapproved, IBC re-sends the prompt about every three
+minutes, and while the API port stays closed the port trigger restarts the
+container every 30-35 minutes - what already happens today after any unattended
+live restart. No order routing until you approve; in the state this targets
+there was none before the restart either, and broker-side stops are at IBKR and
+are not affected. Why the default is report-only: every number above was
+measured on the paper gateway, and the scripts are mounted from the checkout, so
+the monitor reaches a live gateway at its next container restart after a pull -
+including one the port trigger makes with nobody present.
+
+- **To arm live:** `MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1` in `.env`, then
+  recreate the gateway container (`./docker.sh -r` - a full login with the
+  phone, and it recreates the mmr container too: do it flat, outside a session).
+  To disarm: remove the line and recreate.
+- **To hold it off at once, restarting nothing:**
+  `touch ~/.local/share/mmr/tws_settings/.mmr-recovery/hold` (`rm` releases it).
+  It holds the second trigger only - the port trigger is unaffected - and it
+  does not expire: `mmr status`, `mmr verify` / `preflight`, the trader's ERROR
+  and the watchdog at every check that would act all show it.
+- **The threshold** is trader_service's: `gateway_lost_after_s` in
+  `trader.yaml` (env `GATEWAY_LOST_AFTER_S`), default 600. 0 switches the
+  trader's half off. Paper accepts 60..86400 (below 600 is a drill value); a
+  live trader_service refuses to start below 600. The watchdog's own numbers -
+  three checks, 300 s apart, 120 s of statement age, reachable twice, the 1800 s
+  cooldown - are fixed in the script.
+
+### What you see
+
+**trader_service log** (ERROR lines also in `errors.log`):
+
+| When | Level | Line |
+|---|---|---|
+| the condition has held for `gateway_lost_after_s` (once per 1100, and every 30 minutes while it stands) | ERROR | `the gateway has been logged out of IBKR for 600s with its API port up: IB reported the connection lost (1100) at HH:MM:SS UTC and has not restored it, every class of data farm is reported broken (...) and no market data has arrived. Stated for the gateway watchdog (spell <boot8>/<n>): <what the watchdog will do>. By hand: ...` |
+| a 1100 that old which is NOT being stated (same cadence) | ERROR | `IB reported its IBKR connection lost (1100) Ns ago and has not restored it, but this is NOT being stated for automatic recovery: <reason>. Check the gateway (VNC) and restart it by hand if it is logged out.` |
+| either ends | WARNING | `the IBKR-session loss (1100) reported above is over: ...` |
+| the watchdog restarted the gateway (read within a second of the socket dropping) | WARNING | `gateway recovery: the gateway container was restarted by its watchdog at <UTC> (<the IBKR session was lost with the API port up: <statement>> / <the native API port was closed on three checks>) - that is why the IB socket disconnected` |
+| the statement cannot be written / can again | WARNING / INFO | `cannot write the gateway recovery statement (...): the gateway watchdog will NOT restart the gateway for a lost IBKR upstream session until this is fixed` |
+| every pulse while a 1100 stands unanswered | INFO | ` gateway=lost:540s` or ` gateway=partial:120s` at the end of the trader pulse |
+
+"What the watchdog will do" is read from `watchdog_state`: `the watchdog restarts
+the gateway container once it has read this at 3 consecutive checks ...`, `REPORT
+ONLY on this gateway (live-not-armed) and will restart nothing; ...`, `an operator
+hold file is present ...`, `NO gateway watchdog is reading it ...` (no fresh
+`watchdog_state`: the gateway container has not been restarted since the monitor
+was deployed), or `the watchdog cannot use this statement (it last read it as
+stale / foreign / invalid / clock)`.
+
+**Gateway container log** (`[gateway recovery]`): the policy at start; one line
+per counted check - `trader_service reports the IBKR session lost for Ns with the
+API port up (acts at 600s; 2/3 checks; IBKR login server: ok)`; the reason
+whenever a statement does not count or a restart is withheld (`held off by the
+operator`, `IBKR login server <host:port> is not reachable from the gateway
+container: a restart could not log in`, `has only just become reachable`,
+`restart suppressed by 1800s cooldown`, ...); and the request - `IBKR session
+lost with the API port up (spell <boot8>/<n> since <epoch> lost Ns; 3 checks);
+requesting gateway container restart`, distinct from the port trigger's `native
+API unavailable across three checks; requesting gateway container restart`.
+
+**`mmr status`** has a `gateway_recovery` block (`--json`) and prints `Gateway
+recovery: ...` when something needs saying, and the watchdog's last restart for
+a day. **`mmr verify` / `preflight`** have a `gateway_recovery` row - PASS or
+WARN, never FAIL: `armed on this paper gateway; watchdog checked 12s ago
+(says-ok)`, or which part is missing (`no gateway watchdog is reading the
+statement`, `REPORT ONLY on this live gateway`, `an operator hold file is in
+place`, `the gateway watchdog cannot use this statement (it reads it as stale)`,
+`DRILL: the gateway watchdog checks every 45s`).
+
+**Reading a restart afterwards.** The trader's ERROR (spell `<boot8>/<n>`, the
+1100's time, the farms) precedes every restart of this kind by construction; the
+gateway log has the request with the same spell; `restart_log` has the line with
+the statement; `last_restart` has the instant; the trader's WARNING at the
+disconnect closes it; the gateway's `launcher.log` in the settings directory says
+whether the login completed. `.mmr-recovery` is on the host and survives
+container recreation.
+
+### Deploying a change to the watchdog
+
+The three gateway scripts are bind-mounted read-only from the checkout, and the
+monitor is a process of the gateway container: IBC's nightly auto-restart
+replaces Java, not the monitor. **A changed watchdog runs only after the gateway
+CONTAINER restarts** - `docker restart` of the ib-gateway container (a password
+login on paper; a phone approval on live), or any restart the port trigger makes
+by itself. `./docker.sh -r` is a different operation: it RECREATES both
+containers, and it is what makes the gateway read `.env` again. `mmr verify`
+shows whether a monitor is reading (`gateway_recovery` row). Mixed versions are
+harmless both ways: a new trader with an old watchdog writes a file nobody
+reads, and says so; an old trader with a new watchdog writes none.
+
+After changing the script run its tests under BOTH shells (macOS has bash 3.2,
+the gateway image 5.x, and they differ) and the wrong-script list, which fails
+if a rule is no longer held by a test:
+
+```
+MMR_WATCHDOG_BASH=/path/to/bash5 uv run python -m pytest tests/test_ib_gateway_watchdog_session.py tests/test_ib_gateway_watchdog.py
+uv run python scripts/watchdog_shell_mutants.py [--bash /path/to/bash5]
+```
+
+### Before approving an IBKR Mobile login request you did not expect (live)
+
+`mmr status`. Its `gateway_recovery` block (and the `last watchdog restart:`
+line) shows the last restart the watchdog requested, when, and why. A request in
+the last few minutes with its reason: approve. Nothing there: deny it.
+
+### The paper drill
+
+`scripts/gateway_recovery_drill.py` is a stand-in for trader_service: it writes
+advancing `lost` statements (mode `paper`, hard-coded - a live gateway refuses
+them) so that the real watchdog restarts the PAPER gateway on purpose. With
+`MMR_GATEWAY_RECOVERY_DRILL_INTERVAL=45` (checks every 45 s instead of 300;
+honoured on a single paper gateway only, ignored loudly anywhere else) and
+`GATEWAY_LOST_AFTER_S=0` in `.env` (so the real trader's statement is off and
+the stand-in is the only writer) the restart path and its bound can be shown in
+a few minutes. Remove both lines afterwards; `mmr verify` WARNs while a drill
+interval is in force.
 
 ## Log topology (which file carries what)
 
@@ -138,6 +408,8 @@ follow the newest session file and switch automatically after a restart.
 | `auto-executor:` OPENING/OPENED/CLOSING/CLOSED/CLOSE FAILED/refused | `strategy_service_<ts>.log` (named `auto_executor` logger) |
 | strategy pulse (`pulse strategies=…`) | `strategy_service_<ts>.log` |
 | IB connectivity (1100/1102/2110/2157), farm status, reconnects | `trader_service_<ts>.log` (incl. the `ibreactivex` logger) |
+| gateway logged out of IBKR with its API port up: `the gateway has been logged out of IBKR for Ns ...` (ERROR), `... NOT being stated for automatic recovery ...` (ERROR), `the IBKR-session loss (1100) reported above is over`, `gateway recovery: the gateway container was restarted by its watchdog ...` (WARNING) | `trader_service_<ts>.log`; the ERRORs also in `errors.log` |
+| the gateway watchdog: what it counted, what it withheld and why, every restart request | `docker compose logs ib-gateway` (`[gateway recovery]`); `tws_settings/.mmr-recovery/watchdog_state` (its last conclusion) and `restart_log` (one line per request) on the host |
 | trader pulse (`pulse ib_connected=…`) | `trader_service_<ts>.log` |
 | all ERROR+ from any named logger | `errors.log` (plus the service file) |
 | scheduled jobs: last result of each, missed runs, scheduler heartbeat | `pycron_status.json` (read by `monitor_health.sh`); full output in `pycron_cron.log` |
@@ -159,7 +431,10 @@ absence. The pulses make liveness positively visible:
   holding reduction capacity — see the reads below; `ib_answering` since
   2026-11-16: the answer to a LIVE request the previous pulse started. The
   first two flags follow error codes and the local socket and stay True on a
-  dead link; this one goes `False`.)
+  dead link; this one goes `False`. Since 2026-12-11, while a 1100 stands
+  unanswered on the connected socket, the line ends ` gateway=lost:540s` or
+  ` gateway=partial:120s` - what trader_service is stating for the gateway's
+  watchdog, and for how long; see "Gateway recovery".)
 - `strategy_service` every 30s (reconcile tick):
   `pulse strategies=5/5 ticks_60s=[208813719:42,…] bar_age_s=[208813719:75,…]
   trade_age_s=[208813719:61,…] oos_bars=[…] auto_exec_open=1`
@@ -193,11 +468,24 @@ Reads:
   only when the gateway reports a data farm broken). One name is routine and
   clears in seconds. **Every farm listed, with the ERROR `every class of IB
   data farm ... has been reported broken for Ns`, means the gateway has lost
-  IBKR** - and that ERROR is the only alert there is: the gateway still
-  answers the liveness probe, so `ib_connected`, `ib_upstream` and
-  `ib_answering` all stay True, and IB's own 1100 arrives only when the
-  gateway reconnects (measured 2026-12-09: 40 s after a five-minute outage
-  ended). `mmr status` lists the farms; `mmr verify` shows them as a WARN.
+  IBKR.** Until IB says so itself that ERROR is the only alert there is: the
+  gateway still answers the liveness probe, so `ib_connected`, `ib_upstream`
+  and `ib_answering` all stay True. IB's own 1100 can come late - with the
+  gateway's network cut it arrived only 40 s after a five-minute outage ended
+  (2026-12-09), and that outage healed by itself; when the gateway was logged
+  out it came a minute after the farms and was never answered (2026-12-10).
+  The second case is followed, when ten minutes pass with the 1100 unanswered
+  and every farm class still broken, by `the gateway has been logged out of
+  IBKR for 600s with its API port up ...` and, on an armed gateway, by a
+  restart of the gateway container ("Gateway recovery"). `mmr status` lists
+  the farms; `mmr verify` shows them as a WARN.
+- ` gateway=lost:Ns` / ` gateway=partial:Ns` at the very end (present only
+  while IB's 1100 stands unanswered on the connected socket). `lost` = every
+  clause of the recovery's condition holds and has for N seconds; it is acted
+  on at 600. `partial` = the 1100 is N seconds old and the condition does NOT
+  hold (IB is not answering the probe, or not every farm class is reported
+  broken): nothing will restart the gateway, and at 600 the ERROR `... NOT
+  being stated for automatic recovery: <reason>` says why.
 - `dropped_ticks` **rising** → the 1,024-slot publisher queue is saturating
   (dill-packing tickers slower than IB delivers them); the broadcast keeps
   running but subscribers are missing ticks. Before 2026-09-14 a single full
@@ -262,6 +550,23 @@ arrives after the competing session is genuinely gone (~5+ min).
   past one reconcile cycle.
 - `ib_upstream=False` outside the nightly restart window, or `mmr verify`'s
   `ib_socket` check failing (live round-trip — trust it over the flags).
+  With the socket still up (` gateway=lost:Ns` in the pulse) an ARMED gateway
+  is restarted by its watchdog 10 to 15½ minutes after the 1100 - wait for
+  it, then check the reconnect. Escalate at once, because nothing will
+  restart the gateway:
+  - the ERROR `... NOT being stated for automatic recovery: <reason>`
+    (` gateway=partial:Ns`): look at the gateway over VNC and restart its
+    container by hand if it is logged out;
+  - on a live gateway that is not armed, the trader's ERROR ending `the
+    watchdog is REPORT ONLY on this gateway (live-not-armed) and will restart
+    nothing` and `REPORT ONLY ... a restart would be requested now` in the
+    gateway log: `docker restart` the ib-gateway container and approve the
+    login;
+  - `an operator hold file is present` / `held off by the operator` when
+    nobody is working on the gateway: a hold left in place (`rm` it);
+  - `cannot write the gateway recovery statement (...)`, or `NO gateway
+    watchdog is reading it`: one half of the recovery is missing (`mmr
+    verify`'s `gateway_recovery` row says which).
 - `ib_answering=False`, or the ERROR `IB has not answered a live request for
   Ns ... while the socket reports connected=True` (logged once, after two
   unanswered requests; `IB is answering again after Ns of silence` closes it).
@@ -272,12 +577,19 @@ arrives after the competing session is genuinely gone (~5+ min).
   IB 326 "client id is already in use", the gateway is still holding the dead
   connection: it clears when the gateway's own TCP timeout drops it, and the
   backoff (up to 120 s between attempts) rides that out. Restart the gateway
-  (`./docker.sh -r`) only if it does not clear. `mmr status` shows the same
-  as `ib_answering` / `ib_silent_s`.
+  (`docker restart` of the ib-gateway container) only if it does not clear.
+  `mmr status` shows the same as `ib_answering` / `ib_silent_s`. (This state
+  is never restarted automatically: the gateway recovery needs an ANSWERED
+  probe, because a dead link could not deliver IB's "restored" either.)
 - `raised on_prices … disabling it` — a strategy crashed and was disabled;
   it will NOT re-enable itself.
 - Gateway recovery restarts (`[gateway recovery]` in
-  `docker compose logs ib-gateway`) more than once per day.
+  `docker compose logs ib-gateway`, or lines in
+  `tws_settings/.mmr-recovery/restart_log`) more than once per day, from
+  either trigger. A state that survives every restart is restarted every 30
+  minutes on paper; that is the designed bound, not a fix.
+- An IBKR Mobile login request on live that `mmr status` cannot explain
+  ("Before approving ..." under "Gateway recovery"): deny it.
 
 ## Triage order (before concluding anything)
 
@@ -288,6 +600,18 @@ arrives after the competing session is genuinely gone (~5+ min).
 3. **Verify against IB** when money is in question: `mmr orders`, `mmr trades`,
    `mmr portfolio` — the broker is the source of truth, not our tables.
 4. Only then restart things. After any restart: re-arm monitors, `mmr verify`.
+   **If it is the GATEWAY that needs restarting** (logged out of IBKR, hung at
+   login): first read what the recovery itself says - `mmr status` (the
+   `Gateway recovery:` line and `last watchdog restart:`), the last lines of
+   `tws_settings/.mmr-recovery/restart_log`, and `[gateway recovery]` in the
+   gateway's log - so that you do not restart a gateway its watchdog restarted
+   a minute ago, or one that is waiting for a phone approval. Then `docker
+   restart` the ib-gateway container (that is what the watchdog does; it also
+   loads a changed watchdog). `./docker.sh -r` recreates BOTH containers: use
+   it when `.env` changed, not to recover a session. To keep the watchdog from
+   restarting the gateway while you work on it over VNC:
+   `touch ~/.local/share/mmr/tws_settings/.mmr-recovery/hold`, and `rm` it when
+   you are done.
 5. **A deferred exit is a triage item, not a retry item.** Since the
    September 2026 execution contract an exit is never *refused* by a policy
    gate, but it can be *deferred* while capacity or identity is uncertain, and

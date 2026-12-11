@@ -615,6 +615,63 @@ old basis), intraday bars fail the symbol with the repair command.
   rebased at every ex-date and be re-downloaded whole each time - correct, and
   expensive.
 
+## Cluster J — Gateway recovery (2026-12-11): what is not established
+
+The recovery for a gateway logged out of IBKR with its API port up (CLAUDE.md
+"Behaviours changed 2026-12-11", `docs/MONITORING.md` "Gateway recovery") was
+built from ONE occurrence of the state (2026-12-10, paper) and three weeks of
+paper logs. Each item below is something the design had to assume; none blocks
+the paper gateway, several should be answered before a live gateway is armed.
+
+- **J1. What does a NEW API connection get from a gateway that is already
+  logged out?** A handshake, managed accounts (an empty list is a fatal refusal
+  at start), a 1100, the farm states? It decides whether a trader_service that
+  started or reconnected DURING the outage can ever signal - today it cannot:
+  evidence belongs to one connection, and a new one has heard no 1100. If the
+  handshake does carry the 1100, subscribing to the error stream before the
+  first connection would close the gap. Settled by a second, read-only client
+  (`python -m trader.tools.ib_health`) against a gateway held in the state.
+- **J2. Does a 1100 arrive DURING an internet cut longer than five minutes, and
+  does the gateway then end behind the dialog?** The 2026-12-09 cut produced no
+  1100 until the network returned. A longer one decides how often the
+  reachability clauses are exercised, and whether a double cut reproduces the
+  incident on purpose.
+- **J3. Is the historical-data class reported broken when the session is lost
+  while `ushmds` is idle?** "Every class of farm" can then miss, and the miss is
+  only an ERROR (`NOT being stated for automatic recovery`). A cut started just
+  after a 2107 "inactive" message would show it. If it misses, the market-data
+  class alone is the fallback (one argument in `Trader._publish_gateway_state`).
+- **J4. A long IBKR-side outage that shows as 1100 with every farm broken while
+  the login server still accepts TCP** - would the gateway have resumed by
+  itself? This is the residual wrong firing. No sample; `restart_log` will hold
+  the first (as a `would-restart` line on an un-armed live gateway).
+- **J5. Everything about live.** Does the live gateway re-authenticate in
+  mid-session, how long do its 1100s last, how does its weekly re-authentication
+  go, which `EXISTING_SESSION_DETECTED_ACTION` is set? Every margin was measured
+  on paper. Read the live stack's own logs before arming it.
+- **J6. Does a Client Portal login with the gateway's user name, then a short
+  cut, produce this state?** A way to make the state on purpose, and a hazard on
+  live: an armed recovery logs the gateway back in and displaces whoever was
+  there, at most every 30 minutes, with a phone prompt each time. Use the hold
+  file, or a separate user name for those uses.
+- **J7. What did the incident's dialog say?** IBC logged only its title. Whether
+  an in-place retry could ever work depends on it. At the next occurrence: the
+  hold file gives the time to look over VNC before anything restarts.
+- **J8. Is the clock skew between a host-run trader_service and the Docker VM
+  ever above two minutes?** The 120 s rule would then silence the recovery. It
+  says so in peacetime: `watchdog_state` reads `stale` and `mmr verify` WARNs.
+- **J9. How long does the pinned gateway image stay usable?** The watchdog is
+  written against this image's `run.sh` contract and its IBC. When the image
+  moves to another controller, re-run the paper drill.
+- **J10. The mutation baseline.** `trader/trading/gateway_recovery.py` is in the
+  mutation scope and scored 98.8% on a targeted pass (seven derived
+  equivalents); `scripts/mutation_baseline.json` does not list it yet. Recording
+  it needs a FULL pass and a person (`scripts/run_mutation.sh baseline`).
+- **J11. The older kernel's `deal.pure` / `deal.has()` contracts run at order
+  time** and patch `socket.socket` / `sys.stdout` process-wide around every
+  call. `gateway_recovery` was written to avoid that; the existing modules were
+  not changed.
+
 ## Recommended sequence
 
 1. **Cluster A (A1+A2, then A3)** — the capital-safety core; do first. ~1 week.

@@ -5,13 +5,15 @@
 # Health here means "the trading services answer RPC" — trader_service
 # (42001 get_status) and strategy_service (42005 runtime_status) both reply
 # within their deadlines. Deliberately NOT gated on IB connectivity: the
-# gateway container has its own healthcheck, and `mmr verify` / the host
-# watchdog own the IB-liveness question — a healthy mmr container with a
-# dead gateway should read as gateway-unhealthy, not mmr-unhealthy.
+# gateway container has its own healthcheck, and `mmr verify` and the
+# watchdog INSIDE the gateway container (scripts/ib_gateway_watchdog.sh)
+# own the IB-liveness question — a healthy mmr container with a dead
+# gateway should read as gateway-unhealthy, not mmr-unhealthy. (This
+# comment named a host watchdog until 2026-12-11; that one was retired.)
 #
 # Note: Docker only REPORTS unhealthy (docker ps / inspect); with
 # restart: unless-stopped it does not auto-restart on health alone. The
-# value is visibility plus a hook for the host watchdog.
+# value is visibility.
 #
 set -u
 
