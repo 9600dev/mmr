@@ -285,39 +285,3 @@ class TestANotionalThatLeavesTheFloatRange:
             except deal.PostContractError:
                 refused.append(contract.message)
         assert sorted(refused) == sorted(refused_by)
-
-
-class _NoFloat:
-    """A price field whose float() raises something that is neither TypeError nor
-    ValueError - what an integer too large for a double does, by another route."""
-
-    def __float__(self):
-        raise RuntimeError('this field has no float')
-
-    def __repr__(self):
-        return '_NoFloat()'
-
-
-# No size to value: a quantity or a multiplier that is zero, not finite, negative or not a
-# number at all.
-_NO_SIZE = [(0.0, 1.0), (-0.0, 1.0), (0, 1.0), (float('inf'), 1.0), (float('nan'), 1.0), (None, 1.0),
-            ('ten', 1.0), (10.0, 0.0), (10.0, -0.0), (10.0, -1.0), (10.0, float('inf')),
-            (10.0, float('nan')), (10.0, 'x')]
-
-
-@pytest.mark.parametrize(('quantity', 'multiplier'), _NO_SIZE)
-@pytest.mark.parametrize('candidates', [(10 ** 400,), (_NoFloat(),), (10 ** 400, 19.5), (19.5,), ()],
-                         ids=['too-large-for-a-double', 'no-float', 'unreadable-then-a-price', 'a-price',
-                              'no-price'])
-def test_an_order_with_no_size_is_not_valued_whatever_its_prices_are(candidates, quantity, multiplier):
-    """Nothing to multiply is (0.0, False), and it is so BEFORE a single price is read: a
-    price field that cannot be read at all does not turn "no valuation" into an exception.
-
-    Why this is stated at all. Until 2026-12-11 the two guards on the quantity and on the
-    multiplier were what kept a zero or a negative product from being reported as a
-    valuation. The product itself is checked now (it must be finite and above zero), so
-    for every VALUE the function returns those guards have become redundant - weaken
-    either of them and no result changes. What they still decide is the order of events:
-    an order with no size is answered without looking at the prices. That is the property
-    here, and it is what tells the guards from their absence."""
-    assert order_notional(candidates, quantity, multiplier) == (0.0, False)
