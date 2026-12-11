@@ -181,6 +181,12 @@ def sealed() -> Iterator[list]:
         _seals.remove(seal)
 
 
+def is_sealed() -> bool:
+    """Is the calling thread inside a seal?"""
+    thread = threading.get_ident()
+    return any(seal.holds(thread) for seal in list(_seals))
+
+
 def _end_the_session(session, attempts: list) -> None:
     """A test tried to start a process: say so and stop the run, with the status of
     a failed one. (Both ways pytest has: the flag is honoured before the next test
@@ -193,8 +199,7 @@ def _end_the_session(session, attempts: list) -> None:
     pytest.exit(reason, returncode=1)
 
 
-@pytest.fixture(autouse=True)
-def nothing_leaves_the_process(request):
+def _one_sealed_test(request) -> Iterator[None]:
     """For the length of ONE test the process is sealed (:func:`sealed`): whatever
     the test runs - the CLI, a helper, the loop engine - cannot start a process.
 
@@ -208,6 +213,11 @@ def nothing_leaves_the_process(request):
     with sealed() as attempts:
         yield
     _end_the_session(request.session, attempts)
+
+
+# The fixture IS that function (which a test can therefore drive by hand): there
+# is no second body in which the seal or the end of the session could go missing.
+nothing_leaves_the_process = pytest.fixture(autouse=True)(_one_sealed_test)
 
 
 class Docker:

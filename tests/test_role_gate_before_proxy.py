@@ -35,7 +35,7 @@ import pytest
 
 import trader.mmr_cli as cli
 from agent_surface_harness import (PARSER, Docker, RecordingSdk, Row, cli_rows, environment,  # noqa: F401 (fixtures)
-                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr)
+                                   is_sealed, no_role_from_the_shell, nothing_leaves_the_process, run_mmr)
 
 DOCKER = Docker.BINARY                         # never a real binary, whatever gets past the recorders
 CONTAINER = 'mmr-mmr-1'
@@ -467,6 +467,18 @@ def test_inside_the_container_nothing_is_proxied(host):
     host.run(['proposals'])
     assert host.execs == [] and host.handlers == ['_handle_proposals']
     assert host.docker_calls == []                       # docker is not even asked whether the container runs
+
+
+def test_the_tests_in_which_the_real_proxy_runs_are_sealed(host):
+    """This is the one module that lets the real container proxy run. Its tests are
+    sealed from set-up to tear-down by the harness's autouse fixture - in force
+    here, before any command is run - so that whatever the proxy starts past the
+    stand-in starts nothing. (That every module of the package imports the fixture
+    is checked in tests/test_agent_surface_isolation.py.)"""
+    assert is_sealed()
+    host.marker.write_text('marker')
+    host.run(['proposals'])
+    assert is_sealed() and host.execs
 
 
 def test_a_container_that_is_not_running_is_handed_nothing(host):

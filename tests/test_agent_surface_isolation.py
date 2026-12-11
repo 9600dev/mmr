@@ -400,6 +400,31 @@ def test_an_attempt_ends_the_session_with_the_status_of_a_failed_run():
     assert session.shouldfail == stop.value.msg
 
 
+def test_the_autouse_fixture_seals_the_whole_test_and_ends_the_session_after_an_attempt():
+    """The fixture every module of the package imports, driven by hand as pytest
+    drives it - set up, the test, torn down: sealed from the first step to the
+    second, and an attempt in between ends the session at teardown although the
+    test itself caught the refusal (a strict xfail does exactly that)."""
+    session = SimpleNamespace(shouldfail=False)
+    one_test = harness._one_sealed_test(SimpleNamespace(session=session))
+    assert not harness.is_sealed()
+    next(one_test)                                       # set up
+    assert harness.is_sealed()
+    with pytest.raises(LeftTheProcess):                  # the test, catching what it was refused
+        subprocess.run(DOCKER_ARGV)
+    with pytest.raises(pytest.exit.Exception) as stop:   # torn down
+        next(one_test)
+    assert not harness.is_sealed() and harness._seals == []
+    assert stop.value.returncode == 1 and Docker.BINARY in stop.value.msg and session.shouldfail == stop.value.msg
+
+    quiet = harness._one_sealed_test(SimpleNamespace(session=SimpleNamespace(shouldfail=False)))
+    next(quiet)
+    assert harness.is_sealed()
+    with pytest.raises(StopIteration):                   # a test that tried nothing just ends
+        next(quiet)
+    assert not harness.is_sealed()
+
+
 # --------------------------------------------------------------------------- the configuration
 
 def _reads_the_configuration(seen: list):
