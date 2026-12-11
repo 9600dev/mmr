@@ -1,10 +1,10 @@
-"""What the exploration found: further shapes of pinned findings, and five findings more.
+"""What the exploration found: further shapes of pinned findings, and six findings more.
 
 ``findings.py`` keeps, for every finding of the design, the exact predicate of the verdicts
 its PINNED sequence shows. An exploration asks more of a predicate than the sequence it was
 written against: every verdict of every sequence over an alphabet is put to every finding,
 and is answered for by none, by one, or by more than one. On the unmodified code
-(2026-12-11) no verdict of the 12,000 sequences of tier 2 was answered for by two. The
+(2026-12-11) no verdict of any sequence of any tier was answered for by two. The
 ones that were answered for by NONE are of two kinds, and both are on record here:
 
     FURTHER   the SAME MECHANISM as a pinned finding, seen through another rule or in a
@@ -17,7 +17,7 @@ ones that were answered for by NONE are of two kinds, and both are on record her
     FOUND     a finding with no predicate in the register. FN-W is not new: it is pinned
               as a sequence (``tests/invariants/test_execution_path.py``), and the
               single-step product, which calls the same thing FN-V, records what stands
-              in its two worlds without one. FN-AB to FN-AE were made by the exploration.
+              in its two worlds without one. FN-AB to FN-AF were made by the exploration.
 
 ``PINNED`` is what an exploration is judged with: every finding of ``findings.PINNED`` with
 its further shapes, and the findings found. ``findings.py`` itself is as it was: it belongs
@@ -270,9 +270,13 @@ H_FURTHER = (
 # FN-J, further: the approve path does not say what it cancelled in a FAILURE either
 #
 # FN-J's own shape is a success. The path keeps no account of what it displaced, whatever it
-# then answers: a flip whose opening half is refused, an exit the broker rejects inside the
-# call. (A failure in a world whose broker does not confirm cancels, with the order still
-# working, is FN-K's: there the cancel was requested and not confirmed.)
+# then answers: here, a flip whose opening half is refused, with the half that reduces
+# placed. What was displaced was displaced FOR an order that is there; what is missing is
+# the word about it. Two failures are not this shape. In a world whose broker does not
+# confirm cancels, with the order still working, it is FN-K's: there the cancel was requested
+# and not confirmed. And where the BROKER rejected, inside the call, the order that had
+# displaced them, it is FN-AF's (below): there the protection is gone and nothing took its
+# place, and a word in the answer would restore none of it.
 # ---------------------------------------------------------------------------
 
 def _all_ended(verdict, step) -> bool:
@@ -281,12 +285,31 @@ def _all_ended(verdict, step) -> bool:
     return bool(named) and all(order is not None and order.done for order in named)
 
 
+def _its_one_order_was_rejected_by_the_broker(step) -> bool:
+    """The orders of the call on the side of the request are ONE entry (attached to nothing),
+    which the broker ended unfilled with no cancel from anybody: a rejection inside the call."""
+    action = step.action
+    after = _book(step.after)
+    mine = [after[wire.order_id] for wire in step.received
+            if not wire.what_if and not wire.parent_id and wire.order_id in after
+            and (wire.conid, wire.side) == (action.conid, action.side)]
+    return len(mine) == 1 and mine[0].done and not mine[0].cancel_requested and same(mine[0].filled, 0.0)
+
+
+def _a_failure_of_the_approve_path_that_names_nothing(verdict, step) -> bool:
+    """A failure through the approve path whose answer names no cancelled order at all, and every
+    order the verdict names has ended: its cancel was confirmed."""
+    return (step.action.kind == 'expressive' and not step.report.ok and not step.report.disclosed
+            and _all_ended(verdict, step))
+
+
 J_FURTHER = (
     Shape('I5f', 'undisclosed',
-          lambda v, step, record: step.action.kind == 'expressive' and not step.report.ok
-          and not step.report.disclosed and _all_ended(v, step),
-          'a failure through the approve path whose answer names no cancelled order at all, and every order the '
-          'verdict names has ended: its cancel was confirmed'),
+          lambda v, step, record: _a_failure_of_the_approve_path_that_names_nothing(v, step)
+          and not _its_one_order_was_rejected_by_the_broker(step),
+          'a failure through the approve path whose answer names no cancelled order at all; every order the '
+          'verdict names has ended (its cancel was confirmed); and the broker did not reject, inside the call, '
+          'the order they were cancelled for'),
 )
 
 FURTHER = {'FN-A': A_FURTHER, 'FN-B': B_FURTHER, 'FN-C': C_FURTHER, 'FN-H': H_FURTHER, 'FN-J': J_FURTHER}
@@ -521,17 +544,6 @@ FN_AD = Finding(
 # been a reduction of the position its other half failed to close.
 # ---------------------------------------------------------------------------
 
-def _the_reduction_was_rejected_by_the_broker(step) -> bool:
-    """The orders of the call on the side of the request are one entry (attached to nothing),
-    which the broker ended unfilled with no cancel from anybody."""
-    action = step.action
-    after = _book(step.after)
-    mine = [after[wire.order_id] for wire in step.received
-            if not wire.what_if and not wire.parent_id and wire.order_id in after
-            and (wire.conid, wire.side) == (action.conid, action.side)]
-    return len(mine) == 1 and mine[0].done and not mine[0].cancel_requested and same(mine[0].filled, 0.0)
-
-
 FN_AE = Finding(
     'FN-AE', 'The half of a position-crossing request that opens is not sent once the broker has rejected, inside '
              'the call, the half that reduces. The specification holds the authorised opening to be owed '
@@ -540,11 +552,52 @@ FN_AE = Finding(
     (Shape('I12', 'unplaced',
            lambda v, step, record: findings._crosses(v.numbers) and same(v.numbers['sent'], v.numbers['reducing'])
            and same(v.numbers['placed'], v.numbers['sent']) and not step.report.ok
-           and _the_reduction_was_rejected_by_the_broker(step),
+           and _its_one_order_was_rejected_by_the_broker(step),
            'a request that crosses the position; what reached the broker is its reducing half, to the share, in '
            'one order, which the broker ended unfilled of its own accord; and the call failed'),))
 
-FOUND = (FN_W, FN_AB, FN_AC, FN_AD, FN_AE)
+
+# ---------------------------------------------------------------------------
+# FN-AF  what an exit through the approve path displaced is not put back when the broker
+#        rejects that exit
+#
+# An exit has to make room: it cancels the caller's own working orders that stand in its
+# way, and is then placed. When the broker rejects it inside the call, those orders are gone
+# and nothing has taken their place. The two other paths account for that. The protective
+# path puts back what a rejected order displaced (``place_standalone_order``; how well, is
+# FN-AC). The direct path names it in the failure (it would put it back, too, where nothing
+# can have been sent). The approve path does neither: it keeps no account of what it
+# displaced at all, which is FN-J where the exit is PLACED.
+#
+# It was on record as one more shape of FN-J, and is a finding of its own because the remedy
+# for FN-J does not reach it. FN-J is a missing word: the structured ``displaced`` field
+# the design plans for the answer supplies it, and I5f is then satisfied HERE as well, by an
+# answer that names the orders and restores none of them. What stands behind this verdict
+# is not the word. In the sequence that shows it, the exit had cancelled both waiting legs
+# of a bracket: the entry is left working with no stop and no target. DECISION NEEDED,
+# before that field is added: should the approve path put back what a rejected exit
+# displaced, as the protective path does, or is naming it enough? (The strict xfail of this
+# finding flips with FN-J's when the field arrives. That is the moment to decide, and not
+# the moment to delete it.)
+# ---------------------------------------------------------------------------
+
+FN_AF = Finding(
+    'FN-AF', 'An exit through the approve path that the broker rejects inside the call had cancelled the caller\'s '
+             'working orders to make room; they are not put back, and the answer does not name them. The '
+             'protective path puts back what a rejected order displaced and the direct path names it; the approve '
+             'path keeps no account of it at all. Naming the orders (the structured field planned for FN-J) would '
+             'end the verdict and restore nothing. DECISION NEEDED: put back, or only say so.',
+    ('messaging/trader_service_api.py:588-598 (the approve path: the result goes back as it came)',
+     'trading/trading_runtime.py:4071-4074 (the protective path puts back what a rejected order displaced)',
+     'messaging/trader_service_api.py:271-288 (the direct path names it)', 'trading/trading_runtime.py:4093-4120'),
+    (Shape('I5f', 'undisclosed',
+           lambda v, step, record: _a_failure_of_the_approve_path_that_names_nothing(v, step)
+           and _its_one_order_was_rejected_by_the_broker(step),
+           'a failure through the approve path whose answer names no cancelled order at all; every order the '
+           'verdict names has ended; and the one order the call sent on that side, for which they were cancelled, '
+           'the broker ended unfilled of its own accord'),))
+
+FOUND = (FN_W, FN_AB, FN_AC, FN_AD, FN_AE, FN_AF)
 
 # id -> where each finding found here is pinned as a sequence, and by what name elsewhere.
 WHERE = {
@@ -555,6 +608,8 @@ WHERE = {
     'FN-AD': 'tests/test_execution_model.py (made by the exploration: one request of every class, after a drop)',
     'FN-AE': 'tests/test_execution_model.py (made by the exploration: one request of every class, a rejection '
              'inside the call)',
+    'FN-AF': 'tests/test_execution_model.py (made by the exploration: attached legs, a rejection inside the call; '
+             'on record as a further shape of FN-J until the review of the exploration gave it a name of its own)',
 }
 
 

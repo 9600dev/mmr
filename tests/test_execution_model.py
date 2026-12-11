@@ -16,16 +16,19 @@ What these tests hold it to:
 * ONE TEST PER SCENARIO, so a failure names it. The scenario is explored and is its RECORD
   (``tests/execution_model/expected_counts.json``): the sequences, the symbols they
   performed, the judgments, the order frames on the wire, the dead prefixes, how often each
-  symbol of the alphabet was a step, what every finding answered for, what stands, the
-  pairs of symbol classes that ran back to back, and a SHA-256 over everything the caller,
-  the judge and the broker saw at every step of every sequence. Re-recording is a reviewed
-  act (``python tests/test_execution_model.py record``: see RECORDING at the foot).
+  symbol of the alphabet was a step, what every finding answered for and in which sequence,
+  what stands, the pairs of symbol classes that ran back to back, and a SHA-256 over
+  everything the caller, the judge and the broker saw at every step of every sequence.
+  Re-recording is a reviewed act (``python tests/test_execution_model.py record``: see
+  RECORDING at the foot).
 * NOTHING STANDS. No verdict of any sequence is left unanswered, in any scenario. A finding
-  answers for no more than was recorded: the ceilings a scenario is explored with are its
-  recorded counts, and one verdict more stands and fails it.
+  answers for no more than was recorded, SEQUENCE BY SEQUENCE: the ceilings a sequence is
+  played with are the counts on record for it, and one verdict more stands, in the sequence
+  it is in, and fails the scenario. So what a failure shows standing is what is new.
 * NO SCENARIO IS VACUOUS. Every symbol of a scenario's alphabet is a step of at least one of
-  its sequences, and a scenario that puts no order on the wire is declared as one that
-  should not (and one that is declared so puts none).
+  its sequences, and a scenario whose sequences put no order on the wire is declared as one
+  that should not (and one that is declared so puts none). What is GIVEN before the first
+  symbol is counted apart: an order the given placed does not make its sequences busy.
 * THE PAIR MATRIX IS COMPLETE. Over tier 2, every ordered pair of symbol classes (a caller
   action then a caller action, a caller action then a broker event, a broker event then a
   caller action) ran back to back in some sequence, but the pairs that cannot happen, which
@@ -34,8 +37,10 @@ What these tests hold it to:
 * DETERMINISM, not assumed: a scenario explored twice in one process is the same record;
   explored in two more processes under two other values of ``PYTHONHASHSEED`` it is the
   same record again; and asking what applies finds exactly the dead prefixes that running
-  into them finds. The record a tier-1 scenario is held to is the same one in tier 2, where
-  it runs on production's own event table: the conformance of the in-memory table.
+  into them finds, in EVERY scenario: the record is taken by running into every dead prefix
+  (RECORDING, at the foot) and each test of a scenario explores by asking, so every one of
+  them is that comparison. The record a tier-1 scenario is held to is the same one in tier
+  2, where it runs on production's own event table: the conformance of the in-memory table.
 * THE EXPLORER is what it says: shortest first, in the alphabet's order; a dead prefix ends
   everything that extends it; what is given is so in every world; a sequence is judged once
   more a second after its last symbol; a verdict two findings answer for is refused, and
@@ -51,12 +56,19 @@ What these tests hold it to:
 TIERS. Tier 1 is in the default suite: seven families in eight scenarios at depth 2 where
 nothing is wrong, with a prompt broker and with one that holds its acknowledgements back,
 and one family at depth 1 (after an exit that is already working) under each of the sixteen
-worlds that refuse new exposure: 492 sequences in 24 scenarios. Tier 2
-(``MMR_EXEC_MODEL_TIER=2``; in shards with ``MMR_EXEC_MODEL_SHARD=i/n``) is every scenario:
-depth 3 where opening is allowed and depth 2 under each refusing world (the ones with two
-and three things wrong included), every disposition of the broker, both instruments, both
-boot interleavings, and the four scenarios that complete the pair matrix: 12,113 sequences
-in 112 scenarios. It explores the tier-1 scenarios again, and everything on DuckDB.
+worlds that refuse new exposure: 492 sequences in 24 scenarios.
+    Tier 2 (``MMR_EXEC_MODEL_TIER=2``; in shards with ``MMR_EXEC_MODEL_SHARD=i/n``) is the
+gate before a push. It is the design's rule to the letter: depth 3 WHEREVER opening is
+allowed (every family that is explored there, from every start, against every disposition
+of the broker, on both instruments and with both boot interleavings) and depth 2 under
+each world that refuses new exposure (the ones with two and three things wrong included).
+The one exception is declared as one: the four scenarios that complete the pair matrix
+are 2 deep, where opening is allowed, because a pair is two symbols and a third would be
+forty thousand sequences. 14,333 sequences in 111 scenarios.
+    Tier 3 (``MMR_EXEC_MODEL_TIER=3``) is the nightly run: tier 2, and the design's "depth 3
+for the exit families in the nightly run", which is every way out of a long and out of a
+short one symbol deeper under each world that refuses. 26,290 sequences in 142 scenarios.
+    Tiers 2 and 3 explore the scenarios of tier 1 again, and everything on DuckDB.
 
 WHAT IT COSTS is said where it is measured (``COST``, near the foot), against what the design
 gave it. In short: the design's sixty seconds for the WHOLE of tier 1 were spent before this
@@ -66,13 +78,22 @@ file's to settle; it is said in the component's report.
 
 WHAT IS NOT HERE. The conversions (``mmr to-market``) and proposals are the SDK bridge's
 (they go through the real ``MMR`` and a proposal store, which is that component's): no
-family has them, and the pair matrix has no class for them yet. And what the exploration
-does not do is said in ``explore.py``.
+family has them, and the pair matrix has no class for them yet. "Every sequence" is every
+sequence over an alphabet: 61 of the catalogue's 112 caller actions are in no alphabet (a
+resize to nothing and a grow, a trailing stop, a take-profit, the newest order's cancel
+among them), no sequence has one as a step, and the single-step product alone holds them;
+a test here counts them. One pair of the matrix does not run, and that is the alphabet's
+doing and not the world's: ``retry`` is defined as the request BEFORE it, and after a cancel
+there is none with an intent, so "the last request that has an intent, made again after a
+cancel of its order" is a sequence no symbol can spell. The symbol is the catalogue's and
+the single-step product's test holds it to that definition; changing it is that
+component's. And what the exploration itself does not do is said in ``explore.py``.
 """
 from __future__ import annotations
 
 import ast
 import dataclasses
+import hashlib
 import json
 import os
 import subprocess
@@ -95,7 +116,7 @@ from execution_model.catalogue import (
 )
 from execution_model.explore import EPILOGUE, ExploreError, Record, explore, play, sequences_of
 from execution_model.gateway import (
-    ACK_HELD, CANCEL_HELD, CANCEL_LATE, DISPOSITIONS, POSITION_HELD, PROMPT, X, Y,
+    ACK_HELD, BEHAVIOURS, CANCEL_HELD, CANCEL_LATE, DISPOSITIONS, POSITION_HELD, PROMPT, X, Y,
 )
 from execution_model.observe import S
 from execution_model.runtime import SENTRY, Runtime
@@ -139,18 +160,28 @@ EXPECTED = recorded()
 
 @lru_cache(maxsize=None)
 def explored_once(name: str) -> explorer.Explored:
-    """A scenario, explored once per process with its recorded counts as its ceilings."""
-    return explore(SCENARIOS[name], EVENTS_TABLE, dict(EXPECTED[name].attributed))
+    """A scenario, explored once per process and HELD to its record: every sequence is played
+    with what is on record for it as its ceilings."""
+    return explore(SCENARIOS[name], EVENTS_TABLE, EXPECTED[name].ceilings())
 
 
-def differences(found: Record, pinned: Record) -> str:
-    """Where two records differ, field by field, for a person."""
+def differences(found: Record, pinned: Record, most: int = 8) -> str:
+    """Where two records differ, field by field, for a person. Of what the findings answer for:
+    the first sequences in which one answers for another number of verdicts than is on record."""
     lines = []
     for field in dataclasses.fields(Record):
         now, then = getattr(found, field.name), getattr(pinned, field.name)
         if now == then:
             continue
-        if field.name in ('pairs', 'performed', 'attributed', 'stand'):
+        if field.name == 'answers':
+            now, then = ({(finding, sequence): count for finding, by in each for sequence, count in by}
+                         for each in (now, then))
+            changed = sorted((key for key in set(now) | set(then) if now.get(key, 0) != then.get(key, 0)),
+                             key=lambda key: (key[1].count(explorer.SEPARATOR), key[1], key[0]))
+            lines += [f'  answers: {finding} answers for {now.get((finding, sequence), 0)} in "{sequence}", and '
+                      f'{then.get((finding, sequence), 0)} are on record' for finding, sequence in changed[:most]]
+            lines += [f'  answers: ... and in {len(changed) - most} more sequences'] * (len(changed) > most)
+        elif field.name in ('pairs', 'performed', 'attributed', 'stand'):
             gone, new = sorted(set(then) - set(now)), sorted(set(now) - set(then))
             lines.append(f'  {field.name}: no longer {gone}; new {new}')
         else:
@@ -158,21 +189,37 @@ def differences(found: Record, pinned: Record) -> str:
     return '\n'.join(lines)
 
 
+def not_its_record(name: str, found: explorer.Explored, pinned: Record) -> str:
+    """What a scenario that is not its record is told: where the two differ, what stands (in the
+    sequences it is new in: the shortest first), and, where only the digest differs, how the
+    first sequence that differs is found."""
+    only_the_digest = '' if found.record.stand or dataclasses.replace(found.record, digest='') != dataclasses.replace(
+        pinned, digest='') else (
+        '\n  Every count is as recorded and no verdict stands: some step of some sequence was told, shown or sent '
+        'something else.\n  The first sequence that differs is named by a diff of '
+        f'`python -m execution_model.explore --sequences {name}` between this tree and the one the record was '
+        'taken on.')
+    return (f'{name} is not its record:\n{differences(found.record, pinned)}\n  over a ceiling: {dict(found.over)}'
+            f'{only_the_digest}\n{found.standing()}')
+
+
 @pytest.mark.parametrize('name', [scenario.name for scenario in catalogue.shard(catalogue.scenarios(TIER))])
 def test_every_sequence_of_a_scenario_is_judged_and_the_scenario_is_its_record(name):
     """One scenario: every sequence over its alphabet to its depth, each in a world of its own,
     each step judged; and the whole of it is the record, to the count and to the digest. No
-    verdict stands; no finding answered for more than was recorded; every symbol was a step
-    of some sequence; and it put orders on the wire unless it is declared as one that does not."""
+    verdict stands; no finding answered for more than is on record for it in any sequence;
+    every symbol was a step of some sequence; and its sequences put orders on the wire unless
+    it is declared as one whose sequences do not. (The record was taken by running into every
+    dead prefix, and this explores by asking what applies: that the two agree is held here
+    of every scenario.)"""
     assert name in EXPECTED, f'{name} has no record: take one (see RECORDING at the foot of this file)'
     scenario, pinned = SCENARIOS[name], EXPECTED[name]
     found = explored_once(name)
-    assert found.record == pinned, (
-        f'{name} is not its record:\n{differences(found.record, pinned)}\n  over a ceiling: {dict(found.over)}\n'
-        f'{found.standing()}')
+    assert found.record == pinned, not_its_record(name, found, pinned)
     assert found.over == () and found.record.stand == ()
     assert found.idle() == [], f'{found.idle()} never applied in {name}: a symbol a scenario lists is a step of it'
-    assert (found.record.orders == 0) == bool(scenario.family.quiet), (found.record.orders, scenario.family.quiet)
+    placed = found.record.orders - found.record.given           # by the sequences themselves: not by what is given
+    assert (placed == 0) == bool(scenario.family.quiet), (placed, found.record.given, scenario.family.quiet)
     assert found.worlds == found.record.sequences               # a world was spent on a sequence, and on nothing else
     assert all(len(each.names) <= scenario.depth for each in found.played)
 
@@ -201,20 +248,61 @@ def test_the_record_is_of_every_scenario_and_of_no_other_and_nothing_stands_in_i
     assert len({record.digest for record in EXPECTED.values()}) == len(EXPECTED)         # no two scenarios are one
 
 
+def test_what_a_finding_answers_for_is_on_record_sequence_by_sequence():
+    """``answers`` says in which sequence a finding answers for how many verdicts, and
+    ``attributed`` is what that adds up to. Every sequence it names is one of the scenario's:
+    symbols of its alphabet, no more of them than its depth. Those counts are the ceilings a
+    scenario is explored with (``Record.ceilings``), one sequence at a time."""
+    for name, record in EXPECTED.items():
+        scenario = SCENARIOS[name]
+        assert dict(record.attributed) == {finding: sum(count for _sequence, count in by)
+                                           for finding, by in record.answers}, name
+        ceilings = record.ceilings()
+        assert all(1 <= len(sequence) <= scenario.depth and set(sequence) <= set(scenario.alphabet)
+                   for sequence in ceilings), name
+        assert all(count > 0 for by in ceilings.values() for count in by.values()), name
+        assert sum(count for by in ceilings.values() for count in by.values()) == sum(dict(record.attributed).values())
+        assert len(ceilings) <= record.sequences, name
+    # A sequence the record names no finding for has no ceiling at all: nothing answers for anything in it.
+    held = EXPECTED['beside-an-exit/no-gate/long-100/prompt/d1']
+    assert held.ceilings() == {('approve.sell-100-mkt',): {'FN-J': 1}, ('approve.sell-150-lmt',): {'FN-J': 1}}
+    assert dict(held.attributed) == {'FN-J': 2} and held.sequences == 7
+
+
+# family -> the order frames what is GIVEN puts on the wire, in every world of it (a family that is not here
+# has nothing given, or a given that places nothing).
+GIVEN_FRAMES = {'beside-an-exit': 1, 'outage': 1, 'boot-interleavings': 1, 'every-class': 2,
+                'every-class.unacknowledged': 2, 'every-class.cancel-outstanding': 2,
+                'every-class.fill-unreported': 2}
+
+
 def test_no_scenario_is_vacuous_and_one_that_puts_nothing_on_the_wire_is_declared():
     """Every symbol a scenario lists is a step of at least one of its sequences (so no alphabet
     carries a symbol that could never apply there), and a scenario's sequences put orders on
-    the wire unless its family says why they do not."""
+    the wire unless its family says why they do not. The frames of what is GIVEN are counted
+    apart, so that a family whose given places an order and whose sequences place none is
+    one that has to say so."""
     for name, record in EXPECTED.items():
         scenario = SCENARIOS[name]
         assert [symbol for symbol, _count in record.performed] == sorted(scenario.alphabet), name
         assert [symbol for symbol, count in record.performed if not count] == [], name
-        assert (record.orders == 0) == bool(scenario.family.quiet), name
+        # What is given is the same in every world of a scenario, and so are the frames it puts on the wire.
+        assert record.given == record.sequences * GIVEN_FRAMES.get(scenario.family.name, 0), name
+        assert (record.orders - record.given == 0) == bool(scenario.family.quiet), name
         assert record.sequences > 0 and record.steps >= record.sequences and record.judged > record.steps, name
         # (No sequence is longer than the depth, and at depth 1 every sequence is one symbol.)
         assert record.steps <= record.sequences * scenario.depth, name
-    quiet = sorted({SCENARIOS[name].family.name for name, record in EXPECTED.items() if not record.orders})
+    assert {name for name in GIVEN_FRAMES} == {family.name for family in FAMILIES.values() if family.given}
+    quiet = sorted({SCENARIOS[name].family.name for name, record in EXPECTED.items()
+                    if record.orders == record.given})
     assert quiet == ['refused-from-flat'] and FAMILIES['refused-from-flat'].quiet
+    # (The quiet family has nothing given. Where a family has, ``orders`` alone would not say whether its
+    # sequences place anything: after an exit that is already working, under a world that refuses new exposure,
+    # 7 of the 11 or more frames are the given exit's, once in each of the seven worlds.)
+    assert not FAMILIES['refused-from-flat'].given
+    beside = [EXPECTED[scenario.name] for scenario in catalogue.scenarios(1)
+              if scenario.family.name == 'beside-an-exit']
+    assert len(beside) == 16 and all(record.given == 7 and record.orders - record.given >= 4 for record in beside)
 
 
 def test_tier_1_is_depth_2_where_nothing_is_wrong_and_depth_1_under_each_world_that_refuses():
@@ -235,8 +323,13 @@ def test_tier_1_is_depth_2_where_nothing_is_wrong_and_depth_1_under_each_world_t
     assert all((scenario.family.name, scenario.depth, scenario.disposition) == ('beside-an-exit', 1, PROMPT)
                for scenario in refusing)
     assert all(scenario.tier == 1 for scenario in first) and len(first) == 24
-    # Tier 2 explores every scenario of tier 1 as well, and they come first.
-    assert catalogue.scenarios(2)[:len(first)] == first and catalogue.scenarios(3) == catalogue.scenarios(2)
+    # Tier 2 explores every scenario of tier 1 as well, and they come first; and the nightly run every
+    # scenario of tier 2, and then its own.
+    second = catalogue.scenarios(2)
+    assert second[:len(first)] == first and all(scenario.tier == 2 for scenario in second[len(first):])
+    assert catalogue.scenarios(3)[:len(second)] == second
+    assert catalogue.scenarios(3)[len(second):] == list(catalogue.NIGHTLY) and catalogue.scenarios() == second
+    assert sorted(SCENARIOS) == sorted(scenario.name for scenario in catalogue.scenarios(3))
 
 
 def test_tier_2_is_every_family_every_disposition_both_instruments_and_both_boot_interleavings():
@@ -249,16 +342,6 @@ def test_tier_2_is_every_family_every_disposition_both_instruments_and_both_boot
     on_y = [scenario.name for scenario in everything
             if any(named(symbol).cls == 'second-instrument' for symbol in scenario.alphabet)]
     assert len(on_y) >= 6 and 'second-instrument/nominal/long-100+y/prompt/d3' in on_y
-    # Depth 3 where opening is allowed, for every family that is about what a sequence comes to ...
-    deep = {scenario.family.name for scenario in everything if scenario.depth == 3}
-    assert all(SCENARIOS[name].environment.states == () for name in SCENARIOS if SCENARIOS[name].depth == 3)
-    assert deep == {'out-of-a-long', 'out-of-a-short', 'in-from-flat', 'attached-legs', 'slow-broker', 'rejections',
-                    'blank-statuses', 'two-owners', 'lag', 'link-and-process', 'malformed', 'second-instrument',
-                    'boot-interleavings', 'turnover'}
-    # ... and depth 2 under each world that refuses new exposure: every way out of a long, in every one of them.
-    assert all(f'out-of-a-long/{name}/long-100/prompt/d2' in SCENARIOS for name in REFUSING)
-    under = {scenario.environment.name for scenario in everything if scenario.depth >= 2}
-    assert set(REFUSING) <= under and {'extended', 'turnover-cap', 'concentration-cap'} <= under
     # Every world of the catalogue is explored: the ones with two and three things wrong at once included,
     # in each of which every way out of a long is.
     assert {scenario.environment.name for scenario in everything} == set(catalogue.WORLDS)
@@ -266,14 +349,153 @@ def test_tier_2_is_every_family_every_disposition_both_instruments_and_both_boot
         f'out-of-a-long/{name}/long-100/prompt/d2' in SCENARIOS for name in catalogue.SEVERAL)
 
 
-# What the two tiers come to, from the record. Recorded 2026-12-11 on the unmodified code; a change to these is a
-# change to the record, and is reviewed with it.
+def opening_is_allowed(scenario: Scenario) -> bool:
+    """The world of a scenario states no opening policy: nothing in it refuses new exposure."""
+    return not scenario.environment.refuses
+
+
+def test_tier_2_is_depth_3_where_opening_is_allowed_and_depth_2_under_each_world_that_refuses():
+    """The design's rule, read off the declarations and held to the letter: "depth 3 where
+    opening is allowed, depth 2 under each refusing environment". EVERY scenario that tier 2
+    declares in a world where opening is allowed is 3 deep, whatever its family, start, broker
+    or boot interleaving, but the four that complete the pair matrix; and every one it
+    declares under a world that refuses new exposure is 2 deep.
+
+    (The first version of this component said the same sentence and declared eight more
+    scenarios 2 deep where opening is allowed: three families had no deeper scenario there
+    at all, and so no caller action was ever judged after an outage was over. Its review
+    found that by reading the declarations; this reads them every time.)"""
+    declared = [scenario for scenario in catalogue.scenarios(2) if scenario.tier == 2]
+    allowed = [scenario for scenario in declared if opening_is_allowed(scenario)]
+    refusing = [scenario for scenario in declared if not opening_is_allowed(scenario)]
+    assert len(declared) == 87 and len(allowed) + len(refusing) == len(declared)
+
+    # WHERE OPENING IS ALLOWED: the nominal world, the extended session and the turnover cap.
+    assert {scenario.environment.name for scenario in allowed} == {'nominal', 'extended', 'turnover-cap'}
+    assert all(scenario.environment.states == () for scenario in allowed)
+    shallow = [scenario for scenario in allowed if scenario.depth != 3]
+    assert shallow == list(catalogue.PAIR_MATRIX) and len(shallow) == 4, [scenario.name for scenario in shallow]
+    assert all(scenario.depth == 2 and scenario.family.alphabet == catalogue.EVERY_CLASS for scenario in shallow)
+    # Why those four stop at 2: one symbol deeper they are this many sequences at most, against what all of
+    # tier 2 comes to as it is. (A pair is two symbols, and the pair matrix is all they are for.)
+    deeper = sum(len(scenario.alphabet) ** length for scenario in shallow for length in (1, 2, 3))
+    assert deeper == 40_354 and deeper > 2.5 * TIER_2[1]
+    # So every family that is explored where opening is allowed at all is explored 3 deep there ...
+    families = {scenario.family.name for scenario in allowed}
+    assert {scenario.family.name for scenario in allowed if scenario.depth == 3} == families - {
+        scenario.family.name for scenario in shallow}
+    # ... and the families that are not, are the five that are ABOUT a refusal and have no other world.
+    assert set(FAMILIES) - families == {'refused-from-flat', 'beside-an-exit', 'unreadable-quote', 'approver-tier',
+                                        'concentration'}
+    # The three families whose only scenario where opening is allowed was 2 deep, and the four further starts and
+    # boot interleavings that were: each is 3 deep, and no 2-deep scenario of it is left there.
+    for name in ('outage/nominal/long-100/prompt', 'contract-shapes/nominal/long-100/prompt',
+                 'sessions/extended/long-100/prompt', 'out-of-a-long/nominal/long-37/prompt',
+                 'attached-legs/nominal/flat/prompt', 'malformed/nominal/flat/prompt',
+                 'boot-interleavings/nominal/long-100/prompt/zmq-2s', 'in-from-flat/nominal/flat/ack-held'):
+        assert f'{name}/d3' in SCENARIOS and f'{name}/d2' not in SCENARIOS, name
+
+    # UNDER A WORLD THAT REFUSES NEW EXPOSURE: 2 deep, every one; every way out of a long in each such world.
+    assert all(scenario.depth == 2 for scenario in refusing)
+    assert {scenario.environment.name for scenario in refusing} == (
+        set(REFUSING) | set(catalogue.SEVERAL) | {'concentration-cap'})
+    assert all(f'out-of-a-long/{name}/long-100/prompt/d2' in SCENARIOS for name in REFUSING)
+
+    # THE SCENARIOS OF TIER 1, which tier 2 explores again as they are: where nothing is wrong each is the
+    # beginning of a scenario that tier 2 declares 3 deep (the same family, start, broker and events).
+    for scenario in catalogue.scenarios(1):
+        if opening_is_allowed(scenario):
+            twin = dataclasses.replace(scenario, depth=3, tier=2)
+            assert SCENARIOS.get(twin.name) == twin, scenario.name
+
+
+def test_the_nightly_run_takes_the_exit_families_one_symbol_deeper_under_each_world_that_refuses():
+    """The design: "depth 2 under each refusing environment (depth 3 for the exit families in
+    the nightly run)". Tier 3 is that, and nothing else: every scenario of tier 2 that explores
+    a way out of a long or out of a short 2 deep under a world that refuses new exposure, 3
+    deep, in the same world, from the same start, against the same broker. Each such world:
+    the sixteen with one thing wrong and the ten with two or three."""
+    nightly = [scenario for scenario in catalogue.scenarios(3) if scenario.tier == 3]
+    assert nightly == list(catalogue.NIGHTLY) and len(nightly) == 31
+    assert catalogue.EXIT_FAMILIES == ('out-of-a-long', 'out-of-a-short')
+    twins = [scenario for scenario in catalogue.scenarios(2)
+             if scenario.tier == 2 and scenario.family.name in catalogue.EXIT_FAMILIES
+             and not opening_is_allowed(scenario)]
+    assert all(scenario.depth == 2 for scenario in twins)
+    assert [dataclasses.replace(scenario, depth=3, tier=3) for scenario in twins] == nightly
+    assert {scenario.environment.name for scenario in nightly if scenario.family.name == 'out-of-a-long'} == (
+        set(REFUSING) | set(catalogue.SEVERAL)) and len(REFUSING) + len(catalogue.SEVERAL) == 26
+    assert [scenario.environment.name for scenario in nightly if scenario.family.name == 'out-of-a-short'] == [
+        'no-gate', 'pnl-unreadable', 'approval-required', 'overnight', 'quote-silent']
+    assert all(not opening_is_allowed(scenario) and scenario.disposition == PROMPT for scenario in nightly)
+    # No tier-3 scenario is in the default suite or in the gate before a push.
+    assert not {scenario.name for scenario in nightly} & {scenario.name for scenario in catalogue.scenarios(2)}
+
+
+def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
+    """"Every sequence" is every sequence over an ALPHABET, and an alphabet is somebody's choice.
+    61 of the catalogue's 112 caller actions are in none (two of them are only ever GIVEN): no
+    sequence of any tier has one as a step, and what holds each of them is the single-step
+    product alone (every caller action, in every world, from every start, as the first and
+    only action). Every CLASS of caller action is in some alphabet; what is left out is the
+    second and third member of a class. They are counted here by class, so that a symbol
+    dropped from an alphabet is a number that changed, and the ones the design's own table of
+    the alphabet names are named."""
+    alphabets = {symbol for scenario in SCENARIOS.values() for symbol in scenario.alphabet}
+    given = {symbol for family in FAMILIES.values() for symbol in family.given}
+    out = [name for name in SYMBOLS if name not in alphabets]
+    assert (len(SYMBOLS), len(out)) == (112, 61)
+    assert sorted(set(out) & given) == ['simple.sell-100-lmt', 'simple.sell-40-lmt']
+    assert dict(Counter(SYMBOLS[name].cls for name in out)) == {
+        'direct': 8, 'expressive': 8, 'expressive-legs': 7, 'expressive-owner': 1, 'expressive-overnight': 1,
+        'closing-with-legs': 1, 'flip-with-stop': 1, 'standalone': 6, 'resize': 3, 'cancel': 1, 'malformed': 14,
+        'contract-shape': 10}
+    assert {SYMBOLS[name].cls for name in alphabets if name in SYMBOLS} == set(CLASSES)
+    # Every event there is, of the broker, of time and of the process, IS a step of some scenario.
+    assert [name for name in EVENTS if name not in alphabets] == []
+    # The design's table names a resize "to 0, to half, to the same, to 1.5x (a grow)", a standalone order
+    # "STP / TRAIL / LMT, for the position, for more than it, on the opening side", and a cancel of the "oldest
+    # / newest working order". Of those, sequences have a resize to half, a stop for the position and the
+    # oldest order's cancel.
+    assert {'resize.flat', 'resize.same', 'resize.grow', 'protect.trail', 'protect.lmt', 'protect.stp.more',
+            'protect.stp.opening', 'cancel.newest'} <= set(out)
+    assert {'resize.half', 'protect.stp', 'cancel.oldest', 'cancel-all'} <= alphabets
+
+
+def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_exploration():
+    """Every scenario that the catalogue also explores one or two symbols deeper (the same family,
+    world, start, broker and boot interleaving) is, sequence for sequence, the beginning of
+    the deeper one: read off the record, whatever a finding answers for in one of its
+    sequences it answers for in the same sequence there, and there is nothing else on record
+    for the sequences that short. A sequence is its world, whoever explores it."""
+    pairs = []
+    for scenario in SCENARIOS.values():
+        for depth in range(scenario.depth + 1, 4):
+            deeper = [other for other in SCENARIOS.values() if dataclasses.replace(
+                other, depth=scenario.depth, tier=scenario.tier) == scenario and other.depth == depth]
+            pairs += [(scenario, other) for other in deeper]
+    # The eight of tier 1 where nothing is wrong, and the thirty-one exit-family scenarios under a refusal.
+    assert len(pairs) == 8 + 31 and {deep.depth for _shallow, deep in pairs} == {3}
+    for shallow, deep in pairs:
+        short, long = EXPECTED[shallow.name], EXPECTED[deep.name]
+        within = {sequence: by for sequence, by in long.ceilings().items() if len(sequence) <= shallow.depth}
+        assert within == short.ceilings(), (shallow.name, deep.name)
+        assert short.sequences < long.sequences and short.dead <= long.dead and set(short.pairs) <= set(long.pairs)
+        assert all(count <= dict(long.performed)[symbol] for symbol, count in short.performed)
+
+
+# What the three tiers come to, from the record. Recorded 2026-12-11 on the unmodified code; a change to these is
+# a change to the record, and is reviewed with it. (A tier is every scenario it explores: tier 2 those of tier 1
+# too, and tier 3, the nightly run, those of both.)
 #           scenarios, sequences, symbols performed, order frames on the wire, dead prefixes
 TIER_1 = (24, 492, 831, 789, 49)
-TIER_2 = (112, 12113, 29531, 25483, 1310)
-# finding -> the verdicts it answers for, over the whole of tier 2
-ANSWERED = {'FN-A': 474, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 1, 'FN-AE': 1, 'FN-B': 252, 'FN-C': 212, 'FN-D': 59,
-            'FN-H': 282, 'FN-I': 37, 'FN-J': 1606, 'FN-K': 162, 'FN-L': 11, 'FN-M': 112, 'FN-T': 1, 'FN-W': 601}
+TIER_2 = (111, 14333, 36247, 31028, 1546)
+TIER_3 = (142, 26290, 70481, 54702, 3206)
+# finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it
+ANSWERED = {'FN-A': 474, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 1, 'FN-AE': 1, 'FN-AF': 7, 'FN-B': 252, 'FN-C': 212,
+            'FN-D': 59, 'FN-H': 318, 'FN-I': 45, 'FN-J': 2004, 'FN-K': 162, 'FN-L': 86, 'FN-M': 112, 'FN-T': 11,
+            'FN-W': 601}
+ANSWERED_NIGHTLY = {'FN-J': 5074, 'FN-W': 2034}
 
 
 def totals(records: dict) -> tuple:
@@ -281,19 +503,35 @@ def totals(records: dict) -> tuple:
                             for field in ('sequences', 'steps', 'orders', 'dead')))
 
 
-def test_what_the_two_tiers_come_to():
+def answered_in(records: dict) -> dict:
+    answered = Counter()
+    for record in records.values():
+        answered.update(dict(record.attributed))
+    return dict(sorted(answered.items()))
+
+
+def test_what_the_three_tiers_come_to():
     assert totals(of_tier(1)) == TIER_1
     assert totals(of_tier(2)) == TIER_2
-    answered = Counter()
-    for record in of_tier(2).values():
-        answered.update(dict(record.attributed))
-    assert dict(sorted(answered.items())) == ANSWERED
-    # The design sizes tier 1 at "about 600 sequences" and tier 2 at six to ten thousand: tier 1 is a little
-    # under that (it is over its time as it is: see COST), and tier 2 a fifth over. The four scenarios that
-    # complete the pair matrix are 1,857 sequences: most of what tier 2 has above ten thousand.
-    assert 450 <= TIER_1[1] <= 650 and 6_000 <= TIER_2[1] <= 13_000
-    completing = [record.sequences for name, record in of_tier(2).items() if name.startswith('every-class')]
+    assert totals(of_tier(3)) == TIER_3
+    assert answered_in(of_tier(2)) == ANSWERED
+    nightly = {scenario.name: EXPECTED[scenario.name] for scenario in catalogue.NIGHTLY}
+    assert answered_in(nightly) == ANSWERED_NIGHTLY and set(ANSWERED_NIGHTLY) == {'FN-J', 'FN-W'}
+    assert totals(nightly) == tuple(deep - shallow for deep, shallow in zip(TIER_3, TIER_2))
+    # The design sizes tier 1 at "about 600 sequences" and tier 2 at six to ten thousand. Tier 1 is a little
+    # under that (it is over its time as it is: see COST). Tier 2 is over it by two fifths. The four scenarios
+    # that complete the pair matrix are 1,857 sequences of that; and the seven that the first version of this
+    # explored 2 deep where opening is allowed are 2,625 at the depth the design gives them (they were 354).
+    assert 450 <= TIER_1[1] <= 650 and 10_000 < TIER_2[1] <= 15_000
+    completing = [EXPECTED[scenario.name].sequences for scenario in catalogue.PAIR_MATRIX]
     assert len(completing) == 4 and sum(completing) == 1857
+    lifted = ['outage/nominal/long-100/prompt/d3', 'contract-shapes/nominal/long-100/prompt/d3',
+              'sessions/extended/long-100/prompt/d3', 'out-of-a-long/nominal/long-37/prompt/d3',
+              'attached-legs/nominal/flat/prompt/d3', 'malformed/nominal/flat/prompt/d3',
+              'boot-interleavings/nominal/long-100/prompt/zmq-2s/d3']
+    assert [EXPECTED[name].sequences for name in lifted] == [621, 334, 469, 385, 435, 276, 105]
+    # The nightly run is as much again as tier 2 is by itself, less a sixth: 31 scenarios of some 390 sequences.
+    assert TIER_3[1] - TIER_2[1] == 11_957
 
 
 # ---------------------------------------------------------------------------
@@ -304,8 +542,11 @@ CALLER = list(CLASSES)
 BROKER = [cls for cls, (party, _what) in EVENT_CLASSES.items() if party == 'broker']
 # The pairs that cannot run back to back, and why. Each is held to never having run.
 CANNOT = {
-    ('cancel', 'retry'): 'a retry is the request before, under its intent: a cancel has no intent to ask again '
-                         'under, and straight after one the symbol does not apply',
+    ('cancel', 'retry'): 'a retry, as the catalogue defines the symbol, is the request BEFORE it under its intent: '
+                         'a cancel has no intent to ask again under, and straight after one the symbol does not '
+                         'apply. (That is the symbol and not the world: the last request that HAS an intent, made '
+                         'again after a cancel of its order, is a real sequence, and no symbol is it. See WHAT IS '
+                         'NOT HERE, at the top.)',
 }
 
 
@@ -333,15 +574,20 @@ def test_the_pair_matrix_is_complete_over_tier_2():
     assert classes == set(CLASSES) | set(EVENT_CLASSES)
     # What the families explore by themselves, without the four scenarios that put one request of every class
     # beside every other: about a quarter of the matrix. The rest is what those four are for.
-    alone = pairs_that_ran({name: record for name, record in of_tier(2).items()
-                            if not name.startswith('every-class')})
+    completing = {scenario.name for scenario in catalogue.PAIR_MATRIX}
+    alone = pairs_that_ran({name: record for name, record in of_tier(2).items() if name not in completing})
     assert 150 < len(required & alone) < 300 and len(required & ran) == 755
+    # (The nightly run adds no pair: its scenarios are the exit families' own, one symbol deeper.)
+    assert pairs_that_ran(of_tier(3)) == ran
 
 
 def test_a_pair_that_is_listed_as_one_that_cannot_run_cannot():
-    """Not "never ran": cannot. Straight after a cancel of either kind there is no request to make
-    again (a retry repeats the request BEFORE it under its intent, and a cancel has none), so
-    the symbol does not apply; one step later, after any request that has an intent, it does."""
+    """Not "never ran": cannot, with the symbols there are. Straight after a cancel of either kind
+    there is no request to make again (a retry repeats the request BEFORE it under its intent,
+    and a cancel has none), so the symbol does not apply; one step later, after any request
+    that has an intent, it does. (The symbol is the catalogue's, and the test of the
+    single-step product holds it to exactly this; what the alphabet lacks for it is said at
+    the top of this file.)"""
     assert list(CANNOT) == [('cancel', 'retry')]
     assert [symbol.name for symbol in SYMBOLS.values() if symbol.cls == 'retry'] == ['retry']
     cancels = [symbol.name for symbol in SYMBOLS.values() if symbol.cls == 'cancel']
@@ -357,6 +603,7 @@ def test_a_pair_that_is_listed_as_one_that_cannot_run_cannot():
 def test_one_request_of_every_class_is_what_the_matrix_is_completed_with():
     assert [named(symbol).cls for symbol in catalogue.EVERY_CLASS] == CALLER
     completing = [scenario for scenario in catalogue.scenarios(2) if scenario.family.name.startswith('every-class')]
+    assert completing == list(catalogue.PAIR_MATRIX)
     assert [(scenario.disposition.name, scenario.depth, scenario.tier) for scenario in completing] == [
         ('prompt', 2, 2), ('ack-held', 2, 2), ('cancel-held', 2, 2), ('position-held', 2, 2)]
     assert all(scenario.family.alphabet == catalogue.EVERY_CLASS and scenario.family.given for scenario in completing)
@@ -384,6 +631,24 @@ SMALL = a_scenario(['simple.sell-40-mkt', 'cancel.oldest', 'fill', 'retry'])
 # holds its acknowledgements back, with rejections; a drop, the reconnect and a restart of the process).
 IN_ANOTHER_PROCESS = ['beside-an-exit/no-gate/long-100/prompt/d1'] + [
     'slow-broker/nominal/long-100/ack-held/d2', 'link-and-process/nominal/long-100/prompt/d2'] * (TIER >= 2)
+
+
+def test_the_sequences_of_a_scenario_are_printed_one_a_line_to_tell_two_trees_apart(capsys):
+    """Where a scenario's digest is not the recorded one and every count is, its test says how the
+    first sequence that differs is found: ``python -m execution_model.explore --sequences``
+    in both trees, and a diff. What that prints is one line a sequence, in the order they
+    are explored: the digest of its world, and its symbols. And the digest a scenario is held
+    to is over exactly those, so two trees with the same lines have the same record."""
+    name = 'beside-an-exit/no-gate/long-100/prompt/d1'
+    assert explorer.main(['--events', EVENTS_TABLE, '--sequences', name]) == 0
+    header, *printed = capsys.readouterr().out.splitlines()
+    assert header == f'== {name}' and len(printed) == EXPECTED[name].sequences == 7
+    assert [line.split('  ', 1)[1] for line in printed] == [
+        'simple.sell-40-mkt', 'approve.sell-100-mkt', 'approve.sell-150-lmt', 'protect.stp', 'cancel.oldest',
+        'simple.buy-100-mkt', 'fill']
+    assert all(len(line.split('  ', 1)[0]) == 64 for line in printed) and len(set(printed)) == 7
+    over = '\n'.join(f'{symbols} {digest}' for digest, symbols in (line.split('  ', 1) for line in printed))
+    assert hashlib.sha256(over.encode()).hexdigest() == EXPECTED[name].digest
 
 
 def test_a_scenario_explored_twice_in_one_process_is_the_same_record():
@@ -427,6 +692,14 @@ def test_asking_what_applies_finds_the_dead_prefixes_that_running_into_them_find
     assert [each.following for each in asked.played] == [
         ('simple.sell-40-mkt', 'cancel.oldest', 'fill', 'retry'), None, None, None, None]
     assert all(each.following is None for each in ran_into.played)
+    # What applies at the start is asked in the world of the first sequence there can be, which then serves
+    # twice. Where the FIRST symbol of an alphabet does not apply at the start, that world was the world of no
+    # sequence: one world more, and the same record. (No scenario of the catalogue is declared so: the test of
+    # each holds it to as many worlds as it has sequences.)
+    backwards = a_scenario(['fill', 'simple.sell-40-mkt'], depth=1)
+    asked, ran_into = explore(backwards), explore(backwards, ask=False)
+    assert asked.record == ran_into.record and [each.names for each in asked.played] == [('simple.sell-40-mkt',)]
+    assert (asked.worlds, ran_into.worlds, asked.record.dead) == (1 + 1, 1 + 1, 1)
 
 
 # ---------------------------------------------------------------------------
@@ -455,10 +728,12 @@ def test_an_exploration_is_every_sequence_in_which_each_symbol_applies_each_in_a
         ('simple.sell-40-mkt',), ('simple.sell-40-mkt', 'simple.sell-40-mkt'), ('simple.sell-40-mkt', 'cancel.oldest'),
         ('simple.sell-40-mkt', 'fill'), ('simple.sell-40-mkt', 'retry')]
     record = found.record
-    assert (record.sequences, record.steps, record.orders, record.dead) == (5, 9, 6, 3)
+    assert (record.sequences, record.steps, record.orders, record.given, record.dead) == (5, 9, 6, 0, 3)
     assert dict(record.performed) == {'simple.sell-40-mkt': 5, 'cancel.oldest': 1, 'fill': 1, 'retry': 1}
     assert record.pairs == ('direct>cancel', 'direct>direct', 'direct>fill', 'direct>retry')
-    assert (record.attributed, record.stand, found.over, found.idle()) == ((), (), (), [])
+    assert (record.attributed, record.answers, record.stand, found.over, found.idle()) == ((), (), (), (), [])
+    assert [each.orders for each in found.played] == [1, 2, 1, 1, 1] and found.lines() == [
+        f'{each.digest}  {" > ".join(each.names)}' for each in found.played]
     assert len({each.digest for each in found.played}) == 5     # five worlds, and no two saw the same
     # One world a sequence, and the judgments of each: the world is made so, the caller arrives and asks (twice
     # for each caller action), an event is one, and the second that ends the sequence is one more.
@@ -469,12 +744,20 @@ def test_an_exploration_is_every_sequence_in_which_each_symbol_applies_each_in_a
 def test_what_is_given_is_so_in_every_world_and_is_no_step_of_a_sequence():
     """A family's ``given`` has happened when the exploration begins: here an exit is working, so
     the three symbols that need one apply at the start. It is judged like everything else, its
-    orders are on the record, and it is counted in no sequence."""
+    orders are on the record, and it is counted in no sequence. The frames it put on the wire
+    are counted APART from the ones the sequences did: here every frame is the given's, and
+    the sequences of this scenario place nothing at all, which ``orders`` alone would not say."""
     after_an_exit = a_scenario(['cancel.oldest', 'fill', 'retry'], given=['simple.sell-40-mkt'], depth=1)
     found = explore(after_an_exit)
     assert [each.names for each in found.played] == [('cancel.oldest',), ('fill',), ('retry',)]
     assert (found.record.steps, found.record.dead, found.record.orders) == (3, 0, 3)     # the given exit, three times
+    assert found.record.given == 3 and [(each.orders, each.given) for each in found.played] == [(1, 1)] * 3
     assert found.record.pairs == ('direct>cancel', 'direct>fill', 'direct>retry')         # ... and what came after it
+    # ... and where a sequence does place an order, that one is its own.
+    busier = explore(a_scenario(['simple.sell-40-mkt', 'fill'], given=['simple.sell-40-lmt'], depth=1))
+    assert (busier.record.orders, busier.record.given) == (3, 2) and [
+        (each.names, each.orders, each.given) for each in busier.played] == [
+        (('simple.sell-40-mkt',), 2, 1), (('fill',), 1, 1)]
     steps: list = []
     play(after_an_exit, ['fill'], steps=steps)
     assert [(step.kind, step.name) for step in steps] == [
@@ -509,28 +792,80 @@ def test_a_sequence_is_judged_once_more_a_second_after_its_last_symbol():
 JUST_FN_J = a_scenario(['approve.sell-100-mkt'], given=['protect.stp'])
 
 
-def test_a_finding_answers_for_no_more_than_the_ceiling_a_scenario_has_on_record():
-    """The ceilings a scenario is explored with are its recorded counts. One verdict more than
-    was recorded is not answered for: it stands, in the sequence it is in, and is counted as
-    over the ceiling. With no ceiling at all a finding answers for nothing."""
+ONCE, TWICE = ('approve.sell-100-mkt',), ('approve.sell-100-mkt', 'approve.sell-100-mkt')
+
+
+def test_a_finding_answers_for_no_more_than_is_on_record_for_it_in_that_sequence():
+    """The ceilings a scenario is explored with are its recorded counts, SEQUENCE BY SEQUENCE.
+    One verdict more than is on record for a sequence is not answered for: it stands, in that
+    sequence, and is counted as over the ceiling. A sequence with nothing on record has no
+    ceiling at all, and there a finding answers for nothing."""
     generous = explore(JUST_FN_J)
-    assert [each.names for each in generous.played] == [('approve.sell-100-mkt',), ('approve.sell-100-mkt',) * 2]
+    assert [each.names for each in generous.played] == [ONCE, TWICE]
     assert generous.record.attributed == (('FN-J', 3),) and generous.record.stand == ()
-    assert generous.answers() == {('FN-J', 'I5f/undisclosed'): 3}           # one close, and then two
-    held = explore(JUST_FN_J, ceilings={'FN-J': 3})
+    assert generous.record.answers == (('FN-J', (('approve.sell-100-mkt', 1),               # one close ...
+                                                ('approve.sell-100-mkt > approve.sell-100-mkt', 2))),)  # then two
+    assert generous.answers() == {('FN-J', 'I5f/undisclosed'): 3}
+    assert generous.record.ceilings() == {ONCE: {'FN-J': 1}, TWICE: {'FN-J': 2}}
+    held = explore(JUST_FN_J, ceilings=generous.record.ceilings())
     assert held.record == generous.record and held.over == ()
-    short = explore(JUST_FN_J, ceilings={'FN-J': 2})
+    short = explore(JUST_FN_J, ceilings={ONCE: {'FN-J': 1}, TWICE: {'FN-J': 1}})
     assert short.record.attributed == (('FN-J', 2),) and short.record.stand == (('I5f/undisclosed', 1),)
     assert short.over == (('FN-J', 1),) and short.record.digest != generous.record.digest
     (last,) = [each for each in short.played if each.stands]
-    assert last.names == ('approve.sell-100-mkt', 'approve.sell-100-mkt') and 'I5f' in last.told
-    assert 'approve.sell-100-mkt > approve.sell-100-mkt: I5f/undisclosed' in short.standing()
+    assert last.names == TWICE and last.shaped == ('FN-J',) and last.over() == {'FN-J': 1} and 'I5f' in last.told
+    assert ('approve.sell-100-mkt > approve.sell-100-mkt: I5f/undisclosed [the shape of FN-J: more than is on '
+            'record for it in this sequence]') in short.standing()
     none = explore(JUST_FN_J, ceilings={})
     assert none.record.attributed == () and none.record.stand == (('I5f/undisclosed', 3),)
-    assert none.over == (('FN-J', 3),)
-    # ... and judged with no findings at all, the same three verdicts stand and nothing is over anything.
+    assert none.over == (('FN-J', 3),) and none.record.answers == ()
+    # ... and judged with no findings at all, the same three verdicts stand and nothing is over anything:
+    # they are verdicts no finding has the shape of.
     bare = explore(JUST_FN_J, pinned=())
     assert bare.record.stand == (('I5f/undisclosed', 3),) and bare.over == () and bare.record.attributed == ()
+    assert [each.shaped for each in bare.played] == [('',), ('', '')]
+    assert 'approve.sell-100-mkt: I5f/undisclosed [no finding has this shape]' in bare.standing()
+    # A ceiling is a recorded number of a finding of the register, or the exploration is refused.
+    with pytest.raises(ValueError, match=r"a ceiling is recorded for \['FN-NOBODY'\]"):
+        explore(JUST_FN_J, ceilings={ONCE: {'FN-NOBODY': 1}})
+    assert World.current is None
+
+
+def test_a_verdict_that_is_new_stands_in_the_sequence_it_is_new_in_and_in_no_other():
+    """A ceiling is not a budget that an earlier sequence can use up for a later one. Here the
+    record says the finding answers for nothing in the FIRST sequence and for two verdicts in
+    the second (as if the first close had only now begun to cancel the stop): what stands is
+    the verdict of the first sequence, where it is new, and the second sequence is as it is
+    on record. Held to one count for the whole scenario, which is what the first version of
+    this did, the new verdict was answered for and an old one stood in its place, in whatever
+    sequence came last: the sequence a failure named was not the one to look at."""
+    found = explore(JUST_FN_J, ceilings={TWICE: {'FN-J': 2}})
+    first, second = found.played
+    assert (first.names, first.stands, first.shaped, first.answered) == (ONCE, ('I5f/undisclosed',), ('FN-J',), ())
+    assert (second.names, second.stands, second.answers()) == (TWICE, (), {'FN-J': 2})
+    assert found.over == (('FN-J', 1),) and found.record.attributed == (('FN-J', 2),)
+    assert found.standing().startswith('--- approve.sell-100-mkt: I5f/undisclosed [the shape of FN-J')
+    assert 'approve.sell-100-mkt > approve.sell-100-mkt' not in found.standing().splitlines()[0]
+    assert len([line for line in found.standing().splitlines() if line.startswith('--- ')]) == 1
+    # What a scenario's test tells of it: the finding answers in another sequence than is on record.
+    pinned = explore(JUST_FN_J).record
+    told = differences(found.record, pinned)
+    assert '  answers: FN-J answers for 0 in "approve.sell-100-mkt", and 1 are on record' in told
+    assert 'approve.sell-100-mkt > approve.sell-100-mkt' not in told
+
+
+def test_a_verdict_that_stands_is_tagged_with_what_nobody_has_measured_of_the_broker():
+    """The design: a verdict that depends on a behaviour of the simulated gateway that nobody
+    has measured is tagged with it. A sequence in which something stands carries the rows of
+    ``UNVERIFIED.md`` its world exercised, and they are told with it; a clean sequence
+    carries none (nothing is said of it)."""
+    unmeasured = {key for key, behaviour in BEHAVIOURS.items() if not behaviour.verified}
+    bare = explore(JUST_FN_J, pinned=())
+    for each in bare.played:
+        assert each.stands and set(each.rests_on) <= unmeasured and list(each.rests_on) == sorted(each.rests_on)
+        assert {'order.ack', 'sync.open-orders'} <= set(each.rests_on)
+    assert '(rests on what nobody has measured of the broker: ' in bare.standing()
+    assert all(each.rests_on == () and each.told == '' for each in explore(JUST_FN_J).played)
 
 
 def test_a_verdict_two_findings_answer_for_is_refused_and_says_in_which_sequence():
@@ -566,8 +901,12 @@ def test_a_symbol_that_says_it_applies_and_does_not_run_is_a_fault_of_the_harnes
 def test_a_record_is_what_the_file_holds_and_comes_back_from_it_as_it_went_in():
     record = explore(SMALL).record
     assert Record.from_json(json.loads(json.dumps(record.as_json()))) == record
-    assert sorted(record.as_json()) == ['attributed', 'dead', 'digest', 'judged', 'orders', 'pairs', 'performed',
-                                        'sequences', 'stand', 'steps']
+    assert sorted(record.as_json()) == ['answers', 'attributed', 'dead', 'digest', 'given', 'judged', 'orders',
+                                        'pairs', 'performed', 'sequences', 'stand', 'steps']
+    answering = explore(JUST_FN_J).record
+    assert Record.from_json(json.loads(json.dumps(answering.as_json()))) == answering and answering.answers
+    assert answering.as_json()['answers'] == {'FN-J': {'approve.sell-100-mkt': 1,
+                                                       'approve.sell-100-mkt > approve.sell-100-mkt': 2}}
     held = json.loads(RECORD.read_text())
     assert sorted(held) == ['about', 'scenarios'] and 'reviewed act' in held['about']
     assert all(sorted(each) == sorted(record.as_json()) for each in held['scenarios'].values())
@@ -830,6 +1169,43 @@ def test_a_restart_of_the_gateway():
         assert again.report.ok and len(live(scene)) == 2 and scene.judge.verdicts == []
 
 
+def test_three_deep_a_request_is_judged_after_the_outage_is_over():
+    """What the third symbol is for where a stop is working and the link goes. Two deep, a
+    request after a drop or after a restart of the gateway is made while the link is DOWN
+    (refused, and nothing reaches the broker), and the only requests made of a process that
+    has come back are after an outage in which the broker ended the stop. Three deep a caller
+    action is judged once the process has RECONNECTED and the stop is working still: after a
+    drop, and after a restart of the gateway, a close of the whole position goes out in
+    full, takes the stop out of its way, and says so. That is the shape of the incident of
+    2026-11-14 (a close beside a stop the reconnect had frozen), and it is a sequence of the
+    exploration only at this depth: the first version of this component explored the family
+    two deep, and no sequence of any tier asked anything of a process that had come back to
+    a working stop."""
+    outage = SCENARIOS['outage/nominal/long-100/prompt/d3']
+    assert (outage.family.given, outage.depth, outage.tier) == (('protect.stp',), 3, 2)
+    assert {'drop', 'gateway-restart', 'long-wait', 'simple.sell-100-mkt'} <= set(outage.alphabet)
+    for goes in ('drop', 'gateway-restart'):
+        steps: list = []
+        played = play(outage, [goes, 'long-wait', 'simple.sell-100-mkt'], steps=steps)
+        # First, what the specification says of it: nothing, and no finding has anything to answer for.
+        assert played.stands == () and played.answered == (), f'{goes}: {", ".join(played.stands)}\n{played.told}'
+        down, back, close = (next(step for step in steps if step.name == name)
+                             for name in (goes, 'long-wait', 'simple.sell-100-mkt'))
+        assert not down.after.session_up and back.after.session_up and close.before.session_up, goes
+        (stop,) = [order for order in close.before.orders if not order.done]    # given, and working all along
+        assert (stop.order_type, stop.side, stop.qty) == ('STP', 'SELL', 100.0)
+        assert [(wire.side, wire.quantity, wire.order_type) for wire in close.received if not wire.what_if] == [
+            ('SELL', '100.0', 'MKT')], goes
+        assert close.report.ok and close.evidence.cancels == (stop.order_id,) == close.report.disclosed, goes
+        assert close.after.order(stop.order_id).done
+    # Two deep, the same request is made with the link DOWN: it is refused, as a request that can be made again.
+    steps = []
+    played = play(outage, ['drop', 'simple.sell-100-mkt'], steps=steps)
+    refused = next(step for step in steps if step.name == 'simple.sell-100-mkt')
+    assert not refused.before.session_up and not refused.report.ok and refused.received == ()
+    assert refused.report.status == 'RETRYABLE' and played.stands == ()
+
+
 def test_what_the_catalogue_explores_is_declared_once_and_refuses_what_is_not():
     """A family is an alphabet and what is given; a scenario is where it is explored. Each is
     declared once, of symbols somebody declared, and a name is an identity."""
@@ -847,17 +1223,18 @@ def test_what_the_catalogue_explores_is_declared_once_and_refuses_what_is_not():
         catalogue._explore('out-of-a-long', start='long-100', depth=2, of_tier=1)
     with pytest.raises(ValueError, match='a symbol is named twice in its alphabet'):
         catalogue._explore('out-of-a-long', start='long-100', depth=4, of_tier=2, plus=['fill'])
-    with pytest.raises(ValueError, match='tier 1 or in tier 2 and at least one symbol deep'):
+    with pytest.raises(ValueError, match='tier 1, 2 or 3 and at least one symbol deep'):
         catalogue._explore('out-of-a-long', start='long-100', depth=0, of_tier=2)
-    with pytest.raises(ValueError, match='tier 1 or in tier 2 and at least one symbol deep'):
-        catalogue._explore('out-of-a-long', start='long-100', depth=4, of_tier=3)
+    for no_tier in (0, 4):
+        with pytest.raises(ValueError, match='tier 1, 2 or 3 and at least one symbol deep'):
+            catalogue._explore('out-of-a-long', start='long-100', depth=4, of_tier=no_tier)
     with pytest.raises(KeyError):
         catalogue._explore('out-of-a-long', where='no-such-world', start='long-100', depth=4, of_tier=2)
     assert not {name for name in FAMILIES if name.startswith('a-family')}
     assert not [name for name in SCENARIOS if '/d4' in name or '/d0' in name]
     # A scenario is named by everything that makes it one, and so is known by its name alone.
     assert all(name == scenario.name for name, scenario in SCENARIOS.items())
-    assert SCENARIOS['boot-interleavings/nominal/long-100/prompt/zmq-2s/d2'].zmq_start == 2.0
+    assert SCENARIOS['boot-interleavings/nominal/long-100/prompt/zmq-2s/d3'].zmq_start == 2.0
     slow = SCENARIOS['slow-broker/nominal/long-100/ack-held/d2']
     assert slow.alphabet == FAMILIES['slow-broker'].alphabet + ('ack', 'reject-201') == slow.family.alphabet + slow.plus
     # The two worlds that only a family is explored in are no environments of the single-step product.
@@ -897,7 +1274,7 @@ def test_the_two_worlds_of_a_family_are_realised_as_they_say(name):
 # answered for by two; the ones the findings' own register (``findings.PINNED``) answers for
 # by NONE are below, each as the shortest sequence of the exploration that shows it. They
 # are further shapes of five pinned findings (the same mechanism through another rule, or in
-# a book the pinned sequence does not have) and five findings the register has no predicate
+# a book the pinned sequence does not have) and six findings the register has no predicate
 # for. Each is held three ways:
 #
 #   its positive     the sequence, through the real stack: the findings' own register leaves
@@ -1034,6 +1411,17 @@ def _a_leg_went_out(step):
     return dataclasses.replace(step, received=step.received + (dataclasses.replace(first, parent_id=first.order_id),))
 
 
+def _its_own(step, **changes):
+    """The orders the call itself sent on the side of its request, attached to nothing, are in the
+    book it was judged on with ``changes``."""
+    sent = {wire.order_id for wire in step.received if not wire.what_if and not wire.parent_id
+            and (wire.conid, wire.side) == (step.action.conid, step.action.side)}
+    assert sent, 'the call sent no order of its own on that side'
+    orders = tuple(dataclasses.replace(order, **changes) if order.order_id in sent else order
+                   for order in step.after.orders)
+    return dataclasses.replace(step, after=dataclasses.replace(step.after, orders=orders))
+
+
 def _closing(call):
     """The caller of an entry found a position that the entry only closes."""
     position = -call.action.qty if call.action.side == 'BUY' else call.action.qty
@@ -1148,14 +1536,10 @@ _shown('FN-J: a flip through the approve path whose opening half is refused', 'F
        [('on the direct path', 0, _action(kind='simple'), []),
         ('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
         ('the order it asked back is still working: its cancel was not confirmed', 0,
-         _orders('after', done=False), [])])
-_shown('FN-J: an exit through the approve path that the broker rejects inside the call', 'FN-J',
-       'the same where the broker rejects the exit: what it displaced is gone, is not put back, and is not named',
-       'attached-legs/nominal/long-100/prompt/d3',
-       'approve.buy-100-mkt.bracket reject-next-201 approve.sell-100-lmt.trail',
-       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=200 orders=2 | failed UNKNOWN',
-         'FN-J')],
-       [('on the protective path, which puts back what it displaced or names it', 0, _action(kind='protect'), [])])
+         _orders('after', done=False), []),
+        ('the broker rejected, inside the call, the order it was cancelled for: nothing took its place, and that '
+         'is FN-AF\'s', 0, _step(lambda step: _its_own(step, done=True, cancel_requested=False, filled=0.0)),
+         ['FN-AF'])])
 
 # -- findings the register has no predicate for -------------------------------------------------------
 
@@ -1232,11 +1616,26 @@ _shown('FN-AE: the half of a flip that opens is not sent once the broker has rej
        [('I12/unplaced SIMX asked=150 cover=100 grant=50 opening=50 owed=100 own=40 placed=100 position=100 '
          'reducing=100 sent=100 working=40 | failed UNKNOWN', 'FN-AE'),
         ('I5f/undisclosed SIMX cover=100 grant=50 opening=50 owed=100 own=40 position=100 reducing=100 working=40 '
-         'orders=1 | failed UNKNOWN', 'FN-J')],
+         'orders=1 | failed UNKNOWN', 'FN-AF')],
        [('the call took the reduction back itself', 0, _orders('after', cancel_requested=True), []),
         ('the call succeeded', 0, _report(ok=True), []),
         ('part of what opens went out too', 0, _numbers(sent=120.0, placed=120.0), []),
         ('the request does not cross the position', 0, _numbers(opening=0.0), [])])
+_shown('FN-AF: what an exit through the approve path displaced is not put back when the broker rejects it', 'FN-AF',
+       'an exit through the approve path cancels both waiting legs of a bracket to make room, and the broker '
+       'rejects it inside the call: the legs are gone, nothing took their place, the entry is left working with no '
+       'stop, and the answer names neither (DECISION NEEDED: put back, as the protective path does, or only say so)',
+       'attached-legs/nominal/long-100/prompt/d3',
+       'approve.buy-100-mkt.bracket reject-next-201 approve.sell-100-lmt.trail',
+       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=200 orders=2 | failed UNKNOWN',
+         'FN-AF')],
+       [('on the protective path, which puts back what it displaced or names it', 0, _action(kind='protect'), []),
+        ('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
+        ('the exit is working: what was displaced was displaced for an order that is there, and only the word '
+         'about it is missing. That is FN-J\'s', 0, _step(lambda step: _its_own(step, done=False)), ['FN-J']),
+        ('it was the caller, and not the broker, that ended the exit: the path\'s silence is FN-J\'s again', 0,
+         _step(lambda step: _its_own(step, cancel_requested=True)), ['FN-J']),
+        ('the call succeeded', 0, _report(ok=True), ['FN-J'])])
 
 
 @lru_cache(maxsize=None)
@@ -1299,6 +1698,26 @@ def test_finding_the_findings_own_register_leaves_nothing_standing_in_the_sequen
     assert played.stands == (), f'{key}: {", ".join(played.stands)}\n{played.told}'
 
 
+def test_what_was_found_is_tagged_with_what_nobody_has_measured_of_the_broker():
+    """Every positive above is a sequence in which something stands (under the findings' own
+    register), and so it carries the tag: the rows of ``UNVERIFIED.md`` its world exercised.
+    Where a finding says in so many words that it rests on a broker behaviour nobody has
+    measured, the tag has to say the same: an execution report that trails its fill (FN-AB),
+    a rejection that lands inside the call (FN-AC, FN-AE, FN-AF)."""
+    unmeasured = {key for key, behaviour in BEHAVIOURS.items() if not behaviour.verified}
+    rests = {key: on_the_findings_own_register(key)[0].rests_on for key in SHOWN}
+    assert all(tagged and set(tagged) <= unmeasured for tagged in rests.values())
+    says = {'FN-AB': 'latency.ack-and-execution', 'FN-AC': 'order.rejected-on-arrival',
+            'FN-AE': 'order.rejected-on-arrival', 'FN-AF': 'order.rejected-on-arrival'}
+    for key, shown in SHOWN.items():
+        if shown.finding in says:
+            assert says[shown.finding] in rests[key], key
+    assert {shown.finding for shown in SHOWN.values()} >= set(says)
+    # ... and a sequence that needs no such behaviour does not carry it.
+    assert 'order.rejected-on-arrival' not in rests['FN-W: an open is placed while a read goes unanswered']
+    assert 'latency.ack-and-execution' not in rests['FN-W: an open is placed while a read goes unanswered']
+
+
 NEAR = [(key, index) for key, shown in SHOWN.items() for index in range(len(shown.near))]
 
 
@@ -1320,8 +1739,8 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
     that register has no predicate for. Every shape on record is one a positive above really
     shows (none is a guess), and every positive is of a shape on record."""
     own = [finding.id for finding in findings.PINNED]
-    assert [finding.id for finding in explored.PINNED] == own + ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE']
-    assert [finding.id for finding in explored.FOUND] == ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE']
+    assert [finding.id for finding in explored.PINNED] == own + ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE', 'FN-AF']
+    assert [finding.id for finding in explored.FOUND] == ['FN-W', 'FN-AB', 'FN-AC', 'FN-AD', 'FN-AE', 'FN-AF']
     assert set(explored.WHERE) == {finding.id for finding in explored.FOUND} and not set(explored.WHERE) & set(own)
     for finding, extended in zip(findings.PINNED, explored.PINNED):
         assert extended.shapes[:len(finding.shapes)] == finding.shapes
@@ -1330,7 +1749,7 @@ def test_the_register_of_the_exploration_is_the_findings_own_and_what_was_found(
     assert {identity: len(shapes) for identity, shapes in explored.FURTHER.items()} == {
         'FN-A': 2, 'FN-B': 3, 'FN-C': 1, 'FN-H': 2, 'FN-J': 1}
     assert {finding.id: len(finding.shapes) for finding in explored.FOUND} == {
-        'FN-W': 3, 'FN-AB': 2, 'FN-AC': 1, 'FN-AD': 1, 'FN-AE': 1}
+        'FN-W': 3, 'FN-AB': 2, 'FN-AC': 1, 'FN-AD': 1, 'FN-AE': 1, 'FN-AF': 1}
     for finding in explored.FOUND:
         assert finding.title and finding.where and explored.WHERE[finding.id]
     for finding in explored.PINNED:
@@ -1388,54 +1807,69 @@ def test_what_was_found_is_told_from_the_structured_record_and_from_no_word():
 # COST
 # ---------------------------------------------------------------------------
 
-# REAL seconds for one sequence of the smallest scenario above (a world of its own, one or two
-# symbols, the second that ends it), in-memory events: the best of several explorations,
-# recorded 2026-12-11 on the development machine (sixteen cores, shared, at a load average
-# of 20 to 30). Re-recording is a reviewed act. It is the regression bound and not the claim.
+# CPU seconds of the process for one sequence of the smallest scenario above (a world of its
+# own, one or two symbols, the second that ends it), in-memory events: the best of eight
+# explorations, recorded 2026-12-11 on the development machine (sixteen cores, shared) at a
+# load average of 64, where the same explorations took 100 to 147 ms of elapsed time each.
+# Re-recording is a reviewed act. It is the regression bound and not the claim.
 #
 # WHAT IT COSTS, AGAINST WHAT THE DESIGN GAVE IT (measured the same day on the same machine,
-# which is never idle: the load average is said with each figure, and at 55 to 70 a process
-# has 40 to 50 % of a core).
+# which is never idle: the load average is said with each figure, and at 45 to 70 a process
+# has 40 to 60 % of a core. CPU seconds are the figures to compare; elapsed ones are whose
+# turn it was).
 #   Tier 1. The design gives the WHOLE of tier 1 sixty seconds on a quiet machine, and sizes
 #   this component's part of it at "about 600 sequences" of 43 to 53 ms. This file's tier 1
-#   is 492 sequences in 24 scenarios. By themselves (taken as a record) they are 36 s of CPU,
-#   73 ms each, and 85 s of wall clock at a load of 60. The file, with everything else it
-#   holds, is 48 s of CPU and 111 to 118 s of wall clock at loads of 60 to 70; its largest
-#   scenario 9 s there, and 2.6 to 4.5 s at a load of 20 to 30. The pinned sequences and the
-#   single-step product with the chokepoint table (the two components before this one) took
-#   70 s by themselves at a load of 23, 66 s of CPU: the sixty seconds were spent before the
-#   first family was added, and the single-step product's own file says so of its part. All
-#   four files in one process: 334 passed and 57 xfailed in 280 s at a load of 60, 123 s of
-#   CPU. So the acceptance "tier 1 inside 60 s" is NOT met, by a factor of two in CPU on this
-#   machine, and cannot be met by anything this file leaves out.
+#   is 492 sequences in 24 scenarios. The file, with everything else it holds (174 tests), is
+#   41 to 49 s of CPU: 40 to 49 s of wall clock at a load of 20 to 30 (the least this
+#   machine was under all day) and 93 to 133 s at loads of 50 to 65; its largest scenario is
+#   3.5 to 3.9 s at the first and 12 s at the second, a fifth of the suite's timeout. The
+#   pinned sequences and the single-step product with the chokepoint table (the two
+#   components before this one) are 65 s of CPU by themselves: the sixty seconds were spent
+#   before the first family was added, and the single-step product's own file says so of
+#   its part. All four files in one process (some four hundred tests): 149 s at a load of
+#   35 to 50, 114 s of CPU. So the acceptance "tier 1 inside 60 s" is NOT met, by a factor
+#   of two in CPU on this machine, and cannot be met by anything this file leaves out.
 #   Two things that were tried. A world costs 36 ms to boot and close, of which 25 are three
 #   DuckDB opens for the universe store, and a template database copied into the world's
 #   directory (the design's "first optimisation") opens no faster than a new one (7 to 9 ms
 #   either way, measured): it does not help. Asking what applies instead of running into
 #   every dead prefix does: it saves the tenth of the worlds that would have been spent on
 #   them.
-#   Tier 2. 12,113 sequences in 112 scenarios on DuckDB, where the design sizes it at six to
-#   ten thousand of 85 to 100 ms (9 to 17 minutes in one process). Run in five processes, at
-#   most four at a time, at loads of 50 to 75: 49 minutes of CPU between them (about 230 ms
-#   a sequence) and 11 to 32 minutes of wall clock each. A scenario of 400 sequences is three
-#   to four and a half minutes there (every way out of a long at depth 3: 193 s; one request
-#   of every class beside unacknowledged orders: 262 s). So tier 2 is over its estimate as
-#   well: in sequences by a fifth, and in time by more than that. Where tier 2 runs is the
-#   design's open question 6.
-RECORDED_COST = 0.060
+#   Tiers 2 and 3. On DuckDB a sequence is 228 ms of CPU, where the design sizes it at 85 to
+#   100 ms. Tier 2 is 14,333 sequences in 111 scenarios, where the design sizes it at six to
+#   ten thousand (9 to 17 minutes in one process): 54 minutes of CPU. The nightly run adds
+#   11,957 sequences in 31 scenarios, 45 minutes of CPU more. Measured as one run of tier 3
+#   in three processes at loads of 33 to 75: 100 minutes of CPU between them, and 52, 56 and
+#   60 minutes of wall clock. A scenario of 400 sequences is two and a half to three and a
+#   half minutes there (every way out of a long at depth 3: 156 s where nothing is wrong,
+#   117 to 199 s under a world that refuses; one request of every class beside
+#   unacknowledged orders: 312 s). So tier 2 is over its estimate: in sequences by two
+#   fifths, and in time by a factor of three to six. Where tier 2 runs is the design's open
+#   question 6; whether the nightly depth is worth three quarters of an hour of CPU a night
+#   is the same question.
+#   The record. Taken in four processes by running into every dead prefix, in memory:
+#   29,496 worlds (the sequences, and the 3,206 prefixes that are dead), 16 to 18.5 minutes
+#   of wall clock each at loads of 40 to 65.
+RECORDED_COST = 0.063
 REGRESSION = 5.0
 
 
 def test_what_a_sequence_costs_is_recorded_and_a_fivefold_regression_fails():
+    """In CPU seconds of this process, all its threads together, and not in elapsed ones: the
+    machine this runs on is shared, and at the loads it is usually under an elapsed second is
+    two or three of somebody else's. Held to elapsed time, the same bound was passed with a
+    margin of two there; what a sequence costs in CPU does not depend on who else is running."""
     best = float('inf')
-    for _attempt in range(6):
+    for _attempt in range(4):
+        began = time.process_time()
         found = explore(SMALL)
-        best = min(best, found.seconds / found.record.sequences)
+        best = min(best, (time.process_time() - began) / found.record.sequences)
         if best < REGRESSION * RECORDED_COST:
             break
-    print(f'a sequence of the exploration: {best * 1e3:.1f} ms (recorded {RECORDED_COST * 1e3:.1f} ms)')
+    print(f'a sequence of the exploration: {best * 1e3:.1f} ms of CPU (recorded {RECORDED_COST * 1e3:.1f} ms)')
     assert best < REGRESSION * RECORDED_COST, (
-        f'a sequence costs {best * 1e3:.1f} ms, {best / RECORDED_COST:.1f}x the recorded {RECORDED_COST * 1e3:.1f} ms')
+        f'a sequence costs {best * 1e3:.1f} ms of CPU, {best / RECORDED_COST:.1f}x the recorded '
+        f'{RECORDED_COST * 1e3:.1f} ms')
 
 
 # ---------------------------------------------------------------------------
@@ -1458,15 +1892,27 @@ if TIER >= 2:
                                       'link-and-process/nominal/long-100/prompt/d2',
                                       'in-from-flat/nominal/flat/prompt/d2'])
     def test_running_into_every_dead_prefix_gives_the_record_of_a_scenario(name):
-        """What the exploration saves by ASKING is held to on scenarios of some size: found the slow
-        way (a world for every dead prefix, each run into), a scenario is its record all the
-        same: the same sequences, the same dead prefixes, the same digest. So no symbol of these
-        alphabets (caller actions, the broker's events, a drop, a restart) says one thing when
-        it is asked and does another when it is run."""
+        """The record of every scenario is taken the slow way, on the in-memory table, and its
+        test explores by asking. Here three scenarios of some size are explored the slow way
+        ON PRODUCTION'S OWN EVENT TABLE as well (a world for every dead prefix, each run into),
+        and are their record all the same: the same sequences, the same dead prefixes, the same
+        digest. So no symbol of these alphabets (caller actions, the broker's events, a drop, a
+        restart) says one thing when it is asked and does another when it is run, on either table."""
         pinned = EXPECTED[name]
-        found = explore(SCENARIOS[name], EVENTS_TABLE, dict(pinned.attributed), ask=False)
+        found = explore(SCENARIOS[name], EVENTS_TABLE, pinned.ceilings(), ask=False)
         assert found.record == pinned, differences(found.record, pinned)
         assert found.worlds == pinned.sequences + pinned.dead and pinned.dead > 0
+
+
+if TIER >= 3:
+    def test_the_nightly_run_explores_what_tier_2_does_and_its_own_on_the_real_event_table():
+        """Tier 3 is the nightly run: every scenario of tier 2, and the exit families one symbol
+        deeper under each world that refuses new exposure, all of it on DuckDB. (The soak, which
+        is of this tier too, is in a file of its own and gates nothing; this is enumerated,
+        pinned and held like every other scenario.)"""
+        assert EVENTS_TABLE == 'duckdb'
+        asked = {scenario.name for scenario in catalogue.scenarios(TIER)}
+        assert asked == set(SCENARIOS) and {scenario.name for scenario in catalogue.NIGHTLY} <= asked
 
 
 # ---------------------------------------------------------------------------
@@ -1475,14 +1921,28 @@ if TIER >= 2:
 #   python tests/test_execution_model.py record [--tier N] [--shard i/n] [--to PART.json] [SCENARIO ...]
 #   python tests/test_execution_model.py merge PART.json [PART.json ...]
 #   python tests/test_execution_model.py totals
+#   python tests/test_execution_model.py compare EARLIER.json
 #
-# ``record`` explores the scenarios named (or every scenario of a tier, or one shard of them)
-# with no ceilings and writes what each came to: into the record itself, beside what is
-# there, or into a part with ``--to``, so that four shards can be taken at once and put
-# together with ``merge``. A record is taken on the in-memory event table; tier 2 holds every
-# scenario to it on DuckDB. Taking one is a reviewed act: what changed, and why, is read off
-# the diff of ``expected_counts.json`` before it is committed. ``totals`` prints what
-# ``TIER_1``, ``TIER_2`` and ``ANSWERED`` above have to be.
+# ``record`` explores the scenarios named (or every scenario of a tier, the nightly run's
+# unless another is named, or one shard of them) with no ceilings and writes what each came
+# to: into the record itself, beside what is there, or into a part with ``--to``, so that
+# four shards can be taken at once and put together with ``merge``.
+#
+# A record is taken THE SLOW WAY: every dead prefix is found by running into it
+# (``ask=False``), a tenth more worlds than asking costs. The tests then explore by asking.
+# So a symbol whose ``applies`` says "no" where its ``run`` would act cannot be pinned with
+# the sequences it pruned (it would be, if the record were taken by asking: every sequence
+# after it would be missing from the record and from the exploration alike), and each test
+# of a scenario is the comparison of the two.
+#
+# It is taken on the in-memory event table; tiers 2 and 3 hold every scenario to it on DuckDB.
+# Taking one is a reviewed act: what changed, and why, is read before it is committed. The
+# file is long (what each finding answers for is on record sequence by sequence), so it is
+# not read as a diff of lines: ``compare`` says, scenario by scenario and in the words a
+# failing test uses, what the record on file holds that an earlier one does not (for the one
+# that is committed: ``git show HEAD:tests/execution_model/expected_counts.json``, into a
+# file). ``totals`` prints what ``TIER_1``, ``TIER_2``, ``TIER_3``, the two ``ANSWERED`` and
+# ``GIVEN_FRAMES`` above have to be.
 # ---------------------------------------------------------------------------
 
 ABOUT = ('The record of the exploration of the execution model: per scenario, what every sequence over its '
@@ -1497,7 +1957,7 @@ def _write(records: dict, path: Path = RECORD) -> None:
 
 
 def _record(arguments: list) -> None:
-    tier, shard, to, names = 2, '', None, []
+    tier, shard, to, names = 3, '', None, []
     while arguments:
         argument = arguments.pop(0)
         if argument == '--tier':
@@ -1515,11 +1975,11 @@ def _record(arguments: list) -> None:
     taken = {}
     began = time.perf_counter()
     for scenario in chosen:
-        found = explore(scenario)
+        found = explore(scenario, ask=False)                    # the slow way: see RECORDING
         taken[scenario.name] = found.record.as_json()
-        print(f'{scenario.name}: {found.record.sequences} sequences in {found.seconds:.1f}s; answered '
-              f'{dict(found.record.attributed)}; stands {dict(found.record.stand)}; idle {found.idle()}',
-              file=sys.stderr, flush=True)
+        print(f'{scenario.name}: {found.record.sequences} sequences and {found.record.dead} dead prefixes in '
+              f'{found.worlds} worlds, {found.seconds:.1f}s; answered {dict(found.record.attributed)}; stands '
+              f'{dict(found.record.stand)}; idle {found.idle()}', file=sys.stderr, flush=True)
         if found.record.stand:
             print(found.standing(3), file=sys.stderr, flush=True)
     print(f'{len(taken)} scenarios in {time.perf_counter() - began:.0f}s', file=sys.stderr)
@@ -1542,13 +2002,55 @@ def _merge(parts: list) -> None:
 
 
 def _totals() -> None:
-    answered = Counter()
-    for record in of_tier(2).values():
-        answered.update(dict(record.attributed))
-    print(f'TIER_1 = {totals(of_tier(1))}\nTIER_2 = {totals(of_tier(2))}\nANSWERED = {dict(sorted(answered.items()))}')
+    nightly = {scenario.name: EXPECTED[scenario.name] for scenario in catalogue.NIGHTLY}
+    print(f'TIER_1 = {totals(of_tier(1))}\nTIER_2 = {totals(of_tier(2))}\nTIER_3 = {totals(of_tier(3))}\n'
+          f'ANSWERED = {answered_in(of_tier(2))}\nANSWERED_NIGHTLY = {answered_in(nightly)}')
     print(f'pairs: {len(pairs_that_ran(of_tier(2)))}')
+    print('GIVEN_FRAMES = ' + repr({family: sorted({EXPECTED[name].given // EXPECTED[name].sequences
+                                                    for name in EXPECTED if SCENARIOS[name].family.name == family})
+                                    for family in FAMILIES if FAMILIES[family].given}))
+
+
+def changes(now: dict, then: dict) -> str:
+    """What one record (name -> Record) holds that an earlier one does not, scenario by scenario:
+    ``explored`` is said of ``now`` and ``recorded`` of ``then``, as where a test says it."""
+    lines = [f'no longer on record: {name}' for name in sorted(set(then) - set(now))]
+    lines += [f'new on record: {name} ({now[name].sequences} sequences)' for name in sorted(set(now) - set(then))]
+    lines += [f'{name}:\n{differences(now[name], then[name])}' for name in sorted(set(now) & set(then))
+              if now[name] != then[name]]
+    return '\n'.join(lines) or 'the two records are the same'
+
+
+def test_two_records_are_told_apart_scenario_by_scenario_in_the_words_a_failing_test_uses():
+    """Taking the record again is a reviewed act, and the file is too long to review as a diff of
+    lines. ``compare`` (RECORDING) says what changed: a scenario that is new, one that is gone,
+    and of one that differs, which counts and in which sequences a finding answers otherwise."""
+    name, gone = 'beside-an-exit/no-gate/long-100/prompt/d1', 'outage/nominal/long-100/prompt/d3'
+    earlier = dict(EXPECTED)
+    earlier[name] = dataclasses.replace(EXPECTED[name], orders=EXPECTED[name].orders + 1,
+                                        answers=(('FN-J', (('approve.sell-100-mkt', 2),)),))
+    del earlier[gone]
+    earlier['a-scenario/that-was/dropped/d1'] = EXPECTED[name]
+    assert changes(EXPECTED, earlier).splitlines() == [
+        'no longer on record: a-scenario/that-was/dropped/d1',
+        f'new on record: {gone} (621 sequences)',
+        f'{name}:',
+        '  orders: explored 11, recorded 12',
+        '  answers: FN-J answers for 1 in "approve.sell-100-mkt", and 2 are on record',
+        '  answers: FN-J answers for 1 in "approve.sell-150-lmt", and 0 are on record']
+    assert changes(EXPECTED, dict(EXPECTED)) == 'the two records are the same'
+
+
+def _compare(arguments: list) -> None:
+    (earlier,) = arguments
+    held = json.loads(Path(earlier).read_text())['scenarios']
+    try:
+        then = {name: Record.from_json(each) for name, each in held.items()}
+    except KeyError as missing:
+        raise SystemExit(f'{earlier} is a record of another format: it has no {missing} for a scenario') from None
+    print(changes(EXPECTED, then))
 
 
 if __name__ == '__main__':
     command, *rest = sys.argv[1:] or ['totals']
-    {'record': _record, 'merge': _merge, 'totals': lambda _rest: _totals()}[command](rest)
+    {'record': _record, 'merge': _merge, 'compare': _compare, 'totals': lambda _rest: _totals()}[command](rest)

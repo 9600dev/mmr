@@ -85,7 +85,9 @@ SEQUENCES, every one of them:
 Their tests are ``tests/test_execution_model.py``: one test per scenario. Tier 1 (the default
 suite) is depth 2 where nothing is wrong and depth 1 under each world that refuses new
 exposure; tier 2 (``MMR_EXEC_MODEL_TIER=2``, in shards with ``MMR_EXEC_MODEL_SHARD=i/n``) is
-every scenario, on production's own event table.
+depth 3 wherever opening is allowed and depth 2 under each world that refuses it, on
+production's own event table; tier 3 (``MMR_EXEC_MODEL_TIER=3``, the nightly run) is tier 2
+and the exit families one symbol deeper under each world that refuses.
 
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.

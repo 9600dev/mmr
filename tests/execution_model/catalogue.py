@@ -78,7 +78,9 @@ session) is the same request as its base in every world but the kind it is about
 symbol of tier 2, and tier 1 runs it in the worlds that state what it is about (``where``).
 (A symbol's tier is the tier of the single-step product it is a cell of. A SCENARIO has a
 tier of its own, and its alphabet is whatever symbols its family names: a retry or a cancel
-is no cell of any product, and is a step of the sequences of tier 1.)
+is no cell of any product, and is a step of the sequences of tier 1. And a scenario, alone
+of the things here, can be of TIER 3: what only the nightly run explores, on top of
+everything tier 2 does. See where the scenarios are declared.)
 
 ADDING TO IT. A new symbol is one line: its name is its identity and is never reused. The
 single-step product runs every caller action of a tier in every world of that tier, with its
@@ -127,9 +129,10 @@ from .world import ACCOUNT, World                                # noqa: E402
 
 __all__ = [
     'ACCOUNTS', 'ANY', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONCENTRATION_CAP', 'CONTRACTS', 'CONTRACTS_SET_ASIDE',
-    'CONTRACT_SHAPES', 'ENVIRONMENTS', 'EVENTS', 'EVENT_CLASSES', 'EVERY_CLASS', 'EXTENDED', 'Environment',
-    'FAMILIES', 'FAR_BELOW', 'Family', 'INJECTED', 'INSTRUMENTS', 'OF_THE_PROCESS', 'ORDER_SHAPES',
-    'ORDER_SHAPES_OF_NO_CELL', 'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'PART', 'QUANTITIES',
+    'CONTRACT_SHAPES', 'ENVIRONMENTS', 'EVENTS', 'EVENT_CLASSES', 'EVERY_CLASS', 'EXIT_FAMILIES', 'EXTENDED',
+    'Environment', 'FAMILIES', 'FAR_BELOW', 'Family', 'INJECTED', 'INSTRUMENTS', 'NIGHTLY', 'OF_THE_PROCESS',
+    'ORDER_SHAPES', 'ORDER_SHAPES_OF_NO_CELL', 'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'PAIR_MATRIX',
+    'PART', 'QUANTITIES',
     'RECONNECTED', 'RECORDS', 'RECORDS_SET_ASIDE', 'REFUSING', 'SCENARIOS', 'SET_ASIDE', 'SET_ASIDE_FOR', 'SEVERAL',
     'SHUT', 'STARTS', 'STRATEGY', 'SYMBOLS', 'Scenario', 'Scene', 'SetAside', 'Start', 'Symbol', 'TOKENS',
     'TURNOVER_CAP', 'WORLDS', 'chokepoint_cell', 'chokepoint_cells', 'contract', 'environments', 'events',
@@ -144,8 +147,9 @@ __all__ = [
 
 def tier() -> int:
     """The tier this process runs: 1 (the default suite), 2 (everything, on the real event
-    table) or 3 (the soak, which runs what tier 2 runs of this catalogue). Anything else is
-    refused: a mistyped tier must not quietly run tier 1."""
+    table) or 3 (the nightly run: the soak's tier, which runs what tier 2 runs of this
+    catalogue and, of its scenarios, the ones only the nightly run explores). Anything else
+    is refused: a mistyped tier must not quietly run tier 1."""
     asked = os.environ.get('MMR_EXEC_MODEL_TIER', '1').strip()
     if asked not in ('1', '2', '3'):
         raise ValueError(f'MMR_EXEC_MODEL_TIER is 1, 2 or 3, not {asked!r}')
@@ -1508,6 +1512,8 @@ class Scenario:
     ``plus``    the events this scenario's broker makes possible, after the family's own
                 symbols: an acknowledgement can only be late where the broker is late with
                 them. (A symbol that could never apply in a scenario is not listed in it.)
+    ``tier``    1: the default suite explores it. 2: the gate before a push does (and the
+                nightly run). 3: only the nightly run does
     """
     family: Family
     environment: Environment
@@ -1570,10 +1576,10 @@ def _family(name: str, what: str, alphabet: Sequence[str], given: Sequence[str] 
 
 def _explore(family: str, *, where: str = 'nominal', start: str, broker: Disposition = PROMPT, depth: int,
              of_tier: int, plus: Sequence[str] = (), zmq_start: float = 0.0) -> Scenario:
-    """Declare one exploration of a family. Tier 1 is what the default suite explores, and
-    tier 2 everything."""
-    if of_tier not in (1, 2) or depth < 1:
-        raise ValueError(f'{family}: a scenario is in tier 1 or in tier 2 and at least one symbol deep')
+    """Declare one exploration of a family. Tier 1 is what the default suite explores, tier 2
+    what is explored before a push, and tier 3 what only the nightly run adds to that."""
+    if of_tier not in (1, 2, 3) or depth < 1:
+        raise ValueError(f'{family}: a scenario is in tier 1, 2 or 3 and at least one symbol deep')
     scenario = Scenario(FAMILIES[family], WORLDS[where], STARTS[start], broker, depth, of_tier, tuple(plus),
                         float(zmq_start))
     for symbol in scenario.plus:
@@ -1588,8 +1594,9 @@ def _explore(family: str, *, where: str = 'nominal', start: str, broker: Disposi
 
 def scenarios(of_tier: int = 2) -> list:
     """The scenarios a tier explores, in declaration order: tier 2 explores those of tier 1 too
-    (on the real event table, where their record has to be the same)."""
-    return [scenario for scenario in SCENARIOS.values() if scenario.tier <= min(of_tier, 2)]
+    (on the real event table, where their record has to be the same), and tier 3, the nightly
+    run, those of both and its own."""
+    return [scenario for scenario in SCENARIOS.values() if scenario.tier <= of_tier]
 
 
 # -- the families ------------------------------------------------------------------------------------
@@ -1717,13 +1724,29 @@ for _name in REFUSING:
     _explore('beside-an-exit', where=_name, start='long-100', depth=1, of_tier=1)
 
 # -- tier 2: depth 3 where opening is allowed, depth 2 under each world that refuses it ---------------
+#
+# The design's rule, and it is held to the letter (``tests/test_execution_model.py`` reads it off
+# these declarations, so a scenario that is declared shallower than the rule says fails there):
+#
+#   WHERE OPENING IS ALLOWED (a world that states no opening policy: the nominal one, the
+#   extended session, the turnover cap) every scenario declared here is 3 deep: every family,
+#   from every start, against every kind of broker and with every boot interleaving it is
+#   explored with. ONE exception, said where it is declared: the four scenarios that complete
+#   the pair matrix are 2 deep. A pair is two symbols, and that is all they are for; their
+#   alphabets are 19 to 25 symbols, and one symbol deeper they would be some forty thousand
+#   sequences more, three times everything else in this tier.
+#   UNDER A WORLD THAT REFUSES NEW EXPOSURE every scenario declared here is 2 deep. The nightly
+#   run takes the two exit families one symbol deeper there (tier 3, at the foot).
+#
+# (Tier 2 also explores the scenarios of tier 1 again, as they are: depth 2 where nothing is
+# wrong, each with its depth-3 twin below, and depth 1 after a working exit under each world
+# that refuses. Their records are what the in-memory event table is held to.)
 
 _explore('out-of-a-long', start='long-100', depth=3, of_tier=2)
 _explore('out-of-a-long', start='long-100', broker=ACK_HELD, plus=['ack'], depth=3, of_tier=2)
-_explore('out-of-a-long', start='long-37', depth=2, of_tier=2)
+_explore('out-of-a-long', start='long-37', depth=3, of_tier=2)
 _explore('out-of-a-short', start='short-100', depth=3, of_tier=2)
 _explore('in-from-flat', start='flat', depth=3, of_tier=2)
-_explore('in-from-flat', start='flat', broker=ACK_HELD, plus=['ack'], depth=2, of_tier=2)
 _explore('in-from-flat', start='flat', broker=ACK_HELD, plus=['ack'], depth=3, of_tier=2)
 for _name in REFUSING:
     _explore('out-of-a-long', where=_name, start='long-100', depth=2, of_tier=2)
@@ -1736,7 +1759,7 @@ for _name in ('no-gate', 'pnl-unreadable', 'approval-required', 'overnight', 'qu
 for _name in SEVERAL:
     _explore('out-of-a-long', where=_name, start='long-100', depth=2, of_tier=2)
 _explore('attached-legs', start='long-100', depth=3, of_tier=2)
-_explore('attached-legs', start='flat', depth=2, of_tier=2)
+_explore('attached-legs', start='flat', depth=3, of_tier=2)
 _explore('slow-broker', start='long-100', broker=ACK_LATE, plus=['ack', 'settle'], depth=3, of_tier=2)
 _explore('slow-broker', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=3, of_tier=2)
 _explore('slow-broker', start='long-100', broker=CANCEL_LATE, plus=['cancelled', 'fill-during-cancel', 'settle'],
@@ -1754,26 +1777,53 @@ _explore('lag', start='long-100', broker=EXEC_LATE, plus=['settle'], depth=3, of
 _explore('lag', start='long-100', broker=POSITION_LATE, plus=['settle'], depth=3, of_tier=2)
 _explore('lag', start='long-100', broker=POSITION_HELD, plus=['positions'], depth=3, of_tier=2)
 _explore('link-and-process', start='long-100', depth=3, of_tier=2)
-_explore('outage', start='long-100', depth=2, of_tier=2)
+# (Three deep, a caller action is judged after the outage is OVER with the given stop WORKING
+# still: `drop > long-wait > X` is the shape of the incident of 2026-11-14, and `gateway-restart
+# > long-wait > X` is a request made of a process that has reconnected to a gateway that
+# restarted. Two deep, a request after a drop or a gateway restart is made with the link still
+# down; the only ones made of a process that has come back are after an outage in which the
+# broker ENDED the stop, `offline.fill` and `offline.cancelled`, which are one symbol each.)
+_explore('outage', start='long-100', depth=3, of_tier=2)
 _explore('malformed', start='long-100', depth=3, of_tier=2)
-_explore('malformed', start='flat', depth=2, of_tier=2)
-_explore('contract-shapes', start='long-100', depth=2, of_tier=2)
+_explore('malformed', start='flat', depth=3, of_tier=2)
+_explore('contract-shapes', start='long-100', depth=3, of_tier=2)
 for _name in ('quote-silent', 'quote-minus-one', 'quote-unset'):
     _explore('unreadable-quote', where=_name, start='long-100', depth=2, of_tier=2)
 _explore('second-instrument', start='long-100+y', depth=3, of_tier=2)
 _explore('sessions', where='overnight', start='long-100', depth=2, of_tier=2)
 _explore('sessions', where='overnight', start='flat', depth=2, of_tier=2)
-_explore('sessions', where='extended', start='long-100', depth=2, of_tier=2)
+_explore('sessions', where='extended', start='long-100', depth=3, of_tier=2)
 _explore('approver-tier', where='approver-tier', start='long-100', depth=2, of_tier=2)
 _explore('boot-interleavings', start='long-100', depth=3, of_tier=2)
-_explore('boot-interleavings', start='long-100', zmq_start=2.0, depth=2, of_tier=2)
+_explore('boot-interleavings', start='long-100', zmq_start=2.0, depth=3, of_tier=2)
 _explore('turnover', where='turnover-cap', start='flat', depth=3, of_tier=2)
 _explore('concentration', where='concentration-cap', start='flat', depth=2, of_tier=2)
-_explore('every-class', start='long-100', depth=2, of_tier=2,
-         plus=['fill', 'partial', 'blank-status', 'reject-next-201', 'fill-during-cancel', 'drop', 'offline.fill'])
-_explore('every-class.unacknowledged', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=2,
-         of_tier=2)
-_explore('every-class.cancel-outstanding', start='long-100', broker=CANCEL_HELD,
-         plus=['cancelled', 'cancel-refused'], depth=2, of_tier=2)
-_explore('every-class.fill-unreported', start='long-100', broker=POSITION_HELD, plus=['positions'], depth=2,
-         of_tier=2)
+
+# THE EXCEPTION to "depth 3 where opening is allowed": the four that complete the pair matrix.
+PAIR_MATRIX = (
+    _explore('every-class', start='long-100', depth=2, of_tier=2,
+             plus=['fill', 'partial', 'blank-status', 'reject-next-201', 'fill-during-cancel', 'drop',
+                   'offline.fill']),
+    _explore('every-class.unacknowledged', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=2,
+             of_tier=2),
+    _explore('every-class.cancel-outstanding', start='long-100', broker=CANCEL_HELD,
+             plus=['cancelled', 'cancel-refused'], depth=2, of_tier=2),
+    _explore('every-class.fill-unreported', start='long-100', broker=POSITION_HELD, plus=['positions'], depth=2,
+             of_tier=2),
+)
+
+# -- tier 3, the nightly run: the exit families one symbol deeper under each world that refuses -------
+#
+# The design: "depth 2 under each refusing environment (depth 3 for the exit families in the
+# nightly run)". The exit families are the ways out of a long and the ways out of a short.
+# EVERY scenario above that explores one of them 2 deep under a world that refuses new exposure
+# (one thing wrong, or two or three at once) is explored 3 deep here: the same family, world,
+# start, broker and boot interleaving. They are derived from those declarations and not listed
+# again, so "each" cannot quietly become "most". Nothing else is in this tier: what the nightly
+# run adds to tier 2 is these, and (in files of its own) the soak.
+EXIT_FAMILIES = ('out-of-a-long', 'out-of-a-short')
+NIGHTLY = tuple(
+    _explore(_twin.family.name, where=_twin.environment.name, start=_twin.start.name, broker=_twin.disposition,
+             plus=_twin.plus, zmq_start=_twin.zmq_start, depth=_twin.depth + 1, of_tier=3)
+    for _twin in tuple(SCENARIOS.values())
+    if _twin.tier == 2 and _twin.family.name in EXIT_FAMILIES and _twin.environment.refuses)
