@@ -20,7 +20,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from reconnect_harness import Wire, handler_count, stock
+from reconnect_harness import CLIENT_ID_IN_USE, Wire, handler_count, stock
 from trader.listeners.ibreactive import _PRESERVED_IB_EVENTS
 
 AAPL = stock(265598, 'AAPL')
@@ -106,7 +106,60 @@ def test_every_connection_it_makes_is_to_this_gateway_as_this_client_for_this_ac
         wire.close()
 
 
-HOW_AN_ATTEMPT_ENDS = ['ok', 'refuse', 'oserror', 'hangup', 'timeout', 'mute']
+def test_told_that_its_client_id_is_in_use_it_fails_with_ibs_reason_and_comes_back_under_the_same_id(monkeypatch):
+    """IB 326. The one failed attempt that INVITES the wrapper to come back as
+    somebody else: "Unable to connect as the client id is already in use.
+    Retry with a unique client id." It is what a reconnect is told while the
+    gateway still holds the connection it replaces (live, 2026-12-09: a link
+    that had died on the gateway's side kept the id until the gateway dropped
+    it), and the gateway does drop it - so the answer is to ask again as the
+    same client. A wrapper that takes the invitation is let in at once, under
+    an id none of its orders belong to.
+
+    The message is not a hung-up socket with a guess attached: TWS says 326
+    on the error channel and then closes, so it reaches the wrapper's error
+    handler (where every other IB code is acted on) and its error stream
+    before the connect fails. Both are asserted, so that what is refused here
+    is the invitation itself and not a failure that never showed it."""
+    wire = Wire(monkeypatch, account='DU5550001')
+    try:
+        wire.gateway.positions.append((BHP, -40.0, 45.5))
+        client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+        heard = []
+        client.error_subject.subscribe(on_next=heard.append)
+        wire.run(client.connect_async())
+        wire.drop()
+        wire.settle()
+
+        wire.gateway.connects.extend(['in_use'] * 3)
+        for _ in range(3):
+            started = wire.loop.time()
+            with pytest.raises(ConnectionError, match='^Error 326: Unable to connect as the client id is already in use'):
+                wire.run(client.connect_async())
+            wire.settle()
+            assert wire.loop.time() == started, 'IB had answered: there was nothing to wait for'
+            assert client.ib.isConnected() is False and wire.gateway.live == []
+        assert [(error.reqId, error.errorCode, error.errorString) for error in heard] == [(-1, *CLIENT_ID_IN_USE)] * 3
+
+        wire.run(client.connect_async())                    # the gateway has let go of the id
+
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        refused = ('ib-gateway', 4004, 23, [])              # it said who it was, and got no further
+        assert wire.connections() == [me, refused, refused, refused, me]
+        assert [session.told for session in wire.gateway.sessions] == [[], [CLIENT_ID_IN_USE], [CLIENT_ID_IN_USE],
+                                                                       [CLIENT_ID_IN_USE], []]
+        assert client.ib.isConnected() and 'openOrders' in wire.gateway.session.names()
+        assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+            ('DU5550001', BHP.conId, -40.0)]
+        # ... and the history client beside it has not moved either
+        assert client.history_worker.ib_client_id == 24
+        # the handler that heard 326 three times is still on the live IB object, once
+        assert handler_count(client.ib.errorEvent, client._IBAIORx__handle_error) == 1
+    finally:
+        wire.close()
+
+
+HOW_AN_ATTEMPT_ENDS = ['ok', 'refuse', 'oserror', 'hangup', 'timeout', 'mute', 'in_use']
 
 
 @settings(max_examples=40, deadline=None)
@@ -117,13 +170,14 @@ HOW_AN_ATTEMPT_ENDS = ['ok', 'refuse', 'oserror', 'hangup', 'timeout', 'mute']
        attempts=st.lists(st.sampled_from(HOW_AN_ATTEMPT_ENDS), min_size=1, max_size=8))
 def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_that_wrapper(
         client_id, account, host, port, attempts):
-    """The rule the example above is an instance of. Whatever the wrapper was
+    """The rule the examples above are instances of. Whatever the wrapper was
     configured with, and however each attempt ends - accepted, refused,
-    unreachable, hung up on inside the handshake, never answered - every
-    attempt goes to the configured address, and every connection that gets as
-    far as saying who it is says the configured client id and asks for the
-    configured account's updates and no other. What happened to the attempts
-    before it changes nothing about the next one."""
+    unreachable, hung up on inside the handshake, never answered, told that
+    its client id is in use (IB 326) - every attempt goes to the configured
+    address, and every connection that gets as far as saying who it is says
+    the configured client id and asks for the configured account's updates
+    and no other. What happened to the attempts before it changes nothing
+    about the next one."""
     with pytest.MonkeyPatch.context() as monkeypatch:
         wire = Wire(monkeypatch, account=account)
         try:
@@ -143,9 +197,10 @@ def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_tha
 
             me = (host, port, client_id, [account])
             said_nothing = (host, port, None, [])           # accepted, and over before it had said who it was
+            refused = (host, port, client_id, [])           # told its client id is in use: it had said which
+            seen_as = {'ok': me, 'hangup': said_nothing, 'mute': said_nothing, 'in_use': refused}
             assert wire.gateway.attempt_addresses == [(host, port)] * (len(attempts) + 1)
-            assert wire.connections() == [me if outcome == 'ok' else said_nothing
-                                          for outcome in attempts + ['ok'] if outcome in ('ok', 'hangup', 'mute')]
+            assert wire.connections() == [seen_as[outcome] for outcome in attempts + ['ok'] if outcome in seen_as]
             assert client.ib.isConnected() and client.ib.managedAccounts() == ['DF_MASTER', account]
         finally:
             wire.close()
@@ -403,6 +458,7 @@ def test_market_data_recovery_runs_on_a_wrapper_connected_this_way(wire):
     ('hangup', ConnectionError, 0),
     ('timeout', TimeoutError, 10),          # nothing answers the TCP connect
     ('mute', TimeoutError, 10),             # the socket opens and the API never starts
+    ('in_use', ConnectionError, 0),         # IB 326: another connection holds the client id
 ])
 def test_a_failed_connect_raises_leaves_nothing_connected_and_can_be_tried_again(wire, outcome, error, after):
     client = wire.wrapper()
