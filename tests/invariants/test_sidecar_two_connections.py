@@ -1780,3 +1780,69 @@ def test_the_cooldown_asked_about_again_after_another_connection_wrote_is_answer
             f'{case}: the cooldown was to answer {before} and then {after}')
 
     _asked_again(IntentStore, prepare, _every_read_of_the_executors_intents, change, f'another connection: {case}')
+
+
+# ── intents that had ended, and the writer in another process ────────────────
+#
+# As in the process test further up: a memory of ended intents kept per
+# PROCESS, and dropped by every write made in that process, answers every
+# test above about an intent that had ended - it passed them all. What the
+# journal holds is here, for the three intents the other process writes to,
+# what THAT process read back: a connection opened in this process afterwards
+# would be answered from the same memory as the one on trial.
+
+_WRITE_TO_WHAT_HAD_ENDED_AND_LEAVE = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from trader.data.server_order_journal import ServerOrderJournal
+from trader.strategy.execution_intents import IntentStore
+journal, intents = ServerOrderJournal(sys.argv[2]), IntentStore(sys.argv[2])
+assert journal.claim('close-1', 'sell-40-bhp', 'U222') is True
+journal.finish('open-1', 'SUBMITTED', outcome={'opening': {'status': 'SUBMITTED', 'order_ids': [1900]}})
+intents.update({'intent_id': sys.argv[3]}, proposal_id=78)
+print(journal.get('close-1')['status'], journal.get('open-1')['status'],
+      journal.get('open-1')['outcome']['opening']['status'], intents.get(sys.argv[3])['payload']['proposal_id'])
+"""
+
+
+def test_intents_that_had_ended_asked_about_again_after_another_process_wrote_are_read_from_the_file(shared, tmp_path):
+    """What a service was told of an intent that had ended - an exit handed
+    back, an open whose fate was unknown, an exit that had filled - is not
+    what it is told after the other service took the first up, resolved the
+    second and added the proposal it belongs to to the third."""
+    journal, executor = shared(ServerOrderJournal), shared(IntentStore)
+    _an_exit_handed_back_and_an_open_whose_fate_is_unknown(journal)
+    intents = _an_exit_that_has_ended('FILLED')(executor)
+
+    def everything(server, store) -> dict:
+        return {**{('server journal', *key): ask(server) for key, ask in _every_read_of_the_server_journal().items()},
+                **{('intent store', *key): ask(store)
+                   for key, ask in _every_read_of_the_executors_intents(intents).items()}}
+
+    def of_the_three(told: dict) -> list:
+        opened = told['server journal', 'get', 'open-1']
+        return [told['server journal', 'get', 'close-1']['status'], opened['status'],
+                (opened['outcome'] or {}).get('opening', {}).get('status'),
+                told['intent store', 'get', 'the exit']['payload'].get('proposal_id')]
+
+    told_first = everything(journal, executor)
+    assert of_the_three(told_first) == ['RETRYABLE', 'UNKNOWN', 'UNKNOWN', None]
+    root = str(Path(trader.__file__).resolve().parents[1])
+    writer = subprocess.run(
+        [sys.executable, '-c', _WRITE_TO_WHAT_HAD_ENDED_AND_LEAVE, root, str(tmp_path / 'mmr.duckdb'),
+         intents['the exit']], capture_output=True, text=True, timeout=45)
+    assert writer.returncode == 0, f'the writing process failed: {writer.stderr[-2000:]}'
+    assert writer.stdout.split() == ['CLAIMED', 'SUBMITTED', 'SUBMITTED', '78'], (
+        'the writing process does not read what it wrote')
+
+    told_again = everything(journal, executor)
+    assert of_the_three(told_again) == ['CLAIMED', 'SUBMITTED', 'SUBMITTED', 78], (
+        f'asked again after another PROCESS took up the exit that was handed back, resolved the open whose fate '
+        f'was unknown and added a proposal to the exit that had filled, the service that had asked before is told '
+        f'{of_the_three(told_again)}; the process that wrote reads {writer.stdout.split()}')
+    on_file = everything(shared(ServerOrderJournal), shared(IntentStore))
+    for (store, question, what), answer in on_file.items():
+        assert told_again[store, question, what] == answer, (
+            f'{store}: {question}({what!r}), asked again after another PROCESS wrote to an intent that had ended: '
+            f'the connection that had asked before is told {told_again[store, question, what]!r}, and one opened '
+            f'afterwards {answer!r}')
