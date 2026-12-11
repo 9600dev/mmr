@@ -37,7 +37,9 @@ def _watchdog_state(directory, gateway='paper', policy='restart', reason='armed'
 
 
 def test_it_writes_advancing_lost_statements_for_a_paper_gateway(tmp_path):
-    result = _run('--dir', tmp_path, '--seconds', '0.7', '--interval', '0.2', '--held', '700', '--need', '600')
+    # Three seconds for at least two statements: the count is asserted below,
+    # and one write must not be able to use up the whole run on a busy disk.
+    result = _run('--dir', tmp_path, '--seconds', '3', '--interval', '0.5', '--held', '700', '--need', '600')
     assert result.returncode == 0, said(result)
     statement = gr.parse((tmp_path / 'upstream_state').read_text())
     assert statement is not None

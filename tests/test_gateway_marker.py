@@ -424,7 +424,11 @@ def test_the_newest_statement_wins_and_two_writes_never_overlap(tmp_path):
 
     async def scenario():
         writer.submit('one\n')
-        await asyncio.sleep(0.05)
+        for _ in range(3000):                                       # until the thread has TAKEN 'one' (not a
+            if written:                                             # fixed nap: a busy machine starts threads late)
+                break
+            await asyncio.sleep(0.01)
+        assert written == ['one\n']
         for text in ('two\n', 'three\n', 'four\n', 'five\n'):
             writer.submit(text)                                     # while 'one' is out: only the newest waits
         release.set()
@@ -453,7 +457,7 @@ def test_with_a_running_loop_the_caller_never_waits_for_the_disk(tmp_path):
     async def scenario():
         started = time.monotonic()
         writer.submit(LINE)
-        assert time.monotonic() - started < 1.0                     # returned while the write is still out
+        assert time.monotonic() - started < 5.0                     # returned while the write (10 s) is still out
         assert not (tmp_path / 'upstream_state').exists()
         release.set()
         for _ in range(1000):

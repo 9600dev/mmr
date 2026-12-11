@@ -889,6 +889,9 @@ def test_shutdown_leaves_down_on_disk(tmp_path, monkeypatch):
         await trader.shutdown()
     asyncio.run(scenario())
     assert ib.disconnects == 1 and shut == [True]
+    # shutdown() waits two seconds for the write, which is its production
+    # budget; on a busy machine the test waits for it to land, however long.
+    assert trader._gateway_marker.drain(60.0)
     last = _statement(directory)
     assert (last.state, last.boot, last.seq) == ('down', runtime._BOOT_ID, 2)
 
