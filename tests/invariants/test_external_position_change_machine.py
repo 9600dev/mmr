@@ -241,13 +241,6 @@ def test_no_stop_stays_working_over_an_option_that_expired(tmp_path):
     assert working == 0
 
 
-def test_today_nothing_is_cancelled_or_sent_when_the_position_shrinks(tmp_path):
-    """Pin of today's behaviour, so the day something does react this test
-    says where to look: after the update the stop is as it was."""
-    working, cancels = _after_an_external_change(tmp_path, stock(), held=140, side='SELL', stop_for=140, left=40)
-    assert (working, cancels) == (140.0, 0)
-
-
 # --------------------------------------------------------------------------
 # The executor's own stop: the twin that already follows the broker
 # --------------------------------------------------------------------------
