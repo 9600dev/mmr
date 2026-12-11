@@ -81,6 +81,22 @@ SINCE 2026-12-11 (fix unit U01 of the remediation plan)
     Refusing it outright, or sizing it as ``quantity=None`` is sized, is the
     owner's call (decision 22(c) of the remediation plan), and the pin of that
     half stays: ``_BUG_02_UNCONVERTED``.
+
+    Two statements were added with the fix, because neither follows from A-E:
+
+      F. The requirement does not rest on the gate's own look. With that look
+         answered "every share of this reduces" for EVERY request - the
+         answer it gave a close whose position had gone, and a zero quantity
+         - no opening share reaches the broker, and every reducing share
+         does. A-E hold with a gate that reads the position right; F is what
+         holds when it does not, whatever the reason.
+      G. Withholding the authority costs an exit nothing. A request that only
+         reduces the position the server reads puts the same order at the
+         broker with the requirement as without it - every field of it, its
+         submission stamped an exit - wherever the position was when the
+         gate looked. C alone is met by a server that, told it may not open,
+         sends a smaller or a different close; B says the shares go out, G
+         that the ORDER is the one that went out before.
 """
 import math
 
@@ -90,6 +106,8 @@ from hypothesis import example, given, settings, strategies as st
 from order_paths_world import (
     BASE_PER_USD, QUOTES, actions, direct, instruments, multiplier, option, positions, quantities,
     reducible, server, shares_sent, stock)
+from trader.data.event_store import EventType
+from trader.trading.order_split import SplitPlan
 
 _SETTINGS = settings(max_examples=300, deadline=None, derandomize=True, report_multiple_bugs=False)
 
@@ -524,3 +542,131 @@ def test_an_amount_the_gate_cannot_size_is_refused():
         result = direct(trader, stock(), 'BUY', None, 1015.0)
         assert shares_sent(trader, stock(), 'BUY') == 0.0
     assert not result.is_success() and 'Cannot resolve order quantity' in result.error
+
+
+# --------------------------------------------------------------------------- F. the gate's look is not the guard
+
+def _send_past_a_gate_that_sees_only_reductions(held, contract, action, quantity, amount, limit):
+    """As ``_send`` with proposals required and the gate's own look answered for it: "every
+    share of this reduces" - the answer the real look gave a close whose position had gone
+    by the time the server looked, and a zero quantity. Whoever asks the splitter before the
+    RPC hands the order to the server is the gate; from then on the server is asking, and
+    gets the real answer, about the position it holds: ``held``."""
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = True
+        classify, take_up, at_the_gate = trader.split_for_order, trader.place_order_simple, [True]
+
+        def looked(contract, action, quantity):
+            if at_the_gate[0]:
+                return SplitPlan(float(quantity or 0.0), 0.0)
+            return classify(contract, action, quantity)
+
+        async def taken_up(**order):
+            at_the_gate[0] = False
+            return await take_up(**order)
+
+        trader.split_for_order, trader.place_order_simple = looked, taken_up
+        direct(trader, contract, action, quantity, amount, limit)
+        return shares_sent(trader, contract, action)
+
+
+@_SETTINGS
+@example(instrument=stock, held=0.0, action='SELL', request=(100.0, None), limit=None)
+@example(instrument=stock, held=0.0, action='BUY', request=(0, 1015.0), limit=None)
+@example(instrument=option, held=-0.5, action='BUY', request=(1.0, None), limit=12.0)
+@example(instrument=stock, held=40.0, action='SELL', request=(None, 1015.0), limit=None)
+@given(instrument=instruments, held=positions, action=actions,
+       request=st.one_of(_WELL_FORMED, _ZERO_WITH_AMOUNT), limit=_LIMITS)
+def test_whatever_the_gate_saw_no_opening_share_and_every_reducing_share(
+        instrument, held, action, request, limit):
+    """F. For ALL positions at the server and ALL requests, with a gate that waves every one
+    of them through as a reduction: the order is judged where it is built. Nothing opens -
+    from flat that is the whole order, a short sale and a buy alike - and what reduces the
+    position is placed."""
+    contract = instrument()
+    quantity, amount = request
+    sent = _send_past_a_gate_that_sees_only_reductions(held, contract, action, quantity, amount, limit)
+    can_reduce = reducible(action, held)
+    assert sent <= can_reduce + 1e-9, (
+        f'held {held}, the gate saw a pure reduction: {action} quantity={quantity!r} amount={amount!r} put '
+        f'{sent} shares at the broker - {sent - can_reduce} of them NEW exposure with no approved proposal')
+    wanted = _wanted(contract, action, quantity, amount)
+    if wanted is not None:
+        assert sent >= min(wanted, can_reduce) - 1e-9, (
+            f'held {held}: {action} quantity={quantity!r} amount={amount!r} owed a reduction of '
+            f'{min(wanted, can_reduce)} and {sent} was placed - a close was blocked')
+
+
+# --------------------------------------------------------------------------- G. an exit costs nothing
+
+def _at_the_broker(trader):
+    """Every order the broker was handed for the request, as the broker sees it, and whether
+    the audit trail stamps its submission an exit. The broker reference ends in the intent id,
+    which is new on every run: its owner is what is kept."""
+    stamped = {event.order_id: bool(event.metadata.get('exit_class'))
+               for event in trader.event_store.events if event.event_type == EventType.ORDER_SUBMITTED}
+    return [dict(conId=trade.contract.conId, exchange=trade.contract.exchange,
+                 primaryExchange=trade.contract.primaryExchange, action=trade.order.action,
+                 quantity=float(trade.order.totalQuantity), orderType=trade.order.orderType,
+                 lmtPrice=trade.order.lmtPrice, auxPrice=trade.order.auxPrice, tif=trade.order.tif,
+                 outsideRth=trade.order.outsideRth, account=trade.order.account,
+                 owner=trade.order.orderRef.split('|mmr:')[0], exit=stamped.get(trade.order.orderId))
+            for trade in trader.placed[trader.standing:]]
+
+
+def _request(held_per_read, contract, action, quantity, amount, limit, label, *, require_approval):
+    """(reply, every order at the broker) for one direct request."""
+    with server(held_per_read, contract) as trader:
+        trader.require_proposal_approval = require_approval
+        reply = direct(trader, contract, action, quantity, amount, limit, algo_name=label)
+        return reply, _at_the_broker(trader)
+
+
+@st.composite
+def _only_reducing(draw):
+    """(instrument, position when the gate looked, position the server reads, action, quantity,
+    amount): a request that only reduces the position the server reads, sent while the gate -
+    looking earlier - saw a position on the same side, of any size. Smaller than the order,
+    and the order was a crossing one at the gate; at least as large, and it was a pure
+    reduction there - the case in which the gate used to hand the authority to open on."""
+    instrument = draw(instruments)
+    contract = instrument()
+    action = draw(actions)
+    side = 1.0 if action == 'SELL' else -1.0
+    quantity, amount = draw(st.one_of(st.tuples(quantities, st.none()), st.tuples(st.none(), _AMOUNTS)))
+    room = draw(st.one_of(st.just(0.0), st.floats(min_value=0.0, max_value=300.0, allow_nan=False)))
+    at_server = side * (_wanted(contract, action, quantity, amount) + room)
+    at_gate = draw(st.one_of(
+        st.just(at_server),
+        st.floats(min_value=0.01, max_value=1000.0, allow_nan=False).map(lambda size: side * size)))
+    return instrument, at_gate, at_server, action, quantity, amount
+
+
+@settings(max_examples=200, deadline=None, derandomize=True)
+@example(case=(stock, 100.0, 100.0, 'SELL', 100.0, None), limit=None, label='global')       # `mmr close`
+@example(case=(option, -1.0, -1.0, 'BUY', 1.0, None), limit=12.0, label='global')           # a cover, with a limit
+@example(case=(stock, 100.0, 150.0, 'SELL', 100.0, None), limit=None, label='orb_audit')    # the position grew
+@example(case=(stock, 40.0, 100.0, 'SELL', 100.0, None), limit=9.0, label='proposal')       # crossing at the gate
+@example(case=(stock, 500.0, 500.0, 'SELL', None, 1015.0), limit=None, label='global')      # sized by an amount
+@given(case=_only_reducing(), limit=_LIMITS, label=_LABELS)
+def test_an_exit_is_the_same_order_with_the_requirement_as_without_it(case, limit, label):
+    """G. Without the requirement the server is handed the authority to open; with it, since
+    the fix, never. For an order that only reduces the position the server reads that must
+    make no difference at all: the broker receives the same order, field for field, its
+    submission is stamped an exit, and the caller is told it was placed."""
+    instrument, at_gate, at_server, action, quantity, amount = case
+    contract = instrument()
+    reply, withheld = _request([at_gate, at_server], contract, action, quantity, amount, limit, label,
+                               require_approval=True)
+    control, handed = _request([at_server], contract, action, quantity, amount, limit, label,
+                               require_approval=False)
+    described = (f'gate read {at_gate}, server read {at_server}: {action} quantity={quantity!r} '
+                 f'amount={amount!r} limit={limit!r} as {label!r}')
+    assert withheld == handed, (
+        f'{described}: with the requirement the broker was handed {withheld}, without it {handed}')
+    assert all(order['exit'] is True for order in withheld), f'{described}: not stamped an exit: {withheld}'
+    wanted = _wanted(contract, action, quantity, amount)
+    if wanted > 0:
+        assert [(order['action'], order['quantity']) for order in withheld] == [(action, wanted)], described
+        assert reply.is_success() and not reply.error, f'{described}: placed, and reported {reply.error!r}'
+        assert control.is_success() and not control.error
