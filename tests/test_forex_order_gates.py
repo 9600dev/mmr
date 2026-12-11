@@ -34,7 +34,8 @@ import pytest
 from ib_async import Forex
 
 from non_stock_harness import (
-    FX_TO_BASE, GATE_STATES, floor_value, pair, placed_orders, run, same_name_as, send, started_trader, stock,
+    FX_TO_BASE, GATE_STATES, broker_drops_the_first_order, floor_value, pair, placed_orders, run, same_name_as, send,
+    started_trader, stock,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from non_stock_harness import one_calendar_day  # noqa: F401  (autouse: "today" does not change during a test)
@@ -414,6 +415,29 @@ def test_today_the_rest_of_a_crossing_pair_order_is_placed_in_the_states_a_pair_
     assert result.is_success(), result.error
     assert placed_orders(trader) == [(action, 20_000.0, 'MKT'), (action, 30_000.0, 'MKT')]
     assert trader.check_order_margin.await_count == 0
+
+
+@pytest.mark.parametrize('path, says', [('direct', 'did not return a receipt'),
+                                        ('expressive', 'opening remainder of 30000 was NOT attempted')])
+@pytest.mark.parametrize('held, action', CROSSINGS)
+def test_when_the_broker_does_not_take_the_reduction_of_a_crossing_pair_order_the_rest_is_not_sent(
+        path, says, held, action):
+    """Nothing refuses the 30,000 that open - they would be placed behind the
+    20,000 that close. Here the link drops under the first order. The rest is
+    never handed to the broker: an opening is not what is left of an order
+    whose close did not go out. The answer is UNKNOWN, and it is not PARTIAL,
+    which would say the reduction is working."""
+    contract = pair()
+    trader = started_trader(contract, held=held)
+    handed = broker_drops_the_first_order(trader)
+
+    result = run(send(trader, path, contract, action, 50_000))
+
+    assert handed == [(action, 20_000.0, 'MKT')]
+    assert placed_orders(trader) == []
+    assert not result.is_success()
+    assert 'UNKNOWN' in str(result.error) and says in str(result.error)
+    assert 'PARTIAL' not in str(result.error)
 
 
 # --------------------------------------------------------------------------

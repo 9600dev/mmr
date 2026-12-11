@@ -497,6 +497,25 @@ def limits_at_the_broker(trader) -> list:
     return [float(trade.order.lmtPrice) for trade in trader.placed if trade.order.orderType == 'LMT']
 
 
+def broker_drops_the_first_order(trader) -> list:
+    """Make the fake broker lose the FIRST order it is handed - the link drops
+    under it and no receipt comes back - and take every later one as usual.
+    Returns the list that records, in order, (action, quantity, order type)
+    of every order the broker is handed, whether or not it takes it: what was
+    SENT, where ``placed_orders`` is what arrived."""
+    take = trader.client.subscribe_place_order.side_effect
+    handed: list = []
+
+    async def place(contract, order):
+        handed.append((order.action, float(order.totalQuantity), order.orderType))
+        if len(handed) == 1:
+            raise ConnectionError('socket closed')
+        return await take(contract, order)
+
+    trader.client.subscribe_place_order.side_effect = place
+    return handed
+
+
 async def send(trader, path: str, contract: Contract, action: str, quantity: float,
                limit: float = None, **kwargs):
     """One order through the RPC handler, on the direct or the expressive path."""
@@ -529,7 +548,8 @@ def run(coroutine):
 __all__ = [
     'ACCOUNT_CURRENCY', 'ACCOUNT_VALUE', 'FX_TO_BASE', 'GATE_STATES', 'INSTRUMENTS', 'QUOTES', 'ListingDesk',
     'OptionDesk',
-    'as_sent', 'base_per_unit', 'coordinated_trader', 'definition', 'floor_value', 'future', 'future_option',
-    'limits_at_the_broker', 'multiplier_of', 'one_calendar_day', 'option', 'pair', 'placed_orders', 'retire',
-    'retire_traders', 'run', 'same_name_as', 'sdk_over', 'send', 'started_trader', 'stock',
+    'as_sent', 'base_per_unit', 'broker_drops_the_first_order', 'coordinated_trader', 'definition', 'floor_value',
+    'future', 'future_option', 'limits_at_the_broker', 'multiplier_of', 'one_calendar_day', 'option', 'pair',
+    'placed_orders', 'retire', 'retire_traders', 'run', 'same_name_as', 'sdk_over', 'send', 'started_trader',
+    'stock',
 ]

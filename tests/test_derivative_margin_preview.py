@@ -22,8 +22,8 @@ import pytest
 from ib_async import Contract
 
 from non_stock_harness import (
-    GATE_STATES, INSTRUMENTS, QUOTES, coordinated_trader, floor_value, future, future_option, multiplier_of, option,
-    placed_orders, run, same_name_as, send, started_trader,
+    GATE_STATES, INSTRUMENTS, QUOTES, broker_drops_the_first_order, coordinated_trader, floor_value, future,
+    future_option, multiplier_of, option, placed_orders, run, same_name_as, send, started_trader,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from trader.objects import Action, ExecutorCondition
@@ -372,6 +372,30 @@ def test_the_part_of_a_crossing_derivative_order_that_closes_asks_for_no_preview
     assert placed_orders(trader) == [(action, 3.0, 'MKT')]
     previewed, = trader.check_order_margin.await_args_list
     assert (previewed.args[1].action, float(previewed.args[1].totalQuantity)) == (action, 2.0)
+
+
+@pytest.mark.parametrize('path, says', [('direct', 'did not return a receipt'),
+                                        ('expressive', 'opening remainder of 2 was NOT attempted')])
+@pytest.mark.parametrize('sec_type', DERIVATIVES)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+def test_when_the_broker_does_not_take_the_part_that_closes_the_part_that_opens_is_not_sent(
+        path, says, sec_type, held, action):
+    """Every check passes, so the two that open WOULD be placed - behind the
+    three that close. Here the link drops under the first order and no
+    receipt comes back. Nothing is opened on top of a close whose fate is not
+    known: the broker is handed the reduction and nothing after it, and the
+    answer is UNKNOWN - not PARTIAL, which would say the reduction is working."""
+    contract = INSTRUMENTS[sec_type]()
+    trader = started_trader(contract, held=held)
+    handed = broker_drops_the_first_order(trader)
+
+    result = run(send(trader, path, contract, action, 5))
+
+    assert handed == [(action, 3.0, 'MKT')]
+    assert placed_orders(trader) == []
+    assert not result.is_success()
+    assert 'UNKNOWN' in str(result.error) and says in str(result.error)
+    assert 'PARTIAL' not in str(result.error)
 
 
 # --------------------------------------------------------------------------
