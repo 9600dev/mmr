@@ -9,6 +9,8 @@ refusal gives:
     MMR - pinned by name, and stated the other way as a decision-needed
     xfail in the invariants file);
   * which gates a flat pair does meet, and what each one says;
+  * that a position in ANOTHER pair with the same base currency (EUR.USD
+    beside EUR.GBP) is not a position in this one, in either direction;
   * that the approver tier values a pair through its QUOTE currency;
   * that "held" for a pair is IB's position in that pair - both directions of
     which need an owner decision (decision 18) and are written here as strict
@@ -24,7 +26,7 @@ import pytest
 from ib_async import Forex
 
 from non_stock_harness import (
-    FX_TO_BASE, GATE_STATES, floor_value, pair, placed_orders, run, send, started_trader, stock,
+    FX_TO_BASE, GATE_STATES, floor_value, pair, placed_orders, run, same_name_as, send, started_trader, stock,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -123,6 +125,55 @@ def test_with_approval_required_an_open_on_a_flat_pair_needs_a_proposal(path, sa
 def test_a_reduction_of_a_pair_position_is_placed_with_no_gate_object_and_approval_required(path, held, action):
     contract = pair()
     trader = started_trader(contract, held=held, gate_enabled=False)
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, action, 20_000))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+
+
+# --------------------------------------------------------------------------
+# Another pair with the same base currency is another instrument
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('path, says', [('direct', 'require_proposal_approval is true'),
+                                        ('expressive', 'an approved proposal ID is required')])
+@pytest.mark.parametrize('action, in_dollars', [('SELL', 50_000), ('BUY', -50_000)])
+def test_a_position_in_eur_usd_does_not_make_an_order_in_eur_gbp_an_exit(path, says, action, in_dollars):
+    """EUR.USD and EUR.GBP are both `EUR` to everything that reads a symbol;
+    only the conId tells them apart. 50,000 EUR.USD held long does not make a
+    sale of EUR.GBP a reduction, nor a short position a purchase: nothing is
+    held in EUR.GBP, so the order opens and needs its proposal."""
+    contract = pair()
+    eur_usd, = same_name_as(contract)
+    assert (eur_usd.symbol, eur_usd.currency, eur_usd.secType) == ('EUR', 'USD', 'CASH')
+    trader = started_trader(contract, held=0, beside=[(eur_usd, in_dollars)])
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, action, 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert says in str(result.error)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('action, in_dollars', [('SELL', 50_000), ('BUY', -50_000)])
+def test_with_no_risk_gate_object_a_position_in_eur_usd_admits_nothing_in_eur_gbp(path, action, in_dollars):
+    contract = pair()
+    eur_usd, = same_name_as(contract)
+    trader = started_trader(contract, held=0, gate_enabled=False, beside=[(eur_usd, in_dollars)])
+    result = run(send(trader, path, contract, action, 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert 'risk gate unavailable' in str(result.error)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', [(20_000, 'SELL'), (-20_000, 'BUY')])
+def test_a_reduction_of_eur_gbp_is_placed_beside_a_larger_opposite_position_in_eur_usd(path, held, action):
+    """The other way round: 20,000 EUR.GBP are held and five times as much
+    EUR.USD on the other side. Summed by name the account is net the other
+    way; the order still reduces what is held in ITS pair, and is placed with
+    no gate object and approval required."""
+    contract = pair()
+    eur_usd, = same_name_as(contract)
+    trader = started_trader(contract, held=held, gate_enabled=False, beside=[(eur_usd, -5 * held)])
     trader.require_proposal_approval = True
     result = run(send(trader, path, contract, action, 20_000))
     assert result.is_success(), result.error

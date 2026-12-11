@@ -14,14 +14,16 @@ refusal gives, through the real RPC handler, Trader, executioner and risk
 gate (the review harness), on both order paths.
 
 Fixtures: an option with multiplier 100, a future and an option on a future
-with multiplier 50, quotes whose bid, ask and last differ.
+with multiplier 50, quotes whose bid, ask and last differ - and, in one
+section, three other instruments of the same name (the underlying, another
+strike, another contract month) held beside the contract being ordered.
 """
 import pytest
 from ib_async import Contract
 
 from non_stock_harness import (
     INSTRUMENTS, QUOTES, coordinated_trader, future, future_option, multiplier_of, option, placed_orders, run,
-    send, started_trader,
+    same_name_as, send, started_trader,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from trader.objects import Action, ExecutorCondition
@@ -148,6 +150,66 @@ def test_closing_a_derivative_position_asks_for_no_preview_and_survives_one_that
     assert result.is_success(), result.error
     assert placed_orders(trader) == [(action, 5.0, 'MKT')]
     assert trader.check_order_margin.await_count == 0
+
+
+# --------------------------------------------------------------------------
+# A position in another contract of the same underlying is not a position in this one
+# --------------------------------------------------------------------------
+
+def _held_under_the_same_name(contract, units):
+    """``units`` (signed) of every other instrument that carries the
+    contract's symbol: for the option, the underlying stock, its second
+    listing and another strike; for the future, the next contract month and
+    an option on it; for the option on a future, the future and another
+    strike."""
+    others = same_name_as(contract)
+    assert len(others) == 3 and all(other.symbol == contract.symbol for other in others)
+    return [(other, units) for other in others]
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('sec_type', DERIVATIVES)
+@pytest.mark.parametrize('action, elsewhere', [('SELL', 500), ('BUY', -500)])
+def test_a_holding_in_another_contract_of_the_same_name_does_not_make_a_derivative_order_an_exit(
+        path, sec_type, action, elsewhere):
+    """500 of the underlying (and of another strike, another month) held long
+    do not make the SALE of a contract that is not held a reduction, nor do
+    500 short make a purchase one. The order is the opening it would be in an
+    empty book: valued at its own contracts x price x multiplier, previewed
+    once - and refused when nothing can authorize an opening."""
+    contract = INSTRUMENTS[sec_type]()
+    limit, price = _priced(sec_type, action, 'limit')
+
+    trader = started_trader(contract, held=0, beside=_held_under_the_same_name(contract, elsewhere))
+    seen = _watched(trader)
+    result = run(send(trader, path, contract, action, 3, limit))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [(action, 3.0, 'LMT')]
+    assert seen['position_value'] == pytest.approx(3 * price * multiplier_of(contract))
+    assert seen['aggregate_position_value'] == pytest.approx(3 * price * multiplier_of(contract))
+    assert trader.check_order_margin.await_count == 1
+
+    trader = started_trader(contract, held=0, gate_enabled=False,
+                            beside=_held_under_the_same_name(contract, elsewhere))
+    refused = run(send(trader, path, contract, action, 3, limit))
+    assert not refused.is_success() and placed_orders(trader) == []
+    assert 'risk gate unavailable' in str(refused.error)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('sec_type', DERIVATIVES)
+@pytest.mark.parametrize('held, action', [(5, 'SELL'), (-5, 'BUY')])
+def test_a_close_is_still_a_close_beside_larger_opposite_holdings_under_the_same_name(path, sec_type, held, action):
+    """Five contracts are held and a hundred times as much of every neighbour
+    on the other side: summed by name the account is net the other way. The
+    order still closes what is held in ITS contract, and is placed with no
+    risk gate object at all."""
+    contract = INSTRUMENTS[sec_type]()
+    trader = started_trader(contract, held=held, gate_enabled=False,
+                            beside=_held_under_the_same_name(contract, -100 * held))
+    result = run(send(trader, path, contract, action, 5))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [(action, 5.0, 'MKT')]
 
 
 # --------------------------------------------------------------------------
