@@ -72,6 +72,31 @@ from ib_async.connection import Connection
 
 from ib3_harness import MANAGED_ACCOUNTS, NEXT_VALID_ID, handshake_frame, proto_frame
 
+# Every trader module a world reaches is imported HERE - when a test module
+# imports this harness, which is at collection - and not first inside a test.
+# The trader's logging set-up re-applies its whole configuration the first time
+# each of its modules is imported, and that replaces the root logger's
+# handlers, pytest's capture handler among them. With the trader imported only
+# inside ``Wire`` / ``LinkWorld``, a test that built its world in its own body
+# and then read the log (``caplog``) heard nothing unless an EARLIER test had
+# imported the trader for it: it passed in its file and failed when selected
+# alone (tests/test_reconnect_harness_alone.py).
+#
+# The first six are the modules this file names; the rest are the ones those
+# import inside their own functions - while a trader is built, connects, sets
+# up, places an order (``trader.trading.order_lifecycle`` is one, and it has a
+# logger of its own).
+for _module in ('trader.data.server_order_journal', 'trader.listeners.ibreactive',
+                'trader.messaging.trader_service_api', 'trader.trading.executioner',
+                'trader.trading.order_acceptance', 'trader.trading.trading_runtime',
+                'trader.data.db_backup', 'trader.data.event_store', 'trader.data.position_groups',
+                'trader.data.proposal_expiry', 'trader.data.proposal_store',
+                'trader.trading.execution_replay', 'trader.trading.order_lifecycle',
+                'trader.trading.position_sizing', 'trader.trading.proposal',
+                'trader.trading.proposal_outcome', 'trader.trading.reconciliation',
+                'trader.trading.risk_gate', 'trader.trading.strategy', 'trader.trading.trading_filter'):
+    importlib.import_module(_module)
+
 ACCOUNT = 'DU_FAKE'
 CLIENT_ID = 7
 
