@@ -57,6 +57,25 @@ PRICES = {AAPL.conId: (150.10, 150.14, 150.12), BHP.conId: (45.10, 45.30, 45.20)
           NVDA.conId: (131.10, 131.14, 131.12), WDS.conId: (24.61, 24.63, 24.62),
           TOYOTA.conId: (2890.5, 2891.0, 2890.5)}
 
+# TWO LISTINGS OF ONE TICKER are two instruments, and what tells them apart is
+# the conId and nothing else. Woodside is WDS in Sydney (in AUD) and WDS in New
+# York (in USD). The second pair is made up to be the hard case: TWN twice,
+# both routed SMART, both in EUR - the same ticker, the same exchange field,
+# the same currency, as two listings look to a client that carries no primary
+# exchange. A trader that remembers, replays or re-requests "by ticker" (or by
+# ticker and currency, or ticker and exchange) asks IB for ONE of each pair
+# and leaves the other DARK, with every status flag green. The alphabet above
+# had no such pair, so none of the properties below was ever checked where a
+# ticker-level identity breaks it.
+WDS_NEW_YORK = stock(571234567, 'WDS', exchange='NYSE', currency='USD')
+TWIN_A = stock(12_442_771, 'TWN', exchange='SMART', currency='EUR')
+TWIN_B = stock(29_612_193, 'TWN', exchange='SMART', currency='EUR')
+OTHER_LISTING = {WDS.conId: WDS_NEW_YORK.conId, WDS_NEW_YORK.conId: WDS.conId,
+                 TWIN_A.conId: TWIN_B.conId, TWIN_B.conId: TWIN_A.conId}
+INSTRUMENTS.update({contract.conId: contract for contract in (WDS_NEW_YORK, TWIN_A, TWIN_B)})
+PRICES.update({WDS_NEW_YORK.conId: (16.42, 16.44, 16.43), TWIN_A.conId: (4.511, 4.513, 4.512),
+               TWIN_B.conId: (88.14, 88.18, 88.16)})
+
 
 def publications(session):
     """(conId, 'live' | 'delayed') for each ticker stream asked for on a
@@ -140,6 +159,24 @@ class TickerPublication(RuleBasedStateMachine):
         instrument with the other flag and then loses the connection.)"""
         con_id = data.draw(st.sampled_from(sorted(self.on_this_connection)))
         self.a_client_asks_for_an_instrument(con_id=con_id, delayed=not self.asked[con_id])
+
+    @precondition(lambda self: self.up)
+    @rule(con_id=st.sampled_from(sorted(OTHER_LISTING)), delayed=st.booleans(), other_delayed=st.booleans())
+    def clients_ask_for_both_listings_of_a_ticker(self, con_id, delayed, other_delayed) -> None:
+        """One listing and then the other instrument under the same ticker,
+        each with a flag of its own. Whichever of them was not streaming is a
+        line of its own, asked for now - not a repeat of its namesake - and
+        from here on both must be there after every reconnect. (Left to the
+        first rule, a sequence seldom asks for both listings of one ticker
+        and then loses the connection: measured on the unchanged trader, 14
+        runs of 20 never did. With this rule every run of 20 did, between 3
+        and 49 times.)"""
+        session = self.world.gateway.session
+        new = [each for each in (con_id, OTHER_LISTING[con_id]) if each not in self.on_this_connection]
+        lines = len(session.asked('mktData'))
+        self.a_client_asks_for_an_instrument(con_id=con_id, delayed=delayed)
+        self.a_client_asks_for_an_instrument(con_id=OTHER_LISTING[con_id], delayed=other_delayed)
+        assert len(session.asked('mktData')) == lines + len(new), 'a listing was taken for a repeat of its namesake'
 
     @precondition(lambda self: not self.up and self.streaming_before_the_drop)
     @rule(con_id=st.sampled_from(sorted(INSTRUMENTS)), delayed=st.booleans())
@@ -370,6 +407,81 @@ def test_pinned_chain_errors_minutes_apart_are_each_rebuilt_however_many_there_h
                 f'chain error {4 * minute + error + 1} of the session was not rebuilt')
         world.advance(61)
     assert len(session.asked('mktData')) == 2 and session.streams() == {NVDA.conId: 1, BHP.conId: 1}
+
+
+# ------------------------------------------------------------------ two listings of one ticker
+
+# In the order they are asked for: each ticker's second listing after an
+# unrelated instrument, one pair differing in exchange and currency, the other
+# in nothing but the conId; each pair asked for one way and the other.
+LISTINGS = [(WDS, 'delayed'), (TWIN_A, 'live'), (NVDA, 'live'), (WDS_NEW_YORK, 'live'), (TWIN_B, 'delayed')]
+
+
+def test_pinned_two_listings_of_one_ticker_are_two_instruments_now_and_after_every_reconnect(world):
+    """DARK and LEAKED LINE where a ticker-level identity breaks them, as one
+    sequence, so that it does not depend on a draw. Both listings of WDS and
+    both instruments called TWN are asked for. Each is a request of its own
+    when it is asked for, and after each of three reconnects each has exactly
+    one line again, requested once, the way it was asked for, in the order it
+    was asked for - and a tick of each reaches the publisher once, as that
+    instrument, at that instrument's price.
+
+    (Wrong implementations this fails for: what clients asked for remembered
+    by ticker; the replay after a reconnect made one request per ticker;
+    either of them with the currency or the exchange added to the ticker -
+    each of which passed every test here before - and a request for the
+    second listing taken for a repeat of the first.)"""
+    for contract, how in LISTINGS:
+        world.publish(contract, delayed=how == 'delayed')
+    asked = [(contract.conId, how) for contract, how in LISTINGS]
+    session = world.gateway.session
+    assert publications(session) == asked, 'the second listing of a ticker was taken for a repeat of the first'
+    assert session.streams() == {con_id: 1 for con_id, _how in asked}
+    for reconnect in (1, 2, 3):
+        _reconnect(world)
+        session = world.gateway.session
+        assert session.streams() == {con_id: 1 for con_id, _how in asked}, (
+            f'after reconnect {reconnect}: a listing has no line (or two); live lines {session.streams()}')
+        assert publications(session) == asked
+        assert [copies_of_one_tick(world, con_id) for con_id, _how in asked] == [1, 1, 1, 1, 1]
+
+
+def test_pinned_a_listing_asked_for_while_the_socket_was_down_is_added_to_the_one_that_was_streaming(world):
+    """The other door into the memory of what clients asked for: the request
+    is refused by the closed socket and remembered for the next connection.
+    Remembered BESIDE the listing of the same ticker that was streaming before
+    the drop - not in its place."""
+    world.publish(TWIN_A, delayed=True)
+    world.publish(WDS)
+    world.gateway.down = True
+    world.drop()
+    world.settle()
+    with pytest.raises(ConnectionError):
+        world.publish(TWIN_B)
+    with pytest.raises(ConnectionError):
+        world.publish(WDS_NEW_YORK, delayed=True)
+    world.gateway.down = False
+    world.reconnected()
+    session = world.gateway.session
+    assert publications(session) == [(TWIN_A.conId, 'delayed'), (WDS.conId, 'live'),
+                                     (TWIN_B.conId, 'live'), (WDS_NEW_YORK.conId, 'delayed')]
+    assert session.streams() == {TWIN_A.conId: 1, WDS.conId: 1, TWIN_B.conId: 1, WDS_NEW_YORK.conId: 1}
+    assert [copies_of_one_tick(world, contract.conId) for contract in (TWIN_A, TWIN_B, WDS, WDS_NEW_YORK)] == [
+        1, 1, 1, 1]
+
+
+def test_pinned_asking_again_for_one_listing_changes_nothing_about_the_other(world):
+    """Each listing is asked for again the way IT was last asked for. One TWN
+    is asked for delayed and then again live; the other TWN delayed, once.
+    After the reconnect the first is live and the second is still delayed."""
+    world.publish(TWIN_A, delayed=True)
+    world.publish(TWIN_B, delayed=True)
+    session = world.gateway.session
+    sent = len(session.requests)
+    world.publish(TWIN_A, delayed=False)                # a repeat: nothing is sent now
+    assert len(session.requests) == sent
+    _reconnect(world)
+    assert publications(world.gateway.session) == [(TWIN_A.conId, 'live'), (TWIN_B.conId, 'delayed')]
 
 
 # ------------------------------------------------------ BUG-103: the region the machine leaves out
