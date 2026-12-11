@@ -12,7 +12,8 @@ environment variable that the code under test reads (``MMR_NO_CONTAINER_PROXY``)
 On 2026-12-11 a wrong implementation of exactly that line - the plan's own canary
 - was applied to a scratch copy of the tree while the tests were run there, and
 220 of their commands were really executed in the container. No order resulted;
-a strategy was enabled, two configuration files were rewritten.
+a strategy was enabled, two configuration files were rewritten and maintenance
+commands were run on the databases.
 
 What is stated here does not mention that variable, except to take it away:
 
