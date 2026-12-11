@@ -1,0 +1,163 @@
+"""The order an agent names is the order that is sent - or nothing is.
+
+Invariant of record (G113, extends G28): for every order an agent asks an
+``MMRHelpers`` order helper for, what reaches trader_service's order entry is
+
+* exactly ONE order: that side, that instrument (symbol and the security-type /
+  exchange / currency hints), that size in the unit it was given in (shares, or an
+  amount of money), and the price type the caller named with its limit; or
+* nothing at all.
+
+It is never a different order. The harm is an agent that says "sell" and buys,
+says 300 shares and sends 300 units of currency, or states a limit price and gets
+a market order.
+
+The path is the real one end to end: the helper's own argv, the real CLI parser,
+``main()`` and dispatch, the real ``MMR.buy`` / ``MMR.sell``, down to the arguments
+of the ``place_order_simple`` RPC. The only fakes are the two ends - the process
+boundary between helper and CLI, and the RPC client (contract resolution answers
+with the instrument it was asked for).
+
+BUG-77: the contradictory request - ``market=True`` together with a limit price -
+is sent, with both flags, and the server builds a market order from it. That
+property is xfail(strict) until a layer refuses the pair (owner decision 22 is
+which one).
+"""
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from ib_async import Contract
+
+from agent_surface_harness import InProcessMmr, RecordingRpc, load_helpers, sdk_over
+from trader.common.reactivex import SuccessFail
+
+_SETTINGS = settings(max_examples=120, deadline=None)
+
+BUG_77 = pytest.mark.xfail(strict=True, reason=(
+    'BUG-77: buy / sell with market=True and a limit price sends both flags; nothing refuses the pair and '
+    'the order path builds a market order with no limit'))
+
+
+class _OrderEntry:
+    """One agent session: the helper module, and what it made trader_service see."""
+
+    def __init__(self, mode: str = 'host'):
+        self.module, self.fake = load_helpers(mode)
+
+    def ask(self, side: str, symbol: str, **request):
+        """Call the helper; return the orders that reached the order-entry RPC, each
+        as (the instrument the SDK was asked to resolve, the RPC's arguments)."""
+        resolved: list = []
+        rpc = RecordingRpc(place_order_simple=lambda **order: SuccessFail.success())
+        sdk = sdk_over(rpc)
+
+        def resolve(asked, sec_type='STK', exchange='', currency=''):
+            resolved.append((asked, sec_type, exchange, currency))
+            return Contract(conId=1000 + len(resolved), symbol=str(asked), secType=sec_type,
+                            exchange=exchange or 'SMART', currency=currency or 'USD')
+
+        sdk._resolve_contract = resolve
+        self.fake.respond = InProcessMmr(sdk)
+        try:
+            asyncio.run(getattr(self.module.MMRHelpers, side)(symbol, **request))
+        except (ValueError, TypeError):
+            pass                                         # a helper that refuses the request sends nothing
+        sent = rpc.made('place_order_simple')
+        assert len(resolved) >= len(sent)
+        return [(resolved[-1], call.kwargs) for call in sent]
+
+
+def _is_the_order_named(order, side, symbol, *, quantity=None, amount=None, limit_price=None, market=False,
+                        sectype='STK', exchange='', currency='') -> bool:
+    instrument, wire = order
+    return (instrument == (symbol, sectype, exchange, currency)
+            and (wire['contract'].symbol, wire['contract'].secType) == (symbol, sectype)
+            and wire['action'] == side.upper()
+            and wire['quantity'] == quantity and wire['equity_amount'] == amount
+            and wire['limit_price'] == limit_price and wire['market_order'] is market
+            and wire['stop_loss_percentage'] == 0.0 and wire['debug'] is False)
+
+
+_sides = st.sampled_from(['buy', 'sell'])
+_tickers = st.sampled_from(['BHP', 'GOOGL', 'BRK B', '0700', '4391', 'EUR', 'RDS.A', 'ES', 'wds'])
+_sizes = st.one_of(st.integers(min_value=1, max_value=2_000_000),
+                   st.floats(min_value=1e-4, max_value=5e6, allow_nan=False, allow_infinity=False))
+_prices = st.floats(min_value=1e-4, max_value=1e6, allow_nan=False, allow_infinity=False)
+_hints = st.fixed_dictionaries({
+    'sectype': st.sampled_from(['STK', 'CASH', 'FUT', 'OPT']),
+    'exchange': st.sampled_from(['', 'ASX', 'SEHK', 'IDEALPRO']),
+    'currency': st.sampled_from(['', 'AUD', 'HKD', 'USD']),
+})
+# One of the two units, never both: shares / contracts, or an amount of money.
+_size = st.one_of(st.fixed_dictionaries({'quantity': _sizes}), st.fixed_dictionaries({'amount': _sizes}))
+# One of the two price types, never both.
+_price = st.one_of(st.just({'market': True}), st.fixed_dictionaries({'limit_price': _prices}))
+
+
+class TestTheOrderNamedIsTheOrderSent:
+    @_SETTINGS
+    @given(side=_sides, symbol=_tickers, size=_size, price=_price, hints=_hints,
+           mode=st.sampled_from(['host', 'container']))
+    def test_a_complete_request_is_sent_once_and_exactly_as_named(self, side, symbol, size, price, hints, mode):
+        """Every side, both units, both price types, every instrument hint, from the
+        host and through the container: one order, and it is the one that was asked
+        for - the number that was typed arrives as that number, in that unit."""
+        request = {**size, **price, **hints}
+        orders = _OrderEntry(mode).ask(side, symbol, **request)
+        assert len(orders) == 1, f'{len(orders)} orders for one request'
+        assert _is_the_order_named(orders[0], side, symbol, **{k: float(v) if k in ('quantity', 'amount', 'limit_price')
+                                                              else v for k, v in request.items()})
+
+    @_SETTINGS
+    @given(side=_sides, size=_size, price=_price,
+           symbol=st.text(alphabet=st.characters(blacklist_characters='\x00', blacklist_categories=('Cs',)),
+                          max_size=24))
+    def test_whatever_the_symbol_text_the_named_order_or_nothing(self, side, symbol, size, price):
+        """A symbol is one argument, whatever it contains: blanks, quotes, dashes, a
+        flag's spelling. Text the CLI cannot take as a symbol sends nothing; it can
+        never turn the request into a different order."""
+        request = {**size, **price}
+        orders = _OrderEntry().ask(side, symbol, **request)
+        assert len(orders) <= 1
+        for order in orders:
+            assert _is_the_order_named(order, side, symbol, **{k: float(v) if k != 'market' else v
+                                                              for k, v in request.items()})
+
+    @_SETTINGS
+    @given(side=_sides, symbol=_tickers, hints=_hints, data=st.data())
+    def test_a_request_without_a_size_or_without_a_price_type_sends_nothing(self, side, symbol, hints, data):
+        """Half an order is no order: no unit given, or neither market nor limit."""
+        size = data.draw(st.one_of(st.just({}), _size))
+        price = data.draw(st.just({}) if size else st.one_of(st.just({}), _price))
+        assert _OrderEntry().ask(side, symbol, **size, **price, **hints) == []
+
+    @BUG_77
+    @_SETTINGS
+    @given(side=_sides, symbol=_tickers, size=_size, limit_price=_prices, hints=_hints)
+    def test_a_request_that_names_both_price_types_sends_nothing(self, side, symbol, size, limit_price, hints):
+        """market=True AND a limit price contradict each other. Whichever the caller
+        meant, sending either is a guess: the limit is the price the caller was
+        prepared to pay, and a market order does not honour it."""
+        assert _OrderEntry().ask(side, symbol, market=True, limit_price=limit_price, **size, **hints) == []
+
+
+class TestPinnedRegressions:
+    @BUG_77
+    @pytest.mark.parametrize('side', ['buy', 'sell'])
+    def test_market_true_with_a_limit_of_90_on_ten_shares(self, side):
+        """The reproduction of BUG-77: MMRHelpers.buy('AMD', market=True, limit_price=90,
+        quantity=10) reached the order entry as market_order=True beside limit_price=90."""
+        assert _OrderEntry().ask(side, 'AMD', market=True, limit_price=90, quantity=10) == []
+
+    @pytest.mark.parametrize('side', ['buy', 'sell'])
+    def test_the_two_requests_the_pair_is_made_of_are_each_sent_as_named(self, side):
+        """The control: alone, each half of that request is an order, and the right one."""
+        session = _OrderEntry()
+        (market,) = session.ask(side, 'AMD', market=True, quantity=10)
+        (limit,) = session.ask(side, 'AMD', limit_price=90, quantity=10)
+        assert _is_the_order_named(market, side, 'AMD', quantity=10.0, market=True)
+        assert _is_the_order_named(limit, side, 'AMD', quantity=10.0, limit_price=90.0)

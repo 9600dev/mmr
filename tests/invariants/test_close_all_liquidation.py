@@ -1,0 +1,209 @@
+"""Closing everything closes everything.
+
+Invariant of record (G79): ``close-all-positions`` is the liquidation command. For
+every book it can meet -
+
+1. *Consent first.* Without ``--yes`` (or a typed ``y`` on a terminal), and under
+   ``--dry-run``, nothing is cancelled and nothing is sent.
+2. *The right orders.* With consent, the working orders are cancelled ONCE, before
+   any close, and then exactly one market order goes out for every non-zero
+   position: on that position's own conId, on the side that reduces it (SELL a
+   long, BUY a short), for the size held. A flat row gets nothing. A sign error
+   here doubles the book instead of flattening it.
+3. *One failure never strands the rest.* Whatever happens to one close - refused,
+   or never answered - every other position is still closed, and the caller is
+   told (a non-zero exit status). The stops were cancelled in step 2: a position
+   that is skipped after that is open AND unprotected.
+
+Everything below the command line is real: the parser, ``main()``, the handler,
+``MMR.portfolio()``, ``MMR.cancel_all()`` and ``MMR.close_position()``. The fake is
+the RPC client, which reports the account and records the orders it is asked for.
+
+BUG-76: the loop over positions has no isolation, and ``MMR.close_position`` lets an
+RPC timeout out as an exception - the first close that does not answer ends the
+liquidation. Statement 3 is xfail(strict) for a close that raises.
+
+Found while writing this file, and xfail(strict) under its own marker: the
+cancel-all in step 2 has no isolation either. One that does not answer ends the
+command before any close is sent, although the handler carries on after a
+cancel-all that is REFUSED.
+"""
+from __future__ import annotations
+
+from collections import Counter
+
+import pytest
+from hypothesis import assume, given, settings
+from hypothesis import strategies as st
+
+from agent_surface_harness import AccountRpc, Holding, SentOrder, run_mmr, sdk_over
+from trader.common.reactivex import SuccessFail
+
+_SETTINGS = settings(max_examples=150, deadline=None)
+
+BUG_76 = pytest.mark.xfail(strict=True, reason=(
+    'BUG-76: close-all-positions cancels every order, then stops at the first close that raises - the '
+    'positions after it are never attempted and are left open with their stops cancelled'))
+
+CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
+    'WP-29 finding (the BUG-76 family, no BUG id): a cancel-all that does not answer ends close-all-positions '
+    'before any close is sent - the handler carries on after a REFUSED cancel but not after one that raises'))
+
+# Two listings of one ticker (BHP in Sydney and its ADR), a currency pair's base,
+# a ticker with a blank in it: a symbol does not name a position, a conId does.
+_listing = st.sampled_from([
+    ('BHP', 'AUD', 'ASX'), ('BHP', 'USD', 'NYSE'), ('GOOGL', 'USD', 'NASDAQ'), ('0700', 'HKD', 'SEHK'),
+    ('BRK B', 'USD', 'NYSE'), ('WDS', 'AUD', 'ASX'), ('F', 'USD', 'NYSE'),
+])
+_magnitude = st.one_of(st.integers(min_value=1, max_value=250_000).map(float),
+                       st.floats(min_value=1e-4, max_value=5e4, allow_nan=False, allow_infinity=False))
+_position = st.one_of(st.just(0.0), _magnitude, _magnitude.map(lambda size: -size))
+
+
+@st.composite
+def _books(draw, min_open: int = 0):
+    """A portfolio: up to seven rows, long, short, flat and fractional, in several
+    currencies, in whatever order the day's P&L puts them."""
+    con_ids = draw(st.lists(st.integers(min_value=1, max_value=900_000_000), max_size=7, unique=True))
+    book = []
+    for con_id in con_ids:
+        symbol, currency, exchange = draw(_listing)
+        book.append(Holding(symbol, con_id, draw(_position), currency=currency, exchange=exchange,
+                            primary=exchange, price=draw(st.floats(min_value=0.01, max_value=5000)),
+                            daily_pnl=draw(st.floats(min_value=-5000, max_value=5000))))
+    assume(sum(1 for holding in book if holding.position != 0) >= min_open)
+    return book
+
+
+def _closes(book) -> Counter:
+    """The orders that flatten ``book`` - written out here, not taken from the code."""
+    return Counter(SentOrder(h.con_id, h.symbol, 'SELL' if h.position > 0 else 'BUY', abs(h.position), True, None)
+                   for h in book if h.position != 0)
+
+
+def _liquidate(rpc, *argv, stdin: str = ''):
+    return run_mmr(['close-all-positions', *argv], sdk_over(rpc), stdin=stdin)
+
+
+def _cancelled_before_any_close(rpc) -> bool:
+    cancels = [index for index, name in enumerate(rpc.names) if name == 'cancel_all']
+    closes = [index for index, name in enumerate(rpc.names) if name == 'place_order_simple']
+    return len(cancels) == 1 and (not closes or cancels[0] < min(closes))
+
+
+class TestConsentFirst:
+    @_SETTINGS
+    @given(book=_books(), how=st.sampled_from([('--dry-run',), (), ('--dry-run', '--yes')]),
+           piped=st.sampled_from(['', 'y\n', 'yes\n']))
+    def test_without_consent_nothing_is_cancelled_and_nothing_is_sent(self, book, how, piped):
+        """No flag, a `y` on a pipe, or a dry run (which wins over --yes): the book and
+        its working orders are untouched."""
+        rpc = AccountRpc(book)
+        result = _liquidate(rpc, *how, stdin=piped)
+        assert rpc.made('cancel_all') == [] and rpc.orders == []
+        asked_and_refused = any(h.position != 0 for h in book) and '--dry-run' not in how
+        assert result.returncode == (1 if asked_and_refused else 0)
+
+
+class TestTheRightOrders:
+    @_SETTINGS
+    @given(book=_books())
+    def test_every_open_position_is_closed_on_its_own_conid_on_the_reducing_side_for_its_size(self, book):
+        rpc = AccountRpc(book)
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book)
+        if _closes(book):
+            assert _cancelled_before_any_close(rpc)
+        else:
+            assert rpc.made('cancel_all') == []          # nothing to close: the working orders are left alone
+        assert result.returncode == 0
+
+    def test_a_long_a_short_and_two_listings_of_one_ticker(self):
+        """The property above on a book a person can read."""
+        book = [Holding('F', 9599491, 100.0, daily_pnl=14.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', daily_pnl=-9.0),
+                Holding('BHP', 14094, 55.0, exchange='NYSE', primary='NYSE', daily_pnl=3.0),
+                Holding('GOOGL', 208813719, 0.0, primary='NASDAQ', daily_pnl=1.0)]
+        rpc = AccountRpc(book)
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None),
+                              SentOrder(14094, 'BHP', 'SELL', 55.0, True, None),
+                              SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
+        assert _cancelled_before_any_close(rpc) and result.returncode == 0
+
+
+class TestOneFailureNeverStrandsTheRest:
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), cancel_refused=st.booleans())
+    def test_a_refused_close_or_a_refused_cancel_stops_nothing_and_is_reported(self, book, data, cancel_refused):
+        """Any subset of the closes answered with a refusal, and the cancel-all itself
+        refused or not: every position is still attempted, each refusal is named and
+        the exit status says the liquidation is incomplete."""
+        open_rows = [h for h in book if h.position != 0]
+        refused = set(data.draw(st.lists(st.sampled_from([h.con_id for h in open_rows]), unique=True)))
+        answers = {'cancel_all': lambda: SuccessFail.fail(error='cancel failed: not connected')} if cancel_refused else {}
+        rpc = AccountRpc(book, refuses=refused, **answers)
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book)
+        assert _cancelled_before_any_close(rpc)
+        failures = Counter(h.symbol for h in open_rows if h.con_id in refused)
+        for symbol in {h.symbol for h in open_rows}:
+            assert result.flat.count(f'Close {symbol}: failed') == failures[symbol]
+            assert result.flat.count(f'Close {symbol}: submitted') == sum(
+                1 for h in open_rows if h.symbol == symbol and h.con_id not in refused)
+        assert result.returncode == (1 if refused else 0)
+
+    @BUG_76
+    @_SETTINGS
+    @given(book=_books(min_open=2), data=st.data())
+    def test_a_close_that_never_answers_stops_nothing_and_is_reported(self, book, data):
+        """Any non-empty subset of the closes times out at the RPC (the order lock is
+        held, the server is slow): every OTHER position is still attempted. Once the
+        stops are cancelled there is no acceptable reason to skip a position."""
+        open_rows = [h for h in book if h.position != 0]
+        silent = set(data.draw(st.lists(st.sampled_from([h.con_id for h in open_rows]), min_size=1, unique=True)))
+        rpc = AccountRpc(book, raises=silent)
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), (
+            f'attempted {[order.symbol for order in rpc.orders]} of {[h.symbol for h in open_rows]}')
+        assert result.returncode == 1
+
+
+    @CANCEL_UNANSWERED
+    @_SETTINGS
+    @given(book=_books(min_open=1))
+    def test_a_cancel_all_that_never_answers_does_not_end_the_liquidation(self, book):
+        """The first call of the liquidation times out at the RPC. Whether the working
+        orders were cancelled is then unknown - which is one more reason to send the
+        closes, not one to leave every position open. (A cancel that is REFUSED is
+        already handled that way: see above.)"""
+        def unanswered():
+            raise TimeoutError('RPC cancel_all timed out after 30s')
+
+        rpc = AccountRpc(book, cancel_all=unanswered)
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book)
+        assert result.returncode == 1
+
+
+class TestPinnedRegressions:
+    @BUG_76
+    def test_the_first_close_times_out_and_the_short_behind_it_is_never_attempted(self):
+        """The reproduction of BUG-76: F (long 100) and T (short 34); F's close raises
+        TimeoutError; cancel-all had already run; T was never attempted."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', daily_pnl=-5.0)]
+        rpc = AccountRpc(book, raises={9599491})
+        _liquidate(rpc, '--yes')
+        assert len(rpc.made('cancel_all')) == 1
+        assert Counter(rpc.orders) == _closes(book)
+
+    def test_the_same_book_is_flattened_when_the_first_close_is_merely_refused(self):
+        """The control: a refusal is an answer, and the loop goes on."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', daily_pnl=-5.0)]
+        rpc = AccountRpc(book, refuses={9599491})
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None),
+                              SentOrder(37018770, 'T', 'BUY', 34.0, True, None)]
+        assert 'Close F: failed' in result.flat and 'Close T: submitted' in result.flat and result.returncode == 1
