@@ -324,7 +324,8 @@ including one the port trigger makes with nobody present.
   and the watchdog at every check that would act all show it.
 - **The threshold** is trader_service's: `gateway_lost_after_s` in
   `trader.yaml` (env `GATEWAY_LOST_AFTER_S`), default 600. 0 switches the
-  trader's half off. Paper accepts 60..86400 (below 600 is a drill value); a
+  trader's half off (said at WARNING when the service starts, and by `mmr
+  verify`). Paper accepts 60..86400 (below 600 is a drill value); a
   live trader_service refuses to start below 600. The watchdog's own numbers -
   three checks, 300 s apart, 120 s of statement age, reachable twice, the 1800 s
   cooldown - are fixed in the script.
