@@ -34,17 +34,27 @@ WHAT IS STATED
     construction - is the owner's (wave-2 register, decision 15). This file only says what
     must be true afterwards.
 
+    IN EITHER MODE. Every statement - the ones that hold and the ones that fail - is made
+    for the paper account and for the live one, and for each way a service is told its
+    mode: the file alone, TRADING_MODE together with the file (what start_mmr.sh and compose
+    give a service), TRADING_MODE over a file that says the other mode. That is the last
+    section; the sections before it start the paper account from the file alone. Live is
+    the mode in which these settings guard real money.
+
 Nothing here connects to anything; the Trader is constructed and never started.
 """
 import asyncio
+import contextlib
 import dataclasses
 import datetime as dt
 import inspect
 from pathlib import Path
+from typing import NamedTuple, Optional
 
 import pytest
 import yaml
 from hypothesis import Phase, given, settings
+from hypothesis import example
 from hypothesis import strategies as st
 
 from trader.config import MMRConfig
@@ -378,3 +388,252 @@ class TestWrittenWronglyAndSilentlyNotInForce:
         holding one."""
         trader = start(site, {TIER: written})
         assert trader is REFUSED, f'started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# In either mode, however the service is told which
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# `site` writes `trading_mode: paper` and nothing above names another mode. So every statement
+# of this file - written correctly is in force, the variable of a policy key beats the file,
+# written wrongly is refused or stricter, and the ones that fail - was made for the PAPER
+# account alone. Live is the mode in which these settings guard real money, and two wrong
+# implementations passed this file and every other test that builds a Trader through the
+# Container:
+#
+#     a Container that does not hand the constructor the written approval gate or threshold
+#     when the mode is live;
+#     a Trader that keeps the default 24 hours in live mode, whatever the file says.
+#
+# Started for real, the shipped template in live mode with the gate on, a threshold of 5000 and
+# 1.5 hours written gave a Trader on the live account holding gate off, threshold 0 and one day.
+#
+# Each statement is made again here, for both modes and for each way a service is told its mode:
+#
+#     the file alone                          a service started by hand, nothing exported
+#     TRADING_MODE and the file               what start_mmr.sh and compose give a service: the
+#                                             variable is exported AND the file rewritten to it
+#     TRADING_MODE over a file that says      the variable wins
+#     the other mode                          (tests/invariants/test_service_identity.py)
+#
+# `start` is the one above, unchanged: the file's mode is one more thing changed in the
+# template, and the variable is in the environment while the service is started and its policy
+# is read. Every Trader is also held to the account and the belief of the mode it was told -
+# U999 and live, or DU111 and paper - so that no statement passes on the other account.
+
+class Told(NamedTuple):
+    in_the_file: str                    # the file's `trading_mode:`
+    variable: Optional[str]             # TRADING_MODE; None when it is not set
+    account: str                        # the account a service told this way trades ...
+    paper: bool                         # ... and what it believes about it
+
+
+WAYS = {
+    'paper, the file alone': Told('paper', None, 'DU111', True),            # every statement above
+    'live, the file alone': Told('live', None, 'U999', False),
+    'live, TRADING_MODE and the file': Told('live', 'live', 'U999', False),
+    'paper, TRADING_MODE and the file': Told('paper', 'paper', 'DU111', True),
+    'live, TRADING_MODE over a file that says paper': Told('paper', 'live', 'U999', False),
+    'paper, TRADING_MODE over a file that says live': Told('live', 'paper', 'DU111', True),
+}
+EVERY_WAY = pytest.mark.parametrize('how', list(WAYS))
+# Fewer examples each than above, six times over: 150 a statement.
+_EACH_WAY = settings(max_examples=25, deadline=None)
+
+
+@contextlib.contextmanager
+def told(how: str):
+    """The environment of a service told its mode ``how``, for the length of the block. Yields
+    the one change that makes the template say what that way's file says."""
+    way = WAYS[how]
+    with pytest.MonkeyPatch.context() as patch:
+        if way.variable is not None:
+            patch.setenv('TRADING_MODE', way.variable)
+        yield {'trading_mode': way.in_the_file}
+
+
+def on_the_account_it_was_told(trader, how: str) -> bool:
+    return (trader.ib_account, trader.paper_trading) == (WAYS[how].account, WAYS[how].paper)
+
+
+any_risk_limits = st.fixed_dictionaries({
+    'max_position_size_pct': st.floats(min_value=0.001, max_value=1.0),
+    'max_daily_loss': st.floats(min_value=1.0, max_value=1e6),
+    'max_open_orders': st.integers(min_value=1, max_value=500),
+    'max_signals_per_hour': st.integers(min_value=1, max_value=500),
+    'max_leverage': st.floats(min_value=0.1, max_value=4.0),
+    'min_margin_cushion': st.floats(min_value=0.0, max_value=1.0),
+    'max_daily_open_notional': st.floats(min_value=0.0, max_value=1e7),
+    'max_daily_open_notional_per_strategy': st.floats(min_value=0.0, max_value=1e7),
+})
+
+
+class TestWrittenCorrectlyIsInForceInEitherMode:
+    def test_the_ways_cover_both_modes_and_both_accounts_and_every_way_of_naming_one(self):
+        """So that this section cannot shrink back to one account unnoticed."""
+        assert {way.account for way in WAYS.values()} == {'DU111', 'U999'}
+        for mode, account, paper in (('paper', 'DU111', True), ('live', 'U999', False)):
+            ways = {(way.in_the_file, way.variable) for way in WAYS.values() if (way.account, way.paper) == (account, paper)}
+            other = 'live' if mode == 'paper' else 'paper'
+            assert ways == {(mode, None), (mode, mode), (other, mode)}
+
+    @EVERY_WAY
+    def test_the_shipped_template_starts_with_the_policy_it_states(self, site, how):
+        with told(how) as mode:
+            trader = start(site, mode)
+            assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
+            assert gate_is_on(trader) is False and tier_is_off(trader)
+            assert trader.proposal_ttl == dt.timedelta(hours=24)
+
+    @EVERY_WAY
+    @given(gate=st.booleans(), threshold=st.one_of(st.just(0), positive_money), hours=positive_hours)
+    @example(gate=True, threshold=5000, hours=1.5)      # what an operator going live writes: all three, strict
+    @example(gate=True, threshold=0, hours=24)          # each one alone beside the shipped values of the others
+    @example(gate=False, threshold=5000, hours=24)
+    @example(gate=False, threshold=0, hours=1.5)
+    @_EACH_WAY
+    def test_every_value_written_in_the_file_reaches_the_trader(self, site, how, gate, threshold, hours):
+        with told(how) as mode:
+            trader = start(site, {**mode, GATE: gate, TIER: threshold, TTL: hours})
+            assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
+            assert trader.require_proposal_approval is gate
+            assert in_force(trader, GATE, gate) and in_force(trader, TIER, threshold) and in_force(trader, TTL, hours)
+
+    @EVERY_WAY
+    @given(threshold=positive_money)
+    @example(threshold=5000)
+    @_EACH_WAY
+    def test_a_written_threshold_switches_the_tier_on(self, site, how, threshold):
+        with told(how) as mode:
+            trader = start(site, {**mode, TIER: threshold})
+            assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
+            assert not tier_is_off(trader)
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('variable, value, key, expected', [
+        ('REQUIRE_PROPOSAL_APPROVAL', 'true', GATE, True),
+        ('REQUIRE_PROPOSAL_APPROVAL', 'false', GATE, False),
+        ('APPROVER_REQUIRED_ABOVE_USD', '2500.5', TIER, 2500.5),
+        ('PROPOSAL_TTL_HOURS', '2', TTL, 2.0),
+    ])
+    def test_the_environment_variable_of_a_policy_key_beats_the_file(
+            self, site, monkeypatch, how, variable, value, key, expected):
+        opposite = {GATE: not expected, TIER: 9_999_999, TTL: 500}[key]
+        monkeypatch.setenv(variable, value)
+        with told(how) as mode:
+            trader = start(site, {**mode, key: opposite})
+            assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
+            assert in_force(trader, key, expected)
+
+    @EVERY_WAY
+    @given(limits=any_risk_limits)
+    @example(limits={'max_position_size_pct': 0.02, 'max_daily_loss': 250.0, 'max_open_orders': 3,
+                     'max_signals_per_hour': 4, 'max_leverage': 0.5, 'min_margin_cushion': 0.25,
+                     'max_daily_open_notional': 35000.0, 'max_daily_open_notional_per_strategy': 10000.0})
+    @_EACH_WAY
+    def test_every_risk_limit_written_under_its_section_is_the_limit_loaded(self, site, how, limits):
+        assert set(limits) == {field.name for field in dataclasses.fields(RiskLimits)}
+        with told(how) as mode:
+            trader = start(site, {**mode, SECTION: limits})
+            assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
+            assert dataclasses.asdict(RiskLimits.load(str(site[1]))) == limits
+
+
+class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
+    @EVERY_WAY
+    @given(hours=not_hours)
+    @example(hours='soon')
+    @example(hours=float('nan'))
+    @example(hours=True)
+    @_EACH_WAY
+    def test_a_time_to_live_that_is_not_a_number_of_hours_refuses_to_start(self, site, how, hours):
+        with told(how) as mode:
+            assert start(site, mode) is not REFUSED             # the way itself starts ...
+            assert start(site, {**mode, TTL: hours}) is REFUSED     # ... and this does not
+
+    @EVERY_WAY
+    @given(text=text_for_a_flag)
+    @example(text='false')
+    @example(text='off')
+    @example(text='0')
+    @_EACH_WAY
+    def test_text_where_the_approval_flag_should_be_never_switches_the_gate_off(self, site, how, text):
+        with told(how) as mode:
+            trader = start(site, {**mode, GATE: text})
+            assert trader is REFUSED or (gate_is_on(trader) and on_the_account_it_was_told(trader, how))
+
+    @EVERY_WAY
+    @given(text=st.one_of(st.sampled_from(['5,000', '5000', '$5000', '5k', '5e3', 'five thousand', '0']),
+                          st.text(min_size=1, max_size=8)))
+    @example(text='0')
+    @example(text='5,000')
+    @_EACH_WAY
+    def test_text_where_the_threshold_should_be_is_never_read_as_tier_off(self, site, how, text):
+        with told(how) as mode:
+            trader = start(site, {**mode, TIER: text})
+            assert trader is REFUSED or (not tier_is_off(trader) and on_the_account_it_was_told(trader, how))
+
+
+# The statements that fail today (BUG-90), for each mode. They are made per MODE and not once
+# for both, so that a fix which holds in one mode only turns that mode's markers XPASS and
+# leaves the other's standing; within a mode the way it is named is drawn.
+
+def _told_it_is(mode: str):
+    return st.sampled_from([how for how, way in WAYS.items() if way.paper is (mode == 'paper')])
+
+
+EITHER_MODE = pytest.mark.parametrize('mode', ['paper', 'live'])
+
+
+class TestWrittenWronglyAndSilentlyNotInForceInEitherMode:
+    @EITHER_MODE
+    @pytest.mark.xfail(strict=True, reason='BUG-90, in either mode and however the mode is named: a top-level '
+                                           'trader.yaml key that matches no constructor parameter is ignored without a '
+                                           'log record at any level')
+    @given(data=st.data())
+    @_UNSHRUNK
+    def test_a_misspelt_policy_key_refuses_to_start_or_is_in_force(self, site, mode, data):
+        template, _ = site
+        how = data.draw(_told_it_is(mode))
+        key, misspelt = data.draw(misspelt_policy_keys(frozenset(template)))
+        with told(how) as the_mode:
+            trader = start(site, {**the_mode, misspelt: STRICT[key]}, remove=(key,))
+            assert trader is REFUSED or in_force(trader, key, STRICT[key]), \
+                f'{how}: `{misspelt}: {STRICT[key]}` started with {key} not in force'
+
+    @EITHER_MODE
+    @pytest.mark.xfail(strict=True, reason='BUG-90, in either mode and however the mode is named: a misspelt '
+                                           'risk_limits SECTION name loads the code defaults with no log record at '
+                                           'any level - neither start-up nor the reader of the limits refuses it')
+    @given(data=st.data())
+    @_UNSHRUNK
+    def test_a_misspelt_risk_limits_section_is_refused_wherever_it_is_read_or_is_in_force(self, site, mode, data):
+        template, path = site
+        how = data.draw(_told_it_is(mode))
+        misspelt = data.draw(one_slip_of_the_hand(SECTION, frozenset(template) | {SECTION}))
+        written = {'max_open_orders': 1, 'max_daily_loss': 50.0}        # stricter than the defaults (15 / 1000.0)
+        with told(how) as the_mode:
+            trader = start(site, {**the_mode, misspelt: written})
+            try:
+                loaded = RiskLimits.load(str(path))
+            except Exception:       # noqa: BLE001 - refused where the limits are read
+                return
+        assert trader is REFUSED or (loaded.max_open_orders, loaded.max_daily_loss) == (1, 50.0), \
+            f'{how}: `{misspelt}:` started on max_open_orders={loaded.max_open_orders}, max_daily_loss={loaded.max_daily_loss}'
+
+    @EITHER_MODE
+    @pytest.mark.xfail(strict=True, reason='BUG-90, in either mode and however the mode is named: '
+                                           'approver_required_above_usd is stored with no validation - a negative '
+                                           'threshold switches the tier off, and a boolean or text that is not a number '
+                                           'is kept as written')
+    @given(data=st.data(), written=st.one_of(
+        st.integers(min_value=-10 ** 9, max_value=-1),
+        st.floats(max_value=-0.01, min_value=-1e9, allow_nan=False, allow_infinity=False),
+        st.sampled_from(['5,000', '$5000', '5k', '5 000', 'five thousand']),
+        st.just(True)))
+    @_UNSHRUNK
+    def test_a_threshold_that_no_reading_makes_an_amount_refuses_to_start(self, site, mode, data, written):
+        how = data.draw(_told_it_is(mode))
+        with told(how) as the_mode:
+            trader = start(site, {**the_mode, TIER: written})
+        assert trader is REFUSED, \
+            f'{how}: started holding approver_required_above_usd={trader.approver_required_above_usd!r}'
