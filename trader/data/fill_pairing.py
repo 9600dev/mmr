@@ -26,11 +26,12 @@ WHAT THE CONTRACTS SAY
     for any mark: no share and no dollar appears or disappears between the
     fills and the report. It is checked on every call (``_books_balance``),
     and each arithmetic step carries the piece of it that makes the whole hold
-    by induction: adding to a lot adds exactly the cost of what was bought
-    (``extended_lot``), closing against a lot realises exactly the proceeds
-    less the cost removed (``closed_against_lot``), and merging the partial
-    fills of one exit keeps its notional and its PnL (``merged_exit``,
-    ``summed_pnl``).
+    by induction: adding to a lot adds exactly the shares bought and their
+    cost (``extended_lot``); closing against a lot closes every share the
+    fill sold, up to the lot, leaves the lot exactly the rest, and realises
+    the proceeds less the cost removed (``closed_against_lot``); and merging
+    the partial fills of one exit keeps its shares, its notional and its PnL
+    (``merged_exit``, ``summed_pnl``).
 
     How the broker sliced a fill into partial fills changes nothing. The
     right-hand side of the identity is made of totals, so the left-hand side
@@ -58,6 +59,13 @@ WHAT THEY DO NOT SAY
     the SELL rows no longer say what the exits must add up to, so there the
     exits are held to the PnL and the cost only.
 
+    To the books, shares sold and not closed are always such shares. A sell
+    that closed fewer shares than it sold while the lot still held some
+    therefore balances: no share and no dollar is missing, the shares it did
+    not close look sold beyond the lot. That a fill closes every share it
+    can is the statement of the step (``closed_against_lot``), not of the
+    books.
+
     The books are drawn up with the same two row readers the pairing uses
     (``fill_quantity_or_none``, ``fill_price_or_none``). What a reader may
     answer is stated by the reader's own contract, not by the books.
@@ -75,19 +83,46 @@ WHAT THEY DO NOT SAY
 
       * which SELL rows are merged into one closed trade, and so the number
         of trades and each trade's ``fills`` (a BUY ends an exit's merge; rows
-        with no order key are never merged);
+        with no order key are never merged; the rest of an order that arrives
+        after the lot is flat closed no share and is no fill of the trade);
       * the entry price shown on a trade;
-      * the instant a trade is stamped with (``closed_at``, its last fill),
-        which decides the day its PnL is reported under.
+      * the instant a trade is stamped with (``closed_at``: the last fill
+        that closed a share of it), which decides the day its PnL is reported
+        under.
 
-    CrossHair explores the two row readers and the four steps in depth. It
-    barely enters the loop in ``_paired``, which runs over a symbolic list of
-    rows: of six defects seeded there it found one at the gate's budget
-    (unmatched sells counted twice) and reported the function clean for the
-    other five - among them a new lot holding twice the shares bought, which
-    a single BUY row turns into a contract error at runtime. For the loop the
-    evidence is the check that runs on every call and the Hypothesis
-    properties; a clean CrossHair run on ``_paired`` is not.
+    What a clean CrossHair run says differs from function to function. It
+    was measured by seeding one defect at a time and running the gate's
+    command at the gate's budget (20 s per condition): 37 defects in the two
+    row readers and the four steps, each of which makes the function's own
+    contract fail on an ordinary call. scripts/crosshair_check.py lists them.
+
+      * The row readers and ``summed_pnl``: all ten found.
+      * ``extended_lot``: seven of eight found - through the shares, through
+        the unknown price and through the cost, down to a basis one part in
+        a million too high. Not found: a basis that is the higher of the two
+        prices (found at 60 s).
+      * ``merged_exit``: six of seven found, in the same three ways. Not
+        found, at 60 s either: an exit priced at its larger partial fill.
+      * ``closed_against_lot``: every defect in the SHARES found (no cap,
+        half of a partial sell closed, the lot left as it was), a flipped
+        sign, and an unknown price given a PnL of zero. No defect in the
+        AMOUNT found, of five, at 20 s or at 60 s: one and a half times the
+        PnL, half of it, the PnL of the whole oversized fill, zero, one part
+        in a million too high. A cent a share skimmed off was found, but
+        through the sign of a sale at the basis, at prices of zero - not
+        through the statement that the PnL is the proceeds less the cost.
+
+    So a clean run on ``closed_against_lot`` holds the shares and the sign of
+    realized PnL and says nothing about how much is realised. The amount is
+    held by the contract when it runs, by the spec and by the mutation score.
+
+    CrossHair barely enters the loop in ``_paired``, which runs over a
+    symbolic list of rows: of six defects seeded there it found one at the
+    gate's budget (unmatched sells counted twice) and reported the function
+    clean for the other five - among them a new lot holding twice the shares
+    bought, which a single BUY row turns into a contract error at runtime.
+    For the loop the evidence is the check that runs on every call and the
+    Hypothesis properties; a clean CrossHair run on ``_paired`` is not.
 
 WHAT THEY COST
     The contracts run on every call: about 13 microseconds per fill row
@@ -95,6 +130,12 @@ WHAT THEY COST
     roughly 260 ms instead of 9 ms). That is nothing for a report a person
     reads and too much for anything computed per tick or per order: this
     module does not belong on a hot path.
+
+    Nor in a process that places orders. ``deal`` has one switch for the whole
+    process, and turns it off while any contract is being evaluated: for as
+    long as the books of a ledger are checked, the contracts of every other
+    function - in every thread - do not run. In the CLI, where this is
+    called, there is nothing else to switch off.
 
     The contract of ``fill_price_or_none`` reads the price a second time
     (``float(price)``). A value whose ``__float__`` answers differently on
