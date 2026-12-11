@@ -9,10 +9,22 @@ repeated id attributes one order's fills to another.
 ``Trader._floor_order_ids`` raises ib_async's id sequence above every id the
 durable journal has ever reserved for this client, once per connection, and
 ``reserve_broker_order`` allocates from it. Five examples pinned that; this
-file states it for ALL sequences of orders, reconnects and restarts in which
-the gateway's counter says anything at all, and then the one case the rule
-deliberately does not cover (the journal cannot be read when the connection's
-first order is placed: an exit does not wait for it).
+file states it three ways:
+
+  * for generated histories of sessions, orders, gateway restarts and trader
+    restarts in which the gateway's counter says anything at all. The
+    property counts the situations its histories went through and fails when
+    one was barely reached, so "passed" cannot mean "never needed the floor";
+  * by construction, not a sample: each number of ids used from 1 to 10
+    against EVERY counter the next gateway can announce at or below it, and
+    EVERY highest id from 1 to 59 in histories where it grows by one a
+    session. A new account's first ids are 1, 2 and 3, and the first cut of
+    the property never went there;
+  * by name, the cases behind both.
+
+Then the one case the rule deliberately does not cover (the journal cannot be
+read when the connection's first order is placed: an exit does not wait for
+it).
 
 The last section is about an id the durable journal never heard of: one the
 Trader could reserve only in memory, because the reservation write failed.
@@ -30,6 +42,7 @@ either: an id "reserved only in memory" is one the Trader's own fallback put
 there (``reserve_broker_order``), after the durable write was made to fail.
 """
 import asyncio
+import collections
 import os
 import shutil
 import tempfile
@@ -64,6 +77,7 @@ class _Desk:
         self.server = None
         self.journal = None
         self.intents = 0
+        self.intent_of = {}         # order id -> the intent it was reserved under
 
     def start_process(self):
         """A new trader_service on the same journal file. It knows nothing
@@ -122,12 +136,18 @@ class _Desk:
             await asyncio.wait_for(await self.adapter.subscribe_place_order(HELD, order), timeout=1.0)
             wire_ids = order_ids_sent(self.frames[-1])
             assert len(wire_ids) == before + 1 and wire_ids[-1] == order.orderId
+            self.intent_of[order.orderId] = intent
             return order.orderId
         finally:
             if storage_fails is not None:
                 del self.journal.reserve_order
             _CURRENT_JOURNAL.reset(journal_token)
             _CURRENT_INTENT.reset(intent_token)
+
+    def finish(self, order_id):
+        """The broker proved the order finished: its reservation is retired,
+        the way the Trader retires one (``settle_reservations``)."""
+        self.journal.settle_reservations([(self.intent_of[order_id], CLIENT_ID, order_id)])
 
     def wire_ids(self):
         return [order_id for frames in self.frames for order_id in order_ids_sent(frames)]
@@ -153,44 +173,148 @@ def desk(tmp_path):
 # ---------------------------------------------------------------------------
 # For all histories
 # ---------------------------------------------------------------------------
+#
+# A history is a list of sessions. A session begins with the gateway
+# announcing its counter and then places some orders, possibly none. Between
+# two sessions either the gateway restarted (the trader process lives on) or
+# the trader did (a new process: it knows what the journal file tells it).
+# An order is an exit or an open, and it stays working or finishes at once
+# (its reservation is retired): the floor is over the ids EVER used. Every
+# history has a restart and at least two orders: with fewer there is nothing
+# to repeat, and a history without a restart is the first session of one
+# that has.
+#
+# The announcement is the whole subject, so it is drawn on purpose, in two
+# kinds of history:
+#   recreated gateways  every session begins at 0 or 1 - what a gateway says
+#                       after it was recreated, zero being what ib_async reads
+#                       as "no id" - and places at most two orders, so the ids
+#                       stay at the bottom of the range;
+#   any gateway         ('exactly', n): the counter says n, whatever was used
+#                       before; ('beside', k): it says (the highest id used so
+#                       far) + k - the last id again, the one before it, the
+#                       one after.
+# The first cut of this property drew every counter from 0..45. In its 120
+# histories no restart needed the floor while the highest id used was below 10
+# and none placed a second order on a session that began at zero: a floor
+# skipped for a client's first six ids failed nothing, and neither did a zero
+# id turned into 1 by hand.
 
-# The gateway's announcement is drawn from a range that overlaps the ids
-# already used (a history here uses at most 40), including zero, which
-# ib_async reads as "no id".
-_GATEWAY_COUNTER = st.integers(min_value=0, max_value=45)
-_STEPS = st.lists(st.one_of(
-    st.tuples(st.just('orders'), st.lists(st.booleans(), min_size=1, max_size=4)),      # exits and opens
-    st.tuples(st.just('gateway restarts'), _GATEWAY_COUNTER),
-    st.tuples(st.just('trader restarts'), _GATEWAY_COUNTER),
-), min_size=1, max_size=10)
+# An order is a pair: (is it an exit, does it finish at once).
+AN_EXIT, AN_OPEN, AN_OPEN_THAT_FILLS = (True, False), (False, False), (False, True)
+_ORDER = st.tuples(st.booleans(), st.booleans())
 
 
-async def _history(directory, first_counter, steps):
+def _histories(announcement, most_orders, most_restarts):
+    orders = st.integers(0, most_orders).flatmap(lambda count: st.tuples(*[_ORDER] * count)).map(list)
+    later = st.tuples(st.sampled_from(['the gateway restarts', 'the trader restarts']), announcement, orders)
+    return st.tuples(announcement, orders, st.lists(later, min_size=1, max_size=most_restarts)).map(
+        lambda drawn: [('the trader starts', drawn[0], drawn[1]), *drawn[2]]).filter(
+        lambda sessions: sum(len(orders) for _, _, orders in sessions) >= 2)
+
+
+_SAYS_ZERO_OR_ONE = st.tuples(st.just('exactly'), st.sampled_from([0, 1]))
+_SAYS_ANYTHING = st.one_of(st.tuples(st.just('exactly'), st.integers(0, 9)),
+                           st.tuples(st.just('exactly'), st.integers(0, 45)),
+                           st.tuples(st.just('beside'), st.integers(-2, 1)))
+_RECREATED_GATEWAYS = _histories(_SAYS_ZERO_OR_ONE, most_orders=2, most_restarts=3)
+_ANY_GATEWAY = _histories(_SAYS_ANYTHING, most_orders=4, most_restarts=4)
+
+
+async def _history(directory, sessions):
+    """Run one history on its own journal file. Returns the ids on the wire,
+    the ids the journal holds for this client, the journal's own "highest id
+    ever used", and per session: the trader process it belonged to, what its
+    gateway announced, the ids of the orders placed on it, and which of those
+    finished."""
     desk = _Desk(directory)
+    record, process = [], 0
     try:
         desk.start_process()
-        desk.connect(first_counter)
-        for step, argument in steps:
-            if step == 'orders':
-                for is_exit in argument:
-                    await desk.place(is_exit)
-            elif step == 'gateway restarts':
-                desk.connect(argument)
-            else:
+        for how, (reference, number), orders in sessions:
+            if how == 'the trader restarts':
                 desk.start_process()
-                desk.connect(argument)
-        return desk.wire_ids(), desk.reserved_ids(), desk.journal.max_order_id(CLIENT_ID)
+                process += 1
+            announced = number if reference == 'exactly' else max(0, max(desk.wire_ids(), default=0) + number)
+            desk.connect(announced)
+            ids, finished = [], []
+            for is_exit, finishes in orders:
+                ids.append(await desk.place(is_exit))
+                if finishes:
+                    desk.finish(ids[-1])
+                    finished.append(ids[-1])
+            record.append((process, announced, ids, finished))
+        return desk.wire_ids(), desk.reserved_ids(), desk.journal.max_order_id(CLIENT_ID), record
     finally:
         desk.close()
 
 
-@settings(max_examples=120, deadline=None, derandomize=True, database=None,
-          suppress_health_check=list(HealthCheck))
-@given(first_counter=_GATEWAY_COUNTER, steps=_STEPS)
-def test_no_order_id_reaches_the_broker_twice_whatever_the_gateway_counter_says(first_counter, steps):
+_EVERY_SITUATION = (
+    # the gateway's own counter, left alone, would have repeated an id ...
+    'an id would have been repeated while the only id used was 1',
+    'an id would have been repeated while the highest id used was 2 or 3',
+    'an id would have been repeated while the highest id used was 4 to 9',
+    'an id would have been repeated while the highest id used was 10 or more',
+    # ... one sent by a process that is gone (only the journal file knows it), or by this one
+    'the id that would have been repeated was sent by an earlier trader process',
+    'the id that would have been repeated was sent by this trader process',
+    # ... the id of an order that had finished, or of one still working
+    'the id that would have been repeated was that of an order that had finished',
+    'the id that would have been repeated was that of an order still working',
+    # ... the last one, when the gateway says again what it said last
+    'the gateway announced exactly the highest id used',
+    # nothing to repeat
+    'the gateway announced a counter above every id used',
+    'a session began at zero with nothing used and placed two or more orders',
+    'a session placed no order',
+)
+_SEEN: collections.Counter = collections.Counter()          # situation -> distinct histories that went through it
+_RUN: set = set()                                           # the distinct histories generated
+
+
+def _met(record):
+    """The situations one history went through, read from what each gateway
+    announced and what went to the wire. "Would have repeated" is arithmetic
+    on those two and nothing of the Trader's: left alone, a gateway's counter
+    gives a session's orders the next integers from its announcement (from 1
+    when it announced 0), and some of those had been used."""
+    met, used, over = set(), {}, set()      # used: order id -> the trader process that sent it; over: finished ids
+    for process, announced, ids, finished in record:
+        highest = max(used, default=0)
+        if not ids:
+            met.add('a session placed no order')
+            continue
+        first = max(announced, 1)
+        repeated = [order_id for order_id in range(first, first + len(ids)) if order_id in used]
+        if repeated:
+            met.add('an id would have been repeated while ' + (
+                'the only id used was 1' if highest == 1 else
+                'the highest id used was 2 or 3' if highest <= 3 else
+                'the highest id used was 4 to 9' if highest <= 9 else
+                'the highest id used was 10 or more'))
+            if any(used[order_id] != process for order_id in repeated):
+                met.add('the id that would have been repeated was sent by an earlier trader process')
+            if any(used[order_id] == process for order_id in repeated):
+                met.add('the id that would have been repeated was sent by this trader process')
+            if any(order_id in over for order_id in repeated):
+                met.add('the id that would have been repeated was that of an order that had finished')
+            if any(order_id not in over for order_id in repeated):
+                met.add('the id that would have been repeated was that of an order still working')
+        if used and announced == highest:
+            met.add('the gateway announced exactly the highest id used')
+        if used and announced > highest:
+            met.add('the gateway announced a counter above every id used')
+        if not used and announced == 0 and len(ids) >= 2:
+            met.add('a session began at zero with nothing used and placed two or more orders')
+        used.update((order_id, process) for order_id in ids)
+        over.update(finished)
+    return met
+
+
+def _no_order_id_reaches_the_broker_twice(sessions):
     directory = tempfile.mkdtemp(prefix='mmr_order_ids_')
     try:
-        wire_ids, reserved_ids, highest = asyncio.run(_history(directory, first_counter, steps))
+        wire_ids, reserved_ids, highest, record = asyncio.run(_history(directory, sessions))
     finally:
         shutil.rmtree(directory, ignore_errors=True)
 
@@ -200,6 +324,104 @@ def test_no_order_id_reaches_the_broker_twice_whatever_the_gateway_counter_says(
     # the journal's own answer to "highest id ever used" covers them all.
     assert reserved_ids == sorted(wire_ids)
     assert highest == max(wire_ids, default=0)
+    if repr(sessions) not in _RUN:
+        _RUN.add(repr(sessions))
+        _SEEN.update(_met(record))
+
+
+_GENERATED = dict(deadline=None, derandomize=True, database=None, suppress_health_check=list(HealthCheck))
+
+
+@settings(max_examples=80, **_GENERATED)
+@given(sessions=_RECREATED_GATEWAYS)
+def _histories_of_recreated_gateways(sessions):
+    _no_order_id_reaches_the_broker_twice(sessions)
+
+
+@settings(max_examples=100, **_GENERATED)
+@given(sessions=_ANY_GATEWAY)
+def _histories_of_any_gateway(sessions):
+    _no_order_id_reaches_the_broker_twice(sessions)
+
+
+def test_no_order_id_reaches_the_broker_twice_whatever_the_gateway_counter_says():
+    _SEEN.clear()
+    _RUN.clear()
+    _histories_of_recreated_gateways()
+    _histories_of_any_gateway()
+    # The histories come from a fixed seed, so this is a fact about the test,
+    # not a hope. Each count is of DISTINCT histories that went through the
+    # situation.
+    thin = {situation: _SEEN[situation] for situation in _EVERY_SITUATION if _SEEN[situation] < 5}
+    assert not thin, f'situations the {len(_RUN)} generated histories barely reached: {thin}'
+
+
+# ---------------------------------------------------------------------------
+# Every value, by construction
+# ---------------------------------------------------------------------------
+#
+# The generated histories reach what their seed reaches: every band of the
+# range above, not every id in it. These two do not depend on a seed. They are
+# every case of their kind, and each checks that it was the case it says.
+
+_RESTARTS = pytest.mark.parametrize('restart', ['the gateway restarts', 'the trader restarts'],
+                                    ids=['gateway-restarts', 'trader-restarts'])
+_LOW_END = 10
+_FURTHEST = 60
+
+
+@pytest.mark.asyncio
+@_RESTARTS
+async def test_at_the_low_end_no_id_is_handed_out_again_whatever_the_next_gateway_announces(restart):
+    """A client's first ids are 1, 2, 3, ... For EVERY number of ids used from
+    1 to 10, and EVERY counter from 0 up to that number that the next
+    session's gateway can announce - each is at or below an id in use, so each
+    would repeat one with the very next order - the order that follows gets
+    an id no order has had. 65 histories for each kind of restart."""
+    histories = 0
+    for used in range(1, _LOW_END + 1):
+        for announced in range(used + 1):
+            directory = tempfile.mkdtemp(prefix='mmr_order_ids_')
+            try:
+                wire_ids, reserved_ids, highest, record = await _history(directory, [
+                    ('the trader starts', ('exactly', 1), [AN_EXIT] * used),
+                    (restart, ('exactly', announced), [AN_OPEN])])
+            finally:
+                shutil.rmtree(directory, ignore_errors=True)
+            where = f'{used} id(s) used, then {restart} and the gateway announces {announced}'
+            assert record[0][2] == list(range(1, used + 1)), f'{where}: not the history described: {wire_ids}'
+            assert len(wire_ids) == used + 1 and len(set(wire_ids)) == len(wire_ids), (
+                f'{where}: an order id went to the broker twice: {wire_ids}')
+            assert all(type(order_id) is int and order_id > 0 for order_id in wire_ids), f'{where}: {wire_ids}'
+            assert reserved_ids == sorted(wire_ids) and highest == max(wire_ids), where
+            histories += 1
+    assert histories == sum(used + 1 for used in range(1, _LOW_END + 1)) == 65
+
+
+@pytest.mark.asyncio
+@_RESTARTS
+@pytest.mark.parametrize('announcement', [('exactly', 1), ('beside', 0)], ids=['says-1', 'says-the-last-id-again'])
+async def test_at_every_highest_id_from_1_to_59_the_next_session_gets_an_id_of_its_own(
+        restart, announcement, tmp_path):
+    """Further up than the first ten ids, where the generated histories are a
+    sample. One order to a session for sixty sessions: when a session begins
+    the highest id used is 1, then 2, ... then 59, and its gateway announces
+    an id in use (the same thing every time: 1, as a recreated gateway does,
+    or the last id again). So every session needs the floor, each at a
+    highest id no other session of the history had, and half of the ids
+    passed over belong to orders that have finished."""
+    wire_ids, reserved_ids, highest, record = await _history(str(tmp_path), [
+        ('the trader starts', ('exactly', 1), [AN_EXIT]),
+        *[(restart, announcement, [AN_OPEN_THAT_FILLS if session % 2 else AN_EXIT])
+          for session in range(1, _FURTHEST)]])
+
+    assert len(set(wire_ids)) == len(wire_ids) == _FURTHEST, f'an order id went to the broker twice: {wire_ids}'
+    assert all(type(order_id) is int and order_id > 0 for order_id in wire_ids), wire_ids
+    assert reserved_ids == sorted(wire_ids) and highest == max(wire_ids)
+    assert [max(wire_ids[:session]) for session in range(1, _FURTHEST)] == list(range(1, _FURTHEST)), (
+        f'not the history described: {wire_ids}')
+    assert all(1 <= announced <= session for session, (_, announced, _, _) in enumerate(record) if session), (
+        'a gateway announced an id that was not in use')
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +484,53 @@ async def test_zero_is_never_used_as_an_order_id(desk):
 
     assert await desk.place() == 1
     assert desk.reserved_ids() == [1]
+
+
+# The same at the bottom of the range, where a new account is. Until these
+# were written, 7 was the lowest "highest id reserved" at which any test in
+# the suite needed the floor, and a floor that was skipped while it was 6 or
+# less passed all of them: ids 1, 2, 3, a recreated gateway, and 1 and 2 on
+# the wire again.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('announced', [0, 1], ids=['announces-0', 'announces-1'])
+async def test_a_recreated_gateway_does_not_hand_out_a_new_accounts_first_three_ids_again(desk, announced):
+    desk.start_process()
+    desk.connect(1)
+    assert [await desk.place() for _ in range(3)] == [1, 2, 3]
+
+    desk.connect(announced)                                 # the gateway was recreated
+
+    assert [await desk.place(), await desk.place(is_exit=False)] == [4, 5]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('announced', [0, 1], ids=['announces-0', 'announces-1'])
+@pytest.mark.parametrize('trader_restarts', [False, True], ids=['gateway-restarts', 'trader-restarts'])
+async def test_the_only_id_a_client_has_ever_used_is_not_handed_out_again(desk, announced, trader_restarts):
+    """The smallest history that needs the floor: one order, id 1."""
+    desk.start_process()
+    desk.connect(1)
+    assert await desk.place() == 1
+
+    if trader_restarts:
+        desk.start_process()
+    desk.connect(announced)
+
+    assert await desk.place() == 2
+    assert desk.wire_ids() == [1, 2]
+
+
+@pytest.mark.asyncio
+async def test_every_order_after_a_gateway_that_announces_zero_gets_an_id_of_its_own(desk):
+    """Zero is passed over by asking the allocator again, so the allocator
+    still knows what it has given out. Turning the zero into 1 by hand gives
+    the second order the first one's id: 1, 1, 2 on the wire."""
+    desk.start_process()
+    desk.connect(0)
+
+    assert [await desk.place(), await desk.place(), await desk.place(is_exit=False)] == [1, 2, 3]
+    assert desk.reserved_ids() == [1, 2, 3]
 
 
 # ---------------------------------------------------------------------------
