@@ -1,0 +1,466 @@
+"""The contract between a helper and the CLI it drives (G79, G113; BUG-65, BUG-77).
+
+An ``MMRHelpers`` method is a command line: it builds an argv (sometimes a stdin),
+starts ``python -m trader.mmr_cli`` and hands the output back as text. Until this
+file the two halves had never met in a test - the only test that loaded the helper
+module called ``_exec_mode`` and nothing else - so a helper could send the wrong
+side, the wrong command or a command the CLI refuses, and nothing failed.
+
+Here each helper is called for real. Its subprocess layer is replaced by the real
+CLI run in this process (the real parser, ``main()``, dispatch and handlers) with
+the argv and stdin the helper built, and what the CLI then asks of the SDK is
+recorded. For the liquidation helper the SDK is real as well, down to the order
+entry RPC.
+
+Two defects are pinned:
+
+* BUG-65 - the helper documented as the emergency exit, ``close_all_positions()``,
+  and ``resize_positions()`` place nothing: they omit ``--yes`` and the CLI refuses
+  to ask a pipe for confirmation;
+* BUG-77 - ``buy`` / ``sell`` with ``market=True`` AND a limit price sends both
+  flags and a market order is built. What each layer does with that pair today is
+  pinned by name (owner decision 22 is which layer refuses it); the statement that
+  nothing may be sent is tests/invariants/test_helper_order_argv.py.
+"""
+from __future__ import annotations
+
+import ast
+import asyncio
+import contextlib
+import functools
+import inspect
+import io
+import json
+from types import SimpleNamespace
+
+import pytest
+
+import trader.mmr_cli as cli
+from agent_surface_harness import (PARSER, AccountRpc, Holding, InProcessMmr, RecordingRpc, RecordingSdk, SentOrder,
+                                   load_helpers, run_mmr, sdk_over)
+from trader.common.reactivex import SuccessFail
+
+BUG_65 = pytest.mark.xfail(strict=True, reason=(
+    'BUG-65: MMRHelpers.close_all_positions() and resize_positions() omit --yes; the CLI refuses to ask a '
+    'pipe for confirmation, so nothing is cancelled, closed or resized and the refusal comes back as prose'))
+
+# The SDK methods that change something at the broker, in the proposal store or
+# in the strategy roster. A helper must reach the ONE it is named after.
+CAPABILITIES = frozenset({
+    'buy', 'sell', 'buy_option', 'sell_option', 'cancel', 'cancel_all', 'to_market', 'close_position',
+    'place_protective_order', 'execute_resize_plan', 'propose', 'approve', 'reject',
+    'enable_strategy', 'disable_strategy', 'reload_strategies', 'adopt_legacy_holding', 'set_risk_limits',
+})
+
+
+def _helpers(sdk, mode: str = 'host'):
+    module, fake = load_helpers(mode, respond=InProcessMmr(sdk))
+    return module.MMRHelpers, fake
+
+
+def _recording_sdk(**answers) -> RecordingSdk:
+    proposals = SimpleNamespace(get=lambda proposal_id: None, query=lambda status=None: [])
+    return RecordingSdk(_proposal_store=lambda: proposals, **answers)
+
+
+# --------------------------------------------------------------------------- a helper reaches the call it names
+
+ORDER_HELPERS = {
+    'buy: market, shares, an ASX listing': (
+        lambda h: h.buy('BHP', market=True, quantity=300, exchange='ASX', currency='AUD'),
+        'buy', ('BHP',), dict(amount=None, quantity=300.0, limit_price=None, market=True, sec_type='STK',
+                              exchange='ASX', currency='AUD', allow_overnight=False)),
+    'buy: limit, an amount in the account currency': (
+        lambda h: h.buy('GOOGL', limit_price=171.25, amount=5000.0),
+        'buy', ('GOOGL',), dict(amount=5000.0, quantity=None, limit_price=171.25, market=False, sec_type='STK',
+                                exchange='', currency='', allow_overnight=False)),
+    'sell: market, shares': (
+        lambda h: h.sell('PLTR', market=True, quantity=40),
+        'sell', ('PLTR',), dict(amount=None, quantity=40.0, limit_price=None, market=True, sec_type='STK',
+                                exchange='', currency='', allow_overnight=False)),
+    'sell: limit, a currency pair': (
+        lambda h: h.sell('EUR', limit_price=1.0875, quantity=20000, sectype='CASH', currency='USD'),
+        'sell', ('EUR',), dict(amount=None, quantity=20000.0, limit_price=1.0875, market=False, sec_type='CASH',
+                               exchange='', currency='USD', allow_overnight=False)),
+    'cancel': (lambda h: h.cancel(12345), 'cancel', (12345,), {}),
+    'cancel_all': (lambda h: h.cancel_all(), 'cancel_all', (), {}),
+    'buy_option: limit': (
+        lambda h: h.buy_option('aapl', '2027-01-15', 250.0, 'C', 5, limit_price=3.5),
+        'buy_option', ('AAPL', '2027-01-15', 250.0, 'C', 5.0), dict(limit_price=3.5, market=False)),
+    'sell_option: market, a put': (
+        lambda h: h.sell_option('AAPL', '2027-01-15', 245.0, 'P', 3, market=True),
+        'sell_option', ('AAPL', '2027-01-15', 245.0, 'P', 3.0), dict(limit_price=None, market=True)),
+    'enable_strategy': (lambda h: h.enable_strategy('orb_googl'), 'enable_strategy', ('orb_googl',), {}),
+    'disable_strategy': (lambda h: h.disable_strategy('orb_googl'), 'disable_strategy', ('orb_googl',), {}),
+    'reload_strategies': (lambda h: h.reload_strategies(), 'reload_strategies', (), {}),
+    'approve': (lambda h: h.approve(42), 'approve', (42,), dict(approver_key=None)),
+    'reject': (lambda h: h.reject(42, reason='Changed thesis'), 'reject', (42,), dict(reason='Changed thesis')),
+}
+
+
+@pytest.mark.parametrize('mode', ['host', 'container'])
+@pytest.mark.parametrize('case', ORDER_HELPERS)
+def test_a_state_changing_helper_reaches_exactly_the_sdk_call_it_names(case, mode, monkeypatch):
+    """Side, size and unit, price type, instrument hints and identifiers arrive as
+    the caller gave them, and no OTHER state-changing call is made on the way."""
+    invoke, name, args, kwargs = ORDER_HELPERS[case]
+    # `strategies enable` asks the gauntlet store first; that gate is not this file's subject.
+    monkeypatch.setattr(cli, '_gauntlet_enable_refusal', lambda strategy: None)
+    monkeypatch.setattr(cli, '_gauntlet_edge_for_name', lambda strategy: None)
+    sdk = _recording_sdk()
+    helpers, fake = _helpers(sdk, mode)
+    asyncio.run(invoke(helpers))
+    changed = [call for call in sdk.calls if call.name in CAPABILITIES]
+    assert [(call.name, call.args, call.kwargs) for call in changed] == [(name, args, kwargs)]
+    assert len(fake.runs) == 1                          # one command per helper call
+
+
+def test_propose_reaches_the_store_with_what_the_caller_named():
+    """`propose` adds --market by default even beside a limit price; the CLI reads
+    that pair as a LIMIT proposal (the opposite of what `buy` / `sell` make of it)."""
+    sdk = _recording_sdk(propose=lambda **kw: (7, None, None), proposal_detail=lambda proposal_id: {})
+    helpers, fake = _helpers(sdk)
+    answer = asyncio.run(helpers.propose('BHP', 'BUY', limit_price=41.5, quantity=300, confidence=0.7,
+                                         reasoning='breakout above the range', group='mining',
+                                         exchange='ASX', currency='AUD'))
+    (call,) = sdk.made('propose')
+    sent = dict(call.kwargs)
+    execution = sent.pop('execution')
+    assert sent == dict(symbol='BHP', action='BUY', quantity=300.0, amount=None,
+                        reasoning='breakout above the range', confidence=0.7, thesis='', source='manual',
+                        sec_type='STK', exchange='ASX', currency='AUD', group='mining')
+    assert (execution.order_type, execution.limit_price, execution.exit_type) == ('LIMIT', 41.5, 'NONE')
+    assert answer['data']['proposal_id'] == 7 and answer['data']['order_type'] == 'LIMIT'
+    assert [call.name for call in sdk.calls if call.name in CAPABILITIES] == ['propose']
+
+
+def _plausible_arguments():
+    return {
+        'symbol': 'BHP', 'symbols': ['BHP', 'RIO'], 'ticker': 'BHP', 'name': 'mining', 'order_id': 12,
+        'proposal_id': 42, 'run_id': 7, 'run_ids': [7, 8], 'sweep_id': 3, 'expiration': '2027-01-15',
+        'strike': 250.0, 'right': 'C', 'quantity': 5, 'action': 'BUY', 'option_ticker': 'O:AAPL270115C00250000',
+        'url': 'https://example.com/a', 'query': 'bhp earnings', 'universe': 'portfolio',
+        'csv_file': '/tmp/symbols.csv', 'pair': 'EURUSD', 'from_currency': 'EUR', 'to_currency': 'USD',
+        'amount': 1000.0, 'command': 'universe list', 'strategy_path': 'strategies/orb.py',
+        'class_name': 'OpeningRangeBreakout', 'conids': [265598], 'manifest_path': '/tmp/nightly.yaml',
+        'param_grid': {'RANGE_MINUTES': [15, 30]},
+        'jobs': [{'strategy_path': 'strategies/orb.py', 'class_name': 'OpeningRangeBreakout', 'conids': [265598],
+                  'params': {'RANGE_MINUTES': 30}}],
+    }
+
+
+@functools.lru_cache(maxsize=None)
+def _every_helper_called() -> dict:
+    """helper name -> the commands it started (as harness Runs), each helper called
+    once with its required arguments and its defaults."""
+    module, fake = load_helpers()
+    names = sorted(name for name, member in vars(module.MMRHelpers).items()
+                   if isinstance(member, staticmethod) and not name.startswith('_'))
+    started = {}
+    for name in names:
+        function = getattr(module.MMRHelpers, name)
+        supplied = _plausible_arguments()
+        required = [parameter for parameter, spec in inspect.signature(function).parameters.items()
+                    if spec.default is inspect.Parameter.empty]
+        unknown = [parameter for parameter in required if parameter not in supplied]
+        assert not unknown, f'MMRHelpers.{name} needs {unknown}: add a plausible value to _plausible_arguments()'
+        already = len(fake.runs)
+        asyncio.run(function(**{parameter: supplied[parameter] for parameter in required}))
+        started[name] = fake.runs[already:]
+    return started
+
+
+def _parsed(run):
+    """The Namespace the real parser makes of a helper's command, or the usage error."""
+    problem = io.StringIO()
+    try:
+        with contextlib.redirect_stderr(problem):
+            return PARSER.parse_args(run.cli_argv)
+    except SystemExit:
+        pytest.fail(f'`mmr {" ".join(run.cli_argv)}` is refused by the parser: {problem.getvalue().strip()}')
+
+
+@pytest.mark.parametrize('name', sorted(_every_helper_called()))
+def test_every_helper_speaks_the_clis_language(name):
+    """Every public helper, each called with its required arguments: every `mmr` command
+    it starts is one the real parser accepts. A helper that sends a flag or a
+    sub-command the CLI does not know hands the agent a usage error as its answer."""
+    runs = _every_helper_called()[name]
+    assert runs, 'the helper started nothing'
+    for run in runs:
+        if 'trader.mmr_cli' in run.argv:
+            _parsed(run)
+        else:
+            assert name in ('exec_mode', 'ib_data_farms', 'strategy_provenance')      # the three that are not the CLI
+
+
+def test_the_sweep_covers_the_whole_helper_class():
+    """99 public helpers at the time of writing; the sweep walks the class, so a new
+    one joins it by existing."""
+    assert len(_every_helper_called()) >= 99
+    assert {'buy', 'sell', 'approve', 'close_all_positions', 'resize_positions', 'cli'} <= set(_every_helper_called())
+
+
+def test_the_helper_never_deploys_an_auto_executing_strategy():
+    """A deployment made through the helper is signal-only: `--auto-execute` is the
+    operator's flag (and the gauntlet's), not the agent's."""
+    module, fake = load_helpers()
+    asyncio.run(module.MMRHelpers.strategy_deploy('orb_gld', conids=[51529211], paper_only=True,
+                                                  module='strategies/opening_range_breakout.py',
+                                                  class_name='OpeningRangeBreakout', params={'RANGE_MINUTES': 45}))
+    argv = fake.last.cli_argv
+    assert argv[:4] == ['--json', 'strategies', 'deploy', 'orb_gld']
+    assert '--auto-execute' not in argv and '--paper-only' in argv
+    assert PARSER.parse_args(argv).auto_execute is False
+
+
+def test_the_escape_hatch_splits_like_a_shell_and_keeps_a_quoted_argument_whole():
+    module, fake = load_helpers()
+    asyncio.run(module.MMRHelpers.cli('propose AMD BUY --limit 165 --reasoning "a b c"'))
+    assert fake.last.cli_argv == ['propose', 'AMD', 'BUY', '--limit', '165', '--reasoning', 'a b c']
+
+
+# --------------------------------------------------------------------------- liquidation (BUG-65)
+
+BOOK = [
+    Holding('F', 9599491, 100.0, price=11.2, daily_pnl=14.0),
+    Holding('BHP', 4036812, -34.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6, daily_pnl=-3.0),
+    Holding('WDS', 122614856, 0.0, currency='AUD', exchange='ASX', primary='ASX', price=24.1),   # flat: nothing to close
+    Holding('GOOGL', 208813719, 7.5, price=171.3, daily_pnl=2.0),                               # a fractional holding
+]
+CLOSES = {SentOrder(9599491, 'F', 'SELL', 100.0, True, None),
+          SentOrder(4036812, 'BHP', 'BUY', 34.0, True, None),
+          SentOrder(208813719, 'GOOGL', 'SELL', 7.5, True, None)}
+
+
+def _typed_failure(result) -> bool:
+    """A failure the caller can branch on without reading prose: something that is
+    not text and says, in a field, that it did not succeed."""
+    if isinstance(result, str):
+        return False
+    flag = (result.get('success', result.get('ok')) if isinstance(result, dict)
+            else getattr(result, 'success', getattr(result, 'ok', None)))
+    return flag is False
+
+
+@BUG_65
+@pytest.mark.parametrize('mode', ['host', 'container'])
+def test_the_liquidation_helper_flattens_the_book_or_fails_in_a_way_code_can_test(mode):
+    """`await MMRHelpers.close_all_positions()` with a long, a short on another
+    exchange in another currency, a fractional holding and a flat row: afterwards a
+    close was requested for every non-zero position - its own conId, the reducing
+    side, the size held - after the working orders were cancelled; or the caller
+    holds a failure it can test without parsing text."""
+    rpc = AccountRpc(BOOK)
+    helpers, _ = _helpers(sdk_over(rpc), mode)
+    try:
+        result = asyncio.run(helpers.close_all_positions())
+    except Exception:
+        return                                           # raising is a failure nobody can mistake for success
+    flattened = set(rpc.orders) == CLOSES and len(rpc.orders) == len(CLOSES) and len(rpc.made('cancel_all')) == 1
+    assert flattened or _typed_failure(result), f'placed {rpc.orders}; returned {result!r}'
+
+
+@pytest.mark.parametrize('mode', ['host', 'container'])
+def test_the_liquidation_helper_never_cancels_the_stops_of_positions_it_leaves_open(mode):
+    """What holds today and must keep holding whatever is done about BUG-65: the
+    working orders (protective stops among them) are cancelled only if every
+    position is then closed. A helper that cancelled and closed nothing would leave
+    the whole book unprotected."""
+    rpc = AccountRpc(BOOK)
+    helpers, fake = _helpers(sdk_over(rpc), mode)
+    asyncio.run(helpers.close_all_positions())
+    assert fake.last.cli_argv[0] == 'close-all-positions'            # the command that closes, not one that only cancels
+    if rpc.made('cancel_all'):
+        assert set(rpc.orders) == CLOSES
+    cancels = [index for index, name in enumerate(rpc.names) if name == 'cancel_all']
+    orders = [index for index, name in enumerate(rpc.names) if name == 'place_order_simple']
+    assert not orders or (cancels and max(cancels) < min(orders))
+
+
+def test_the_same_cli_flattens_the_book_when_it_is_told_yes():
+    """The control for the xfail above, through the same subprocess layer: the
+    escape hatch with --yes cancels once, then closes every non-zero position on
+    the reducing side."""
+    rpc = AccountRpc(BOOK)
+    helpers, _ = _helpers(sdk_over(rpc))
+    text = asyncio.run(helpers.cli('close-all-positions --yes'))
+    assert set(rpc.orders) == CLOSES and len(rpc.orders) == 3 and len(rpc.made('cancel_all')) == 1
+    assert rpc.names.index('cancel_all') < rpc.names.index('place_order_simple')
+    assert all(call.kwargs['skip_risk_gate'] is True for call in rpc.made('place_order_simple'))
+    assert text.count(': submitted') == 3
+
+
+PLAN = {'current_total': 5293.0, 'target_total': 4000.0, 'scale_factor': 0.7557,
+        'adjustments': [{'symbol': 'F', 'conId': 9599491, 'current_qty': 100.0, 'target_qty': 75.0,
+                         'delta_qty': -25.0, 'action': 'SELL', 'current_value': 1120.0, 'target_value': 840.0,
+                         'associated_orders': []},
+                        {'symbol': 'GOOGL', 'conId': 208813719, 'current_qty': 7.5, 'target_qty': 5.0,
+                         'delta_qty': -2.5, 'action': 'SELL', 'current_value': 1284.75, 'target_value': 856.5,
+                         'associated_orders': []}]}
+
+
+def _resizing_sdk() -> RecordingSdk:
+    return _recording_sdk(compute_resize_plan=lambda max_bound=None, min_bound=None: PLAN,
+                          execute_resize_plan=lambda plan: {'successes': ['F', 'GOOGL'], 'failures': [],
+                                                            'warnings': []})
+
+
+@BUG_65
+@pytest.mark.parametrize('mode', ['host', 'container'])
+def test_the_resize_helper_executes_the_plan_or_fails_in_a_way_code_can_test(mode):
+    sdk = _resizing_sdk()
+    helpers, _ = _helpers(sdk, mode)
+    result = asyncio.run(helpers.resize_positions(max_bound=4000.0))
+    executed = [call.args for call in sdk.made('execute_resize_plan')] == [(PLAN,)]
+    assert executed or _typed_failure(result), f'returned {result!r}'
+
+
+@pytest.mark.parametrize('dry_run', [True, False])
+def test_the_resize_helper_says_dry_run_only_when_asked(dry_run):
+    """`dry_run` is the caller's: forcing it would make every resize a preview, and
+    dropping it would execute one the caller only wanted to see."""
+    sdk = _resizing_sdk()
+    helpers, fake = _helpers(sdk)
+    text = asyncio.run(helpers.resize_positions(max_bound=4000.0, min_bound=3000.0, dry_run=dry_run))
+    argv = fake.last.cli_argv
+    assert argv[:5] == ['resize-positions', '--max-bound', '4000.0', '--min-bound', '3000.0']
+    assert ('--dry-run' in argv) is dry_run
+    assert sdk.made('compute_resize_plan')[0].kwargs == dict(max_bound=4000.0, min_bound=3000.0)
+    assert ('Dry run' in text) is dry_run
+    if dry_run:
+        assert sdk.made('execute_resize_plan') == []
+
+
+def _confirming_commands() -> set:
+    """The CLI commands whose handler asks `_confirm` before it acts - read from the
+    source: the functions that call `_confirm`, and the commands dispatch sends to
+    each."""
+    tree = ast.parse(inspect.getsource(cli))
+    confirming = {node.name for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)
+                  and any(isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)
+                          and inner.func.id == '_confirm' for inner in ast.walk(node))}
+    dispatch = next(node for node in ast.walk(tree)
+                    if isinstance(node, ast.FunctionDef) and node.name == '_dispatch')
+    commands = set()
+    for branch in ast.walk(dispatch):
+        if not isinstance(branch, ast.If) or not isinstance(branch.test, ast.Compare):
+            continue
+        calls = {inner.func.id for statement in branch.body for inner in ast.walk(statement)
+                 if isinstance(inner, ast.Call) and isinstance(inner.func, ast.Name)}
+        if calls & confirming:
+            commands |= {constant.value for constant in ast.walk(branch.test)
+                         if isinstance(constant, ast.Constant) and isinstance(constant.value, str)}
+    return commands
+
+
+def test_the_commands_that_ask_for_confirmation_are_the_three_destructive_ones():
+    assert _confirming_commands() == {'close', 'c', 'close-all-positions', 'resize-positions', 'resize'}
+
+
+@BUG_65
+def test_a_helper_that_drives_a_confirming_command_says_yes():
+    """Structural: a helper cannot answer a prompt (the CLI will not read one from a
+    pipe), so every helper whose command asks for confirmation must pass --yes -
+    unless the caller only asked for a dry run. Judged on the argv every helper
+    really builds."""
+    confirming = _confirming_commands()
+    silent = sorted(
+        name for name, runs in _every_helper_called().items() if name != 'cli'
+        for run in runs if 'trader.mmr_cli' in run.argv
+        for args in [_parsed(run)]
+        if args.command in confirming and not getattr(args, 'dry_run', False) and not args.yes)
+    assert silent == []
+
+
+# --------------------------------------------------------------------------- market AND limit, layer by layer (BUG-77)
+
+def test_today_the_helper_sends_both_flags_for_market_plus_limit():
+    """TODAY (BUG-77; the refusing layer is owner decision 22): nothing in the helper
+    notices the contradiction."""
+    module, fake = load_helpers()
+    asyncio.run(module.MMRHelpers.buy('AMD', market=True, limit_price=90, quantity=10))
+    asyncio.run(module.MMRHelpers.sell('AMD', market=True, limit_price=90, quantity=10))
+    assert fake.runs[0].cli_argv == ['buy', 'AMD', '--market', '--limit', '90', '--quantity', '10']
+    assert fake.runs[1].cli_argv == ['sell', 'AMD', '--market', '--limit', '90', '--quantity', '10']
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_today_the_cli_passes_both_flags_to_the_sdk(side):
+    """TODAY: the parser accepts the pair and dispatch hands both to MMR.buy / sell."""
+    sdk = _recording_sdk()
+    run_mmr([side, 'AMD', '--market', '--limit', '90', '--quantity', '10'], sdk)
+    (call,) = sdk.made(side)
+    assert call.kwargs['market'] is True and call.kwargs['limit_price'] == 90.0 and call.kwargs['quantity'] == 10.0
+
+
+@pytest.mark.parametrize('side,action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_today_the_sdk_puts_both_on_the_wire(side, action):
+    """TODAY: MMR.buy / sell sends market_order=True together with the limit price."""
+    from ib_async import Contract
+    rpc = RecordingRpc(place_order_simple=lambda **order: SuccessFail.success())
+    sdk = sdk_over(rpc)
+    sdk._resolve_contract = lambda symbol, **hints: Contract(conId=4391, symbol=symbol, secType='STK',
+                                                             exchange='SMART', primaryExchange='NASDAQ', currency='USD')
+    getattr(sdk, side)('AMD', quantity=10, limit_price=90.0, market=True)
+    (call,) = rpc.made('place_order_simple')
+    assert call.kwargs['action'] == action
+    assert call.kwargs['market_order'] is True and call.kwargs['limit_price'] == 90.0
+
+
+def _built(limit_price, market_order: bool, action: str = 'BUY'):
+    """The order the server's simple-order builder makes of (limit, market)."""
+    from ib_async import Stock
+    from trader.common.ib_compat import new_ticker
+    from trader.objects import Action
+    from trader.trading.executioner import TradeExecutioner
+    contract = Stock('AMD', 'SMART', 'USD')
+    contract.conId = 4391
+    tick = new_ticker(contract, bid=99.9, ask=100.1, last=100.0)
+    shell = SimpleNamespace(trader=SimpleNamespace(ib_account='DU1234567'))
+    pair = TradeExecutioner.helper_create_order(shell, contract, Action[action], tick, None, 10, limit_price,
+                                                market_order, 0.0, 'global')
+    return pair.order
+
+
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+def test_today_the_order_builder_makes_a_market_order_of_the_pair(action):
+    """TODAY: with both, `market_order` wins - the order is MKT and the 90.00 the
+    caller stated is on no order at all. (Alone, each flag builds what it says.)"""
+    both = _built(90.0, True, action)
+    assert both.orderType == 'MKT' and not both.lmtPrice and both.action == action
+    assert float(both.totalQuantity) == 10.0
+    market_only, limit_only = _built(None, True, action), _built(90.0, False, action)
+    assert market_only.orderType == 'MKT' and not market_only.lmtPrice
+    assert limit_only.orderType == 'LMT' and float(limit_only.lmtPrice) == 90.0
+
+
+def test_today_a_quantity_and_an_amount_together_both_reach_the_sdk_and_the_quantity_is_what_is_built():
+    """TODAY, the size's twin of that pair (not registered as a defect; it belongs to
+    the same decision): shares AND an amount of money are both sent on, and the
+    builder sizes by the quantity - the amount the caller stated bounds nothing."""
+    sdk = _recording_sdk()
+    helpers, fake = _helpers(sdk)
+    asyncio.run(helpers.buy('AMD', market=True, quantity=10, amount=500.0))
+    assert fake.last.cli_argv == ['buy', 'AMD', '--market', '--quantity', '10', '--amount', '500.0']
+    (call,) = sdk.made('buy')
+    assert call.kwargs['quantity'] == 10.0 and call.kwargs['amount'] == 500.0
+    from ib_async import Stock
+    from trader.common.ib_compat import new_ticker
+    from trader.objects import Action
+    from trader.trading.executioner import TradeExecutioner
+    contract = Stock('AMD', 'SMART', 'USD')
+    contract.conId = 4391
+    order = TradeExecutioner.helper_create_order(
+        SimpleNamespace(trader=SimpleNamespace(ib_account='DU1234567')), contract, Action.BUY,
+        new_ticker(contract, bid=99.9, ask=100.1, last=100.0), 500.0, 10, None, True, 0.0, 'global').order
+    assert float(order.totalQuantity) == 10.0             # 10 shares at ~100: twice the 500 that was named
+
+
+def test_today_propose_reads_the_same_pair_as_a_limit():
+    """TODAY: the same two flags on `propose` mean LIMIT - two commands, two readings."""
+    sdk = _recording_sdk(propose=lambda **kw: (7, None, None), proposal_detail=lambda proposal_id: {})
+    result = run_mmr(['--json', 'propose', 'AMD', 'BUY', '--market', '--limit', '90', '--quantity', '10'], sdk)
+    execution = sdk.made('propose')[0].kwargs['execution']
+    assert (execution.order_type, execution.limit_price) == ('LIMIT', 90.0)
+    assert json.loads(result.stdout)['data']['order_type'] == 'LIMIT'
