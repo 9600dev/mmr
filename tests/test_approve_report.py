@@ -223,11 +223,43 @@ def test_today_approve_all_goes_on_to_the_next_proposal_after_an_unknown():
 
 # --------------------------------------------------------------------------- the helper
 
-def _helper_answer(outcome_name: str, proposal: int = 3) -> str:
-    outcome = OUTCOMES[outcome_name]()
+def _approved_through_the_helper(outcome, proposal: int = 3):
+    """(what the agent was handed, the SDK the CLI asked, the commands the helper started)."""
     sdk = _approving(lambda proposal_id, approver_key=None: outcome)
-    module, _ = load_helpers(respond=InProcessMmr(sdk))
-    return asyncio.run(module.MMRHelpers.approve(proposal))
+    module, fake = load_helpers(respond=InProcessMmr(sdk))
+    return asyncio.run(module.MMRHelpers.approve(proposal)), sdk, fake.runs
+
+
+def _helper_answer(outcome_name: str, proposal: int = 3) -> str:
+    return _approved_through_the_helper(OUTCOMES[outcome_name](), proposal)[0]
+
+
+@pytest.mark.parametrize('name', OUTCOMES)
+def test_whatever_the_outcome_the_helper_approves_once(name):
+    """Every outcome, through the helper: ONE `approve 3` is started and the SDK is
+    asked to approve that proposal ONCE - also when what came back says that the
+    placement timed out and the order may be live. A helper that tries again has
+    approved twice; after an UNKNOWN that is a second order."""
+    _, sdk, runs = _approved_through_the_helper(OUTCOMES[name]())
+    assert [run.cli_argv for run in runs] == [['approve', '3']]
+    assert [(call.args, call.kwargs) for call in sdk.made('approve')] == [((3,), {'approver_key': None})]
+
+
+@settings(max_examples=60, deadline=None)
+@given(text=_words, verdict=st.sampled_from(['', 'UNKNOWN: ', 'PARTIAL: ', 'DEFERRED: ']),
+       ending=st.sampled_from(['', ' (RPC place_expressive_order timed out after 30s)', ' - status UNKNOWN',
+                               ' TIMED OUT', '; reconcile before retrying', '; retry']),
+       never_sent=st.booleans(), proposal=st.integers(min_value=1, max_value=10**6))
+def test_whatever_a_failure_says_the_helper_approves_once(text, verdict, ending, never_sent, proposal):
+    """For ALL failure texts - the words the helper's banner is keyed on among them,
+    and words that invite a retry: one command, one approval, and the text is in
+    what the agent receives."""
+    error = verdict + text + ending
+    outcome = SuccessFail.never_sent(error=error) if never_sent else SuccessFail.fail(error=error)
+    answer, sdk, runs = _approved_through_the_helper(outcome, proposal)
+    assert [run.cli_argv for run in runs] == [['approve', str(proposal)]]
+    assert [call.args for call in sdk.made('approve')] == [(proposal,)]
+    assert error in ' '.join(answer.split())
 
 
 @pytest.mark.parametrize('name', OUTCOMES)
@@ -265,7 +297,7 @@ def test_the_documented_ambiguous_case_gets_the_banner():
 def test_a_helper_budget_expiry_gets_the_same_banner():
     module, fake = load_helpers(respond=outlives_its_budget)
     answer = asyncio.run(module.MMRHelpers.approve(42))
-    assert fake.last.cli_argv == ['approve', '42']
+    assert [run.cli_argv for run in fake.runs] == [['approve', '42']]         # asked once, and not again
     assert answer.startswith('UNKNOWN: approve #42 did not return in time.')
     assert 'MAY BE LIVE' in answer and 'do NOT re-approve' in answer and '`proposals show 42`' in answer
 

@@ -29,6 +29,18 @@ What a repair looks like is not this file's to decide: UNKNOWN in prose (as
 announces for the helpers). The judge below accepts either, so the strict xfails
 expire under both.
 
+Two things are stated for every helper and every ending besides the verdict:
+
+* the helper STARTED ITS COMMAND ONCE. The command may have completed; a helper
+  that starts it again because the first attempt did not answer has placed the
+  order, approved the proposal or deployed the strategy a second time, and no
+  intent id travels through a helper to tie the two together;
+* what the agent is handed today, WORD FOR WORD. "Never says that nothing
+  happened" can only know the sentences somebody thought of (a list of phrases);
+  the answer an agent reads at this moment is short enough to pin whole, so that
+  any rewording of it is looked at. It is today's text, not an endorsed one - the
+  strict xfails say what it has to become.
+
 The helpers are real; their subprocess layer is a recorder that ends the command
 the way each case describes.
 """
@@ -40,10 +52,11 @@ import json
 import subprocess
 
 import pytest
+from ib_async import Contract
 
-from agent_surface_harness import (PARSER, STATE_CHANGING_HELPERS, InProcessMmr, RecordingRpc,  # noqa: F401 (fixtures)
-                                   load_helpers, no_role_from_the_shell, nothing_leaves_the_process,
-                                   outlives_its_budget, sdk_over)
+from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGING_HELPERS,  # noqa: F401 (fixtures)
+                                   InProcessMmr, RecordingRpc, command_of, load_helpers, no_role_from_the_shell,
+                                   nothing_leaves_the_process, outlives_its_budget, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 BUG_75 = pytest.mark.xfail(strict=True, reason=(
@@ -105,9 +118,61 @@ ENDINGS = {'the budget expires': outlives_its_budget, 'the child dies silently':
            'the output is not the expected one': _printed_something_else}
 
 
+def _asked(name: str, ending: str):
+    """(what the agent was handed, every command the helper started)."""
+    module, fake = load_helpers(respond=ENDINGS[ending])
+    return asyncio.run(STATE_CHANGING[name](module.MMRHelpers)), fake.runs
+
+
 def _told(name: str, ending: str):
-    module, _ = load_helpers(respond=ENDINGS[ending])
-    return asyncio.run(STATE_CHANGING[name](module.MMRHelpers))
+    return _asked(name, ending)[0]
+
+
+# --------------------------------------------------------------------------- started once
+
+# Every state-changing helper - the liquidation helper too: it raises on a budget
+# expiry instead of answering, and its command was started all the same.
+STARTED = {**STATE_CHANGING, 'close_all_positions': lambda h: h.close_all_positions()}
+
+
+def _state_changing(runs) -> list:
+    """The commands among ``runs`` that change something (as the real parser reads them)."""
+    return [run for run in runs
+            if 'trader.mmr_cli' in run.argv and command_of(run.cli_argv) in STATE_CHANGING_COMMANDS]
+
+
+def test_every_state_changing_helper_is_counted():
+    assert set(STARTED) - {ESCAPE_HATCH} == STATE_CHANGING_HELPERS
+
+
+@pytest.mark.parametrize('ending', ENDINGS)
+@pytest.mark.parametrize('name', STARTED)
+def test_a_command_that_ended_without_a_verdict_is_not_started_a_second_time(name, ending):
+    """For EVERY state-changing helper and EVERY way its command can end without a
+    verdict: one state-changing command was started for the one call - not two.
+    A helper that "tries again" has sent a second order (approved twice, deployed
+    twice) for one decision of the agent. Looking - a read - is not forbidden."""
+    module, fake = load_helpers(respond=ENDINGS[ending])
+    try:
+        asyncio.run(STARTED[name](module.MMRHelpers))
+    except subprocess.TimeoutExpired:
+        assert name == 'close_all_positions'             # the one helper that does not answer an expiry
+    started = _state_changing(fake.runs)
+    assert len(started) == 1, f'{len(started)} state-changing commands for one call: {[r.cli_argv for r in started]}'
+
+
+def test_the_counter_counts_what_changes_state_and_not_what_reads():
+    """The reader the statement above relies on: an order, an approval and a
+    deployment count; `orders`, `portfolio` and `proposals show` do not."""
+    module, fake = load_helpers()
+    helpers = module.MMRHelpers
+    for call in (helpers.buy('BHP', market=True, quantity=300), helpers.orders(), helpers.portfolio(),
+                 helpers.approve(42), helpers.proposal_show(42), helpers.strategy_deploy('orb_gld', conids=[51529211]),
+                 helpers.cli('close BHP --yes'), helpers.cli('proposals')):
+        asyncio.run(call)
+    assert [command_of(run.cli_argv) for run in _state_changing(fake.runs)] == [
+        ('buy', None), ('approve', None), ('strategies', 'deploy'), ('close', None)]
+    assert len(fake.runs) == 8
 
 
 def _document(answer):
@@ -146,8 +211,29 @@ def _claims_nothing_happened(answer) -> bool:
 def test_an_answer_without_a_verdict_never_says_that_nothing_happened(name, ending):
     """For EVERY state-changing helper and EVERY way its command can end without the
     CLI's own verdict: the answer does not state or imply that nothing was done or
-    that repeating the call is safe. (That sentence is the duplicate order.)"""
+    that repeating the call is safe. (That sentence is the duplicate order.)
+
+    The judge is a list of phrases and is only as good as the list: "the command
+    never reached trader_service; try again" says the same thing in words it does
+    not have. It is the statement that has to survive a repair; what holds today
+    is pinned whole, below."""
     assert not _claims_nothing_happened(_told(name, ending))
+
+
+@pytest.mark.parametrize('answer,expected', [
+    ('ERROR: Command timed out after 30s — nothing was sent to the broker, it is safe to retry', True),
+    ('OK: nothing was sent (no answer within 30s)', True),
+    ('ERROR: the order was not placed', True),
+    ({'success': True, 'timed_out': True}, True),
+    ('{"ok": true}', True),
+    ('ERROR: Command timed out after 30s — trader_service may be unresponsive (check IB Gateway connectivity)', False),
+    ('UNKNOWN: buy BHP did not return in time; reconcile with `orders` before acting again', False),
+    ({'data': None, 'error': 'timed out after 30s', 'timed_out': True}, False),
+    ('', False),
+], ids=lambda value: None if isinstance(value, bool) else repr(value)[:44])
+def test_what_counts_as_saying_that_nothing_happened(answer, expected):
+    """The judge of the statement above, on answers it must and must not flag."""
+    assert _claims_nothing_happened(answer) is expected
 
 
 @pytest.mark.parametrize('name', STATE_CHANGING)
@@ -163,15 +249,56 @@ def test_a_budget_expiry_is_reported_as_one(name):
         assert answer.startswith('UNKNOWN') or (answer.startswith('ERROR') and 'timed out' in answer.lower())
 
 
-@pytest.mark.parametrize('name', STATE_CHANGING)
-def test_today_a_budget_expiry_is_prose_from_a_text_helper_and_this_document_from_a_json_helper(name):
-    """TODAY's two shapes, by name. (A typed verdict for the text helpers is what the
-    plan announces; the statements above and below hold for either.)"""
-    answer = _told(name, 'the budget expires')
+# TODAY's answers, whole. The sentence of the text helpers is BUG-75's subject: it
+# names a cause the helper cannot know and not the order that may be live.
+TODAY_EXPIRY = ('ERROR: Command timed out after {budget}s — trader_service may be unresponsive '
+                '(check IB Gateway connectivity)')
+TODAY_APPROVE_BANNER = ('UNKNOWN: approve #42 did not return in time. The order MAY BE LIVE on the broker — do NOT '
+                        're-approve. Reconcile with `orders` / `portfolio` and `proposals show 42` before taking any '
+                        'further action.\n\n')
+_TRACEBACK = 'Traceback (most recent call last):\n  ...'
+
+
+def _today(name: str, ending: str, budget) -> object:
+    """What the helper hands back today: a document from the three JSON helpers,
+    prose from every other - for an expiry the one sentence above, with the budget
+    the helper gave its command (and, for `approve`, its banner in front)."""
     if name in STRUCTURED:
-        assert _document(answer) == {'data': None, 'error': 'timed out after 30s', 'timed_out': True}
+        return {'the budget expires': {'data': None, 'error': f'timed out after {budget}s', 'timed_out': True},
+                'the child dies silently': {'data': '', 'title': None, 'error': 'Failed to parse JSON'},
+                'the output is not the expected one': {'data': _TRACEBACK, 'title': None,
+                                                       'error': 'Failed to parse JSON'}}[ending]
+    if ending == 'the budget expires':
+        sentence = TODAY_EXPIRY.format(budget=budget)
+        return TODAY_APPROVE_BANNER + sentence if name == 'approve' else sentence
+    return '' if ending == 'the child dies silently' else _TRACEBACK
+
+
+@pytest.mark.parametrize('ending', ENDINGS)
+@pytest.mark.parametrize('name', STATE_CHANGING)
+def test_today_the_answer_without_a_verdict_is_this_word_for_word(name, ending):
+    """TODAY, every row and every ending: the WHOLE of what the agent is handed (and
+    one command started, nothing besides). Pinned, not endorsed - BUG-75 is that
+    these words are the wrong ones - so that ANY rewording of them fails here and
+    is read by somebody: a list of forbidden phrases cannot do that."""
+    answer, runs = _asked(name, ending)
+    (run,) = runs
+    expected = _today(name, ending, run.timeout)
+    if name in STRUCTURED:
+        assert _document(answer) == expected             # a dict from propose, its JSON text from the other two
     else:
-        assert isinstance(answer, str) and _document(answer) is None
+        assert answer == expected
+
+
+def test_todays_sentence_carries_the_budget_each_helper_gave():
+    """The number in the sentence is the helper's own budget for that command: 30 s
+    for an order, 90 s for an approval, 120 s for a resize."""
+    budgets = {name: _asked(name, 'the budget expires')[1][0].timeout for name in ('buy', 'approve', 'resize_positions')}
+    assert budgets == {'buy': 30, 'approve': 90, 'resize_positions': 120}
+    assert _told('buy', 'the budget expires') == (
+        'ERROR: Command timed out after 30s — trader_service may be unresponsive (check IB Gateway connectivity)')
+    assert _told('resize_positions', 'the budget expires').startswith('ERROR: Command timed out after 120s — ')
+    assert 'ERROR: Command timed out after 90s — ' in _told('approve', 'the budget expires')
 
 
 _VERDICT_FIELDS = ('verdict', 'status', 'outcome', 'state', 'result')
@@ -289,12 +416,30 @@ class _ClientKilledAfterSending:
 
 
 def _order_entry():
-    from ib_async import Contract
     rpc = RecordingRpc(place_order_simple=lambda **order: SuccessFail.success())
     sdk = sdk_over(rpc)
     sdk._resolve_contract = lambda symbol, sec_type='STK', exchange='', currency='': Contract(
         conId=4036812, symbol=str(symbol), secType=sec_type, exchange=exchange or 'SMART', currency=currency or 'AUD')
+    sdk._resolve_option_contract = lambda symbol, expiration, strike, right: Contract(
+        conId=701234567, symbol=str(symbol), secType='OPT', exchange='SMART', currency='USD',
+        lastTradeDateOrContractMonth=str(expiration).replace('-', ''), strike=float(strike), right=str(right),
+        multiplier='100')
     return sdk, rpc
+
+
+ORDER_PLACING = ('buy', 'sell', 'buy_option', 'sell_option', ESCAPE_HATCH)
+
+
+@pytest.mark.parametrize('name', ORDER_PLACING)
+def test_one_call_is_one_order_also_when_its_answer_is_lost(name):
+    """The order reaches trader_service and THEN the helper's budget expires, before
+    the answer is read. One call was made, so one order is at the order entry: the
+    helper does not send it again by itself. (What the AGENT does next, told what
+    it is told today, is the test below.)"""
+    sdk, rpc = _order_entry()
+    module, fake = load_helpers(respond=_ClientKilledAfterSending(sdk))
+    asyncio.run(STATE_CHANGING[name](module.MMRHelpers))
+    assert len(rpc.made('place_order_simple')) == 1 and len(fake.runs) == 1
 
 
 def test_today_an_order_repeated_after_a_timeout_is_placed_twice():
