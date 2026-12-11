@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field
 from enum import Enum
 from trader.data.duckdb_store import DuckDBConnection
-# The pairing arithmetic is pure and lives in its own module. Re-exported
-# here: this is where every caller has always imported it from.
+# The pairing arithmetic is pure and lives in its own module, where it carries
+# contracts and is mutation-tested. Re-exported here: this is where every
+# caller has always imported it from.
 from trader.data.fill_pairing import (  # noqa: F401
     fill_order_key,
     fill_price_or_none,
