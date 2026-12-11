@@ -59,12 +59,13 @@ close whose approval never reached the trader (no stop, no exit, until an
 operator resolves it), and an exit whose emergency request never reached the
 trader (left to the next signal; the instrument reserved until a restart).
 
-Two defects are pinned as strict xfails (tests/invariants/README.md, policy 2):
+One defect is pinned as strict xfails (tests/invariants/README.md, policy 2):
 BUG-16 (an external retirement cancels only the tracked stop: three routes to an
 order left working with no holding behind it, and two consequences - the next
 entry adopts it, another strategy's entry is sold by it; one route and one
-consequence were found by the lifecycle machine) and BUG-54 (a disaster stop
-that cannot be priced is silently absent). A third strict xfail has no number
+consequence were found by the lifecycle machine). BUG-54 (a disaster stop that
+cannot be priced was silently absent) was pinned the same way until it was
+fixed; its tests are ordinary tests now. One more strict xfail has no number
 yet: the lifecycle machine found, on unmodified code, an exit that was deferred
 while its own position report trailed and is then held for as long as another
 strategy keeps its stop on the instrument.
@@ -1758,10 +1759,6 @@ def test_a_holding_whose_stop_can_be_priced_has_one(protection_seen_by_an_operat
     assert stop['orderType'] == 'STP' and stop['action'] == 'SELL'
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
-                          'executor places nothing and logs nothing - the only dead-feed protection '
-                          'is silently absent')
 @pytest.mark.parametrize('protection_seen_by_an_operator', [('100', 100.0), ('150', 100.0), ('8', 0.0101)],
                          ids=['hundred-percent', 'above-hundred-percent', 'sub-cent-stop'], indirect=True)
 def test_a_holding_without_a_stop_says_why(protection_seen_by_an_operator):
@@ -1770,11 +1767,10 @@ def test_a_holding_without_a_stop_says_why(protection_seen_by_an_operator):
     assert seen.stops or seen.warnings, 'no disaster stop and not a word about it at WARNING or above'
 
 
-# No shrinking: the failure is expected, so the smallest example of it buys nothing and cost
-# 14 s on every run of this file (and of every mutant that reaches the executor).
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason='BUG-54: when no stop price strictly between 0 and the entry exists the '
-                          'executor places nothing and logs nothing')
+# No shrinking: while BUG-54 was open the failure was expected, so the smallest example of it
+# bought nothing and cost 14 s on every run of this file (and of every mutant that reaches the
+# executor). Kept now that it passes: a mutant that brings the silence back fails on its first
+# example, and the smallest one would say nothing more.
 @settings(max_examples=20, derandomize=True, deadline=None, database=None, phases=[Phase.generate],
           suppress_health_check=[HealthCheck.too_slow])
 @given(pct=st.one_of(st.integers(1, 99), st.integers(100, 250)).map(str),

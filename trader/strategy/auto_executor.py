@@ -3772,6 +3772,10 @@ class AutoExecutor:
             plan = self._protective_plan(conid, pos, snapshot)
             if plan is None:
                 self._warn_cost_pending(strategy, conid, pos)
+                if not own:
+                    # A stop of this holding that is still working stays as it
+                    # is; "the holding has no stop" would be false beside it.
+                    self._warn_stop_unpriceable(strategy, conid, pos)
                 return
             # Pending cancel remains executable. Never remove a reservation
             # until a fresh complete broker observation confirms termination.
@@ -3820,6 +3824,7 @@ class AutoExecutor:
             plan = self._protective_plan(conid, pos, snapshot)
             if plan is None:
                 self._warn_cost_pending(strategy, conid, pos)
+                self._warn_stop_unpriceable(strategy, conid, pos)
                 return
             if pos.get('ownership_epoch') is None:
                 self._warn_ownership_pending(strategy, conid, 'legacy holding')
@@ -3908,6 +3913,39 @@ class AutoExecutor:
             'protective repair deferred for holding %s (%s)',
             strategy, conid, position.get('ownership_epoch'),
             position.get('cost_unavailable_reason', 'owned fill cost is unknown'))
+
+    def _warn_stop_unpriceable(self, strategy, conid, position):
+        """Say, once per holding, that its disaster stop cannot be priced.
+
+        ``protective_stop_plan`` answers None for every reason a stop must not
+        be placed. All but one of them pass: the broker does not list the
+        position yet, the owned fill has no price yet (``_warn_cost_pending``
+        speaks for that one). The one that does not pass is that no cent price
+        lies strictly between zero and the entry at the configured distance -
+        ``MMR_PROTECTIVE_STOP_PCT`` of 100 or more, or an entry of about a
+        cent. Such a holding has no broker-side stop for as long as it is held,
+        and until 2026-12 nothing said so: the kernel's "the caller retries on
+        the next bar and logs" was only half true.
+
+        The plan is asked again with the attributed quantity standing in for
+        the broker's. A None is then the price and nothing else, so a None
+        that came from the position read stays as quiet as it was.
+
+        A report and nothing more: no order, cancellation, intent or holding
+        is touched, and every pass still retries.
+        """
+        if not position.get('cost_evaluable', False):
+            return  # the owned cost is what is missing; _warn_cost_pending has said so
+        pct = self.protective_stop_pct
+        quantity = position['quantity']
+        if protective_stop_plan(quantity, quantity, position.get('avg_cost'), pct) is not None:
+            return
+        self._warn_once(
+            ('unpriceable', strategy, conid, position.get('ownership_epoch'), pct), logging.warning,
+            'auto-executor: NO protective stop can be placed for %s conId %s: no stop price strictly '
+            'between 0 and the entry cost %s exists at a stop distance of %s%% (MMR_PROTECTIVE_STOP_PCT); '
+            'the holding has no broker-side disaster stop',
+            strategy, conid, position.get('avg_cost'), pct)
 
     @staticmethod
     def _is_owned_protective(row, strategy, conid):
