@@ -52,7 +52,8 @@ def refusal(call) -> str:
 # Two listings in the local catalogue, through the real service
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('layout', ['two universes', 'one universe', 'three rows'])
+@pytest.mark.parametrize('layout', ['two universes', 'one universe', 'three rows', 'one home-listing row',
+                                    'no home-listing row'])
 def test_two_local_listings_of_a_ticker_are_refused_naming_both(db, layout):
     """However the two BHP listings are stored, an unhinted order is refused and the refusal
     names both conIds; nothing reaches the order RPC."""
@@ -60,6 +61,13 @@ def test_two_local_listings_of_a_ticker_are_refused_naming_both(db, layout):
         accessor = catalogue(db, asx_watch=[BHP_ASX], us_watch=[BHP_ADR])
     elif layout == 'one universe':
         accessor = catalogue(db, watch=[BHP_ADR, BHP_ASX])
+    elif layout == 'one home-listing row':   # the holding as the trader stores it (routed SMART) and
+        # the ADR on a watchlist: ONE of the two rows is a home listing - that makes it no more
+        # the instrument meant than the other
+        accessor = catalogue(db, portfolio=[dict(BHP_ASX, exchange='SMART')], watch=[BHP_ADR])
+    elif layout == 'no home-listing row':
+        accessor = catalogue(db, portfolio=[dict(BHP_ASX, exchange='SMART')],
+                             watch=[dict(BHP_ADR, exchange='SMART')])
     else:                                    # the Sydney listing twice (two routes) and the ADR
         accessor = catalogue(db, portfolio=[dict(BHP_ASX, exchange='SMART')], watch=[BHP_ASX, BHP_ADR])
     service = Service(accessor, ib=listings(BHP_ASX, BHP_ADR))
@@ -79,6 +87,20 @@ def test_a_hint_chooses_between_two_local_listings(db):
     assert 'No exact contract' in refusal(lambda: sdk._resolve_contract('BHP', exchange='ASX', currency='USD'))
     # only the question no local row satisfied went to IB, with the hints as given
     assert service.asked_of_ib() == [('BHP', 'STK', 'ASX', 'USD')] and service.orders == []
+
+
+def test_the_contract_carries_the_listings_own_currency_however_the_hint_was_spelled(db):
+    """A hint SELECTS a listing; what goes out is the listing's own identity. `--currency aud`
+    chooses the Sydney listing and the contract says AUD, as the stored row does - the hint's
+    text is never copied into the order."""
+    service = Service(catalogue(db, asx_watch=[BHP_ASX], us_watch=[BHP_ADR]))
+    sdk = sdk_for(service)
+    chosen = sdk._resolve_contract('BHP', currency='aud')
+    assert (chosen.conId, chosen.currency, chosen.symbol, chosen.secType) == (4036812, 'AUD', 'BHP', 'STK')
+    sdk.buy('BHP', quantity=10, market=True, currency='usd')
+    sdk.sell('BHP', quantity=10, market=True, exchange='ASX', currency='Aud')
+    assert [(order['contract'].conId, order['contract'].currency) for order in service.orders] == [
+        (4721, 'USD'), (4036812, 'AUD')]
 
 
 def test_the_service_answers_a_ticker_with_every_row_and_a_conid_with_the_first(db):
