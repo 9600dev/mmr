@@ -17,7 +17,8 @@ commands, by examples on a DuckDB file and for generated catalogues whose
 tickers, venues, types and conIds are parts of one another. The SDK's listing
 predicate never looks at the symbol, so on the order path the catalogue's
 ticker comparison is the only thing between a mistyped ticker and an order for
-its neighbour.
+its neighbour. (The one place where a whole value is NOT compared - a text with
+a dot - is the defect the two NEW-WP-27 xfails name.)
 
 Stack: the real SDK, the real service methods and a real UniverseAccessor on a
 temp DuckDB file; IB is scripted (``catalogue_harness``). The writers exercised
@@ -66,6 +67,11 @@ RY_TORONTO = dict(con_id=4458964, symbol='RY', exchange='SMART', primary='TSE', 
 BRK_B = dict(con_id=72063691, symbol='BRK B', exchange='SMART', primary='NYSE', currency='USD',
              valid='SMART,NYSE')
 TENCENT = dict(con_id=1101616, symbol='0700', exchange='SEHK', primary='SEHK', currency='HKD', valid='SEHK')
+# London tickers of fewer than three letters end in a dot at IB: `BA.` is BAE Systems, `BA` is Boeing;
+# `BT.A` is BT Group.
+BOEING = dict(con_id=4762, symbol='BA', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+BAE_SYSTEMS = dict(con_id=29609134, symbol='BA.', exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART')
+BT_GROUP = dict(con_id=46681391, symbol='BT.A', exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART')
 
 # One row per security type the order path trades, each with what makes it NOT a unit fixture:
 # a non-US listing in another currency, an option and a future with multipliers, a currency
@@ -303,6 +309,51 @@ def test_today_a_ticker_that_contains_a_dot_is_found_only_with_an_exchange_hint(
     accessor.update(Universe('watch', [row]))
     assert accessor.resolve_symbol('RCI.B') == []
     assert accessor.resolve_symbol('RCI.B', exchange='TSE') == [row]
+
+
+@pytest.mark.xfail(strict=True, reason='NEW-WP-27-1: a text that ends in a dot and comes without an exchange is split '
+                                       'into (the ticker without the dot, no exchange), so `BA.` - BAE Systems in '
+                                       'London - is answered with the row of `BA`, Boeing, and `buy BA.` buys Boeing')
+@pytest.mark.parametrize('stored', ['the ticker without the dot', 'both tickers'])
+def test_a_ticker_that_ends_in_a_dot_is_never_the_ticker_without_the_dot(db, stored):
+    """London tickers of fewer than three letters end in a dot at IB: `BA.` is BAE Systems and
+    `BA` is Boeing. Boeing is in the catalogue - alone, or beside BAE Systems. Whatever `BA.`
+    comes to - the BAE row, IB's answer, a refusal - it is never the row whose ticker is `BA`:
+    not from the catalogue, not through the SDK, and an order typed as `BA.` never goes out
+    for Boeing. (With an exchange stated the dot is part of the ticker, and it is found.)"""
+    rows = [definition(**BOEING)] + ([definition(**BAE_SYSTEMS)] if stored == 'both tickers' else [])
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', rows))
+    service = Service(accessor, ib=listings(BOEING, BAE_SYSTEMS))
+    sdk = sdk_for(service)
+    if stored == 'both tickers':
+        assert accessor.resolve_symbol('BA.', exchange='LSE') == [definition(**BAE_SYSTEMS)]
+    assert [row.symbol for row in accessor.resolve_symbol('BA.') if row.symbol != 'BA.'] == [], (
+        '`BA.` was answered with the row of another ticker')
+    assert [row.symbol for row in sdk.resolve('BA.') if row.symbol != 'BA.'] == []
+    try:
+        sdk.buy('BA.', quantity=140, market=True)
+    except ValueError:
+        pass                                                       # a refusal is not the harm
+    assert BOEING['con_id'] not in service.sent_conids(), 'an order typed as `BA.` went out for Boeing'
+
+
+@pytest.mark.xfail(strict=True, reason='NEW-WP-27-2: a text with two dots and no exchange hint raises "too many values '
+                                       'to unpack (expected 2)" out of the TICKER.EXCHANGE split; `mmr resolve '
+                                       'BT.A.LSE` shows that message')
+def test_a_text_with_two_dots_is_answered_or_refused_by_name_never_with_an_unpacking_error(db):
+    """`BT.A` is BT Group in London, so `BT.A.LSE` is a ticker that holds a dot written in the
+    `TICKER.EXCHANGE` notation. Whatever the catalogue makes of it - the BT.A row, no row, or a
+    refusal that names the text - it is not an error about unpacking values, which says
+    nothing about the text and is what the operator is shown."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BT_GROUP), definition(**BOEING)]))
+    try:
+        answer = accessor.resolve_symbol('BT.A.LSE')
+    except ValueError as refusal:
+        assert 'BT.A.LSE' in str(refusal), f'refused with: {refusal}'
+    else:
+        assert answer in ([], [definition(**BT_GROUP)])
 
 
 def test_identical_rows_in_two_universes_are_one_answer_and_both_places(db):
