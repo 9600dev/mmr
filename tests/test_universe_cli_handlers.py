@@ -22,20 +22,27 @@ registered defect that makes them fail today (BUG-70, BUG-91, BUG-97).
 from __future__ import annotations
 
 import argparse
+import collections
 
 import pytest
+from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, LIBRARY, STM_MILAN, STM_PARIS, TOKYO_4391,
-    Service, catalogue_config, definition, json_cli, listings, run_cli, sdk_for, stored, stored_ids,
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, LIBRARY, NEAR_TICKERS, STM_MILAN, STM_PARIS, TOKYO_4391,
+    MemoryStore, Service, catalogue_config, definition, json_cli, listings, near_changes, near_instruments,
+    near_parts, near_texts, run_cli, sdk_for, stored, stored_ids,
 )
 from trader import mmr_cli
+from trader.data import universe as universe_module
 from trader.data.universe import Universe, UniverseAccessor
 
 AIG_SMART = dict(con_id=61319701, symbol='AIG', exchange='SMART', primary='NYSE', currency='USD',
                  valid='SMART,NYSE')
 AIG_HOME = dict(con_id=61319701, symbol='AIG', exchange='NYSE', primary='NYSE', currency='USD',
                 valid='SMART,NYSE')
+# Biglari Holdings: a ticker of its own, and a prefix of BHP.
+BH = dict(con_id=316162093, symbol='BH', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+HP = dict(con_id=9039, symbol='HP', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
 
 
 class RecordingMMR:
@@ -384,6 +391,150 @@ def test_remove_reads_a_digits_only_symbol_as_a_ticker_never_as_a_conid(db, caps
     out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'jp', '4391')
     assert out.startswith('Removed 4391') and out.endswith('from jp')
     assert stored(db, 'jp') == [definition(**AMD)]
+
+
+ONLY_A_CONID_HERE = [AMD, AAPL_PUT, ES_DEC, EURGBP]                # a stock, an option, a future, a pair
+
+
+@pytest.mark.parametrize('row', ONLY_A_CONID_HERE, ids=[row.get('sec_type', 'STK') for row in ONLY_A_CONID_HERE])
+def test_remove_of_a_number_that_is_only_a_conid_in_that_universe_removes_nothing(db, capsys, row):
+    """The case the test above is named for and does not run: the number typed is the conId of
+    a row the universe holds and the TICKER of none. `universe remove us 4391` where `us` holds
+    AMD (conId 4391) and no ticker 4391: a symbol is always a ticker, `us` has no such ticker,
+    the answer says so and nothing is removed - not AMD, and not the option, the future or the
+    currency pair when it is their conId that is typed. The Tokyo listing whose ticker IS 4391
+    is held in another universe and is not what `us` was asked about."""
+    rows = [definition(**BHP_ASX), definition(**row), definition(**STM_PARIS)]
+    seed(db, us=rows, jp=[definition(**TOKYO_4391)])
+    number = str(row['con_id'])
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'us', number)
+    assert stored(db, 'us') == rows, f'`universe remove us {number}` removed the row whose conId is {number}'
+    assert out == f'Symbol "{number}" not found in us'
+    assert stored(db, 'jp') == [definition(**TOKYO_4391)]
+
+
+def test_remove_of_a_number_does_not_match_a_conid_that_was_imported_as_text(db, capsys, tmp_path):
+    """The same for a row `universe import` stored. Its conId is the text `4391` today (BUG-91)
+    and an int after a fix; in either form the number typed is that row's conId and not its
+    ticker, and removes nothing."""
+    (tmp_path / 'symbols.csv').write_text(CSV)
+    run_cli(RecordingMMR(), capsys, 'universe', 'import', 'imported', str(tmp_path / 'symbols.csv'))
+    before = stored(db, 'imported')
+    assert [(row.symbol, str(row.conId)) for row in before] == [('AMD', '4391'), ('BHP', '4036812')]
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'imported', '4391')
+    assert stored(db, 'imported') == before and out == 'Symbol "4391" not found in imported'
+
+
+@pytest.mark.parametrize('text', ['BH', 'B', 'HP', 'H', 'BHPX', 'XBHP', 'BPH', 'BHQ'])
+def test_remove_of_a_text_that_is_only_near_a_stored_ticker_removes_nothing(db, capsys, text):
+    """`universe remove watch B` where BHP is the one ticker in `watch` that starts with B:
+    nothing goes. A prefix, a suffix, an inner letter, one character more, two swapped or one
+    changed is another ticker or none; the answer says the text was not found and every row is
+    still there, in its place, here and in the other universe that holds BHP."""
+    rows = [definition(**AMD), definition(**BHP_ASX), definition(**STM_PARIS)]
+    seed(db, watch=rows, other=[definition(**BHP_ASX)])
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed BHP'
+    assert out == f'Symbol "{text}" not found in watch'
+    assert stored(db, 'other') == [definition(**BHP_ASX)]
+
+
+@pytest.mark.parametrize('order', ['BHP BH HP', 'BH HP BHP', 'HP BHP BH'])
+def test_remove_of_a_ticker_leaves_the_tickers_it_is_part_of(db, capsys, order):
+    """BH (Biglari Holdings), BHP and HP (Helmerich & Payne) held side by side, in three orders.
+    `universe remove watch BH` takes out BH - the row whose ticker is the WHOLE text - and
+    leaves BHP, which starts with it, wherever each is stored; then `remove watch HP` takes out
+    HP and leaves BHP, which ends with it."""
+    by_ticker = {'BHP': definition(**BHP_ASX), 'BH': definition(**BH), 'HP': definition(**HP)}
+    rows = [definition(**AMD)] + [by_ticker[ticker] for ticker in order.split()]
+    seed(db, watch=rows)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BH')
+    assert stored(db, 'watch') == [row for row in rows if row.symbol != 'BH']
+    assert out.startswith('Removed BH ') and out.endswith('from watch')
+    run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'HP')
+    assert stored(db, 'watch') == [row for row in rows if row.symbol not in ('BH', 'HP')]
+
+
+def test_today_remove_compares_the_ticker_as_written(db, capsys):
+    """TODAY, pinned by name: `universe remove watch bhp` removes nothing - the handler looks
+    for the text as typed. Another case of the SAME ticker names no other instrument, so
+    reading it as BHP is a convenience the owner may add; revise this pin then."""
+    rows = [definition(**AMD), definition(**BHP_ASX)]
+    seed(db, watch=rows)
+    for text in ('bhp', 'Bhp', 'bHP'):
+        assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text) == (
+            f'Symbol "{text}" not found in watch')
+    assert stored(db, 'watch') == rows
+
+
+def test_for_all_universes_remove_takes_out_only_what_the_whole_text_names(db, capsys, monkeypatch):
+    """`universe remove NAME TEXT` for ALL universes of stocks whose tickers and conIds are
+    parts of one another. On each, about one held row (one whose ticker is part of another
+    held ticker, whenever there is one), five commands on five copies of the universe: its
+    ticker; a part of its ticker; its ticker one keystroke away (a character more, one changed,
+    two swapped, one dropped); the digits of its conId; and anything else (a ticker of the
+    pool, digits near its conId, another field of the row).
+
+      - Whatever is removed is named by the WHOLE text: every row that goes has the conId of a
+        row whose ticker is the text.
+      - At most one instrument goes, the rows kept are in their places, and the other universe
+        - which holds every instrument drawn - is as it was.
+      - A text that is the ticker of no row removes nothing and the answer says it was not
+        found, whatever it is near and whether or not it is some row's conId.
+      - A text that is the ticker of exactly one instrument removes it and says so.
+
+    Holds today and after a fix of BUG-97 (two listings under one ticker: refuse, or say which
+    went). The handler and its accessor are production's; the store is in memory here
+    (``MemoryStore``) - the examples above write a DuckDB file. The test counts what it typed
+    and fails unless most commands of each near shape named no row, and most whole tickers
+    removed their instrument."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    examples, typed = 30, collections.Counter()
+
+    @settings(max_examples=examples, deadline=None)
+    @given(data=st.data())
+    def check(data):
+        specs = data.draw(near_instruments(sec_types=('STK',)))
+        rows = [definition(**spec) for spec in data.draw(st.lists(st.sampled_from(specs), min_size=1, max_size=5))]
+        bystanders = [definition(**spec) for spec in specs]
+        inside_another = [row for row in rows
+                          if any(row.symbol != other.symbol and row.symbol in other.symbol for other in rows)]
+        about = data.draw(st.sampled_from(inside_another or rows))     # a ticker held beside one it is part of
+        held = [(row.conId, row.symbol) for row in rows]
+        commands = {
+            'its ticker': about.symbol,
+            'a part of its ticker': data.draw(st.sampled_from(near_parts(about.symbol) or near_changes(about.symbol))),
+            'its ticker one keystroke away': data.draw(st.sampled_from(near_changes(about.symbol))),
+            'the digits of its conId': str(about.conId),
+            'anything else': data.draw(st.one_of(st.sampled_from(NEAR_TICKERS),
+                                                 st.sampled_from(near_texts(str(about.conId))),
+                                                 st.sampled_from((about.exchange, about.currency)))),
+        }
+        for shape, text in commands.items():
+            holder['store'] = store = MemoryStore({'watch': rows, 'other': bystanders})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+
+            kept = store.rows('watch')
+            named = {row.conId for row in rows if row.symbol == text}
+            gone = {row.conId for row in rows} - {row.conId for row in kept}
+            assert gone <= named, f'`universe remove watch {text}` on {held} removed conId {sorted(gone)}'
+            assert len(gone) <= 1 and kept == [row for row in rows if row.conId not in gone], (text, held, kept)
+            assert store.rows('other') == bystanders
+            if not named:
+                assert out == f'Symbol "{text}" not found in watch', (text, held)
+            elif len(named) == 1:
+                assert gone == named and out.startswith(f'Removed {text}') and out.endswith('from watch'), (out, held)
+
+            outcome = 'removed' if gone else 'the ticker of no row' if not named else 'two listings, nothing removed'
+            typed[(shape, outcome)] += 1
+            event(f'{shape}: {outcome}')
+
+    check()
+    assert typed[('its ticker', 'removed')] >= examples // 2, typed
+    for shape in ('a part of its ticker', 'its ticker one keystroke away', 'the digits of its conId'):
+        assert typed[(shape, 'the ticker of no row')] >= examples // 2, (
+            f'{shape}: {typed[(shape, "the ticker of no row")]} of {examples}')
 
 
 def test_remove_of_a_ticker_the_universe_does_not_hold_changes_nothing(db, capsys):
