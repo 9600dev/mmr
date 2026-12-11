@@ -28,7 +28,7 @@ from ib_async import Contract, PortfolioItem
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
     AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, STM_MILAN, STM_PARIS, TOKYO_4391,
-    Service, catalogue_config, definition, details, listings, run_cli, sdk_for, stored, stored_ids,
+    Service, catalogue_config, definition, details, idealpro, listings, run_cli, sdk_for, stored, stored_ids,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
@@ -69,9 +69,15 @@ def accessor_for(db) -> UniverseAccessor:
 
 @pytest.mark.parametrize('kind', sorted(ROWS_BY_TYPE))
 def test_a_stored_row_answers_its_conid_and_its_symbol_with_the_same_instrument(db, kind):
-    """Stored once, read by a NEW process: resolve(conId) and resolve(symbol) return exactly
-    the stored row, and the contract an order would carry has that row's conId, symbol,
-    security type, currency and multiplier whichever of the two named it. IB is not asked."""
+    """Stored once, read by a NEW process. By conId: exactly the stored row, and IB is not asked
+    - a stored conId never is. By symbol: the same row and, field for field, the same contract,
+    one that carries the row's conId, symbol, security type, currency and multiplier.
+
+    A stock, an option and a future are named by their ticker. A currency pair is named by
+    BOTH its currencies (`EURGBP`): that spelling is never looked up in the catalogue - the
+    question goes to IB for exactly that pair - and it is the same instrument. Whether IB is
+    consulted about a TICKER the catalogue holds, and what a bare base currency means, are
+    today's local-first rule: the two named pins of today's behaviour below."""
     row = definition(**ROWS_BY_TYPE[kind])
     accessor_for(db).insert('watch', row)
     accessor_for(db).insert('other', definition(**STM_MILAN))      # a second instrument beside it
@@ -79,14 +85,46 @@ def test_a_stored_row_answers_its_conid_and_its_symbol_with_the_same_instrument(
     service = Service(accessor_for(db), ib=listings(*ROWS_BY_TYPE.values()))
     sdk = sdk_for(service)
     assert sdk.resolve(row.conId, sec_type=row.secType) == [row]
-    assert sdk.resolve(row.symbol, sec_type=row.secType) == [row]
-
     by_conid = sdk._resolve_contract(row.conId, sec_type=row.secType)
-    by_symbol = sdk._resolve_contract(row.symbol, sec_type=row.secType)
+    assert service.ib_requests == []                               # a stored conId is never asked of IB
+
+    name = row.symbol + row.currency if kind == 'CASH' else row.symbol
+    assert sdk.resolve(name, sec_type=row.secType) == [row]
+    by_symbol = sdk._resolve_contract(name, sec_type=row.secType)
     assert by_conid == by_symbol                                   # every field of the contract
     assert (by_conid.conId, by_conid.symbol, by_conid.secType, by_conid.currency, by_conid.multiplier) == (
         row.conId, row.symbol, row.secType, row.currency, row.multiplier)
     assert type(by_conid.conId) is int and by_conid.conId > 0
+    if kind == 'CASH':
+        assert set(service.asked_of_ib()) == {('EUR', 'CASH', 'IDEALPRO', 'GBP')}
+
+
+@pytest.mark.parametrize('kind', [kind for kind in sorted(ROWS_BY_TYPE) if kind != 'CASH'])
+def test_today_a_ticker_the_catalogue_holds_is_answered_without_asking_ib(db, kind):
+    """TODAY's local-first rule, pinned by name for a stock, an option and a future (resolve()'s
+    documented lookup order; BUG-71 / owner decision 19 - a fix that learns whether IB lists
+    another candidate for the ticker has to ask, and must revise this pin)."""
+    row = definition(**ROWS_BY_TYPE[kind])
+    accessor_for(db).insert('watch', row)
+    service = Service(accessor_for(db), ib=listings(*ROWS_BY_TYPE.values()))
+    sdk = sdk_for(service)
+    assert sdk.resolve(row.symbol, sec_type=row.secType) == [row]
+    assert sdk._resolve_contract(row.symbol, sec_type=row.secType).conId == row.conId
+    assert service.ib_requests == []
+
+
+def test_today_a_bare_base_currency_means_the_one_stored_pair_with_that_base(db):
+    """TODAY, pinned by name (BUG-71; the statement it violates - what is held never changes
+    which pair a text buys - is xfail(strict) in tests/test_forex_pair_resolution.py): with
+    EUR.GBP the one stored EUR pair, the text `EUR` IS that pair - the catalogue answers before
+    the pair rule, IB is not asked, and the command's own USD default is never applied."""
+    row = definition(**EURGBP)
+    accessor_for(db).insert('portfolio', row)
+    service = Service(accessor_for(db), ib=idealpro)
+    sdk = sdk_for(service)
+    assert sdk.resolve('EUR', sec_type='CASH') == [row]
+    contract = sdk._resolve_contract('EUR', sec_type='CASH')
+    assert (contract.conId, contract.symbol, contract.currency) == (12087807, 'EUR', 'GBP')
     assert service.ib_requests == []
 
 
@@ -165,7 +203,14 @@ def test_the_exchange_hint_matches_the_route_or_the_listing_venue_exactly(db):
     assert accessor.resolve_symbol('BHP', exchange='ASX') == [definition(**BHP_ASX)]
     assert accessor.resolve_symbol('BHP', exchange='NYSE') == [definition(**BHP_ADR)]
     assert accessor.resolve_symbol(4036812, exchange='NYSE') == []
-    # TODAY the catalogue's venue comparison is case-sensitive (the SDK's own is not)
+
+
+def test_today_the_catalogue_compares_the_exchange_hint_case_sensitively(db):
+    """TODAY, pinned by name: `asx` finds nothing where `ASX` finds the listing. The catalogue
+    compares the exchange hint exactly; the SDK's own listing predicate ignores case."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**BHP_ADR)]))
+    assert accessor.resolve_symbol('BHP', exchange='ASX') == [definition(**BHP_ASX)]
     assert accessor.resolve_symbol('BHP', exchange='asx') == []
 
 
@@ -207,9 +252,9 @@ def test_ticker_dot_exchange_means_that_ticker_on_that_exchange(db):
     assert sdk.resolve('BHP.ASX') == [definition(**BHP_ASX)]
 
 
-def test_a_ticker_that_contains_a_dot_is_found_only_with_an_exchange_hint(db):
-    """TODAY: `RCI.B` without a hint is read as ticker RCI on exchange B and finds nothing; the
-    hint switches the dot notation off."""
+def test_today_a_ticker_that_contains_a_dot_is_found_only_with_an_exchange_hint(db):
+    """TODAY, pinned by name: `RCI.B` without a hint is read as ticker RCI on exchange B and
+    finds nothing; the hint switches the dot notation off."""
     row = definition(7001, 'RCI.B', 'SMART', 'TSE', 'CAD')
     accessor = accessor_for(db)
     accessor.update(Universe('watch', [row]))
@@ -381,7 +426,12 @@ def test_a_write_through_an_accessor_is_seen_by_its_next_answer(db, writer):
     assert accessor.resolve_symbol('BHP') == expected
 
 
-def test_a_csv_import_returns_the_number_of_rows_and_leaves_missing_columns_blank(db):
+def test_today_a_csv_import_stores_a_row_for_every_line_and_leaves_missing_columns_blank(db):
+    """TODAY, pinned by name (BUG-91; the statements it violates - an imported row has an
+    integer conId and an identity - are xfail(strict) in tests/test_universe_cli_handlers.py):
+    every line of the file becomes a stored row and is counted, whatever it lacks; a column
+    the file does not have is stored blank - here the conId, the security type and the listing
+    venue - and the rows the universe already held stay ahead of the imported ones."""
     accessor = accessor_for(db)
     accessor.update(Universe('imported', [definition(**AMD)]))
     count = accessor.update_from_csv_str(
@@ -396,6 +446,44 @@ def test_a_csv_import_returns_the_number_of_rows_and_leaves_missing_columns_blan
     assert len(stored(db, 'imported')) == 3
 
 
+def test_today_the_running_service_answers_a_conid_from_the_row_it_remembers(db):
+    """TODAY, pinned by name (BUG-96; whether a remembered answer is checked against the store
+    is owner decision 19 - the statement this violates is xfail(strict) in tests/invariants/
+    test_catalogue_resolution_machine.py, and tests/test_universe_cache_misses.py pins the same
+    memory at the accessor). AIG is stored with its home-listing row and the running service
+    has answered its conId from it. An operator replaces the row with the SMART-routed one,
+    then removes it, through `mmr universe ...` - another process. The running service goes on
+    answering the conId with the row it remembers - an order by conId keeps the old route -
+    while a process started now answers with what the store holds. The service's own next
+    write of any universe (a new position, the wipe at start) ends it."""
+    service = Service(accessor_for(db))
+    sdk = sdk_for(service)
+    operator = accessor_for(db)
+    operator.update(Universe('watch', [definition(**AMD)]))
+    operator.update(Universe('downloads', [definition(**AIG_HOME)]))
+    assert sdk.resolve(4391) == [definition(**AMD)]                           # not the only answer it remembers
+    assert sdk.resolve(61319701) == [definition(**AIG_HOME)]                  # answered, and remembered
+    assert sdk._resolve_contract(61319701).exchange == 'NYSE'
+
+    def started_now():
+        return sdk_for(Service(accessor_for(db)))
+
+    operator.update(Universe('downloads', [definition(**AIG_SMART)]))         # the correction
+    assert started_now().resolve(61319701) == [definition(**AIG_SMART)]
+    assert started_now()._resolve_contract(61319701).exchange == 'SMART'
+    assert sdk.resolve(61319701) == [definition(**AIG_HOME)]                  # TODAY: the row it remembers
+    assert sdk._resolve_contract(61319701).exchange == 'NYSE'
+
+    operator.update(Universe('downloads', []))                                # ... and the removal
+    assert started_now().resolve(61319701) == []
+    assert sdk.resolve(61319701) == [definition(**AIG_HOME)]                  # TODAY: a row the store no longer holds
+
+    operator.update(Universe('downloads', [definition(**AIG_SMART)]))
+    Trader.clear_portfolio_universe(service.trader)                           # the service's own write
+    assert sdk.resolve(61319701) == [definition(**AIG_SMART)]
+    assert sdk._resolve_contract(61319701).exchange == 'SMART'
+
+
 @pytest.mark.parametrize('path,looks_like_a_path', [
     ('/var/data/mmr.duckdb', True),
     ('/var/data/catalogue', True),            # absolute, whatever the suffix
@@ -407,7 +495,7 @@ def test_a_csv_import_returns_the_number_of_rows_and_leaves_missing_columns_blan
     ('data/mmr.db', False),
     ('', False),
 ])
-def test_which_database_file_the_accessor_opens(monkeypatch, path, looks_like_a_path):
+def test_today_which_database_file_the_accessor_opens(monkeypatch, path, looks_like_a_path):
     """TODAY, pinned by name: a `duckdb_path` that is absolute, starts with `~` or ends in
     `.duckdb` is opened as given; ANYTHING ELSE silently selects the default database
     (a mistyped path reads another catalogue - reader's D55; no refusal exists)."""
@@ -587,15 +675,31 @@ def test_deploy_registers_only_the_conid_it_was_given(db, tmp_path, monkeypatch,
 # ---------------------------------------------------------------------------
 
 def test_two_pairs_with_one_base_currency_are_two_rows_told_apart_by_conid(db):
+    """EUR.USD and EUR.GBP are both held: two rows under the one symbol `EUR`. Each answers its
+    own conId, and the base currency with the quote currency stated is that pair."""
     accessor = accessor_for(db)
     accessor.update(Universe('portfolio', [definition(**EURUSD), definition(**EURGBP)]))
-    sdk = sdk_for(Service(accessor))
+    sdk = sdk_for(Service(accessor, ib=idealpro))
     assert sdk.resolve(12087792, sec_type='CASH') == [definition(**EURUSD)]
     assert sdk.resolve(12087807, sec_type='CASH') == [definition(**EURGBP)]
     assert sdk._resolve_contract(12087807, sec_type='CASH').currency == 'GBP'
+    assert sdk._resolve_contract(12087792, sec_type='CASH').currency == 'USD'
     assert sdk._resolve_contract('EUR', sec_type='CASH', currency='GBP').conId == 12087807
-    with pytest.raises(ValueError, match='Ambiguous contract'):
-        sdk._resolve_contract('EUR', sec_type='CASH')
+    assert sdk._resolve_contract('EUR', sec_type='CASH', currency='USD').conId == 12087792
+
+
+def test_today_a_bare_base_currency_with_two_stored_pairs_is_refused_as_ambiguous(db):
+    """TODAY, pinned by name (BUG-71, the same rule as the single stored pair above): with
+    EUR.USD and EUR.GBP both held, the text `EUR` is refused naming both - the catalogue
+    answers before the pair rule, so what `EUR` means depends on what is held. What a bare
+    base currency SHOULD mean (the pair with USD, or a refusal) is the owner's."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('portfolio', [definition(**EURUSD), definition(**EURGBP)]))
+    service = Service(accessor, ib=idealpro)
+    with pytest.raises(ValueError, match='Ambiguous contract') as refused:
+        sdk_for(service)._resolve_contract('EUR', sec_type='CASH')
+    assert '12087792' in str(refused.value) and '12087807' in str(refused.value)
+    assert service.ib_requests == []
 
 
 # ---------------------------------------------------------------------------

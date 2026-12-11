@@ -101,7 +101,7 @@ def test_a_text_that_names_no_pair_ib_knows_sends_no_order(db, text):
     assert service.orders == []
 
 
-def test_a_currency_hint_on_a_bare_base_names_the_quote_of_the_order(db):
+def test_today_a_currency_hint_on_a_bare_base_names_the_quote_of_the_order_not_of_the_lookup(db):
     """TODAY, pinned by name: resolve() itself completes a bare base with USD whatever the
     currency hint says; the ORDER path then finds no USD row satisfying the hint, asks IB again
     with it, and sends EUR.GBP. `universe add EUR --sectype CASH --currency GBP` has no such
