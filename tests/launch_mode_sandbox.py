@@ -316,13 +316,23 @@ class Sandbox:
                             f'state in {timeout:.0f}s:\n{output_file.read_text()}\n{self._so_far(None, output_file).calls}')
                     time.sleep(0.02)
             finally:
+                # Whether the script was still up is decided HERE, before anything is killed, and
+                # not read from how it died. The teardown signals a whole process group, and a
+                # group does not die in one instant: when the script's foreground child - the
+                # `sleep` of start_mmr.sh's supervision loop - goes a moment before the shell
+                # does, the shell (`set -e`) sees a command fail and EXITS BY ITSELF, status 137,
+                # before its own signal reaches it. Read from the status, a stack that was up and
+                # supervised was then reported as a launcher that "ended by itself" - once in a
+                # few dozen runs on a busy machine (tests/test_launcher_mode.py drives that order
+                # by hand).
+                torn_down = process.poll() is None
                 try:
                     os.killpg(process.pid, signal.SIGKILL)      # leave nothing behind
                 except (ProcessLookupError, PermissionError):
                     pass
                 process.wait()
-        returncode = process.returncode if process.returncode is not None and process.returncode >= 0 else None
-        return self._so_far(returncode, output_file)
+        ended_by_itself = not torn_down and process.returncode is not None and process.returncode >= 0
+        return self._so_far(process.returncode if ended_by_itself else None, output_file)
 
     def _so_far(self, returncode: Optional[int], output_file: Path) -> Run:
         calls = []

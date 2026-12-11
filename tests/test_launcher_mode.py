@@ -35,9 +35,14 @@ HOW
     into the file, follows, with the route by which it writes a mode that resolves live
     (BUG-87), and a third failing statement found while putting it on the real file: on a
     first run the stack is started in the launcher's own mode, not the one the wizard has
-    just written and reported (NEW-WP-20-1). Last: what keeps the sandbox itself closed.
+    just written and reported (NEW-WP-20-1).
+
+    Last: what keeps the sandbox itself closed, and what it reports of a script it tore down.
 """
+import os
+import shlex
 import shutil
+import time
 
 import pytest
 import yaml
@@ -752,3 +757,68 @@ class TestTheSandboxStaysClosed:
         box = Sandbox(tmp_path / 'a directory with spaces')
         with pytest.raises(AssertionError, match='--basetemp'):
             box.entrypoint(start_mmr_stub=True)
+
+
+class TestWhatTheSandboxReportsOfAScriptItToreDown:
+    """``Run.returncode`` is None for a script that was still up when the sandbox tore it
+    down, and every test of a started stack rests on it (``start``: "the launcher ended by
+    itself" otherwise).
+
+    The teardown kills the script's whole process group, and a group does not die in one
+    instant. start_mmr.sh runs under ``set -e`` and spends its life in ``sleep 2``: when that
+    child is killed a moment before the shell, the shell sees a failed command and exits BY
+    ITSELF with status 137, before its own signal arrives. The sandbox used to read "still up"
+    from how the script died, so that order - seen once in some dozens of runs of this file on
+    a busy machine - turned a stack that was up and supervised into a failed test. Here that
+    order is made to happen every time."""
+
+    # What start_mmr.sh is at the moment it is torn down, in five lines: `set -e`, and a loop
+    # around a foreground child. The trap says whether the shell left through its own exit.
+    WAITS = ('#!/bin/bash\n'
+             'set -e\n'
+             'trap \'touch "$HOME/the_shell_ended_by_itself"\' EXIT\n'
+             'while true; do\n'
+             '    sleep 2\n'
+             'done\n')
+
+    @pytest.fixture
+    def waiting(self, box):
+        """(the script, where its foreground child writes its pid, the shell's own-exit marker).
+        The sandbox's `sleep` is replaced by one that says who it is and then really waits."""
+        script = box.root / 'waits.sh'
+        script.write_text(self.WAITS)
+        child, marker = box.home / 'sleep.pid', box.home / 'the_shell_ended_by_itself'
+        (box.bin / 'sleep').write_text(
+            f'#!/bin/sh\necho $$ > {shlex.quote(str(child))}\nexec {shlex.quote(shutil.which("sleep"))} 30\n')
+        return script, child, marker
+
+    def test_a_script_whose_child_is_killed_a_moment_before_it_is_reported_as_still_up(self, box, waiting, monkeypatch):
+        script, child, marker = waiting
+        kill_the_group = os.killpg
+
+        def the_child_first(group, sig):
+            os.kill(int(child.read_text()), sig)                # the foreground child goes first ...
+            patience = time.monotonic() + 20
+            while not marker.exists() and time.monotonic() < patience:
+                time.sleep(0.01)                                # ... and the shell has had time to notice
+            kill_the_group(group, sig)
+
+        monkeypatch.setattr(os, 'killpg', the_child_first)
+        run = box.run(script, until=lambda so_far: child.exists() and child.read_text().strip() != '')
+        assert marker.exists(), 'the order was not the unlucky one: the shell did not leave through its own exit'
+        assert run.returncode is None
+
+    def test_the_same_script_killed_as_one_group_is_reported_as_still_up(self, box, waiting):
+        """The control: the ordinary teardown, in which the shell's own exit is not reached."""
+        script, child, marker = waiting
+        run = box.run(script, until=lambda so_far: child.exists() and child.read_text().strip() != '')
+        assert run.returncode is None
+
+    @pytest.mark.parametrize('status', [0, 3, 137])
+    def test_a_script_that_ended_by_itself_is_reported_with_its_own_status(self, box, status):
+        """Only a script that was UP is None: one that has ended is its status - 137 too,
+        which is a status like another when the script itself chose it."""
+        script = box.root / 'ends.sh'
+        script.write_text(f'#!/bin/bash\necho bye\nexit {status}\n')
+        run = box.run(script)
+        assert run.returncode == status and run.output == 'bye\n'
