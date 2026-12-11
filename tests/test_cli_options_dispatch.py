@@ -120,6 +120,15 @@ def test_no_price_instruction_places_no_order(side):
 # End to end: the real SDK under the command
 # --------------------------------------------------------------------------
 
+# What `options buy|sell` has no words for is left as the server defines it:
+# no stop-loss leg, no owner but the operator, no re-pricing (under `debug`
+# the server moves a limit of 1.00 to 1.10 for a sale and to 0.81 for a
+# purchase), no gate-bypass flag, no overnight permission. Not listed: the
+# intent id and the approver key, which the fix of BUG-73 adds to this call.
+NOT_ASKED_FOR = dict(stop_loss_percentage=0.0, algo_name='global', debug=False, skip_risk_gate=False,
+                     allow_overnight=False)
+
+
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 @pytest.mark.parametrize('words, expiry, strike, right, quantity, limit, market', CASES)
 def test_the_order_that_reaches_the_server_is_the_one_typed(
@@ -138,6 +147,8 @@ def test_the_order_that_reaches_the_server_is_the_one_typed(
     assert (order['limit_price'], order['market_order']) == (limit, market)
     assert order['contract'].conId == 4242
     assert (order['contract'].strike, order['contract'].right) == (strike, right)
+    assert question.multiplier == order['contract'].multiplier == '100'      # asked about, and ordered as, 100 shares
+    assert {name: order[name] for name in NOT_ASKED_FOR} == NOT_ASKED_FOR
 
     said = _printed(capsys)
     assert said['success'] is True

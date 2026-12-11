@@ -15,13 +15,19 @@ option order surfaces as a raw exception.
 Replies here come from the real ``TraderServiceApi`` over the review
 harness's real ``Trader`` and cross the real msgpack / restricted-unpickler
 round trip before the SDK sees them.
+
+Because the server is the real one, this is also where an option order is
+followed all the way to the broker: a reply that says `success` is only as
+good as the order behind it, and the server can be told to move a limit
+price (its ``debug`` flag) without the reply saying so. The first section
+reads the price the fake broker received.
 """
 import json
 
 import pytest
 
 from non_stock_harness import (
-    coordinated_trader, definition, option, pair, placed_orders, run, sdk_over,
+    coordinated_trader, definition, limits_at_the_broker, option, pair, placed_orders, run, sdk_over,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from trader import mmr_cli
@@ -109,7 +115,30 @@ def _service(tmp_path, state, held):
 
 
 # --------------------------------------------------------------------------
-# The server's reply (true today)
+# An order placed in full (true today)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('held, method, action', [
+    (0, 'buy_option', 'BUY'), (0, 'sell_option', 'SELL'),          # opens: a purchase, and a call written
+    (3, 'sell_option', 'SELL'), (-3, 'buy_option', 'BUY'),         # reductions of a long and of a short
+], ids=['buy to open', 'sell to open', 'sell to reduce', 'buy to reduce'])
+def test_an_option_order_placed_in_full_is_at_the_broker_at_the_price_that_was_given(held, method, action, tmp_path):
+    """The server builds the broker's order, and it has a flag (`debug`) under
+    which it moves the limit: 1.00 becomes 1.10 for a sale and 0.81 for a
+    purchase, and the reply is still a success. Nothing in `options buy|sell`
+    asks for that."""
+    trader = coordinated_trader(tmp_path, option(), held=held, gate_enabled=True)
+    service = _Service(trader, rows=[definition(**OPTION_ROW)])
+
+    told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 200.0, 'C', 2, limit_price=1.0)
+
+    assert told.is_success(), told.error
+    assert placed_orders(trader) == [(action, 2.0, 'LMT')]
+    assert limits_at_the_broker(trader) == [1.0]
+
+
+# --------------------------------------------------------------------------
+# The server's reply to an order that crosses the position (true today)
 # --------------------------------------------------------------------------
 
 @pytest.mark.parametrize('state', sorted(HALF_REFUSED))
@@ -123,8 +152,9 @@ def test_the_server_places_the_reduction_and_says_the_opening_half_was_not_place
         pass                                  # what the SDK makes of it is the next section's subject
     reply, = service.replies
 
-    # one order at the broker: the reduction, for what is held and no more
+    # one order at the broker: the reduction, for what is held and no more, at the limit that was given
     assert placed_orders(service.trader) == [(action, reduction, 'LMT')]
+    assert limits_at_the_broker(service.trader) == [1.0]
     outcome = reply.execution_outcome
     assert outcome['reduction']['status'] == 'SUBMITTED' and outcome['reduction']['quantity'] == reduction
     assert outcome['opening']['status'] == HALF_REFUSED[state][1]
@@ -143,6 +173,7 @@ def test_a_typed_sale_of_the_same_option_is_reported_as_a_failure_that_names_wha
     sdk = sdk_over(service)
     sdk._contract_map = {'AUDIT': option()}
     told = sdk.sell('AUDIT', quantity=5, limit_price=1.0, sec_type='OPT')
+    assert placed_orders(service.trader) == [('SELL', 3.0, 'LMT')] and limits_at_the_broker(service.trader) == [1.0]
     assert not told.is_success()
     assert 'PARTIAL' in str(told.error) and HALF_REFUSED[state][1] in str(told.error)
     assert told.obj['reduction']['order_ids'] == [service.trader.placed[0].order.orderId]

@@ -51,6 +51,9 @@ def test_ib_is_asked_for_the_option_that_was_named(right, strike, expiration, as
     # listing of that strike on every exchange.
     assert question.currency == 'USD'
     assert question.exchange == 'SMART'
+    # ... and one with another multiplier is a question about another contract:
+    # '10' is the mini, a tenth of the shares, and IB answers truthfully about it.
+    assert question.multiplier == '100'
 
 
 def test_the_question_names_the_underlying_that_was_asked_for():
@@ -84,12 +87,23 @@ def test_the_contract_to_order_is_the_one_ib_answered_with(right):
     assert (contract.symbol, contract.secType, contract.exchange, contract.currency) == ('AAPL', 'OPT', 'CBOE', 'USD')
     # the terms: the ones that were named
     assert (contract.lastTradeDateOrContractMonth, contract.strike, contract.right) == ('20270115', 7.5, right)
+    # the size: the one that was asked about, which is the one IB answered with
+    assert contract.multiplier == row.multiplier == '100'
 
 
 def test_the_currency_of_the_contract_is_the_listing_s_not_a_constant():
     for currency in ('USD', 'CAD'):
         _, contract = _ask(rows=[_row(currency=currency)])
         assert contract.currency == currency
+
+
+@pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
+def test_the_size_of_contract_asked_about_is_the_size_of_contract_ordered(method):
+    desk = OptionDesk([_row()])
+    getattr(sdk_over(desk), method)('AAPL', '2026-03-20', 250.0, 'C', 3, limit_price=2.5)
+    question, = desk.asked
+    order, = desk.orders
+    assert question.multiplier == order['contract'].multiplier == '100'
 
 
 def test_no_answer_is_a_refusal_naming_the_option():

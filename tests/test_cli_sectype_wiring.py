@@ -89,6 +89,8 @@ def test_buy_and_sell_hand_over_the_instrument_the_side_and_the_size_typed(
     assert (call.kwargs['sec_type'], call.kwargs['exchange'], call.kwargs['currency']) == identity
     assert (call.kwargs['amount'], call.kwargs['quantity'],
             call.kwargs['limit_price'], call.kwargs['market']) == size
+    # nothing the command line has no words for: no stop-loss leg, no re-pricing
+    assert not call.kwargs.get('stop_loss_percentage') and not call.kwargs.get('debug')
 
 
 @pytest.mark.parametrize('side', ['buy', 'sell'])
@@ -151,6 +153,14 @@ def _ib():
     return [definition(**fields) for fields in (EURUSD, EURGBP, ES_DEC, AAPL)]
 
 
+# What `buy` / `sell` were not told is left as the server defines it: no
+# stop-loss leg, no owner but the operator, no re-pricing (under `debug` the
+# server moves a limit price by ten percent or more), no gate-bypass flag, and
+# no overnight permission unless `--overnight` was typed.
+NOT_ASKED_FOR = dict(stop_loss_percentage=0.0, algo_name='global', debug=False, skip_risk_gate=False,
+                     allow_overnight=False)
+
+
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
 def test_a_pair_named_with_its_quote_currency_is_the_pair_ordered(side, action, capsys):
     desk = ListingDesk(ib=_ib())
@@ -161,17 +171,28 @@ def test_a_pair_named_with_its_quote_currency_is_the_pair_ordered(side, action, 
     assert contract.exchange == 'IDEALPRO'                   # a pair is never routed through SMART
     assert (order['action'], order['quantity'], order['equity_amount']) == (action, 20000.0, None)
     assert (order['market_order'], order['limit_price']) == (True, None)
+    assert {name: order[name] for name in NOT_ASKED_FOR} == NOT_ASKED_FOR
     assert _printed(capsys)['success'] is True
 
 
-def test_a_future_named_with_its_exchange_is_the_contract_ordered_with_its_multiplier():
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_a_future_named_with_its_exchange_is_the_contract_ordered_with_its_multiplier(side, action):
     desk = ListingDesk(ib=_ib())
-    _run(sdk_over(desk), 'buy', 'ES', '--sectype', 'FUT', '--exchange', 'CME', '--quantity', '2', '--limit', '5001.25')
+    _run(sdk_over(desk), side, 'ES', '--sectype', 'FUT', '--exchange', 'CME', '--quantity', '2', '--limit', '5001.25')
     order, = desk.orders
     contract = order['contract']
     assert (contract.conId, contract.secType, contract.exchange, contract.multiplier) == (495512563, 'FUT', 'CME', '50')
-    assert (order['action'], order['quantity'], order['limit_price'], order['market_order']) == (
-        'BUY', 2.0, 5001.25, False)
+    assert (order['action'], order['quantity'], order['equity_amount']) == (action, 2.0, None)
+    assert (order['limit_price'], order['market_order']) == (5001.25, False)
+    assert {name: order[name] for name in NOT_ASKED_FOR} == NOT_ASKED_FOR
+
+
+def test_the_overnight_permission_reaches_the_server_only_when_typed():
+    desk = ListingDesk(ib=_ib())
+    words = ('buy', 'EUR', '--sectype', 'CASH', '--currency', 'GBP', '--quantity', '1000', '--limit', '0.86')
+    _run(sdk_over(desk), *words)
+    _run(sdk_over(desk), *words, '--overnight')
+    assert [order['allow_overnight'] for order in desk.orders] == [False, True]
 
 
 def test_without_a_security_type_the_symbol_is_asked_for_as_a_stock():
