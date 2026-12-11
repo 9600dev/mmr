@@ -71,8 +71,10 @@ that was handed over; what the columns leave out is said there).
 SEQUENCES, every one of them:
 
     catalogue.py   (again) the broker's events, time and the life of the process, as
-                   symbols like the caller actions; the FAMILIES (an alphabet, and what is
-                   given before its first symbol) and the SCENARIOS each is explored in
+                   symbols like the caller actions; the caller actions that only a sequence
+                   has (a request made again whatever came after it, a cancel included);
+                   the FAMILIES (an alphabet, and what is given before its first symbol)
+                   and the SCENARIOS each is explored in
     explore.py     the explorer: every sequence over a scenario's alphabet to its depth,
                    shortest first, each in a world of its own, each step judged; a prefix
                    that ends in a symbol that does not apply is dead, and so is everything
@@ -85,9 +87,11 @@ SEQUENCES, every one of them:
 Their tests are ``tests/test_execution_model.py``: one test per scenario. Tier 1 (the default
 suite) is depth 2 where nothing is wrong and depth 1 under each world that refuses new
 exposure; tier 2 (``MMR_EXEC_MODEL_TIER=2``, in shards with ``MMR_EXEC_MODEL_SHARD=i/n``) is
-depth 3 wherever opening is allowed and depth 2 under each world that refuses it, on
-production's own event table; tier 3 (``MMR_EXEC_MODEL_TIER=3``, the nightly run) is tier 2
-and the exit families one symbol deeper under each world that refuses.
+depth 3 wherever opening is allowed (with ONE declared exception: the four scenarios that
+complete the pair matrix, ``catalogue.PAIR_MATRIX``, are 2 deep there) and depth 2 under
+each world that refuses it, on production's own event table; tier 3
+(``MMR_EXEC_MODEL_TIER=3``, the nightly run) is tier 2 and the exit families one symbol
+deeper under each world that refuses.
 
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.

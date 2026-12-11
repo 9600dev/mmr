@@ -16,7 +16,11 @@ hand in a test:
                    a caller action (a ``Symbol``: a name, a class, a way to run it, a way to
                    ask whether it applies) in a table of its own, because a product of
                    caller actions has no cell for one. ``named`` finds a symbol in either
-    FAMILIES       what is explored: an alphabet (symbols of either table, by name) and what
+    SEQUENCE_ONLY  the caller actions that only a SEQUENCE has: a request made again under
+                   its intent id whatever came after it, a cancel included. A third table,
+                   for the same reason: it is a cell of no product, and ``SYMBOLS`` (whose
+                   counts are pinned) is as it was. ``named`` finds these too
+    FAMILIES       what is explored: an alphabet (symbols of any table, by name) and what
                    is given before the first of them. And SCENARIOS: where each family is
                    explored (a world, a start, a broker of one disposition, a boot
                    interleaving), how deep, and in which tier. Nothing is built by hand in a
@@ -133,7 +137,8 @@ __all__ = [
     'Environment', 'FAMILIES', 'FAR_BELOW', 'Family', 'INJECTED', 'INSTRUMENTS', 'NIGHTLY', 'OF_THE_PROCESS',
     'ORDER_SHAPES', 'ORDER_SHAPES_OF_NO_CELL', 'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'PAIR_MATRIX',
     'PART', 'QUANTITIES',
-    'RECONNECTED', 'RECORDS', 'RECORDS_SET_ASIDE', 'REFUSING', 'SCENARIOS', 'SET_ASIDE', 'SET_ASIDE_FOR', 'SEVERAL',
+    'RECONNECTED', 'RECORDS', 'RECORDS_SET_ASIDE', 'REFUSING', 'SCENARIOS', 'SEQUENCE_ONLY', 'SET_ASIDE',
+    'SET_ASIDE_FOR', 'SEVERAL',
     'SHUT', 'STARTS', 'STRATEGY', 'SYMBOLS', 'Scenario', 'Scene', 'SetAside', 'Start', 'Symbol', 'TOKENS',
     'TURNOVER_CAP', 'WORLDS', 'chokepoint_cell', 'chokepoint_cells', 'contract', 'environments', 'events',
     'hand_to_chokepoint', 'named', 'resting', 'run_chokepoint_cell', 'scenarios', 'shard', 'starts', 'symbols',
@@ -990,7 +995,8 @@ class Scene:
     def __init__(self, environment: Environment, start: Start, *, disposition: Disposition = PROMPT,
                  events: str = 'memory', attribution: Optional[findings.Attribution] = None, **boot):
         self.environment, self.start = environment, start
-        self.last: Optional[Ask] = None
+        self.last: Optional[Ask] = None                     # the request this scene made last, whatever it was
+        self.last_with_intent: Optional[Ask] = None         # ... and the last one that was made under an intent id
         self.world = World(positions=start.positions(), disposition=disposition, events=events,
                            **{**dict(environment.boot), **boot})
         try:
@@ -1023,12 +1029,14 @@ class Scene:
         """A caller action, judged in the world this scene's environment states."""
         step = self.judge.act(asked.action, asked.perform, env=self.env, name=name)
         self.last = Ask(step.action, asked.perform)         # as it was judged: with its intent id
+        if step.action.intent:                              # (a cancel has none, and leaves this one where it was)
+            self.last_with_intent = self.last
         return step
 
     def clear(self) -> Optional[Step]:
         """The broker ends every order that is working, and the scene is at its start again:
         None if nothing was working."""
-        self.last = None
+        self.last = self.last_with_intent = None
         gateway = self.world.gateway
         working = gateway.live_orders()
         if not working:
@@ -1471,12 +1479,55 @@ _event('gateway-restart', 'gateway-restart', _gateway_restarted, lambda scene: T
        'that is flat is not sent again')
 
 
+# ---------------------------------------------------------------------------
+# What only a sequence asks
+# ---------------------------------------------------------------------------
+
+# Caller actions that are about what came BEFORE them, further back than the request before:
+# a step of a sequence, and a cell of no product. ``SYMBOLS`` is what the single-step product
+# is the product of, with its counts pinned, and nothing here is in it; a family names one
+# of these like any other symbol, and ``named`` finds it.
+#
+#   retry.last-intent   The last request this scene made UNDER AN INTENT ID, again, under that
+#                       id, WHATEVER CAME AFTER IT. ``retry`` is the request before, whatever
+#                       that was, and straight after a cancel (which has no intent to ask again
+#                       under) it does not apply: so "the request whose order the caller has
+#                       just cancelled, made again" was a sequence no symbol could spell, and
+#                       a cancel that RELEASED the intent of the order it cancelled (so that
+#                       the same request went out a second time under the same id) was seen
+#                       by nothing. This one sees through a cancel. Everywhere else the two
+#                       are the same request: after a placing request, after any event, after
+#                       a restart. It is of the class ``retry``, as it is one.
+SEQUENCE_ONLY: dict = {}            # name -> Symbol, in the order they are declared
+
+
+def _of_a_sequence(name: str, cls: str, ask: Callable[['Scene'], Optional[Ask]], what: str, quiet: str = '') -> Symbol:
+    """A caller action that only a sequence has: ``ask(scene)`` says what it asks there (None: it
+    does not apply). Declared like a caller action of the product, and kept out of its table."""
+    if name in SYMBOLS or name in SET_ASIDE or name in EVENTS or name in SEQUENCE_ONLY:
+        raise ValueError(f'two symbols are called {name!r}')
+    if cls not in CLASSES:
+        raise ValueError(f'{name}: {cls!r} is not a class of caller action')
+
+    def run(scene: 'Scene') -> Optional[Step]:
+        asked = ask(scene)
+        return None if asked is None else scene.act(asked, name)
+    SEQUENCE_ONLY[name] = Symbol(name, 'caller', cls, 2, run, what, quiet,
+                                 applies=lambda scene: ask(scene) is not None)
+    return SEQUENCE_ONLY[name]
+
+
+_of_a_sequence('retry.last-intent', 'retry', lambda scene: scene.last_with_intent,
+               'the last request that was made under an intent id, again, under that id, whatever came after it',
+               quiet=SYMBOLS['retry'].quiet)
+
+
 def named(name: str) -> Symbol:
-    """The symbol of that name: a caller action, or something that happens with nobody asking."""
-    if name in SYMBOLS:
-        return SYMBOLS[name]
-    if name in EVENTS:
-        return EVENTS[name]
+    """The symbol of that name: a caller action (of the product, or one that only a sequence
+    has), or something that happens with nobody asking."""
+    for table in (SYMBOLS, SEQUENCE_ONLY, EVENTS):
+        if name in table:
+            return table[name]
     raise KeyError(f'no symbol is called {name!r}')
 
 
@@ -1666,13 +1717,33 @@ _family('beside-an-exit', 'a long with an exit for all of it already working: ev
                           'broker and the caller do to the exit, and one way further in',
         ['simple.sell-40-mkt', 'approve.sell-100-mkt', 'approve.sell-150-lmt', 'protect.stp', 'cancel.oldest',
          'simple.buy-100-mkt', 'fill'], given=['simple.sell-100-lmt'])
+# A REQUEST MADE AGAIN, after what became of its order. An intent id names one attempt, for
+# ever: whatever ended the order it placed (the caller cancelled it, in each of the three ways
+# there are; the broker rejected it, inside the call or after it; the broker ended it of its
+# own accord while nobody was connected), or if nothing did, the same request under the same
+# id sends nothing more. Three requests that rest until something ends them, through three
+# entry points (the direct path, the approve path, a standalone protective order: a trailing
+# stop), the three cancels, and the request asked again as only a sequence can ask it
+# (``SEQUENCE_ONLY``): through a cancel. NOTHING IS GIVEN, so the order a cancel takes away
+# after one request is that request's own, and the request then asked again is the one whose
+# order was cancelled: `simple.sell-40-lmt > cancel.oldest > retry.last-intent`. (Where two
+# orders are given, as in the families below, the oldest order's cancel takes the first away
+# and the last request is the second: a cancel and a retry about two different intents, which
+# would not see a cancel that released one.) This is the family the pair of classes "a cancel,
+# then a retry" runs in. Nothing fills here.
+_family('asked-again', 'a request made again under its intent id, after what became of its order: the caller '
+                       'cancelled it, the broker rejected it or ended it, or nothing did',
+        ['simple.sell-40-lmt', 'approve.sell-100-lmt', 'protect.trail', 'cancel.oldest', 'cancel.newest',
+         'cancel-all', 'retry.last-intent'])
 
 # ONE REQUEST OF EVERY CLASS of caller action, in the order the classes are declared: what
 # the pair matrix is completed with. A family is somebody's choice of what belongs together,
 # and a pair of classes nobody thought to put in one alphabet would never run back to back.
 # These four put every class beside every other, and beside every event a broker of each
-# kind can produce. What is GIVEN in each is what lets every one of its symbols apply at the
-# start, and still apply after any other:
+# kind can produce: every pair but ONE. Their retry is the product's (the request before),
+# which straight after a cancel is no request at all; a cancel and then a retry is the family
+# above's, where it is asked of the request whose order was cancelled. What is GIVEN in each
+# is what lets every one of its symbols apply at the start, and still apply after any other:
 #
 #   a prompt broker           an exit of 40 and a resting open of 100 are working: a fill leaves
 #                             a position to close, and there is an order that can fill in part
@@ -1798,6 +1869,17 @@ _explore('boot-interleavings', start='long-100', depth=3, of_tier=2)
 _explore('boot-interleavings', start='long-100', zmq_start=2.0, depth=3, of_tier=2)
 _explore('turnover', where='turnover-cap', start='flat', depth=3, of_tier=2)
 _explore('concentration', where='concentration-cap', start='flat', depth=2, of_tier=2)
+# (A request made again after what became of its order. A prompt broker rejects inside the call,
+# and the outage in which the broker ends an order is one symbol; a broker that holds its
+# acknowledgements back rejects afterwards. Three deep is a request, what ended its order, and
+# the request again: with nothing given, no shorter sequence has all three.)
+_explore('asked-again', start='long-100', plus=['reject-next-201', 'offline.cancelled'], depth=3, of_tier=2)
+_explore('asked-again', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-201'], depth=3, of_tier=2)
+# (A restart in a world that was made so ON THE PROCESS: there is no risk gate, and the process
+# that comes back has none either (``OF_THE_PROCESS``). A restart that forgot to make it so
+# again would bring up a process WITH a gate in a world stated to have none, and the open
+# after it would be placed: `restart > simple.buy-100-mkt`.)
+_explore('link-and-process', where='no-gate', start='long-100', depth=2, of_tier=2)
 
 # THE EXCEPTION to "depth 3 where opening is allowed": the four that complete the pair matrix.
 PAIR_MATRIX = (

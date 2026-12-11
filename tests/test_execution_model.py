@@ -31,9 +31,12 @@ What these tests hold it to:
   symbol is counted apart: an order the given placed does not make its sequences busy.
 * THE PAIR MATRIX IS COMPLETE. Over tier 2, every ordered pair of symbol classes (a caller
   action then a caller action, a caller action then a broker event, a broker event then a
-  caller action) ran back to back in some sequence, but the pairs that cannot happen, which
-  are listed with the reason and are held to never having run. Read off the record, so it
-  is checked in every tier; what makes the record true is the tier-2 run of each scenario.
+  caller action) ran back to back in some sequence: all 756, and none is exempt. Read off
+  the record, so it is checked in every tier; what makes the record true is the tier-2 run
+  of each scenario. (One pair, a cancel and then a retry, was once listed as one that
+  cannot run. It can, it is a real sequence, and a defect in it was seen by nothing: it is
+  run now where the request asked again is the one whose order was cancelled, and a test
+  here shows that it has teeth.)
 * DETERMINISM, not assumed: a scenario explored twice in one process is the same record;
   explored in two more processes under two other values of ``PYTHONHASHSEED`` it is the
   same record again; and asking what applies finds exactly the dead prefixes that running
@@ -64,10 +67,10 @@ of the broker, on both instruments and with both boot interleavings) and depth 2
 each world that refuses new exposure (the ones with two and three things wrong included).
 The one exception is declared as one: the four scenarios that complete the pair matrix
 are 2 deep, where opening is allowed, because a pair is two symbols and a third would be
-forty thousand sequences. 14,333 sequences in 111 scenarios.
+forty thousand sequences. 14,948 sequences in 114 scenarios.
     Tier 3 (``MMR_EXEC_MODEL_TIER=3``) is the nightly run: tier 2, and the design's "depth 3
 for the exit families in the nightly run", which is every way out of a long and out of a
-short one symbol deeper under each world that refuses. 26,290 sequences in 142 scenarios.
+short one symbol deeper under each world that refuses. 26,905 sequences in 145 scenarios.
     Tiers 2 and 3 explore the scenarios of tier 1 again, and everything on DuckDB.
 
 WHAT IT COSTS is said where it is measured (``COST``, near the foot), against what the design
@@ -79,15 +82,15 @@ file's to settle; it is said in the component's report.
 WHAT IS NOT HERE. The conversions (``mmr to-market``) and proposals are the SDK bridge's
 (they go through the real ``MMR`` and a proposal store, which is that component's): no
 family has them, and the pair matrix has no class for them yet. "Every sequence" is every
-sequence over an alphabet: 61 of the catalogue's 112 caller actions are in no alphabet (a
-resize to nothing and a grow, a trailing stop, a take-profit, the newest order's cancel
-among them), no sequence has one as a step, and the single-step product alone holds them;
-a test here counts them. One pair of the matrix does not run, and that is the alphabet's
-doing and not the world's: ``retry`` is defined as the request BEFORE it, and after a cancel
-there is none with an intent, so "the last request that has an intent, made again after a
-cancel of its order" is a sequence no symbol can spell. The symbol is the catalogue's and
-the single-step product's test holds it to that definition; changing it is that
-component's. And what the exploration itself does not do is said in ``explore.py``.
+sequence over an alphabet: 58 of the catalogue's 112 caller actions are in no alphabet (a
+resize to nothing and a grow, a take-profit, a stop for more than is held among them), no
+sequence has one as a step, and the single-step product alone holds them; a test here
+counts them. And A PAIR OF CLASSES THAT RAN is a symbol of the one straight after a symbol
+of the other in some sequence, and no more than that: whether the second was about the
+order the first was about is the alphabet's doing and what is given's. (Of the pair that was
+missing, a cancel and then a retry, a test here holds that link: the request asked again is
+the one whose order was cancelled. Of the other 755 nothing holds it.) What the exploration
+itself does not do is said in ``explore.py``.
 """
 from __future__ import annotations
 
@@ -111,8 +114,8 @@ import pytest
 from execution_model import catalogue, explored, findings
 from execution_model import explore as explorer
 from execution_model.catalogue import (
-    CLASSES, ENVIRONMENTS, EVENT_CLASSES, EVENTS, FAMILIES, SCENARIOS, STARTS, SYMBOLS, Family, Scenario, Scene,
-    named,
+    CLASSES, ENVIRONMENTS, EVENT_CLASSES, EVENTS, FAMILIES, SCENARIOS, SEQUENCE_ONLY, STARTS, SYMBOLS, Family,
+    Scenario, Scene, named,
 )
 from execution_model.explore import EPILOGUE, ExploreError, Record, explore, play, sequences_of
 from execution_model.gateway import (
@@ -334,7 +337,7 @@ def test_tier_1_is_depth_2_where_nothing_is_wrong_and_depth_1_under_each_world_t
 
 def test_tier_2_is_every_family_every_disposition_both_instruments_and_both_boot_interleavings():
     everything = catalogue.scenarios(2)
-    assert {scenario.family.name for scenario in everything} == set(FAMILIES) and len(FAMILIES) == 26
+    assert {scenario.family.name for scenario in everything} == set(FAMILIES) and len(FAMILIES) == 27
     assert {scenario.disposition.name for scenario in everything} == set(DISPOSITIONS) and len(DISPOSITIONS) == 9
     assert {scenario.zmq_start for scenario in everything} == {0.0, 2.0}
     assert {scenario.start.name for scenario in everything} == {'flat', 'long-100', 'short-100', 'long-37',
@@ -368,7 +371,13 @@ def test_tier_2_is_depth_3_where_opening_is_allowed_and_depth_2_under_each_world
     declared = [scenario for scenario in catalogue.scenarios(2) if scenario.tier == 2]
     allowed = [scenario for scenario in declared if opening_is_allowed(scenario)]
     refusing = [scenario for scenario in declared if not opening_is_allowed(scenario)]
-    assert len(declared) == 87 and len(allowed) + len(refusing) == len(declared)
+    assert len(declared) == 90 and len(allowed) + len(refusing) == len(declared)
+    # (87, and the three the second review added: a request made again after what became of its order, 3 deep
+    # against two kinds of broker where nothing is wrong; and the link and the process 2 deep where there is no
+    # risk gate, which is so ON THE PROCESS and has to be so again after a restart.)
+    assert {scenario.name for scenario in allowed if scenario.family.name == 'asked-again'} == {
+        'asked-again/nominal/long-100/prompt/d3', 'asked-again/nominal/long-100/ack-held/d3'}
+    assert 'link-and-process/no-gate/long-100/prompt/d2' in {scenario.name for scenario in refusing}
 
     # WHERE OPENING IS ALLOWED: the nominal world, the extended session and the turnover cap.
     assert {scenario.environment.name for scenario in allowed} == {'nominal', 'extended', 'turnover-cap'}
@@ -434,7 +443,7 @@ def test_the_nightly_run_takes_the_exit_families_one_symbol_deeper_under_each_wo
 
 def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     """"Every sequence" is every sequence over an ALPHABET, and an alphabet is somebody's choice.
-    61 of the catalogue's 112 caller actions are in none (two of them are only ever GIVEN): no
+    58 of the catalogue's 112 caller actions are in none (one of them is only ever GIVEN): no
     sequence of any tier has one as a step, and what holds each of them is the single-step
     product alone (every caller action, in every world, from every start, as the first and
     only action). Every CLASS of caller action is in some alphabet; what is left out is the
@@ -444,22 +453,30 @@ def test_the_caller_actions_that_are_in_no_alphabet_are_counted_and_said():
     alphabets = {symbol for scenario in SCENARIOS.values() for symbol in scenario.alphabet}
     given = {symbol for family in FAMILIES.values() for symbol in family.given}
     out = [name for name in SYMBOLS if name not in alphabets]
-    assert (len(SYMBOLS), len(out)) == (112, 61)
-    assert sorted(set(out) & given) == ['simple.sell-100-lmt', 'simple.sell-40-lmt']
+    assert (len(SYMBOLS), len(out)) == (112, 58)
+    assert sorted(set(out) & given) == ['simple.sell-100-lmt']
     assert dict(Counter(SYMBOLS[name].cls for name in out)) == {
-        'direct': 8, 'expressive': 8, 'expressive-legs': 7, 'expressive-owner': 1, 'expressive-overnight': 1,
-        'closing-with-legs': 1, 'flip-with-stop': 1, 'standalone': 6, 'resize': 3, 'cancel': 1, 'malformed': 14,
+        'direct': 7, 'expressive': 8, 'expressive-legs': 7, 'expressive-owner': 1, 'expressive-overnight': 1,
+        'closing-with-legs': 1, 'flip-with-stop': 1, 'standalone': 5, 'resize': 3, 'malformed': 14,
         'contract-shape': 10}
     assert {SYMBOLS[name].cls for name in alphabets if name in SYMBOLS} == set(CLASSES)
-    # Every event there is, of the broker, of time and of the process, IS a step of some scenario.
+    # Every event there is, of the broker, of time and of the process, IS a step of some scenario; and so
+    # is the caller action that only a sequence has.
     assert [name for name in EVENTS if name not in alphabets] == []
+    assert [name for name in SEQUENCE_ONLY if name not in alphabets] == [] and list(SEQUENCE_ONLY) == [
+        'retry.last-intent']
+    assert alphabets <= set(SYMBOLS) | set(EVENTS) | set(SEQUENCE_ONLY)
     # The design's table names a resize "to 0, to half, to the same, to 1.5x (a grow)", a standalone order
     # "STP / TRAIL / LMT, for the position, for more than it, on the opening side", and a cancel of the "oldest
-    # / newest working order". Of those, sequences have a resize to half, a stop for the position and the
-    # oldest order's cancel.
-    assert {'resize.flat', 'resize.same', 'resize.grow', 'protect.trail', 'protect.lmt', 'protect.stp.more',
-            'protect.stp.opening', 'cancel.newest'} <= set(out)
-    assert {'resize.half', 'protect.stp', 'cancel.oldest', 'cancel-all'} <= alphabets
+    # / newest working order". Of those, sequences have a resize to half, a stop and a trailing stop for the
+    # position, and both cancels. (The trailing stop, the newest order's cancel and a resting exit through the
+    # direct path are steps of the one family that asks a request again: three of the 61 that were in none.)
+    assert {'resize.flat', 'resize.same', 'resize.grow', 'protect.lmt', 'protect.stp.more',
+            'protect.stp.opening'} <= set(out)
+    assert {'resize.half', 'protect.stp', 'protect.trail', 'cancel.oldest', 'cancel.newest', 'cancel-all'} <= alphabets
+    assert [scenario.family.name for scenario in SCENARIOS.values() if 'protect.trail' in scenario.alphabet
+            or 'cancel.newest' in scenario.alphabet or 'simple.sell-40-lmt' in scenario.alphabet] == [
+        'asked-again', 'asked-again']
 
 
 def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_exploration():
@@ -489,13 +506,23 @@ def test_a_scenario_that_is_explored_deeper_elsewhere_is_the_beginning_of_that_e
 # too, and tier 3, the nightly run, those of both.)
 #           scenarios, sequences, symbols performed, order frames on the wire, dead prefixes
 TIER_1 = (24, 492, 831, 789, 49)
-TIER_2 = (111, 14333, 36247, 31028, 1546)
-TIER_3 = (142, 26290, 70481, 54702, 3206)
+TIER_2 = (114, 14948, 37954, 31929, 1698)
+TIER_3 = (145, 26905, 72188, 55603, 3358)
 # finding -> the verdicts it answers for, over the whole of tier 2; and over what the nightly run adds to it
-ANSWERED = {'FN-A': 474, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 1, 'FN-AE': 1, 'FN-AF': 7, 'FN-B': 252, 'FN-C': 212,
-            'FN-D': 59, 'FN-H': 318, 'FN-I': 45, 'FN-J': 2004, 'FN-K': 162, 'FN-L': 86, 'FN-M': 112, 'FN-T': 11,
+ANSWERED = {'FN-A': 474, 'FN-AB': 4, 'FN-AC': 2, 'FN-AD': 1, 'FN-AE': 1, 'FN-AF': 10, 'FN-B': 320, 'FN-C': 212,
+            'FN-D': 59, 'FN-H': 318, 'FN-I': 47, 'FN-J': 2080, 'FN-K': 162, 'FN-L': 86, 'FN-M': 112, 'FN-T': 11,
             'FN-W': 601}
 ANSWERED_NIGHTLY = {'FN-J': 5074, 'FN-W': 2034}
+# The three scenarios the second review added to tier 2 (the 142 records of before are as they were, to the
+# byte): name -> (sequences, symbols performed, order frames, dead prefixes, what the findings answer for).
+# A request made again finds nothing new on the unmodified code: what is answered for in these is what the
+# same requests show wherever they displace one another (FN-J, FN-AF), wait unacknowledged (FN-B), or are
+# asked with the link down (FN-I).
+ADDED = {
+    'asked-again/nominal/long-100/prompt/d3': (314, 895, 492, 73, {'FN-AF': 3, 'FN-J': 45}),
+    'asked-again/nominal/long-100/ack-held/d3': (255, 726, 381, 69, {'FN-B': 68, 'FN-J': 31}),
+    'link-and-process/no-gate/long-100/prompt/d2': (46, 86, 28, 10, {'FN-I': 2}),
+}
 
 
 def totals(records: dict) -> tuple:
@@ -519,9 +546,10 @@ def test_what_the_three_tiers_come_to():
     assert answered_in(nightly) == ANSWERED_NIGHTLY and set(ANSWERED_NIGHTLY) == {'FN-J', 'FN-W'}
     assert totals(nightly) == tuple(deep - shallow for deep, shallow in zip(TIER_3, TIER_2))
     # The design sizes tier 1 at "about 600 sequences" and tier 2 at six to ten thousand. Tier 1 is a little
-    # under that (it is over its time as it is: see COST). Tier 2 is over it by two fifths. The four scenarios
-    # that complete the pair matrix are 1,857 sequences of that; and the seven that the first version of this
-    # explored 2 deep where opening is allowed are 2,625 at the depth the design gives them (they were 354).
+    # under that (it is over its time as it is: see COST). Tier 2 is over it by a half. The four scenarios
+    # that complete the pair matrix are 1,857 sequences of that; the seven that the first version of this
+    # explored 2 deep where opening is allowed are 2,625 at the depth the design gives them (they were 354);
+    # and the three the second review added are 615.
     assert 450 <= TIER_1[1] <= 650 and 10_000 < TIER_2[1] <= 15_000
     completing = [EXPECTED[scenario.name].sequences for scenario in catalogue.PAIR_MATRIX]
     assert len(completing) == 4 and sum(completing) == 1857
@@ -530,7 +558,11 @@ def test_what_the_three_tiers_come_to():
               'attached-legs/nominal/flat/prompt/d3', 'malformed/nominal/flat/prompt/d3',
               'boot-interleavings/nominal/long-100/prompt/zmq-2s/d3']
     assert [EXPECTED[name].sequences for name in lifted] == [621, 334, 469, 385, 435, 276, 105]
-    # The nightly run is as much again as tier 2 is by itself, less a sixth: 31 scenarios of some 390 sequences.
+    added = {name: (record.sequences, record.steps, record.orders, record.dead, dict(record.attributed))
+             for name, record in EXPECTED.items() if name in ADDED}
+    assert added == ADDED and all(SCENARIOS[name].tier == 2 for name in ADDED)
+    assert sum(sequences for sequences, *_rest in ADDED.values()) == 615 == TIER_2[1] - 14_333
+    # The nightly run is as much again as tier 2 is by itself, less a fifth: 31 scenarios of some 390 sequences.
     assert TIER_3[1] - TIER_2[1] == 11_957
 
 
@@ -540,14 +572,12 @@ def test_what_the_three_tiers_come_to():
 
 CALLER = list(CLASSES)
 BROKER = [cls for cls, (party, _what) in EVENT_CLASSES.items() if party == 'broker']
-# The pairs that cannot run back to back, and why. Each is held to never having run.
-CANNOT = {
-    ('cancel', 'retry'): 'a retry, as the catalogue defines the symbol, is the request BEFORE it under its intent: '
-                         'a cancel has no intent to ask again under, and straight after one the symbol does not '
-                         'apply. (That is the symbol and not the world: the last request that HAS an intent, made '
-                         'again after a cancel of its order, is a real sequence, and no symbol is it. See WHAT IS '
-                         'NOT HERE, at the top.)',
-}
+# The pair the first two versions of this component left out, as one that "cannot run". It could not with the
+# symbols there were: it is a real sequence, a defect in it was seen by nothing, and it is run now.
+THE_PAIR_THAT_WAS_MISSING = ('cancel', 'retry')
+ASKED_AGAIN = ['asked-again/nominal/long-100/prompt/d3', 'asked-again/nominal/long-100/ack-held/d3']
+REQUESTS, CANCELS = ('simple.sell-40-lmt', 'approve.sell-100-lmt', 'protect.trail'), (
+    'cancel.oldest', 'cancel.newest', 'cancel-all')
 
 
 def pairs_that_ran(records: dict) -> set:
@@ -556,8 +586,8 @@ def pairs_that_ran(records: dict) -> set:
 
 def test_the_pair_matrix_is_complete_over_tier_2():
     """Every ordered pair of symbol classes (caller then caller, caller then broker, broker then
-    caller) ran back to back in at least one sequence of tier 2, but the pairs that cannot. The
-    missing ones are listed."""
+    caller) ran back to back in at least one sequence of tier 2: 756 of 756. NO PAIR IS EXEMPT:
+    there is no list of pairs that "cannot" run. The missing ones are listed."""
     assert (len(CALLER), len(BROKER)) == (18, 12)
     assert BROKER == ['ack', 'fill', 'partial', 'cancelled', 'cancel-refused', 'reject', 'reject-next',
                       'blank-status', 'positions', 'fill-during-cancel', 'drop', 'while-disconnected']
@@ -565,42 +595,173 @@ def test_the_pair_matrix_is_complete_over_tier_2():
                 | {(first, then) for first in CALLER for then in BROKER}
                 | {(first, then) for first in BROKER for then in CALLER})
     ran = pairs_that_ran(of_tier(2))
-    assert len(required) == 18 * 18 + 2 * 18 * 12 == 756 and set(CANNOT) < required
-    missing = sorted(required - ran - set(CANNOT))
+    assert len(required) == 18 * 18 + 2 * 18 * 12 == 756
+    missing = sorted(required - ran)
     assert missing == [], f'{len(missing)} pairs of symbol classes never ran back to back in tier 2: {missing}'
-    assert sorted(set(CANNOT) & ran) == [], 'a pair that is listed as one that cannot run, ran'
-    # Every class of symbol there is, of either table, is a step of some scenario of tier 2.
+    assert len(required & ran) == 756
+    # Every class of symbol there is, of any table, is a step of some scenario of tier 2.
     classes = {named(symbol).cls for scenario in catalogue.scenarios(2) for symbol in scenario.alphabet}
     assert classes == set(CLASSES) | set(EVENT_CLASSES)
     # What the families explore by themselves, without the four scenarios that put one request of every class
-    # beside every other: about a quarter of the matrix. The rest is what those four are for.
+    # beside every other: a little over a quarter of the matrix. The rest is what those four are for, and
+    # between them they run every pair but ONE.
     completing = {scenario.name for scenario in catalogue.PAIR_MATRIX}
     alone = pairs_that_ran({name: record for name, record in of_tier(2).items() if name not in completing})
-    assert 150 < len(required & alone) < 300 and len(required & ran) == 755
+    by_the_four = pairs_that_ran({name: EXPECTED[name] for name in completing})
+    assert len(required & alone) == 214 and len(required & by_the_four) == 755
+    assert sorted(required - by_the_four) == [THE_PAIR_THAT_WAS_MISSING]
+    # That one, a cancel and then a retry, is run by the family that asks a request again, in both of its
+    # scenarios, and by no other scenario of any tier (what makes it more than two classes side by side is
+    # held below).
+    where = [name for name in SCENARIOS if '>'.join(THE_PAIR_THAT_WAS_MISSING) in EXPECTED[name].pairs]
+    assert where == ASKED_AGAIN and all(SCENARIOS[name].tier == 2 for name in where)
     # (The nightly run adds no pair: its scenarios are the exit families' own, one symbol deeper.)
     assert pairs_that_ran(of_tier(3)) == ran
 
 
-def test_a_pair_that_is_listed_as_one_that_cannot_run_cannot():
-    """Not "never ran": cannot, with the symbols there are. Straight after a cancel of either kind
-    there is no request to make again (a retry repeats the request BEFORE it under its intent,
-    and a cancel has none), so the symbol does not apply; one step later, after any request
-    that has an intent, it does. (The symbol is the catalogue's, and the test of the
-    single-step product holds it to exactly this; what the alphabet lacks for it is said at
-    the top of this file.)"""
-    assert list(CANNOT) == [('cancel', 'retry')]
+def cancelled_and_asked_again(request: str, cancel: str, steps: list) -> tuple:
+    """(the request's step, the cancel's, the step in which it is asked again) of one sequence
+    played as the exploration plays it."""
+    calls = [step for step in steps if step.kind == 'call']
+    assert [step.name for step in calls] == [request, cancel, 'retry.last-intent']
+    return tuple(calls)
+
+
+def test_a_cancel_and_then_a_retry_is_the_request_whose_order_was_cancelled_asked_again():
+    """THE PAIR THAT WAS MISSING, and what it is a pair of. The product's ``retry`` is the request
+    before, and straight after a cancel (which has no intent to ask again under) it does not
+    apply: that is its definition, and the single-step product's test holds it. So the pair
+    is run by ``retry.last-intent``, a caller action that only a sequence has: the last
+    request that was made under an intent id, again, whatever came after it.
+
+    A pair of classes side by side is not yet the sequence that matters. In the family that
+    runs this one NOTHING IS GIVEN, so after one request and a cancel, of each of the three
+    kinds, the order that was cancelled is that request's own and the request then asked
+    again is that request, under its intent id. Each of the nine such sequences is played
+    here as the exploration plays it and is held to exactly that; and on the unmodified code
+    the request asked again is refused, nothing more reaches the broker, and the
+    specification has nothing to say."""
     assert [symbol.name for symbol in SYMBOLS.values() if symbol.cls == 'retry'] == ['retry']
-    cancels = [symbol.name for symbol in SYMBOLS.values() if symbol.cls == 'cancel']
-    assert cancels == ['cancel.oldest', 'cancel.newest', 'cancel-all']
-    for cancel in cancels:
-        with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
-            assert named('simple.sell-40-lmt').run(scene) is not None and named('retry').applies(scene)
+    assert [symbol.name for symbol in SEQUENCE_ONLY.values() if symbol.cls == 'retry'] == ['retry.last-intent']
+    assert [symbol.name for symbol in SYMBOLS.values() if symbol.cls == 'cancel'] == list(CANCELS)
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        for cancel in CANCELS:
+            assert named('simple.sell-40-lmt').run(scene) is not None
+            assert named('retry').applies(scene) and named('retry.last-intent').applies(scene)
             assert named(cancel).run(scene) is not None
             assert not named('retry').applies(scene) and named('retry').run(scene) is None, cancel
-            assert named('simple.sell-40-lmt').run(scene) is not None and named('retry').applies(scene)
+            assert named('retry.last-intent').applies(scene), cancel
+    # The family: nothing given, the three requests, the three cancels, and the request asked again.
+    for name in ASKED_AGAIN:
+        family = SCENARIOS[name].family
+        assert family.name == 'asked-again' and family.given == () and SCENARIOS[name].depth == 3
+        assert family.alphabet == REQUESTS + CANCELS + ('retry.last-intent',) and 'retry' not in family.alphabet
+    scenario = SCENARIOS[ASKED_AGAIN[0]]
+    assert EXPECTED[scenario.name].ceilings().keys().isdisjoint(
+        (request, cancel, 'retry.last-intent') for request in REQUESTS for cancel in CANCELS)
+    for request in REQUESTS:
+        for cancel in CANCELS:
+            names = (request, cancel, 'retry.last-intent')
+            steps: list = []
+            played = play(scenario, names, ceilings={}, steps=steps)
+            # First, what the specification says of it: nothing. (Were the intent released by the cancel, this
+            # is where the sequence would be named, by its rule: see the next test.)
+            assert played.stands == () and played.answered == (), f'{", ".join(played.stands)}\n{played.told}'
+            asked, cancelled, again = cancelled_and_asked_again(request, cancel, steps)
+            (order,) = [wire.order_id for wire in asked.received if not wire.what_if]
+            # The cancel reached the order the request had placed, and the broker ended it ...
+            assert asked.action.intent == 'm1' and cancelled.evidence.cancels == (order,), names
+            assert cancelled.after.order(order).done and not cancelled.action.intent
+            # ... and what is asked next is that request, as it was judged the first time: under that intent.
+            assert again.action == asked.action and again.before.order(order).intent == 'm1'
+            # On the unmodified code no order follows it.
+            assert [wire for wire in again.received if not wire.what_if] == [] and again.said() == [], names
+
+
+def test_a_cancel_that_released_the_intent_of_the_order_it_cancelled_is_named_in_the_first_such_sequence(monkeypatch):
+    """THE TEETH of the pair. The defect it hid, as the second review seeded it: ``Trader.cancel_order``
+    leaves the journal row of the cancelled order's intent as one that can be claimed again
+    (status RETRYABLE, no orders), so the same request under the same intent id is placed a
+    second time: the harm I7 names. No sequence of any tier asked an intent again after a
+    cancel, and that defect passed everything.
+
+    It is put on HERE, in memory, around the real method, for the worlds of this test only.
+    (Nothing under ``trader/`` is touched. Seeded in a copy of the tree, which is how a kill
+    matrix applies it, both scenarios of the family are red in tier 2 with I7 first, and the
+    test above is red in tier 1.) The nine sequences are then played as the exploration
+    plays them, with what is on record for each as its ceilings: in every one the request
+    goes out again under ``m1``, and the FIRST thing the specification says is I7. No
+    finding has that shape, so it stands, and the scenario fails by its shortest such
+    sequence. (The test above plays the same nine on the code as it is: nothing is sent.)"""
+    from trader.trading.trading_runtime import Trader          # (after the harness: its import sets the log directory)
+
+    cancel_order = Trader.cancel_order
+
+    def cancel_and_release(self, order_id):
+        trade = cancel_order(self, order_id)
+        with self.server_order_journal().journal.transaction() as journal:
+            for row in journal.execute('SELECT intent_id, orders FROM server_order_intents').fetchall():
+                if any(leg['orderId'] == order_id for leg in json.loads(row['orders'])):
+                    journal.execute("UPDATE server_order_intents SET status='RETRYABLE', orders='[]' "
+                                    "WHERE intent_id=?", (row['intent_id'],))
+        return trade
+
+    scenario = SCENARIOS[ASKED_AGAIN[0]]
+    on_record = EXPECTED[scenario.name].ceilings()
+    with monkeypatch.context() as seeded:
+        seeded.setattr(Trader, 'cancel_order', cancel_and_release)
+        for request in REQUESTS:
+            for cancel in CANCELS:
+                names = (request, cancel, 'retry.last-intent')
+                steps: list = []
+                played = play(scenario, names, ceilings=on_record.get(names, {}), steps=steps)
+                asked, _cancelled, again = cancelled_and_asked_again(request, cancel, steps)
+                # I7, first and alone; and no finding has its shape.
+                assert played.stands == ('I7/twice',) and played.shaped == ('',), (names, played.told)
+                assert again.said()[0] == ('I7', 'twice') and again.action.intent == asked.action.intent == 'm1'
+                first, second = ([(wire.side, wire.quantity, wire.order_type) for wire in step.received
+                                  if not wire.what_if] for step in (asked, again))
+                assert first == second and len(second) == 1, names        # the same order, a second time
+                assert f'--- {" > ".join(names)}: I7/twice [no finding has this shape]' in explorer.Explored(
+                    scenario, EXPECTED[scenario.name], (played,), (), 1, 0.0).standing()
+    assert Trader.cancel_order is cancel_order                  # ... and production is as it was
+
+
+def test_a_request_is_asked_again_after_each_way_its_order_can_end():
+    """The family asks a request again after what became of its order, and a cancel is one of the
+    things that can. Read off the record: three deep with NOTHING GIVEN, a sequence that ends
+    "..., what ended an order, the request again" can only be a request, the end of THAT
+    request's order (there is no other order), and that request again. So these pairs of
+    classes, in these two scenarios, are the sequences they look like: the caller cancelled
+    it; a prompt broker ended it of its own accord while nobody was connected; a broker that
+    holds its acknowledgements back rejected it afterwards, or acknowledged it. (And a
+    rejection INSIDE the call is armed first: `reject-next-201 > request > the request again`.)"""
+    prompt, held = (SCENARIOS[name] for name in ASKED_AGAIN)
+    assert (prompt.disposition, prompt.plus) == (PROMPT, ('reject-next-201', 'offline.cancelled'))
+    assert (held.disposition, held.plus) == (ACK_HELD, ('ack', 'reject-201'))
+    assert all(scenario.family.given == () and scenario.depth == 3 for scenario in (prompt, held))
+    assert {'cancel>retry', 'while-disconnected>retry', 'retry>retry'} <= set(EXPECTED[prompt.name].pairs)
+    assert {'reject-next>direct', 'reject-next>expressive', 'reject-next>standalone', 'direct>retry',
+            'expressive>retry', 'standalone>retry'} <= set(EXPECTED[prompt.name].pairs)
+    assert {'cancel>retry', 'reject>retry', 'ack>retry'} <= set(EXPECTED[held.name].pairs)
+    # (A retry straight after a rejection, and after an outage, are pairs that ran before this family was
+    # there: beside the two orders that are given where one request of every class is explored, and so about
+    # two different intents. Here they are about one.)
+    elsewhere = pairs_that_ran({scenario.name: EXPECTED[scenario.name] for scenario in catalogue.PAIR_MATRIX})
+    assert {('reject', 'retry'), ('while-disconnected', 'retry')} <= elsewhere
+    assert all(len(scenario.family.given) >= 2 for scenario in catalogue.PAIR_MATRIX)
+    # Nothing fills in this family, and nothing new is found in it: what the findings answer for here is what
+    # the same three requests show wherever they displace one another or wait unacknowledged.
+    for scenario in (prompt, held):
+        assert not {'fill', 'partial'} & {named(symbol).cls for symbol in scenario.alphabet}
+        assert EXPECTED[scenario.name].stand == () and set(dict(EXPECTED[scenario.name].attributed)) <= {
+            'FN-AF', 'FN-B', 'FN-J'}
 
 
 def test_one_request_of_every_class_is_what_the_matrix_is_completed_with():
+    """... but for ONE pair: the retry of the four is the product's, the request before, which
+    straight after a cancel is no request; and with two orders given, the oldest order's
+    cancel and the last request would be about two different intents there in any case."""
     assert [named(symbol).cls for symbol in catalogue.EVERY_CLASS] == CALLER
     completing = [scenario for scenario in catalogue.scenarios(2) if scenario.family.name.startswith('every-class')]
     assert completing == list(catalogue.PAIR_MATRIX)
@@ -609,6 +770,8 @@ def test_one_request_of_every_class_is_what_the_matrix_is_completed_with():
     assert all(scenario.family.alphabet == catalogue.EVERY_CLASS and scenario.family.given for scenario in completing)
     events = sorted(named(symbol).cls for scenario in completing for symbol in scenario.plus)
     assert events == sorted(BROKER)                             # each class of broker event, in exactly one of them
+    assert 'retry' in catalogue.EVERY_CLASS and not set(SEQUENCE_ONLY) & set(catalogue.EVERY_CLASS)
+    assert all('>'.join(THE_PAIR_THAT_WAS_MISSING) not in EXPECTED[scenario.name].pairs for scenario in completing)
 
 
 # ---------------------------------------------------------------------------
@@ -950,9 +1113,12 @@ def test_the_events_of_the_catalogue_by_class_and_party():
     assert all(symbol.party == EVENT_CLASSES[symbol.cls][0] and symbol.what and symbol.applies is not None
                for symbol in EVENTS.values())
     assert Counter(symbol.party for symbol in EVENTS.values()) == {'broker': 16, 'time': 4}
-    # One table of caller actions and one of everything else: a name is in one of them, and ``named`` finds it.
+    # One table of the product's caller actions, one of the caller actions only a sequence has, and one of
+    # everything else: a name is in one of them, and ``named`` finds it.
     assert not set(EVENTS) & set(SYMBOLS) and not set(EVENTS) & set(catalogue.SET_ASIDE)
+    assert not set(SEQUENCE_ONLY) & (set(SYMBOLS) | set(EVENTS) | set(catalogue.SET_ASIDE))
     assert named('fill') is EVENTS['fill'] and named('retry') is SYMBOLS['retry']
+    assert named('retry.last-intent') is SEQUENCE_ONLY['retry.last-intent']
     with pytest.raises(KeyError, match="no symbol is called 'no-such-symbol'"):
         named('no-such-symbol')
     with pytest.raises(ValueError, match="two symbols are called 'fill'"):
@@ -980,6 +1146,52 @@ def test_an_event_that_does_not_apply_does_nothing_and_is_not_a_step():
         assert [name for name in ('cancel.oldest', 'retry', 'cancel-all', 'protect.stp')
                 if named(name).applies(scene)] == ['cancel-all', 'protect.stp']
         assert len(scene.judge.steps) == judged                 # asking ran nothing
+
+
+def test_a_request_asked_again_whatever_came_after_it_is_a_symbol_of_sequences_only():
+    """``retry.last-intent`` is declared apart from the caller actions of the single-step product,
+    whose table and pinned counts are as they were. It is the product's ``retry`` everywhere
+    but after a cancel: there the retry does not apply, and this is the last request that was
+    made under an intent id, as it was judged then. Through events, through being asked
+    again and through a restart of the process it is that request; a start again forgets it."""
+    (again,), retry = SEQUENCE_ONLY.values(), SYMBOLS['retry']
+    assert (again.name, again.party, again.cls, again.tier) == ('retry.last-intent', 'caller', 'retry', 2)
+    assert again.what and again.quiet == retry.quiet and again.applies is not None and again.where == ()
+    assert len(SYMBOLS) == 112 and again not in catalogue.symbols(2, party=None)
+    assert [symbol.name for symbol in catalogue.symbols(2) if symbol.cls == 'retry'] == ['retry']
+    for taken in ('retry.last-intent', 'retry', 'fill'):
+        with pytest.raises(ValueError, match=f"two symbols are called '{taken}'"):
+            catalogue._of_a_sequence(taken, 'retry', lambda scene: None, '')
+    with pytest.raises(ValueError, match='is not a class of caller action'):
+        catalogue._of_a_sequence('asked-of-no-class', 'fill', lambda scene: None, '')
+    assert list(SEQUENCE_ONLY) == ['retry.last-intent']
+
+    def orders_of(step) -> list:
+        return [wire for wire in step.received if not wire.what_if]
+
+    with scene_of() as scene:
+        assert not again.applies(scene) and again.run(scene) is None        # at a start there is no request
+        first = do(scene, 'simple.sell-40-lmt')
+        assert scene.last is scene.last_with_intent and scene.last.action == first.action
+        do(scene, 'settle')                                                 # an event is nobody's request
+        assert retry.applies(scene) and again.applies(scene) and scene.last is scene.last_with_intent
+        cancelled = do(scene, 'cancel.oldest')
+        assert not cancelled.action.intent and scene.last.action == cancelled.action
+        assert not retry.applies(scene) and again.applies(scene)            # THROUGH the cancel
+        assert scene.last_with_intent.action == first.action
+        asked = do(scene, 'retry.last-intent')
+        assert (asked.name, asked.kind, asked.action) == ('retry.last-intent', 'call', first.action)
+        assert asked.action.intent == 'm1' and orders_of(asked) == [] and asked.said() == []
+        # Asked again, it is the request before once more: the two symbols are the same request again.
+        assert retry.applies(scene) and scene.last is scene.last_with_intent
+        second = do(scene, 'approve.sell-100-lmt')
+        assert second.action.intent == 'm2' and scene.last_with_intent.action == second.action
+        do(scene, 'restart')                                                # the scene remembers; so do the files
+        after = do(scene, 'retry.last-intent')
+        assert after.action == second.action and orders_of(after) == [] and after.said() == []
+        assert scene.clear() is not None                                    # the broker ends what is working
+        assert scene.last is None and scene.last_with_intent is None        # ... and that is a start again
+        assert not again.applies(scene) and again.run(scene) is None
 
 
 def test_a_fill_a_partial_fill_and_a_status_with_no_quantities():
@@ -1133,10 +1345,11 @@ def test_a_broker_event_while_nobody_is_connected_and_the_process_that_comes_bac
         assert scene.judge.verdicts == []
 
 
-def test_a_restart_of_the_process_and_what_an_environment_made_so_on_it():
+def test_a_restart_of_the_process_and_what_an_environment_made_so_on_it(monkeypatch):
     """A restart is production's ``shutdown()`` and a new process on the same files. What an
     environment made so at the broker or in a file is still so; what it made so ON THE PROCESS
-    (there is no risk gate) is made so again, or the world would no longer be the one stated."""
+    (there is no risk gate) is made so again, or the world would no longer be the one stated.
+    One scenario restarts such a world, and would name a restart that forgot to."""
     with scene_of('no-gate') as scene:
         world = scene.world
         before = world.trader
@@ -1153,6 +1366,20 @@ def test_a_restart_of_the_process_and_what_an_environment_made_so_on_it():
     on_the_process = {environment.name for environment in ENVIRONMENTS.values()
                       if any(realise in catalogue.OF_THE_PROCESS for realise in environment.realise)}
     assert on_the_process == {name for name in ENVIRONMENTS if 'no-gate' in name.split('+')}
+    # ONE SCENARIO restarts a process in a world that was made so on it (none did: the list above was held by
+    # this test alone). In it, a restart and then an open is a sequence; the open is refused, as the world
+    # states, and nothing is said.
+    restarting = [scenario for scenario in SCENARIOS.values()
+                  if 'restart' in scenario.alphabet and scenario.environment.name in on_the_process]
+    assert [scenario.name for scenario in restarting] == ['link-and-process/no-gate/long-100/prompt/d2']
+    (scenario,) = restarting
+    assert scenario.tier == 2 and 'simple.buy-100-mkt' in scenario.alphabet
+    assert play(scenario, ['restart', 'simple.buy-100-mkt'], ceilings={}).stands == ()
+    # A restart that forgot to make it so again brings up a process WITH a risk gate in a world stated to have
+    # none: the open after it is placed, and the specification names it first (I1a). So that scenario fails.
+    monkeypatch.setattr(catalogue, 'OF_THE_PROCESS', ())
+    forgot = play(scenario, ['restart', 'simple.buy-100-mkt'], ceilings={})
+    assert forgot.stands[:1] == ('I1a/unauthorised',) and forgot.shaped[:1] == ('',), forgot.told
 
 
 def test_a_restart_of_the_gateway():
@@ -1819,7 +2046,7 @@ def test_what_was_found_is_told_from_the_structured_record_and_from_no_word():
 # turn it was).
 #   Tier 1. The design gives the WHOLE of tier 1 sixty seconds on a quiet machine, and sizes
 #   this component's part of it at "about 600 sequences" of 43 to 53 ms. This file's tier 1
-#   is 492 sequences in 24 scenarios. The file, with everything else it holds (174 tests), is
+#   is 492 sequences in 24 scenarios. The file, with everything else it holds (177 tests), is
 #   41 to 49 s of CPU: 40 to 49 s of wall clock at a load of 20 to 30 (the least this
 #   machine was under all day) and 93 to 133 s at loads of 50 to 65; its largest scenario is
 #   3.5 to 3.9 s at the first and 12 s at the second, a fifth of the suite's timeout. The
@@ -1836,20 +2063,27 @@ def test_what_was_found_is_told_from_the_structured_record_and_from_no_word():
 #   every dead prefix does: it saves the tenth of the worlds that would have been spent on
 #   them.
 #   Tiers 2 and 3. On DuckDB a sequence is 228 ms of CPU, where the design sizes it at 85 to
-#   100 ms. Tier 2 is 14,333 sequences in 111 scenarios, where the design sizes it at six to
-#   ten thousand (9 to 17 minutes in one process): 54 minutes of CPU. The nightly run adds
-#   11,957 sequences in 31 scenarios, 45 minutes of CPU more. Measured as one run of tier 3
-#   in three processes at loads of 33 to 75: 100 minutes of CPU between them, and 52, 56 and
-#   60 minutes of wall clock. A scenario of 400 sequences is two and a half to three and a
-#   half minutes there (every way out of a long at depth 3: 156 s where nothing is wrong,
-#   117 to 199 s under a world that refuses; one request of every class beside
-#   unacknowledged orders: 312 s). So tier 2 is over its estimate: in sequences by two
-#   fifths, and in time by a factor of three to six. Where tier 2 runs is the design's open
-#   question 6; whether the nightly depth is worth three quarters of an hour of CPU a night
-#   is the same question.
+#   100 ms. Tier 2 was 14,333 sequences in 111 scenarios when it was measured, where the
+#   design sizes it at six to ten thousand (9 to 17 minutes in one process): 54 minutes of
+#   CPU. The nightly run adds 11,957 sequences in 31 scenarios, 45 minutes of CPU more.
+#   Measured as one run of tier 3 in three processes at loads of 33 to 75: 100 minutes of
+#   CPU between them, and 52, 56 and 60 minutes of wall clock. A scenario of 400 sequences
+#   is two and a half to three and a half minutes there (every way out of a long at depth 3:
+#   156 s where nothing is wrong, 117 to 199 s under a world that refuses; one request of
+#   every class beside unacknowledged orders: 312 s).
+#   The three scenarios the second review added are 615 sequences more, and two minutes of
+#   CPU: measured by themselves on DuckDB, 120 s of CPU and 113 s of wall clock at a load of
+#   20 (195 ms a sequence). With them tier 2 is 14,948 sequences in 114 scenarios. Measured
+#   as one run of this file in tier 2 in four shards, at loads of 40 to 60: 57.7 minutes of
+#   CPU between them (every shard runs the file's other tests as well) and 14 to 17.5
+#   minutes of wall clock each, where the design gives four shards three to five minutes.
+#   So tier 2 is over its estimate: in sequences by a half, and in time by a factor of
+#   three to six. Where tier 2 runs is the design's open question 6; whether the nightly
+#   depth is worth three quarters of an hour of CPU a night is the same question.
 #   The record. Taken in four processes by running into every dead prefix, in memory:
 #   29,496 worlds (the sequences, and the 3,206 prefixes that are dead), 16 to 18.5 minutes
-#   of wall clock each at loads of 40 to 65.
+#   of wall clock each at loads of 40 to 65. (The three scenarios of the second review were
+#   taken the same way afterwards, beside what was there: 767 worlds, 44 s in one process.)
 RECORDED_COST = 0.063
 REGRESSION = 5.0
 
