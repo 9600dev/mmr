@@ -3,7 +3,10 @@
 An option, a future, an option on a future and a currency pair, each with the
 properties that make it different from a share: a multiplier (100 and 50), a
 quote currency that is not the account's, a quote whose bid, ask and last all
-differ, and no last trade at all for the pair.
+differ, and no last trade at all for the pair. Each also has NEIGHBOURS -
+other instruments that carry its symbol (the underlying beside its option,
+another strike, another contract month, another pair with the same base
+currency): a book can hold them beside the instrument being ordered.
 
 Nothing here decides anything. The SDK under test is the real ``MMR`` with its
 RPC client replaced by the object a test supplies; the server under test is
@@ -62,6 +65,38 @@ def pair() -> Contract:
 
 
 INSTRUMENTS = {'STK': stock, 'OPT': option, 'FUT': future, 'FOP': future_option, 'CASH': pair}
+
+
+def _named_alike() -> dict:
+    """symbol -> every instrument of this harness that carries it. A symbol
+    is not an identity: only the conId tells these apart."""
+    return {
+        'AUDIT': [
+            stock(),
+            Stock('AUDIT', 'LSE', 'GBP', conId=101),                    # the same ticker, listed elsewhere
+            option(),
+            option(con_id=201, strike=210.0),                           # another strike of the same expiry
+        ],
+        'AUDITF': [
+            future(),
+            Contract(conId=301, symbol='AUDITF', secType='FUT', exchange='CME', currency='USD',
+                     multiplier='50', lastTradeDateOrContractMonth='20270319'),     # the next contract month
+            future_option(),
+            Contract(conId=401, symbol='AUDITF', secType='FOP', exchange='CME', currency='USD',
+                     multiplier='50', lastTradeDateOrContractMonth='20261218', strike=5100.0, right='P'),
+        ],
+        'EUR': [
+            pair(),
+            Forex('EURUSD', conId=12087792),                            # the same base currency, another pair
+        ],
+    }
+
+
+def same_name_as(contract: Contract) -> list:
+    """Every OTHER instrument that carries ``contract``'s symbol: what an
+    account can hold beside it without holding it."""
+    return [other for other in _named_alike()[contract.symbol] if other.conId != contract.conId]
+
 
 # bid, ask, last. A pair has no last trade (IDEALPRO sends none).
 QUOTES = {
@@ -214,9 +249,16 @@ def retire_traders():
         retire(_OPEN[-1])
 
 
-def _instrumented(trader, contract: Contract, held: float, portfolio_value: float, quote):
+def _instrumented(trader, contract: Contract, held: float, portfolio_value: float, quote, beside=()):
     """Point a review-harness Trader at ``contract``: the broker position, the
     quote, the account's value and FX rates, and a margin preview that passes.
+
+    ``beside`` is what else the account holds: ``(contract, signed quantity)``
+    or ``(contract, signed quantity, (bid, ask, last))`` for each other
+    instrument. Each has its own position and its own quote - seven times its
+    type's usual price unless one is given, so a price read from the wrong
+    instrument is never a plausible one - and is listed BEFORE the instrument
+    being ordered wherever the broker lists things.
 
     ``startup_time`` is set because every direct-path refusal is built by
     ``trader_exception()``, which reads it: without it a refusal surfaces as
@@ -227,14 +269,35 @@ def _instrumented(trader, contract: Contract, held: float, portfolio_value: floa
     trader.startup_time = dt.datetime(2026, 12, 8)
     trader.contracts = {int(contract.conId): contract}
     # What the broker holds, by conId. A test changes it to change the position.
-    trader.held = {int(contract.conId): float(held)} if held else {}
+    trader.held = {}
+    elsewhere = []
+    for other, quantity, *own_quote in beside:
+        assert int(other.conId) != int(contract.conId), 'a neighbour is another instrument'
+        trader.contracts[int(other.conId)] = other
+        if quantity:
+            trader.held[int(other.conId)] = float(quantity)
+        o_bid, o_ask, o_last = own_quote[0] if own_quote else (price * 7 for price in QUOTES[other.secType])
+        elsewhere.append(SimpleNamespace(contract=other, bid=o_bid, ask=o_ask, last=o_last, close=o_last))
+    if held:
+        trader.held[int(contract.conId)] = float(held)
     trader.get_positions = lambda: [
         Position(trader.ib_account, trader.contracts[con_id], quantity, 1.0)
         for con_id, quantity in trader.held.items() if quantity]
     bid, ask, last = quote if quote is not None else QUOTES[contract.secType]
     ticker = SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last)
-    trader.client.ib.tickers = lambda: [ticker]
-    trader.client.get_snapshot = AsyncMock(return_value=ticker)
+    trader.client.ib.tickers = lambda: [*elsewhere, ticker]
+    if elsewhere:
+        quoted = {int(each.contract.conId): each for each in (*elsewhere, ticker)}
+
+        async def snapshot(asked, *args, **kwargs):
+            con_id = int(getattr(asked, 'conId', 0) or 0)
+            if con_id not in quoted:
+                raise RuntimeError(f'no market data for conId {con_id}')
+            return quoted[con_id]
+
+        trader.client.get_snapshot = AsyncMock(side_effect=snapshot)
+    else:
+        trader.client.get_snapshot = AsyncMock(return_value=ticker)
     trader.client.ib.accountValues = lambda: [
         SimpleNamespace(tag='NetLiquidation', currency=ACCOUNT_CURRENCY, account=trader.ib_account,
                         value=str(portfolio_value)),
@@ -251,16 +314,17 @@ def _instrumented(trader, contract: Contract, held: float, portfolio_value: floa
 
 
 def started_trader(contract: Contract = None, held: float = 0, gate_enabled: bool = True,
-                   portfolio_value: float = 100_000, quote=None):
+                   portfolio_value: float = 100_000, quote=None, beside=()):
     """The review harness's Trader (no durable journal), holding ``held`` of
-    ``contract`` and quoting it at ``quote`` (bid, ask, last)."""
+    ``contract`` and quoting it at ``quote`` (bid, ask, last); ``beside`` is
+    what else the account holds (see ``_instrumented``)."""
     contract = contract if contract is not None else stock()
     trader = _trader(held=0, gate_enabled=gate_enabled, portfolio_value=portfolio_value)
-    return _instrumented(trader, contract, held, portfolio_value, quote)
+    return _instrumented(trader, contract, held, portfolio_value, quote, beside)
 
 
 def coordinated_trader(tmp_path, contract: Contract = None, held: float = 0, gate_enabled: bool = False,
-                       portfolio_value: float = 100_000, quote=None):
+                       portfolio_value: float = 100_000, quote=None, beside=()):
     """The review harness's Trader WITH its durable intent journal and real
     reservation reader - the branch production takes, and the one an order
     that carries a client intent id needs."""
@@ -268,7 +332,7 @@ def coordinated_trader(tmp_path, contract: Contract = None, held: float = 0, gat
     trader = _coordinated_trader(tmp_path, held=0)
     if gate_enabled:
         trader.risk_gate = RiskGate(RiskLimits(), trader.event_store)
-    return _instrumented(trader, contract, held, portfolio_value, quote)
+    return _instrumented(trader, contract, held, portfolio_value, quote, beside)
 
 
 # --------------------------------------------------------------------------
@@ -389,6 +453,13 @@ def placed_orders(trader) -> list:
             for trade in trader.placed]
 
 
+def limits_at_the_broker(trader) -> list:
+    """The limit price of every LIMIT order the fake broker was sent, as the
+    broker received it - which is not necessarily the price the client gave:
+    the server builds the order."""
+    return [float(trade.order.lmtPrice) for trade in trader.placed if trade.order.orderType == 'LMT']
+
+
 async def send(trader, path: str, contract: Contract, action: str, quantity: float,
                limit: float = None, **kwargs):
     """One order through the RPC handler, on the direct or the expressive path."""
@@ -421,6 +492,6 @@ def run(coroutine):
 __all__ = [
     'ACCOUNT_CURRENCY', 'FX_TO_BASE', 'GATE_STATES', 'INSTRUMENTS', 'QUOTES', 'ListingDesk', 'OptionDesk',
     'as_sent', 'base_per_unit', 'coordinated_trader', 'definition', 'floor_value', 'future', 'future_option',
-    'multiplier_of', 'option', 'pair', 'placed_orders', 'retire', 'retire_traders', 'run', 'sdk_over', 'send',
-    'started_trader', 'stock',
+    'limits_at_the_broker', 'multiplier_of', 'option', 'pair', 'placed_orders', 'retire', 'retire_traders', 'run',
+    'same_name_as', 'sdk_over', 'send', 'started_trader', 'stock',
 ]
