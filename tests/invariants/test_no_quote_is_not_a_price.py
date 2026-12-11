@@ -471,6 +471,66 @@ def test_an_amount_of_40_in_a_currency_pair_is_never_6153_euros_because_ibkr_sen
     assert len(placed) == 1 and 1 <= placed[0] <= 25, f'{side} 40 of EUR.JPY on 245.54 x 246.77: {placed} {refusal}'
 
 
+# ... and when the direct path has no quote at all. Every world above answers the request for a snapshot. The
+# request can also fail - market data dark (IB 10197), a venue with delayed data only, a request nobody answers -
+# and the direct path then goes on with an empty quote in its place whenever the order carries a limit: the
+# snapshot "is only NEEDED to size an amount without a limit price". But by today's rule a limit order by amount
+# is sized on the quote too, and here it has none: its own limit is not a price of any quote, and the only Ticker
+# there is belongs to another instrument. So nothing is sent. Sized at its limit, an amount of 1,000 at 40.00 would
+# be 25 shares with no market at all. (Under decision 7 a limit order by amount needs no quote, and this statement
+# goes with the rule. A MARKET order by amount is refused where the request fails, whatever is decided.)
+A_BOOK = dict(bid='low', ask='low', last='low', close='low')
+# The two ways the request fails in IBAIORx: nobody answers it, and IB says why it will not (10197: this login's
+# market data is with another session).
+NO_ANSWER = [
+    pytest.param(TimeoutError, 'No market data received for the instrument within 17.0s', id='not-answered'),
+    pytest.param(Exception, 'reqId: 77, errorCode: 10197, errorString: No market data during competing live session',
+                 id='ib-10197'),
+]
+
+
+@pytest.mark.parametrize('failure, said', NO_ANSWER)
+@pytest.mark.parametrize('order_type', ['LIMIT', 'MARKET'])
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+@pytest.mark.parametrize('instrument', sorted(INSTRUMENTS) + [PAIR])
+def test_an_order_by_amount_whose_snapshot_request_fails_is_not_sent(instrument, side, order_type, failure, said):
+    """An amount - at a limit about the instrument's last real price, or at
+    the market - and no answer to the request for a quote: nothing reaches
+    the broker, and the caller is told. The same order when the request is
+    answered is sized on the answer and sent, so it is the missing quote,
+    and nothing else about the order, that keeps it back."""
+    amount = SIZED_FROM[instrument]
+
+    async def send(answered: bool):
+        trader, contract, quantity, unit, fields = _world(instrument, A_BOOK, nav=BIG_NAV)
+        if not answered:
+            async def no_snapshot(asked, delayed=False):
+                raise failure(said)
+
+            neighbour, _ = trader.client.ib.tickers()
+            trader.client.get_snapshot = no_snapshot
+            trader.client.ib.tickers = lambda: [neighbour]       # the instrument has no quote anywhere
+        try:
+            refusal = await _send(trader, contract, 'direct', side, None, amount=amount,
+                                  limit=round(LOW / unit, 2) if order_type == 'LIMIT' else None)
+            submitted = [e.metadata for e in trader.event_store.events if e.event_type == EventType.ORDER_SUBMITTED]
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted, unit / quantity, fields
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed, refusal, submitted, _, _ = asyncio.run(send(answered=False))
+    assert placed == [], (
+        f'{amount:,.0f} of {instrument} became {side} {placed} ({order_type}) with no quote at all: the request '
+        f'for one failed')
+    assert submitted == [], 'nothing reached the broker and yet a submission is on record'
+    assert refusal, 'nothing was sent, and the caller was not told'
+    # ... and the same order when the request is answered: sized on the answer, and sent
+    placed, refusal, _, per_share, fields = asyncio.run(send(answered=True))
+    real = _real_prices(fields, A_BOOK)
+    assert len(placed) == 1 and any(0 < placed[0] * price * per_share <= amount for price in real), (
+        f'{amount:,.0f} of {instrument} ({order_type} {side}) on a real quote became {placed}: {refusal}')
+
+
 # --------------------------------------------------------------------------- the approver tier
 TIER_NAV = 10_000_000.0                          # cap 1,000,000: LOW and HIGH are both inside it
 THRESHOLD = 100_000.0                            # ... and only HIGH needs the approver's key
