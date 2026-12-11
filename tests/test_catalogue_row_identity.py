@@ -633,6 +633,35 @@ def test_a_universe_finds_a_row_by_conid_or_by_ticker_and_never_confuses_the_two
     assert (universe.name, len(universe.security_definitions)) == ('jp', 3)
 
 
+def test_a_universe_finds_a_ticker_only_by_the_whole_ticker_and_a_conid_only_by_the_whole_number():
+    """`universe remove` looks its symbol up here. BHP is held beside BH, and BHP is stored
+    first, so a lookup by prefix would hand out BHP for `BH`: `BH` finds the BH row, `BHP` the
+    BHP row, and where BH is not held `BH` finds nothing beside a `BHP` that is found. A text
+    that is part of a held ticker or holds one finds nothing; nor does a number that is part
+    of a held conId or holds one, by ``find_symbol`` or by ``find_contract``."""
+    sydney, biglari, amd, tokyo = (definition(**row) for row in (BHP_ASX, BH, AMD, TOKYO_4391))
+    universe = Universe('watch', [sydney, biglari, amd, tokyo])
+    assert universe.find_symbol('BHP') == sydney and universe.find_symbol('BH') == biglari
+    without_bh = Universe('watch', [sydney, amd, tokyo])
+    assert without_bh.find_symbol('BH') is None and without_bh.find_symbol('BHP') == sydney
+    for text in ('B', 'HP', 'H', 'BHPX', 'XBH', 'AM', 'MD', 'AMDX', '439', '391', '43910'):
+        assert universe.find_symbol(text) is None, f'{text!r} found {universe.find_symbol(text)}'
+    for number in (439, 43910, 403681, 40368127, 12822198):
+        assert universe.find_symbol(number) is None, number
+        assert universe.find_contract(Contract(conId=number)) is None, number
+    assert universe.find_symbol(4391) == amd and universe.find_contract(Contract(conId=4036812)) == sydney
+
+
+def test_today_a_universe_compares_a_ticker_as_written():
+    """TODAY, pinned by name (the same reservation as for the catalogue's own comparison above:
+    these spellings name no other instrument): another case or a space around the ticker finds
+    nothing in a universe either, so `universe remove watch bhp` removes nothing."""
+    universe = Universe('watch', [definition(**BHP_ASX), definition(**BRK_B)])
+    assert universe.find_symbol('BHP') == definition(**BHP_ASX)
+    for text in ('bhp', 'Bhp', ' BHP', 'BHP ', 'BRKB', 'BRK.B', 'BRK  B'):
+        assert universe.find_symbol(text) is None, text
+
+
 # ---------------------------------------------------------------------------
 # NEAR MISSES for all catalogues: tickers, venues, types and conIds that are
 # parts of one another, and questions that are a part of what is stored or one
@@ -848,6 +877,34 @@ def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_e
     for shape in (NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED):
         assert asked[(shape, 'nothing typed exists')] >= examples // 2, (
             f'{shape}: {asked[(shape, "nothing typed exists")]} of {examples}')
+
+
+@settings(max_examples=200, deadline=None)
+@given(data=st.data())
+def test_for_all_near_questions_a_universe_finds_a_row_only_by_its_whole_ticker_or_conid(data):
+    """``Universe.find_symbol`` for ALL universes of near instruments and, about one held row of
+    each: its ticker and its conId whole; a part of each; each a keystroke away; its conId
+    typed as text; the number a held digit ticker spells, as an int; another field of the row;
+    any ticker and any conId of the pools. A row is found exactly when one is named by the WHOLE
+    text (its ticker) or the WHOLE int (its conId), and the row found is one of those."""
+    specs = data.draw(near_instruments())
+    rows = [definition(**spec) for spec in data.draw(st.lists(st.sampled_from(specs), min_size=1, max_size=6))]
+    about = data.draw(st.sampled_from(rows))
+    universe, described = Universe('watch', rows), [(row.conId, row.symbol) for row in rows]
+    for question in (
+            about.symbol, about.conId,
+            data.draw(some(near_parts(about.symbol) or near_changes(about.symbol))),
+            data.draw(some(near_changes(about.symbol))),
+            data.draw(some(as_numbers(near_parts(str(about.conId))))),
+            data.draw(some(as_numbers(near_changes(str(about.conId))))),
+            str(about.conId),
+            data.draw(some([int(row.symbol) for row in rows if row.symbol.isdigit()] or [about.conId])),
+            data.draw(some((about.exchange, about.currency, about.secType))),
+            data.draw(some(NEAR_TICKERS)), data.draw(some(NEAR_CONIDS))):
+        found = universe.find_symbol(question)
+        named = [row for row in rows if names_the_row(row, question)]
+        assert (found is not None) == bool(named), f'{question!r} in {described}: found {found}'
+        assert found is None or any(found is row for row in named), f'{question!r} in {described}: found {found}'
 
 
 # ---------------------------------------------------------------------------
