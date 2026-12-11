@@ -1160,6 +1160,112 @@ def test_a_row_changed_among_others_into_one_that_adds_the_same_to_the_sum_is_no
         f'{before} both times')
 
 
+# Both tests above ask the fingerprint by itself. What a REBUILD does with it
+# is one comparison in `compact_database`, and no rebuild was made to differ
+# from its source in the XOR alone: the spoiled rebuilds further up lose a row
+# or change a value, which changes the sum as well, and the fingerprints that
+# tests/test_db_compact.py puts in the real one's place change the row count
+# or the sum. So a rebuild that computed the whole fingerprint and compared
+# row count and sum only passed both files - and verified, and swapped in, a
+# table in which one row had become another among sixty-six that had not.
+#
+# Here each half of the content checksum decides a real rebuild by itself. A
+# row becomes the row that adds the same to the sum - by its first column, by
+# its last, and as one of two copies in a table that holds the other row too
+# - and row count and sum agree: the XOR is all that differs. A row held
+# TWICE becomes another row held twice, and row count and XOR agree (a pair
+# cancels itself): the sum is all that differs. That the two tables differ
+# in that half and in no other is asked of the engine directly, not of the
+# fingerprint; and what the rebuilt table held when it was compared is read
+# from the rebuilt file.
+#
+# What these do NOT tell from the XOR: the XOR of half of each hash's bits,
+# and a second sum, modulo another number, in the XOR's place. To pass a
+# rebuild that the fingerprint refuses, either needs two rows whose hashes
+# agree in the remainder and in some thirty bits besides, and no test can
+# look through enough rows to find them.
+
+def _count_xor_and_sum(table_rows):
+    """What the fingerprint is made of, asked of the engine without it."""
+    connection, _ = _memory()
+    connection.execute('CREATE OR REPLACE TABLE t (n INTEGER, s VARCHAR)')
+    connection.executemany('INSERT INTO t VALUES (?, ?)', table_rows)
+    return connection.execute(
+        f'SELECT count(*), bit_xor(h), sum(h % {_SUM_MODULUS}) FROM (SELECT hash(n, s) AS h FROM t)').fetchone()
+
+
+def _two_rows_that_differ_in_their_last_column_and_add_the_same_to_the_sum():
+    connection, _ = _memory()
+    connection.execute('CREATE OR REPLACE TABLE texts AS '
+                       'SELECT i::VARCHAR AS s, hash(7::INTEGER, i::VARCHAR) AS h FROM range(400000) t(i)')
+    pair = connection.execute(f'SELECT min(s), max(s) FROM texts GROUP BY h % {_SUM_MODULUS} '
+                              'HAVING count(*) = 2 ORDER BY 1 LIMIT 1').fetchone()
+    assert pair is not None, 'no two of 400,000 rows leave the same remainder: look among more'
+    return (7, pair[0]), (7, pair[1])
+
+
+_ONE_OF_THE_COPIES = 'rowid = (SELECT min(rowid) FROM _new.main.twins WHERE n = ?)'
+
+
+@pytest.mark.parametrize('differs_in', ['the XOR alone', 'the XOR alone, by the last column',
+                                        'the XOR alone, among copies of both rows', 'the sum alone'])
+def test_a_rebuild_that_differs_from_its_source_in_one_half_of_the_content_checksum_is_abandoned(
+        rebuild, database, differs_in):
+    """A table of the trading database goes through a real rebuild, and in
+    the REBUILT file - once its rows are copied - a row is turned into
+    another. The swap must not happen: the refusal names the table, the row
+    count of each side and that the content differs; the source is as it was
+    and the rebuild's own files are gone."""
+    one, twin, unchanged = _two_rows_that_add_the_same_to_the_sum()
+    if differs_in == 'the XOR alone':
+        held, became = [one], [twin]
+        change = ('UPDATE _new.main.twins SET n = ? WHERE n = ?', [twin[0], one[0]])
+    elif differs_in == 'the XOR alone, by the last column':
+        first, second = _two_rows_that_differ_in_their_last_column_and_add_the_same_to_the_sum()
+        held, became = [first], [second]
+        change = ('UPDATE _new.main.twins SET s = ? WHERE s = ?', [second[1], first[1]])
+    elif differs_in == 'the XOR alone, among copies of both rows':
+        held, became = [one, one, twin], [one, twin, twin]
+        change = (f'UPDATE _new.main.twins SET n = ? WHERE {_ONE_OF_THE_COPIES}', [twin[0], one[0]])
+    else:
+        another = next((n, 'x') for n in range(2000, 2100) if (n, 'x') not in (one, twin, *unchanged))
+        held, became = [one, one], [another, another]
+        change = ('UPDATE _new.main.twins SET n = ? WHERE n = ?', [another[0], one[0]])
+    source_rows, rebuilt_rows = [*held, *unchanged], [*became, *unchanged]
+    count, xor, total = zip(_count_xor_and_sum(source_rows), _count_xor_and_sum(rebuilt_rows))
+    assert ({'the row count': count[0] == count[1], 'the XOR': xor[0] == xor[1], 'the sum': total[0] == total[1]}
+            == {'the row count': True, 'the XOR': not differs_in.startswith('the XOR alone'),
+                'the sum': differs_in != 'the sum alone'}), f'the two tables were built to differ in {differs_in}'
+    con = duckdb.connect(str(database))
+    con.execute('CREATE TABLE twins (n INTEGER, s VARCHAR)')
+    con.executemany('INSERT INTO twins VALUES (?, ?)', source_rows)
+    con.close()
+    before = {name: _rows(database, name) for name in ('twins', 'proposals', 'events')}
+    compared = []                                   # the rebuilt table, when the rebuild went on to compare it
+
+    def spoil(connection, statement):
+        if statement.startswith('INSERT INTO _new.main."twins"'):
+            connection.execute(*change)
+            compared.append(sorted(connection.execute('SELECT * FROM _new.main.twins').fetchall()))
+
+    run = rebuild(moments=[], corrupt=spoil)
+    refusal = None
+    try:
+        run.run()
+    except CompactionError as error:
+        refusal = error
+
+    assert compared == [sorted(rebuilt_rows)] and before['twins'] == sorted(source_rows), (
+        'the rebuilt table was not, when it was compared, the table the premise above is about')
+    assert refusal is not None, (
+        f'a rebuild in which {held} had become {became} among {len(unchanged)} rows that did not change was '
+        f'verified and swapped in: {differs_in} told the two tables apart')
+    assert str(refusal) == (f"rebuilt table 'twins' does not match its source: {len(source_rows)} rows before, "
+                            f'{len(source_rows)} after (content checksum differs)')
+    assert {name: _rows(database, name) for name in before} == before, 'the source changed'
+    assert sorted(path.name for path in database.parent.iterdir()) == [database.name], 'scratch files were left'
+
+
 def test_a_table_without_columns_or_rows_has_a_fingerprint_too():
     con = duckdb.connect()
     try:
