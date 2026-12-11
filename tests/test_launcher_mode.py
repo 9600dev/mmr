@@ -33,7 +33,9 @@ HOW
     trader.yaml to paper) and the file named with ``--config`` must be the file the services
     read (BUG-89: they are launched without it). The setup wizard, the other way a mode gets
     into the file, follows, with the route by which it writes a mode that resolves live
-    (BUG-87). Last: what keeps the sandbox itself closed.
+    (BUG-87), and a third failing statement found while putting it on the real file: on a
+    first run the stack is started in the launcher's own mode, not the one the wizard has
+    just written and reported (NEW-WP-20-1). Last: what keeps the sandbox itself closed.
 """
 import shutil
 
@@ -589,6 +591,34 @@ def wizard_on_the_shipped_template(box, typed_mode, current) -> str:
     return line
 
 
+FIRST_RUNS = [
+    pytest.param(('--live',), 'paper', id='--live, and `paper` typed at the wizard'),
+    pytest.param((), 'live', id='no flag, and `live` typed at the wizard'),
+]
+
+
+@pytest.fixture(scope='module')
+def first_run(tmp_path_factory):
+    """(flags, the mode typed at the wizard) -> (sandbox, run, the modes the output reports in
+    order, the modes the services were given): a FIRST run - no ~/.config/mmr at all, the
+    shipped defaults beside the launcher - answered `y` at "Start services now?". One each."""
+    runs = {}
+
+    def get(flags, typed):
+        key = (tuple(flags), typed)
+        if key not in runs:
+            sandbox = Sandbox(tmp_path_factory.mktemp('first_run'))
+            shutil.rmtree(sandbox.config_dir)
+            sandbox.install_config_defaults()
+            run = sandbox.run(sandbox.launcher, *flags, stdin=typed + '\n' + '\n' * 7 + 'y\n', until=services_are_up)
+            reported = [line.split(':', 1)[1].strip() for line in run.output.splitlines()
+                        if line.strip().startswith('Trading mode:')]
+            started = {call['env'].get('TRADING_MODE', '<not exported>') for call in run.services().values()}
+            runs[key] = (sandbox, run, reported, started)
+        return runs[key]
+    return get
+
+
 class TestTheSetupWizardOnTheFileADeploymentHas:
     """The wizard tests above run on a file whose mode is its first line. On the shipped
     template the same answers have to find line 19 - to READ the current mode (what Enter
@@ -657,6 +687,38 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
         assert run.returncode == 0 and 'First run detected' in run.output and 'Setup complete' in run.output, run.output
         assert run.launches() == {} and run.probes() == []
         assert box.trader_yaml.read_text() == shipped_template('trading_mode: live')
+
+    @pytest.mark.parametrize('flags, typed', FIRST_RUNS)
+    def test_on_a_first_run_answered_y_the_file_states_the_one_mode_the_services_were_given(self, first_run, flags, typed):
+        """The same first run with `y`: the wizard writes the answer, reports it under
+        "Setup complete", and the stack is started. What holds, whichever mode that is: every
+        service is given ONE mode, and the file a later process reads states that mode."""
+        box, run, reported, started = first_run(flags, typed)
+        assert 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+        assert reported[:1] == [typed]                                  # the wizard's summary names the answer
+        assert set(run.services()) == set(SERVICES) and len(started) == 1, run.output
+        [mode] = started
+        assert mode_lines(box.trader_yaml) == [f'trading_mode: {mode}']
+        assert resolved_without_a_variable(box) == mode
+
+    @pytest.mark.parametrize('flags, typed', FIRST_RUNS)
+    @pytest.mark.xfail(strict=True, reason='NEW-WP-20-1: on a first run start_mmr.sh rewrites trading_mode to its own flag or '
+                                           'default right after the setup wizard has written and reported the operator\'s '
+                                           'answer, so `--live` with `paper` typed at the wizard starts the stack LIVE '
+                                           '(and no flag with `live` typed starts it paper)')
+    def test_on_a_first_run_the_stack_is_started_in_the_mode_the_wizard_has_just_reported(self, first_run, flags, typed):
+        """They are started in the mode that was reported - `Trading mode: paper`, a moment
+        earlier, under "Setup complete" - or not at all.
+
+        Today the launcher's own mode - its flag, or paper - is written over the answer and
+        is what the services get: the operator who typed `paper` and read `Trading mode: paper`
+        has a live stack. Whichever of the two is made to win, or the contradiction refused,
+        this holds afterwards. (What it rests on - the summary names the answer, the stack
+        starts - is the passing test above, so this cannot fail for another reason unseen.)"""
+        box, run, reported, started = first_run(flags, typed)
+        assert started <= {typed}, (
+            f'the wizard reported "Trading mode: {reported[0]}"; the services were started {sorted(started)} '
+            f'and the file now says {mode_lines(box.trader_yaml)}')
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
