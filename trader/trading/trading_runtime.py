@@ -4588,8 +4588,11 @@ class Trader():
             logging.warning('gateway recovery assessment failed: %s', ex)
 
     def _say_gateway_state(self, observation: 'gateway_marker.Observation') -> None:
-        """The three lines of the recovery, each once per 1100 (and again every
-        half hour while it stands): mature, unanswered-but-not-stated, over."""
+        """The lines of the recovery, each once per 1100 (and again every half
+        hour while it stands): mature; unanswered for that long and not a
+        statement the watchdog will act on - NOT stated (``partial``), or
+        stated and not old enough yet (``lost``, its count started again);
+        over."""
         alert = observation.alert
         if not alert:
             return

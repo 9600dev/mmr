@@ -259,10 +259,19 @@ window at all: it writes `down` and waits for that write before it exits.
 
 **What it does not recover** - each is an alert or silence, never a restart:
 a trader_service that started or reconnected DURING the outage (it never heard
-the 1100; evidence belongs to one connection); the state reached without every
-farm class reported broken (said at ERROR, below); a gateway that has also
+the 1100; evidence belongs to one connection - **which is why the trader's
+ERROR ends "Do not restart trader_service instead"**: restarting it is the
+reflex, and the one act that disarms the recovery for the outage and makes
+every status flag read healthy again); the state reached without every
+farm class reported broken (said at ERROR, below); a statement whose count
+something keeps starting again - a tick, a farm reported OK - so that it never
+becomes old enough (said at ERROR as `... not yet for long enough to be acted
+on ...`; whether a logged-out gateway can do that by answering a quote
+request is not known: `docs/AUDIT_ROADMAP.md` J15); a gateway that has also
 stopped answering the live probe; a host-run trader whose clock is more than two
-minutes from the Docker VM's (`mmr verify` shows it beforehand). The residual
+minutes from the Docker VM's (`mmr verify` shows it beforehand); a port that
+alternates closed and open at the check cadence, which clears both triggers'
+counts at every check (J16; not expected of a real gateway). The residual
 wrong firing: an IBKR-side outage of more than ten minutes that shows as 1100
 with every farm broken while the login server still accepts TCP. None is on
 record.
@@ -336,14 +345,30 @@ including one the port trigger makes with nobody present.
 
 | When | Level | Line |
 |---|---|---|
-| the condition has held for `gateway_lost_after_s` (once per 1100, and every 30 minutes while it stands) | ERROR | `the gateway has been logged out of IBKR for 600s with its API port up: IB reported the connection lost (1100) at HH:MM:SS UTC and has not restored it, every class of data farm is reported broken (...) and no market data has arrived. Stated for the gateway watchdog (spell <boot8>/<n>): <what the watchdog will do>. By hand: ...` |
-| a 1100 that old which is NOT being stated (same cadence) | ERROR | `IB reported its IBKR connection lost (1100) Ns ago and has not restored it, but this is NOT being stated for automatic recovery: <reason>. Check the gateway (VNC) and restart it by hand if it is logged out.` |
+| the condition has held for `gateway_lost_after_s` (once per 1100, and every 30 minutes while it stands) | ERROR | `the gateway has been logged out of IBKR for 600s with its API port up: IB reported the connection lost (1100) at HH:MM:SS UTC and has not restored it, every class of data farm is reported broken (...) and no market data has arrived. Stated for the gateway watchdog (spell <boot8>/<n>): <what the watchdog will do>. <what you can do>` |
+| a 1100 that old whose statement is `partial`: it is NOT being stated, and nothing will count it (same cadence) | ERROR | `IB reported its IBKR connection lost (1100) Ns ago and has not restored it, but this is NOT being stated for automatic recovery: <what is missing>. Check the gateway (VNC) and restart it by hand if it is logged out.` |
+| a 1100 that old whose statement is `lost` but not old enough: a tick or a farm reported OK started the count again (same cadence) | ERROR | `IB reported its IBKR connection lost (1100) Ns ago and has not restored it. It is stated for automatic recovery, but not yet for long enough to be acted on: <market data arrived Ns ago / a data farm was reported OK Ns ago / every class of data farm has been reported broken for only Ns>, and the 600s the watchdog acts at are counted from there. Check the gateway (VNC) and restart it by hand if it is logged out.` |
 | while the first line stands: what the watchdog will do is no longer what that line said (once per answer; above all when the restart is being WITHHELD) | ERROR | `the gateway is still logged out of IBKR (spell <boot8>/<n>, Ns), and what its watchdog will do is no longer what was said above: <what the watchdog will do>` |
 | either ends | WARNING | `the IBKR-session loss (1100) reported above is over: ...` |
 | the watchdog restarted the gateway for a lost session (read within a second of the socket dropping) | WARNING | `gateway recovery: the gateway container was restarted by its watchdog at <UTC> (the IBKR session was lost with the API port up: <statement>) - that is why the IB socket disconnected` |
 | the watchdog restarted the gateway for a closed API port (the socket was already down) | WARNING | `gateway recovery: the gateway container was restarted by its watchdog at <UTC> (the native API port was closed on three checks) - the IB socket disconnected before this restart, not because of it` |
 | the statement cannot be written / can again | WARNING / INFO | `cannot write the gateway recovery statement (...): the gateway watchdog will NOT restart the gateway for a lost IBKR upstream session until this is fixed` |
 | every pulse while a 1100 stands unanswered | INFO | ` gateway=lost:540s` or ` gateway=partial:120s` at the end of the trader pulse |
+
+**"What you can do"** ends the first line: `By hand: `docker restart` the
+ib-gateway container (on a live account the new login needs the IBKR Mobile
+approval). Do not restart trader_service instead: a new process has not heard
+the 1100, so it would report a healthy gateway and state nothing for the
+watchdog.` When the same line has just said that IBKR's login server is out of
+reach from the gateway container, its first sentence is instead `Do not restart
+the gateway by hand while that lasts: the new login could not complete either,
+and the session may resume by itself once the server can be reached.` (Until
+2026-12-11 the line said that a restart by hand could not log in and then
+recommended one.) The sentence about trader_service is there because
+restarting the service that is complaining is the reflex, and it is the one act
+that disarms the recovery for the outage: evidence belongs to one connection,
+so a new trader_service states `ok` and every status flag reads healthy again -
+the state of 2026-12-10.
 
 **"What the watchdog will do"** is read from what the watchdog left beside the
 statement - its policy, the hold file, and what it CONCLUDED at its last check
@@ -363,7 +388,8 @@ The first that applies:
 | ... `reach-unknown` | `the watchdog is withholding the restart: it cannot tell whether IBKR's login server is reachable from the gateway container (no usable Peer in the gateway's jts.ini, or its probe cannot run; the gateway log says which). Nothing will be restarted until that is fixed` |
 | ... `bad-restart-state` | `the watchdog is withholding the restart: it cannot read its cooldown stamp (.mmr-recovery/last_restart is not a valid stamp). Nothing will be restarted, by either of its triggers, until that file is repaired or removed` |
 | ... `restart-state-unavailable` | `the watchdog is withholding the restart: it cannot write its cooldown stamp in .mmr-recovery. Nothing will be restarted, by either of its triggers, until it can` |
-| ... `probe-unavailable` / `api-port-closed` | `the watchdog is withholding the restart: its own probe of the API port cannot run ...` / `... it found the gateway's API port closed at its last check, and it reads this statement only while the port is open. Its API-port trigger restarts the gateway after three such checks` |
+| ... `probe-unavailable` | `the watchdog is withholding the restart: its own probe of the API port cannot run (`probe unavailable` in the gateway log), so it is not reading this statement. Nothing will be restarted, by either of its triggers, until that is fixed` |
+| ... `api-port-closed` | `the watchdog is withholding the restart: it found the gateway's API port closed at its last check, and it reads this statement only while the port is open. Its API-port trigger restarts the gateway after three such checks` - published while the closed checks are being COUNTED. A port restart that is due and that the shared block refuses is published with the block's reason (`bad-restart-state`, `restart-state-unavailable`, `cooldown`, `clock`) and read as the rows above: the trader never says "restarts the gateway after three such checks" beside a watchdog that has just declined to |
 | policy `restart`, anything else | `the watchdog restarts the gateway container once it has read this at 3 consecutive checks (one every 300s; at most one restart per 30 minutes)` |
 | policy `report` | `the watchdog is REPORT ONLY on this gateway (live-not-armed) and will restart nothing; MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it` - followed, when an ARMED watchdog would not be restarting either, by `Armed, it would be withholding the restart as well: <what is in the way>` (the same clauses as above) |
 | policy `off` | `the watchdog's IBKR-session recovery is off (<reason>): nothing will be restarted` |
@@ -410,6 +436,12 @@ place`, `the gateway watchdog cannot use this statement (it reads it as stale)`,
 bad-restart-state / restart-state-unavailable / probe-unavailable): ...`,
 `DRILL: the gateway watchdog checks every 45s`). While a loss stands the row is
 `IB reported the IBKR session lost (lost, 930s): <what the watchdog will do>`.
+The `could not act` row is also what shows a watchdog that cannot restart the
+gateway for a CLOSED API port - an invalid `last_restart`, or a stamp it cannot
+write, stops both triggers: with the port closed trader_service has no socket
+and says no more than `down`, so that row (and `prospect` in `mmr status
+--json`) is where the reason is. Inside a cooldown the row stays a PASS and
+names it: `armed on this paper gateway; watchdog checked 14s ago (cooldown)`.
 
 **Reading a restart afterwards.** The trader's ERROR (spell `<boot8>/<n>`, the
 1100's time, the farms) precedes every restart of this kind by construction; the
@@ -451,8 +483,32 @@ unedited so that the existing contract is shown intact, with a harness of its
 own that does not read the variable - naming it on the second line would run it
 under the system shell again. Under
 the other shell the API-port trigger is exercised by the session file's own
-cases (three closed checks, the stamp, the cooldown, the clock, the real
-healthcheck as the probe).
+cases (three closed checks, the count stopping at three, an unassessable probe,
+a timer that fails, the stamp - invalid, with a leading zero, not writable -
+the cooldown, the clock, the real healthcheck as the probe).
+
+The wrong-script list answers one question by default - is each wrong script
+caught by the case named for it - and a second one on request, which is the
+one that finds what the list does not have:
+
+```
+uv run python scripts/watchdog_shell_mutants.py --every-test s62
+uv run python scripts/watchdog_shell_mutants.py --every-test --without one_closed_check_after s62
+```
+
+`--every-test` runs EVERY test of the watchdog against the wrong script (the
+session file, the reference file, the trader's closed-loop tests, the drill
+tool's, and the API-port trigger's own file against a copy): a survivor there
+is a rule nothing holds. `--without EXPR` leaves the named case out: a new
+entry should survive that, or its case was not needed. A change to the script
+gets its wrong version in the list in the same commit.
+`tests/test_gateway_wrong_code_lists.py` runs in the suite and holds both
+lists to the code (every entry still finds its text exactly once and names a
+test that exists) and the documents to the lists (the counts given here and in
+CLAUDE.md): it does not run the wrong versions. (Two reviews on 2026-12-11, and a
+pass made this way after them, each found rules that the script had and no test
+held - after "every gate has a case that stops it" had been the claim. CLAUDE.md
+"Behaviours changed 2026-12-11" lists them.)
 
 The trader's half has the same kind of list. After changing
 `Trader._publish_gateway_state` and the methods beside it,
@@ -463,9 +519,10 @@ uv run python scripts/gateway_glue_mutants.py
 ```
 
 It makes each of its wrong changes in a temporary copy of the checkout and
-fails if a test does not notice one (48 today, about three minutes: the wiring
-the review found unheld, what the trader says the watchdog will do, and every
-place the statement is published or its evidence gathered). The
+fails if a test does not notice one (51 today, about three minutes: the wiring
+the review found unheld, what the trader says the watchdog will do and what it
+tells a person to do, and every place the statement is published or its
+evidence gathered). The
 decisions themselves (`trader/trading/gateway_recovery.py`) are in the mutation
 scope: `scripts/run_mutation.sh`.
 
@@ -500,7 +557,7 @@ follow the newest session file and switch automatically after a restart.
 | `auto-executor:` OPENING/OPENED/CLOSING/CLOSED/CLOSE FAILED/refused | `strategy_service_<ts>.log` (named `auto_executor` logger) |
 | strategy pulse (`pulse strategies=…`) | `strategy_service_<ts>.log` |
 | IB connectivity (1100/1102/2110/2157), farm status, reconnects | `trader_service_<ts>.log` (incl. the `ibreactivex` logger) |
-| gateway logged out of IBKR with its API port up: `the gateway has been logged out of IBKR for Ns ...` (ERROR), `... NOT being stated for automatic recovery ...` (ERROR), `the IBKR-session loss (1100) reported above is over`, `gateway recovery: the gateway container was restarted by its watchdog ...` (WARNING) | `trader_service_<ts>.log`; the ERRORs also in `errors.log` |
+| gateway logged out of IBKR with its API port up: `the gateway has been logged out of IBKR for Ns ...` (ERROR), `... NOT being stated for automatic recovery ...` / `... stated for automatic recovery, but not yet for long enough to be acted on ...` (ERROR), `the IBKR-session loss (1100) reported above is over`, `gateway recovery: the gateway container was restarted by its watchdog ...` (WARNING) | `trader_service_<ts>.log`; the ERRORs also in `errors.log` |
 | the gateway watchdog: what it counted, what it withheld and why, every restart request | `docker compose logs ib-gateway` (`[gateway recovery]`); `tws_settings/.mmr-recovery/watchdog_state` (its last conclusion) and `restart_log` (one line per request) on the host |
 | trader pulse (`pulse ib_connected=…`) | `trader_service_<ts>.log` |
 | all ERROR+ from any named logger | `errors.log` (plus the service file) |
@@ -694,6 +751,13 @@ arrives after the competing session is genuinely gone (~5+ min).
   - the ERROR `... NOT being stated for automatic recovery: <reason>`
     (` gateway=partial:Ns`): look at the gateway over VNC and restart its
     container by hand if it is logged out;
+  - the ERROR `... stated for automatic recovery, but not yet for long enough
+    to be acted on: market data arrived Ns ago ...` (` gateway=lost:Ns` with a
+    small N, ten minutes or more after the 1100): something keeps starting the
+    count again - a tick, a farm reported OK. The watchdog will act once ten
+    minutes pass without one; if the same line comes again half an hour later
+    they never do (`docs/AUDIT_ROADMAP.md` J15), and the gateway needs a
+    person;
   - on a live gateway that is not armed, the trader's ERROR ending `the
     watchdog is REPORT ONLY on this gateway (live-not-armed) and will restart
     nothing` and `REPORT ONLY ... a restart would be requested now` in the

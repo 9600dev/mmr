@@ -698,6 +698,24 @@ the paper gateway, several should be answered before a live gateway is armed.
   rename leaves a `.upstream_state.*` temporary that nothing removes. Neither
   can cause a restart, and the directory can already withhold everything (the
   `hold` file, an invalid stamp).
+- **J15. What moves the tick clock on a logged-out gateway.** `held` starts
+  again at every market-data batch: the trader reads `IBAIORx._md_last_tick_at`,
+  which is written on every `pendingTickersEvent` batch, and ib_async marks a
+  ticker pending on a `marketDataType` notice as well as on a price or a size.
+  What a logged-out gateway answers to a NEW market-data request (an `mmr
+  snapshot`, a quote poll) is not known. If it answers with such a notice, any
+  periodic quote request keeps the statement from ever becoming old enough -
+  said by the trader as `... not yet for long enough to be acted on: market
+  data arrived Ns ago`, a miss and not a wrong restart. Settled in the paper
+  drill: while the statement says `lost`, run one `mmr snapshot` and read the
+  next pulse - if ` gateway=lost:Ns` starts again from 0, the tick clock should
+  count price and size ticks only.
+- **J16. A port that alternates closed and open at the check cadence fires
+  neither trigger.** Each trigger clears the other's count, so closed / open /
+  closed / open restarts nothing for as long as it lasts (seen over twelve
+  checks in the review). Not expected of a real gateway - a port that closes
+  stays closed until the JVM is back - and the trader says `down` and
+  reconnects at each closure, which is visible in its own log.
 
 ## Recommended sequence
 
