@@ -809,3 +809,82 @@ def test_what_reaches_the_broker_is_what_reaches_it_after_any_other_edit_that_do
     refused = _everything_the_executor_and_the_broker_saw(tmp_path / 'refused', edit)
     assert refused == reference
     assert reference['orders'][0] == ('BUY', 'BHP', 7.0), 'the holding both sides started from'
+
+
+# ---------------------------------------------------------------------------
+# The stated limit.
+# ---------------------------------------------------------------------------
+#
+# The one thing that reaches the broker before this fix and does not after it,
+# measured against the tree before it: an entry edited so that it holds a
+# non-integer BESIDE valid integers (`[1111, 2222, 3333, '4391']`, a float
+# member, a boolean member) used to load a replacement that kept the feed of the
+# valid integers - and was authorized to open on a configuration naming an
+# instrument nobody meant. That replacement went on computing bars, so a SELL
+# it computed afterwards closed the holding. Now nothing is loaded for such an
+# entry, as for every other entry that cannot be loaded: no bar is handed to
+# any code, so no signal - a SELL included - is computed for it. It is the
+# documented outcome ('the strategy will log an error and be disabled'), it is
+# why the refusal is logged at ERROR on every attempt, and it is stated here so
+# that it is a known fact and not a discovery: the holding is NOT stranded. Its
+# time exit and an operator's close are what exit it.
+
+VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE = {
+    'a quoted conId beside the integers': [1111, 2222, 3333, '4391'],
+    'a float beside the integers': [1111, 2222.0, 3333],
+    'a boolean beside the integers': [1111, 2222, 3333, True],
+}
+
+
+@pytest.mark.parametrize('shape', sorted(VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE))
+class TestTheStatedLimit:
+    def _held_and_then_edited(self, stack, shape, **exit_rule):
+        _holding(stack, **exit_rule)
+        stack.entries['alpha'] = stack.entry('alpha', conids=VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE[shape])
+        stack.apply()
+
+    def test_nothing_is_deployed_under_the_name_and_nothing_may_open(self, stack, shape):
+        self._held_and_then_edited(stack, shape)
+        assert stack.runtime.get_strategy('alpha') is None
+        assert stack.current_generation('alpha') is None, 'no deployment generation holds opening authority'
+        assert all(s.name != 'alpha' for subscribers in stack.runtime.strategies.values() for s in subscribers)
+
+    def test_no_bar_is_handed_to_any_code_so_no_signal_is_computed_for_it(self, stack, shape):
+        self._held_and_then_edited(stack, shape)
+        for conid in (1111, 2222, 3333) * 2:             # the valid integers trade on
+            stack.bar(conid)
+        assert stack.in_flight() == [], 'the replacement that used to keep these feeds is not there to compute'
+        stack.run_executor()
+        assert _orders(stack) == [('BUY', 'BHP', 7.0)] and stack.sdk.broker == {HELD: 7.0}, 'and the holding is held'
+
+    def test_the_holding_is_exited_by_its_time_exit(self, stack, shape):
+        self._held_and_then_edited(stack, shape, max_hold_bars=2)
+        for _ in range(3):
+            stack.bar(HELD)
+            _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
+            stack.run_executor()
+        assert _orders(stack) == [('BUY', 'BHP', 7.0), ('SELL', 'BHP', 7.0)]
+        assert stack.sdk.broker == {HELD: 0.0} and stack.flat('alpha', HELD)
+
+    def test_the_holding_is_exited_by_an_operator_close(self, stack, shape):
+        self._held_and_then_edited(stack, shape)
+        _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
+        report = inline_worker(stack.executor).operator_close('alpha', HELD, 'the operator closes it')
+        assert report['status'] in ('SUBMITTED', 'CLOSED'), report
+        assert _orders(stack) == [('BUY', 'BHP', 7.0), ('SELL', 'BHP', 7.0)] and stack.sdk.broker == {HELD: 0.0}
+
+    def test_repairing_the_entry_deploys_it_again_under_a_new_generation(self, stack, shape):
+        """The way back is the operator's: write the integers."""
+        strategy = _armed_and_running(stack)
+        before = strategy.ctx.deployment_generation
+        stack.entries['alpha'] = stack.entry('alpha', conids=VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE[shape])
+        stack.apply()
+        assert stack.runtime.get_strategy('alpha') is None
+
+        stack.entries['alpha'] = stack.entry('alpha')
+        stack.apply()
+
+        repaired = stack.runtime.get_strategy('alpha')
+        assert repaired is not None and repaired.state == StrategyState.RUNNING, 'the operator had it enabled'
+        assert repaired.ctx.deployment_generation != before
+        assert stack.authorized('alpha', repaired.ctx.deployment_generation) and not stack.authorized('alpha', before)
