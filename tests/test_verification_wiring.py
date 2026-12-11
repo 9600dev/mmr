@@ -174,6 +174,13 @@ _ORACLE_EXCLUSIONS = {
     # test_protective_stop.py already kills; the rest are strict xfails and
     # examples that open a DuckDB-backed executor each.
     'tests/invariants/test_stop_price_tick.py',
+    # WP-29, the agent surface: these three state properties of the skill helpers
+    # (skills/, loaded by path), the CLI's liquidation handler and the SDK's direct
+    # order path - none of them a module in only_mutate, so no mutant is theirs to
+    # constrain. Their wrong implementations are a hand catalogue (the WP-29 report).
+    'tests/invariants/test_helper_order_argv.py',
+    'tests/invariants/test_close_all_liquidation.py',
+    'tests/invariants/test_sdk_script_is_one_program.py',
 }
 
 
