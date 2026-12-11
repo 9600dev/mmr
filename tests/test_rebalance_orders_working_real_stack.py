@@ -9,9 +9,11 @@ Two things the rebalancer's own tests cannot show, because their broker is a fak
     ``ValidationError`` once IB has warned that the order waits for the open). This is the operator's
     paper check, with a scripted gateway at the socket;
 
-  * that nothing else changes in that state. The refusal withholds a NEW batch of PENDING proposals.
-    An exit - `mmr close`, `mmr sell`, `mmr cancel`, `mmr approve` of a proposal that already exists -
-    reaches the broker exactly as it did, and the rebalancer itself writes nothing to the socket.
+  * that nothing else changes in that state. The refusal withholds a NEW batch of PENDING proposals -
+    the whole batch, also one that holds nothing but a sale (`--sells-only` beside a resting BUY).
+    An exit - `mmr close`, `mmr sell`, `mmr cancel`, `mmr approve` of a proposal that already exists,
+    the very sale such a withheld batch would have proposed - reaches the broker exactly as it did,
+    and the rebalancer itself writes nothing to the socket.
 
 Everything between the command line and the frames ib_async writes is production code
 (tests/rebalance_real_stack.py says what is scripted).
@@ -34,7 +36,9 @@ import trader
 from rebalance_fakes import make_doc, write_targets
 from rebalance_real_stack import PRICE, Stack, _SleeveGateway
 from trader.rebalance.__main__ import main as rebalance_main
+from trader.rebalance.fills import SleeveFillsStore
 from trader.rebalance.plan import PositionLimits
+from trader.rebalance.ports import Fill
 
 pytestmark = pytest.mark.asyncio
 
@@ -184,6 +188,49 @@ async def test_an_exit_proposal_that_already_exists_is_approved_while_the_sleeve
             ('place_expressive_order', 'SELL', 10.0, 2)]
         assert stack.sent(mark) == ['SELL 10 AUDIT MKT DAY']
         assert stack.proposals()[1][:2] == (2, 'EXECUTED')
+    finally:
+        stack.stop()
+
+
+@pytest.mark.parametrize('by_hand', ['mmr sell', 'mmr propose into the group, then mmr approve'])
+async def test_the_sale_a_withheld_sells_only_batch_would_have_proposed_goes_out_when_typed_by_hand(
+        tmp_path, by_hand):
+    """The reach of the refusal, and where it stops. The sleeve owns 100 AUDIT (its journal holds them,
+    and so does the account) and its targets ask for 25; a BUY 5 the operator tagged into the sleeve's
+    group rests at the broker. `propose --sells-only` would make SELL 75 of that: a batch that repeats
+    nothing that is working, which the code before the working-order check proposed, and which is now
+    withheld with every other batch. The SALE is not withheld: typed by hand - either way the operator
+    has - it is one order on the wire for the 75 shares, and the resting BUY is not touched."""
+    stack = await Stack.start(tmp_path, held=100, target=25)
+    try:
+        SleeveFillsStore(stack.duckdb_path).record([Fill(                  # last month's purchase, journaled
+            sleeve='s2p', ticker='AUDIT', trade_date=dt.date(2026, 9, 1), quantity=100.0, price=PRICE,
+            commission=None, exec_id='0000e.1.01', order_id='1', proposal_id=0,
+            recorded_at=dt.datetime(2026, 9, 1, 21, 0, tzinfo=dt.timezone.utc))])
+        await stack.mmr('propose', 'AUDIT', 'BUY', '--market', '--quantity', '5', '--group', 'sleeve_s2p')
+        await stack.mmr('approve', 1)
+        assert stack.sent() == ['BUY 5 AUDIT MKT DAY']
+        assert stack.proposals() == [(1, 'EXECUTED', 'BUY', 5.0, 'AUDIT', [RESTING])]
+
+        mark = stack.mark()
+        code, out, err = await stack.rebalance('propose', '--sells-only')
+        assert (code, out) == (1, '')
+        assert err.startswith('refused (ORDERS_WORKING): the broker has not reported 1 order(s) of sleeve s2p '
+                              f'finished: order {RESTING} (proposal #1, PreSubmitted, 0/5 filled). ')
+        assert stack.proposals() == [(1, 'EXECUTED', 'BUY', 5.0, 'AUDIT', [RESTING])] and stack.sent(mark) == []
+
+        if by_hand == 'mmr sell':
+            calls = await stack.mmr('sell', 'AUDIT', '--market', '--quantity', '75')
+            assert [call.method for call in calls] == ['place_order_simple']
+        else:
+            await stack.mmr('propose', 'AUDIT', 'SELL', '--market', '--quantity', '75', '--group', 'sleeve_s2p')
+            calls = await stack.mmr('approve', 2)
+            assert [(call.method, call['action'], call['quantity'], call['proposal_id']) for call in calls] == [
+                ('place_expressive_order', 'SELL', 75.0, 2)]
+        assert stack.sent(mark) == ['SELL 75 AUDIT MKT DAY']                # the sale, and no cancel of the BUY
+        (_, request), = stack.frames(mark)
+        assert (request.order.account, request.contract.conId, request.order.transmit) == (
+            stack.trader.ib_account, 100, True)
     finally:
         stack.stop()
 

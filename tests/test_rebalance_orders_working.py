@@ -10,7 +10,8 @@ five while they could still fill.
 of the sleeve the broker has not reported finished. Here: the register's two cases through the command
 line; the order of the refusals over the life of a batch (the journal first, then the orders, then a
 plan for exactly what is missing); the text an operator reads and the commands it names; `status`
-(a warning, exit 0) and `reconcile` (unchanged); whose orders count; one row per status ib_async can
+(a warning, exit 0) and `reconcile` (unchanged); whose orders count; how far the refusal reaches (the
+whole batch, a `--sells-only` one that would repeat nothing included); one row per status ib_async can
 leave on an order, built by the real order tracker; and the whole answer over generated histories.
 
 The property itself - nothing is created while an order has not ended - is P15 of the sleeve spec
@@ -421,6 +422,50 @@ def test_a_proposal_at_the_broker_as_two_orders_waits_for_both():
     refusal = refusal_of('s2p', gateway)
     assert refusal.code == 'ORDERS_WORKING'
     assert '1 order(s) of sleeve s2p finished: order 902 (proposal #1, PreSubmitted, 0/10 filled). ' in refusal.message
+
+
+# ---------------------------------------------------------------------------
+# What is withheld is the whole batch, whatever it would have held
+# ---------------------------------------------------------------------------
+
+def _owns_100_beside_a_buy_of_the_group(status: str) -> FakeGateway:
+    """The sleeve bought 100 AAPL last month (filled, journaled); this month's targets ask for 25. The
+    operator tagged a BUY 5 AAPL of their own into the sleeve's group and approved it: order 902, which
+    the broker reports as ``status`` with nothing filled."""
+    bought, got = filled_order(901, 'AAPL', 'BUY', 100, 200.0, exec_id='x1')
+    return FakeGateway(
+        proposals=[executed(1, 'AAPL', 'BUY', 100), executed(2, 'AAPL', 'BUY', 5, source='manual')],
+        evidence=evidence([bought, observed(902, 'AAPL', 'BUY', status, filled=0, total=5)], [got]),
+        positions={'AAPL': 100}, prices=PRICES, fills=held(AAPL=100))
+
+
+@pytest.mark.parametrize('command', ['plan', 'propose'])
+def test_a_sells_only_batch_is_withheld_with_the_rest_although_it_would_repeat_nothing(tmp_path, command):
+    """The refusal says "a new batch would ask for the same shares again". That is its reason, not its
+    reach: the check does not look at what the batch would hold. Here the only order that has not
+    finished is a BUY 5, and the batch `--sells-only` makes is SELL 75 AAPL - a reduction of 100 shares
+    held, which repeats nothing that is working, and which was planned and proposed before the
+    working-order check existed. It is withheld with every other batch until the order has ended, and
+    then it is the same SELL 75.
+
+    What is withheld is a PENDING proposal of the rebalancer's, not an order. The sale itself, typed by
+    hand in this very state, reaches the broker as typed:
+    tests/test_rebalance_orders_working_real_stack.py."""
+    path = write_targets(tmp_path)                                    # $10,000: 25 AAPL, 7 MSFT
+    resting = _owns_100_beside_a_buy_of_the_group('Submitted')
+    code, out, err = run([command, str(path), *TODAY, '--sells-only'], resting)
+    assert (code, out) == (1, '')
+    assert err == ('refused (ORDERS_WORKING): the broker has not reported 1 order(s) of sleeve s2p finished: '
+                   'order 902 (proposal #2, Submitted, 0/5 filled). ' + WHAT_IT_MEANS.format(sleeve='s2p') + '\n')
+    assert nothing_was_created(resting) and len(resting.proposals) == 2
+
+    ended = _owns_100_beside_a_buy_of_the_group('Cancelled')
+    code, out, err = run([command, str(path), *TODAY, '--sells-only', '--json'], ended)
+    assert code == 0, err
+    assert [(order['action'], order['quantity'], order['symbol']) for order in json.loads(out)['orders']] == [
+        ('SELL', 75, 'AAPL')]
+    assert [(record.status, record.action, record.quantity, record.symbol) for record in ended.proposals[2:]] == (
+        [('PENDING', 'SELL', 75.0, 'AAPL')] if command == 'propose' else [])
 
 
 # ---------------------------------------------------------------------------
