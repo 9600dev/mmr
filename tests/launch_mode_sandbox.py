@@ -27,7 +27,9 @@ How a script is run here
 Two shapes of trader.yaml: ``write_yaml`` (the mode on the first line, four other keys) and
 ``write_template`` (the shipped config_defaults/trader.yaml - the file a deployment has - with
 a chosen mode line). ``install_config_defaults`` puts the repository's defaults beside the
-launcher, where the scripts copy them from on a first run.
+launcher, where the scripts copy them from on a first run. ``MODE_LINE_ELSEWHERE`` is that
+template once a hand has been at it - its header comment taken out, lines of the operator's own
+above the shipped ones, the key moved to the end of the file: the mode line anywhere but line 19.
 
 docker, uv, the ``mmr`` command and the network are never touched.
 """
@@ -101,6 +103,54 @@ def shipped_template(mode_line: str = SHIPPED_MODE_LINE) -> str:
 def mode_lines(path) -> list:
     """Every line of the file that states the key, in order (a YAML reader takes the LAST)."""
     return [line for line in Path(path).read_text().split('\n') if line.startswith('trading_mode:')]
+
+
+# ── ... once a hand has been at it ───────────────────────────────────────────────────────────
+# `shipped_template` has its mode on line 19 whatever the line says. A deployment's file stops
+# being that file the day an operator writes a note above the shipped lines, takes the template's
+# own header comment out, or sets the mode by moving the key to the end: the line is then
+# somewhere else. A reader or a rewrite of "line 19" - or of the first nineteen lines, or the
+# first twenty-five, or of line 19 and below - is right on the shipped file and on no other, and
+# passed every test that left the line where the template has it.
+ONE_LINE_ABOVE = '# edited by the operator on the 3rd\n'
+THREE_LINES_ABOVE = ('# this deployment: edited by the operator on the 3rd\n'
+                     '# trading_mode: live      <- what it said until then\n'       # a comment that names the key
+                     '#\n')
+A_LONG_PREAMBLE = ''.join(f'# {number:3d}  what was changed on this host, and why\n' for number in range(1, 121))
+MOVED = '# trading_mode: moved to the end of this file'       # what a hand leaves on line 19: a comment
+
+
+def template_with_the_mode_line_last(mode_line: str = SHIPPED_MODE_LINE) -> str:
+    """The shipped template with its own mode line commented out and ``mode_line`` as the LAST
+    line of the file, below a note - where a hand that appends rather than edits puts it."""
+    return shipped_template(MOVED) + f'\n# set by hand on the 3rd\n{mode_line}\n'
+
+
+def template_without_its_header(mode_line: str = SHIPPED_MODE_LINE) -> str:
+    """The shipped template from its first key on: the comment block it opens with ("TEMPLATE -
+    copied to ~/.config/mmr/ on first run ...") taken out, as an operator who has read it does.
+    The mode line is then ABOVE where the template has it."""
+    lines = shipped_template(mode_line).split('\n')
+    first_key = next(number for number, line in enumerate(lines) if line and not line.startswith('#'))
+    assert first_key >= 5, 'config_defaults/trader.yaml no longer opens with a comment block'
+    return '\n'.join(lines[first_key:])
+
+
+#: label -> (the text of a trader.yaml with ``mode_line`` as its one mode line, somewhere other
+#: than line 19): above it, the nearest place below it - one line further down - and on to the
+#: last line of the file.
+MODE_LINE_ELSEWHERE = {
+    'the header comment of the template taken out': template_without_its_header,
+    "one line of the operator's above the shipped ones": lambda mode_line: ONE_LINE_ABOVE + shipped_template(mode_line),
+    'three lines above, one of them a comment that names the key': lambda mode_line: THREE_LINES_ABOVE + shipped_template(mode_line),
+    'a preamble of a hundred and twenty lines': lambda mode_line: A_LONG_PREAMBLE + shipped_template(mode_line),
+    'the key moved to the end of the file': template_with_the_mode_line_last,
+}
+
+
+def where_the_mode_is_stated(text: str) -> list:
+    """The 1-based numbers of the lines of ``text`` that state the key."""
+    return [number for number, line in enumerate(text.split('\n'), start=1) if line.startswith('trading_mode:')]
 
 
 def lines_that_do_not_state_the_mode(text: str) -> list:

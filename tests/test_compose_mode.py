@@ -20,6 +20,8 @@ WHAT IS HERE
     * The same chain on the file a container has: the shipped config_defaults/trader.yaml,
       installed by the entrypoint on a first start or already mounted with whatever its mode
       line (line 19) has come to hold - not the small file with the mode on its first line.
+      And on that file once its operator has been at it: notes above the shipped lines, or
+      the key moved to the end - the mode line anywhere but line 19.
 """
 import re
 
@@ -27,8 +29,8 @@ import pytest
 import yaml
 
 from launch_mode_sandbox import (
-    AVAILABLE, COMPOSE, LONG_LIVED, Sandbox, container_services_are_up, lines_that_do_not_state_the_mode, mode_lines,
-    mode_resolved_without_a_variable, shipped_template,
+    AVAILABLE, COMPOSE, LONG_LIVED, MODE_LINE_ELSEWHERE, Sandbox, container_services_are_up, lines_that_do_not_state_the_mode,
+    mode_lines, mode_resolved_without_a_variable, shipped_template, where_the_mode_is_stated,
 )
 from trader.config import IB_GATEWAY_LIVE_PORT, IB_GATEWAY_PAPER_PORT, IB_LIVE_PORT, IB_PAPER_PORT
 
@@ -187,6 +189,40 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
                 (mode, port, str(box.trader_yaml)), module
         # the file a later process would read: its mode line - wherever it is, whatever it said -
         # states the container's mode, a service resolves that mode from it, nothing else moved
+        now = box.trader_yaml.read_text()
+        assert mode_lines(box.trader_yaml) == [f'trading_mode: {mode}']
+        assert mode_resolved_without_a_variable(box.trader_yaml, box.home) == mode
+        assert lines_that_do_not_state_the_mode(now) == lines_that_do_not_state_the_mode(was)
+        assert run.banner('Trading mode:') == mode and set(run.probes()) == {('ib-gateway', port)}
+
+    # Every file above has its mode line on line 19, where the template has it. A mounted file
+    # stops being that one when its operator writes a note above the shipped lines or moves the
+    # key: a launcher that rewrites only the first nineteen lines in the container passed all of
+    # the above.
+
+    @pytest.mark.parametrize('dotenv, where, before, mode, port', [
+        pytest.param({'TRADING_MODE': 'live', 'IB_ACCOUNT': 'U777'}, 'three lines above, one of them a comment that names the key',
+                     'trading_mode: paper', 'live', '4003', id='notes above the shipped lines, a live container'),
+        pytest.param({}, 'the key moved to the end of the file', 'trading_mode: live', 'paper', '4004',
+                     id='the key moved to the end of the file, a paper container'),
+    ])
+    def test_end_to_end_on_a_mounted_file_whose_mode_line_is_not_where_the_template_has_it(
+            self, tmp_path, compose, dotenv, where, before, mode, port):
+        box = Sandbox(tmp_path)
+        box.install_config_defaults()
+        was = MODE_LINE_ELSEWHERE[where](before)
+        [line] = where_the_mode_is_stated(was)
+        assert line != where_the_mode_is_stated(shipped_template())[0]
+        box.trader_yaml.write_text(was)
+        environment = environment_in_the_sandbox(compose, dotenv, box)
+
+        run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
+
+        assert run.returncode is None, run.output
+        for module in LONG_LIVED:
+            given = run.launches()[module]['env']
+            assert (given['TRADING_MODE'], given['IB_SERVER_PORT'], given['TRADER_CONFIG']) == \
+                (mode, port, str(box.trader_yaml)), module
         now = box.trader_yaml.read_text()
         assert mode_lines(box.trader_yaml) == [f'trading_mode: {mode}']
         assert mode_resolved_without_a_variable(box.trader_yaml, box.home) == mode

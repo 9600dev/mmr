@@ -37,6 +37,13 @@ HOW
     first run the stack is started in the launcher's own mode, not the one the wizard has
     just written and reported (NEW-WP-20-1).
 
+    The shipped template is still ONE place for the mode line: line 19. So the wizard - its
+    read and its rewrite - and the launcher inside the container are run once more on that
+    file after a hand has been at it: the template's header comment taken out (the mode on
+    line 10), a line of the operator's own above the shipped ones (line 20), three, a hundred
+    and twenty, the key moved to the end of the file, the key stated twice, and generated
+    lines above and below.
+
     Last: what keeps the sandbox itself closed, and what it reports of a script it tore down.
 """
 import os
@@ -46,10 +53,14 @@ import time
 
 import pytest
 import yaml
+from hypothesis import example, given, settings
+from hypothesis import strategies as st
 
 from launch_mode_sandbox import (
-    AVAILABLE, LONG_LIVED, REST_OF_THE_YAML, SERVICES, Sandbox, container_services_are_up, identity_resolved_without_a_variable,
-    lines_that_do_not_state_the_mode, mode_lines, mode_resolved_without_a_variable, services_are_up, shipped_template,
+    AVAILABLE, LONG_LIVED, MODE_LINE_ELSEWHERE, REST_OF_THE_YAML, SERVICES, Sandbox, container_services_are_up,
+    identity_resolved_without_a_variable, lines_that_do_not_state_the_mode, mode_lines, mode_resolved_without_a_variable,
+    services_are_up, shipped_template, template_with_the_mode_line_last, template_without_its_header,
+    where_the_mode_is_stated,
 )
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
@@ -519,6 +530,40 @@ class TestInsideTheContainer:
         assert run.banner('Trading mode:') == mode and run.banner('Environment:') == 'Docker container'
         assert_only_the_mode_changed(box, was, mode)
 
+    # Every mounted file above has its mode line where the template has it, on line 19; only the
+    # HOST launcher was given a file whose line is somewhere else. A launcher that, in the
+    # container, rewrites the first nineteen lines and no more passed every test of the three
+    # shell files - and leaves the mounted file of every operator who has written a note above the
+    # shipped lines saying one mode while the container runs in the other.
+
+    @pytest.mark.parametrize('before, mode', AS_SHIPPED_OR_PLAIN)
+    @pytest.mark.parametrize('where', list(MODE_LINE_ELSEWHERE))
+    def test_the_mode_line_of_a_mounted_file_states_the_containers_mode_wherever_it_is(self, box, where, before, mode):
+        was = MODE_LINE_ELSEWHERE[where](before)
+        [line] = where_the_mode_is_stated(was)
+        assert line != 19                                   # one mode line, and not where the template has it
+        box.trader_yaml.write_text(was)
+        assert resolved_without_a_variable(box) != mode
+        write_mmr_env(box, mode, GATEWAY_PORT[mode])
+        run = as_far_as_the_gateway(box)
+        assert exported_mode(run) == mode and run.banner('Environment:') == 'Docker container'
+        assert_only_the_mode_changed(box, was, mode)
+
+    @pytest.mark.parametrize('mode', ['paper', 'live'])
+    def test_every_line_of_a_mounted_file_that_states_the_mode_is_rewritten(self, box, mode):
+        """The host test of the same name, in the container: the key appended at the end by a
+        hand, below line 19 which already agrees - YAML reads the LAST."""
+        other = 'live' if mode == 'paper' else 'paper'
+        box.write_template(f'trading_mode: {mode}',
+                           below=f'\n# set by hand on the 3rd\ntrading_mode_was: {mode}\ntrading_mode: {other}\n')
+        was = box.trader_yaml.read_text()
+        assert resolved_without_a_variable(box) == other
+        write_mmr_env(box, mode, GATEWAY_PORT[mode])
+        run = as_far_as_the_gateway(box)
+        assert exported_mode(run) == mode
+        assert_only_the_mode_changed(box, was, mode, mode_lines_expected=2)
+        assert f'trading_mode_was: {mode}' in box.trader_yaml.read_text().split('\n')
+
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # The setup wizard: the other way a mode gets into the file
@@ -724,6 +769,187 @@ class TestTheSetupWizardOnTheFileADeploymentHas:
         assert started <= {typed}, (
             f'the wizard reported "Trading mode: {reported[0]}"; the services were started {sorted(started)} '
             f'and the file now says {mode_lines(box.trader_yaml)}')
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The setup wizard, wherever the mode line is
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Every wizard test on the shipped template above leaves its mode line where the template has
+# it: on line 19, as it was line 1 on the small file. One position each. A wizard that rewrites
+# the first nineteen lines and no more, and one that looks for the current mode in the first
+# nineteen lines and no further, passed every test of the three shell files. On the template with
+# three lines of the operator's own above the shipped ones - the mode on line 22 - the first is
+# told `live`, reports "Trading mode: live" and leaves `trading_mode: paper` in the file; the
+# second is handed Enter on a file that says live and writes `trading_mode: paper`.
+#
+# WHAT IS STATED, for a file whose mode line is anywhere: the mode the wizard REPORTS under
+# "Setup complete" is the mode every line of the file that states the key then states, and the
+# mode a service started by hand resolves from it - the one typed, or for Enter the one the file
+# had - and no other line of the file has moved.
+
+def wizard_on(box, text: str, typed_mode: str) -> tuple:
+    """`./start_mmr.sh --setup` on a trader.yaml that holds ``text``: the operator types
+    ``typed_mode`` at the first prompt and Enter at every other one. Returns (the lines of the
+    file that state the mode afterwards, what the wizard reported as the mode under "Setup
+    complete"). Every other line of the file is held to what it was, where it was."""
+    box.trader_yaml.write_text(text)
+    run = ended(box, '--setup', stdin=typed_mode + '\n' + '\n' * 12)
+    assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+    assert run.launches() == {} and run.probes() == []          # the wizard starts nothing
+    now = box.trader_yaml.read_text()
+    assert lines_that_do_not_state_the_mode(now) == lines_that_do_not_state_the_mode(text)
+    assert len(now.split('\n')) == len(text.split('\n'))
+    assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+    summary = run.output.split('Setup complete', 1)[1]
+    reported = [line.split(':', 1)[1].strip() for line in summary.splitlines() if line.strip().startswith('Trading mode:')]
+    return mode_lines(box.trader_yaml), reported
+
+
+def stated_twice(line_19: str, last_line: str, between: str = '') -> str:
+    """The shipped template with ``line_19`` on its mode line and the key AGAIN as the last
+    line of the file, where a hand that appends rather than edits puts it. YAML reads the last."""
+    return shipped_template(line_19) + f'\n# set by hand on the 3rd\n{between}{last_line}\n'
+
+
+# What an operator writes into the file besides the shipped lines. Three of them look like the
+# mode line to a pattern that is not anchored, or not at the start of a line: a comment that
+# names the key (with and without a space), a key that only begins like it, the key NESTED under
+# another - none of them is the service's mode, and none may be read or rewritten as it.
+OF_THE_OPERATORS_OWN = [
+    "# a note of the operator's\n", '\n', '# trading_mode: live      <- what it said until the 3rd\n',
+    '#trading_mode: paper\n', 'deployment_note: kept\n', 'trading_mode_was: live\n', 'notes:\n  trading_mode: papr\n',
+]
+
+
+def lines_of_the_operators_own(at_most: int):
+    return st.lists(st.sampled_from(OF_THE_OPERATORS_OWN), max_size=at_most).map(''.join)
+
+
+# The wizard's eight prompts, in order: (the line the shipped template has for the key, what is
+# typed at its prompt, the line afterwards). No answer is the wizard's own default for its key, and
+# the accounts are of the length IBKR issues.
+EVERY_ANSWER = [
+    ('trading_mode: paper', 'live', 'trading_mode: live'),
+    ('ib_server_address: 127.0.0.1', '10.9.8.7', 'ib_server_address: 10.9.8.7'),
+    ("ib_paper_account: ''", 'DU1234567', 'ib_paper_account: DU1234567'),
+    ("ib_live_account: ''", 'U12345678', 'ib_live_account: U12345678'),
+    ('ib_paper_port: 7497', '14004', 'ib_paper_port: 14004'),
+    ('ib_live_port: 7496', '14003', 'ib_live_port: 14003'),
+    ("massive_api_key: ''", 'pk_scratch_1234', "massive_api_key: 'pk_scratch_1234'"),
+    ('duckdb_path: ~/.local/share/mmr/data/mmr.duckdb', '/srv/mmr/mmr.duckdb', 'duckdb_path: /srv/mmr/mmr.duckdb'),
+]
+
+
+class TestTheSetupWizardWhereverTheModeLineIs:
+    def test_none_of_these_files_has_its_mode_line_where_the_template_has_it(self):
+        """What the section rests on, held to the repository's own file: one has the line
+        ABOVE where the template has it; the nearest below has it ONE line further down; the
+        furthest on the last line of the file - beyond anything a bound on "the first N
+        lines" reaches."""
+        [shipped] = where_the_mode_is_stated(shipped_template())
+        texts = [build('trading_mode: live') for build in MODE_LINE_ELSEWHERE.values()]
+        at = [where_the_mode_is_stated(text) for text in texts]
+        assert shipped == 19 and at[0] == [10]
+        assert at[1:] == [[shipped + 1], [shipped + 3], [shipped + 120], [len(texts[-1].rstrip('\n').split('\n'))]]
+        assert len(texts[-1].split('\n')) > 200
+        for text in texts:                              # ... and each is a file a service reads as live
+            assert yaml.safe_load(text)['trading_mode'] == 'live'
+        assert sum('trading_mode' in line for line in texts[2].split('\n')[:3]) == 1    # a comment above names the key
+
+    @pytest.mark.parametrize('typed, current', [
+        ('live', 'trading_mode: paper'),
+        ('paper', 'trading_mode: live'),
+        ('paper', 'trading_mode: Live'),                # over what an earlier run of the wizard left
+    ])
+    @pytest.mark.parametrize('where', list(MODE_LINE_ELSEWHERE))
+    def test_the_mode_typed_is_written_and_reported_wherever_the_mode_line_is(self, box, where, typed, current):
+        lines, reported = wizard_on(box, MODE_LINE_ELSEWHERE[where](current), typed)
+        assert reported == [typed]
+        assert lines == [f'trading_mode: {typed}'], f'the wizard reported "Trading mode: {typed}"; the file says {lines}'
+        assert resolved_without_a_variable(box) == typed
+
+    @pytest.mark.parametrize('current, mode', [
+        ('trading_mode: live', 'live'),
+        ('trading_mode: paper', 'paper'),
+        ('trading_mode: Live', 'live'),                 # as the wizard wrote it for a capital L
+    ])
+    @pytest.mark.parametrize('where', list(MODE_LINE_ELSEWHERE))
+    def test_enter_keeps_the_mode_wherever_the_mode_line_is(self, box, where, current, mode):
+        """An operator pressing Enter through the prompts of a live installation is handed
+        the file they had: the same mode line, on the same line, and nothing else touched."""
+        text = MODE_LINE_ELSEWHERE[where](current)
+        lines, reported = wizard_on(box, text, '')
+        assert lines == [current] and reported == [current.split(': ')[1]]
+        assert box.trader_yaml.read_text() == text
+        assert resolved_without_a_variable(box) == mode
+
+    @pytest.mark.parametrize('typed', ['paper', 'live'])
+    @pytest.mark.parametrize('already_says_it', ['line 19', 'the last line'])
+    def test_the_mode_typed_is_written_on_every_line_that_states_the_mode(self, box, typed, already_says_it):
+        """The file the launcher's own rewrite is held to: the key on line 19 and AGAIN at the
+        end, appended by a hand. One of the two already says what is typed; the other is the
+        one a wizard that stops at its first match, or writes its last only, leaves behind."""
+        other = 'live' if typed == 'paper' else 'paper'
+        line_19, last_line = (typed, other) if already_says_it == 'line 19' else (other, typed)
+        text = stated_twice(f'trading_mode: {line_19}', f'trading_mode: {last_line}', between=f'trading_mode_was: {other}\n')
+        lines, reported = wizard_on(box, text, typed)
+        assert lines == [f'trading_mode: {typed}'] * 2 and reported == [typed]
+        assert resolved_without_a_variable(box) == typed
+        assert f'trading_mode_was: {other}' in box.trader_yaml.read_text().split('\n')
+
+    @pytest.mark.parametrize('where', list(MODE_LINE_ELSEWHERE))
+    def test_every_answer_lands_on_the_line_of_its_own_key_wherever_the_lines_are_and_enter_then_keeps_it(self, box, where):
+        """The mode is one of eight keys the wizard reads and rewrites the same way, and the
+        account and the port decide what a service trades on as the mode does. All eight
+        prompts answered, on each of the five files: every answer is on the line of its own
+        key - wherever that now is - no other line has moved, and a service resolves what was
+        typed. Then the wizard again, Enter at every prompt: it finds each answer where it
+        is, and the file is byte for byte what it was."""
+        text = MODE_LINE_ELSEWHERE[where]('trading_mode: paper')
+        was = text.split('\n')
+        assert all(was.count(line) == 1 for line, _, _ in EVERY_ANSWER), 'the shipped template no longer has these eight lines'
+        box.trader_yaml.write_text(text)
+        run = ended(box, '--setup', stdin=''.join(typed + '\n' for _, typed, _ in EVERY_ANSWER))
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        answered = {line: afterwards for line, _, afterwards in EVERY_ANSWER}
+        with_every_answer = box.trader_yaml.read_text()
+        assert with_every_answer.split('\n') == [answered.get(line, line) for line in was]
+        assert identity_resolved_without_a_variable(box.trader_yaml, box.home) == ('live', 'U12345678', 14003, False)
+
+        run = ended(box, '--setup', stdin='\n' * 13)
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        assert box.trader_yaml.read_text() == with_every_answer
+
+    @given(above=lines_of_the_operators_own(60), below=lines_of_the_operators_own(6),
+           template=st.sampled_from([shipped_template, template_without_its_header, template_with_the_mode_line_last]),
+           current=st.sampled_from(['paper', 'live']), typed=st.sampled_from(['paper', 'live', '']))
+    # the nearest file to the shipped one: a single line above it, the mode typed and Enter
+    @example(above="# a note of the operator's\n", below='', template=shipped_template, current='paper', typed='live')
+    @example(above="# a note of the operator's\n", below='', template=shipped_template, current='live', typed='')
+    # ... and far from it: the key at the end or near the top, more of the operator's own on either side
+    @example(above='notes:\n  trading_mode: papr\n' * 40, below='trading_mode_was: live\n',
+             template=template_with_the_mode_line_last, current='live', typed='')
+    @example(above='#trading_mode: paper\n' * 150, below='', template=shipped_template, current='live', typed='paper')
+    @example(above='', below='deployment_note: kept\n', template=template_without_its_header, current='live', typed='')
+    @settings(max_examples=12, deadline=None)
+    def test_for_any_lines_of_the_operators_own_around_it_the_wizard_reads_and_writes_the_mode_line(
+            self, tmp_path_factory, above, below, template, current, typed):
+        """For ANY number of lines of the operator's own above the shipped ones and below
+        them - notes, keys of their own, lines that only look like the mode line - with the
+        mode line where the template has it, moved to the end, or nearer the top because the
+        template's own header was taken out: the wizard writes the mode typed, or on Enter
+        keeps the one the file had, on that line; it reports that mode; a service started by
+        hand resolves it; and no other line has moved."""
+        text = above + template(f'trading_mode: {current}') + below
+        assert len(where_the_mode_is_stated(text)) == 1
+        box = Sandbox(tmp_path_factory.mktemp('wizard'))
+        lines, reported = wizard_on(box, text, typed)
+        expected = typed or current
+        assert reported == [expected]
+        assert lines == [f'trading_mode: {expected}'], (
+            f'the mode line was line {where_the_mode_is_stated(text)}; the wizard reported "Trading mode: {expected}" '
+            f'and the file says {lines}')
+        assert resolved_without_a_variable(box) == expected
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
