@@ -24,13 +24,14 @@ review, 2026-12-11, because it is not only a refusal:
 Whether an exit may be refused for that, and which row answers for a currency
 that has two, are the owner's to say. Until then this file holds both sides.
 
-PART 1 is what the system does today in those two states, order by order, on
-the review harness (real RPC handlers, real Trader on its durable-intent
-branch, real splitter, gate, chokepoint and audit writer, the real ``MMR`` and
-the real ``AutoExecutor``; the broker acknowledges, and fills only when told).
-These tests PASS and their names say ``today``: they are a record, not an
-endorsement, and some of what they record is wrong. They exist so that no
-change to the rate reader alters what reaches the broker without failing here.
+PART 1 is what the system does today in those two states, and in a third the
+review found beside them, order by order, on the review harness (real RPC
+handlers, real Trader on its durable-intent branch, real splitter, gate,
+chokepoint and audit writer, the real ``MMR`` and the real ``AutoExecutor``;
+the broker acknowledges, and fills only when told). These tests PASS and
+their names say ``today``: they are a record, not an endorsement, and some of
+what they record is wrong. They exist so that no change to the rate reader
+alters what reaches the broker without failing here.
 
 PART 2 is what is wrong, as strict xfails that name the decision.
 
@@ -46,6 +47,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 import pytest
+from ib_async import Forex
 
 from gate_harness import PATHS, audit, audit_call, bhp, place, shut_down, submissions, use_real_account_reader
 from review.test_review_strategy_contract import TS, make_work
@@ -188,13 +190,13 @@ async def _an_open(trader, books, path, name):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('name', list(OPENS))
-async def test_today_an_open_is_refused_when_the_ledger_row_is_the_sentinel(path, name):
+async def test_today_an_open_is_refused_when_the_ledger_row_is_the_sentinel(tmp_path, path, name):
     """BUY 100 AUDIT at 10.00 is 1,420 CAD, 0.57% of the account. Valued at
     the ledger row's 2,147,483,647 it is a position many times the size of the
     account, and the concentration check refuses it. A reader that drops the
     ledger row values it at the plain row's 1.42 and PLACES it (the control
     below shows the gates have nothing else against it)."""
-    trader, books = _trader()
+    trader, books = _trader(durable_dir=tmp_path)
     _the_ledger_row_is_the_sentinel_beside_a_real_plain_row(trader, books)
     result = await _an_open(trader, books, path, name)
     shut_down(trader)
@@ -206,9 +208,9 @@ async def test_today_an_open_is_refused_when_the_ledger_row_is_the_sentinel(path
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('name', list(OPENS))
-async def test_the_same_open_is_placed_on_an_account_with_the_plain_row_alone(path, name):
+async def test_the_same_open_is_placed_on_an_account_with_the_plain_row_alone(tmp_path, path, name):
     """The control."""
-    trader, books = _trader()
+    trader, books = _trader(durable_dir=tmp_path)
     result = await _an_open(trader, books, path, name)
     shut_down(trader)
     assert result.is_success(), result.error
@@ -440,6 +442,64 @@ def test_with_readable_rates_a_resize_plan_trims_in_proportion_or_not_at_all(tmp
     assert plan['adjustments'] == [] and _sent(trader) == []
 
 
+# --------------------------------------------------------------------------
+# 3. A forex order whose position cannot be read, with the approver tier on
+# --------------------------------------------------------------------------
+#
+# Not one of the two states above, and inside what the repair says it
+# refuses (an order the server calls an open). It is recorded because the
+# review found it, and because the order may be the close of a position
+# nobody could read.
+
+def _usdcad() -> Forex:
+    return Forex('USDCAD', conId=15016062)
+
+
+async def _sell_usdcad_unread_with_the_tier_on(trader, books, path):
+    """SELL 20,000 USD.CAD at 1.35 / 1.37 while the position cannot be read,
+    the tier at 50,000 USD and no key. The server classifies an order whose
+    position it cannot read as an OPEN, by design; a currency conversion skips
+    the margin and concentration checks, so only the tier stands in its way."""
+    def positions():
+        raise ConnectionError('positions unavailable')
+
+    books.quote(_usdcad(), bid=1.35, ask=1.37)
+    trader.get_positions = positions
+    trader.approver_required_above_usd = 50_000.0
+    trader.approver_key = 'the-approver-key'
+    return await place(trader, path, _usdcad(), 'SELL', 20_000)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('state', ['USD-row', 'USD-row-and-NetLiquidation'])
+async def test_today_a_forex_order_whose_position_cannot_be_read_is_placed_under_the_tier(tmp_path, path, state):
+    """The order is about 27,000 CAD. Divided by a USD row of 2,147,483,647
+    that is next to nothing to the tier, and the order is placed without a
+    key - as it is on readable rows, where it is about 19,000 USD and under
+    the threshold (the control). A reader that drops the sentinel leaves the
+    tier with no USD figure for the order, and the tier refuses it: "the
+    order notional could not be valued"."""
+    options, apply = SENTINEL_STATES[state]
+    trader, books = _trader(durable_dir=tmp_path, **options)
+    apply(trader, books)
+    result = await _sell_usdcad_unread_with_the_tier_on(trader, books, path)
+    shut_down(trader)
+    assert result.is_success(), result.error
+    assert _sent(trader) == [(15016062, 'SELL', 20_000.0, 'MKT', None, None, 'Submitted')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_the_same_forex_order_is_placed_on_readable_rows(tmp_path, path):
+    """The control."""
+    trader, books = _trader(durable_dir=tmp_path)
+    result = await _sell_usdcad_unread_with_the_tier_on(trader, books, path)
+    shut_down(trader)
+    assert result.is_success(), result.error
+    assert _sent(trader) == [(15016062, 'SELL', 20_000.0, 'MKT', None, None, 'Submitted')]
+
+
 # ==========================================================================
 # PART 2 - what is wrong with it
 # ==========================================================================
@@ -491,11 +551,11 @@ async def _an_aud_order_over_the_tier_without_a_key(trader, books, path):
 @pytest.mark.xfail(strict=True, reason=_DECISION_NEEDED)
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
-async def test_the_approver_tier_is_not_divided_away_by_a_sentinel_usd_rate(path):
+async def test_the_approver_tier_is_not_divided_away_by_a_sentinel_usd_rate(tmp_path, path):
     """The tier converts INTO USD. Divided by a USD row of 2,147,483,647 an
     order of 2,627 USD is worth a fraction of a cent to it, and goes out
     without a key."""
-    trader, books = _trader()
+    trader, books = _trader(durable_dir=tmp_path)
     _the_usd_row_is_the_sentinel(trader, books)
     result = await _an_aud_order_over_the_tier_without_a_key(trader, books, path)
     shut_down(trader)
@@ -505,9 +565,9 @@ async def test_the_approver_tier_is_not_divided_away_by_a_sentinel_usd_rate(path
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
-async def test_the_same_order_is_refused_by_the_tier_when_the_usd_row_is_a_rate(path):
+async def test_the_same_order_is_refused_by_the_tier_when_the_usd_row_is_a_rate(tmp_path, path):
     """The control, which holds today."""
-    trader, books = _trader()
+    trader, books = _trader(durable_dir=tmp_path)
     result = await _an_aud_order_over_the_tier_without_a_key(trader, books, path)
     shut_down(trader)
     assert not result.is_success()
