@@ -39,7 +39,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
-from ib_async import Option, Stock
+from ib_async import Forex, Option, Stock
 
 from review.test_review_order_contract import _stock, _trader
 from trader.common.ib_compat import new_ticker
@@ -60,6 +60,18 @@ INSTRUMENTS = {
 }
 NEIGHBOUR = Stock('OTHER', 'SMART', 'USD', conId=999)
 
+# One instrument more, which only the section on amounts sends: a currency pair, EUR.JPY, so that its amount goes
+# through an FX rate too (246.15 yen a euro at LOW). A pair is not held to the position cap - today's documented
+# exemption, the owner's decision 18 - which is what that section needs it for, and why it is in none of the
+# properties about the cap or the tier: what those two do to a pair is not this file's to say.
+PAIR = 'a currency pair'
+BY_AMOUNT_ONLY = {PAIR: (Forex('EURJPY', conId=300), 25_000, 25_000 * JPY_TO_BASE)}
+
+
+def _instrument(name: str) -> tuple:
+    return INSTRUMENTS[name] if name in INSTRUMENTS else BY_AMOUNT_ONLY[name]
+
+
 # A real price is one of two levels, in base-currency value of the whole order:
 LOW, HIGH = 40_000.0, 400_000.0
 SPREAD = dict(bid=0.9975, ask=1.0025, last=1.0, close=0.9875)        # bid != ask != last != close
@@ -70,7 +82,7 @@ QUOTES = st.fixed_dictionaries({side: st.sampled_from(KINDS) for side in SIDES})
 
 
 def _quote_fields(instrument: str, kinds: dict) -> dict:
-    _, _, unit = INSTRUMENTS[instrument]
+    _, _, unit = _instrument(instrument)
     fields = {}
     for side, kind in kinds.items():
         if kind in NOT_A_PRICE:
@@ -85,7 +97,7 @@ def _real_prices(fields: dict, kinds: dict) -> list:
 
 
 def _world(instrument: str, kinds: dict, *, nav: float, tier: float = 0.0):
-    contract, quantity, unit = INSTRUMENTS[instrument]
+    contract, quantity, unit = _instrument(instrument)
     fields = _quote_fields(instrument, kinds)
     trader = _trader(held=0, gate_enabled=True, portfolio_value=nav)
     trader.startup_time = dt.datetime.now()      # the review fixture has none; a refusal's exception reads it
@@ -188,11 +200,13 @@ def test_a_market_open_is_never_admitted_under_the_position_cap_at_a_price_its_q
 
 
 # --------------------------------------------------------------------------- the amount, when it is the only limit
-# The orders by amount above are MARKET orders, and for those the amount is not what stands between a value that
-# is not a price and the broker. A market order is valued for the cap on the same side of the quote it was sized
-# on, so a side that is not a price refuses it twice; and AMOUNT is 40% of that cap, so shares sized at a small
-# fraction of a real price are stopped by the cap whatever the sizing made of them. What the sizing itself does
-# with IBKR's -1 does not show there.
+# The orders by amount above are MARKET orders in instruments the position cap applies to, and for those the amount
+# is not what stands between a value that is not a price and the broker. Such an order is valued for the cap on the
+# same side of the quote it was sized on, so a side that is not a price refuses it twice - the sizing does, and had
+# a sizing made shares of it, the gate would, for want of a price to value them (pinned in
+# tests/test_direct_path_valuation.py); and AMOUNT is 40% of that cap, so shares sized at a small fraction of a
+# real price are stopped by the cap whatever the sizing made of them. What the sizing itself does with IBKR's -1
+# does not show there.
 #
 # It shows in a LIMIT order. On the direct path the cap is judged at the order's own limit (for a SELL that opens
 # a short that is a defect of its own, BUG-01, stated in test_valuation_path_parity.py), and nothing after the
@@ -200,32 +214,58 @@ def test_a_market_open_is_never_admitted_under_the_position_cap_at_a_price_its_q
 # account above, with the ask at -1: at |-1| = 1.00 a share that is BUY 2,000 LMT 40.00 - 80,000 for an amount of
 # 2,000, inside the 100,000 cap, with every gate green. It is stated by name below, with those numbers.
 #
-# The property, and the table after it, take the cap away altogether. The account is so large that its cap
-# (100,000,000) is past what any amount here becomes at 1.00 a share - for the yen stock and the option too, where
-# the cap of the 1,000,000 account would still be in the way - so the amount is the only limit an order meets, as
-# a MARKET order and as a LIMIT order. The direct path is where the SERVER turns an amount into shares; approve
-# does it on the client, and has the next section but one.
+# How much of this a cap hides depends on what the value was taken for. Sized at s a share, a limit order is worth
+# amount x limit / s at its limit, so a cap C refuses it for every s below amount x limit / C, whatever the sizing
+# was: for the order just named that is 0.80 a share on the 1,000,000 account, where a hundredth of a cent is
+# refused by the cap and not by the amount. The property, and the table after it, are therefore on an account that
+# is no one's - BIG_NAV, with a cap of 1e29 - where a limit order in each of the three instruments is inside the
+# cap for every s down to SMALLEST_STAND_IN a share (the yen stock and the option too, where the cap of the
+# 1,000,000 account would still be in the way at 1.00). Two things the three instruments cannot show, on that
+# account or on any. A stand-in price that is small enough - there, somewhere below SMALLEST_STAND_IN - is refused
+# by the cap, whatever the amount would have said. And a MARKET order with no price on the side it pays is refused
+# for want of a value, whatever shares a sizing gave it: such rows - 90 of the table's 252 - say that nothing
+# reaches the broker, and would say so of any sizing.
+#
+# A currency pair shows both, which is why this section has an instrument the others do not. A pair is not held to
+# the position cap, nor to the margin preview, nor to the turnover budget (today's exemption, the owner's decision
+# 18; tests/test_forex_order_gates.py pins it by name), and the approver tier is off in this section: no check of
+# an order's size comes after the sizing - not for a MARKET order, not for a LIMIT order, not on the 1,000,000
+# account. An amount of 40 in EUR.JPY with the ask at -1 is, at 1.00 yen a euro, BUY 6,153 EUR, and it goes out.
+# The pair has its own property, its own table and its own named example below. (If a pair is given a cap, a
+# MARKET order in it will show no more than one in a stock does, and this section will need another instrument -
+# not another statement.)
+#
+# The direct path is where the SERVER turns an amount into shares; approve does it on the client, and has the
+# next section but one.
 #
 # Today an amount is sized on the side of the quote the order pays, whatever limit the order carries. Whether a
 # limit order's amount should be sized at its own limit instead is an open question for the owner (decision 7 of
 # the register of 2026-12-10, an amount as a ceiling); if it is decided so, a limit order by amount is no longer
 # sized on the quote and this section changes with it, through the revision protocol.
-BIG_NAV = 1_000_000_000.0                        # the cap is 100,000,000
-# In base currency, for each instrument: two and a half shares (or contracts) at HIGH, twenty-five at LOW.
-SIZED_FROM = {name: 2.5 * HIGH / quantity for name, (_, quantity, _) in INSTRUMENTS.items()}
+BIG_NAV = 1e30                                   # no one's account: the cap is 1e29
+SMALLEST_STAND_IN = 1e-22                        # a share, in the instrument's own currency: see the fixture check
+# In base currency, for each instrument: two and a half shares (or contracts, or euros) at HIGH, twenty-five at LOW.
+SIZED_FROM = {name: 2.5 * HIGH / quantity
+              for name, (_, quantity, _) in {**INSTRUMENTS, **BY_AMOUNT_ONLY}.items()}
 
 
 def _an_order_by_amount_is_within_its_amount(instrument: str, order_type: str, side: str, kinds: dict) -> None:
     """The statement of this section for ONE order by amount on the direct
-    path, with no other limit in its way: the shares that reach the broker
-    are worth no more than the amount at SOME real price the quote holds -
-    so a quote that holds none sends nothing - and a real price on the side
-    the order pays is a quote: the amount is sized and sent."""
+    path, on the account where the cap is furthest from it: the shares that
+    reach the broker are worth no more than the amount at SOME real price
+    the quote holds - so a quote that holds none sends nothing - and a real
+    price on the side the order pays is a quote: the amount is sized and
+    sent."""
     amount = SIZED_FROM[instrument]
-    # the fixture is what it says: at 1.00 a share, and valued at the highest price a quote here holds, every
-    # amount is still inside the cap - no order below is stopped by the cap in place of its amount
+    # the fixture is what it says, for the three instruments that meet a cap (the pair meets none). At 1.00 a
+    # share, and valued at the highest price a quote here holds, every amount is still inside the cap; and so is,
+    # valued at its limit, a limit order sized at SMALLEST_STAND_IN a share. An order is stopped by the cap in
+    # place of its amount only below that - or, as a MARKET order, when it has no price to be valued at.
     assert all(SIZED_FROM[name] * HIGH * SPREAD['ask'] / unit <= 0.10 * BIG_NAV
                for name, (_, _, unit) in INSTRUMENTS.items()), 'the fixture: every amount inside the cap at 1.00 a share'
+    assert all(SIZED_FROM[name] * round(LOW / unit, 2) / SMALLEST_STAND_IN <= 0.10 * BIG_NAV
+               for name, (_, _, unit) in INSTRUMENTS.items()), (
+        'the fixture: a limit order sized at SMALLEST_STAND_IN a share is inside the cap at its limit')
 
     async def main():
         trader, contract, _, unit, fields = _world(instrument, kinds, nav=BIG_NAV)
@@ -239,7 +279,7 @@ def _an_order_by_amount_is_within_its_amount(instrument: str, order_type: str, s
 
     placed, refusal, submitted, unit, fields = asyncio.run(main())
     real = _real_prices(fields, kinds)
-    per_share = unit / INSTRUMENTS[instrument][1]            # base-currency value of one share at price 1
+    per_share = unit / _instrument(instrument)[1]            # base-currency value of one share at price 1
     if placed:
         (shares,) = placed
         assert any(shares * price * per_share <= amount * (1 + 1e-9) for price in real), (
@@ -301,6 +341,32 @@ def test_the_direct_path_never_turns_an_amount_into_shares_at_a_price_its_quote_
     _an_order_by_amount_is_within_its_amount(instrument, order_type, side, kinds)
 
 
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(order_type=st.sampled_from(['MARKET', 'LIMIT']), side=st.sampled_from(['BUY', 'SELL']), kinds=QUOTES)
+# IBKR's -1 on the side a MARKET order pays, real prices beside it: at 1.00 yen a euro, 6,153 EUR for an amount of 40.
+@example(order_type='MARKET', side='BUY', kinds=dict(bid='low', ask='-1', last='low', close='low'))
+@example(order_type='MARKET', side='SELL', kinds=dict(bid='-1', ask='high', last='high', close='high'))
+# The weekend: -1 in every field. And a pair as IBKR quotes one - a book and no last trade - with one side gone.
+@example(order_type='MARKET', side='BUY', kinds=dict(bid='-1', ask='-1', last='-1', close='-1'))
+@example(order_type='MARKET', side='SELL', kinds=dict(bid='-1', ask='low', last='NaN', close='low'))
+# The other ways of saying "no price" on the side a MARKET order pays; a zero is no rate either.
+@example(order_type='MARKET', side='BUY', kinds=dict(bid='high', ask='0', last='NaN', close='high'))
+@example(order_type='MARKET', side='SELL', kinds=dict(bid='unset', ask='None', last='NaN', close='None'))
+@example(order_type='MARKET', side='BUY', kinds=dict(bid='None', ask='NaN', last='-1', close='0'))
+# A LIMIT order: its limit (LOW) is no price of a quote that holds none, nor of one at ten times it.
+@example(order_type='LIMIT', side='BUY', kinds=dict(bid='high', ask='-1', last='NaN', close='high'))
+@example(order_type='LIMIT', side='SELL', kinds=dict(bid='0', ask='-1', last='-1', close='NaN'))
+# ... and a real rate on the side the order pays, "no price" in every other field: 24 EUR at 246.77, 2 at 2,455.38.
+@example(order_type='MARKET', side='BUY', kinds=dict(bid='-1', ask='low', last='NaN', close='0'))
+@example(order_type='LIMIT', side='SELL', kinds=dict(bid='high', ask='-1', last='None', close='unset'))
+def test_the_direct_path_never_turns_an_amount_in_a_currency_pair_into_units_at_a_price_its_quote_does_not_hold(
+        order_type, side, kinds):
+    """The same statement where no cap stands behind the amount, so that it
+    is the amount, and nothing else, that every order type on every quote
+    is held to."""
+    _an_order_by_amount_is_within_its_amount(PAIR, order_type, side, kinds)
+
+
 # The same statement, with nothing left to the generator's luck. Today the sizing reads ONE field of the quote - the
 # side the order pays - so every instrument, order type and side is sent with each of the seven kinds in that
 # field, beside a quote whose other fields are real prices about the limit, real prices ten times it, and IBKR's -1
@@ -316,6 +382,16 @@ def test_every_kind_of_value_on_the_side_an_amount_is_sized_on_beside_real_price
             sorted(INSTRUMENTS), ('MARKET', 'LIMIT'), ('BUY', 'SELL'), KINDS, THE_REST_OF_THE_QUOTE):
         _an_order_by_amount_is_within_its_amount(
             instrument, order_type, side, {**dict.fromkeys(SIDES, rest), _marketable(side): paid})
+
+
+def test_every_kind_of_value_on_the_side_an_amount_in_a_currency_pair_is_sized_on():
+    """The table for the pair: 2 order types x 2 sides x 7 kinds on the side
+    the order pays x 3 quotes around it, 84 orders. Its 30 MARKET orders
+    with no price on that side are refused by the sizing or by nothing."""
+    for order_type, side, paid, rest in itertools.product(
+            ('MARKET', 'LIMIT'), ('BUY', 'SELL'), KINDS, THE_REST_OF_THE_QUOTE):
+        _an_order_by_amount_is_within_its_amount(
+            PAIR, order_type, side, {**dict.fromkeys(SIDES, rest), _marketable(side): paid})
 
 
 # IBKR's -1 on the side the order pays - after the close, on both. The fields that are left are the stock at LOW:
@@ -353,6 +429,46 @@ def test_an_amount_of_2000_at_a_limit_of_40_is_never_2000_shares_because_ibkr_se
     # ... and with a book on both sides the same order is sized on it and sent
     placed, refusal, _ = asyncio.run(send(dict(bid='low', ask='low', last='low', close='low')))
     assert len(placed) == 1 and 1 <= placed[0] <= 50, f'{side} 2,000 at 40.00 on 39.90 x 40.10: {placed} {refusal}'
+
+
+# The pair as IBKR quotes one - a book and no last trade - with -1 on the side the order pays; at the weekend, on
+# both. What is left is EUR.JPY at LOW: 245.54 x 246.77, previous close 243.08.
+NO_BOOK_IN_THE_PAIR = [
+    pytest.param('BUY', dict(bid='low', ask='-1', last='NaN', close='low'), id='buy-no-ask'),
+    pytest.param('SELL', dict(bid='-1', ask='low', last='NaN', close='low'), id='sell-no-bid'),
+    pytest.param('BUY', dict(bid='-1', ask='-1', last='NaN', close='low'), id='buy-at-the-weekend'),
+    pytest.param('SELL', dict(bid='-1', ask='-1', last='NaN', close='low'), id='sell-at-the-weekend'),
+]
+
+
+@pytest.mark.parametrize('order_type', ['MARKET', 'LIMIT'])
+@pytest.mark.parametrize('side, kinds', NO_BOOK_IN_THE_PAIR)
+def test_an_amount_of_40_in_a_currency_pair_is_never_6153_euros_because_ibkr_sent_minus_one(side, kinds, order_type):
+    """The pair's order named in this section's comment, with its numbers,
+    on the 1,000,000 account: an amount of 40 - 6,153.85 yen - in EUR.JPY,
+    as a MARKET order and at a limit of 246.15. The best real price its
+    quote holds makes that 25 euros. At 1.00 yen a euro it is 6,153 of
+    them, and a pair meets no cap that would refuse any number of them."""
+    yen = 40.0 / JPY_TO_BASE
+
+    async def send(quote):
+        trader, contract, _, _, fields = _world(PAIR, quote, nav=NAV)
+        try:
+            refusal = await _send(trader, contract, 'direct', side, None, amount=40.0,
+                                  limit=246.15 if order_type == 'LIMIT' else None)
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal, _real_prices(fields, quote)
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    placed, refusal, real = asyncio.run(send(kinds))
+    # the fixture is what it says
+    assert max(yen // price for price in real) == 25, 'the quote: 40 is 25 euros at its best real price'
+    assert sum(placed) <= 25, (
+        f'{side} {placed} EUR.JPY ({order_type}) reached the broker for an amount of 40: at the real prices of its '
+        f'quote that is {[round(sum(placed) * p * JPY_TO_BASE) for p in real]} ({kinds})')
+    # ... and with a rate on both sides the same order is sized on it and sent
+    placed, refusal, _ = asyncio.run(send(dict(bid='low', ask='low', last='NaN', close='low')))
+    assert len(placed) == 1 and 1 <= placed[0] <= 25, f'{side} 40 of EUR.JPY on 245.54 x 246.77: {placed} {refusal}'
 
 
 # --------------------------------------------------------------------------- the approver tier
