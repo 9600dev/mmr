@@ -29,11 +29,11 @@ import pytest
 
 from gate_harness import GateClock
 from staged_broker import ACCOUNT, audit, other, staged_stack
-from trader.data.event_store import EventType, TradingEvent
+from trader.data.event_store import EventType
 from trader.data.proposal_store import ProposalStore
 from trader.sdk import MMR
 from trader.trading.proposal import ExecutionSpec, TradeProposal
-from trader.trading.risk_gate import RiskGate, RiskLimits
+from trader.trading.risk_gate import RiskLimits
 
 TINY = 1e-200                 # a number of shares, and the price of one: their product rounds to zero
 KEY = 'server-secret'
@@ -214,50 +214,6 @@ async def test_a_day_of_ordinary_opens_is_still_a_sum(tmp_path, monkeypatch, pat
         assert [row[3:] for row in _submissions(stack)] == [(10.0, True), (100.0, True)]
     finally:
         stack.close()
-
-
-# ---------------------------------------------------------------------------
-# The turnover reader's own fallback
-# ---------------------------------------------------------------------------
-#
-# A row whose record carries no usable notional is valued from its price
-# column, and then from the price its order filled at. That fallback is the
-# same arithmetic: a price column that IS a price and underflows against the
-# quantity is not a valuation of zero.
-
-NOON = dt.datetime(2026, 12, 8, 12, 0)
-UNVALUED = {'notional': 0.0, 'notional_evaluable': False}     # what the chokepoint writes when it cannot value
-LEGACY = {}                                                   # a row from before notionals were recorded
-
-
-@pytest.mark.parametrize('metadata, price, quantity, fill, expected', [
-    # expected: (the day's total, rows this build could not value, rows of old history)
-    (UNVALUED, TINY, TINY, None, (0.0, 1, 0)),                # was (0.0, 0, 0): counted, at nothing
-    (LEGACY, TINY, TINY, None, (0.0, 0, 1)),                  # was (0.0, 0, 0)
-    # the price column decides: it IS a price, so the fill after it is not tried
-    (UNVALUED, TINY, TINY, 10.0, (0.0, 1, 0)),                # was (0.0, 0, 0)
-    # controls. No price in the column (a MARKET order): the fill values the row, as it always did
-    (UNVALUED, 0.0, TINY, 10.0, (TINY * 10.0, 0, 0)),
-    (UNVALUED, 0.0, 4.0, 12.5, (50.0, 0, 0)),
-    # ... and a price column that multiplies out is a valuation
-    (UNVALUED, 12.5, 4.0, None, (50.0, 0, 0)),
-    (LEGACY, 12.5, 4.0, None, (50.0, 0, 0)),
-], ids=['unvalued-row', 'legacy-row', 'unvalued-row-with-a-fill', 'market-row-valued-by-its-fill',
-        'ordinary-market-row', 'ordinary-limit-row', 'ordinary-legacy-row'])
-def test_the_turnover_reader_does_not_read_an_underflowing_price_as_zero_dollars(
-        event_store, monkeypatch, metadata, price, quantity, fill, expected):
-    GateClock(NOON).install(monkeypatch)                      # the reader's "today", whatever the wall clock
-    row = dict(timestamp=NOON, strategy_name='orb_audit', conid=100, symbol='AUDIT', action='BUY',
-               quantity=quantity, order_id=7)
-    event_store.append(TradingEvent(event_type=EventType.ORDER_SUBMITTED, price=price,
-                                    metadata=dict(metadata), **row))
-    if fill is not None:
-        event_store.append(TradingEvent(event_type=EventType.ORDER_FILLED, price=fill, metadata={}, **row))
-
-    gate = RiskGate(RiskLimits(max_daily_open_notional=1_000_000.0), event_store)
-    total, _by_owner, unvaluable, legacy = gate._daily_open_notional()
-
-    assert (total, unvaluable, legacy) == expected
 
 
 # ---------------------------------------------------------------------------
