@@ -159,6 +159,14 @@ WATCHDOG_OBSTACLES: Dict[str, Tuple[str, str]] = {
     'cooldown': (
         'it is inside the 30-minute cooldown of its last restart of the gateway',
         'It restarts the gateway when the cooldown ends, if this still stands'),
+    # Published while the closed checks are being COUNTED. A port restart that
+    # is due and that the block the two triggers share declines is published
+    # with the block's reason (`bad-restart-state`, `restart-state-unavailable`,
+    # `cooldown`, `clock`) and read as that entry - so the sentence below is
+    # not said beside a monitor that has just declined to. (Until the second
+    # review of 2026-12-11 the monitor published a declined restart's reason
+    # for the session trigger only, and this WAS said, for good with an
+    # invalid stamp.)
     'api-port-closed': (
         "it found the gateway's API port closed at its last check, and it reads this statement only while the port "
         'is open',

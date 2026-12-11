@@ -1552,6 +1552,73 @@ def test_a_report_only_gateway_says_what_would_be_in_an_armed_one_s_way(tmp_path
     assert gateway_recovery_row(block) == ('WARN', f'IB reported the IBKR session lost (lost, 2400s): {told}')
 
 
+@pytest.mark.parametrize('scenario,verdict,line,row', [
+    ('an invalid cooldown stamp', 'bad-restart-state', 'invalid restart state; not intervening',
+     ('WARN', 'the gateway watchdog could not act at its last check (bad-restart-state): .mmr-recovery/last_restart '
+              'is not a valid cooldown stamp, so neither of its triggers restarts the gateway until that file is '
+              'repaired or removed')),
+    ('a stamp that cannot be made', 'restart-state-unavailable', 'restart state unavailable; not intervening',
+     ('WARN', 'the gateway watchdog could not act at its last check (restart-state-unavailable): it cannot write '
+              'its cooldown stamp in .mmr-recovery, so neither of its triggers restarts the gateway until it can')),
+    # a cooldown ends by itself: the recovery is in place, and the row says what the monitor last concluded
+    ('inside the cooldown', 'cooldown', 'restart suppressed by 1800s cooldown',
+     ('PASS', 'armed on this paper gateway; watchdog checked 14s ago (cooldown)')),
+])
+def test_what_the_trader_says_when_the_watchdog_declines_to_restart_for_a_closed_port(tmp_path, monkeypatch, scenario,
+                                                                                      verdict, line, row):
+    """The OTHER trigger, closed loop. The gateway's API port is closed (a
+    login that hung): trader_service has no socket and states `down`; after
+    three checks the watchdog's API-port trigger is due - and the block it
+    shares with the session trigger declines. In the first two scenarios
+    NEITHER trigger can ever restart the gateway.
+
+    Second review of 2026-12-11: the monitor published a declined restart's
+    reason for the session trigger only, so here it went on publishing
+    `api-port-closed`, the trader said "Its API-port trigger restarts the
+    gateway after three such checks" for as long as it lasted, and `mmr verify`
+    passed - while the gateway log said `not intervening` at every check."""
+    from gateway_watchdog_sandbox import Guard, said
+    from trader.mmr_cli import gateway_recovery_row
+    guard = Guard(tmp_path)
+    clock = Clock(monkeypatch)
+    now = int(clock.wall)
+    if verdict == 'bad-restart-state':
+        guard.stamp.write_text('not a stamp\n')
+    elif verdict == 'restart-state-unavailable':
+        guard.break_stamp_mktemp()
+    else:
+        guard.stamp.write_text(f'{now - 60}\n')
+    result, _ = guard.run([None] * 5, codes=[1] * 5, now=now)
+    assert result.returncode == 0, said(result)
+    assert said(result).count(line) == 3                                     # checks 3, 4 and 5
+    published = guard.published()
+    assert [guard.echo_fields(text)['verdict'] for text in published] == \
+        ['started', 'api-port-closed', 'api-port-closed'] + [verdict] * 3
+
+    # the trader has no socket: the port is closed
+    trader = _trader(guard.state)
+    trader.client.ib.connected = False
+
+    def told(text):
+        guard.echo.write_text(text)
+        clock.advance(5)
+        trader._publish_gateway_state()
+        clock.advance(2)
+        block = trader.status()['gateway_recovery']
+        assert _statement(guard.state).state == block['state'] == 'down'
+        return block
+
+    # while the closed checks are still being counted, the watchdog's word is that it found the port closed ...
+    block = told(published[2])
+    assert block['prospect'] == WITHHELD['api-port-closed']
+    assert gateway_recovery_row(block) == ('PASS', 'armed on this paper gateway; watchdog checked 7s ago '
+                                                   '(api-port-closed)')
+    # ... and at the third it is what stopped it
+    block = told(published[5])
+    assert block['watchdog']['verdict'] == verdict and block['prospect'] == WITHHELD[verdict]
+    assert gateway_recovery_row(block) == row
+
+
 @pytest.mark.parametrize('last_word_s,restarted', [(23, True), (83, True), (113, True), (143, False), (203, False)])
 def test_a_trader_that_dies_before_the_third_check_has_still_stated_it_for_two_minutes(tmp_path, monkeypatch,
                                                                                       last_word_s, restarted):

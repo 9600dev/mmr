@@ -329,6 +329,12 @@ MUTANTS = [
      '        *)\n            failures=0\n            upstream_forget probe-unavailable\n',
      '        *)\n            upstream_forget probe-unavailable\n',
      'unassessable_probe_clears'),
+    # -- what the monitor PUBLISHES (information only: it is what trader_service tells the operator the watchdog
+    #    will do). This one was not a rule the script had: it is the script as it was until the second review --
+    ('s74 a port restart that the shared block declines is published as a closed port',
+     'declined() {    # declined VERDICT\n    upstream_verdict=$1\n',
+     'declined() {    # declined VERDICT\n    if [ "$cause" = upstream ]; then upstream_verdict=$1; fi\n',
+     'declines_is_published or closed_checks_stop_at_three'),
 ]
 
 

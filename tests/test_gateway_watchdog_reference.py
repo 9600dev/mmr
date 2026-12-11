@@ -315,12 +315,19 @@ def _model(rows, stamp, mode, raw, arm):
         if code == 1:
             failures += 1
             watch = gr.NO_WATCH
-            trace.append(('api-port-closed', 0))
             # The API-port trigger enters the same block the gate models:
-            # stamp, clock, cooldown - and no hold, reach or policy.
-            if failures >= 3 and gr.watchdog_gate('restart', False, True, gr.REACH_CHECKS, stamp,
-                                                  now_block) == 'restart':
-                return 42, trace, probes
+            # stamp, clock, cooldown - and no hold, reach or policy. While it
+            # counts, and when it restarts, the monitor's last word is
+            # `api-port-closed`; when the block declines, it is the block's
+            # reason - what trader_service then tells the operator.
+            verdict = 'api-port-closed'
+            if failures >= 3:
+                gate = gr.watchdog_gate('restart', False, True, gr.REACH_CHECKS, stamp, now_block)
+                if gate == 'restart':
+                    trace.append((verdict, 0))
+                    return 42, trace, probes
+                verdict = gate
+            trace.append((verdict, 0))
             continue
         failures = 0
         if code != 0:
@@ -415,7 +422,7 @@ def test_the_sampler_reaches_what_it_is_for():
     ones; a clock that is gone only when the cooldown is checked; and the
     API-port trigger at its own third check, both restarting and declined."""
     ends, gaps, kinds = set(), 0, set()
-    clock_gaps, late_clocks, port_restarts, port_declined = 0, 0, 0, 0
+    clock_gaps, late_clocks, port_restarts, port_declined = 0, 0, 0, set()
     for seed in range(DEFAULT_SEEDS):
         _checks, faults, stamp, mode, raw, arm = _case(seed)
         rows = _world(faults, mode)
@@ -427,14 +434,17 @@ def test_the_sampler_reaches_what_it_is_for():
         clock_gaps += any(before[0] == 'counting' and gap == ('clock', 0) and after == ('counting', 1)
                           for before, gap, after in zip(trace, trace[1:], trace[2:]))
         late_clocks += ('clock', 3) in trace
-        # the checks the monitor made at which the port was closed for the third time running (or more)
+        # the checks the monitor made at which the port was closed for the third time running (or more):
+        # the API-port trigger was due, and either restarted or published why not
         closed = [row[1] == 1 for row in rows[:len(trace)]]
         thirds = [index for index in range(2, len(closed)) if all(closed[index - 2:index + 1])]
         by_the_port = code == 42 and trace[-1] == ('api-port-closed', 0)
         port_restarts += by_the_port
-        port_declined += len(thirds) - by_the_port > 0
+        port_declined |= {trace[index][0] for index in (thirds[:-1] if by_the_port else thirds)}
     assert {'exit-42', 'would-restart', 'counting', 'cooldown'} <= ends, ends
     assert len(ends) >= 8, ends
     assert gaps >= 1 and clock_gaps >= 1 and late_clocks >= 1
-    assert port_restarts >= 1 and port_declined >= 2
+    assert port_restarts >= 1
+    assert {'cooldown', 'bad-restart-state', 'clock'} <= port_declined, port_declined
+    assert 'api-port-closed' not in port_declined           # a declined port restart is never published as a closed port
     assert kinds == set(FAULTS)                                             # every kind of fault, within the default run

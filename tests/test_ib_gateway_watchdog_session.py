@@ -286,6 +286,7 @@ def test_a_clock_that_does_not_answer_with_a_time_at_the_last_step_authorises_no
     assert result.returncode == 0, name + '\n' + said(result)
     assert 'clock unavailable; not intervening' in said(result)
     assert not guard.stamp.exists() and guard.log_lines() == []
+    assert guard.echo_fields()['verdict'] == 'clock' and guard.echo_fields()['at'] == str(NOW)
     assert result.stderr == '', result.stderr
 
 
@@ -540,6 +541,9 @@ def test_the_closed_checks_stop_at_three_however_long_the_port_restart_is_withhe
     assert guard.log_lines() == [f'mmr-restart-v1 at={NOW + 1740} cause=api-port action=restart gateway=paper '
                                  'policy=restart checks=3 :: -']
     assert guard.stamp.read_text() == f'{NOW + 1740}\n'
+    # what the monitor published: the closed port while it counted, the cooldown while it withheld
+    assert [guard.echo_fields(text)['verdict'] for text in guard.published()] == \
+        ['started', 'api-port-closed', 'api-port-closed'] + ['cooldown'] * 9 + ['api-port-closed']
 
 
 def test_two_closed_checks_and_a_lost_statement_do_not_add_up(guard):
@@ -670,6 +674,7 @@ def test_a_fifo_in_place_of_the_stamp_does_not_block_the_monitor(guard):
     # ... nor the API-port trigger, which reads the same stamp
     result, _ = guard.run([None] * 3, codes=[1, 1, 1])
     assert result.returncode == 0 and 'invalid restart state; not intervening' in said(result)
+    assert guard.echo_fields()['verdict'] == 'bad-restart-state'
 
 
 def test_a_stamp_that_cannot_be_written_authorises_nothing(guard):
@@ -701,6 +706,7 @@ def test_a_stamp_that_cannot_be_made_authorises_nothing(guard):
     assert result.returncode == 0, said(result)
     assert said(result).count('restart state unavailable; not intervening') == 2
     assert not guard.stamp.exists() and guard.log_lines() == []
+    assert guard.echo_fields()['verdict'] == 'restart-state-unavailable'
 
 
 def test_a_clock_that_fails_at_the_last_step_authorises_nothing(guard):
@@ -715,6 +721,62 @@ def test_a_clock_that_fails_at_the_last_step_authorises_nothing(guard):
     result, _ = guard.run([None] * 3, codes=[1, 1, 1], date_fail=[(3, 2)])
     assert result.returncode == 0, said(result)
     assert 'clock unavailable; not intervening' in said(result) and not guard.stamp.exists()
+    assert guard.echo_fields()['verdict'] == 'clock'
+
+
+@pytest.mark.parametrize('why,verdict,line', [
+    ('an invalid stamp', 'bad-restart-state', 'invalid restart state; not intervening'),
+    ('inside the cooldown', 'cooldown', 'restart suppressed by 1800s cooldown'),
+    ('no stamp can be made', 'restart-state-unavailable', 'restart state unavailable; not intervening'),
+    ('the stamp cannot be put in place', 'restart-state-unavailable',
+     'cannot persist restart cooldown; not intervening'),
+    ('no clock at the last step', 'clock', 'clock unavailable; not intervening'),
+])
+def test_a_restart_the_shared_block_declines_is_published_with_its_reason_for_either_trigger(guard, why, verdict,
+                                                                                             line):
+    """A restart is due and the block the two triggers share declines it. What
+    the monitor publishes then is what trader_service tells the operator the
+    watchdog will do, and what `mmr verify` reads - for EITHER trigger.
+
+    Second review of 2026-12-11: the reason was published for the session
+    trigger only. With the port closed it stayed `api-port-closed`, which
+    trader_service reads as "its API-port trigger restarts the gateway after
+    three such checks" - beside a monitor that had just declined to, and with
+    an invalid stamp or a stamp it cannot write declines for good - and
+    `mmr verify` passed. `api-port-closed` is what is published while the
+    closed checks are still being COUNTED."""
+    kw = {}
+    if why == 'an invalid stamp':
+        guard.stamp.write_text('not a stamp\n')
+    elif why == 'inside the cooldown':
+        guard.stamp.write_text(f'{NOW - 60}\n')
+    elif why == 'no stamp can be made':
+        guard.break_stamp_mktemp()
+    elif why == 'the stamp cannot be put in place':
+        guard.break_stamp_rename()
+    else:
+        kw['date_fail'] = [(3, 2), (4, 2), (5, 2)]                      # the shared block's reading, at each due check
+    left = guard.stamp.read_text() if guard.stamp.exists() else None
+
+    # the API-port trigger: the port closed for five checks
+    result, _ = guard.run([None] * 5, codes=[1] * 5, **kw)
+    assert result.returncode == 0, said(result)
+    assert said(result).count(line) == 3                                # at every due check: 3, 4 and 5
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['verdict'], fields['checks']) for fields in after] == [
+        ('started', '0'), ('api-port-closed', '0'), ('api-port-closed', '0')] + [(verdict, '0')] * 3
+    assert (guard.stamp.read_text() if guard.stamp.exists() else None) == left and guard.log_lines() == []
+    assert list(guard.state.glob('.last_restart.*')) == []
+
+    # the session trigger: the same block, the same reasons
+    result, _ = guard.run(lost_run(5), **kw)
+    assert result.returncode == 0, said(result)
+    assert said(result).count(line) == 3
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['verdict'], fields['checks']) for fields in after] == [
+        ('started', '0'), ('counting', '1'), ('counting', '2')] + [(verdict, '3')] * 3
+    assert (guard.stamp.read_text() if guard.stamp.exists() else None) == left and guard.log_lines() == []
+    assert list(guard.state.glob('.last_restart.*')) == []
 
 
 # ---------------------------------------------------------------- the operator's hold

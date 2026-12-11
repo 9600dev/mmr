@@ -294,9 +294,13 @@ upstream_due() {
     return 0
 }
 
-# The shared block below declined: say so in the monitor's state too.
+# The shared block below said no, to EITHER trigger: say so in the monitor's
+# state too. trader_service tells the operator what the watchdog will do from
+# this verdict. Left at api-port-closed, a port restart that an invalid stamp
+# refuses for good read "its API-port trigger restarts the gateway after three
+# such checks".
 declined() {    # declined VERDICT
-    if [ "$cause" = upstream ]; then upstream_verdict=$1; fi
+    upstream_verdict=$1
     publish_state
 }
 

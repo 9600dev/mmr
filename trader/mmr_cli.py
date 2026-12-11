@@ -6770,7 +6770,9 @@ _WATCHDOG_CANNOT_USE = {
 # and that nothing but an operator ends. (The verdicts that end by themselves -
 # a cooldown, a login server that is out of reach or has only just come back -
 # are in the trader's `prospect` while a loss stands, and in the PASS row's
-# parentheses otherwise.)
+# parentheses otherwise.) The two about the cooldown stamp stop the API-port
+# trigger as well, and the monitor publishes them when it is THAT trigger the
+# block declined: with the port closed this row is where the operator reads it.
 _WATCHDOG_COULD_NOT_ACT = {
     'reach-unknown': "it cannot tell whether IBKR's login server is reachable from the gateway container (no usable "
                      "Peer in the gateway's jts.ini, or its probe cannot run), so it restarts nothing for a lost "
