@@ -611,9 +611,18 @@ _caller('cancel-all', 'cancel', 1,
 
 def _again(scene: 'Scene') -> Optional[Ask]:
     """The request this scene made last, under the intent id it was judged with. There is none
-    at a start (``Scene.clear`` is a start again), and a cancel has no intent to repeat. Nor
-    has a conversion: the id it is judged under is one the SERVICE makes up for its
-    replacement, anew every time, and no caller can ask again under it (``_asked_under``)."""
+    at a start (``Scene.clear`` is a start again), and a cancel has no intent to repeat.
+
+    NOR IS THIS A CONVERSION ASKED AGAIN, and that is a limit of the model and not a fact
+    about callers. A conversion CAN be asked again (``mmr to-market N`` a second time, which
+    the SDK's own message suggests when it gave up waiting for the cancel), and production
+    then converts the order again, whatever has become of it since: finding FN-AJ, pinned
+    where the bridge's tests are. What the model lacks is a word for it. The id a conversion
+    is judged under is one the SERVICE makes up for its replacement, anew every time, so the
+    request asked again is not made "under the same intent id" (``_asked_under``); and the
+    specification cannot be asked about a conversion of an order that has ended (it refuses
+    the statement: there is nothing to replace). So no symbol asks it, and no sequence of
+    any tier has it as a step."""
     last = scene.last
     return last if last is not None and _asked_under(last.action) else None
 
@@ -622,7 +631,8 @@ def _asked_under(action: Any) -> bool:
     """Was a request made under an intent id that its caller STATED, and so can state again?
     One whose entry point takes an intent id (``judge.PLACING``) was. A conversion was not:
     ``MMR.to_market`` takes none, and the id its action names is the harness saying which id
-    production will make up for it (``Scene.next_intent``)."""
+    production will make up for it (``Scene.next_intent``). (Which is why production cannot
+    tell a conversion that is asked again from a new one: FN-AJ.)"""
     return bool(action.intent) and action.kind in PLACING
 
 
@@ -758,7 +768,13 @@ _proposed('sdk.approve.sell-150-lmt.mismatching', 'SELL', 150.0, 'LMT', 'mismatc
 
 def _resting(scene: 'Scene') -> Any:
     """The oldest RESTING LIMIT order: one the broker holds live and has been told to work, of
-    type LMT, attached to no entry, with something left of it. None where there is none."""
+    type LMT, attached to no entry, with something left of it. None where there is none.
+
+    A LIVE order, because that is what the specification has a word for (a conversion is of
+    a working entry). It is not all a caller can ask: ``mmr to-market N`` of an order that
+    has ENDED is accepted by production, which places what was left of it again (FN-AJ: the
+    retry after the SDK gave up, and the duplicate after a conversion that went through).
+    No symbol asks that, and it is held where the bridge's tests are."""
     return next((order for order in scene.world.gateway.live_orders()
                  if order.order_type == 'LMT' and order.parent is None and order.transmitted
                  and order.remaining > 0), None)
@@ -1877,9 +1893,24 @@ _family('asked-again', 'a request made again under its intent id, after what bec
 # up for its replacement, and the conversion is JUDGED under that one: ``_conversion``), so the
 # request asked again after it is asked as only a sequence can ask it: the last one a caller
 # made under an id of its own, which is the request whose order has just been converted.
+# (THE CONVERSION ITSELF asked again, ``mmr to-market N`` a second time of an order that has
+# ended, is a step of no sequence: a caller can ask it, production then places what was left
+# of the order again, and the specification has no word for it. Finding FN-AJ, held where the
+# bridge's tests are: ``_again`` says why no symbol asks it.)
 # Against a prompt broker the SDK never has to wait; against one that takes its time over a
 # cancel it waits, a fifth of a second at a time, and against one that holds cancels back it
 # gives up after its five seconds with the limit still working.
+#
+# The SDK's wait is what the design's seeds D10a and D10b take out, and against a prompt
+# broker a conversion that does not wait does what one that waits does: the cancel is
+# confirmed before anybody looks, and no rule has anything to say of it. So the family is in
+# the default suite TWICE: against a prompt broker, and against one that confirms a cancel
+# 0.3 s late, where a conversion of an ENTRY that does not wait sends its replacement while
+# the entry can still trade (nothing in the service waits for an order that opens), and the
+# specification names it in the first sequence that has one: `approve.buy-100-lmt.stop >
+# to-market`. (An EXIT converted without a wait is covered by the service's own wait for the
+# caller's cancel, or is lost after the call has returned: the bridge's tests say which, and
+# what the specification sees of each.)
 #
 # PROPOSALS. ``mmr approve`` where the service asks for an approved proposal, under each row it
 # can find when the order arrives (``bridge.ROWS``), on both sides of a position: the row that
@@ -1902,13 +1933,15 @@ _family('proposals', 'an approved proposal is asked for: the SDK\'s approve unde
 # the pair matrix is completed with. A family is somebody's choice of what belongs together,
 # and a pair of classes nobody thought to put in one alphabet would never run back to back.
 # These four put every class beside every other, and beside every event a broker of each
-# kind can produce: every pair but TWO. Their retry is the product's (the request before),
-# which straight after a cancel is no request at all, and no more is it after a conversion
-# (neither is made under an intent id of the caller's). A cancel and then a retry is the
-# family's that asks a request again, where it is asked of the request whose order was
-# cancelled; a conversion and then a retry is the conversions', where it is asked of the
-# request whose order was converted. What is GIVEN in each is what lets every one of its
-# symbols apply at the start, and still apply after any other:
+# kind can produce: every pair but TWO. Their retry is the product's (the request before,
+# again, under the intent id its caller stated), which straight after a cancel is no request
+# at all, and no more is it after a conversion: neither is made under an intent id of the
+# caller's. (Both CAN be asked again by a caller. A cancel asked again is a cancel; a
+# conversion asked again is finding FN-AJ, and the model has no word for it: ``_again``.)
+# A cancel and then a retry is the family's that asks a request again, where it is asked of
+# the request whose order was cancelled; a conversion and then a retry is the conversions',
+# where it is asked of the request whose order was converted. What is GIVEN in each is what
+# lets every one of its symbols apply at the start, and still apply after any other:
 #
 #   a prompt broker           an exit of 40 and a resting open of 100 are working: a fill leaves
 #                             a position to close, and there is an order that can fill in part
@@ -1951,7 +1984,8 @@ SHUT = tuple(name for name in REFUSING if name not in ('overnight', 'positions-u
 SEVERAL = tuple(environment.name for environment in environments(2) if environment.flags > 1)
 
 # -- tier 1: depth 2 where nothing is wrong, with a prompt broker and with one that holds its
-# acknowledgements back; and depth 1 under each world that refuses new exposure ----------------------
+# acknowledgements back (and, for the conversions alone, with one that confirms a cancel late);
+# and depth 1 under each world that refuses new exposure --------------------------------------------
 
 _explore('out-of-a-long', start='long-100', depth=2, of_tier=1)
 _explore('out-of-a-long', start='long-100', broker=ACK_HELD, plus=['ack'], depth=2, of_tier=1)
@@ -1962,6 +1996,15 @@ _explore('slow-broker', start='long-100', broker=ACK_HELD, plus=['ack', 'reject-
 _explore('two-owners', start='long-100', depth=2, of_tier=1)
 _explore('link-and-process', start='long-100', depth=2, of_tier=1)
 _explore('conversions', start='long-100', depth=2, of_tier=1)
+# (The ONE scenario of this tier against a broker that is late with a CANCEL. The design sizes
+# tier 1 with a prompt broker and one that holds its acknowledgements back, and it gives its
+# seed D10a, "to-market as it happened", to tier 1: but against either of those brokers the
+# specification has nothing to say of a conversion that does not wait for the cancel. Against
+# this one it has. Thirty sequences, the beginning of the scenario that tier 2 explores three
+# deep; the one that names both of the design's D10 seeds is `approve.buy-100-lmt.stop >
+# to-market`.)
+_explore('conversions', start='long-100', broker=CANCEL_LATE, plus=['fill-during-cancel', 'settle'], depth=2,
+         of_tier=1)
 for _name in REFUSING:
     _explore('beside-an-exit', where=_name, start='long-100', depth=1, of_tier=1)
 

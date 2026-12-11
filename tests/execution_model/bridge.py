@@ -115,18 +115,50 @@ that cannot be written, a method it does not run, a caller that is not the calle
 ``BridgeError``, which is a ``WorldError``: the judge never takes one for the answer of a
 call, wherever in a judged action it is raised.
 
-What a bridge does not model: the client's own deadline (production's client gives a
-request thirty seconds; here a request is bounded as every request of the world is, by
-``World.CALL_LIMIT``, and ``runtime.REPLACED`` already says of the server without a socket
-that it hides the client side of a deadline); the real time a request takes (above); two
-callers at once; a caller that dies between two of its requests; the CLI around the SDK
-(argument parsing, the role gate, the proxy into a container); ``MMR.connect()`` and the
-container (above).
+THE CLIENT'S OWN DEADLINE IS NOT MODELLED, AND A REQUEST THAT MET IT IS REFUSED. Production's
+client gives a request ``timeout`` seconds (thirty for the SDK; a request can state its
+own) and then raises a ``TimeoutError`` WITH THE HANDLER STILL AT WORK on the service. That
+changes what the SDK DOES, and not only how long it waits: ``approve`` leaves its row
+APPROVED and answers that the outcome is unknown; ``to_market``, where it is a look at the
+trades that timed out, answers that the outcome of its cancel could not be read and places
+nothing, and where it is the cancel or the replacement, raises the timeout. And what the
+service goes on to do reaches the broker after its caller has been answered, which the step
+protocol has no place for (one request at a time: what a call sets off at the service ends
+with the call). Here a request is run to its answer, bounded as every request of a world is
+(``World.CALL_LIMIT``). The two differ in exactly one case, a request the service answers
+AT OR AFTER the client's deadline in the world's time, and there a bridge does not pretend:
+the answer is not handed to the SDK (it would never have seen it), the method that was
+running is ended, and a ``BridgeError`` is raised. Whoever brings such a request into a
+sequence has to model the deadline first.
+    That case is in no sequence of the catalogue as it stands: every scenario that has a
+symbol of the SDK's is its record with the refusal in place. And measured by itself,
+2026-12-12, on the unmodified code: every caller action that goes through the SDK, in each
+of the 28 environments of tier 2, from each of its 8 starts, as the first action and after
+each of four other requests (an exit at a limit, a stop, an entry at a limit with its stop,
+a sell at a limit): 7,100 actions and 22,160 requests, of which the longest takes 15.1 s of
+the world's time (the broker sends no quote, and production waits its snapshot out) and
+none takes thirty. Where the broker answers no positions or no open-orders request, the
+SDK's requests take a fifth of a second at the most: nothing on these two paths waits for
+either read.
+
+What else a bridge does not model: the real time a request takes (above); two callers at
+once; a caller that dies between two of its requests; the CLI around the SDK (argument
+parsing, the role gate, the proxy into a container); ``MMR.connect()`` and the container
+(above).
 
 WHAT IT REACHES OF THE SDK is a reviewed list (``RUNS``: the two methods, and what they
 call of their own class), and the clock reads of exactly those are on a reviewed list too
 (``SDK_CLOCK_READS``), held to the source by a test. A method that is not on the list is
 refused by name: whoever adds one reviews its clocks.
+    ``MMR.close_position`` (``mmr close``) is such a method. The design lists the SDK's
+``close`` among what is real (its section 3) and gives this component the two programs
+above (the row of its build plan); ``close`` is not run here, and is refused by name like
+any other. Since 2026-12-09 it hands every holding a strategy attributes to itself to that
+strategy's executor, through the strategy service (``list_strategy_holdings``,
+``close_strategy_holding``), and sends directly only what no strategy owns: so it needs
+the executor on the world, which is the component that adds the AutoExecutor (the design's
+C17). That component adds it to ``RUNS``, with the review of what it reaches and of its
+clocks that ``RUNS`` asks of whoever adds a method.
 
 Its tests are ``tests/test_execution_model_bridge.py``.
 """
@@ -188,9 +220,11 @@ BRIDGED = (
                    'socket. The two methods a bridge runs read three keys of the configuration, which are stated '
                    'from what the service was constructed with.'),
     fakes.Replaced('trader.sdk.MMR', '_client', 'Requests', 'row 4',
-                   'The socket, so transport faults and the client\'s own deadline (thirty seconds a request in '
-                   'production: here a request is bounded by the world, as every request is). The codec both ways, '
-                   'the conversion of a result and the exception raised for an error reply are production\'s own.'),
+                   'The socket, so transport faults and what the client does at its own deadline (thirty seconds a '
+                   'request in production, and then a TimeoutError with the service still at work: here a request is '
+                   'run to its answer, and one that is answered at or after that deadline is refused by name and not '
+                   'handed over). The codec both ways, the conversion of a result and the exception raised for an '
+                   'error reply are production\'s own.'),
     fakes.Replaced('trader.trading.trading_runtime', 'uuid', 'CountedIds', 'tap',
                    'Nothing of what an id is for: the intent id production makes up for a request that states '
                    'none is still unique in its world. It is no longer random, so a run can be told again.'),
@@ -307,19 +341,19 @@ def catches_everything(source: Optional[str] = None) -> dict:
 class _Request:
     """``client.rpc(return_type).method``: callable. As production's ``_SyncMethodCall``."""
 
-    def __init__(self, bridge: 'Bridge', return_type: Any, names: tuple = ()):
-        self._bridge, self._return_type, self._names = bridge, return_type, names
+    def __init__(self, bridge: 'Bridge', return_type: Any, names: tuple = (), deadline: Optional[float] = None):
+        self._bridge, self._return_type, self._names, self._deadline = bridge, return_type, names, deadline
 
     def __getattr__(self, name: str) -> '_Request':
         if name.startswith('__'):
             raise AttributeError(name)
-        return _Request(self._bridge, self._return_type, self._names + (name,))
+        return _Request(self._bridge, self._return_type, self._names + (name,), self._deadline)
 
     def __call__(self, *args, **kwargs):
         if not self._names:
             raise ValueError('RPC method name is empty')            # (the words of production's client)
         # A dotted name is sent as it is, and refused where production refuses it: by the server.
-        result = self._bridge._ask('.'.join(self._names), args, kwargs)
+        result = self._bridge._ask('.'.join(self._names), args, kwargs, self._deadline)
         if self._return_type and result is not None:
             result = _convert_return_type(result, self._return_type)
         return result
@@ -330,8 +364,11 @@ class Requests:
 
     ``rpc(return_type).method(*args, **kwargs)`` is one request to the world's service and
     its reply, through the codec both ways. It offers what the SDK uses of the real
-    client (``is_setup``, ``rpc``, ``arpc``, ``wait_ready``, ``close``); a timeout is
-    checked as the real client checks it, and is not otherwise modelled."""
+    client (``is_setup``, ``rpc``, ``arpc``, ``wait_ready``, ``close``). A timeout is
+    checked as the real client checks it and is the request's DEADLINE, as it is the real
+    client's (its own, or the client's thirty seconds); what the real client does when a
+    deadline passes is not modelled, and a request that was answered after its deadline is
+    refused and not handed over (the module docstring, THE CLIENT'S OWN DEADLINE)."""
 
     def __init__(self, bridge: 'Bridge'):
         self._bridge = bridge
@@ -343,7 +380,7 @@ class Requests:
             raise ValueError('RPC timeout must be finite and positive')
         if not self.is_setup:
             raise ConnectionError('not connected')
-        return _Request(self._bridge, return_type)
+        return _Request(self._bridge, return_type, deadline=self.timeout if timeout is None else timeout)
 
     def arpc(self, return_type: Any = None) -> _Request:
         return self.rpc(return_type)
@@ -681,7 +718,8 @@ class Bridge:
         if not loop.on_driver_thread() or loop.is_running() or self._running:
             raise BridgeError('the SDK is run by the caller: on the driver thread, between runs of the loop, one '
                               'method at a time')
-        if not (isinstance(self.limit, (int, float)) and math.isfinite(self.limit) and self.limit > 0):
+        # (A number, and not something that passes for one: ``True`` is an int, and would be a bound of a second.)
+        if not (type(self.limit) in (int, float) and math.isfinite(self.limit) and self.limit > 0):
             raise BridgeError(f'a method of the SDK is bounded in virtual time: {self.limit!r} is no bound')
         sdk = self.sdk(database)
         bounds = Bounds(loop, self.limit, method, self._end, spins=self.SPIN_LIMIT, reads=self.READ_LIMIT,
@@ -715,11 +753,15 @@ class Bridge:
         self._unanswered.append(error)
         raise _Ended()
 
-    def _ask(self, method: str, args: tuple, kwargs: dict):
-        """One request of the SDK's, served by the world; what production's client hands back."""
+    def _ask(self, method: str, args: tuple, kwargs: dict, deadline: Optional[float] = None):
+        """One request of the SDK's, served by the world; what production's client hands back.
+        ``deadline``: the seconds production's client would have waited for the reply (the
+        request's own timeout, or the client's)."""
         if self._bounds is not None:
             self._bounds.asking(method)                     # past its bound, or with the clock standing still: none
         self.asked.append(method)
+        deadline = self.timeout if deadline is None else deadline
+        began = self.world.loop.time()
         try:
             with self.clock.at_work():
                 reply = self.world.exchange(method, *args, **kwargs)
@@ -733,9 +775,31 @@ class Bridge:
             if isinstance(error, (CallHung, fakes.NoReply)):
                 raise TimeoutError(f'RPC {method}: no reply ({type(error).__name__}); outcome UNKNOWN') from error
             raise TimeoutError(f'RPC {method}: reply unavailable after submission; outcome UNKNOWN') from error
+        took = round(self.world.loop.time() - began, 9)
+        if took >= deadline:
+            self._past_the_clients_deadline(method, took, deadline)
         if reply.get('error'):
             raise fakes.reconstruct_rpc_error(reply.get('exc_type', 'Exception'), reply.get('exc_args', ()))
         return reply.get('result')
+
+    def _past_the_clients_deadline(self, method: str, took: float, deadline: float) -> None:
+        """The service answered a request of the SDK's only AFTER production's client would have
+        given up on it (the module docstring, THE CLIENT'S OWN DEADLINE). The answer is not
+        handed over: the SDK would never have seen it. Nor is the timeout it would have been
+        handed made up here, with everything the service did after the deadline already done.
+        A fault of the harness, with a name; and where a method of the SDK is running, it is
+        ended, so that nothing it catches keeps it going on an answer it could not have had."""
+        error = BridgeError(
+            f"the service answered the SDK's request {method} after {took:g}s of the world's time, and "
+            f"production's client gives it {deadline:g}s: it would have raised a TimeoutError then, with the "
+            f"service still at work, and the SDK would have gone on without this answer. A bridge does not model "
+            f"that (what the service does after the deadline would reach the broker after its caller had been "
+            f"answered, and the step protocol has no place for it): whoever brings such a request into a sequence "
+            f"models the client's deadline first")
+        if self._running:
+            self._end(error)
+        self._unanswered.append(error)
+        raise error
 
     def _was_on_its_way(self, method: str, args: tuple, kwargs: dict) -> bool:
         """Did a request that ``World.exchange`` raised for ever leave the caller? It did, unless

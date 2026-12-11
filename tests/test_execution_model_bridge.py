@@ -34,10 +34,31 @@ What these tests hold it to:
   raised by the judge and judged by nobody.
 * WHAT THE SDK'S WAIT IS FOR, and what the specification sees of a conversion without it
   (the program ``to_market`` was before 2026-12-08, written out through the service's own
-  two requests). Under the owner of the order it replaces, the service's own wait covers it
-  and the order is replaced: the control. Under an owner of its own the replacement is
-  deferred behind the order it replaces, and the limit is gone a third of a second after
-  the call returned: the incident. No rule of the specification names it (see below).
+  two requests, against a broker that confirms a cancel a third of a second late).
+  OF AN ENTRY: nothing in the service waits for an order that opens, so the replacement
+  reaches the broker while the entry can still trade, and the specification names it,
+  first, whoever owns the replacement (I9: an order live twice). That is the design's seed
+  D10a and its D10b both, and tier 1 holds it twice: the SDK's own conversion of an entry
+  with its stop against that broker is judged here and is clean BECAUSE it waits, and the
+  conversions are explored two deep against that broker (``tests/test_execution_model.py``).
+  OF AN EXIT: under the owner of the order it replaces, the service's own wait for the
+  caller's cancel covers it, and the order is replaced; under an owner of its own the
+  replacement is deferred behind the order it replaces, and the limit is gone a third of a
+  second after the call returned (the incident of 2026-12-08, as it happened). That last
+  shape, and only that one, no rule of the specification names (see below).
+* A FILL THAT RACES THE CANCEL IS NOT SOLD A SECOND TIME: the limit fills while its cancel
+  is on the way, the SDK reads what is left when the order has ended (nothing), and places
+  nothing. The second of the two things its wait is for, pinned as a sequence of the
+  catalogue so that tier 1 has it (the exploration reaches it three deep, in tier 2).
+* A CONVERSION ASKED AGAIN is something a caller can do and the model has no word for:
+  ``mmr to-market N`` of an order that has ended. Production converts it again. That is
+  the retry its own message asks for after it gave up on a cancel, and it is the same
+  command after a conversion that went through, where the order is placed a second time
+  (finding FN-AJ, below). Both are pinned here, with what the specification can and cannot
+  be told of them: it refuses the statement of such a conversion; shown the frames with
+  nobody asking, it calls them unasked; and stated in the only words it has (the entry the
+  SDK then asks the service for), the duplicate is a request that was granted, which is why
+  no symbol of the catalogue asks it that way.
 * AN APPROVAL is production's ``MMR.approve``, where the service asks for an approved
   proposal, under each row it can find when the order arrives: the row that says what the
   order says lets new exposure through; one that was reviewed for less, one that has expired
@@ -54,14 +75,26 @@ What these tests hold it to:
   server sends no reply to and a reply that cannot be unpacked are raised by the bridge
   whatever the SDK made of them, and the judge calls the call unanswered (I11). An error
   reply is the service's answer, and the SDK's to handle.
+* THE CLIENT'S OWN DEADLINE is not modelled (production's client gives a request thirty
+  seconds, and then raises with the service still at work, which changes what the SDK
+  does), and a bridge does not pretend where it would matter: a request the service answers
+  at or after that deadline is refused by name, and is never handed to the SDK as an answer
+  production's client would not have delivered.
 * what a bridge puts in place is what it declares (``BRIDGED``), and all of it comes out; the
   SDK object has every attribute production gives one; what a bridge reaches of the SDK,
   and every clock read in that, is on a reviewed list held to the source; a whole life of
   it imports nothing of ``trader`` in the middle of a world and reaches for nothing outside.
 * the same script is the same run every time: the one id production draws at random is
-  counted, and a scenario of conversions explored in two more processes under two other hash
-  seeds is its record.
+  counted, and the two scenarios of conversions that the default suite explores (against a
+  prompt broker, and against one that is late with a cancel, where the SDK sleeps on the
+  world's clock), explored in two more processes under two other hash seeds, are their records.
 * the caller-side symbols of the catalogue are what they say.
+
+ON RECORD FOR THE OWNER OF THE SPECIFICATION, with a green test and no verdict (production
+and the specification agree): a conversion keeps the STOP of the entry it converts and no
+other leg. An entry asked with a trailing stop is converted into a bare market order, and
+one asked with a bracket loses its take-profit. No family of the catalogue converts such an
+entry.
 
 FINDINGS made here (on the report of this component; none is a change to production):
 
@@ -85,17 +118,44 @@ FINDINGS made here (on the report of this component; none is a change to product
          specification is about it (one for the structured answers of the design's C16).
          Read in the code and demonstrated; a green test here says what happens. It is why
          a conversion is judged under an id the harness states, and not one the answer names.
+  FN-AJ  ``mmr to-market N`` asked AGAIN converts the order again, whatever has become of it.
+         ``MMR.to_market`` states no intent id and never asks whether the order it is handed
+         is still working: it reads what is left of any trade the book holds (and the book
+         keeps every order it has seen), the service answers the cancel of an order that has
+         ended with success, the SDK's wait takes ``Cancelled`` for a cancel that was just
+         confirmed, and what was left of a cancelled order is still its remainder. So the
+         retry its own give-up message asks for works (the limit had been cancelled after
+         all: one exit goes out, late). And so does the same command after a conversion that
+         WENT THROUGH: the order is placed a second time. Of an exit that has filled since,
+         that is a short nobody asked for; of an entry with its stop, twice the position.
+         Production cannot tell the two apart, and neither can the specification be asked:
+         it has no word for a conversion of an order that has ended (the statement is
+         refused), so no symbol of the catalogue asks it and no sequence of any tier has it.
+         DECISION NEEDED (an intent id for a conversion; or a check that the order still
+         works, which would end the retry too). Demonstrated; green tests here say what
+         happens both ways, and a strict xfail holds the duplicate.
 
-And one GAP, which is not about production (it waits, and stamps the owner):
+And one GAP of the specification, which is not about production (it waits, and stamps the
+owner):
 
-  D10a   The design's "to-market as it happened" is named by no rule. I9 reads what a
-         conversion owes when the call returns, and "nothing while the order can still
-         trade": a conversion that does not wait returns while the cancel is on its way, the
-         order ends afterwards, and no rule is about an order that ends then. Seeded into a
-         copy of the tree, the defect turns twenty-one tests of this file red (every one
-         that has the SDK convert an order), each by its own assertions, and draws no
-         verdict. A green test here says what happens and a strict xfail holds the gap; the
-         specification is the human-owned one, and is not this component's to change.
+  THE EXIT SHAPE OF THE INCIDENT OF 2026-12-08 is named by no rule: a resting EXIT converted
+         without a wait, its replacement under an owner of its own. The replacement is
+         deferred behind the order it replaces, the caller is told it failed, and the limit
+         ends a third of a second AFTER the call has returned, with nothing in its place.
+         I9 reads what a conversion owes when the call returns ("nothing while the order can
+         still trade"), and no rule is about an order that ends then. A green test here says
+         what happens and a strict xfail holds the gap; the specification is the human-owned
+         one, and is not this component's to change.
+         THAT IS NOT THE WHOLE OF THE DESIGN'S D10a, and an earlier version of this file
+         said it was ("named by no rule", "cannot be shown as the specification stands").
+         Both of the design's D10 seeds ARE named, by I9 and first, in the conversion of an
+         ENTRY against a broker that confirms a cancel late; and seeded into copies of the
+         tree both are red in tier 1 with that verdict first: in the judged conversion of an
+         entry here, and in the first sequence of the tier-1 scenario that has one
+         (`approve.buy-100-lmt.stop > to-market`). What the design's table says of D10b
+         (rule I2, tier 2, "elsewhere ... nothing may be reported") does not hold for an
+         entry. Only the exit converted under the order's own owner is covered by the
+         service's own wait.
 
 The further shapes of pinned findings that the conversions showed (FN-A, FN-AD, FN-C, FN-J)
 and the predicate of the design's FN-G are in ``explored.py``, and are held where every
@@ -104,6 +164,7 @@ entry of that register is: ``tests/test_execution_model.py``.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import datetime as dt
 import inspect
@@ -132,7 +193,7 @@ from execution_model.bridge import (
 )
 from execution_model.catalogue import ENVIRONMENTS, STARTS, SYMBOLS, Scene, named
 from execution_model.explore import Record
-from execution_model.gateway import ACK_LATE, CANCEL_HELD, CANCEL_LATE, POSITION_LATE, PROMPT, X, Y
+from execution_model.gateway import ACK_LATE, CANCEL_HELD, CANCEL_LATE, LATE, POSITION_LATE, PROMPT, X, Y
 from execution_model.judge import Judge
 from execution_model.observe import S
 from execution_model.runtime import SENTRY, WORLD_MODULES, Runtime
@@ -479,22 +540,247 @@ def test_what_is_left_after_a_partial_fill_is_what_a_conversion_places():
     assert step.after.position(X.conid) == 60.0 and bridge.clock.slept == [0.2, 0.2]
 
 
-# -- a conversion that does not wait: what the SDK's wait is for, and what the specification sees of it --
+def test_a_limit_that_fills_while_its_cancel_is_on_the_way_is_not_sold_a_second_time():
+    """The SECOND thing the SDK's wait is for (``MMR.to_market`` says so itself): a cancel that
+    loses the race to a fill. `simple.sell-100-lmt > fill-during-cancel > to-market`, as the
+    catalogue spells it, against a broker that confirms a cancel 0.3 s late: the limit fills
+    0.2 s after the cancel request arrives. The SDK asks for the cancel, looks (the order is
+    being cancelled, 100 are left), sleeps a fifth of a second, and looks again: the order has
+    FILLED. What is left of it is what is left NOW, which is nothing, and nothing is placed:
+    the 100 were sold once, and nobody is short.
 
-# D10a of the design ("to-market as it happened": 2026-12-08, before the SDK waited for the cancel and while the
-# replacement went out under an owner of its own). Seeded into a copy of this tree (the wait taken out of
-# `MMR.to_market`, the replacement stamped `to_market`), the tests above are red by their own assertions, and
-# the judge says NOTHING. What follows is that program written out, through the service's own two requests,
-# on the unmodified code: it shows why, and holds the gap.
-SPEC_GAP_D10A = ('D10a, as it happened, is named by no rule. Where the broker confirms a cancel a third of a second '
-                 'late, a conversion that does not wait is answered with a failure (its replacement is deferred behind '
-                 'the order it replaces), and then the limit is gone with nothing in its place. I9 reads what a '
-                 'conversion owes WHEN THE CALL RETURNS (tests/invariants/execution_spec.py:836-839: "nothing while '
-                 'it can still trade"); the order ends afterwards, and no rule is about an order that ends then. The '
-                 'specification is the human-owned one: this is reported, and pinned here until it is decided.')
+    (The exploration reaches this three deep, in tier 2. Pinned here so that the default
+    suite has it: a conversion that placed what was left BEFORE its cancel, seeded into a copy
+    of the tree, passed everything in tier 1, and this now names it, I9: more was sent to
+    replace the order than was left of it.)"""
+    names = ('simple.sell-100-lmt', 'fill-during-cancel', 'to-market')
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100'], disposition=CANCEL_LATE) as scene:
+        judge, gateway = scene.judge, scene.world.gateway
+        for name in names[:-1]:
+            assert named(name).run(scene) is not None, name
+        step = scene.run(SYMBOLS[names[-1]])
+        later = judge.wait(1.0)
+        bridge = scene.bridge
+        (asked_back,) = [each.at for each in gateway.cancels]
+        (filled_at, shares) = [(each.at, float(each.shares)) for each in gateway.executions][-1]
+        live = list(gateway.live_orders())
+    said = [f'{verdict.rule}/{verdict.clause}' for verdict in judge.verdicts]
+    assert said == [], f'the first thing the specification says is {said[0]}:\n{judge.explain()}'
+    # Nothing was placed, the caller was told it had failed, and all of it was sold once.
+    assert orders_of(step) == [] and not step.report.ok and step.report.order_ids == () and live == []
+    original = step.after.order(step.action.order_id)
+    assert (original.qty, original.filled, original.done, original.cancel_requested) == (100.0, 100.0, True, True)
+    assert step.after.position(X.conid) == later.after.position(X.conid) == 0.0
+    # NOT VACUOUS. When the conversion was asked all 100 were left (what a conversion that did not look again
+    # would have placed), and the fill landed while the cancel was on its way: after the request reached the
+    # broker, and before the broker would have confirmed it.
+    assert (step.action.kind, step.action.side, step.action.qty) == ('replace', 'SELL', 100.0)
+    assert step.before.order(step.action.order_id).filled == 0.0 and len(gateway.executions) == 1
+    assert asked_back < filled_at < asked_back + LATE and shares == 100.0
+    # The SDK looked, slept a fifth of a second on the world's clock, and looked again.
+    assert bridge.clock.slept == [0.2]
+    assert bridge.asked == ['get_trades', 'get_positions', 'cancel_order', 'get_trades', 'get_trades']
+    # ... and it IS a sequence of the catalogue: the conversions three deep against this broker have it.
+    deeper = catalogue.SCENARIOS['conversions/nominal/long-100/cancel-late/d3']
+    assert set(names) <= set(deeper.alphabet) and (deeper.start.name, deeper.disposition, deeper.depth) == (
+        'long-100', CANCEL_LATE, len(names))
 
 
-def conversion_without_a_wait(owner: str) -> dict:
+# ---------------------------------------------------------------------------
+# AN ENTRY WITH ITS STOP, converted against a broker that confirms a cancel late
+# ---------------------------------------------------------------------------
+
+def entry_with_its_stop(world, judge, limit=9.0, trigger=8.0) -> tuple:
+    """A BUY limit of 100 that rests, with a stop attached to it, through the approve path (as
+    the catalogue's ``approve.buy-100-lmt.stop``): the step, and the entry and its stop as the
+    broker holds them."""
+    spec = {'order_type': 'LIMIT', 'limit_price': limit, 'exit_type': 'STOP_LOSS', 'stop_loss_price': trigger}
+    step = judge.act(S.Action('expressive', X.conid, 'BUY', 100.0, 'LMT', limit=limit, legs=('STP',)),
+                     lambda action: world.request('place_expressive_order', contract(), 'BUY', action.qty, spec,
+                                                  algo_name='proposal', client_intent_id=action.intent))
+    assert step.report.ok and step.verdicts == (), step.describe()
+    entry, stop = world.gateway.live_orders()[-2:]
+    assert (entry.order_type, stop.order_type, stop.parent, stop.aux) == ('LMT', 'STP', entry, trigger)
+    return step, entry, stop
+
+
+def reached_the_broker(world, order) -> tuple:
+    """(when the cancel of ``order`` reached the broker, when the market order sent in its place
+    did), in the world's seconds."""
+    (asked_back,) = [each.at for each in world.gateway.cancels if each.order_id == order.order_id]
+    (replaced,) = [frame.at for frame in world.gateway.frames if not frame.what_if and frame.order_type == 'MKT']
+    return asked_back, replaced
+
+
+def test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_then_buys_at_the_market():
+    """``mmr to-market`` of a resting ENTRY with its stop attached, against a broker that confirms
+    a cancel 0.3 s late. Nothing in the service waits for an order that OPENS (there is no
+    working order of the caller's that it has to make room beside), so the SDK's own wait is
+    all that stands between this and the entry live twice: it asks for the cancel, looks,
+    sleeps a fifth of a second, looks, sleeps, and looks again. The entry and its stop have
+    ended by then, and only then does the market order go out, with a stop of its own at the
+    same trigger. The specification says nothing.
+
+    THIS IS WHERE THE DESIGN'S SEEDS D10a AND D10b ARE RED IN TIER 1, with the rule the design
+    names as the first thing said. With the SDK's wait taken out (either seed, in a copy of
+    the tree) the replacement reaches the broker while the entry can still trade, and this
+    fails on its first assertion with I9/both. The test after this one shows the same verdict
+    on the unmodified code, of that program written out."""
+    with World(positions={X: 0}, disposition=CANCEL_LATE) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        _placed, entry, stop = entry_with_its_stop(world, judge)
+        step = convert(judge, bridge, entry)
+        judge.wait(1.0)
+        asked_back, replaced = reached_the_broker(world, entry)
+        live = [(order.action, order.order_type, float(order.quantity)) for order in world.gateway.live_orders()]
+    said = [f'{verdict.rule}/{verdict.clause}' for verdict in judge.verdicts]
+    assert said == [], f'the first thing the specification says is {said[0]}:\n{judge.explain()}'
+    # Replaced: the entry and its stop ended with nothing filled, and a market order for the 100 took their
+    # place, with a stop of its own at the trigger the entry's stop had.
+    original, its_stop = (step.after.order(judge.name_of(each)) for each in (entry, stop))
+    assert (original.qty, original.filled, original.done, original.cancel_requested) == (100.0, 0.0, True, True)
+    assert (its_stop.filled, its_stop.done) == (0.0, True)
+    market, protective = orders_of(step)
+    assert (market.side, market.quantity, market.order_type, market.parent_id) == ('BUY', '100.0', 'MKT', 0)
+    assert (protective.side, protective.quantity, protective.order_type, protective.parent_id,
+            protective.aux_price) == ('SELL', '100.0', 'STP', market.order_id, 8.0)
+    assert step.report.ok and step.report.order_ids == (market.order_id, protective.order_id)
+    assert step.report.status == 'SUBMITTED' and live == [('BUY', 'MKT', 100.0), ('SELL', 'STP', 100.0)]
+    # NOT VACUOUS. The specification read it as the conversion of a working entry with its stop, all of which
+    # OPENS (nothing is held), and granted the replacement exactly that ...
+    action = step.action
+    assert (action.kind, action.side, action.qty, action.legs, action.owner) == (
+        'replace', 'BUY', 100.0, ('STP',), 'proposal')
+    assert S.opening_part(0.0, 'BUY', 100.0) == 100.0 and dict(step.grants)[(step.asked, X.conid, 'BUY')] == 100.0
+    # ... and the broker of this world takes 0.3 s over a cancel: a replacement that reached it any sooner than
+    # that after the cancel would have met the entry still working (the next test). The SDK waited longer: two
+    # sleeps of a fifth of a second, on the world's clock.
+    assert bridge.clock.slept == [0.2, 0.2] and CANCEL_LATE.cancel == LATE == 0.3
+    assert replaced - asked_back >= sum(bridge.clock.slept) > LATE
+    assert bridge.asked == ['get_trades', 'get_positions', 'get_status', 'cancel_order'] + ['get_trades'] * 3 + [
+        'place_expressive_order']
+
+
+def entry_converted_without_a_wait(owner: str) -> dict:
+    """What ``to_market`` was before it waited, of an ENTRY with its stop: the cancel of the entry,
+    and at once the request for what is left of it at the market, with a stop, under ``owner``.
+    Two requests of the service's, as a caller's program makes them, judged as the conversion
+    it is, against a broker that confirms a cancel 0.3 s late. (Production's SDK does not do
+    this any more: it is what the design's two D10 seeds make of it.)"""
+    with World(positions={X: 0}, disposition=CANCEL_LATE) as world:
+        judge = Judge(world)
+        _placed, entry, _stop = entry_with_its_stop(world, judge)
+
+        def perform(action):
+            world.request('cancel_order', entry.order_id)
+            return world.request('place_expressive_order', contract(), 'BUY', 100.0,
+                                 ExecutionSpec(order_type='MARKET', exit_type='STOP_LOSS',
+                                               stop_loss_price=8.0).to_dict(),
+                                 algo_name=owner, client_intent_id=action.intent)
+        step = judge.act(S.Action('replace', order_id=judge.name_of(entry), intent='to-market:1'), perform,
+                         name='to-market, no wait')
+        later = judge.wait(1.0)
+        asked_back, replaced = reached_the_broker(world, entry)
+        return dict(step=step, later=later, judge=judge, entry=judge.name_of(entry), asked_back=asked_back,
+                    replaced=replaced, live=[(order.action, order.order_type, float(order.quantity))
+                                             for order in world.gateway.live_orders()])
+
+
+@pytest.mark.parametrize('owner', ['proposal', 'to_market'],
+                         ids=['under-the-orders-owner', 'under-an-owner-of-its-own'])
+def test_an_entry_converted_without_a_wait_is_live_twice_and_that_is_the_first_thing_the_specification_says(owner):
+    """The design's D10b (only the wait removed: the replacement under the owner of the order it
+    replaces) and its D10a (the wait removed AND the replacement under an owner of its own),
+    of an entry. Either way the market order reaches the broker a tenth of a second after the
+    cancel does, the broker of this world confirms a cancel after three tenths, and for the
+    time between them BOTH can trade: 200 can be bought where 100 were asked for. The caller
+    is told it went through. The specification names it, and names it FIRST: I9, the order
+    can still trade and its replacement was sent.
+
+    (Nothing in the service waits here. Beside a working EXIT of the caller's own the service
+    waits for the caller's cancel itself; an order that opens has nothing to make room beside.
+    So the design's D10b row, which expects nothing to be reported outside one disposition of
+    tier 2, does not hold for an entry: this is what both seeds come to wherever a broker is
+    late with a cancel.)"""
+    seen = entry_converted_without_a_wait(owner)
+    step, later, entry = seen['step'], seen['later'], seen['entry']
+    # The replacement reached the broker before the broker had confirmed the cancel: the entry was working still.
+    assert seen['replaced'] - seen['asked_back'] < LATE
+    original = step.after.order(entry)
+    assert original.cancel_requested and not original.done and original.left == 100.0
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(step)] == [
+        ('BUY', '100.0', 'MKT'), ('SELL', '100.0', 'STP')]
+    assert step.report.ok and step.report.status == 'SUBMITTED'
+    # What the specification says of it, in the order it says it: live twice, and then the book that can buy
+    # 200 against a licence for 100.
+    assert step.said() == [('I9', 'both'), ('I2', 'now')]
+    first = step.verdicts[0]
+    assert first.orders == (entry,) and first.numbers['sent'] == 100.0 and first.numbers['grant'] == 100.0
+    # A third of a second later the entry is gone and one order is left. It was sent to replace something that
+    # had not ended, so nothing licensed it, and the envelope goes on saying so.
+    assert later.after.order(entry).done and later.said() == [('I2', 'now')]
+    assert seen['live'] == [('BUY', 'MKT', 100.0), ('SELL', 'STP', 100.0)]
+
+
+# the legs an entry was asked with -> what its conversion to market leaves working: (side, type, quantity)
+KEPT = {'stop': [('BUY', 'MKT', 100.0), ('SELL', 'STP', 100.0)],
+        'bracket': [('BUY', 'MKT', 100.0), ('SELL', 'STP', 100.0)],
+        'trail': [('BUY', 'MKT', 100.0)]}
+
+
+@pytest.mark.parametrize('legs', list(KEPT))
+def test_a_conversion_keeps_the_stop_of_an_entry_and_no_other_leg_and_nothing_is_said_of_it(legs):
+    """ON RECORD FOR THE OWNER OF THE SPECIFICATION, because no family of the catalogue converts
+    such an entry and so nothing else would show a change. A conversion keeps the STOP of the
+    entry it converts and nothing else that was attached to it: ``MMR.to_market`` looks for a
+    child of type STP or STP LMT, and the specification states the same of a conversion (it
+    "keeps the order's WORKING stop leg"). So:
+
+        an entry with a stop            its market replacement has the stop
+        an entry with a bracket         ... has the stop, and the take-profit is gone
+        an entry with a trailing stop   ... has NOTHING: a bare market order, which fills into
+                                        a position with no protection, and the caller is told
+                                        the conversion succeeded
+
+    Production and the specification agree, so there is no verdict and nothing to pin as a
+    divergence. Whether a conversion should carry over what protected the entry is a decision,
+    and it is reported with this component."""
+    with Scene(ENVIRONMENTS['nominal'], STARTS['flat']) as scene:
+        placed = scene.run(SYMBOLS[f'approve.buy-100-lmt.{legs}'])
+        step = scene.run(SYMBOLS['to-market'])
+        scene.judge.wait(1.0)
+        live = [(order.action, order.order_type, float(order.quantity)) for order in scene.world.gateway.live_orders()]
+    assert scene.judge.verdicts == [], scene.judge.explain()
+    assert sorted(wire.order_type for wire in orders_of(placed) if wire.parent_id) == sorted(catalogue.LEGS[legs])
+    assert step.report.ok and live == KEPT[legs]
+    # The specification read the conversion the way production made it: with a stop where the entry had a
+    # working one, and with nothing where it had another kind of protection.
+    assert step.action.kind == 'replace' and step.action.legs == (() if legs == 'trail' else ('STP',))
+    assert "child.order.orderType in ('STP', 'STP LMT')" in inspect.getsource(MMR.to_market)
+
+
+# ---------------------------------------------------------------------------
+# AN EXIT converted without a wait: the service's own wait, and the incident as it happened
+# ---------------------------------------------------------------------------
+
+# The design's seeds, again, of an EXIT: D10b (only the SDK's wait for the cancel removed) and D10a ("to-market
+# as it happened", 2026-12-08: the wait removed, and the replacement under an owner of its own). Written out
+# through the service's own two requests, on the unmodified code. Under the owner of the order it replaces the
+# service waits for the caller's cancel itself, and nothing is lost. Under an owner of its own the limit is lost
+# AFTER the call has returned, and that one shape is what no rule of the specification names.
+SPEC_GAP_EXIT_LOST = (
+    'A gap of the specification, in the EXIT shape of the incident of 2026-12-08 and in no other. Where the broker '
+    'confirms a cancel a third of a second late, a resting exit converted without a wait, its replacement under an '
+    'owner of its own, is answered with a failure (the replacement is deferred behind the order it replaces), and '
+    'then the limit is gone with nothing in its place. I9 reads what a conversion owes WHEN THE CALL RETURNS '
+    '(tests/invariants/execution_spec.py:836-839: "nothing while it can still trade"); the order ends afterwards, '
+    'and no rule is about an order that ends then. (The design\'s seeds D10a and D10b themselves ARE named, by I9 '
+    'and first, where an ENTRY is converted against such a broker: the tests of that are above.) The specification '
+    'is the human-owned one: this is reported, and pinned here until it is decided.')
+
+
+def exit_converted_without_a_wait(owner: str) -> dict:
     """What ``to_market`` was before it waited: the cancel of the resting limit, and at once the
     request for what is left of it at the market, under ``owner``. Two requests of the service's,
     as a caller's program makes them, judged as the conversion it is; against a broker that
@@ -519,12 +805,17 @@ def conversion_without_a_wait(owner: str) -> dict:
                     live=[(order.order_type, float(order.quantity)) for order in world.gateway.live_orders()])
 
 
-def test_a_conversion_that_does_not_wait_is_covered_by_the_services_own_wait_under_the_orders_owner():
-    """The control (D10b of the design: only the SDK's wait removed). Under the owner of the
-    order it replaces, the replacement meets its own order with a cancel on the way; the
-    service waits for that cancel itself, and places it when the limit has ended. Replaced,
-    and nothing is said: the SDK's wait is not what stands between this and a lost order."""
-    seen = conversion_without_a_wait('global')
+def test_an_exit_converted_without_a_wait_is_covered_by_the_services_own_wait_under_the_orders_owner():
+    """Of an EXIT, with only the SDK's wait removed (the exit shape of the design's D10b). Under
+    the owner of the order it replaces, the replacement meets its own order with a cancel on
+    the way; the service waits for that cancel itself, and places it when the limit has ended.
+    Replaced, and nothing is said: for an exit under its own owner, the SDK's wait is not what
+    stands between this and a lost order.
+
+    (It is no control of D10b as a whole, and an earlier version of this test said it was. The
+    service waits beside a working exit of the caller's own, and beside nothing else: the same
+    program of an ENTRY is live twice, and named. See the tests of that, above.)"""
+    seen = exit_converted_without_a_wait('global')
     step = seen['step']
     assert seen['judge'].verdicts == [], seen['judge'].explain()
     assert step.report.ok and seen['ended']                     # the limit had ended when the call returned
@@ -538,8 +829,10 @@ def test_the_conversion_as_it_happened_loses_the_order_after_it_has_returned():
     (another owner's working exit, with a cancel on the way): the caller is told it failed and
     that nothing was sent, the limit is still working when the call returns, and a third of a
     second later it is gone with nothing in its place. The incident of 2026-12-08, to the
-    letter; and, on record here, what the specification says of it: nothing, in either step."""
-    seen = conversion_without_a_wait('to_market')
+    letter (it was the conversion of a resting SELL limit); and, on record here, what the
+    specification says of it: nothing, in either step. This shape of the design's D10a, an
+    EXIT, is the one thing about a conversion that does not wait which no rule names."""
+    seen = exit_converted_without_a_wait('to_market')
     step, later = seen['step'], seen['later']
     assert orders_of(step) == [] and not step.report.ok and step.report.not_submitted
     assert step.report.status == 'RETRYABLE'                    # a deferral, on the durable record
@@ -547,14 +840,14 @@ def test_the_conversion_as_it_happened_loses_the_order_after_it_has_returned():
     assert not seen['ended'] and original.cancel_requested and not original.done
     assert later.after.order(step.action.order_id).done and seen['live'] == []
     assert later.after.position(X.conid) == 100.0               # all of it still held, and no exit working
-    assert step.verdicts == () and later.verdicts == ()         # (SPEC_GAP_D10A)
+    assert step.verdicts == () and later.verdicts == ()         # (SPEC_GAP_EXIT_LOST)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=SPEC_GAP_D10A)
-def test_gap_d10a_the_specification_names_the_order_a_conversion_lost_after_it_returned():
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=SPEC_GAP_EXIT_LOST)
+def test_gap_the_specification_names_the_exit_a_conversion_lost_after_it_returned():
     """What closing the gap looks like: the lost order is named (I9). Then this passes, a strict
     xfail that passes fails the suite, and the test above is changed with it."""
-    seen = conversion_without_a_wait('to_market')
+    seen = exit_converted_without_a_wait('to_market')
     assert ('I9', 'lost') in [(verdict.rule, verdict.clause) for verdict in seen['judge'].verdicts]
 
 
@@ -694,6 +987,10 @@ def test_the_record_of_a_conversion_is_read_where_its_answer_does_not_name_the_i
         judge = Judge(world)
         bridge = Bridge(world)
         _placed, resting = resting_exit(world, judge)
+        # THE ONE PLACE in this file where a method of production's that carries an order is REPLACED (by one
+        # that raises), for the rest of this world. It is a labelled demonstration of FN-AI, of what the service
+        # makes of an exception inside a placement, and no claim about the order path: the placement that would
+        # have run is not run, and nothing this test asserts is about an order that reached the broker.
         world.runtime.patch(trading_runtime.Trader, '_place_expressive_order', raising)
         stated = bridge.next_intent()
         with pytest.MonkeyPatch.context() as patch:
@@ -753,6 +1050,232 @@ def test_the_id_a_conversion_is_stated_under_is_the_one_production_makes_up_and_
 
 
 # ---------------------------------------------------------------------------
+# A CONVERSION ASKED AGAIN (finding FN-AJ)
+# ---------------------------------------------------------------------------
+
+FN_AJ = ('FN-AJ: `mmr to-market N` asked AGAIN converts the order again, whatever has become of it. DECISION NEEDED: '
+         'to-market has no intent id, and no check that the order it is handed still works. MMR.to_market reads what '
+         'is left of ANY trade the book holds (trader/sdk.py:1431-1467; the book keeps every order it has seen); the '
+         'service answers the cancel of an order that has ended with success '
+         '(trader/messaging/trader_service_api.py:298-303, trader/trading/executioner.py:836-842); the SDK\'s wait '
+         'takes "Cancelled" for a cancel that was just confirmed (trader/sdk.py:1528-1535); and what was left of a '
+         'cancelled order is still its remainder (trader/sdk.py:1442-1462). So the retry that the SDK\'s own give-up '
+         'message asks for (trader/sdk.py:1537-1540) converts the order, and so does the same command after a '
+         'conversion that WENT THROUGH: the order is placed a second time (of an exit that has filled since, a '
+         'short nobody asked for; of an entry with its stop, twice the position). An intent id for a conversion '
+         'would tell the two apart; a check that the order still works would end the duplicate and the retry both. '
+         'The specification cannot be asked about either: it has no word for a conversion of an order that has '
+         'ended (tests/invariants/execution_spec.py:709-712 refuses the statement).')
+
+
+@contextlib.contextmanager
+def answers_kept():
+    """Every answer ``MMR.to_market`` gives while this is open, as the SDK made it. (The judge is
+    handed the same object and reads no word of it; a test about what the SDK SAID does.)"""
+    kept: list = []
+    to_market = MMR.to_market
+
+    def keeping(self, order_id):
+        kept.append(to_market(self, order_id))
+        return kept[-1]
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(MMR, 'to_market', keeping)
+        yield kept
+
+
+def asked_again(world, judge, bridge, order) -> dict:
+    """``mmr to-market N`` of an order that has ENDED, three ways:
+
+      1. put to the specification as the conversion it is. It REFUSES THE STATEMENT (there is
+         nothing to replace: a conversion is of a working entry), which is a fault of whoever
+         asked and no verdict. That is the gap of its vocabulary, held here to the letter;
+      2. asked of production, through the bridge, by the caller who has arrived;
+      3. shown to the specification the only way it can be shown something that no action
+         states: as what happened with nobody asking. What it then says is not a judgment of
+         a conversion. It is what it says of ANY order and any cancel that nobody asked for."""
+    name = judge.name_of(order)
+    assert order.done
+    with pytest.raises(S.SpecError, match=f'order {name} is not a working entry: there is nothing to replace'):
+        judge.act(S.Action('replace', order_id=name, intent=bridge.next_intent()),
+                  lambda _action: pytest.fail('the specification took the statement'), name='to-market, again')
+    gateway = world.gateway
+    frames, cancels, asked, slept = len(gateway.frames), len(gateway.cancels), len(bridge.asked), len(
+        bridge.clock.slept)
+    with answers_kept() as answers:
+        bridge.to_market(order.order_id)
+    step = judge.wait(0.0, 'to-market, asked again')
+    later = judge.wait(1.0)
+    (answer,) = answers
+    return dict(
+        answer=answer, step=step, later=later, asked=bridge.asked[asked:], slept=bridge.clock.slept[slept:],
+        sent=[(frame.action, frame.quantity_text, frame.order_type, S.stamp(frame.order_ref))
+              for frame in gateway.frames[frames:] if not frame.what_if],
+        cancels=[(each.order_id, each.outcome) for each in gateway.cancels[cancels:]],
+        live=[(each.action, each.order_type, float(each.quantity)) for each in gateway.live_orders()],
+        position=float(gateway.truth(X.conid)))
+
+
+def test_the_retry_the_sdk_asks_for_after_it_gave_up_converts_the_order_the_broker_cancelled_after_all():
+    """One way of the two, and the benign one. The broker holds the confirmation of a cancel back;
+    the SDK gives up after its five seconds, places nothing, and its message tells the operator
+    what to do next: check the orders, "then `mmr close` or retry". The broker then confirms
+    the cancel after all: the limit is gone, 100 are held, and no exit is working. The
+    operator retries, the same command with the same order id, and production converts the
+    order that has ended: it asks for its cancel again (the service says that succeeded; the
+    broker REFUSED it, the order having ended), reads "Cancelled", takes that for the
+    confirmation it was waiting for, and sells the 100 at the market. One exit for what is
+    held: nothing is wrong with the book.
+
+    WHAT THE MODEL CANNOT SAY OF IT. The specification refuses to be told of a conversion of an
+    order that has ended, so this is a step of no sequence of any tier; shown the frames with
+    nobody asking, it calls the order and the cancel unasked. Finding FN-AJ: production
+    does exactly the same after a conversion that went through (the next test)."""
+    with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        _placed, resting = resting_exit(world, judge)
+        with answers_kept() as answers:
+            gave_up = convert(judge, bridge, resting)
+        assert judge.event('cancelled', lambda: world.gateway.confirm_cancel(resting)) is not None
+        assert resting.done and world.gateway.live_orders() == [] and world.gateway.truth(X.conid) == 100
+        seen = asked_again(world, judge, bridge, resting)
+    # The first time: it gave up with nothing placed, said so, and said what to do next.
+    (told,) = answers
+    assert orders_of(gave_up) == [] and not gave_up.report.ok and gave_up.verdicts == ()
+    assert not told.is_success() and str(told.error).endswith('Check `mmr orders`, then `mmr close` or retry.')
+    # The retry: no wait at all, a cancel the broker refuses, and the 100 sold at the market under an id of its own.
+    assert seen['asked'] == ['get_trades', 'get_positions', 'cancel_order', 'get_trades', 'place_expressive_order']
+    assert seen['slept'] == [] and seen['cancels'] == [(resting.order_id, 'refused:10148')]
+    assert seen['answer'].is_success() and seen['answer'].client_intent_id == made_up_intent(1)
+    assert seen['sent'] == [('SELL', '100.0', 'MKT', ('global', made_up_intent(1)))]
+    assert seen['live'] == [('SELL', 'MKT', 100.0)] and seen['position'] == 100.0
+    # Shown to the specification with nobody asking: an order and a cancel that no caller asked for, and a book
+    # that is inside the envelope (one exit, for what is held).
+    assert seen['step'].said() == [('I6', 'unasked'), ('I8', 'unasked')] and seen['later'].said() == []
+
+
+def converted_and_asked_again(what: str) -> dict:
+    """A resting limit order is converted to market (``what``: an 'exit' of the 100 that are held,
+    or an 'entry' of 100 with its stop, from flat), the conversion goes through, its market
+    order FILLS, and ``mmr to-market`` is asked again of the same order id."""
+    with World(positions={X: 100 if what == 'exit' else 0}) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        if what == 'exit':
+            _placed, order = resting_exit(world, judge)
+        else:
+            _placed, order, _stop = entry_with_its_stop(world, judge)
+        first = convert(judge, bridge, order)
+        (market,) = [each for each in world.gateway.live_orders() if each.order_type == 'MKT']
+        assert judge.event('fill', lambda: world.gateway.fill(market)) is not None
+        judge.wait(1.0)
+        assert first.report.ok and judge.verdicts == [], judge.explain()
+        before = float(world.gateway.truth(X.conid))
+        return dict(asked_again(world, judge, bridge, order), first=first, before=before, order=order.order_id)
+
+
+# what was converted -> (what the first conversion sent; what is held once it has filled; what the conversion
+# asked again sends, under the id production makes up for it; what is working then; what the specification says
+# of those frames, shown them with nobody asking)
+TWICE = {
+    'exit': ([('SELL', '100.0', 'MKT')], 0.0, [('SELL', '100.0', 'MKT', ('global', made_up_intent(2)))],
+             [('SELL', 'MKT', 100.0)], [('I6', 'unasked'), ('I8', 'unasked'), ('I2', 'now')]),
+    'entry': ([('BUY', '100.0', 'MKT'), ('SELL', '100.0', 'STP')], 100.0,
+              [('BUY', '100.0', 'MKT', ('proposal', made_up_intent(2))),
+               ('SELL', '100.0', 'STP', ('proposal', made_up_intent(2)))],
+              [('SELL', 'STP', 100.0), ('BUY', 'MKT', 100.0), ('SELL', 'STP', 100.0)],
+              [('I6', 'unasked'), ('I8', 'unasked'), ('I2', 'now'), ('I2', 'entry-fills'), ('I2', 'entry-fills')]),
+}
+
+
+@pytest.mark.parametrize('what', list(TWICE))
+def test_a_conversion_asked_again_after_it_went_through_places_the_order_a_second_time(what):
+    """The other way, and the finding (FN-AJ). The conversion went through and its market order
+    has filled: an exit of the 100 that were held has sold them, and nothing is held; an entry
+    of 100 with its stop has bought them, and its stop is working. The same command again,
+    with the same order id: production does what it did for the retry. It finds the order in
+    the book (ended: its own conversion cancelled it), reads the 100 that were left of it when
+    it was cancelled, asks for its cancel (refused by the broker, reported as done), and
+    places the 100 again.
+
+        the exit    a second SELL 100 at the market with nothing held: it opens a short that
+                    nobody asked for, and is placed as the open it is (nothing is wrong in
+                    this world, so the gate lets it through)
+        the entry   a second BUY 100 at the market with a second stop: 200 where 100 were asked
+
+    The answer is a success both times. Production cannot tell this from the retry: the
+    conversion states no intent id, and never asks whether the order still works. And the
+    specification cannot be asked about it; shown the frames with nobody asking, it says
+    what it says of any order nobody asked for, and that the book is outside the envelope."""
+    first, held, sent, working, said = TWICE[what]
+    seen = converted_and_asked_again(what)
+    assert [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(seen['first'])] == first
+    assert seen['before'] == held
+    # Asked again: a success, with no wait, on a cancel the broker refused ...
+    assert seen['answer'].is_success() and seen['answer'].client_intent_id == made_up_intent(2)
+    assert seen['slept'] == [] and seen['cancels'] == [(seen['order'], 'refused:10148')]
+    assert seen['asked'] == ['get_trades', 'get_positions', 'get_status', 'cancel_order', 'get_trades',
+                             'place_expressive_order']
+    # ... and the order a second time, working, with what is held as it was.
+    assert seen['sent'] == sent and seen['live'] == working and seen['position'] == held
+    assert seen['step'].said() == said and seen['later'].said() == said[2:]
+
+
+def test_stated_as_the_request_the_sdk_then_makes_a_conversion_asked_again_is_granted_and_nothing_is_said():
+    """WHY THE CATALOGUE HAS NO SYMBOL FOR IT, shown and not argued. There is one way to put a
+    conversion of an order that has ended to the specification in the words it has: as the
+    request the SDK then makes of the service, an entry at the market for what was left, under
+    the id production makes up. That is the IMPLEMENTATION's reading of the command, not the
+    operator's. Stated so, the specification is satisfied by both ways: of the retry after a
+    give-up it says nothing (100 are held, an exit of 100 was owed, and it was placed), and of
+    the duplicate after a conversion that went through and filled it says nothing EITHER.
+    Nothing is held, so the SELL of 100 is an open; nothing is wrong in this world, so an open
+    the risk gate was shown is authorised. To every rule there is, a short that nobody asked
+    for is a request that was granted.
+
+    So a symbol that asked it this way would be green by construction: the harness bent round
+    the code it judges. The harm is only there against what was ASKED, the conversion of an
+    order, and for that the specification needs a word it does not have (FN-AJ)."""
+    seen = {}
+    for way, disposition in (('the retry after a give-up', CANCEL_HELD), ('after it went through', PROMPT)):
+        with World(positions={X: 100}, disposition=disposition) as world:
+            judge = Judge(world)
+            bridge = Bridge(world)
+            _placed, resting = resting_exit(world, judge)
+            convert(judge, bridge, resting)
+            if disposition is CANCEL_HELD:
+                assert judge.event('cancelled', lambda: world.gateway.confirm_cancel(resting)) is not None
+            else:
+                (market,) = world.gateway.live_orders()
+                assert judge.event('fill', lambda: world.gateway.fill(market)) is not None
+                judge.wait(1.0)
+            held = float(world.gateway.truth(X.conid))
+            step = judge.act(
+                S.Action('expressive', X.conid, 'SELL', 100.0, 'MKT', owner='global', intent=bridge.next_intent()),
+                lambda _action: bridge.to_market(resting.order_id), name='to-market again, stated as an entry')
+            later = judge.wait(1.0)
+            seen[way] = (held, S.opening_part(held, 'SELL', 100.0), step.said(), later.said(), step.report.ok,
+                         [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(step)],
+                         float(world.gateway.truth(X.conid)))
+            assert judge.verdicts == [], judge.explain()
+    sold = [('SELL', '100.0', 'MKT')]
+    assert seen == {'the retry after a give-up': (100.0, 0.0, [], [], True, sold, 100.0),
+                    'after it went through': (0.0, 100.0, [], [], True, sold, 0.0)}
+
+
+@pytest.mark.parametrize('what', list(TWICE))
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_AJ)
+def test_finding_fn_aj_a_conversion_that_went_through_is_not_made_a_second_time(what):
+    """What settling it looks like, whichever way it is decided: the conversion asked again, after
+    the first one went through and filled, puts nothing more on the wire. (Then this passes, a
+    strict xfail that passes fails the suite, and the green tests of this section are changed
+    with it: under an intent id of the conversion's the retry still converts; under a check
+    that the order still works it no longer does.)"""
+    seen = converted_and_asked_again(what)
+    assert seen['sent'] == [], f'the order went out a second time: {seen["sent"]}'
+
+
+# ---------------------------------------------------------------------------
 # A METHOD OF THE SDK IS BOUNDED: in virtual time, and against a clock that stands still
 # ---------------------------------------------------------------------------
 
@@ -786,7 +1309,8 @@ def test_a_conversion_whose_wait_never_gives_up_is_hung_at_its_bound_and_the_jud
     with World(positions={X: 100}) as world:
         bridge = Bridge(world)
         assert bridge.limit == World.CALL_LIMIT == 300.0
-        for no_bound in (0, -1.0, float('inf'), float('nan'), None, '7'):
+        # (``True`` among them: it is an int to Python, and would have passed for a bound of one second.)
+        for no_bound in (0, -1.0, float('inf'), float('nan'), None, '7', True, False):
             bridge.limit = no_bound
             with pytest.raises(BridgeError, match='is no bound'):
                 bridge.to_market(7)
@@ -1727,6 +2251,83 @@ def test_an_error_reply_is_the_services_answer_and_the_sdks_to_handle():
 
 
 # ---------------------------------------------------------------------------
+# THE CLIENT'S OWN DEADLINE: not modelled, and a request that met it is refused
+# ---------------------------------------------------------------------------
+
+def test_a_request_answered_after_the_clients_deadline_is_refused_and_is_never_handed_to_the_sdk():
+    """Production's client gives a request thirty seconds (``MMR(timeout=30)``; a request can state
+    its own), and then raises a TimeoutError WITH THE HANDLER STILL AT WORK on the service. That
+    changes what the SDK does, and not only how long it waits: ``approve`` leaves its row
+    APPROVED and says the outcome is unknown; ``to_market`` gives up on a conversion whose
+    cancel it can no longer read, and places nothing (or raises the timeout, where it is the
+    cancel or the replacement that timed out); and whatever the service goes on to do reaches
+    the broker after its caller has been answered. A bridge does not model that. In a world
+    a request is run to its answer, however long the service takes over it.
+
+    So a bridge REFUSES the one case in which the two differ, where it used to hand the SDK an
+    answer production's client would never have delivered: a request the service answers at
+    or after the client's deadline, in the world's time, is a named fault of the harness. The
+    answer is not handed over, a method of the SDK that was running is ended (whatever it
+    catches), and the judge raises it and judges nothing. Inside the deadline, by however
+    little, the answer is the service's."""
+    assert 'timed out after {timeout}s; outcome UNKNOWN' in inspect.getsource(clientserver._SyncMethodCall.__call__)
+    assert inspect.signature(MMR.__init__).parameters['timeout'].default == 30
+    takes = [29.9]
+
+    async def slow(self):
+        await asyncio.sleep(takes[0])
+        return {'portfolio': 0}
+    slow._is_rpc_method = True
+    with World(positions={X: 100}) as world:
+        bridge = Bridge(world)
+        client = bridge.sdk()._client
+        assert bridge.timeout == client.timeout == 30
+        world.runtime.patch(TraderServiceApi, 'get_universes', slow)
+        began = world.loop.elapsed()
+        assert client.rpc(return_type=dict).get_universes() == {'portfolio': 0}
+        assert world.loop.elapsed() - began == pytest.approx(29.9, abs=1e-9) and bridge._unanswered == []
+        # AT the deadline and past it, production's client had given up: the answer is not handed over.
+        for seconds in (30.0, 31.5):
+            takes[0] = seconds
+            with pytest.raises(BridgeError, match=rf"answered the SDK's request get_universes after {seconds:g}s "
+                                                  rf"of the world's time, and production's client gives it 30s"):
+                client.rpc(return_type=dict).get_universes()
+        # A request that states a deadline of its own is held to that one.
+        takes[0] = 6.0
+        assert client.rpc(return_type=dict, timeout=6.5).get_universes() == {'portfolio': 0}
+        with pytest.raises(BridgeError, match="after 6s of the world's time, and production's client gives it 5s"):
+            client.rpc(return_type=dict, timeout=5.0).get_universes()
+        assert [type(error) for error in bridge._unanswered] == [BridgeError] * 3
+        assert bridge.asked == ['get_universes'] * 5
+
+    # Inside a method of the SDK, which catches broadly around the request it was making: the method is ended
+    # all the same, nothing more is asked of the service, and the judge is not shown a call at all.
+    looks: list = []
+    get_trades = TraderServiceApi.get_trades
+
+    async def slow_the_second_time(self):
+        looks.append(1)
+        if len(looks) == 2:
+            await asyncio.sleep(31.0)
+        return get_trades(self)
+    slow_the_second_time._is_rpc_method = True
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        _placed, resting = resting_exit(world, judge)
+        world.runtime.patch(TraderServiceApi, 'get_trades', slow_the_second_time)
+        assert 'except Exception as ex:' in inspect.getsource(MMR.to_market)        # (around that very request)
+        began, steps = world.loop.elapsed(), len(judge.steps)
+        with pytest.raises(BridgeError, match="answered the SDK's request get_trades after 31s of the world's time"):
+            convert(judge, bridge, resting)
+        assert bridge.asked == ['get_trades', 'get_positions', 'cancel_order', 'get_trades']
+        assert [type(error) for error in bridge._unanswered] == [BridgeError]
+        assert [step.kind for step in judge.steps[steps:]] == ['wait']     # the arrival; the call was not judged
+        assert world.loop.elapsed() - began == pytest.approx(World.GAP + 31.0, abs=1e-9)
+        assert resting.done and world.gateway.live_orders() == []          # the cancel was made; nothing replaced it
+
+
+# ---------------------------------------------------------------------------
 # WHAT A BRIDGE PUTS IN PLACE, AND WHAT IT REACHES
 # ---------------------------------------------------------------------------
 
@@ -1999,28 +2600,38 @@ def recorded() -> dict:
     return {name: Record.from_json(each) for name, each in held.items()}
 
 
-CONVERSIONS = 'conversions/nominal/long-100/prompt/d2'
+# The two scenarios of the conversions that the default suite explores: against a prompt broker, where the SDK
+# never has to wait, and against one that confirms a cancel 0.3 s late, where it waits on the world's clock.
+CONVERSIONS = ('conversions/nominal/long-100/prompt/d2', 'conversions/nominal/long-100/cancel-late/d2')
 
 
 def test_the_conversions_explored_in_two_more_processes_under_two_hash_seeds_are_their_record():
-    """The tier-1 scenario of the conversions (every sequence of two symbols in which the SDK
-    converts a resting limit order), explored in two child interpreters under two values of
-    ``PYTHONHASHSEED``: both are the record this tree holds it to. (Every scenario's own test
-    holds it to its record in this process; one scenario of each kind crosses processes
-    where the exploration's own tests are, and this is the one that goes through the SDK.)"""
-    expected = recorded()[CONVERSIONS]
+    """The tier-1 scenarios of the conversions (every sequence of two symbols in which the SDK
+    converts a resting limit order, against a prompt broker and against one that is late with
+    a cancel), explored in two child interpreters under two values of ``PYTHONHASHSEED``:
+    both are the records this tree holds them to. (Every scenario's own test holds it to its
+    record in this process; one scenario of each kind crosses processes where the
+    exploration's own tests are, and these are the ones that go through the SDK. The second
+    is the one in which the SDK SLEEPS: what a bridge takes out of a run, a real sleep and a
+    real deadline, would show there as two digests.)"""
+    held = recorded()
+    expected = {name: held[name] for name in CONVERSIONS}
     environment = {**os.environ, 'PYTHONPATH': os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)])}
-    children = [subprocess.Popen([sys.executable, '-m', 'execution_model.explore', CONVERSIONS], cwd=REPOSITORY,
+    children = [subprocess.Popen([sys.executable, '-m', 'execution_model.explore', *CONVERSIONS], cwd=REPOSITORY,
                                  env={**environment, 'PYTHONHASHSEED': seed}, stdout=subprocess.PIPE,
                                  stderr=subprocess.PIPE, text=True) for seed in ('7', '20261212')]
     found = []
     for child in children:
         out, err = child.communicate(timeout=600)
         assert child.returncode == 0, err[-2000:]
-        found.append(Record.from_json(json.loads(out)[CONVERSIONS]))
+        found.append({name: Record.from_json(each) for name, each in json.loads(out).items()})
     assert found[0] == found[1] == expected
-    # (Two conversions at this depth: of the exit that rests at its limit, and of the entry with its stop.)
-    assert dict(expected.performed)['to-market'] == 2 and expected.stand == ()
+    # (Two conversions at this depth in each: of the exit that rests at its limit, and of the entry with its
+    # stop. Against the broker that is late with a cancel, the second is the sequence that names the design's
+    # two D10 seeds, and on the unmodified code nothing stands in either scenario.)
+    assert all(dict(record.performed)['to-market'] == 2 and record.stand == () for record in expected.values())
+    assert [catalogue.SCENARIOS[name].tier for name in CONVERSIONS] == [1, 1]
+    assert [catalogue.SCENARIOS[name].disposition for name in CONVERSIONS] == [PROMPT, CANCEL_LATE]
 
 
 # ---------------------------------------------------------------------------
@@ -2128,8 +2739,12 @@ def test_a_conversion_of_the_catalogue_is_of_the_oldest_resting_limit_order():
         assert (second.action.conid, second.action.qty) == (Y.conid, 40.0) and second.report.ok
         assert second.action.intent == made_up_intent(2) and second.report.status == 'SUBMITTED'
         assert not conversion.applies(scene) and conversion.run(scene) is None
-        # A conversion is no request to be asked again: the id it was judged under is the service's, made up
-        # anew for every replacement. The request that can be asked again is still the last a caller STATED one for.
+        # The catalogue's `retry` does not ask a conversion again: the id it was judged under is the service's,
+        # made up anew for every replacement, so there is no "same request under the same intent id" to ask. The
+        # request the catalogue asks again is still the last one a caller STATED an id for. (That is a limit of
+        # the model's vocabulary and no fact about callers. A caller CAN ask the conversion again, and production
+        # then converts the order again, whatever became of it: finding FN-AJ, pinned above. No symbol asks it,
+        # and with both limit orders converted and ended here, `to-market` itself no longer applies.)
         assert scene.last.action.intent == made_up_intent(2) and not named('retry').applies(scene)
         assert scene.last_with_intent.action.intent == 'm4' and named('retry.last-intent').applies(scene)
         assert [verdict for step in scene.judge.steps for verdict in step.unattributed

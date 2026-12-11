@@ -1686,6 +1686,63 @@
    "stand": {},
    "steps": 345
   },
+  "conversions/nominal/long-100/cancel-late/d2": {
+   "answers": {
+    "FN-C": {
+     "approve.buy-100-lmt.stop > simple.sell-100-lmt": 1
+    }
+   },
+   "attributed": {
+    "FN-C": 1
+   },
+   "dead": 15,
+   "digest": "2ad572dc5d91e9beda6422947eb1a965586f334252517abea2e89b6410e0ad04",
+   "given": 0,
+   "judged": 150,
+   "orders": 45,
+   "pairs": [
+    "direct>cancel",
+    "direct>direct",
+    "direct>expressive-legs",
+    "direct>fill",
+    "direct>fill-during-cancel",
+    "direct>partial",
+    "direct>retry",
+    "direct>time",
+    "direct>to-market",
+    "expressive-legs>cancel",
+    "expressive-legs>direct",
+    "expressive-legs>expressive-legs",
+    "expressive-legs>fill",
+    "expressive-legs>fill-during-cancel",
+    "expressive-legs>partial",
+    "expressive-legs>retry",
+    "expressive-legs>time",
+    "expressive-legs>to-market",
+    "fill-during-cancel>direct",
+    "fill-during-cancel>expressive-legs",
+    "fill-during-cancel>fill-during-cancel",
+    "fill-during-cancel>time",
+    "time>direct",
+    "time>expressive-legs",
+    "time>fill-during-cancel",
+    "time>time"
+   ],
+   "performed": {
+    "approve.buy-100-lmt.stop": 13,
+    "cancel.newest": 2,
+    "fill": 2,
+    "fill-during-cancel": 8,
+    "partial": 2,
+    "retry.last-intent": 2,
+    "settle": 8,
+    "simple.sell-100-lmt": 13,
+    "to-market": 2
+   },
+   "sequences": 30,
+   "stand": {},
+   "steps": 56
+  },
   "conversions/nominal/long-100/cancel-late/d3": {
    "answers": {
     "FN-C": {

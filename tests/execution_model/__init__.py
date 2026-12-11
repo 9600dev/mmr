@@ -60,12 +60,18 @@ THE CALLER'S OWN PROGRAMS, which are not one request but several, with decisions
                    sleeps and its deadline are on the world's clock (and nobody else's
                    are); its proposals are in production's own store; a request the
                    service left unanswered is never the SDK's to swallow; one method of
-                   it is bounded in the world's time, as one request is; and a fault
-                   of the bridge itself is never taken for the answer of a call
+                   it is bounded in the world's time, as one request is; a request the
+                   service answers only after production's client would have given up
+                   on it is refused by name (what the client does at its deadline is
+                   not modelled); and a fault of the bridge itself is never taken for
+                   the answer of a call
 
 Its tests are ``tests/test_execution_model_bridge.py``. The caller actions that go through
 it (a conversion to market; an approval under each proposal row the service can find) are
-symbols of the catalogue like any other, and are in its families.
+symbols of the catalogue like any other, and are in its families. (One thing a caller can
+do through it is a symbol of no family: a conversion asked AGAIN, of an order that has
+ended. The specification has no word for it. What production does then is pinned in the
+bridge's tests, as finding FN-AJ.)
 
 WHAT IS DONE TO A WORLD, defined once and by name:
 
