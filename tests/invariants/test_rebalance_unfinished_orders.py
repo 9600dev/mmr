@@ -26,9 +26,20 @@ library: an order is over when its status is one of the four done words, and can
 every other state the broker reports - including ``ValidationError``, which is what ib_async leaves
 on an order IB has sent a warning about (399: "will not be placed at the exchange until ..." is the
 one a MARKET DAY order approved after the close draws), and including an order that has filled to
-its total while the broker's ``Filled`` has not been observed. The property is silent on mechanism:
-which refusal is raised, and whether a sleeve might one day be sized net of what is working instead,
-are not stated here - only that nothing is created.
+its total while the broker's ``Filled`` has not been observed.
+
+What P15 pins is the REFUSAL, as P12 does: while an order has not ended the journal check raises, and
+plan and propose exit non-zero having priced nothing and created nothing. The one thing it leaves
+open is WHICH refusal that is: neither its code nor its text is stated here. It does NOT leave open
+the other answer the gap register gives for G38 - a batch sized NET of what is still working. Such a
+batch need not ask for any share twice, and it fails this property all the same: either the check
+does not refuse, or the commands go ahead - exit 0, prices asked for, proposals created. (Measured
+2026-12-12 with that answer written into a scratch copy, both ways round: the BUG-09 sequences of
+tests/test_rebalance_machine.py and its state machine passed, and all six pinned examples below
+failed - "not refused with ..." where the check let the order pass, "plan went ahead with ..." where
+the check refused and the command sized around it.) To size a sleeve net of what is working is
+therefore to REVISE P15, by the four-point protocol of README.md; it is not something this file
+already allows.
 
 Not answered here, as in P12: a journal that is AHEAD of the broker (an unjournaled sale; WP16-F3).
 """
