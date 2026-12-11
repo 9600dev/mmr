@@ -957,9 +957,6 @@ class TestWhatTheServiceSubscribesAtStartup:
         assert routed == [1111] and published == [1111]
         assert strategy.state == StrategyState.ERROR
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-22: at startup too, the first definition resolve_symbol returns is subscribed without '
-        'checking that its conId is the one that was asked for'))
     def test_a_definition_for_another_conid_is_never_subscribed_in_its_place(self, service, tmp_path, monkeypatch):
         rows = {2222: [_row(999, 'OTHER')]}
         _, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows, [2222])

@@ -212,6 +212,33 @@ def _validate_manifest(
     return fields, None
 
 
+def _conids_refusal(conids) -> Optional[str]:
+    """Why a deployment's ``conids`` is not a list of integer conIds - or None
+    when it is one, or is absent.
+
+    An instrument is identified by its exact conId, and a conId is an INTEGER.
+    The value comes from ``strategy_runtime.yaml`` untyped, and what the
+    resolver does with it depends on its type: an ``int`` is looked up as a
+    conId, a ``str`` as a TICKER. So ``conids: ['4391']`` did not mean AMD
+    (conId 4391) but the Tokyo listing whose ticker is 4391, and the strategy
+    was subscribed to it; ``[4391.0]`` and ``[true]`` matched nothing and loaded
+    subscribed to nothing, silently; a bare string was looked up one character
+    at a time. Nothing is coerced here: guessing that ``'4391'`` meant 4391 is
+    the same mistake in the other direction.
+
+    Accepted: ``None`` (the key is absent) and a list or tuple whose every
+    member is an ``int`` that is not a ``bool``. Everything else is named.
+    """
+    if conids is None:
+        return None
+    if not isinstance(conids, (list, tuple)):
+        return f'{conids!r} ({type(conids).__name__}, not a list)'
+    offending = [conid for conid in conids if isinstance(conid, bool) or not isinstance(conid, int)]
+    if offending:
+        return ', '.join(f'{conid!r} ({type(conid).__name__})' for conid in offending)
+    return None
+
+
 def _whattoshow_for_contract(contract: Contract) -> WhatToShow:
     """Pick the right IB whatToShow for an instrument's secType.
 
@@ -1724,6 +1751,42 @@ class StrategyRuntime():
             self.trader_client.rpc().publish_contract(contract=contract, delayed=False)
             self._published_conids.add(contract.conId)
 
+    def _exact_definitions(self, rows, conId: int, strategy) -> list:
+        """The rows of a resolver answer that ARE the instrument that was asked for.
+
+        A strategy is subscribed, and its history backfilled, only for a
+        definition whose conId is the integer it declared. The three places
+        that resolve a configured conId (the reconcile pass, the service's
+        startup, the history backfill) took the FIRST row of the answer as it
+        came; the managed-holding path below already compared. An answer for
+        another instrument is not a near miss to be used: it is how a strategy
+        comes to watch, and so to trade, something it never declared.
+
+        Compared by VALUE: the asked value is an int, and a catalogue row that
+        stores the same number as 4391.0 keeps its feed. An EMPTY answer is not
+        this function's business - each caller has its own 'not found' branch,
+        unchanged. When rows did come back and none is the instrument, that is
+        said once per (strategy, conId), naming what came back, and the caller
+        then takes that same 'not found' branch.
+        """
+        rows = list(rows or [])
+        exact = [row for row in rows if getattr(row, 'conId', None) == conId]
+        if rows and not exact:
+            name = getattr(strategy, 'name', None) or '?'
+            logged = self.__dict__.setdefault('_inexact_definitions_logged', set())
+            if (name, conId) not in logged:
+                logged.add((name, conId))
+                answered = ', '.join(
+                    '(conId {!r}, {!r}, {!r})'.format(
+                        getattr(row, 'conId', None), getattr(row, 'symbol', None),
+                        getattr(row, 'primaryExchange', None) or getattr(row, 'exchange', None))
+                    for row in rows[:5]) + (', ...' if len(rows) > 5 else '')
+                logging.error(
+                    'strategy %s declares conId %r and the resolver answered with %s - not that instrument: '
+                    'it is not subscribed and its history is not backfilled (said once per strategy and conId)',
+                    name, conId, answered)
+        return exact
+
     def _note_trader_boot(self) -> bool:
         """Detect a trader_service RESTART and forget what it was publishing.
 
@@ -1978,6 +2041,16 @@ class StrategyRuntime():
                 manifest=manifest, source_hash=source_hash)
             fingerprint = hashlib.sha256(json.dumps(
                 requested_config, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            # conIds are integers. Here - inside the try, with the fingerprint
+            # known - so that a refused entry is this entry's failure like any
+            # other (the deployment it would have replaced is retired below,
+            # the retry is bounded per requested config) and never the file's:
+            # raised beside the required-field check above it would end
+            # config_loader's pass and, at startup, the service.
+            refused_conids = _conids_refusal(conids)
+            if refused_conids is not None:
+                raise ValueError(f'conids must be a list of integer conIds, got {refused_conids}; '
+                                 'a quoted number is a ticker')
             existing = self.get_strategy(name)
             previous_state = existing.state if existing is not None else None
             if existing is not None:
@@ -2282,7 +2355,8 @@ class StrategyRuntime():
             for strategy in self.strategy_implementations:
                 if strategy.conids:
                     for conId in strategy.conids:
-                        security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                        security_definitions = self._exact_definitions(
+                            self.trader_client.rpc().resolve_symbol(conId), conId, strategy)
                         if security_definitions:
                             self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
 
@@ -2695,7 +2769,8 @@ class StrategyRuntime():
             name = strategy.name or 'unknown'
             try:
                 if security is None:
-                    security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                    security_definitions = self._exact_definitions(
+                        self.trader_client.rpc().resolve_symbol(conId), conId, strategy)
                     if not security_definitions:
                         logging.error('could not find security definition for conId {} for strategy {}'
                                       .format(conId, strategy))
@@ -2899,7 +2974,8 @@ class StrategyRuntime():
         for strategy in self.strategy_implementations:
             if strategy.conids:
                 for conId in strategy.conids:
-                    security_definitions = self.trader_client.rpc().resolve_symbol(conId)
+                    security_definitions = self._exact_definitions(
+                        self.trader_client.rpc().resolve_symbol(conId), conId, strategy)
                     if security_definitions:
                         self.subscribe(strategy, SecurityDefinition.to_contract(security_definitions[0]))
                     else:
