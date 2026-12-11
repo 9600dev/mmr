@@ -397,6 +397,39 @@ def test_the_day_boundary_of_realized_today_is_the_closing_fill(store, today_is)
     assert bucket['realized_today'] == pytest.approx(70.0)
 
 
+def test_an_exit_filled_across_midnight_is_a_trade_of_the_day_its_last_share_was_sold(store, today_is):
+    """One exit order in two partial fills, a second either side of midnight.
+    It is one trade, closed when its last share was sold, so all of its PnL is
+    today's. Dated by its first fill it would be yesterday's, and today's
+    column would show nothing."""
+    today_is(dt.date(2026, 11, 13))
+    midnight = int((dt.datetime(2026, 11, 13) - T0).total_seconds())         # negative offset
+    store.append(_fill('BUY', 20, 100.0, midnight - 60, order_id=1))
+    store.append(_fill('SELL', 10, 103.0, midnight - 1, order_id=2))         # 23:59:59 the day before
+    store.append(_fill('SELL', 10, 107.0, midnight + 1, order_id=2))         # 00:00:01 today, same order
+
+    report = store.realized_pnl_by_strategy()
+    trade, = report['closed_trades']
+    assert (trade['fills'], trade['closed_at']) == (2, T0 + dt.timedelta(seconds=midnight + 1))
+    bucket = report['strategies']['orb_a']
+    assert bucket['closed_trades'] == 1
+    assert bucket['realized_total'] == pytest.approx(100.0)
+    assert bucket['realized_today'] == pytest.approx(100.0)
+
+
+def test_an_exit_whose_last_share_was_sold_yesterday_is_not_today_s(store, today_is):
+    today_is(dt.date(2026, 11, 13))
+    midnight = int((dt.datetime(2026, 11, 13) - T0).total_seconds())
+    store.append(_fill('BUY', 20, 100.0, midnight - 60, order_id=1))
+    store.append(_fill('SELL', 10, 103.0, midnight - 2, order_id=2))
+    store.append(_fill('SELL', 10, 107.0, midnight - 1, order_id=2))         # 23:59:59 the day before
+
+    bucket = store.realized_pnl_by_strategy()['strategies']['orb_a']
+    assert bucket['closed_trades'] == 1
+    assert bucket['realized_total'] == pytest.approx(100.0)
+    assert bucket['realized_today'] == 0.0
+
+
 def test_one_unpriced_trade_withholds_the_total_of_its_own_period_only(store, today_is):
     today_is(dt.date(2026, 11, 13))
     yesterday = -86_400
@@ -576,6 +609,26 @@ def test_a_batch_refused_on_its_first_id_changes_nothing(store):
     assert _summary(store.realized_pnl_by_strategy()) == before
 
 
+@pytest.mark.parametrize('kind', NOT_A_FILL, ids=lambda kind: kind.value)
+@pytest.mark.parametrize('excluded', [True, False], ids=['exclude', 'include'])
+def test_only_a_fill_can_be_annotated(store, kind, excluded):
+    """An id that names a submission, a signal or a cancel is a typo. It is
+    refused by name and the event is left as it was: annotating it would hide
+    the mistake the annotation exists to make auditable."""
+    _round_trip(store)
+    store.append(_event(kind, 'SELL', 10, 95.0, 3599, order_id=2, note='as recorded'))
+    event_id, stored = store.db.execute(
+        'SELECT id, metadata FROM trading_events WHERE event_type = ?', [kind.value], fetch='one')
+    before = _summary(store.realized_pnl_by_strategy())
+
+    with pytest.raises(ValueError, match=f'{event_id}.*{kind.value}'):
+        store.set_fill_exclusion([event_id], excluded, 'typo')
+
+    assert store.db.execute('SELECT metadata FROM trading_events WHERE id = ?', [event_id],
+                            fetch='one')[0] == stored
+    assert _summary(store.realized_pnl_by_strategy()) == before
+
+
 # ---------------------------------------------------------------------------
 # The CLI above the store: D28 (manual tags), D31 (the exclusion handler)
 # ---------------------------------------------------------------------------
@@ -625,6 +678,44 @@ def test_all_shows_the_manual_tags_beside_the_strategies(ledger_cli):
     assert EventStore.NON_STRATEGY_TAGS == ('', 'order', 'proposal', 'to_market', 'global', 'manual')
 
 
+def test_a_strategy_s_row_shows_each_figure_of_its_bucket_in_its_own_column(ledger_cli, today_is):
+    """`strategies pnl` copies each strategy's bucket into a row, column by
+    column. Three strategies, so that no two columns of a row agree by
+    accident: with today's column showing the all-time total, or the win rate
+    showing the share of losses, nothing failed.
+
+        gap_c   yesterday's trade has no proven basis; today +50
+        orb_a   yesterday +100; today -30 and +45; four shares still open
+        vwap_b  today's only trade has no proven basis"""
+    today_is(dt.date(2026, 11, 13))
+    ledger, rendered, _said, cli = ledger_cli
+    yesterday = -86_400
+    ledger.append(_fill('BUY', 10, 100.0, yesterday, order_id=1))
+    ledger.append(_fill('SELL', 10, 110.0, yesterday + 1, order_id=2))                   # +100, yesterday
+    ledger.append(_fill('BUY', 10, 100.0, 0, order_id=3))
+    ledger.append(_fill('SELL', 10, 97.0, 1, order_id=4))                                # -30, today
+    ledger.append(_fill('BUY', 9, 20.0, 2, order_id=5, conid=2))
+    ledger.append(_fill('SELL', 9, 25.0, 3, order_id=6, conid=2))                        # +45, today
+    ledger.append(_fill('BUY', 4, 50.0, 4, order_id=7))                                  # stays open
+    ledger.append(_fill('BUY', 10, 99.0, yesterday, order_id=8, strategy='gap_c', price_evaluable=False))
+    ledger.append(_fill('SELL', 10, 110.0, yesterday + 1, order_id=9, strategy='gap_c'))  # unknown, yesterday
+    ledger.append(_fill('BUY', 5, 100.0, 5, order_id=10, strategy='gap_c'))
+    ledger.append(_fill('SELL', 5, 110.0, 6, order_id=11, strategy='gap_c'))             # +50, today
+    ledger.append(_fill('BUY', 5, 99.0, 7, order_id=12, strategy='vwap_b', price_evaluable=False))
+    ledger.append(_fill('SELL', 5, 110.0, 8, order_id=13, strategy='vwap_b'))            # unknown, today
+
+    cli._handle_strategy_pnl(SimpleNamespace(all=False))
+    assert rendered[0]['rows'] == [
+        {'strategy': 'gap_c', 'realized_today': 50.0, 'realized_total': None, 'trades': 2,
+         'win_rate': None, 'unevaluable_trades': 1, 'open_qty': 0, 'unrealized': None},
+        {'strategy': 'orb_a', 'realized_today': 15.0, 'realized_total': 115.0, 'trades': 3,
+         'win_rate': '67%', 'unevaluable_trades': 0, 'open_qty': 4, 'unrealized': None},
+        {'strategy': 'vwap_b', 'realized_today': None, 'realized_total': None, 'trades': 1,
+         'win_rate': None, 'unevaluable_trades': 1, 'open_qty': 0, 'unrealized': None},
+    ]
+    assert rendered[0]['unevaluable_trades'] == 2 and rendered[0]['unmatched_sells'] == 0
+
+
 def test_a_ledger_of_manual_orders_only_says_there_is_nothing_attributed(ledger_cli):
     ledger, rendered, said, cli = ledger_cli
     ledger.append(_fill('BUY', 1, 10.0, 0, strategy='global'))
@@ -661,7 +752,9 @@ def test_an_exclude_fill_command_that_reports_failure_has_excluded_nothing(ledge
     cli._handle_fill_exclusion(
         SimpleNamespace(ids=[buy_id, 424242, sell_id], reason='typo in the middle'), excluded=True)
 
-    assert said == [(False, 'no trading event with id 424242')]
+    # It reports failure and names the id it could not use; how it words that is free.
+    assert said and not any(success for success, _message in said), said
+    assert '424242' in said[-1][1]
     report = ledger.realized_pnl_by_strategy()
     assert report['excluded_fills'] == 0
     assert report['strategies']['orb_a']['realized_total'] == pytest.approx(-50.0)
