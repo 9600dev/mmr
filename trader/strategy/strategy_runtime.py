@@ -1883,7 +1883,8 @@ class StrategyRuntime():
         from trader.data.backtest_store import compute_strategy_hash
         from trader.data.gauntlet_store import GauntletStore
 
-        enforce = os.environ.get('MMR_GAUNTLET_ENFORCE', '') == '1'
+        switch = os.environ.get('MMR_GAUNTLET_ENFORCE', '')
+        enforce = switch == '1'
         code_hash = compute_strategy_hash(filepath)
         problem = ''
         last_pass_hash = None
@@ -1913,9 +1914,15 @@ class StrategyRuntime():
                 'refusing to arm auto_execute strategy %s: %s (%s) — loading '
                 'DISARMED; %s', name, problem, hash_pair, hint)
             return False
+        # Say what the switch HOLDS. Only the exact string '1' enforces; 'true',
+        # '1 ' or 'TRUE' arm exactly like an unset switch, and this line used to
+        # call every one of them 'unset' - sending whoever read it to look for a
+        # variable that was set all along. What arms is not decided here.
+        why = ('MMR_GAUNTLET_ENFORCE unset' if switch == '' else
+               f"MMR_GAUNTLET_ENFORCE={switch!r} is not the exact string '1', so enforcement is OFF")
         logging.warning(
             'auto_execute strategy %s has no gauntlet PASS: %s (%s) — arming '
-            'anyway (MMR_GAUNTLET_ENFORCE unset); %s', name, problem, hash_pair, hint)
+            'anyway (%s); %s', name, problem, hash_pair, why, hint)
         return True
 
     @staticmethod

@@ -17,7 +17,10 @@ enable) and seven states of the gauntlet evidence. Real ``StrategyRuntime``, rea
 
 ``xfail(strict)`` regressions name BUG-48: a PASS recorded after a disarmed load
 never re-arms without a restart, and every spelling of the switch other than the
-exact string ``1`` leaves enforcement off while the log says it is unset.
+exact string ``1`` leaves enforcement off. Both are policy and are the owner's
+to decide. The third part of BUG-48 - that the log then called a switch that
+was set 'unset' - is fixed: the line names the value the switch holds
+(tests/test_runtime_gauntlet_switch_text.py).
 """
 import asyncio
 import logging
@@ -370,9 +373,6 @@ class TestBug48:
         deployment.load()
         assert deployment.strategy is None or deployment.strategy.ctx.auto_execute is False
 
-    @pytest.mark.xfail(strict=True, reason=(
-        "BUG-48: with MMR_GAUNTLET_ENFORCE set to anything but '1' the log says the strategy is "
-        "armed because the switch is 'unset'"))
     @pytest.mark.parametrize('value', OTHER_SPELLINGS)
     def test_the_log_does_not_call_a_set_switch_unset(self, deployment, value, caplog):
         deployment.enforce(value)
