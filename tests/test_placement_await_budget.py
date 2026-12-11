@@ -22,6 +22,13 @@ Three parts.
 3. What a healthy placement costs: no time at all, on either path, for an
    exit, an open or an order through zero.
 
+The census counts awaits as they are written, and a wait that is written once
+can be made three times: a retry loop around the quote request leaves every
+row of the list as it was and turns its 15 s into 45. So, beside it (1b): the
+awaits under the lock that sit inside a loop are a list of their own, with what
+bounds the repetition, and it only shrinks too; no function of the census is
+wrapped in a decorator the census cannot read.
+
 The census also says what is NOT bounded. That every wait under the lock has a
 bound the server enforces is the owner's decision 20, stated at the end as a
 strict xfail.
@@ -38,7 +45,9 @@ from ib_async import OrderStatus, Trade
 
 from order_lock_harness import (CALLS, FOREIGN, LONG, SHORT, UNHELD, book_trader, close_trader, named,
                                 run_on_virtual_clock, use_virtual_monotonic)
+from order_lock_harness import Quotes
 from trader.data.execution_journal import ExecutionJournal
+from trader.listeners import ibreactive
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading import executioner as executioner_module
 from trader.trading import order_acceptance
@@ -298,6 +307,165 @@ def test_the_other_bounds_the_census_states_are_the_real_ones(tmp_path):
         journal.close()
     single_flight_bounds = [row for row in CENSUS if row[1].startswith('single_flight(')]
     assert all(row[1].endswith(f', {row[3]})') for row in single_flight_bounds) and single_flight_bounds
+
+
+def test_the_bound_the_census_states_for_a_quote_is_read_off_the_adapter():
+    """17 s is not a number of this path: it is the adapter's hard wait for a
+    first tick plus the grace it then gives the previous close - and it is
+    stated here in the adapter's own constants, so that a wait changed there
+    is a census row out of date here.
+
+    It is those two timers and not quite a bound: the adapter pauses 0.1 s
+    before it returns, so one request can take up to (not including) 17.1 s.
+    That the real adapter takes exactly these sums, and no request longer, is
+    ``tests/test_snapshot_waits_bounds.py``; the request 2b drives is a first
+    tick 0.1 s before the hard wait is over, which makes 17.0 with the pause."""
+    assert SNAPSHOT_S == ibreactive.HARD_WAIT + ibreactive.EXTRAS_GRACE
+    assert Quotes.LATE_FIRST_TICK_S == SNAPSHOT_S, 'the request 2b drives takes what the census states for a quote'
+    assert {row[3] for row in CENSUS if row[4] == ADAPTER} == {SNAPSHOT_S}
+
+
+# =========================================================================== 1b. a wait that can repeat
+#
+# The census reduces each await to what it waits for and counts the NODES. It
+# cannot see how often a node is awaited: put the one quote request of a direct
+# order inside ``for attempt in range(3)`` and every row above is still true,
+# while a silent stream now holds the lock 45 s instead of 15. An await inside
+# a for / while (or a comprehension) is a wait that can be made more than once
+# per placement, so each of them is on a list of its own, with what bounds the
+# repetition. Unlike the census this list includes awaits of other functions
+# of the census: a loop around a call repeats every wait inside the call.
+
+_REPEATS = (ast.For, ast.AsyncFor, ast.While, ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)
+
+
+def _loops_around_each_await(statement):
+    """{id(await node): the loops of its own function that it sits inside}.
+
+    The iterable of a ``for`` and the ``else`` of a loop are evaluated once:
+    they are not inside it. A nested function is a new beginning - what a loop
+    repeats is the CALL of it, which is an await of its own."""
+    inside = {}
+
+    def walk(node, loops):
+        if isinstance(node, ast.Await):
+            inside[id(node)] = loops
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            loops = ()
+        for field, value in ast.iter_fields(node):
+            for child in (value if isinstance(value, list) else [value]):
+                if not isinstance(child, ast.AST):
+                    continue
+                once = field == 'orelse' or (field == 'iter' and isinstance(node, (ast.For, ast.AsyncFor)))
+                walk(child, loops + (node,) if isinstance(node, _REPEATS) and not once else loops)
+
+    walk(statement, ())
+    return inside
+
+
+def _awaits_that_can_repeat():
+    """Counter of (function, what it waits for) for every await under the lock inside a loop."""
+    found = Counter()
+    for (cls, name), statements in _lock_scope().items():
+        for statement in statements:
+            loops = _loops_around_each_await(statement)
+            for node in ast.walk(statement):
+                if isinstance(node, ast.Await) and loops[id(node)]:
+                    found[(f'{cls}.{name}', _what_it_waits_for(node.value))] += 1
+    return found
+
+
+#: (function, what it waits for, how many, what bounds the repetition). This list only shrinks.
+REPEATED = [
+    # the poll for a cancel's confirmation: 8 s for EACH working exit of the same owner on the instrument
+    ('TradeExecutioner._coordinate_reduction', 'asyncio.sleep(0.05)', 1,
+     'CANCEL_WAIT_TIMEOUT_S per working order of the exit\'s own owner class'),
+    # putting back the exits a failed placement had cancelled: one order, one receipt, one verdict for each
+    ('Trader._restore_displaced', 'self.executioner.subscribe_place_order_direct()', 1, 'once per displaced exit'),
+    ('Trader._restore_displaced', 'asyncio.wait_for(obs.pipe, timeout=8.0)', 1, 'once per displaced exit'),
+    ('Trader._restore_displaced', "await_acceptance(timeout=getattr(self, 'ACCEPTANCE_TIMEOUT_S', 4.0))", 1,
+     'once per displaced exit'),
+    # the record of a reservation IB never acknowledged: one sidecar write for each that is settled
+    ('Trader.unobserved_reduction_quantity', 'asyncio.to_thread(journal.record_settlement)', 1,
+     'once per phantom reservation'),
+]
+
+
+def _pinned_repeats():
+    return Counter({(function, wait): count for function, wait, count, _bound in REPEATED})
+
+
+def test_no_wait_under_the_order_lock_sits_inside_a_loop_that_is_not_on_the_list():
+    new = _awaits_that_can_repeat() - _pinned_repeats()
+    assert not new, (
+        'a wait under the account order lock now sits inside a loop: it can be made more than once per '
+        'placement, and the bound the census states for it is the bound of ONE of them. State what bounds '
+        f'the repetition before adding it to REPEATED: {sorted(new.items())}')
+
+
+def test_the_list_of_waits_that_can_repeat_lists_nothing_that_is_no_longer_in_a_loop():
+    stale = _pinned_repeats() - _awaits_that_can_repeat()
+    assert not stale, f'no longer awaited inside a loop under the order lock - remove from REPEATED: {sorted(stale)}'
+
+
+def test_every_wait_that_can_repeat_says_what_bounds_the_repetition():
+    """... and none of them is a request for market data: a quote is asked for
+    once per row of the census (2b drives each row and counts the requests)."""
+    assert all(bound.strip() for _function, _wait, _count, bound in REPEATED)
+    assert len(_pinned_repeats()) == len(REPEATED), 'a wait is listed twice'
+    assert not [row for row in REPEATED if 'get_snapshot' in row[1]]
+
+
+_SHAPES_OF_A_RETRY = '''
+async def place(self, contract, contracts, legs, done):
+    for attempt in range(3):
+        try:
+            tick = await self.client.get_snapshot(contract)
+            break
+        except Exception:
+            continue
+    while not done:
+        await asyncio.sleep(0.05)
+    quotes = [await self.client.get_snapshot(each) for each in contracts]
+    for row in await self.rows():
+        pass
+    else:
+        await self.after_the_loop()
+    async def inner():
+        await self.inside_a_function_of_its_own()
+    for leg in legs:
+        async def place_leg():
+            await self.defined_in_a_loop_and_not_called_by_it()
+        await place_leg()
+    await self.plain()
+'''
+
+
+def test_the_reader_of_loops_sees_the_shapes_a_retry_takes():
+    """Guards the reader, not the code: a reader that marked nothing would make
+    the three tests above pass for ever."""
+    function, = ast.parse(_SHAPES_OF_A_RETRY).body
+    repeated, once = Counter(), Counter()
+    for statement in function.body:
+        loops = _loops_around_each_await(statement)
+        for node in ast.walk(statement):
+            if isinstance(node, ast.Await):
+                (repeated if loops[id(node)] else once)[ast.unparse(node.value.func)] += 1
+    assert repeated == {'self.client.get_snapshot': 2, 'asyncio.sleep': 1, 'place_leg': 1}
+    assert once == {'self.rows': 1, 'self.after_the_loop': 1, 'self.inside_a_function_of_its_own': 1,
+                    'self.defined_in_a_loop_and_not_called_by_it': 1, 'self.plain': 1}
+
+
+def test_no_function_under_the_order_lock_is_wrapped_in_a_decorator_the_census_cannot_read():
+    """The other way a wait is made again with no loop in sight: a retry
+    decorator around the function that makes it (``backoff`` is a dependency
+    of this project). ``log_method`` logs the call and makes it once."""
+    _found, scope = _awaits_under_the_lock()
+    decorators = {ast.unparse(decorator) for cls, name in scope for decorator in _METHODS[cls][name].decorator_list}
+    assert decorators <= {'staticmethod', 'classmethod', 'log_method'}, (
+        f'a function that can run under the account order lock is wrapped in {sorted(decorators)}: say what the '
+        'new decorator does to the waits inside it before allowing it here')
+    assert 'log_method' in decorators, 'the reader of decorators is not seeing the placement path'
 
 
 # =========================================================================== 2. each timer at its maximum
