@@ -241,17 +241,23 @@ def test_a_derivative_at_the_size_cap_is_placed_and_one_contract_more_is_refused
 
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('sec_type', DERIVATIVES)
-def test_adding_to_a_derivative_position_is_judged_on_the_holding_it_makes(path, sec_type):
+@pytest.mark.parametrize('action, side', [('BUY', 1), ('SELL', -1)],
+                         ids=['buying more of a long', 'writing more of a short'])
+def test_adding_to_a_derivative_position_is_judged_on_the_holding_it_makes(path, sec_type, action, side):
     """One contract under the cap is held; one more is at the cap (placed),
-    two more are over it (refused) - although each ORDER alone is far below."""
+    two more are over it (refused) - although each ORDER alone is far below.
+    A written position is added to by SELLING: the holding it makes is judged
+    the same way, not as the order alone beside a short that does not count."""
     contract = INSTRUMENTS[sec_type]()
-    held = AT_THE_CAP[sec_type] - 1
+    held = side * (AT_THE_CAP[sec_type] - 1)
 
     trader = started_trader(contract, held=held, quote=(10.0, 10.0, 10.0))
-    assert run(send(trader, path, contract, 'BUY', 1, 10.0)).is_success()
+    at_cap = run(send(trader, path, contract, action, 1, 10.0))
+    assert at_cap.is_success(), at_cap.error
+    assert placed_orders(trader) == [(action, 1.0, 'LMT')]
 
     trader = started_trader(contract, held=held, quote=(10.0, 10.0, 10.0))
-    over = run(send(trader, path, contract, 'BUY', 2, 10.0))
+    over = run(send(trader, path, contract, action, 2, 10.0))
     assert not over.is_success() and placed_orders(trader) == []
     assert 'position concentration too high' in str(over.error)
 
