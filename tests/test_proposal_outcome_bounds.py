@@ -236,6 +236,33 @@ def test_reconcile_reads_an_order_s_events_from_a_day_before_the_proposal_and_no
     assert (finding['kind'], finding['severity']) == (kind, severity), finding
 
 
+def test_reconcile_does_not_settle_a_proposal_whose_order_the_journal_only_knows_as_sent(book, monkeypatch):
+    """IB no longer reports order 1946, and the journal holds its submission
+    and nothing after it. 'working' is not an outcome: an order that left the
+    broker's books with no fill, cancel or rejection on record is what the
+    warning exists for."""
+    proposal = book.executed(NOW)
+    book.record(EventType.ORDER_SUBMITTED, NOW + dt.timedelta(seconds=1), 5.0)
+
+    finding = book.reconcile(monkeypatch)[proposal]
+    assert (finding['kind'], finding['severity']) == ('executed_no_broker_record', 'warning'), finding
+
+
+def test_reconcile_judges_filled_against_the_shares_the_proposal_asked_for(book, monkeypatch):
+    """A proposal for 7 shares whose order filled 5 with nothing left working
+    is partially filled. Judged without the proposal's share count - by "its
+    order finished" alone - the finding would say filled."""
+    short = book.executed(NOW, quantity=7.0)
+    book.filled(NOW + dt.timedelta(seconds=1), 5.0, 9.5)
+    exact = book.executed(NOW, (3001,), symbol='BHP', quantity=5.0)
+    book.filled(NOW + dt.timedelta(seconds=1), 5.0, 41.0, order_id=3001, symbol='BHP')
+
+    findings = book.reconcile(monkeypatch)
+    assert findings[short]['kind'] == findings[exact]['kind'] == 'executed_outcome_known'
+    assert findings[short]['detail'].endswith('the outcome: partially_filled')
+    assert findings[exact]['detail'].endswith('the outcome: filled')
+
+
 # ---------------------------------------------------------------------------
 # BUG-45: the bounds that are missing
 # ---------------------------------------------------------------------------

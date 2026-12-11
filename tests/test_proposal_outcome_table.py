@@ -462,6 +462,36 @@ def test_the_largest_cumulative_figure_is_the_one_that_stands():
     assert fill_outcome(events, [1], 5.0)['filled_quantity'] == 4.0
 
 
+def test_the_deltas_stand_when_they_add_up_to_more_than_the_last_cumulative_figure():
+    """The other side of "the larger of the two". The first row says 2 filled
+    in all; the row after it carries no cumulative figure (an older writer).
+    Five shares filled: the two figures are the same fills counted two ways,
+    and the one that has seen more of them is right. Taking the cumulative
+    figure whenever there is one reads 2, and the proposal as partly filled."""
+    events = [ev('ORDER_FILLED', 1, 2.0, 10.0, 1, 'BUY', cumulative_filled=2.0, remaining=3.0),
+              ev('ORDER_FILLED', 1, 3.0, 11.0, 2, 'BUY')]
+    result = fill_outcome(events, [1], 5.0, action='BUY')
+    assert (result['outcome'], result['filled_quantity']) == (FILLED, 5.0)
+    assert result['orders'][1]['filled_quantity'] == 5.0
+    assert result['avg_fill_price'] == pytest.approx(10.6)
+
+
+def test_what_a_delta_row_written_twice_reads_today():
+    """Pinned, not endorsed: the same delta twice (5 @ 10.00, "5 filled in
+    all" both times) reads as ten shares filled at 10.00 for a five-share
+    order - the deltas add up to more than the cumulative figure they carry,
+    and the larger stands. The order tracker is tested not to write a fill
+    twice (tests/test_order_lifecycle.py: test_duplicate_filled_records_once);
+    whether this reader should distrust deltas that exceed their own
+    cumulative figure is the owner's decision."""
+    def row(seconds):
+        return ev('ORDER_FILLED', 1, 5.0, 10.0, seconds, 'BUY', cumulative_filled=5.0, remaining=0.0)
+
+    result = fill_outcome([row(1), row(2)], [1], 5.0, action='BUY')
+    assert (result['outcome'], result['filled_quantity'], result['avg_fill_price']) == (FILLED, 10.0, 10.0)
+    assert result['orders'][1] == {'filled_quantity': 10.0, 'state': 'filled', 'role': 'entry'}
+
+
 def test_the_deltas_are_summed_when_the_rows_carry_no_cumulative_figure():
     events = [ev('ORDER_FILLED', 1, 2.0, 10.0, 1, 'BUY'), ev('ORDER_FILLED', 1, 3.0, 11.0, 2, 'BUY')]
     result = fill_outcome(events, [1], 5.0, action='BUY')
