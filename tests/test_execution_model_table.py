@@ -38,7 +38,13 @@ TIER 2 (``MMR_EXEC_MODEL_TIER=2``) runs three things more, on the real DuckDB ev
 the tier-1 product again, whose record must be the pinned tier-1 record to the digit (the
 conformance of the in-memory table); the FULL product (every symbol, every start: 112
 symbols x 8 starts x 18 worlds is 16,128 pairs, 14,904 of them cells and 1,224 idle); and
-the tier-1 symbols in the worlds with two and three things wrong.
+the tier-1 symbols in the worlds with two and three things wrong. And a fourth, which holds
+the product to its premise, EACH FROM THE START AGAIN: every one of the 2,062 tier-1 cells
+is played once more ALONE, the first and only action of a world of its own, and is the cell
+the product recorded for it after all the others (frames, answer, verdicts and the findings
+that answer for them). The product plays one world per start because a world per cell
+costs several times as much (the boot of a world is three or four cells); this is what says
+that it loses nothing by it.
 
 WHAT IT COSTS, AGAINST WHAT THE DESIGN GAVE IT (measured 2026-12-11 on a shared sixteen-core
 machine that is never idle; the load average is said with each figure).
@@ -58,6 +64,16 @@ machine that is never idle; the load average is said with each figure).
   milliseconds, and a cell is judged twice (the observer's read, and not this file's: a
   cell the chokepoint refuses costs 0.5 ms on the in-memory table and 21 ms on DuckDB,
   with nothing written to either). Where tier 2 runs is the design's open question 6.
+  After the second review, the same day (the table judges 840 more steps and has 18 more
+  tests; the product is what it was, and tier 2 has the cells in worlds of their own).
+  Tier 1, this file and the table's together, measured in turn with the reviewed tree: 146
+  passed and 15 xfailed in 42.6, 48.0 and 60.8 s at loads of 17, 26 and 37 (39 to 46 s
+  of CPU), where the reviewed tree took 47.4, 66.2 and 78.5 s at loads of 19, 40 and 35
+  (38 to 48 s of CPU): what it was, and still most of the 60 s. The product alone: 18.4 s
+  at a load of 23. Tier 2: the table 229 s at a load of 22 and 355 s at loads of 45 to
+  60 (four and a half minutes of CPU); this file in three shards 571, 654 and 672 s at
+  those loads, 22.6 minutes of CPU between them, of which the 2,062 worlds of the cells
+  played alone are about two and a half.
 
 WHAT THE PRODUCT FOUND ON THE UNMODIFIED CODE (2026-12-11). Sixteen of the eighteen worlds
 are clean but for three findings that were pinned before it (FN-D, FN-F, FN-H). Two are not:
@@ -210,6 +226,15 @@ def _said(steps) -> list:
     return found
 
 
+def _cell(start, symbol, step, steps) -> Cell:
+    """A cell as it ended: ``step`` is the caller action, ``steps`` everything that was judged
+    for it (the caller arriving, the action, the broker ending what it left working)."""
+    frames = tuple((wire.conid, wire.side, wire.quantity, wire.order_type, wire.lmt_price,
+                    wire.aux_price, wire.parent_id != 0) for wire in orders_of(step))
+    told = (step.report.ok, step.report.not_submitted, step.report.status)
+    return Cell(start.name, symbol.name, frames, told, tuple(_said(steps)))
+
+
 def play(environment, symbol_tier: int, start_tier: int, events: str, ceilings=None, starts=None) -> Played:
     """The product of one world: every caller action of a tier, from every start of a tier
     (or from ``starts``). ``ceilings``: what each pinned finding may answer for in this
@@ -231,10 +256,7 @@ def play(environment, symbol_tier: int, start_tier: int, events: str, ceilings=N
                     assert len(steps) == first                  # a symbol that does not apply ran nothing
                     continue
                 scene.clear()
-                frames = tuple((wire.conid, wire.side, wire.quantity, wire.order_type, wire.lmt_price,
-                                wire.aux_price, wire.parent_id != 0) for wire in orders_of(step))
-                told = (step.report.ok, step.report.not_submitted, step.report.status)
-                cells.append(Cell(start.name, symbol.name, frames, told, tuple(_said(steps[first:]))))
+                cells.append(_cell(start, symbol, step, steps[first:]))
             for step in steps:
                 for verdict in step.unattributed:
                     stand[f'{verdict.rule}/{verdict.clause}'] += 1
@@ -1349,6 +1371,38 @@ if TIER >= 2:
                 'resize.flat': 6, 'resize.half': 6, 'resize.same': 8, 'resize.half.as-held': 6,
                 'resize.half.home-listing': 6, 'resize.half.blank-exchange': 6, 'resize.half.no-route': 6}
             assert FULL[name].orders == FULL['nominal'].orders - 36         # (a resize to the same sends nothing)
+
+    @pytest.mark.parametrize('name', catalogue.shard(SINGLE))
+    def test_a_cell_played_after_the_others_is_the_cell_a_world_of_its_own_gives(name):
+        """EACH FROM THE START AGAIN, held to. The product plays the cells of a world one after
+        the other, in one process for each start, the broker ending what each left working.
+        That every one of them is a cell of depth ONE, and not the end of a sequence, is the
+        product's premise. So every tier-1 cell of the world is played again ALONE, the first
+        and only action of a world of its own, and is the cell the product recorded: the same
+        frames on the wire, the same answer (in structured fields), the same verdicts, each
+        answered for by the same finding or by none.
+
+        (The worlds of their own are on the in-memory event table, and the product's run of
+        this tier is on DuckDB: what a cell IS does not depend on the table, which the
+        conformance test establishes.)"""
+        environment = ENVIRONMENTS[name]
+        after_the_others = {(cell.start, cell.symbol): cell for cell in tier_1(name).cells}
+        alone = {}
+        for start in catalogue.starts(1):
+            for symbol in catalogue.symbols(1, environment=environment):
+                attribution = findings.Attribution(findings.PINNED, GENEROUS, findings.Tally())
+                with Scene(environment, start, attribution=attribution) as scene:
+                    steps = scene.judge.steps
+                    first = len(steps)
+                    step = scene.run(symbol)
+                    if step is not None:
+                        scene.clear()
+                        alone[(start.name, symbol.name)] = _cell(start, symbol, step, steps[first:])
+        assert list(alone) == list(after_the_others)            # the same cells apply, in the same order
+        differ = [f'{start} / {symbol}:\n   alone            {cell}\n   after the others {after_the_others[key]}'
+                  for key, cell in alone.items() for start, symbol in [key] if cell != after_the_others[key]]
+        assert not differ, f'{len(differ)} of {len(alone)} cells are not the cell of a world of their own:\n' + (
+            '\n'.join(differ[:12]))
 
     @pytest.mark.parametrize('name', catalogue.shard(SEVERAL))
     def test_the_tier_1_symbols_where_two_and_three_things_are_wrong(name):

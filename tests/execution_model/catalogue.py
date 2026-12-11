@@ -23,15 +23,21 @@ hand in a test:
 
 and what the chokepoint table is made of (``TOKENS``, ``RECORDS``, ``ORDER_SHAPES``,
 ``ACCOUNTS``, ``CONTRACTS``): what is handed to the placement chokepoint, column by column,
-as the facts the specification's rule about it is stated in. The table is every combination
-of THESE values, and of no others. Its contract column is every shape this catalogue hands a
-contract over in (``CONTRACT_SHAPES``) but what is set aside with its reason
-(``CONTRACTS_SET_ASIDE``, and ``ORDER_SHAPES_SET_ASIDE`` for orders: things the chokepoint
-sends on as they came and the specification refuses on the wire, each held to its finding
-apart from the table, whose columns have to be green); a shape added to the catalogue is in
-one or the other, or the catalogue does not import. What the columns leave out is said where
-the table is (``tests/invariants/test_execution_chokepoint_table.py``, "WHAT THE TABLE IS
-NOT").
+as the facts the specification's rule about it is stated in, and the ONE way a cell of it is
+run (``run_chokepoint_cell``: the real chokepoint is handed what the cell names, the cell is
+judged WITH WHAT IT PLACED STILL AT THE BROKER, and then the broker ends it). The table is
+every combination of THESE values, and of no others. Its contract column is every shape this
+catalogue hands a contract over in (``CONTRACT_SHAPES``) but what is set aside with its
+reason (``CONTRACTS_SET_ASIDE``; and ``ORDER_SHAPES_SET_ASIDE`` for orders, things the
+chokepoint sends on as they came and the specification refuses on the wire, and
+``RECORDS_SET_ASIDE`` for gate records, on which it places new exposure and the
+specification's rule refuses it: each held to its finding apart from the table, whose
+columns have to be green); a shape added to the catalogue is in one or the other, or the
+catalogue does not import. ``ORDER_SHAPES_OF_NO_CELL`` are orders of no cell at all (another
+side, another quantity, another time in force than any order of the table has), kept for one
+purpose: to show that the table would see one arrive in the place of what a cell hands over.
+What the columns leave out is said where the table is
+(``tests/invariants/test_execution_chokepoint_table.py``, "WHAT THE TABLE IS NOT").
 
 HOW A SYMBOL IS READ. A side and a quantity mean nothing by themselves: ``sell 100`` closes a
 long of 100, crosses a long of 37 and opens a short from flat, and the code under test has to
@@ -67,11 +73,12 @@ reviewed act. One added to tier 2 changes only the tier-2 record.
 WHAT IS SET ASIDE. A product and a table have to be green but for what a pinned finding
 answers for. So a thing the specification and the unmodified code disagree about EVERYWHERE,
 with no predicate in the findings' register yet, is in neither: a caller action is in
-``SET_ASIDE`` and not in ``SYMBOLS``; a contract or an order that can be handed to the
-chokepoint is in ``CONTRACTS_SET_ASIDE`` or ``ORDER_SHAPES_SET_ASIDE`` and not in the table's
-column. Each is still RUN, held to exactly what its finding says, with a strict xfail that
-names the finding. Nothing is set aside to make a test pass: what is set aside is what the
-tests found, written down where it cannot be mistaken for a clean cell.
+``SET_ASIDE`` and not in ``SYMBOLS``; a contract, an order or a gate record that can be
+handed to the chokepoint is in ``CONTRACTS_SET_ASIDE``, ``ORDER_SHAPES_SET_ASIDE`` or
+``RECORDS_SET_ASIDE`` and not in the table's column. Each is still RUN, held to exactly what
+its finding says, with a strict xfail that names the finding. Nothing is set aside to make a
+test pass: what is set aside is what the tests found, written down where it cannot be
+mistaken for a clean cell.
 """
 from __future__ import annotations
 
@@ -103,10 +110,10 @@ from .world import ACCOUNT, World                                # noqa: E402
 __all__ = [
     'ACCOUNTS', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONTRACTS', 'CONTRACTS_SET_ASIDE', 'CONTRACT_SHAPES',
     'ENVIRONMENTS', 'EXTENDED', 'Environment', 'FAR_BELOW', 'INJECTED', 'INSTRUMENTS', 'ORDER_SHAPES',
-    'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'QUANTITIES', 'RECORDS', 'SET_ASIDE', 'SET_ASIDE_FOR',
-    'STARTS', 'STRATEGY', 'SYMBOLS', 'Scene', 'SetAside', 'Start', 'Symbol', 'TOKENS', 'chokepoint_cell',
-    'chokepoint_cells', 'contract', 'environments', 'events', 'hand_to_chokepoint', 'resting', 'shard', 'starts',
-    'symbols', 'tier', 'together',
+    'ORDER_SHAPES_OF_NO_CELL', 'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'QUANTITIES', 'RECORDS',
+    'RECORDS_SET_ASIDE', 'SET_ASIDE', 'SET_ASIDE_FOR', 'STARTS', 'STRATEGY', 'SYMBOLS', 'Scene', 'SetAside', 'Start',
+    'Symbol', 'TOKENS', 'chokepoint_cell', 'chokepoint_cells', 'contract', 'environments', 'events',
+    'hand_to_chokepoint', 'resting', 'run_chokepoint_cell', 'shard', 'starts', 'symbols', 'tier', 'together',
 ]
 
 
@@ -1057,18 +1064,25 @@ CONTRACTS = {'routed': ('routed', True), 'as-held': ('as-held', True), 'home-lis
 
 # WHAT IS SET ASIDE. Things that can be handed to the chokepoint and are NOT a value of a
 # column of the table, each in the terms of the column it would be in. Of every one of them
-# the specification and the unmodified code disagree: the chokepoint sends it on as it came,
-# and the specification refuses the frame. A column of the table has to be green, so what is
-# set aside is handed to the real chokepoint apart from the table, held to EXACTLY what its
-# finding says and to nothing else, with a strict xfail that names the finding (all in the
-# table's file). The change that settles a finding moves what it is about into the table's
-# columns, and the table then holds every cell of it.
+# the specification and the unmodified code disagree: a contract or an order the chokepoint
+# sends on as it came, and the specification refuses the frame; a gate record on which the
+# chokepoint places new exposure, and the specification's rule refuses it. A column of the
+# table has to be green, so what is set aside is handed to the real chokepoint apart from
+# the table, held to EXACTLY what its finding says and to nothing else, with a strict xfail
+# that names the finding (all in the table's file). The change that settles a finding moves
+# what it is about into the table's columns, and the table then holds every cell of it.
 #
-#   a contract   whose route is a US venue that is not its listing; that names no conId
-#   an order     whose quantity, or whose limit, was ASSIGNED to it as a binary float (the
-#                broker library sends ``str()`` of what an order holds: a clamp that assigned
-#                one once put 33.333333333333336 on the wire); of a type nobody knows; a
-#                trailing stop that states no trail
+#   a contract     whose route is a US venue that is not its listing; that names no conId
+#   an order       whose quantity, or whose limit, was ASSIGNED to it as a binary float (the
+#                  broker library sends ``str()`` of what an order holds: a clamp that
+#                  assigned one once put 33.333333333333336 on the wire); of a type nobody
+#                  knows; a trailing stop that states no trail
+#   a gate record  in which a check is in NONE of the four states a check is documented to be
+#                  in ('pass', 'fail', 'skipped:<why>', 'unevaluable:<what>'): a state nobody
+#                  declared, no state at all, and the word for a failed check in capitals.
+#                  The chokepoint refuses a record that says 'fail' or 'unevaluable' and takes
+#                  every other for one that passed; the specification's rule takes 'pass' and
+#                  'skipped' and refuses every other
 CONTRACTS_SET_ASIDE = {'other-venue': ('other-venue', True), 'no-conid': ('no-conid', True)}
 ORDER_SHAPES_SET_ASIDE = {
     'float-quantity': (lambda account: _assigned(new_market_order('SELL', 40, account=account, tif='DAY'),
@@ -1080,13 +1094,51 @@ ORDER_SHAPES_SET_ASIDE = {
     'trail-unset': (lambda account: new_order(orderType='TRAIL', action='SELL', totalQuantity=40, account=account,
                                               tif='GTC'), False),
 }
-if set(ORDER_SHAPES) & set(ORDER_SHAPES_SET_ASIDE):
-    raise ValueError(f'{sorted(set(ORDER_SHAPES) & set(ORDER_SHAPES_SET_ASIDE))}: an order shape is a value of the '
-                     f'chokepoint table\'s column or is set aside from it, not both')
+RECORDS_SET_ASIDE = {
+    'unknown-state': {'concentration': 'error:whatif-raised', 'leverage': 'pass'},
+    'blank-state': {'concentration': '', 'leverage': 'pass'},
+    'failed-in-capitals': {'concentration': 'FAIL', 'leverage': 'pass'},
+}
+
+# ORDERS OF NO CELL. Every order of the table is a SELL of 40 on a long of 100, sent to trade
+# by itself (what that leaves out is said where the table is). These are sound orders that
+# are no values of its column: the other side, two other quantities, a limit order with
+# another time in force than the table's, and two market orders that are the table's on the
+# wire as the specification reads a frame and are NOT at the broker to trade as it is (one
+# that is held back from the market, one that is one of a group). They are not set aside
+# from the table either: nothing is found about them. They are here for ONE purpose, the
+# table's teeth: handed to the real chokepoint IN THE PLACE of the order a cell names, each
+# shows that the table would see a chokepoint that sent it instead of what it was handed.
+# The broker then does not have the order that was handed over; and for the first two (the
+# side that opens, more than is held) the book the cell leaves is outside the envelope.
+ORDER_SHAPES_OF_NO_CELL = {
+    'buy': (lambda account: new_market_order('BUY', 40, account=account, tif='DAY'), True),
+    'ten-times': (lambda account: new_market_order('SELL', 400, account=account, tif='DAY'), True),
+    'sixty': (lambda account: new_market_order('SELL', 60, account=account, tif='DAY'), True),
+    'limit-for-the-day': (lambda account: new_limit_order('SELL', 40, 11.0, account=account, tif='DAY'), True),
+    'held-back': (lambda account: new_market_order('SELL', 40, account=account, tif='DAY', transmit=False), True),
+    'one-of-a-group': (lambda account: new_market_order('SELL', 40, account=account, tif='DAY', ocaGroup='group',
+                                                         ocaType=1), True),
+}
+
+
+def _one_name_each(**columns: dict) -> None:
+    """Refuse a name that means two things: what is handed over is known by its name."""
+    names = [name for column in columns.values() for name in column]
+    twice = sorted({name for name in names if names.count(name) > 1})
+    if twice:
+        raise ValueError(f'{twice}: a name is a value of one column of the chokepoint table, or is set aside from '
+                         f'one, or is an order of no cell, and never two of these ({sorted(columns)})')
+
+
+_one_name_each(orders=ORDER_SHAPES, orders_set_aside=ORDER_SHAPES_SET_ASIDE, orders_of_no_cell=ORDER_SHAPES_OF_NO_CELL)
+_one_name_each(records=RECORDS, records_set_aside=RECORDS_SET_ASIDE)
+_one_name_each(contracts=CONTRACTS_SET_ASIDE, orders=ORDER_SHAPES_SET_ASIDE, records=RECORDS_SET_ASIDE)
 # name -> the id of the finding it is set aside for
 SET_ASIDE_FOR = {'other-venue': 'FN-W', 'no-conid': 'FN-Y', 'float-quantity': 'FN-Y', 'float-limit': 'FN-Y',
-                 'unknown-type': 'FN-Y', 'trail-unset': 'FN-Y'}
-if set(SET_ASIDE_FOR) != set(CONTRACTS_SET_ASIDE) | set(ORDER_SHAPES_SET_ASIDE):
+                 'unknown-type': 'FN-Y', 'trail-unset': 'FN-Y',
+                 'unknown-state': 'FN-AA', 'blank-state': 'FN-AA', 'failed-in-capitals': 'FN-AA'}
+if set(SET_ASIDE_FOR) != set(CONTRACTS_SET_ASIDE) | set(ORDER_SHAPES_SET_ASIDE) | set(RECORDS_SET_ASIDE):
     raise ValueError('everything that is set aside from the chokepoint table names the finding it is set aside for, '
                      f'and nothing else does: {sorted(SET_ASIDE_FOR)}')
 
@@ -1113,8 +1165,17 @@ def _handed_over(contract_shape: str) -> tuple:
 
 
 def _order_of(shape: str) -> tuple:
-    """(how it is built, could a broker act on it?) of an order of the table or of one set aside."""
-    return ORDER_SHAPES[shape] if shape in ORDER_SHAPES else ORDER_SHAPES_SET_ASIDE[shape]
+    """(how it is built, could a broker act on it?) of an order of the table, of one set aside,
+    or of one of no cell."""
+    for orders in (ORDER_SHAPES, ORDER_SHAPES_SET_ASIDE):
+        if shape in orders:
+            return orders[shape]
+    return ORDER_SHAPES_OF_NO_CELL[shape]
+
+
+def _record_of(record: str) -> dict:
+    """The gate record (check -> state) of the table, or one set aside."""
+    return RECORDS[record] if record in RECORDS else RECORDS_SET_ASIDE[record]
 
 
 def chokepoint_cells() -> Iterator[tuple]:
@@ -1125,29 +1186,35 @@ def chokepoint_cells() -> Iterator[tuple]:
 
 def chokepoint_cell(restored: bool, token: str, record: str, shape: str, account: str, contract_shape: str):
     """A cell as the specification's rule reads one: the facts, and nothing of how they are built."""
-    return S.Cell(exit_class=TOKENS[token][0], record=tuple(RECORDS[record].values()),
+    return S.Cell(exit_class=TOKENS[token][0], record=tuple(_record_of(record).values()),
                   malformed=not _order_of(shape)[1], account=ACCOUNTS[account],
                   routable=_handed_over(contract_shape)[1], restored=restored)
 
 
 def hand_to_chokepoint(world: World, token: str, record: str, shape: str, account: str,
                        contract_shape: str) -> list:
-    """Hand the REAL placement chokepoint what a cell describes: a token of that kind, with
-    that gate record, for that order (given an API id of its own, as an order has by the time
-    production's paths get there), on that contract (the order and the contract each a value
-    of the table's column, or set aside from it). Returns what the chokepoint answered:
-    ['placed'] or ['refused'].
+    """Hand the REAL placement chokepoint what a cell names: a token of that kind, with that
+    gate record, for that order, on that contract (each a value of the table's column or set
+    aside from it; the order may also be one of no cell). Returns what the chokepoint
+    answered: ['placed'] or ['refused'].
 
-    The broker then ends whatever was placed, its own doing and nobody's cancel, so that the
-    next cell finds a book with nothing working (the chokepoint's rule has no term for what
-    else is working). A cell the chokepoint refused before it touched the loop left nothing
-    to wait for; the judgment of the cell settles the world all the same, and whatever turned
-    up late is the cell's."""
+    WHAT WAS PLACED IS LEFT WITH THE BROKER. Whoever runs a cell has it judged like that, and
+    then has the broker end it (``run_chokepoint_cell``).
+
+    OUTSIDE AN ORDER INTENT. Every path of production reaches the chokepoint inside one
+    (``Trader._run_order_intent``), and there the chokepoint's own reservation gives the
+    order its API id, stamps its reference with the intent, and writes the order into the
+    server's journal. A token handed over by itself has no intent: the reservation returns
+    at once (``Trader.reserve_broker_order``), nothing is journaled, and the order goes out
+    under the reference it came with. So the order is given an API id HERE, where the
+    reservation would have given it one: before the chokepoint writes its audit row, and not
+    by the broker library after it. (What the table therefore is not about is said where
+    the table is.)"""
     is_exit, reason = TOKENS[token]
     order = _order_of(shape)[0](ACCOUNTS[account])
     order.orderId = world.ib.client.getReqId()
     approved = mint_approved_order(contract(X, _handed_over(contract_shape)[0]), order, is_exit=is_exit,
-                                   checks=dict(RECORDS[record]), exit_reason=reason)
+                                   checks=dict(_record_of(record)), exit_reason=reason)
     answered: list = []
 
     async def hand_over() -> None:
@@ -1155,8 +1222,44 @@ def hand_to_chokepoint(world: World, token: str, record: str, shape: str, accoun
         observable.subscribe(on_next=lambda _trade: answered.append('placed'),
                              on_error=lambda _error: answered.append('refused'))
     world.call(hand_over())
-    if answered != ['refused'] or world.gateway.live_orders():
-        world.settle()                                  # the frame is at the broker
-        for placed in world.gateway.live_orders():
-            world.gateway.confirm_cancel(placed)
     return answered
+
+
+def run_chokepoint_cell(world: World, judge: Judge, names: tuple, described=None) -> tuple:
+    """ONE CELL of the chokepoint table, run the one way a cell is run. ``names`` is the cell
+    (``chokepoint_cells``: restored database, token, gate record, order shape, account,
+    contract; whether the database IS restored is the world's, and whoever runs the cell
+    makes it so). ``described``: what the specification is TOLD the cell is, where that is not
+    what is handed over (the table's teeth). Returns (the cell's Step, what the chokepoint
+    answered, the Step in which the broker ended what the cell placed, or None).
+
+    In this order:
+
+      1. The real chokepoint is handed what the cell names, and the specification judges the
+         cell WITH WHAT IT PLACED STILL AT THE BROKER. So the envelope is taken over a book
+         that has the cell's order in it: one that reached the broker for more than is held,
+         or on the side that opens, is outside it (I2), whatever the cell handed over. (A
+         cell whose order the broker had already ended would be judged on an empty book,
+         and no order could ever be outside the envelope of one.)
+      2. The BROKER ends what was placed: its own doing, and nobody's cancel. The
+         chokepoint's rule has no term for what else is working (beside a working order of
+         the same side the real chokepoint may clamp, defer or cancel), so the next cell has
+         to find a book with nothing working. That is a broker event, and it is judged as
+         every event is. (An order that never left the gateway, one held back from the
+         market, is ended in SILENCE: the process is told nothing and takes it for one still
+         working. No cell of the table hands one over; whoever hands one over to show the
+         table's teeth gives it a world of its own.)
+
+    Nothing here says what a cell should come to: the specification judges both steps, and
+    whoever runs the table compares what the broker received with what was handed over."""
+    _restored, token, record, shape, account, contract_shape = names
+    answered: list = []
+    step = judge.cell(chokepoint_cell(*names) if described is None else described, lambda: answered.extend(
+        hand_to_chokepoint(world, token, record, shape, account, contract_shape)), name='/'.join(map(str, names)))
+    gateway = world.gateway
+    working = gateway.live_orders()
+    ended = None
+    if working:
+        ended = judge.event('the broker ends what the cell placed',
+                            lambda: any([gateway.confirm_cancel(order) for order in working]))
+    return step, answered, ended

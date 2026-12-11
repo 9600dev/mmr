@@ -58,13 +58,15 @@ WHAT IS DONE TO A WORLD, defined once and by name:
                    entry point a real caller uses), the environments (the nominal world and
                    one thing wrong at a time, each realised with real inputs), the starting
                    inventories, and a Scene that runs a symbol in a world and has it judged;
-                   and what the chokepoint table is made of
+                   and what the chokepoint table is made of, with the one way a cell of it
+                   is run
 
 Its tests are ``tests/test_execution_model_table.py`` (the single-step product: every
 caller action in every world from every start) and
 ``tests/invariants/test_execution_chokepoint_table.py`` (the chokepoint decision table:
 every combination of its six columns through the real placement chokepoint, against the
-rule restated in the specification; what the columns leave out is said there).
+rule restated in the specification, and what the broker then received against the order
+that was handed over; what the columns leave out is said there).
 
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
