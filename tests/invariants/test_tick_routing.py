@@ -23,9 +23,10 @@ dispatch -> signal -> hand-off). The trader service is a stand-in that resolves
 conIds, the executor records what it is handed, and in the process-isolated
 variant the child process is a recorder.
 
-Two regressions are pinned as ``xfail(strict)`` and name BUG-22: the definition a
-strategy is subscribed to is never compared with the conId that was asked for,
-and a quoted conId in the configuration is looked up as a TICKER.
+Two regressions were pinned here as ``xfail(strict)`` under BUG-22 and hold since
+its fix: the definition a strategy is subscribed to is the one for the conId
+that was asked for, and a quoted conId in the configuration is refused, never
+looked up as a TICKER.
 """
 import dataclasses
 import os
@@ -296,9 +297,6 @@ class TestWhatAStrategyIsSubscribedTo:
         _configure(runtime, [_entry('a', ['AMD'])])
         assert runtime.get_strategy('a') is None and runtime.strategies == {} and trader.published == []
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-22: the first definition resolve_symbol returns is subscribed without checking that '
-        'its conId is the one that was asked for'))
     def test_a_definition_for_another_conid_is_never_subscribed_in_its_place(self, tmp_path):
         trader = TraderService({22: [_listing(999, 'OTHER')]})
         runtime = _service(tmp_path, trader)
@@ -357,9 +355,6 @@ class TestAConIdIsNeverLookedUpAsATicker:
         runtime, trader = _configured_with(tmp_path, '[4391]')
         assert _routed(runtime, 'a') == [4391] and trader.published == [4391]
 
-    @pytest.mark.xfail(strict=True, reason=(
-        'BUG-22: a quoted conId in strategy_runtime.yaml reaches resolve_symbol as a string, is matched '
-        'against the TICKER, and the strategy is subscribed to the Tokyo listing whose ticker is 4391'))
     def test_a_quoted_4391_is_refused_or_is_amd_and_never_the_tokyo_ticker(self, tmp_path):
         runtime, trader = _configured_with(tmp_path, '["4391"]')
         assert 999001 not in runtime.strategies and 999001 not in trader.published
