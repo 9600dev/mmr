@@ -206,6 +206,27 @@ def test_nothing_tracked_asks_for_nothing():
     assert alerts == [] and quotes.asked == []
 
 
+def test_a_position_that_is_untracked_is_no_longer_watched_and_the_others_still_are():
+    """A position the model closed is taken off the watchlist: no quote is asked for
+    it and no alert names it again (an alert for a position that is gone invites a
+    proposal to close what is not held) - while the others are watched as before.
+    Untracking what was never tracked changes nothing; untrack_all empties the list."""
+    batch = {'data': [{'symbol': 'BHP', 'last': 48.00}, {'symbol': 'PLS', 'last': 4.40}]}
+    alerts, engine, quotes = _monitor(batch, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0),
+                                              ('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5)])
+    assert [alert.split(':')[0] for alert in alerts] == ['STOP-LOSS BHP', 'TARGET-HIT PLS']
+    asyncio.run(engine.untrack_position('BHP'))
+    asyncio.run(engine.untrack_position('RIO'))                       # never tracked
+    alerts = asyncio.run(engine.TradingLoop._check_tracked_positions())
+    assert [alert.split(':')[0] for alert in alerts] == ['TARGET-HIT PLS']
+    assert quotes.asked[-1] == ('batch', ['PLS'], '', '')
+    assert list(engine.TradingLoop._state['tracked_positions']) == ['PLS']
+    asyncio.run(engine.untrack_all())
+    asked = len(quotes.asked)
+    assert asyncio.run(engine.TradingLoop._check_tracked_positions()) == []
+    assert engine.TradingLoop._state['tracked_positions'] == {} and len(quotes.asked) == asked
+
+
 # --------------------------------------------------------------------------- never silently blind
 
 @pytest.mark.parametrize('batch', [
