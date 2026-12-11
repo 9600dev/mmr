@@ -1,67 +1,83 @@
-"""What exits a holding while its strategy's entry holds a conId that is not an integer (BUG-22).
+"""What exits a holding while an entry of strategy_runtime.yaml holds a conId that is not an integer.
 
-``conids`` reaches the loader untyped. Three things are true of this unit's
-fix, and each is a part of this file:
+BUG-22 is NOT fixed. A quoted conId (``'4391'``) is asked of the resolver as a
+TICKER and the strategy is subscribed to the listing that answers. That is
+pinned as ``xfail(strict)`` - tests/invariants/test_tick_routing.py,
+tests/test_runtime_executor_composition.py, tests/test_runtime_conid_identity.py
+- and it is the owner's decision, because of what THIS file states.
 
-1. THE LOADER STILL LOADS SUCH AN ENTRY (``TestTheTimeExitOfAnAdoptedHolding``).
-   Refusing it - nothing loaded under the strategy's name - was the first shape
-   of the fix and was taken out again, because of a holding whose exit policy
-   was not recorded with it (adopted with ``mmr strategies adopt``, or
-   attributed before 2026-09-13). Such a holding takes its bar interval and its
-   session from the strategy LOADED under its name; with none loaded it gets no
-   managed context, no exit feed and no time exit ('time exits are deferred'),
-   and that is what a restart of the strategy service, or of the trader
-   service, then left it with. Measured on the tree before this unit against
-   the tree with the refusal, a real runtime and a real executor: before, SELL
-   BHP 7 and flat; with the refusal, no order and 7 still held, in every case
-   of part 1 that is not the control. Whether an entry that is not all
-   integers may be refused is therefore the owner's question and not a repair;
-   it is pinned as a strict xfail in tests/test_runtime_conid_identity.py.
-   Pinned here the same way is what the refusal had closed in the other
-   direction, and what is open again as it was before this unit: an entry
-   written as a bare string and then repaired stops every tick of the process.
+The wrong subscription is not only how a strategy comes to watch an instrument
+it never declared. Today it is also what ASKS THE TRADER FOR THAT LISTING'S
+FEED - in the service's startup, and again in every reconcile pass after the
+trader restarted - and what BACKFILLS ITS HISTORY. A holding's time exit is
+evaluated on the bars of its instrument: it goes out only while that feed
+ticks, and ``max_hold_bars`` counts only the bars that are in its frame.
 
-2. WHAT IS FIXED is what the strategy is subscribed to: at the three places
-   that resolve a configured conId a row is used only when its conId is the one
-   asked. A quoted number is asked of the resolver as a TICKER; when a listing
-   with that ticker exists the strategy used to be subscribed to it - and
-   could open a position on it. It no longer is.
-   ``TestAQuotedConIdThatIsAnotherListingsTicker`` is every exit of a holding
-   in that state: the time exit, an operator's close and the broker stop are
-   what they were, and so is a SELL the strategy's own code computes for an
-   instrument it declared after an edit in the running service.
+Three shapes of a repair were tried in the 2026-12 remediation (unit U11): the
+first two were committed and reverted, the third was measured and never
+committed. Each was run against the tree without it - the same probe file
+inside each tree, a real ``StrategyRuntime`` and a real ``AutoExecutor`` - and
+in each an exit went out later, or not at all, in a state the repair's brief
+did not name:
 
-3. THE LIMIT of 2 (``TestTheLimit``), stated so that it is a known fact and
-   not a discovery. A strategy computes signals only for instruments it is
-   subscribed to, and only while it is not in ERROR.
-   * It is not handed the bars of the listing it is no longer subscribed to,
-     so a SELL of its own for a holding ON THAT LISTING is never computed.
-     Such a holding exists only if the defect opened it before this fix ran.
-   * At the START of the service an instrument with no definition is the
-     strategy's failure (its ERROR state). That was so for a quoted conId that
-     NOTHING answers and is now so for one that another listing answers. In
-     ERROR it computes nothing, a SELL of its own for a declared instrument
-     included - the documented outcome for a conId that does not resolve ('the
-     strategy will log an error and be disabled').
-   In both cases the holding is exited by its time exit, by an operator's close
-   and by its broker stop, as before: parts 2 and 3 say so test by test.
+1. REFUSING THE ENTRY in the loader, so that nothing is loaded under the
+   strategy's name. A holding whose exit policy was not recorded with it -
+   adopted with ``mmr strategies adopt``, or attributed before 2026-09-13 -
+   takes its bar interval and its session from the strategy LOADED under its
+   name. After a restart of either service it had no managed context, no exit
+   feed and no time exit: SELL BHP 7 without the refusal, no order and 7 still
+   held with it. ``TestTheLoaderLoadsSuchAnEntry``.
 
-Every test of parts 1 and 2 has the same outcome on the tree before this unit:
-they state exits, not the fix. The tests of part 3 that state the fix or its
-limit do not, and say so.
+2. USING A RESOLVER'S ROW ONLY WHEN ITS conId IS THE ONE ASKED, at the three
+   places that resolve a configured conId. What changed an exit were two of
+   them, the service's startup and the history backfill. A holding ON the
+   listing that answers the quoted number (opened by the defect) then got its
+   feed from the first reconcile pass - 30 s after the startup backfill
+   returns - instead of from the startup, and the bars that formed while the
+   service was down were not backfilled for it. Its SELL went out later by
+   120 s / 300 s (max_hold_bars, a backfill of 90 s / 300 s), by 60 s / 240 s
+   (close_by_time), by 590 s and 900 s when fifteen bars had formed while the
+   service was down, and not at all when an entry the loader refuses was added
+   to the file ten seconds after the start (every reload then returns before
+   the feed of a managed holding is asked for). ``TestAfterAStartOfTheService``.
+
+3. THE SAME COMPARISON IN THE RECONCILE PASS ONLY. After a restart of the
+   TRADER the strategy's wrong subscription is what asks for the listing's
+   feed again. A holding of ANOTHER strategy on that listing which has no
+   managed context of its own - adopted, and its strategy retired in this
+   process - is time-exited through the retired deployment only while the
+   listing ticks: SELL RIO 5 without the comparison, no order and 5 still held
+   with it. ``TestAfterARestartOfTheTrader``.
+
+Every test below PASSES on the code as it is: each states an exit that goes
+out today, and when. None of them endorses the subscription that serves it.
+They are what a repair of BUG-22 has to leave alone, or what the owner has to
+be asked about before it lands. Each test that is not a control fails on the
+shape of the repair its part is named for.
 
 Real ``StrategyRuntime`` and real ``AutoExecutor`` throughout; the trader
 service is a stand-in that answers ``resolve_symbol`` through the real
-``UniverseAccessor``. Two harnesses: the stack of
-tests/test_runtime_authority_machine.py (a service process is a new runtime and
-one reconcile pass; the strategy's code is a stand-in the test answers for),
-and the real service start of tests/test_runtime_executor_composition.py (the
-real constructor, ``connect()`` and ``run()``; the strategy's code runs).
+``UniverseAccessor`` and under which AN INSTRUMENT TICKS ONLY ONCE IT WAS ASKED
+TO PUBLISH IT. Two harnesses:
+
+* the stack of tests/test_runtime_authority_machine.py (parts 1 and 3): a
+  service process is a new runtime and one reconcile pass, the strategy's code
+  is a stand-in;
+* a real start (parts 1 and 2): the real constructor, ``connect()`` and
+  ``run()``, and then what the running service does ON ITS OWN SCHEDULE - a
+  management pass every step, the first reconcile pass thirty seconds after
+  the startup backfill returns and one every thirty seconds after that. The
+  startup backfill either takes a stated number of seconds, or is the real
+  ``get_historical_data`` over the real history store with an IB link that
+  answers the bars that formed while the service was down. A harness that
+  runs a reconcile pass before the first tick cannot see shape 2 at all.
 """
 import asyncio
 import dataclasses
 import datetime as dt
+import os
 import queue
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -83,19 +99,18 @@ from test_runtime_executor_composition import (  # noqa: F401  (service: a fixtu
 from trader.data.data_access import SecurityDefinition
 from trader.data.universe import Universe, UniverseAccessor
 from trader.objects import Action
-from trader.strategy.auto_executor import BarWork, SignalWork
-from trader.strategy.callback_worker import CallbackResult
+from trader.strategy.auto_executor import AutoExecutor, BarWork, SignalWork
 from trader.strategy.execution_queue import ManagementWork
 from trader.trading.strategy import Signal, StrategyState
 
 LISTED = dict(machine.LISTINGS)                          # 1111 WDS, 2222 BHP, 3333 CSL: what the strategy declares
 HELD = 2222                                              # BHP
 QUOTED = '4391'                                          # a conId as an operator's hand wrote it: in quotes
-NUMERIC = ELSEWHERE                                      # conId 4444: the listing whose TICKER is 4391
+NUMERIC = ELSEWHERE                                      # conId 4444, whose TICKER is 4391 (RIO at the broker)
 
-# An entry's conids that are not all integers. Each LOADS, as it did before
-# this unit, and what it is subscribed to differs from shape to shape; what
-# must not differ is that a holding of the strategy is exited.
+# An entry's conids that are not all integers. Each LOADS, and what it is
+# subscribed to differs from shape to shape; what must not differ is that a
+# holding of the strategy is exited.
 NOT_ALL_INTEGERS = {
     'a quoted conId beside the integers': [1111, 2222, 3333, QUOTED],
     'every conId quoted': ['1111', '2222', '3333'],
@@ -120,7 +135,7 @@ def _definition(**values):
 class Catalogue:
     """trader_service reduced to what the runtime asks of it: ``Trader.resolve_symbol``
     over the real universe store (first match only for an integer), a boot id,
-    and what it is publishing ticks for.
+    and what it was asked to publish ticks for.
 
     ``numeric_ticker``: whether the catalogue also holds the listing whose
     TICKER is the quoted number. Without it a quoted conId is answered with
@@ -129,15 +144,16 @@ class Catalogue:
     def __init__(self, directory, numeric_ticker):
         Path(directory).mkdir(parents=True, exist_ok=True)
         self.accessor = UniverseAccessor(str(Path(directory) / 'catalogue.duckdb'), 'Universes')
-        self.accessor.update(Universe('asx', [_definition(
-            symbol=ticker, conId=conid, secType='STK', exchange='SMART', primaryExchange='ASX', currency='AUD')
-            for conid, ticker in sorted(LISTED.items())]))
+        listing = dict(secType='STK', exchange='SMART', primaryExchange='ASX', currency='AUD',
+                       timeZoneId='Australia/Sydney')
+        self.accessor.update(Universe('asx', [_definition(symbol=ticker, conId=conid, **listing)
+                                              for conid, ticker in sorted(LISTED.items())]))
         if numeric_ticker:
-            self.accessor.update(Universe('numeric', [_definition(
-                symbol=QUOTED, conId=NUMERIC, secType='STK', exchange='SMART', primaryExchange='ASX',
-                currency='AUD')]))
+            self.accessor.update(Universe('numeric', [_definition(symbol=QUOTED, conId=NUMERIC, **listing)]))
         self.boot = 'boot-1'
-        self.publishing = set()
+        self.second = None                               # where a start's own timeline stands, when a test keeps one
+        self.asked = []                                  # (second, conId) of every publish request, in order
+        self.publishing = set()                          # what THIS trader process publishes ticks for
 
     def get_status(self):
         return {'boot_id': self.boot}
@@ -146,12 +162,16 @@ class Catalogue:
         return self.accessor.resolve_symbol(symbol, first_only=type(symbol) is int)
 
     def publish_contract(self, contract, delayed=False):
+        self.asked.append((self.second, contract.conId))
         self.publishing.add(contract.conId)
 
     def restart(self):
         """A new trader process: nothing the previous one published is published any more."""
         self.boot = 'boot-2'
         self.publishing.clear()
+
+    def first_asked(self, conid):
+        return next((second for second, asked in self.asked if asked == conid), None)
 
 
 def _tick_contract(conid):
@@ -213,48 +233,44 @@ def _bars(stack, trader, count, conid=HELD):
 
 
 def _orders(stack):
-    """What was sent to the broker since the holding existed."""
-    return [(call['action'], call['symbol'], call['quantity'])
+    """What was sent to the broker since the holding existed: (action, symbol, quantity, for which strategy)."""
+    return [(call['action'], call['symbol'], call['quantity'], call['metadata'].get('strategy'))
             for call in stack.sdk.propose_calls[getattr(stack, 'orders_counted_from', 0):]]
 
 
-def _adopted(stack, conid=HELD, quantity=7, max_hold_bars=None, close_by_time=None):
-    """A holding attributed to 'alpha' by a build that recorded no opening
+def _adopted(stack, name='alpha', conid=HELD, quantity=7, max_hold_bars=None, close_by_time=None):
+    """A holding attributed to ``name`` by a build that recorded no opening
     intent, adopted by the operator. Its bar interval and its session are
     recorded nowhere: only the strategy loaded under its name knows them."""
     executor = stack.executor
     entry = (BASE + pd.Timedelta(minutes=stack.minute)).to_pydatetime()
-    executor.state.record_open('alpha', conid, float(quantity), entry, 51, close_by_time, max_hold_bars)
+    executor.state.record_open(name, conid, float(quantity), entry, 51, close_by_time, max_hold_bars)
     executor.state.db.execute(
         "UPDATE auto_exec_positions SET ownership_epoch=NULL, ownership_started_at=NULL "
-        "WHERE strategy=? AND conid=?", ['alpha', conid])
+        "WHERE strategy=? AND conid=?", [name, conid])
     stack.sdk.broker[conid] = float(quantity)
-    inline_worker(executor).adopt_legacy_holding('alpha', conid, avg_cost=100.0)
+    inline_worker(executor).adopt_legacy_holding(name, conid, avg_cost=100.0)
     stack.run_executor()
-    assert stack.executor.state.open_position('alpha', conid)['quantity'] == float(quantity)
+    assert stack.executor.state.open_position(name, conid)['quantity'] == float(quantity)
     assert _orders(stack) == [], 'the holding was adopted, not bought'
 
 
-def _opened_by_the_executor(stack, conid=HELD, quantity=7, **exit_rule):
+def _opened_by_the_executor(stack, name='alpha', conid=HELD, quantity=7, **exit_rule):
     """The strategy's BUY, handed to the executor the way the runtime hands every
     signal over. The bar interval and the session are recorded with the holding."""
-    strategy = stack.runtime.get_strategy('alpha')
+    strategy = stack.runtime.get_strategy(name)
     bar_ts = BASE + pd.Timedelta(minutes=stack.minute)
     _EXECUTOR_NOW[0] = bar_ts + pd.Timedelta(seconds=70)
     stack.runtime._submit_auto_execution(
         strategy, conid, Signal('x', Action.BUY, 0.6, 0.4, quantity=quantity, **exit_rule), bar_ts)
     stack.run_executor()
-    assert stack.executor.state.open_position('alpha', conid)['quantity'] == float(quantity)
+    assert stack.executor.state.open_position(name, conid)['quantity'] == float(quantity)
     stack.orders_counted_from = len(stack.sdk.propose_calls)     # the orders that count start after the entry
 
 
-HOLDINGS = {'policy recorded with it': _opened_by_the_executor, 'adopted, no recorded policy': _adopted}
-
-
-def _the_entry_is_written(stack, conids):
-    """The operator edits the entry of the strategy that holds the position; the
-    running service picks the edit up on its next pass."""
-    stack.entries['alpha'] = stack.entry('alpha', conids=conids)
+def _the_entry_is_written(stack, conids, name='alpha'):
+    """The operator edits an entry; the running service picks the edit up on its next pass."""
+    stack.entries[name] = stack.entry(name, conids=conids)
     stack.apply()
     _tick_of_the_service(stack)
 
@@ -269,47 +285,18 @@ def _the_trader_restarts(stack, trader):
     _tick_of_the_service(stack)
 
 
-SEQUENCES = {
-    'in the same process': lambda stack, trader: None,
-    'after a service restart': lambda stack, trader: _the_service_restarts(stack),
-    'after a trader restart': _the_trader_restarts,
-}
-
-
-def _sold(stack, symbol='BHP', quantity=7.0, conid=HELD):
-    return (_orders(stack) == [('SELL', symbol, quantity)] and stack.sdk.broker.get(conid) == 0.0
-            and stack.flat('alpha', conid))
+def _sold(stack, symbol='BHP', quantity=7.0, conid=HELD, name='alpha'):
+    return (_orders(stack) == [('SELL', symbol, quantity, name)] and stack.sdk.broker.get(conid) == 0.0
+            and stack.flat(name, conid))
 
 
 def _seen(stack):
     return f'orders {_orders(stack)}, the broker holds {stack.sdk.broker}'
 
 
-def _its_code_answers(stack, trader, conid, action, bars=2):
-    """Bars of ``conid`` trade; if the strategy's code was handed one, it answers
-    ``action``. Returns how many bars it was handed."""
-    for worker in machine.ChildProcess.started:
-        worker.inbox.clear()                             # only what is computed from here on
-    for _ in range(bars):
-        _bar(stack, trader, conid)
-    handed = [item for item in stack.in_flight() if item.conid == conid]
-    if handed:
-        item = handed[0]
-        _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
-        item.worker.inbox.remove(item)
-        item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
-                                      Signal('x', action, 0.6, 0.4, quantity=5)))
-        stack.run_executor()
-    return len(handed)
-
-
-def _operator_closes(stack, conid=HELD):
-    _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
-    return inline_worker(stack.executor).operator_close('alpha', conid, 'the operator closes it')
-
-
 # ---------------------------------------------------------------------------
-# The real service start: real constructor, real connect(), real run().
+# A real start: the real constructor, connect() and run(); then the running
+# service on its own schedule.
 # ---------------------------------------------------------------------------
 
 _WATCHES = '''
@@ -319,17 +306,6 @@ class Watcher(Strategy):
     THRESHOLD = 20
     def on_prices(self, prices):
         return None
-'''
-
-_SELLS = '''
-from trader.objects import Action
-from trader.trading.strategy import Signal, Strategy
-
-class Watcher(Strategy):
-    """Answers SELL on every bar it is handed."""
-    THRESHOLD = 20
-    def on_prices(self, prices):
-        return Signal(self.name, Action.SELL, 0.6, 0.4)
 '''
 
 
@@ -350,20 +326,53 @@ def _drain(executor):
             executor.manage_positions()
 
 
-def _a_real_start(service, tmp_path, monkeypatch, *, conids, numeric_ticker, held=HELD, adopted=True,
-                  max_hold_bars=2, code=_WATCHES, operator_closes=False, bars=7):
-    """A previous process leaves a holding of 'watcher' behind, the operator
-    having enabled the strategy there; then the service is started on an entry
-    whose conids are ``conids``: the configuration is loaded and the
-    instruments subscribed by the startup's own loop, the management loop is
-    the service's own task. Then what the running service does - a management
-    pass each second, a reconcile pass every thirty - is made to happen
-    ``bars`` times, and the held instrument ticks if anything asked the trader
-    to publish it.
+class HistoryLink:
+    """The IB history link: connected. A request for a contract is recorded and
+    answered with ``bars`` - the 1-minute bars that formed for it while the
+    service was down, in the frame ``IBHistoryWorker.get_contract_history``
+    returns - or, for a contract it has none for, with nothing."""
+    connected = True
+    bars = {}                                            # conId -> bar-start instants (UTC)
+    requested = []                                       # the conId of every request, in order
 
-    Returns what reached the broker after the start, and the strategy's state."""
+    def __init__(self, *args, **kwargs):
+        pass
+
+    async def connect_async(self):
+        pass
+
+    def shutdown(self):
+        pass
+
+    async def get_contract_history(self, security, what_to_show, bar_size, start_date, end_date, tz_info='US/Eastern'):
+        type(self).requested.append(security.conId)
+        stamps = type(self).bars.get(security.conId, [])
+        if not stamps:
+            return pd.DataFrame()
+        index = pd.DatetimeIndex(stamps, name='date').tz_convert(tz_info)
+        return pd.DataFrame(dict(
+            open=100.0, high=100.5, low=99.5, close=100.0, volume=1000.0, average=100.0, bar_count=10,
+            bar_size=str(bar_size), what_to_show=int(what_to_show)), index=index)
+
+
+@pytest.fixture(autouse=True)
+def _no_history_left_over():
+    HistoryLink.bars, HistoryLink.requested = {}, []
+    yield
+    HistoryLink.bars, HistoryLink.requested = {}, []
+
+
+def _the_previous_process(service, tmp_path, monkeypatch, clock, *, held, adopted, max_hold_bars, close_by_time,
+                          stop_pct):
+    """A strategy service that ran before: 'watcher' declared the three
+    integers there, the operator enabled it, and it leaves a holding behind -
+    7 BHP, or 5 of the listing whose ticker is the quoted number (opened by
+    the defect) - with the holding's broker stop when stops are switched on.
+    Returns the broker and what it had been sent."""
+    monkeypatch.setattr(AutoExecutor, '_now_utc', lambda self: clock[0].to_pydatetime())
+    if stop_pct is not None:
+        monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', str(stop_pct))
     quantity = 7.0 if held == HELD else 5.0
-    # ---- the previous process ----------------------------------------------------------------
     first = service(trading_mode='paper')
     executor, sdk = _wire_broker(first, monkeypatch)
     sdk.LISTINGS = {**sdk.LISTINGS, NUMERIC: ('RIO', 'ASX', 'AUD')}      # the broker trades it as readily
@@ -373,7 +382,7 @@ def _a_real_start(service, tmp_path, monkeypatch, *, conids, numeric_ticker, hel
                         auto_execute=True, params={'THRESHOLD': 5})
     assert first.enable_strategy('watcher') == StrategyState.RUNNING     # and that is saved
     if adopted:
-        executor.state.record_open('watcher', held, quantity, BAR.to_pydatetime(), 51, None, max_hold_bars)
+        executor.state.record_open('watcher', held, quantity, BAR.to_pydatetime(), 51, close_by_time, max_hold_bars)
         executor.state.db.execute(
             "UPDATE auto_exec_positions SET ownership_epoch=NULL, ownership_started_at=NULL "
             "WHERE strategy=? AND conid=?", ['watcher', held])
@@ -381,17 +390,58 @@ def _a_real_start(service, tmp_path, monkeypatch, *, conids, numeric_ticker, hel
         inline_worker(executor).adopt_legacy_holding('watcher', held, avg_cost=100.0)
     else:
         first._submit_auto_execution(first.get_strategy('watcher'), held,
-                                     _buy(quantity=quantity, max_hold_bars=max_hold_bars), BAR)
+                                     _buy(quantity=quantity, max_hold_bars=max_hold_bars,
+                                          close_by_time=close_by_time), BAR)
     _drain(executor)
+    if stop_pct:
+        for _ in range(3):
+            executor.submit_management()
+            _drain(executor)
     assert sdk.broker.get(held) == quantity and executor.state.open_position('watcher', held)['quantity'] == quantity
-    orders_before = len(sdk.propose_calls)
-    stops_before = sorted(sdk.active_stops)               # its broker stop, when stops are switched on
     executor.intents.journal.close()                      # that process is gone
+    return sdk, module
 
-    # ---- the entry and the code the service finds when it starts ------------------------------
-    _write_strategy(tmp_path / 'strategies', 'watcher', code)
+
+def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False, numeric_ticker=True,
+             max_hold_bars=None, close_by_time=None, stop_pct=None, backfill_seconds=0, down_bars=None,
+             seconds=190, step=10, trader_still_publishing=False, refused_entry_at=None):
+    """The strategy service starts on an entry whose conids are ``conids``,
+    over the holding a previous process left behind, and runs for ``seconds``.
+
+    The start is the service's own: the configuration is loaded and the
+    instruments subscribed by its startup, then its startup history backfill
+    runs. After that the test makes happen, in steps of ``step`` seconds, what
+    the running service does on its own schedule:
+
+        every step                  a management pass and the refresh of the managed contexts
+        backfill + 30, + 30, ...    a reconcile pass
+        every step                  one tick of every instrument THE TRADER WAS ASKED TO PUBLISH
+
+    ``backfill_seconds``: how long the startup backfill takes (nothing is
+    fetched). ``down_bars``: instead, the service was down for that many
+    one-minute bars after the entry, and the backfill is the real
+    ``get_historical_data`` over the real history store, the IB link answering
+    a request for a contract with those bars; it takes no time.
+
+    Returns what reached the broker after the start - ``sent``: (second,
+    action, symbol, quantity) - and what the start looked like."""
+    clock = [BAR + pd.Timedelta(seconds=70)]
+    sdk, module = _the_previous_process(service, tmp_path, monkeypatch, clock, held=held, adopted=adopted,
+                                        max_hold_bars=max_hold_bars, close_by_time=close_by_time, stop_pct=stop_pct)
+    orders_before, stops_before = len(sdk.propose_calls), sorted(sdk.active_stops)
+
+    # ---- the venue trades on while the service is down --------------------------------------
+    real_backfill = down_bars is not None
+    down = [BAR + pd.Timedelta(minutes=k) for k in range(1, (down_bars or 0) + 1)]
+    HistoryLink.bars = {conid: list(down) for conid in (*LISTED, NUMERIC)} if down else {}
+    started_at = BAR + pd.Timedelta(minutes=len(down) + 1)               # the market's clock at second 0
+
+    # ---- the entry the service finds when it starts ------------------------------------------
     written = dict(name='watcher', module=str(module), class_name='Watcher', bar_size='1 min',
-                   historical_days_prior=0, auto_execute=True, params={'THRESHOLD': 5}, conids=conids)
+                   # A week of history is declared where the backfill is real: any week holds a
+                   # session of the venue, so the store is always asked for something.
+                   historical_days_prior=7 if real_backfill else 0,
+                   auto_execute=True, params={'THRESHOLD': 5}, conids=conids)
     runtime = service(trading_mode='paper')
     Path(runtime.strategy_config_file).write_text(yaml.safe_dump({'strategies': [written]}))
     started = runtime.auto_executor
@@ -399,76 +449,105 @@ def _a_real_start(service, tmp_path, monkeypatch, *, conids, numeric_ticker, hel
     started.cooldown_seconds = 0
     monkeypatch.setattr(started, 'start', lambda: None)   # this thread is its worker
     trader = Catalogue(tmp_path / 'trader', numeric_ticker)
+    if trader_still_publishing:                           # only the strategy service went away: the trader
+        trader.publishing.add(held)                       # process still publishes what the last one asked for
     runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: trader, connect=AsyncMock(),
                                             close=lambda: None)
     runtime.zmq_messagebus_client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock(), write=MagicMock())
     runtime.zmq_strategy_rpc_server = SimpleNamespace(serve=AsyncMock(), aclose=AsyncMock())
     monkeypatch.setattr(runtime_module, 'TopicPubSub', _NoTicks)
-    monkeypatch.setattr(runtime_module, 'IBHistoryWorker', _NoHistory)
-    said = []
-    original = runtime_module.logging.error
-
-    def spy(message, *args, **kwargs):
-        said.append(str(message) % args if args else str(message))
-        return original(message, *args, **kwargs)
-    monkeypatch.setattr(runtime_module.logging, 'error', spy)
+    monkeypatch.setattr(runtime_module, 'IBHistoryWorker', HistoryLink if real_backfill else _NoHistory)
+    sent, volume = [], {}
+    the_real_backfill = runtime.get_historical_data
 
     async def run_the_service():
-        subscribed = asyncio.Event()
+        backfilling = asyncio.Event()
+        failure = []
 
         async def backfill(retry_failed=False):
-            subscribed.set()                              # every startup subscription is behind us
-            await asyncio.Event().wait()
+            if real_backfill:
+                try:
+                    await the_real_backfill(retry_failed)
+                    runtime._abandon_pending_backfills('')    # what _run_services does when it returns
+                    runtime._backfill_startup_done = True
+                except Exception as ex:                   # pragma: no cover - reported below, not swallowed
+                    failure.append(repr(ex))
+            backfilling.set()                             # every startup subscription is behind us
+            await asyncio.Event().wait()                  # the thirty-second loop is driven below, on schedule
         runtime.get_historical_data = backfill
+        trader.second = 0
         service_task = asyncio.ensure_future(runtime.run())
-        reached = asyncio.ensure_future(subscribed.wait())
+        reached = asyncio.ensure_future(backfilling.wait())
         await asyncio.wait({service_task, reached}, return_when=asyncio.FIRST_COMPLETED)
         assert not service_task.done(), f'the service did not start: {service_task.exception()!r}'
+        assert not failure, failure
         loaded = runtime.get_strategy('watcher')
         at_start = SimpleNamespace(
             state=getattr(loaded, 'state', None),
-            routed=sorted(conid for conid, subscribers in runtime.strategies.items() if loaded in subscribers))
-        close = None
-        for step in range(bars):
+            routed=sorted(repr(conid) for conid, subscribers in runtime.strategies.items() if loaded in subscribers),
+            asked=sorted(conid for _, conid in trader.asked),
+            history_requested=sorted(set(HistoryLink.requested)))
+        seen = orders_before
+        first_reconcile = backfill_seconds + 30
+        for second in range(0, seconds + 1, step):
+            trader.second = second
+            market = started_at + pd.Timedelta(seconds=second)
+            clock[0] = market + pd.Timedelta(seconds=1)
             await asyncio.sleep(0)                        # the service's own tasks get their turn
-            _drain(started)                               # the executor's worker
-            runtime._refresh_management_contexts()        # the management loop, each second
-            runtime._reconcile_sync()                     # the reconcile loop, every thirty
-            if operator_closes and step == 2:
-                close = inline_worker(started).operator_close('watcher', held, 'the operator closes it')
-            if held in trader.publishing:                 # only a published instrument ticks
-                when = BAR + pd.Timedelta(minutes=step + 1, seconds=10)
-                runtime.on_ticker_next(_ticker(_row(held, LISTED.get(held, QUOTED)), when, 100.0, 1000 + 7 * step))
+            started.submit_management()                   # the management loop
             _drain(started)
+            runtime._refresh_management_contexts()
+            if second >= first_reconcile and (second - first_reconcile) % 30 == 0:
+                runtime._reconcile_sync()                 # the reconcile loop
+            if refused_entry_at == second:
+                # The operator adds an entry the loader refuses (no class_name):
+                # from here on every reload of the file fails.
+                refused = dict(name='broken', module=str(module), bar_size='1 min', conids=[1111])
+                Path(runtime.strategy_config_file).write_text(yaml.safe_dump({'strategies': [written, refused]}))
+                stamp = os.path.getmtime(runtime.strategy_config_file) + 100
+                os.utime(runtime.strategy_config_file, (stamp, stamp))
+            for conid in sorted(trader.publishing):       # only a published instrument ticks
+                volume[conid] = volume.get(conid, 1000) + 7
+                runtime.on_ticker_next(_ticker(_row(conid, LISTED.get(conid, QUOTED)), market, 100.0, volume[conid]))
+            for job in list(runtime._history_jobs.values()):      # the history half of a frame is read on a pool
+                await asyncio.to_thread(job.result, 20)
+            _drain(started)
+            sent.extend((second, call['action'], call['symbol'], call['quantity'])
+                        for call in sdk.propose_calls[seen:])
+            seen = len(sdk.propose_calls)
         for task in (service_task, reached):
             task.cancel()
         await asyncio.gather(service_task, reached, return_exceptions=True)
-        return at_start, close
+        return at_start
 
-    at_start, close = asyncio.run(run_the_service())
+    at_start = asyncio.run(run_the_service())
     return SimpleNamespace(
-        orders=[(call['action'], call['symbol'], call['quantity']) for call in sdk.propose_calls[orders_before:]],
+        sent=sent, at_start=at_start, trader=trader,
         held=sdk.broker.get(held), still_attributed=started.state.open_position('watcher', held) is not None,
-        state_at_start=at_start.state, routed_at_start=at_start.routed, publishing=set(trader.publishing),
-        close=close, said=said, stops_before=stops_before, stops=sorted(sdk.active_stops),
-        cancels=list(sdk.cancel_calls), stops_placed=len(sdk.protective_calls))
+        stops_before=stops_before, stops=sorted(sdk.active_stops), cancels=list(sdk.cancel_calls),
+        stops_placed=[(call.get('con_id'), call.get('quantity')) for call in sdk.protective_calls])
 
 
-def _sold_after_the_start(seen, symbol='BHP', quantity=7.0):
-    return seen.orders == [('SELL', symbol, quantity)] and seen.held == 0.0 and not seen.still_attributed
+def _exited(seen, symbol, quantity):
+    """The holding was exited once, in full, and the executor knows it."""
+    return ([order[1:] for order in seen.sent] == [('SELL', symbol, quantity)] and seen.held == 0.0
+            and not seen.still_attributed)
 
 
 # ---------------------------------------------------------------------------
-# 1. The loader still loads an entry whose conids are not all integers, because
-#    of what refusing it did to a holding with no recorded exit policy.
+# 1. The loader loads an entry whose conids are not all integers.
 # ---------------------------------------------------------------------------
 #
 # The catalogue here holds no listing whose ticker is a number: a quoted conId,
 # a float and a boolean are answered with nothing, and the strategy is not
 # subscribed to them. What its adopted holding needs is that it is LOADED.
+# Each test that is not the control fails with the loader's refusal in place
+# (shape 1 of the module docstring): no order, 7 still held.
 
 @pytest.mark.parametrize('shape', sorted(EVERY_SHAPE))
-class TestTheTimeExitOfAnAdoptedHolding:
+class TestTheLoaderLoadsSuchAnEntry:
+    """The time exit of an adopted holding, for every shape and the control."""
+
     def test_after_a_service_restart(self, running, shape):
         stack, trader = running(numeric_ticker=False)
         _armed_and_running(stack)
@@ -505,14 +584,16 @@ class TestTheTimeExitOfAnAdoptedHolding:
 
         assert _sold(stack), _seen(stack)
 
-    def test_after_a_real_start_of_the_service(self, service, tmp_path, monkeypatch, shape):
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=EVERY_SHAPE[shape], numeric_ticker=False)
-        assert _sold_after_the_start(seen), seen
+    def test_after_a_start_of_the_service(self, service, tmp_path, monkeypatch, shape):
+        seen = _a_start(service, tmp_path, monkeypatch, conids=EVERY_SHAPE[shape], numeric_ticker=False,
+                        adopted=True, max_hold_bars=2, seconds=210, step=30)
+        assert _exited(seen, 'BHP', 7.0), seen
 
 
-def test_control_in_the_same_process_the_adopted_holding_was_exited_under_the_refusal_too(running):
+def test_control_in_the_same_process_the_retired_deployment_carries_the_exit_policy(running):
     """Before any restart the retired deployment itself carries the interval and
-    the session; it is the restart that leaves only the entry to go by."""
+    the session; it is the restart that leaves only the entry to go by. (This
+    one passed with the loader's refusal in place too.)"""
     stack, trader = running(numeric_ticker=False)
     _armed_and_running(stack)
     _adopted(stack, max_hold_bars=2)
@@ -522,15 +603,15 @@ def test_control_in_the_same_process_the_adopted_holding_was_exited_under_the_re
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'decision needed: new - a finding that goes with the loader half of BUG-22. A deployment loaded from conids '
-    'written as a BARE STRING and then retired - by the very edit that repairs the entry - makes every later '
-    'tick raise TypeError in on_ticker_next (`conId in (s.conids or [])` is `2222 in "2222"`), so no bar reaches '
-    'any strategy or any time exit in that process. So on 768b2d5, and so again now: refusing the entry had '
-    'closed it, and the refusal was taken out for the time exit it cost an adopted holding'))
+    'decision needed: new (BUG-22, the loader half; no number in the decision list yet). A deployment loaded '
+    'from conids written as a BARE STRING and then retired - by the very edit that repairs the entry - makes '
+    'every later tick raise TypeError in on_ticker_next (`conId in (s.conids or [])` is `2222 in "2222"`), so '
+    'no bar reaches any strategy or any time exit in that process. Refusing such an entry in the loader closed '
+    'it, and the refusal was taken out for the time exit it cost an adopted holding'))
 def test_a_bare_string_entry_that_is_then_repaired_does_not_stop_the_ticks(running):
     """The other direction, written down so that it is not lost: what the
-    refusal protected against. Not this unit's to repair - it is the tick
-    path, which the remediation brief does not name."""
+    loader's refusal protected against. It is the tick path, which the
+    remediation brief of BUG-22 does not name."""
     stack, trader = running(numeric_ticker=False)
     _armed_and_running(stack)
     _opened_by_the_executor(stack, max_hold_bars=3)
@@ -543,227 +624,225 @@ def test_a_bare_string_entry_that_is_then_repaired_does_not_stop_the_ticks(runni
 
 
 # ---------------------------------------------------------------------------
-# 2. A quoted conId that is another listing's ticker: every exit of a holding.
+# 2. After a start of the service: a holding on the listing that answers the
+#    quoted number.
 # ---------------------------------------------------------------------------
 #
 # The catalogue BUG-22 is about. The entry is [1111, 2222, 3333, '4391'] and
-# '4391' is the ticker of the listing with conId 4444. Before this unit the
-# strategy was subscribed to that listing; now the answer is no definition.
+# '4391' is the ticker of the listing with conId 4444 (RIO at the broker). A
+# previous process left 5 of it behind, attributed to the strategy. Today the
+# startup subscribes the strategy to that listing: its feed is asked for at
+# second 0 and its history is backfilled with the strategy's instruments.
+#
+# With a row used only when its conId is the one asked (shape 2), the holding
+# is a managed holding nobody subscribes: its feed is asked for by the first
+# reconcile pass and its history is not backfilled. What each test then
+# measured is in its docstring.
 
-@pytest.mark.parametrize('holding', sorted(HOLDINGS))
-class TestAQuotedConIdThatIsAnotherListingsTicker:
-    @pytest.mark.parametrize('sequence', sorted(SEQUENCES))
-    def test_the_time_exit(self, running, holding, sequence):
-        stack, trader = running(numeric_ticker=True)
-        _armed_and_running(stack)
-        HOLDINGS[holding](stack, max_hold_bars=2)
-        _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
+HELD_ON_THE_LISTING = {'policy recorded with it': False, 'adopted, no recorded policy': True}
+RECORDED = HELD_ON_THE_LISTING['policy recorded with it']
 
-        SEQUENCES[sequence](stack, trader)
-        _bars(stack, trader, 6)
 
-        assert _sold(stack), _seen(stack)
+class TestAfterAStartOfTheService:
+    @pytest.mark.parametrize('holding', sorted(HELD_ON_THE_LISTING))
+    @pytest.mark.parametrize('backfill_seconds', [90, 300])
+    def test_the_max_hold_exit_goes_out_at_second_180_whatever_the_startup_backfill_takes(
+            self, service, tmp_path, monkeypatch, holding, backfill_seconds):
+        """Three bars to hold. Shape 2: second 300 after a backfill of 90 s,
+        second 480 after one of 300 s."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=HELD_ON_THE_LISTING[holding], max_hold_bars=3, backfill_seconds=backfill_seconds)
+        assert seen.sent == [(180, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+        assert seen.trader.first_asked(NUMERIC) == 0, 'its feed is asked for by the startup'
 
-    @pytest.mark.parametrize('sequence', sorted(SEQUENCES))
-    def test_an_operator_close(self, running, holding, sequence):
-        stack, trader = running(numeric_ticker=True)
-        _armed_and_running(stack)
-        HOLDINGS[holding](stack, max_hold_bars=40)
-        _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
+    @pytest.mark.parametrize('backfill_seconds', [
+        pytest.param(0, id='0 (a control: the same under shape 2)'), 90, 300])
+    def test_the_flatten_by_time_goes_out_at_second_120_whatever_the_startup_backfill_takes(
+            self, service, tmp_path, monkeypatch, backfill_seconds):
+        """BAR is 00:39 UTC, 20:39 on the New York clock a holding is given when
+        its strategy declares no session; the service starts a minute later and
+        the holding is to be flat by 20:41. Shape 2: second 120 / 180 / 360 for
+        a backfill of 0 / 90 / 300 s."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, close_by_time=dt.time(20, 41), backfill_seconds=backfill_seconds,
+                        seconds=130)
+        assert seen.sent == [(120, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
 
-        SEQUENCES[sequence](stack, trader)
-        report = _operator_closes(stack)
-
-        assert report['status'] in ('SUBMITTED', 'CLOSED'), report
-        assert _sold(stack), _seen(stack)
-
-    def test_the_broker_stop_is_kept_and_cancelled_only_by_the_exit(self, running, holding, monkeypatch):
-        monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '8')
-        stack, trader = running(numeric_ticker=True)
-        _armed_and_running(stack)
-        HOLDINGS[holding](stack, max_hold_bars=3)
-        for _ in range(3):
-            _manage(stack)
-        stop, = stack.sdk.active_stops
-        assert (stack.sdk.active_stops[stop]['con_id'], stack.sdk.active_stops[stop]['quantity']) == (HELD, 7.0)
-
-        _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
-        _the_service_restarts(stack)
-        for _ in range(3):
-            _manage(stack)
-        assert list(stack.sdk.active_stops) == [stop] and stack.sdk.cancel_calls == [], 'kept, and placed once'
-
-        _bars(stack, trader, 7)
-        assert _sold(stack), _seen(stack)
-        assert stack.sdk.cancel_calls == [stop] and not stack.sdk.active_stops, 'cancelled by the exit, and only then'
-
-    def test_the_time_exit_after_a_real_start_of_the_service(self, service, tmp_path, monkeypatch, holding):
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS,
-                             numeric_ticker=True, adopted=holding.startswith('adopted'))
-        assert _sold_after_the_start(seen), seen
-
-    def test_an_operator_close_after_a_real_start_of_the_service(self, service, tmp_path, monkeypatch, holding):
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS,
-                             numeric_ticker=True, adopted=holding.startswith('adopted'), max_hold_bars=40,
-                             operator_closes=True)
-        assert seen.close['status'] in ('SUBMITTED', 'CLOSED'), seen.close
-        assert _sold_after_the_start(seen), seen
-
-    @pytest.mark.parametrize('exit_falls_due', [False, True], ids=['no exit falls due', 'the time exit falls due'])
-    def test_the_broker_stop_through_a_real_start_of_the_service(self, service, tmp_path, monkeypatch, holding,
-                                                                 exit_falls_due):
-        """The stop the previous process placed is the holding's one stop: the
-        service that starts keeps it and places no second one, and only the
-        exit cancels it."""
-        monkeypatch.setenv('MMR_PROTECTIVE_STOP_PCT', '8')
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS,
-                             numeric_ticker=True, adopted=holding.startswith('adopted'),
-                             max_hold_bars=3 if exit_falls_due else 40)
+    def test_the_exit_beside_a_working_broker_stop(self, service, tmp_path, monkeypatch):
+        """The stop the previous process placed is the holding's one stop: kept,
+        no second one placed, and cancelled by the exit and by nothing else.
+        Shape 2: the same stop handling, the exit at second 300."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=3, backfill_seconds=90, stop_pct=8)
         stop, = seen.stops_before
-        assert seen.stops_placed == 1
-        if exit_falls_due:
-            assert _sold_after_the_start(seen), seen
-            assert seen.cancels == [stop] and seen.stops == []
-        else:
-            assert seen.orders == [] and seen.held == 7.0 and seen.still_attributed
-            assert seen.cancels == [] and seen.stops == [stop]
+        assert seen.sent == [(180, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+        assert seen.stops_placed == [(NUMERIC, 5.0)], 'placed once, by the previous process'
+        assert seen.cancels == [stop] and seen.stops == []
 
-    @pytest.mark.parametrize('sequence', ['in the same process', 'after a service restart'])
-    def test_a_sell_its_own_code_computes_for_a_declared_instrument(self, running, holding, sequence):
-        """An entry edited in the running service: the strategy goes on computing
-        for the instruments it declared, and so does the process a restart leaves
-        behind in this harness, which reads the entry the way a reconcile pass
-        does. (The real start of the service is ``TestTheLimit``.)"""
-        stack, trader = running(numeric_ticker=True)
-        _armed_and_running(stack)
-        HOLDINGS[holding](stack, max_hold_bars=40)
-        _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
-        SEQUENCES[sequence](stack, trader)
+    @pytest.mark.parametrize('holding', sorted(HELD_ON_THE_LISTING))
+    def test_the_bars_that_formed_while_the_service_was_down_count(self, service, tmp_path, monkeypatch, holding):
+        """The service was down for fifteen one-minute bars and the holding was
+        to be held for ten. The startup backfill fetches the history of the
+        strategy's instruments - today that includes the listing - and a
+        max_hold_bars exit counts the bars it then finds in the frame: it is
+        due on the first bar it is shown. Shape 2: history requested for 1111,
+        2222, 3333 only, and the exit at second 600."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=HELD_ON_THE_LISTING[holding], max_hold_bars=10, down_bars=15, seconds=20)
+        assert seen.at_start.history_requested == [1111, 2222, 3333, NUMERIC]
+        assert seen.sent == [(10, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
 
-        assert _its_code_answers(stack, trader, HELD, Action.SELL) >= 1
-        assert _sold(stack), _seen(stack)
+    def test_the_bars_that_formed_while_the_service_was_down_count_towards_a_longer_hold(
+            self, service, tmp_path, monkeypatch):
+        """Down for fifteen bars, twenty to hold: five more bars after the
+        start. Shape 2: second 1200."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=20, down_bars=15, seconds=310)
+        assert seen.sent == [(300, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+
+    def test_only_the_strategy_service_restarted_and_the_trader_still_publishes_the_listing(
+            self, service, tmp_path, monkeypatch):
+        """The feed never stopped, so only the count is in play: fifteen bars
+        formed while the strategy service was down and ten were to be held.
+        Shape 2: second 600."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=20, trader_still_publishing=True)
+        assert seen.sent == [(10, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+
+    def test_an_entry_the_loader_refuses_is_added_to_the_file_ten_seconds_after_the_start(
+            self, service, tmp_path, monkeypatch):
+        """Every reload of the file then fails, and a failed reload returns
+        before the reconcile pass asks for any feed (a finding of its own, not
+        a registered defect). The feed the STARTUP asked for goes on ticking.
+        Shape 2: no order in 600 s, 5 still held."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=3, refused_entry_at=10)
+        assert seen.sent == [(180, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+
+    def test_control_a_holding_on_a_declared_instrument_is_exited_at_the_same_second(
+            self, service, tmp_path, monkeypatch):
+        """What the tests above are measured against: the same start, the
+        holding on BHP, which the entry declares as an integer. (The same under
+        shapes 2 and 3 of the repair.)"""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, max_hold_bars=3,
+                        backfill_seconds=90)
+        assert seen.sent == [(180, 'SELL', 'BHP', 7.0)] and _exited(seen, 'BHP', 7.0), seen
+
+
+def test_the_feed_of_the_held_listing_is_asked_for_by_the_startup_of_the_real_service_loop(
+        service, tmp_path, monkeypatch):
+    """Nothing of the service's schedule is emulated here: ``run()`` is real,
+    its startup backfill is the real ``get_historical_data`` (the IB link
+    answers every request at once, with no bars), the management loop and the
+    thirty-second reconcile loop are the service's own tasks on the real
+    clock. Measured: the trader is asked for the listing 0.2 s after the
+    start. Shape 2: 30.4 s after it, by the first reconcile pass - which is
+    when the service asks for the feed of a holding nobody subscribes."""
+    clock = [BAR + pd.Timedelta(seconds=70)]
+    sdk, module = _the_previous_process(service, tmp_path, monkeypatch, clock, held=NUMERIC, adopted=False,
+                                        max_hold_bars=3, close_by_time=None, stop_pct=None)
+    written = dict(name='watcher', module=str(module), class_name='Watcher', bar_size='1 min',
+                   historical_days_prior=0, auto_execute=True, params={'THRESHOLD': 5},
+                   conids=QUOTED_BESIDE_THE_INTEGERS)
+    runtime = service(trading_mode='paper')
+    Path(runtime.strategy_config_file).write_text(yaml.safe_dump({'strategies': [written]}))
+    started = runtime.auto_executor
+    started._sdk_factory = lambda: sdk
+    monkeypatch.setattr(started, 'start', lambda: None)
+    trader = Catalogue(tmp_path / 'trader', numeric_ticker=True)
+    runtime.trader_client = SimpleNamespace(rpc=lambda *args, **kwargs: trader, connect=AsyncMock(),
+                                            close=lambda: None)
+    runtime.zmq_messagebus_client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock(), write=MagicMock())
+    runtime.zmq_strategy_rpc_server = SimpleNamespace(serve=AsyncMock(), aclose=AsyncMock())
+    monkeypatch.setattr(runtime_module, 'TopicPubSub', _NoTicks)
+    monkeypatch.setattr(runtime_module, 'IBHistoryWorker', HistoryLink)
+    reconcile_passes = []
+    the_real_pass = runtime._reconcile_sync
+
+    def reconcile_sync():
+        reconcile_passes.append(time.monotonic())
+        return the_real_pass()
+    runtime._reconcile_sync = reconcile_sync
+
+    async def run_the_service():
+        began = time.monotonic()
+        service_task = asyncio.ensure_future(runtime.run())           # everything else is the service's own
+        while NUMERIC not in trader.publishing and time.monotonic() - began < 10.0:
+            await asyncio.sleep(0.05)
+            assert not service_task.done(), f'the service stopped: {service_task.exception()!r}'
+            _drain(started)                                           # the executor's worker thread
+        waited = time.monotonic() - began
+        service_task.cancel()
+        await asyncio.gather(service_task, return_exceptions=True)
+        return waited
+
+    waited = asyncio.run(run_the_service())
+    assert NUMERIC in trader.publishing, f'the feed of the held listing was not asked for in {waited:.1f} s'
+    assert reconcile_passes == [], 'and it was the startup that asked, before any reconcile pass'
 
 
 # ---------------------------------------------------------------------------
-# 3. The limit.
+# 3. After a restart of the trader: the holding of another strategy on that
+#    listing.
 # ---------------------------------------------------------------------------
+#
+# 'beta' declares the listing as an INTEGER (4444) and holds 5 of it, adopted:
+# no exit policy is recorded with the holding. 'alpha' declares
+# [1111, 2222, 3333, '4391']. Then beta's entry goes - removed from the file,
+# or edited into something that does not load - and beta's deployment is
+# retired in the running service. The holding has no managed context any more
+# ('time exits are deferred' is logged), but in the same process its retired
+# deployment still carries the exit policy and evaluates it on every bar of
+# the listing. After a restart of the TRADER nothing asks for that listing
+# again - except alpha's subscription to it, today.
+#
+# Recorded, not endorsed. Measured with alpha declaring the integers alone:
+# no order after the trader restart, 5 still held, on every tree. With the
+# comparison in the reconcile pass (shape 3) the quoted entry ends the same
+# way: no order, 5 still held.
 
-class TestTheLimit:
-    """What reaches the broker before this unit and does not after it, with the
-    catalogue of part 2. Measured against the tree before the unit, the same
-    file run inside each tree: of 138 scenarios (a holding on a declared
-    instrument or on the numeric-ticker listing, recorded or adopted; the same
-    process, a service restart, a trader restart, a real start; the time exit,
-    the strategy's own SELL, an operator's close, the broker stop) 15 differ -
-    3 in which the DEFECT opened a position on the listing nobody declared, 10
-    in which the strategy's own code sold a holding ON that listing, and 2 in
-    which, after a real start, its own code sold a holding on a declared
-    instrument. Each kind is a test below marked 'not so before this unit'.
-    The other 123 are identical, every time exit, operator close and stop
-    among them."""
+def _beta_holds_the_listing(stack, max_hold_bars=3):
+    stack.entries['beta'] = stack.entry('beta', conids=[NUMERIC])
+    stack.apply()
+    assert stack.runtime.enable_strategy('beta') == StrategyState.RUNNING
+    _adopted(stack, name='beta', conid=NUMERIC, quantity=5, max_hold_bars=max_hold_bars)
+    _tick_of_the_service(stack)
 
-    # -- the listing the strategy is no longer subscribed to ------------------
 
-    @pytest.mark.parametrize('sequence', sorted(SEQUENCES))
-    def test_no_bar_of_the_listing_whose_ticker_it_is_reaches_the_strategys_code(self, running, sequence):
-        """The fix (not so before this unit: the bar was handed over, and a BUY
-        the code answered opened a position on an instrument nobody declared)."""
+BETA_GOES = {
+    'removed from the file': lambda stack: stack.entries.pop('beta'),
+    'an edit that does not load': lambda stack: stack.entries.update(
+        beta=stack.entry('beta', conids=[NUMERIC], bar_size='1 week')),
+}
+
+
+class TestAfterARestartOfTheTrader:
+    @pytest.mark.parametrize('beta_goes', sorted(BETA_GOES))
+    def test_the_time_exit_of_a_retired_strategys_adopted_holding_on_the_listing(self, running, beta_goes):
         stack, trader = running(numeric_ticker=True)
         _armed_and_running(stack)
+        _beta_holds_the_listing(stack)
         _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
-        SEQUENCES[sequence](stack, trader)
-        assert NUMERIC not in trader.publishing and NUMERIC not in stack.runtime.strategies
-        trader.publishing.add(NUMERIC)                   # even while somebody else has it published
+        BETA_GOES[beta_goes](stack)
+        stack.apply()
+        _tick_of_the_service(stack)
+        assert stack.runtime.get_strategy('beta') is None, 'nothing is loaded under its name any more'
 
-        assert _its_code_answers(stack, trader, NUMERIC, Action.BUY) == 0
-        assert _orders(stack) == [] and NUMERIC not in stack.sdk.broker
-
-    @pytest.mark.parametrize('holding', sorted(HOLDINGS))
-    @pytest.mark.parametrize('sequence', sorted(SEQUENCES))
-    def test_a_holding_on_that_listing_gets_no_sell_from_the_strategys_own_code(self, running, holding, sequence):
-        """The limit (not so before this unit: the code was handed the bar and
-        its SELL closed the holding). Such a holding exists only if the defect
-        opened it before this fix was running. The instrument does tick - the
-        exit feed of a holding is its own, and exact - but the strategy is not
-        subscribed to it."""
-        stack, trader = running(numeric_ticker=True)
-        _armed_and_running(stack)
-        HOLDINGS[holding](stack, conid=NUMERIC, quantity=5, max_hold_bars=40)
-        _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
-        SEQUENCES[sequence](stack, trader)
-        assert NUMERIC in trader.publishing, 'the feed of what is held'
-
-        assert _its_code_answers(stack, trader, NUMERIC, Action.SELL) == 0
-        assert _orders(stack) == [] and stack.sdk.broker[NUMERIC] == 5.0
-
-    @pytest.mark.parametrize('holding', sorted(HOLDINGS))
-    @pytest.mark.parametrize('sequence', sorted(SEQUENCES))
-    def test_a_holding_on_that_listing_is_exited_by_its_time_exit(self, running, holding, sequence):
-        stack, trader = running(numeric_ticker=True)
-        _armed_and_running(stack)
-        HOLDINGS[holding](stack, conid=NUMERIC, quantity=5, max_hold_bars=2)
-        _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
-
-        SEQUENCES[sequence](stack, trader)
+        _the_trader_restarts(stack, trader)
+        assert NUMERIC in trader.publishing, 'the listing is asked for again'
         _bars(stack, trader, 6, NUMERIC)
 
-        assert _sold(stack, 'RIO', 5.0, NUMERIC), _seen(stack)
+        assert _sold(stack, 'RIO', 5.0, NUMERIC, name='beta'), _seen(stack)
 
-    @pytest.mark.parametrize('holding', sorted(HOLDINGS))
-    def test_a_holding_on_that_listing_is_exited_by_an_operator_close(self, running, holding):
+    def test_control_while_beta_is_loaded_its_holding_has_a_feed_of_its_own(self, running):
+        """The managed-holding path: exact, and identical under every shape."""
         stack, trader = running(numeric_ticker=True)
         _armed_and_running(stack)
-        HOLDINGS[holding](stack, conid=NUMERIC, quantity=5, max_hold_bars=40)
+        _beta_holds_the_listing(stack)
         _the_entry_is_written(stack, QUOTED_BESIDE_THE_INTEGERS)
-        _the_service_restarts(stack)
+        assert ('beta', NUMERIC) in stack.runtime._managed_contexts
 
-        report = _operator_closes(stack, NUMERIC)
+        _the_trader_restarts(stack, trader)
+        _bars(stack, trader, 6, NUMERIC)
 
-        assert report['status'] in ('SUBMITTED', 'CLOSED'), report
-        assert _sold(stack, 'RIO', 5.0, NUMERIC), _seen(stack)
-
-    @pytest.mark.parametrize('holding', sorted(HOLDINGS))
-    def test_a_holding_on_that_listing_is_exited_by_its_time_exit_after_a_real_start(
-            self, service, tmp_path, monkeypatch, holding):
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, numeric_ticker=True,
-                             held=NUMERIC, adopted=holding.startswith('adopted'))
-        assert _sold_after_the_start(seen, 'RIO', 5.0), seen
-
-    # -- the start of the service ---------------------------------------------
-
-    @pytest.mark.parametrize('numeric_ticker', [False, True], ids=['nothing answers it', 'another listing answers it'])
-    def test_at_the_start_of_the_service_a_quoted_conid_is_the_strategys_failure_whatever_answers_it(
-            self, service, tmp_path, monkeypatch, numeric_ticker):
-        """'Nothing answers it' is so before this unit as well. 'Another listing
-        answers it' is not: there the strategy started RUNNING, subscribed to
-        that listing. This is the start whose exits part 2 states."""
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS,
-                             numeric_ticker=numeric_ticker, max_hold_bars=40, bars=1)
-        assert seen.state_at_start == StrategyState.ERROR
-        assert seen.routed_at_start == [1111, 2222, 3333], 'what it declared as integers, and nothing else'
-        assert NUMERIC not in seen.publishing
-        inexact = [message for message in seen.said if 'the resolver answered with' in message]
-        assert len(inexact) == (1 if numeric_ticker else 0)
-        if numeric_ticker:
-            assert f'strategy watcher declares conId {QUOTED!r}' in inexact[0]
-            assert f"(conId {NUMERIC}, {QUOTED!r}, 'ASX')" in inexact[0]
-
-    @pytest.mark.parametrize('holding', sorted(HOLDINGS))
-    def test_started_in_error_its_code_is_handed_no_bar_so_a_sell_of_its_own_is_not_computed(
-            self, service, tmp_path, monkeypatch, holding):
-        """The limit (not so before this unit: the strategy started RUNNING and
-        the SELL its code answers closed the holding). The code below answers
-        SELL on every bar it is handed, and the instrument trades seven bars."""
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, numeric_ticker=True,
-                             adopted=holding.startswith('adopted'), max_hold_bars=40, code=_SELLS)
-        assert seen.state_at_start == StrategyState.ERROR
-        assert seen.orders == [] and seen.held == 7.0 and seen.still_attributed
-
-    def test_control_with_the_integers_the_same_code_started_running_closes_the_holding(
-            self, service, tmp_path, monkeypatch):
-        """What makes the test above mean something: the code does answer SELL,
-        and a strategy that is not in ERROR is handed the bar."""
-        seen = _a_real_start(service, tmp_path, monkeypatch, conids=[1111, 2222, 3333], numeric_ticker=True,
-                             adopted=False, max_hold_bars=40, code=_SELLS)
-        assert seen.state_at_start == StrategyState.RUNNING
-        assert _sold_after_the_start(seen), seen
+        assert _sold(stack, 'RIO', 5.0, NUMERIC, name='beta'), _seen(stack)

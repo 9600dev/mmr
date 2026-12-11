@@ -957,6 +957,12 @@ class TestWhatTheServiceSubscribesAtStartup:
         assert routed == [1111] and published == [1111]
         assert strategy.state == StrategyState.ERROR
 
+    @pytest.mark.xfail(strict=True, reason=(
+        'decision needed: new (BUG-22; no number in the decision list - the remediation plan had it as a FIX '
+        'and unit U11 handed it back). At startup too, the first definition resolve_symbol returns is '
+        'subscribed without checking that its conId is the one that was asked for. Comparing it here was '
+        'built and taken out: after a start of the service a holding on the listing that answers got its '
+        'time exit later, or not at all (tests/test_runtime_conid_exits.py, part 2)'))
     def test_a_definition_for_another_conid_is_never_subscribed_in_its_place(self, service, tmp_path, monkeypatch):
         rows = {2222: [_row(999, 'OTHER')]}
         _, routed, published = _started(service(trading_mode='paper'), tmp_path, monkeypatch, rows, [2222])
