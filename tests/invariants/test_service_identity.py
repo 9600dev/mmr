@@ -28,6 +28,14 @@ WHAT IS STATED
        the real ``Trader`` and ``StrategyRuntime`` constructors with the real ``AutoExecutor``
        the real ``connect()`` builds.
 
+       Each cell is resolved BY ITSELF, under its own environment: its own ``Container``,
+       ``Trader`` and runtime, and its own ``connect()`` - so the executor recorded for a cell
+       is the one that was built for it, in every one of the 972 cells that resolve
+       (``resolve_each_cell_by_itself``; an executor planted to say what it was built under
+       shows it). And past the lattice: for ANY text in IB_ACCOUNT, any accepted spelling of
+       PAPER_TRADING, any port and any accounts in the file, the executor believes what the
+       mode its runtime was given says, and nothing else decides it.
+
        Beside the lattice: an account that is NOT EMPTY but blank, or has whitespace around
        it. It is the account exactly as written - for all such text in the pure function,
        and through the real ``Container`` and ``Trader``, whose pin then refuses to start.
@@ -52,12 +60,16 @@ READING THE TABLE
 
 Nothing here opens a socket or reads a file outside pytest's tmp directory.
 """
+import contextlib
+import gc
 import inspect
 import itertools
+import os
 import re
 from typing import NamedTuple, Optional
 from unittest.mock import MagicMock
 
+import duckdb
 import pytest
 import yaml
 from hypothesis import given, settings
@@ -282,6 +294,94 @@ def real(tmp_path_factory) -> dict:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
+# Every cell resolved BY ITSELF  (added in review - nothing above this line was edited)
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The fixture above hands ONE memo to all 1,260 cells, and the key of that memo - the paper flag,
+# mode and port of the runtime - leaves out IB_ACCOUNT. So connect() ran for 18 cells, and each
+# of the other 954 that resolve was handed the executor flag of an EARLIER cell, always one with
+# IB_ACCOUNT unset. On the code as it stands that flag is also the right one, which is how it
+# went unseen: the sentence at the top ("all 1,260 combinations ... the real AutoExecutor the
+# real connect() builds"), the executor column of the table, the statement that the executor and
+# the trader agree and the cell list of the BUG-86 marker said nothing about the executor of a
+# cell for the one input the key left out. Three wrong executors passed this file whole:
+#
+#     one that believes paper when IB_ACCOUNT is EMPTY - what compose forwards - beside a trader
+#     that starts on the live account;
+#     one that believes paper when IB_ACCOUNT names a D id, whatever the mode;
+#     one that never believes paper when IB_ACCOUNT names a U id - the shape of a FIX of BUG-86,
+#     under which the strict marker stayed XFAILED and told nobody to remove it.
+#
+# pytest uses the LAST fixture of a name in a module, so the one below REPLACES the one above for
+# every test of this file. (The lines above are left exactly as they were: an agent adds to this
+# file and the owner edits it. The memo's lines still run, on a memo that is always empty.) It
+# is the same loop with three differences:
+#
+#   * Each cell is given a memo of its OWN, an empty one, so connect() runs for it - under its
+#     environment, from its file - and the executor recorded for a cell is the one built for it.
+#   * What stands in for the endpoint classes keeps nothing it is handed. A MagicMock remembers
+#     every call - ``StrategyServiceApi(self)`` among them - and through that runtime its
+#     executor and the journal the executor holds open: 972 of them. A runtime and its executor
+#     also refer to each other, so the cycle collector is run as the loop goes.
+#   * One handle on the trading database stays open while the lattice is resolved. connect()
+#     opens that file four times through short-lived connections, and DuckDB builds a whole
+#     database instance for each one (9 ms) unless the process already has the file open
+#     (0.5 ms): over 3,888 opens, the difference between five seconds and forty. Nothing
+#     connect() does is replaced; the file is spelt the way DuckDBConnection spells it
+#     (realpath) - another spelling would be another instance, and a lock held against this one.
+
+class _KeepsNothing:
+    """Stands in for an endpoint class ``connect()`` constructs, the way it is constructed
+    (``RPCClient[TraderServiceApi](...)``), and for the API object handed to the RPC server."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def __class_getitem__(cls, item):
+        return cls
+
+
+def resolve_each_cell_by_itself(root, cells=None, executor=None, collect_every: int = 32) -> dict:
+    """labels -> Resolved for ``cells`` (all 1,260 when not given), each under its own
+    environment and by its own ``connect()``. ``executor``: a class to build in place of
+    AutoExecutor - only the test that plants one passes it."""
+    paths = {}
+    for index, (label, (line, _)) in enumerate(YAML_MODE.items()):
+        path = root / f'trader_{index}.yaml'
+        path.write_text(BASE_YAML + f'duckdb_path: {root / "mmr.duckdb"}\n'
+                                    f'history_duckdb_path: {root / "history.duckdb"}\n' + line)
+        paths[label] = str(path)
+    resolved = {}
+    with pytest.MonkeyPatch.context() as patch, \
+            contextlib.closing(duckdb.connect(os.path.realpath(root / 'mmr.duckdb'))):
+        for name in _configuration_environment():
+            patch.delenv(name, raising=False)
+        for name in ('RPCClient', 'RPCServer', 'MessageBusClient'):
+            patch.setattr(runtime_module, name, _KeepsNothing)
+        patch.setattr(runtime_module.bus, 'StrategyServiceApi', _KeepsNothing)
+        if executor is not None:
+            patch.setattr(runtime_module, 'AutoExecutor', executor)
+        for number, cell in enumerate(CELLS if cells is None else cells, start=1):
+            for name, value in cell.env.items():
+                if value is None:
+                    patch.delenv(name, raising=False)
+                else:
+                    patch.setenv(name, value)
+            own = {}
+            resolved[cell.labels] = _resolve_through_the_real_stack(paths[cell.labels[0]], own)
+            # `own` was empty: it holds a flag exactly when connect() ran in THIS call.
+            assert len(own) == (0 if resolved[cell.labels].refusal else 1), cell.labels
+            if number % collect_every == 0:
+                gc.collect()
+    return resolved
+
+
+@pytest.fixture(scope='module')
+def real(tmp_path_factory) -> dict:         # noqa: F811 - replaces the fixture of this name above, on purpose
+    """labels -> Resolved, for all 1,260 cells, each resolved by itself."""
+    return resolve_each_cell_by_itself(tmp_path_factory.mktemp('identity_each_cell'))
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
 # 1. The spelling rule
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
@@ -429,6 +529,57 @@ class TestEveryCellOfTheLattice:
                 resolve_identity(document, env)
         else:
             assert tuple(resolve_identity(document, env)) == expected
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The executor recorded for a cell is the one built for that cell
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# What every statement about an executor in this file rests on, driven by hand. On the code as
+# it stands a shared memo and a resolution cell by cell give the same table, so the table cannot
+# tell them apart: only an executor that SAYS what it was built under can.
+
+class TestTheExecutorOfACellIsItsOwn:
+    # Two of the seven files: one whose mode the file itself names and one whose spelling is
+    # normalised, so cells that differ only in WHERE the mode came from are among them.
+    SLICE = [cell for cell in CELLS if cell.labels[0] in ('live', 'Paper')]
+
+    def test_an_executor_that_says_what_it_was_built_under_says_the_cells_own_environment(self, tmp_path):
+        """A witness is planted in place of the executor: the real AutoExecutor, built by the
+        real ``connect()`` with whatever flag that hands it, which then keeps - where its
+        paper flag was - that flag AND the four variables of the lattice as they were in the
+        environment at the moment it was built.
+
+        For every cell that resolves, the witness recorded for it names that cell's own four
+        variables and the flag the rule gives that cell. Under a memo shared between cells -
+        whatever its key, short of the whole cell - some cell is answered with the witness of
+        another, and this fails. Under the memo the lattice was resolved with until review it
+        fails for 258 of these 288 cells: 216 answered by a witness built under another
+        IB_ACCOUNT, 108 under another TRADING_MODE, 96 under another PAPER_TRADING."""
+        class Witness(AutoExecutor):
+            def __init__(self, *args, **kwargs):
+                super().__init__(*args, **kwargs)
+                self.paper_trading = (self.paper_trading, tuple(os.environ.get(name) for name, _ in VARIABLES))
+
+        resolved = resolve_each_cell_by_itself(tmp_path, self.SLICE, executor=Witness)
+        accepted = [cell for cell in self.SLICE if expected_identity(cell) is not REFUSED]
+        assert len(self.SLICE) == 360 and len(accepted) == 288
+
+        def built_for(cell) -> tuple:
+            rule = todays_consumers(expected_identity(cell), cell.env['TRADING_MODE'], cell.env['PAPER_TRADING'])
+            return (rule.executor_paper, tuple(cell.env[name] for name, _ in VARIABLES))
+
+        assert not _differences((cell.labels, built_for(cell), resolved[cell.labels].executor_paper)
+                                for cell in accepted)
+        assert all(resolved[cell.labels].executor_paper is None for cell in self.SLICE if cell not in accepted)
+
+    def test_with_nothing_planted_every_cell_that_resolves_has_a_real_executor_and_no_other_cell_has_one(self, real):
+        """The lattice itself: 972 executors for the 972 cells that resolve, each a plain
+        flag, and none for a cell whose Container refused."""
+        flags = {cell.labels: real[cell.labels].executor_paper for cell in CELLS}
+        accepted = [cell for cell in CELLS if expected_identity(cell) is not REFUSED]
+        assert len(accepted) == 972
+        assert all(type(flags[cell.labels]) is bool for cell in accepted)
+        assert all(flags[cell.labels] is None for cell in CELLS if cell not in accepted)
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -727,6 +878,149 @@ class TestAModeNeverGetsAnAccountThatIsNotItsOwn:
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
+# The executor past the lattice: built from the mode, and from nothing else
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The lattice gives IB_ACCOUNT four values - unset, empty, one D id, one U id - PAPER_TRADING
+# three, and every file both accounts. An executor that believes paper when IB_ACCOUNT is BLANK,
+# or holds a padded or lower-case D id, or when the live account's variable is empty, or when
+# the file names no live account, gives the right answer in every one of its cells.
+#
+# TODAY'S RULE, and what is stated for all of them: an executor is built for paper exactly when
+# the mode its runtime was GIVEN is the word `paper` - TRADING_MODE as typed when the variable
+# is set, else the file's mode normalised. (`Paper` in the variable is paper to the trader and
+# not to the executor, which then asks for the live arm: the fail-closed direction.) No account,
+# port or flag - in a variable or in the file - is part of it.
+#
+# And the harm BUG-86 names stays away without the lattice's well-formed ids: with PAPER_TRADING
+# out of the picture, no executor believes paper beside a trader that can start on an account
+# that is not a paper account - whatever IB_ACCOUNT holds and whatever the file's accounts are.
+
+@pytest.fixture(scope='module')
+def workshop(tmp_path_factory):
+    """A scratch directory whose trading database is held open for as long as the module runs
+    (why: ``resolve_each_cell_by_itself``). Every example below runs the real ``connect()``."""
+    root = tmp_path_factory.mktemp('executors')
+    with contextlib.closing(duckdb.connect(os.path.realpath(root / 'mmr.duckdb'))):
+        yield root
+
+
+_executors_built = itertools.count(1)
+
+
+def built_from(root, document: dict, env: dict) -> tuple:
+    """(the Trader, the runtime, the executor its real ``connect()`` built) for a file that
+    states ``document`` on top of the keys every service needs, in the environment ``env``."""
+    whole = yaml.safe_load(BASE_YAML)
+    del whole['ib_paper_account'], whole['ib_live_account']
+    whole.update(duckdb_path=str(root / 'mmr.duckdb'), history_duckdb_path=str(root / 'history.duckdb'))
+    whole.update(document)
+    path = root / 'trader.yaml'
+    path.write_text(yaml.safe_dump(whole))
+    with pytest.MonkeyPatch.context() as patch:
+        for name in _configuration_environment():
+            patch.delenv(name, raising=False)
+        for name, value in env.items():
+            patch.setenv(name, value)
+        for name in ('RPCClient', 'RPCServer', 'MessageBusClient'):
+            patch.setattr(runtime_module, name, _KeepsNothing)
+        patch.setattr(runtime_module.bus, 'StrategyServiceApi', _KeepsNothing)
+        container = Container(str(path))
+        trader = container.resolve(Trader, simulation=False)
+        runtime = container.resolve(StrategyRuntime)
+        runtime.connect()
+    if next(_executors_built) % 32 == 0:
+        gc.collect()            # a runtime and its executor refer to each other; see above
+    assert type(runtime.auto_executor) is AutoExecutor
+    return trader, runtime, runtime.auto_executor
+
+
+def _tried(**shape):
+    """One input tried in EVERY run of the property below, written as what differs from: a
+    live file with both accounts, read with nothing in the environment."""
+    plain = dict(mode='live', case='lower', spelling='{}', named_by='the file', ib_account=None, paper_trading=None,
+                 ib_server_port=None, paper='DU111', live='U999', ib_account_in_the_file=NOT_IN_THE_FILE,
+                 paper_trading_in_the_file=NOT_IN_THE_FILE, per_mode_variables={})
+    return example(**{**plain, **shape})
+
+
+class TestTheExecutorIsBuiltFromTheModeAndNothingElse:
+    @given(mode=st.sampled_from(['paper', 'live']),
+           case=st.sampled_from(['lower', 'upper', 'capitalize']), spelling=st.sampled_from(['{}', ' {}', '{} ', '{}\t\n']),
+           named_by=st.sampled_from(['the file', 'TRADING_MODE over a file that says the other mode', 'TRADING_MODE and the file']),
+           ib_account=st.one_of(st.none(), as_written),
+           paper_trading=st.one_of(st.none(), st.sampled_from(['true', 'false', 'True', 'FALSE', '1', '0', 'yes', 'no', 'on',
+                                                               'off', ' true', 'false ', ''])),
+           ib_server_port=st.one_of(st.none(), st.integers(min_value=1, max_value=65535).map(str)),
+           paper=in_the_file, live=in_the_file, ib_account_in_the_file=in_the_file,
+           paper_trading_in_the_file=st.sampled_from([NOT_IN_THE_FILE, True, False]),
+           per_mode_variables=st.fixed_dictionaries({}, optional={'IB_PAPER_ACCOUNT': as_written, 'IB_LIVE_ACCOUNT': as_written}))
+    # The executors that passed this file, and the nearest ones the lattice has no cell for:
+    @_tried(ib_account='', named_by='TRADING_MODE and the file')        # what a live container has: compose's EMPTY IB_ACCOUNT
+    @_tried(ib_account='DU222')                                         # a paper id in the variable, under live
+    @_tried(ib_account='U888', mode='paper')                            # a live id in the variable, under paper
+    @_tried(ib_account=' ')                                             # blank
+    @_tried(ib_account=' DU222 ')                                       # a padded paper id
+    @_tried(ib_account='du1')                                           # a lower-case one
+    @_tried(ib_account='DU222\n', named_by='TRADING_MODE over a file that says the other mode')
+    @_tried(per_mode_variables={'IB_LIVE_ACCOUNT': ''})                 # the live account's variable empty
+    @_tried(per_mode_variables={'IB_PAPER_ACCOUNT': 'DU222', 'IB_LIVE_ACCOUNT': 'DU222'})
+    @_tried(live=NOT_IN_THE_FILE)                                       # a paper-only file, started live
+    @_tried(live=None, ib_account_in_the_file='DU_STATED')
+    @_tried(paper='U999', live='DU111')                                 # the two accounts the wrong way round
+    @_tried(paper_trading='true')                                       # the flag says paper, the mode live
+    @_tried(paper_trading='false', mode='paper')
+    @_tried(paper_trading_in_the_file=True)
+    @_tried(ib_server_port='4004')                                      # the paper gateway's port, under live
+    @_tried(ib_server_port='4003', mode='paper')
+    @_tried(mode='paper', case='capitalize', named_by='TRADING_MODE and the file')      # `Paper` in the variable
+    @_tried(mode='paper', case='capitalize')                                            # `Paper` in the file
+    @settings(max_examples=250, deadline=None)
+    def test_for_any_accounts_ports_and_flags_the_executor_believes_what_its_mode_says(
+            self, workshop, mode, case, spelling, named_by, ib_account, paper_trading, ib_server_port,
+            paper, live, ib_account_in_the_file, paper_trading_in_the_file, per_mode_variables):
+        """Through the real Container, Trader, StrategyRuntime and ``connect()``. For ALL
+        accounts - blank, padded, of either kind, absent - in IB_ACCOUNT, in the per-mode
+        variables and in the file; every accepted spelling of PAPER_TRADING; any port; and
+        the mode named by the file, by TRADING_MODE or by both, in any casing with whitespace
+        around it: the executor is built for paper exactly when the mode its runtime was given
+        is the word ``paper``.
+
+        And with PAPER_TRADING unset or empty, no executor believes paper beside a trader that
+        can start - its real pin passes - on an account that is not a paper account."""
+        spelt = spelling.format(getattr(mode, case)())
+        other = 'live' if mode == 'paper' else 'paper'
+        document, env = {}, dict(per_mode_variables)
+        for key, written in (('ib_paper_account', paper), ('ib_live_account', live), ('ib_account', ib_account_in_the_file),
+                             ('paper_trading', paper_trading_in_the_file)):
+            if written is not NOT_IN_THE_FILE:
+                document[key] = written
+        if named_by == 'the file':
+            document['trading_mode'] = spelt
+        else:
+            env['TRADING_MODE'] = spelt
+            document['trading_mode'] = mode if named_by == 'TRADING_MODE and the file' else other
+        for name, value in (('IB_ACCOUNT', ib_account), ('PAPER_TRADING', paper_trading), ('IB_SERVER_PORT', ib_server_port)):
+            if value is not None:
+                env[name] = value
+
+        trader, runtime, executor = built_from(workshop, document, env)
+
+        given_to_the_runtime = env.get('TRADING_MODE', mode)        # the variable as typed, else the mode normalised
+        assert runtime.trading_mode == given_to_the_runtime
+        assert executor.paper_trading is (given_to_the_runtime == 'paper'), (
+            f'the runtime was given the mode {given_to_the_runtime!r}; its executor has paper_trading='
+            f'{executor.paper_trading!r} (trader: account {trader.ib_account!r}, paper_trading={trader.paper_trading})')
+        if not paper_trading:
+            try:
+                trader._assert_account_pinned([trader.ib_account])
+                starts = True
+            except AccountNotPinnedError:
+                starts = False
+            assert not (executor.paper_trading and starts and not trader.ib_account.startswith('D')), (
+                f'an executor that believes paper beside a trader that starts on {trader.ib_account!r}')
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
 # What follows from the table, stated as the harm it prevents
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 
@@ -783,6 +1077,32 @@ class TestTheTraderNeverContradictsItself:
                     assert paper and account == PAPER_ACCOUNT and resolved.pin_passes, cell.labels
                     checked += 1
         assert checked > 20
+
+    def test_an_executor_believes_paper_beside_a_trader_on_a_live_account_in_exactly_the_cells_where_two_overrides_meet(
+            self, real):
+        """BUG-86 as wide as it is today, and no wider (pinned like the table: when the owner
+        decides, this changes WITH the marker in section 3, which says what is right).
+
+        It takes two variables together: PAPER_TRADING=false, so that the trader believes
+        live and its pin accepts a U account, and IB_ACCOUNT naming one - under a runtime
+        that was given the word ``paper``. 27 cells. In no other cell does an executor that
+        believes paper sit beside a trader that starts on an account that is not a paper
+        account: not with the EMPTY IB_ACCOUNT compose forwards, not with either variable
+        alone. Read from every cell's OWN executor, an executor that believes paper for any
+        further reason adds a cell here, and a fix takes these away."""
+        beside_a_live_trader = {cell.labels for cell in CELLS
+                                if real[cell.labels].refusal is None
+                                and real[cell.labels].executor_paper
+                                and real[cell.labels].pin_passes
+                                and not real[cell.labels].trader[0].startswith('D')}
+        two_overrides_meet = {cell.labels for cell in CELLS
+                              if cell.env['PAPER_TRADING'] == 'false' and cell.env['IB_ACCOUNT'] == 'U888'
+                              and (cell.env['TRADING_MODE'] == 'paper'
+                                   or (cell.env['TRADING_MODE'] is None and cell.yaml_mode in ('paper', 'Paper')))}
+        assert len(two_overrides_meet) == 27
+        assert beside_a_live_trader == two_overrides_meet, (
+            f'not named: {sorted(beside_a_live_trader - two_overrides_meet)[:5]}; '
+            f'named and not found: {sorted(two_overrides_meet - beside_a_live_trader)[:5]}')
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
