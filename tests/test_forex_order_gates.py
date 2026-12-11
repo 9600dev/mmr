@@ -42,6 +42,14 @@ from trader.messaging.trader_service_api import TraderServiceApi
 
 PATHS = ('direct', 'expressive')
 BID, ASK = 0.8599, 0.8601
+# The examples of a gate's REASON and of the tier's valuation send 20,000 to
+# 50,000 units: 21,500 to 53,750 USD. On the harness's usual 100,000 account an
+# order of that size is placed only because a pair is exempt from the size cap
+# - and none of those examples is about size. They run on an account where the
+# order is 2% to 5% of it, so that what they state does not rest on the
+# exemption (owner decision 18); the pins of the exemption itself, named
+# `today`, keep the usual account.
+LARGE_ACCOUNT = 1_000_000
 
 
 # --------------------------------------------------------------------------
@@ -110,7 +118,7 @@ SAYS = {
 @pytest.mark.parametrize('state', sorted(SAYS))
 def test_an_open_on_a_flat_pair_is_refused_and_the_refusal_names_the_gate(state, action, path):
     contract = pair()
-    trader = started_trader(contract, held=0)
+    trader = started_trader(contract, held=0, portfolio_value=LARGE_ACCOUNT)
     GATE_STATES[state](trader, contract, floor_value(contract, 20_000))
     result = run(send(trader, path, contract, action, 20_000))
     assert not result.is_success() and placed_orders(trader) == []
@@ -156,7 +164,7 @@ def test_an_order_that_adds_to_a_pair_position_is_refused_by_each_gate_a_flat_pa
     Nothing is reduced: it is an opening order, as the first one was, and a
     position already held is no authorization to enlarge it."""
     contract = pair()
-    trader = started_trader(contract, held=held)
+    trader = started_trader(contract, held=held, portfolio_value=LARGE_ACCOUNT)
     GATE_STATES[state](trader, contract, floor_value(contract, 20_000))
     result = run(send(trader, path, contract, action, 20_000))
     assert not result.is_success() and placed_orders(trader) == []
@@ -263,7 +271,7 @@ def test_a_reduction_of_eur_gbp_is_placed_beside_a_larger_opposite_position_in_e
 
 def _tier(threshold, held=0):
     contract = pair()
-    trader = started_trader(contract, held=held)
+    trader = started_trader(contract, held=held, portfolio_value=LARGE_ACCOUNT)
     trader.approver_required_above_usd = threshold
     trader.approver_key = 'held-by-the-approver-only'
     return contract, trader
@@ -333,7 +341,7 @@ def test_the_rest_of_an_order_that_crosses_a_pair_position_is_refused_by_each_ga
     would open the other way are not placed, and the answer says both - that
     the order was placed in part, and which gate refused the rest."""
     contract = pair()
-    trader = started_trader(contract, held=held)
+    trader = started_trader(contract, held=held, portfolio_value=LARGE_ACCOUNT)
     GATE_STATES[state](trader, contract, floor_value(contract, 30_000))
     result = run(send(trader, path, contract, action, 50_000))
     assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
