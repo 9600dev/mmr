@@ -23,6 +23,13 @@ from trader.data.execution_journal import ExecutionJournal
 # TypeError and OverflowError are listed because they are what the body does
 # today for two inputs no caller passes (an unhashable `action`; an int
 # `quantity` too large for a float), not because they are intended.
+# `deal.raises` matches exact types: an argument whose own `__hash__`,
+# `__eq__`, `__bool__` or `__le__` raises anything else leaves as
+# `RaisesContractError` where the body alone lets the original exception out,
+# and if that was a SUBCLASS of ValueError, a refusal by rule becomes what
+# `reserve_broker_order` takes for a storage outage. No caller can pass such
+# an object either: the arguments are a conId, `order.action`, `num()` of the
+# quantity, a bool and a str.
 #
 # Every test a clause makes of an ARGUMENT is the body's own test, written
 # with the body's own operators and in the body's order (`conid <= 0`,
@@ -38,6 +45,22 @@ from trader.data.execution_journal import ExecutionJournal
 # the one given. No NaN equals itself, so an object that compares as a finite
 # positive number and converts to NaN is refused here where the body alone
 # would record the NaN. No caller can pass one (`num()` gives a plain float).
+#
+# Where this runs matters to every other contract in the process.
+# `reserve_broker_order` calls the durable journal through
+# `asyncio.to_thread`, so these conditions are evaluated on a worker thread,
+# and deal has ONE switch for the whole process (`deal._state.state.debug`),
+# which it turns off while it evaluates any contract's conditions. While a
+# worker thread is inside these - microseconds per reserved order, longer if
+# the thread is descheduled there - a contracted function called on the
+# event-loop thread runs unchecked, and this one runs unchecked while the
+# loop thread is inside a contract of its own. Nothing is raised falsely and
+# every body still runs: a call that keeps its contract is unaffected, one
+# that breaks it goes unreported. What is lost is the second opinion, not the
+# rule. Measured: with one thread calling this function in a loop, a violated
+# precondition of `order_math._floor_shares_for_notional` on another thread
+# went unreported in more than nine calls in ten (in none without that
+# thread).
 @deal.raises(ValueError, TypeError, OverflowError)
 @deal.reason(
     ValueError,
