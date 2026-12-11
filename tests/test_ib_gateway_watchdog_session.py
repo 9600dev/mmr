@@ -81,6 +81,24 @@ def test_no_statement_is_silence_not_an_error(guard):
     assert guard.echo_fields()['verdict'] == 'no-statement'
 
 
+def test_a_check_with_no_statement_at_all_breaks_the_count(guard):
+    """Three CONSECUTIVE checks. A check at which the file was not there is
+    not one that counted, and it does not keep what was counted before it: the
+    statement that comes back starts again at one. (A monitor that only kept
+    quiet about the gap acted a check early, on lost / absent / lost / lost.)"""
+    result, events = guard.run(lost_run(2) + [None] + lost_run(2, start_seq=40))
+    assert result.returncode == 0, said(result)
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    assert '3/3 checks' not in said(result)
+    assert said(result).count('1/3 checks') == 2 and said(result).count('2/3 checks') == 2
+    assert sum(row[0] == 'reach' for row in events) == 4                # nothing is probed for a statement that is not there
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['checks'], fields['verdict']) for fields in after] == [
+        ('0', 'started'), ('1', 'counting'), ('2', 'counting'), ('0', 'no-statement'), ('1', 'counting'),
+        ('2', 'counting')]
+    assert 'statement unreadable' not in said(result)                   # and it is still silence, not an error
+
+
 @pytest.mark.parametrize('third', [
     statement(seq=20, held=1300),                       # not advancing: the writer is not alive
     statement(seq=19, held=1300),                       # going backwards
@@ -117,6 +135,47 @@ def test_three_checks_are_needed_whatever_the_statement_claims(guard):
     """A trader-side threshold cannot buy a restart on less than three checks."""
     result, _ = guard.run([statement(seq=10, held=9_000_000, need=60), statement(seq=20, held=9_000_000, need=60)])
     assert result.returncode == 0 and not guard.stamp.exists()
+
+
+@pytest.mark.parametrize('withheld', ['cooldown', 'hold', 'report', 'unreachable'])
+def test_the_count_stops_at_three_however_long_a_restart_is_withheld(guard, withheld):
+    """A spell that is counted and not acted on - inside a cooldown, under a
+    hold, on a gateway that only reports, with IBKR out of reach - is counted
+    again at every check for as long as it lasts: 3/3, never 4/3. The count is
+    published as ONE digit and trader_service reads it as one: left to grow,
+    the tenth check (fifty minutes of an un-armed live gateway, which is the
+    live default) wrote a line trader_service no longer read, and it said that
+    NO watchdog was reading beside a monitor that was."""
+    mode, kw = 'paper', {}
+    if withheld == 'cooldown':
+        guard.stamp.write_text(f'{NOW - 60}\n')
+    elif withheld == 'hold':
+        kw['holds'] = [True]
+    elif withheld == 'report':
+        mode = 'live'                                                   # not armed
+    else:
+        kw['reach'] = [1]
+    result, _ = guard.run(lost_run(7, mode=mode), mode=mode, **kw)
+    assert result.returncode == 0, said(result)
+    assert said(result).count('3/3 checks') == 5 and '4/3 checks' not in said(result)
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [fields['checks'] for fields in after] == ['0', '1', '2', '3', '3', '3', '3', '3']
+    assert {fields['verdict'] for fields in after[3:]} == {
+        {'cooldown': 'cooldown', 'hold': 'held', 'report': 'would-restart', 'unreachable': 'unreachable'}[withheld]}
+    if withheld == 'report':                                            # the one line of the spell says three, too
+        assert [line.split(' :: ')[0].split()[-1] for line in guard.log_lines()] == ['checks=3']
+
+
+def test_a_restart_that_was_withheld_for_a_long_time_is_still_three_checks(guard):
+    """Released at the seventh check: the request and its record say 3."""
+    statements = lost_run(7)
+    result, _ = guard.run(statements, holds=[True] * 6 + [False])
+    assert result.returncode == 42, said(result)
+    assert (f'IBKR session lost with the API port up (spell aaaaaaaa/1 since {NOW - 2500} lost 2500s; 3 checks); '
+            'requesting gateway container restart') in said(result)
+    assert guard.log_lines() == [f'mmr-restart-v1 at={NOW} cause=upstream action=restart gateway=paper policy=restart '
+                                 f'checks=3 :: {statements[6].strip()}']
+    assert guard.echo_fields()['checks'] == '3'
 
 
 # ---------------------------------------------------------------- freshness
@@ -165,11 +224,17 @@ def test_any_other_state_clears_the_count(guard, state):
 
 @pytest.mark.parametrize('name', sorted(DAMAGED))
 def test_a_damaged_statement_never_counts_and_breaks_the_count(guard, name):
-    """Each is otherwise fresh and due to act: only the damage stops it."""
+    """Most are otherwise fresh and due to act: only the damage stops them.
+    The damaged ``ok`` / ``down`` / ``partial`` lines could never act; for
+    those the point is the verdict - REFUSED as damaged, not read as "says
+    partial" - because that verdict is what the operator is then told, and
+    because ``gateway_recovery.parse`` refuses the same texts."""
     result, _ = guard.run(lost_run(2) + [DAMAGED[name]] + lost_run(2, start_seq=40))
     assert result.returncode == 0, name + '\n' + said(result)
     assert not guard.stamp.exists()
     assert 'IBKR-session statement unreadable or invalid; not counting' in said(result)
+    assert guard.echo_fields(guard.published()[3])['verdict'] == 'invalid', name
+    assert 'no longer reports the IBKR session lost' not in said(result) and 'from this clock' not in said(result)
     assert '3/3 checks' not in said(result)
     assert 'syntax error' not in said(result) and 'unbound variable' not in said(result)
 
@@ -385,6 +450,28 @@ def test_a_stamp_that_cannot_be_written_authorises_nothing(guard):
     assert 'cannot persist restart cooldown; not intervening' in said(result)
     assert not guard.stamp.exists() and guard.log_lines() == []
     assert list(guard.state.glob('.last_restart.*')) == [] and list(guard.state.glob('.watchdog_state.*')) == []
+
+
+def test_a_stamp_that_cannot_be_made_authorises_nothing(guard):
+    """The other half of "a failed write authorises nothing": ``mktemp`` fails,
+    so there is no file to write the cooldown into. (A state directory that is
+    another uid's - which is why trader_service never creates it - or a full
+    disk.) A restart requested here would have NO cooldown behind it, and the
+    cooldown is the one bound on how often either trigger restarts a gateway."""
+    guard.break_stamp_mktemp()
+    result, _ = guard.run(lost_run(5))
+    assert result.returncode == 0, said(result)
+    assert said(result).count('restart state unavailable; not intervening') == 3    # at every due check: 3, 4, 5
+    assert 'requesting gateway container restart' not in said(result)
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    assert list(guard.state.glob('.last_restart.*')) == [] and list(guard.state.glob('.watchdog_state.*')) == []
+    fields = guard.echo_fields()
+    assert fields['verdict'] == 'restart-state-unavailable' and fields['checks'] == '3'
+    # the same block, entered by the API-port trigger
+    result, _ = guard.run([None] * 4, codes=[1, 1, 1, 1])
+    assert result.returncode == 0, said(result)
+    assert said(result).count('restart state unavailable; not intervening') == 2
+    assert not guard.stamp.exists() and guard.log_lines() == []
 
 
 def test_a_clock_that_fails_at_the_last_step_authorises_nothing(guard):

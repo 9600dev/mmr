@@ -149,6 +149,32 @@ MUTANTS = [
      '    if ! printf \'%s\\n\' "$now" > "$temporary" || ! mv -f "$temporary" "$STATE_FILE"; then',
      '    if [ "$cause" = upstream ]; then rm -f "$temporary"; elif ! printf \'%s\\n\' "$now" > "$temporary" || ! mv -f "$temporary" "$STATE_FILE"; then',
      'three_checks_of_one or never_restart_twice'),
+    # -- found by the review of 2026-12-11: each of these passed every test until its table case was written --
+    ('s41 a restart is requested though no cooldown stamp could be made',
+     '        log "restart state unavailable; not intervening"\n        declined restart-state-unavailable\n'
+     '        continue',
+     '        log "restart state unavailable; not intervening"\n        declined restart-state-unavailable\n'
+     '        if [ "$cause" = upstream ]; then exit 42; fi\n        continue',
+     'stamp_that_cannot_be_made'),
+    ('s42 a check with no statement keeps the count',
+     '        1) upstream_forget no-statement; return 1 ;;', '        1) upstream_verdict=no-statement; return 1 ;;',
+     'no_statement_at_all'),
+    ('s43 the count is not stopped at three',
+     '        if [ "$upstream_streak" -gt "$UPSTREAM_CHECKS" ]; then upstream_streak=$UPSTREAM_CHECKS; fi\n', '',
+     'stops_at_three or withheld_for_a_long_time'),
+    ('s44 the one-story rule is skipped for partial',
+     '        partial)\n            if [ "$st_at" -lt "$st_held" ] || [ "$st_since" -ne $((st_at - st_held)) ]; '
+     'then return 2; fi ;;',
+     '        partial)\n            : ;;', 'damaged_statement and partial'),
+    # -- the same hole, looked for in the rest of the one-story rule --
+    ('s45 an ok or down statement may carry a since',
+     'if [ "$st_spell" -ne 0 ] || [ "$st_since" -ne 0 ] || [ "$st_held" -ne 0 ]; then return 2; fi ;;',
+     'if [ "$st_spell" -ne 0 ] || [ "$st_held" -ne 0 ]; then return 2; fi ;;', 'damaged_statement and with and since'),
+    ('s46 the one-story rule is skipped for down', '        ok|down)\n', '        ok)\n',
+     'damaged_statement and down'),
+    ('s47 the range of need is not checked',
+     '    if [ "$st_need" -lt 60 ] || [ "$st_need" -gt 86400 ]; then return 2; fi\n', '',
+     'damaged_statement and need'),
 ]
 
 

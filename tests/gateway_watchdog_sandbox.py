@@ -117,6 +117,11 @@ raise SystemExit(codes[min(index, len(codes) - 1)])
 import shutil
 marker = Path({str(self.marker)!r})
 hold = Path({str(self.hold)!r})
+echo = Path({str(self.echo)!r})
+# What the monitor had published when this check began: its conclusion of the
+# check before (or of its start). Kept beside calls.jsonl, not in it.
+with (root / 'published.jsonl').open('a') as out:
+    out.write(json.dumps(echo.read_text() if echo.is_file() else None) + '\\n')
 index = sum(row[0] == 'probe' for row in history)
 codes = control['codes']
 code = codes[min(index, len(codes) - 1)]
@@ -183,6 +188,7 @@ raise SystemExit(99)
         }))
         self.calls.unlink(missing_ok=True)
         (self.root / 'date_calls.json').unlink(missing_ok=True)
+        (self.root / 'published.jsonl').unlink(missing_ok=True)
         env = {**os.environ, 'PATH': str(self.bin) + os.pathsep + os.environ['PATH'],
                'TRADING_MODE': mode, 'DUAL_MODE': dual}
         for name in ('MMR_GATEWAY_UPSTREAM_RECOVERY', 'MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE',
@@ -207,11 +213,34 @@ raise SystemExit(99)
         assert not any(row[0] == 'forbidden' for row in events), events
         return subprocess.CompletedProcess(command, process.returncode, stdout, stderr), events
 
-    def echo_fields(self):
+    def echo_fields(self, text=None):
         """``watchdog_state`` as a dict; asserts it is exactly one line of the format."""
-        text = self.echo.read_text()
+        text = self.echo.read_text() if text is None else text
         assert text.startswith('mmr-watchdog-v1 ') and text.endswith('\n') and text.count('\n') == 1, text
         return dict(part.split('=', 1) for part in text.split()[1:])
+
+    def published(self):
+        """``watchdog_state`` after each check of the last run: ``[0]`` is what
+        the monitor published at its start, ``[k]`` what it published at check
+        ``k``. (Read by the stub probe as each check begins, so a run with
+        another probe has only the last one.)"""
+        path = self.root / 'published.jsonl'
+        seen = [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return seen + [self.echo.read_text() if self.echo.is_file() else None]
+
+    def break_stamp_mktemp(self):
+        """From now on ``mktemp`` fails for the cooldown stamp and for nothing
+        else (the monitor's own ``watchdog_state`` is still published): a state
+        directory that is another uid's - what trader_service creating it first
+        would cause - or a full disk."""
+        self._executable(self.bin / 'mktemp', f'''import os, sys
+if any('.last_restart.' in argument for argument in sys.argv[1:]):
+    sys.stderr.write('mktemp: failed to create file via template: Permission denied\\n')
+    raise SystemExit(1)
+os.environ['PATH'] = os.pathsep.join(part for part in os.environ['PATH'].split(os.pathsep)
+                                     if part != {str(self.bin)!r})
+os.execvp('mktemp', ['mktemp'] + sys.argv[1:])
+''')
 
     def log_lines(self):
         return self.restart_log.read_text().splitlines() if self.restart_log.exists() else []

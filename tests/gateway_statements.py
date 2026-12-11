@@ -33,7 +33,20 @@ def lost_run(count, *, start_seq=10, held=700, **kw):
     return [statement(seq=start_seq + 10 * index, held=held + 300 * index, **kw) for index in range(count)]
 
 
-# Each is ONE defect away from a statement that is fresh and due to act.
+def _line(state, spell=0, at=NOW, since=0, held=0):
+    """A line with exactly these fields, whether or not they tell one story."""
+    return (f'mmr-upstream-v1 state={state} mode=paper boot={BOOT} spell={spell} seq=30 at={at} since={since} '
+            f'held={held} need=600\n')
+
+
+# Most are ONE defect away from a statement that is fresh and due to act. The
+# exceptions are the entries for the states that are never acted on (`ok ...`,
+# `down ...`, `partial ...`) and the two whose `held` is longer than their own
+# clock: their damage cannot cause a restart. It shows in what the watchdog
+# SAYS it read (`invalid`, not `says-partial` / `says-ok` / `stale`) - which is
+# what trader_service and `mmr verify` then tell the operator - and it is where
+# the shell and ``parse`` would otherwise be free to disagree. Every clause of
+# the one-story rule, for every state, has an entry here.
 GOOD = statement(seq=30, held=1300)
 DAMAGED = {
     'empty': '',
@@ -62,8 +75,18 @@ DAMAGED = {
     'lost with spell 0': statement(seq=30, held=1300, spell=0),
     'since does not match': statement(seq=30, held=1300, since=NOW - 1299),
     'since zero while lost': statement(seq=30, held=1300, since=0),
-    'ok with a spell': f'mmr-upstream-v1 state=ok mode=paper boot={BOOT} spell=1 seq=30 at={NOW} since=0 held=0 need=600\n',
-    'ok with held': f'mmr-upstream-v1 state=ok mode=paper boot={BOOT} spell=0 seq=30 at={NOW} since=0 held=5 need=600\n',
+    'ok with a spell': _line('ok', spell=1),
+    'ok with held': _line('ok', held=5),
+    'ok with since': _line('ok', since=5),
+    'down with a spell': _line('down', spell=1),
+    'down with held': _line('down', held=5),
+    'down with since': _line('down', since=5),
+    'partial since does not match': statement(state='partial', seq=30, held=1300, since=NOW - 1299),
+    'partial since zero': statement(state='partial', seq=30, held=1300, since=0),
+    # `since` cannot be negative, so a `held` longer than the line's own clock
+    # can never satisfy since == at - held (the shell also says at < held).
+    'partial held longer than its clock': _line('partial', at=1300, since=0, held=1301),
+    'lost held longer than its clock': _line('lost', spell=1, at=1300, since=0, held=1301),
     'need below 60': statement(seq=30, held=1300, need=59),
     'need above a day': statement(seq=30, held=1300, need=86401),
     'over 200 characters': GOOD.rstrip('\n') + ' ' * 200 + '\n',
