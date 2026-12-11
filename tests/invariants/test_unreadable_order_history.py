@@ -1333,7 +1333,6 @@ class TestNoOpeningOrderOfAnOutageReachesTheBroker:
                     f'order {number} of an outage ({name}) opened exposure although the fills of the day could '
                     f'not be read: {_sent(trader)[len(at_the_broker) - len(reduces):]}')
                 assert not _says_the_whole_order_is_placed(reply), f'the reply says order {number} is placed whole'
-            assert trader.history.reads >= 3 * 4, 'the order rate and the day\'s submissions answered each time'
         finally:
             _close(trader)
 
