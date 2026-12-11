@@ -55,6 +55,89 @@ def test_scripts_parse(script):
     assert result.returncode == 0, result.stderr
 
 
+# The three scripts bind-mounted into the gateway container. Nothing parsed
+# them until 2026-12-11; a syntax error in run.sh (PID 1) or in the watchdog
+# would have been found by a gateway that did not start. Under every bash
+# there is here: macOS has 3.2 at /bin/bash, the gateway image has 5.x.
+GATEWAY_SCRIPTS = ['scripts/ib-gateway-run.sh', 'scripts/ib_gateway_healthcheck.sh', 'scripts/ib_gateway_watchdog.sh']
+SHELLS = sorted({path for path in ('/bin/bash', shutil.which('bash')) if path and os.path.exists(path)})
+
+
+@pytest.mark.parametrize('shell', SHELLS)
+@pytest.mark.parametrize('script', GATEWAY_SCRIPTS)
+def test_gateway_scripts_parse(script, shell):
+    result = subprocess.run([shell, '-n', str(ROOT / script)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_gateway_scripts_are_mounted_from_the_checkout_read_only():
+    """Why a change to one of them takes effect at the next gateway CONTAINER
+    restart and not before - and why that restart loads it without a build."""
+    import yaml
+    gateway = yaml.safe_load((ROOT / 'docker-compose.yml').read_text())['services']['ib-gateway']
+    for script, inside in (('ib-gateway-run.sh', 'run.sh'), ('ib_gateway_healthcheck.sh', 'mmr-healthcheck.sh'),
+                           ('ib_gateway_watchdog.sh', 'mmr-watchdog.sh')):
+        assert f'./scripts/{script}:/home/ibgateway/scripts/{inside}:ro' in gateway['volumes']
+
+
+def test_the_gateway_service_is_what_it_was():
+    """Compose RECREATES a service whose definition changed, at the next
+    `docker.sh -u`. For the gateway that is a new login from nothing - on a
+    live account an IBKR Mobile approval nobody was expecting. So a change to
+    any key below must be made on purpose: plan the login, then update this
+    test. The gateway recovery (2026-12-11) was built to need none: its
+    settings reach the watchdog through the existing `env_file`, and the
+    directory it shares with trader_service was already mounted in both."""
+    import yaml
+    services = yaml.safe_load((ROOT / 'docker-compose.yml').read_text())['services']
+    gateway, mmr = services['ib-gateway'], services['mmr']
+    assert sorted(gateway) == ['env_file', 'environment', 'healthcheck', 'image', 'mem_limit', 'memswap_limit',
+                               'ports', 'restart', 'volumes'], 'a key of the ib-gateway service changed'
+    assert sorted(gateway['environment']) == [
+        'ALLOW_BLIND_TRADING', 'AUTO_RESTART_TIME', 'BYPASS_WARNING', 'EXISTING_SESSION_DETECTED_ACTION',
+        'READ_ONLY_API', 'RELOGIN_AFTER_TWOFA_TIMEOUT', 'SAVE_TWS_SETTINGS', 'TIME_ZONE', 'TRADING_MODE',
+        'TWOFA_TIMEOUT_ACTION', 'TWS_ACCEPT_INCOMING', 'TWS_PASSWORD', 'TWS_SETTINGS_PATH', 'TWS_USERID', 'TZ',
+        'VNC_SERVER_PASSWORD', 'XVFB_SCREEN'], 'the ib-gateway environment changed: compose will recreate the gateway'
+    assert gateway['volumes'] == [
+        './scripts/ib-gateway-run.sh:/home/ibgateway/scripts/run.sh:ro',
+        './scripts/ib_gateway_healthcheck.sh:/home/ibgateway/scripts/mmr-healthcheck.sh:ro',
+        './scripts/ib_gateway_watchdog.sh:/home/ibgateway/scripts/mmr-watchdog.sh:ro',
+        '${HOME}/.local/share/mmr/tws_settings:/home/ibgateway/tws_settings',
+    ], 'the ib-gateway mounts changed: compose will recreate the gateway'
+    assert gateway['restart'] == 'unless-stopped'        # what turns the watchdog's exit 42 into a restart
+    # How the watchdog's settings arrive (MMR_GATEWAY_UPSTREAM_RECOVERY, ..._LIVE,
+    # MMR_GATEWAY_RECOVERY_DRILL_INTERVAL): every line of .env, with no key here.
+    assert gateway['env_file'] == '.env'
+    assert not any(name.startswith('MMR_GATEWAY') for name in gateway['environment'])
+    # One host directory, seen by both: the gateway's settings directory holds
+    # .mmr-recovery, and the mmr container mounts its parent.
+    assert gateway['environment']['TWS_SETTINGS_PATH'] == '/home/ibgateway/tws_settings'
+    assert '${HOME}/.local/share/mmr:/home/trader/.local/share/mmr' in mmr['volumes']
+    # trader_service's threshold is passed through to the mmr service (and
+    # only there); empty when the host does not set it, which reads as unset.
+    assert mmr['environment']['GATEWAY_LOST_AFTER_S'] == '${GATEWAY_LOST_AFTER_S:-}'
+    assert 'GATEWAY_LOST_AFTER_S' not in gateway['environment']
+
+
+def test_the_templates_name_the_variables_the_watchdog_reads_and_arm_nothing():
+    """A name misspelt in a template arms nothing and says nothing; a line left
+    UNcommented in a template would arm a live gateway by copying a file."""
+    watchdog = (ROOT / 'scripts/ib_gateway_watchdog.sh').read_text()
+    example = (ROOT / '.env.example').read_text()
+    template = (ROOT / 'docker.sh').read_text()
+    for name in ('MMR_GATEWAY_UPSTREAM_RECOVERY', 'MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE',
+                 'MMR_GATEWAY_RECOVERY_DRILL_INTERVAL'):
+        assert '${' + name + ':-}' in watchdog, name
+        assert f'#{name}=' in example, name
+    assert '#MMR_GATEWAY_UPSTREAM_RECOVERY=restart' in template and '#MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1' in template
+    assert '#GATEWAY_LOST_AFTER_S=60' in example
+    assert 'MMR_GATEWAY_RECOVERY_DRILL_INTERVAL' not in template         # a drill value is never generated
+    for text in (example, template):
+        live = [line for line in text.splitlines()
+                if re.match(r'\s*(MMR_GATEWAY_|GATEWAY_LOST_AFTER_S)', line)]
+        assert live == [], live
+
+
 # ── docker.sh against a fake container runtime ───────────────────────────────
 
 DOCKER_HARNESS = r'''

@@ -891,3 +891,84 @@ def test_shutdown_leaves_down_on_disk(tmp_path, monkeypatch):
     assert ib.disconnects == 1 and shut == [True]
     last = _statement(directory)
     assert (last.state, last.boot, last.seq) == ('down', runtime._BOOT_ID, 2)
+
+
+# ---------------------------------------------------------------- end to end, without a service or a gateway
+
+def test_the_statement_the_trader_writes_is_the_one_the_watchdog_counts(tmp_path, monkeypatch, caplog):
+    """The whole chain on the incident: the Trader hears what IB said on
+    2026-12-10 and writes its statements through the real writer; the real
+    bash watchdog reads the file at three checks five minutes apart and
+    requests the restart; and the Trader, reading what the watchdog left,
+    says why its socket is about to drop - with the spell of its own ERROR."""
+    from gateway_watchdog_sandbox import Guard
+    guard = Guard(tmp_path)
+    clock = Clock(monkeypatch)
+    trader = _trader(guard.state)
+    caplog.set_level(logging.WARNING)
+    _incident(trader, clock)
+    texts, clocks = [], []
+    for _check in range(3):
+        for _ in range(10):                                                  # 300 s of pulses between two checks
+            clock.advance(30)
+            trader._publish_gateway_state()
+        texts.append((guard.state / 'upstream_state').read_text())
+        clocks.append(int(clock.wall) + 12)                                  # the check falls 12 s after a pulse
+    result, events = guard.run(texts, now=clocks)
+    assert result.returncode == 42, result.stdout + result.stderr
+    assert [row[0] for row in events] == ['sleep', 'probe', 'reach'] * 3
+    assert 'trader_service reports the IBKR session lost for 300s with the API port up (acts at 600s; 1/3 checks;' \
+        in result.stdout
+    assert (f'IBKR session lost with the API port up (spell {BOOT[:8]}/1 since {int(T0) + 64} lost 900s; 3 checks); '
+            'requesting gateway container restart') in result.stdout
+    assert int(guard.stamp.read_text()) == clocks[2]
+
+    # ... and back: the next statement's write reads what the watchdog left.
+    said = [r.getMessage() for r in caplog.records if 'has been logged out of IBKR' in r.getMessage()]
+    assert len(said) == 1 and f'(spell {BOOT[:8]}/1)' in said[0]             # the ERROR that preceded the restart
+    clock.advance(13)
+    trader.client.ib.connected = False                                       # the container restarts: the socket drops
+    asyncio.run(trader.disconnected_event())
+    assert trader._gateway_marker.drain(10.0)
+    assert _statement(guard.state).state == 'down'
+    announced = [r.getMessage() for r in caplog.records if 'was restarted by its watchdog' in r.getMessage()]
+    assert announced == [
+        'gateway recovery: the gateway container was restarted by its watchdog at 2026-12-10 17:51:03 UTC (the IBKR '
+        f'session was lost with the API port up: {texts[2].strip()}) - that is why the IB socket disconnected']
+    clock.advance(2)
+    block = trader.status()['gateway_recovery']
+    assert block['last_restart'] == {'at': clocks[2], 'cause': 'upstream', 'gateway': 'paper', 'age_s': 3}
+    assert (block['watchdog']['verdict'], block['watchdog']['checks'], block['watchdog']['policy']) == \
+        ('restart-requested', 3, 'restart')
+    assert block['state'] == 'down'
+
+
+def test_a_report_only_gateway_is_named_in_the_trader_s_error(tmp_path, monkeypatch, caplog):
+    """Live, not armed: the watchdog publishes its policy at start, the
+    trader reads it beside its statement, and the ERROR says nothing will be
+    restarted and what would arm it."""
+    from gateway_watchdog_sandbox import Guard
+    guard = Guard(tmp_path)
+    clock = Clock(monkeypatch)
+    started, _ = guard.run([None], mode='live', now=int(clock.wall), checks=0)      # the monitor starts; no check yet
+    assert 'IBKR-session recovery: REPORT ONLY on this live gateway' in started.stdout
+    trader = _trader(guard.state, mode='live')
+    caplog.set_level(logging.ERROR)
+    _incident(trader, clock)
+    for _ in range(20):
+        clock.advance(30)
+        trader._publish_gateway_state()
+    said = [r.getMessage() for r in caplog.records if 'has been logged out of IBKR' in r.getMessage()]
+    assert len(said) == 1
+    assert ('the watchdog is REPORT ONLY on this gateway (live-not-armed) and will restart nothing; '
+            'MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it. By hand:') in said[0]
+    # the watchdog, for its part, reads that statement and restarts nothing
+    texts = []
+    for _check in range(3):
+        for _ in range(10):
+            clock.advance(30)
+            trader._publish_gateway_state()
+        texts.append((guard.state / 'upstream_state').read_text())
+    result, _ = guard.run(texts, mode='live', now=[int(clock.wall) - 600, int(clock.wall) - 300, int(clock.wall)])
+    assert result.returncode == 0 and 'a restart would be requested now; not intervening' in result.stdout
+    assert not guard.stamp.exists()
