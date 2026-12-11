@@ -41,13 +41,25 @@ WHAT IS STATED
     section; the sections before it start the paper account from the file alone. Live is
     the mode in which these settings guard real money.
 
+    ON A SERVICE THAT IS UP. A constructed Trader has no risk gate: ``Trader.connect()``
+    builds it, from the limits it loads at that moment. "The limit loaded" above is what the
+    TEST reads back from the file it wrote, and says nothing about the limits an order is
+    judged with. So the risk-limit statement is made once more on the gate a STARTED Trader
+    holds - and the three policy values on that Trader, after its start - in either mode
+    and each way of naming it (``TestWrittenCorrectlyIsInForceOnAServiceThatIsUp``, in the
+    last section).
+
 Nothing here connects to anything; the Trader is constructed and never started.
+That one class is the exception, and says so: there the Trader's own ``connect()`` runs, on
+tests/trader_connect_harness.py. Its gateway is scripted and the four ZMQ endpoints are
+recorders - still no socket is opened, and nothing is written outside pytest's tmp directory.
 """
 import asyncio
 import contextlib
 import dataclasses
 import datetime as dt
 import inspect
+import shutil
 from pathlib import Path
 from typing import NamedTuple, Optional
 
@@ -61,6 +73,7 @@ from trader.config import MMRConfig
 from trader.container import Container
 from trader.trading.risk_gate import RiskLimits
 from trader.trading.trading_runtime import Trader
+from trader_connect_harness import Stage
 
 TEMPLATE = Path(__file__).resolve().parents[2] / 'config_defaults' / 'trader.yaml'
 
@@ -536,6 +549,122 @@ class TestWrittenCorrectlyIsInForceInEitherMode:
             trader = start(site, {**mode, SECTION: limits})
             assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
             assert dataclasses.asdict(RiskLimits.load(str(site[1]))) == limits
+
+
+# ── ... and on a service that is UP ──────────────────────────────────────────────────────────
+# (added in review - nothing above this line was edited)
+#
+# Every risk-limit statement above is `RiskLimits.load(<the file>) == limits`: a call the TEST
+# makes on the file it has just written. Of the Trader that was started only the account is read,
+# and a constructed Trader has no gate at all. The limits reach an order through one line of
+# `Trader.connect()`, which builds the gate from what `RiskLimits.load()` returns at that moment.
+# No test of this file ran it, and outside this file the limits of a started gate were read for
+# a PAPER service only. So a Trader that judges with the code defaults when it is live passed
+# this file whole - written as an expression in that line, or as a statement after it, which no
+# pin of the line's syntax sees either. Started for real with max_open_orders 3 and
+# max_daily_loss 250 written, the live Trader on U999 judged with 15 and 1000; the paper one
+# with 3 and 250.
+#
+# The same holds one step on: the three policy values are read above from a Trader that was
+# constructed, and a start that put the shipped gate, threshold or time-to-live back for the live
+# account would not be seen either.
+#
+# So both are stated on a service that is UP. The template, with the mode and the values written,
+# sits at the default path of the harness's sandbox - where a host start and the container both
+# have their file, and the one the limits are loaded from; the real `Trader.connect()` runs on
+# tests/trader_connect_harness.py, against a scripted gateway whose login manages the account of
+# that mode and no other; and the first setup of the connection is left to finish. What is read
+# is what an order is judged with from then on: the limits of the gate the Trader HOLDS, and the
+# three values where `in_force` reads them.
+
+# Each of the eight is stricter than its code default - so none of them is that default, and no
+# limit a service judges with can be right by coincidence.
+STRICT_LIMITS = {'max_position_size_pct': 0.02, 'max_daily_loss': 250.0, 'max_open_orders': 3,
+                 'max_signals_per_hour': 4, 'max_leverage': 0.5, 'min_margin_cushion': 0.25,
+                 'max_daily_open_notional': 35000.0, 'max_daily_open_notional_per_strategy': 10000.0}
+# A start is a real one - a tenth of a second or two - and each statement is made six times over.
+_EACH_START = settings(max_examples=8, deadline=None)
+
+
+@contextlib.contextmanager
+def a_service_that_is_up(site, tmp_path_factory, how: str, changes: dict):
+    """trader_service.py as far as a service that is UP, told its mode ``how``: the template
+    with ``changes`` applied, written where a service reads it by default, loaded by the real
+    Container, resolved into the real Trader, started by its real ``connect()`` and left to
+    finish the first setup of its connection. Yields that Trader; the service is torn down
+    when the block ends."""
+    template, _ = site
+    way = WAYS[how]
+    root = tmp_path_factory.mktemp('up')
+    with pytest.MonkeyPatch.context() as patch:
+        stage = Stage(root, patch)
+        try:
+            document = dict(template)
+            document.update(
+                trading_mode=way.in_the_file, root_directory=str(root), config_file=str(stage.config_path),
+                logfile=str(root / 'trader.log'), duckdb_path=str(root / 'mmr.duckdb'),
+                history_duckdb_path=str(root / 'history.duckdb'))
+            document.update(changes)
+            stage.config_path.write_text(yaml.safe_dump(document))
+            trader = stage.build(config=str(stage.config_path), managed=(way.account,),
+                                 env={} if way.variable is None else {'TRADING_MODE': way.variable})
+            trader.connect()
+            assert stage.settle(lambda: trader.scheduler is not None), 'the first setup of the connection never finished'
+            yield trader
+        finally:
+            stage.close()
+            shutil.rmtree(root, ignore_errors=True)         # a megabyte of stores a start, a hundred starts a run
+
+
+class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
+    def test_a_trader_that_was_only_constructed_has_no_gate_to_hold_a_limit(self, site):
+        """Why the statements above could not be about the gate: there is none until the
+        service is started."""
+        trader = start(site, {SECTION: STRICT_LIMITS})
+        assert trader is not REFUSED and trader.risk_gate is None
+
+    def test_the_limits_tried_in_every_run_are_each_stricter_than_the_code_default(self):
+        defaults = dataclasses.asdict(RiskLimits())
+        assert set(STRICT_LIMITS) == set(defaults)
+        for name, default in defaults.items():
+            if name.startswith('max_daily_open_notional'):
+                assert default == 0 and STRICT_LIMITS[name] > 0         # a turnover cap: 0 is OFF
+            elif name == 'min_margin_cushion':
+                assert STRICT_LIMITS[name] > default                    # a floor
+            else:
+                assert STRICT_LIMITS[name] < default, name              # a ceiling
+        assert (defaults['max_open_orders'], defaults['max_daily_loss']) == (15, 1000.0)
+
+    @EVERY_WAY
+    @given(limits=any_risk_limits)
+    @example(limits=STRICT_LIMITS)
+    @_EACH_START
+    def test_every_risk_limit_written_under_its_section_is_a_limit_the_gate_judges_with(
+            self, site, tmp_path_factory, how, limits):
+        """For ALL eight limits written, in either mode and each way of naming it: the gate
+        of the service that is up - on the account of that mode - holds exactly them."""
+        with a_service_that_is_up(site, tmp_path_factory, how, {SECTION: limits}) as trader:
+            assert on_the_account_it_was_told(trader, how)
+            held = dataclasses.asdict(trader.risk_gate.limits)
+            judged_with_another = {name: (held[name], written) for name, written in limits.items() if held[name] != written}
+            assert held == limits, (f'{how}: the service on {trader.ib_account} judges with a limit that is not the one '
+                                    f'written - (in force, written) = {judged_with_another}')
+
+    @EVERY_WAY
+    @given(gate=st.booleans(), threshold=st.one_of(st.just(0), positive_money), hours=positive_hours)
+    @example(gate=True, threshold=5000, hours=1.5)      # what an operator going live writes: all three, strict
+    @example(gate=True, threshold=0, hours=24)          # each one alone beside the shipped values of the others
+    @example(gate=False, threshold=5000, hours=24)
+    @example(gate=False, threshold=0, hours=1.5)
+    @settings(max_examples=4, deadline=None)
+    def test_every_policy_value_written_in_the_file_is_in_force_once_the_service_is_up(
+            self, site, tmp_path_factory, how, gate, threshold, hours):
+        """The gate, the threshold and the time-to-live, read where they are read above -
+        from the Trader, and for the tier from its real enforcement point - AFTER the start."""
+        with a_service_that_is_up(site, tmp_path_factory, how, {GATE: gate, TIER: threshold, TTL: hours}) as trader:
+            assert on_the_account_it_was_told(trader, how)
+            assert trader.require_proposal_approval is gate
+            assert in_force(trader, GATE, gate) and in_force(trader, TIER, threshold) and in_force(trader, TTL, hours)
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
