@@ -1,0 +1,1025 @@
+"""The contracts of trader.data.fill_pairing, tested as code.
+
+A contract is only worth what it refuses. This file
+
+  * hands each contract a WRONG answer and checks that it says no - the
+    swapped weights, the plain mean, the flipped sign, the missing cap, a
+    share or a dollar lost between the fills and the report;
+  * replaces each arithmetic step with a wrong implementation and checks that
+    the ledger refuses to answer (`deal.PostContractError`) instead of
+    reporting the wrong number;
+  * checks the other direction: on the arithmetic as it is, no contract fires
+    for any input - a contract that is stricter than the code would turn a
+    report that works today into an exception;
+  * pins the tolerance of each statement from both sides, and the edges of the
+    range the statements are made over.
+
+The properties that say what the ledger must do are the spec
+(tests/invariants/test_fill_pairing.py). This file is about the verifier.
+"""
+import datetime as dt
+import math
+import sys
+
+import deal
+import pytest
+from deal import introspection
+from hypothesis import given, settings, strategies as st
+
+from trader.data import fill_pairing as fp
+from trader.data.fill_pairing import (FLAT_SHARES, closed_against_lot, extended_lot,
+                                      fill_price_or_none, fill_quantity_or_none, merged_exit,
+                                      pair_fills_long_only, summed_pnl)
+
+T0 = dt.datetime(2026, 11, 13, 10, 0)
+REL = 1e-12                     # the relative tolerance the contracts state
+_SETTINGS = settings(max_examples=300, deadline=None)
+
+
+def _row(action, quantity, price, order=None, *, strategy='orb_a', conid=1, seconds=0):
+    return (strategy, conid, action, quantity, price, T0 + dt.timedelta(seconds=seconds), order)
+
+
+# ---------------------------------------------------------------------------
+# Adding to a lot
+# ---------------------------------------------------------------------------
+
+class TestExtendedLot:
+
+    def test_the_basis_is_weighted_by_the_shares_at_each_price(self):
+        assert extended_lot(100.0, 10.0, 10.0, 20.0) == (110.0, pytest.approx(1200.0 / 110))
+        assert extended_lot(10.0, 20.0, 100.0, 10.0) == (110.0, pytest.approx(1200.0 / 110))
+        assert extended_lot(1.0, 5.0, 3.0, 5.0) == (4.0, 5.0)
+        assert extended_lot(0.5, 100.0, 0.25, 130.0) == (0.75, pytest.approx(110.0))
+
+    @pytest.mark.parametrize('held_px, px', [(None, 20.0), (10.0, None), (None, None)])
+    def test_an_unknown_price_on_either_side_leaves_the_basis_unknown(self, held_px, px):
+        assert extended_lot(100.0, held_px, 10.0, px) == (110.0, None)
+
+    @pytest.mark.parametrize('wrong', [
+        (110.0, 100 / 110 * 20.0 + 10 / 110 * 10.0),       # weights swapped: 19.09
+        (110.0, 15.0),                                      # a plain mean
+        (110.0, 10.0),                                      # the basis did not move
+        (110.0, 20.0),                                      # the basis became the new price
+        (110.0, None),                                      # known prices, no basis
+        (100.0, 1200.0 / 110),                              # the shares bought are missing
+        (120.0, 1200.0 / 110),
+        (110.0, -1200.0 / 110),
+    ])
+    def test_the_contract_refuses_a_lot_that_lost_or_invented_cost_or_shares(self, wrong):
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, 20.0, (110.0, 1200.0 / 110)) is True
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, 20.0, wrong) is False
+
+    def test_the_contract_refuses_a_basis_when_a_price_is_unknown(self):
+        assert fp._lot_keeps_its_cost(100.0, None, 10.0, 20.0, (110.0, None)) is True
+        assert fp._lot_keeps_its_cost(100.0, None, 10.0, 20.0, (110.0, 20.0)) is False
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, None, (110.0, 10.0)) is False
+        assert fp._lot_keeps_its_cost(100.0, None, 10.0, 20.0, (111.0, None)) is False
+
+    def test_the_cost_statement_holds_to_one_part_in_a_trillion(self):
+        basis = 1200.0 / 110
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, 20.0, (110.0, basis * (1 + 0.5 * REL))) is True
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, 20.0, (110.0, basis * (1 - 0.5 * REL))) is True
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, 20.0, (110.0, basis * (1 + 2 * REL))) is False
+        assert fp._lot_keeps_its_cost(100.0, 10.0, 10.0, 20.0, (110.0, basis * (1 - 2 * REL))) is False
+
+    @pytest.mark.parametrize('held_qty, held_px, qty, px', [
+        (1e300, 10.0, 10.0, 20.0), (100.0, 1e-300, 10.0, 20.0), (100.0, 10.0, 1e-12, 20.0),
+        (100.0, 10.0, 10.0, 1e16), (math.inf, 10.0, 10.0, 20.0), (100.0, math.nan, 10.0, 20.0),
+        (1e-12, 10.0, 10.0, 20.0), (100.0, 1e16, 10.0, 20.0), (100.0, 10.0, 1e16, 20.0),
+        (100.0, 10.0, 10.0, 1e-12),
+    ])
+    def test_outside_the_book_range_the_cost_statement_is_silent(self, held_qty, held_px, qty, px):
+        # Whichever of the four numbers is not ledger-sized, whatever basis is claimed.
+        assert fp._lot_keeps_its_cost(held_qty, held_px, qty, px, (held_qty + qty, 12345.0)) is True
+        assert fp._lot_is_the_same_bought_in_halves(held_qty, held_px, qty, px, (held_qty + qty, 12345.0)) is True
+
+    @pytest.mark.parametrize('edge', [1e-9, 1e15])
+    def test_the_edges_of_the_book_range_are_inside_it(self, edge):
+        assert fp._of_book_size(edge) is True
+        assert fp._lot_keeps_its_cost(edge, edge, edge, edge, (edge + edge, edge * 3)) is False
+        assert fp._lot_is_the_same_bought_in_halves(edge, edge, edge, edge, (edge + edge, edge * 3)) is False
+
+    def test_an_error_is_within_its_allowance_up_to_and_including_it(self):
+        assert fp._within(0.0, 0.0) is True             # an exact answer, no allowance needed
+        assert fp._within(1e-9, 1e-9) is True and fp._within(-1e-9, 1e-9) is True
+        assert fp._within(0.5, 1.0) is True and fp._within(-0.5, 1.0) is True
+        assert fp._within(math.nextafter(1e-9, 1.0), 1e-9) is False
+        assert fp._within(-1.5, 1.0) is False and fp._within(1e-300, 0.0) is False
+        assert fp._within(math.nan, 1.0) is False and fp._within(math.inf, 1e300) is False
+
+    def test_the_book_range(self):
+        assert fp._of_book_size(1.0, 2.5, 1e-9, 1e15) is True
+        assert fp._of_book_size() is True
+        for outside in (0.0, -1.0, 9.99e-10, 1.01e15, math.inf, -math.inf, math.nan):
+            assert fp._of_book_size(outside) is False
+            assert fp._of_book_size(1.0, outside) is False
+            assert fp._of_book_size(outside, 1.0) is False
+
+    @pytest.mark.parametrize('wrong', [(110.0, 15.0), (110.0, 19.09), (110.5, 1200.0 / 110),
+                                       (110.0, 1200.0 / 110 * (1 + 2 * REL))])
+    def test_the_contract_refuses_a_lot_that_two_halves_would_not_make(self, wrong):
+        assert fp._lot_is_the_same_bought_in_halves(100.0, 10.0, 10.0, 20.0, (110.0, 1200.0 / 110)) is True
+        assert fp._lot_is_the_same_bought_in_halves(100.0, 10.0, 10.0, 20.0, wrong) is False
+
+    def test_the_halves_statement_is_silent_about_an_unknown_basis(self):
+        assert fp._lot_is_the_same_bought_in_halves(100.0, None, 10.0, 20.0, (110.0, None)) is True
+        assert fp._lot_is_the_same_bought_in_halves(100.0, 10.0, 10.0, None, (110.0, None)) is True
+        assert fp._lot_is_the_same_bought_in_halves(100.0, 10.0, 10.0, 20.0, (110.0, None)) is True
+        # One unknown price is enough, whatever basis is claimed beside it (the
+        # cost statement refuses that claim; this one has nothing to compare).
+        assert fp._lot_is_the_same_bought_in_halves(100.0, None, 10.0, 20.0, (110.0, 15.0)) is True
+        assert fp._lot_is_the_same_bought_in_halves(100.0, 10.0, 10.0, None, (110.0, 15.0)) is True
+
+    def test_the_halves_statement_holds_to_one_part_in_a_trillion(self):
+        basis = 1200.0 / 110
+        for shares, cost, same in ((110.0 * (1 + 0.5 * REL), basis, True), (110.0 * (1 + 2 * REL), basis, False),
+                                   (110.0, basis * (1 + 0.5 * REL), True), (110.0, basis * (1 - 0.5 * REL), True),
+                                   (110.0, basis * (1 + 2 * REL), False), (110.0, basis * (1 - 2 * REL), False)):
+            assert fp._lot_is_the_same_bought_in_halves(100.0, 10.0, 10.0, 20.0, (shares, cost)) is same
+
+    @pytest.mark.parametrize('held_qty, qty', [(0.0, 1.0), (-1.0, 1.0), (math.nan, 1.0), (1.0, 0.0),
+                                               (1.0, -1.0), (1.0, math.inf), (1.0, math.nan)])
+    def test_a_lot_without_shares_or_a_fill_without_a_finite_quantity_is_refused(self, held_qty, qty):
+        with pytest.raises(deal.PreContractError):
+            extended_lot(held_qty, 10.0, qty, 20.0)
+
+    def test_a_lot_that_overflowed_is_still_answered(self):
+        # What the arithmetic always did with absurd sizes; the contract is silent.
+        assert extended_lot(math.inf, 10.0, 5.0, 20.0)[0] == math.inf
+        assert extended_lot(1e308, 10.0, 1e308, 20.0) == (math.inf, 0.0)
+
+
+# ---------------------------------------------------------------------------
+# Closing against a lot
+# ---------------------------------------------------------------------------
+
+class TestClosedAgainstLot:
+
+    def test_a_sell_within_the_lot_closes_what_was_sold(self):
+        assert closed_against_lot(10.0, 100.0, 4.0, 105.0) == (4.0, pytest.approx(20.0), 6.0)
+        assert closed_against_lot(10.0, 100.0, 4.0, 95.0) == (4.0, pytest.approx(-20.0), 6.0)
+        assert closed_against_lot(10.0, 100.0, 10.0, 100.0) == (10.0, 0.0, 0.0)
+
+    def test_a_sell_beyond_the_lot_closes_the_lot_and_no_more(self):
+        assert closed_against_lot(10.0, 100.0, 15.0, 110.0) == (10.0, pytest.approx(100.0), 0.0)
+        assert closed_against_lot(0.5, 100.0, 1e6, 110.0) == (0.5, pytest.approx(5.0), 0.0)
+
+    @pytest.mark.parametrize('held_px, px', [(None, 110.0), (100.0, None), (None, None)])
+    def test_an_unknown_price_withholds_the_pnl_and_still_closes_the_shares(self, held_px, px):
+        assert closed_against_lot(10.0, held_px, 4.0, px) == (4.0, None, 6.0)
+
+    def test_a_pnl_that_is_not_a_finite_number_is_unknown(self):
+        huge = 1.7976931348623155e308                       # a price just below the unset sentinel
+        assert closed_against_lot(1e9, 1e-9, 1e9, huge) == (1e9, None, 0.0)
+        assert closed_against_lot(1e9, huge, 1e9, 1e-9) == (1e9, None, 0.0)
+        assert closed_against_lot(10.0, math.nan, 4.0, 110.0) == (4.0, None, 6.0)
+        assert closed_against_lot(1.0, 1e-9, 1.0, huge)[1] == pytest.approx(huge)   # finite: reported
+
+    RIGHT = (4.0, 20.0, 6.0)
+
+    @pytest.mark.parametrize('wrong', [
+        (5.0, 25.0, 5.0),                                   # more shares than the fill sold
+        (0.0, 0.0, 10.0),                                   # nothing closed
+        (-4.0, -20.0, 14.0),
+        (4.0, 20.0, -6.0),                                  # a negative lot
+        (4.0, 20.0, 0.0),                                   # emptied by a fill that did not cover it
+        (4.0, -20.0, 6.0),                                  # the sign flipped
+        (4.0, 0.0, 6.0),
+        (4.0, 20.0001, 6.0),                                # a hundredth of a cent
+        (4.0, None, 6.0),                                   # both prices known, no PnL
+        (4.0, math.inf, 6.0),
+        (4.0, math.nan, 6.0),
+    ])
+    def test_the_contract_refuses_a_close_outside_the_lot_or_a_wrong_pnl(self, wrong):
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, 105.0, self.RIGHT) is True
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, 105.0, wrong) is False
+
+    def test_the_contract_refuses_a_close_of_more_than_the_lot_holds(self):
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 15.0, 110.0, (10.0, 100.0, 0.0)) is True
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 15.0, 110.0, (15.0, 150.0, -5.0)) is False
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 15.0, 110.0, (15.0, 150.0, 0.0)) is False
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 15.0, 110.0, (10.0, 100.0, 5.0)) is False
+        # a fill of exactly the lot empties it
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 10.0, 110.0, (10.0, 100.0, 0.0)) is True
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 10.0, 110.0, (10.0, 100.0, 1e-12)) is False
+
+    def test_the_contract_refuses_a_pnl_when_a_price_is_unknown(self):
+        assert fp._close_stays_within_the_lot(10.0, None, 4.0, 105.0, (4.0, None, 6.0)) is True
+        assert fp._close_stays_within_the_lot(10.0, None, 4.0, 105.0, (4.0, 20.0, 6.0)) is False
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, None, (4.0, 0.0, 6.0)) is False
+
+    def test_the_sign_of_a_pnl_is_judged_at_any_size(self):
+        """Outside the book range the money statement is silent, the sign is
+        not: a sale above the basis never loses, one below it never gains, and
+        one at the basis does neither."""
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 105.0, (4.0, 20.0, 1e300)) is True
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 105.0, (4.0, 123.0, 1e300)) is True
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 105.0, (4.0, -20.0, 1e300)) is False
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 105.0, (4.0, -1e-9, 1e300)) is False
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 95.0, (4.0, 20.0, 1e300)) is False
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 95.0, (4.0, 0.5, 1e300)) is False
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 95.0, (4.0, -20.0, 1e300)) is True
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 100.0, (4.0, 0.0, 1e300)) is True
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 100.0, (4.0, 5.0, 1e300)) is False
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 100.0, (4.0, -5.0, 1e300)) is False
+        # Unknown because not finite: allowed outside the range, not inside it.
+        assert fp._close_stays_within_the_lot(1e300, 100.0, 4.0, 105.0, (4.0, None, 1e300)) is True
+
+    def test_a_pnl_too_small_to_represent_is_zero_and_that_is_no_violation(self):
+        # (1e-200 - 2e-200) x 1e-200 underflows to -0.0; (2e-200 - 1e-200) x 1e-200 to 0.0.
+        assert closed_against_lot(1.0, 2e-200, 1e-200, 1e-200) == (1e-200, 0.0, 1.0)
+        assert closed_against_lot(1.0, 1e-200, 1e-200, 2e-200) == (1e-200, 0.0, 1.0)
+        assert fp._close_stays_within_the_lot(1.0, 2e-200, 1e-200, 1e-200, (1e-200, -0.0, 1.0)) is True
+        assert fp._close_stays_within_the_lot(1.0, 1e-200, 1e-200, 2e-200, (1e-200, 0.0, 1.0)) is True
+
+    @pytest.mark.parametrize('held_qty, held_px, qty, px', [
+        # one of the four numbers at a time is not ledger-sized, too large or too small
+        (1e16, 100.0, 4.0, 105.0), (1e-12, 100.0, 4.0, 105.0),
+        (10.0, 1e16, 4.0, 1e15), (10.0, 1e-12, 4.0, 105.0),
+        (10.0, 100.0, 1e16, 105.0), (10.0, 100.0, 1e-12, 105.0),
+        (10.0, 100.0, 4.0, 1e16), (10.0, 100.0, 4.0, 1e-12),
+    ])
+    def test_outside_the_book_range_the_money_statement_is_silent(self, held_qty, held_px, qty, px):
+        close_qty = min(qty, held_qty)
+        # The right sign and the wrong amount: only the money statement could refuse it.
+        claimed = (close_qty, math.copysign(1e-30, px - held_px), held_qty - close_qty)
+        assert fp._close_stays_within_the_lot(held_qty, held_px, qty, px, claimed) is True
+        assert fp._close_is_the_same_sold_in_halves(held_qty, held_px, qty, px, claimed) is True
+        # ... and it would: the same claim about ledger-sized numbers is refused by both.
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, 105.0, (4.0, 1e-30, 6.0)) is False
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, 105.0, (4.0, 1e-30, 6.0)) is False
+
+    def test_the_money_statement_holds_to_one_part_in_a_trillion_of_the_turnover(self):
+        turnover = 4.0 * (100.0 + 105.0)
+        for delta, accepted in ((0.5 * REL * turnover, True), (-0.5 * REL * turnover, True),
+                                (2 * REL * turnover, False), (-2 * REL * turnover, False)):
+            assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, 105.0, (4.0, 20.0 + delta, 6.0)) is accepted
+
+    @pytest.mark.parametrize('wrong', [(4.0, 21.0, 6.0), (3.0, 20.0, 6.0), (4.0, 20.0, 5.0),
+                                       (4.0, 20.0 + 2 * REL * 820.0, 6.0), (4.0 * (1 + 2 * REL), 20.0, 6.0),
+                                       (4.0, 20.0, 6.0 + 2 * REL * 10.0)])
+    def test_the_contract_refuses_a_close_that_two_halves_would_not_make(self, wrong):
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, 105.0, self.RIGHT) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, 105.0, wrong) is False
+
+    def test_two_halves_of_an_oversized_sell_close_the_lot_once(self):
+        # 15 against 10 in halves of 7.5: the first closes 7.5, the second the other 2.5.
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 15.0, 110.0, (10.0, 100.0, 0.0)) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 15.0, 110.0, (10.0, 75.0, 0.0)) is False
+        # 30 against 10: the first half closes everything; the second finds nothing.
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 30.0, 110.0, (10.0, 100.0, 0.0)) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 30.0, 110.0, (10.0, 200.0, 0.0)) is False
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 30.0, 110.0, (20.0, 100.0, 0.0)) is False
+
+    def test_the_halves_statement_is_silent_without_a_pnl_or_outside_the_book_range(self):
+        assert fp._close_is_the_same_sold_in_halves(10.0, None, 4.0, 105.0, (4.0, None, 6.0)) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, None, (4.0, None, 6.0)) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, 105.0, (4.0, None, 6.0)) is True
+        assert fp._close_is_the_same_sold_in_halves(1e300, 100.0, 4.0, 105.0, (4.0, 999.0, 1e300)) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, 1e16, (4.0, 999.0, 6.0)) is True
+        # One unknown price is enough, whatever PnL is claimed beside it.
+        assert fp._close_is_the_same_sold_in_halves(10.0, None, 4.0, 105.0, (4.0, 20.0, 6.0)) is True
+        assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, None, (4.0, 20.0, 6.0)) is True
+
+    def test_the_halves_statement_holds_to_one_part_in_a_trillion(self):
+        turnover = 4.0 * (100.0 + 105.0)
+        for claimed, same in (((4.0 * (1 + 0.5 * REL), 20.0, 6.0), True),
+                              ((4.0, 20.0 + 0.5 * REL * turnover, 6.0), True),
+                              ((4.0, 20.0 - 0.5 * REL * turnover, 6.0), True),
+                              ((4.0, 20.0, 6.0 + 0.5 * REL * 10.0), True),
+                              ((4.0, 20.0, 6.0 - 0.5 * REL * 10.0), True),
+                              ((4.0, 20.0 - 2 * REL * turnover, 6.0), False),
+                              ((4.0, 20.0, 6.0 - 2 * REL * 10.0), False)):
+            assert fp._close_is_the_same_sold_in_halves(10.0, 100.0, 4.0, 105.0, claimed) is same
+
+    @pytest.mark.parametrize('held_qty, qty', [(0.0, 1.0), (-1.0, 1.0), (math.nan, 1.0), (1.0, 0.0),
+                                               (1.0, -1.0), (1.0, math.inf), (1.0, math.nan)])
+    def test_a_lot_without_shares_or_a_fill_without_a_finite_quantity_is_refused(self, held_qty, qty):
+        with pytest.raises(deal.PreContractError):
+            closed_against_lot(held_qty, 100.0, qty, 105.0)
+
+    def test_a_lot_that_overflowed_is_still_answered(self):
+        assert closed_against_lot(math.inf, 100.0, 4.0, 105.0) == (4.0, pytest.approx(20.0), math.inf)
+
+
+# ---------------------------------------------------------------------------
+# Merging the partial fills of one exit
+# ---------------------------------------------------------------------------
+
+class TestMergedExit:
+
+    def test_the_exit_price_is_weighted_by_the_shares_at_each_price(self):
+        assert merged_exit(30.0, 12.0, 50.0, 12.5) == (80.0, pytest.approx(12.3125))
+        assert merged_exit(1.0, 100.0, 3.0, 104.0) == (4.0, pytest.approx(103.0))
+
+    @pytest.mark.parametrize('trade_px, px', [(None, 12.5), (12.0, None), (None, None)])
+    def test_one_unpriced_partial_leaves_the_exit_price_unknown(self, trade_px, px):
+        assert merged_exit(30.0, trade_px, 50.0, px) == (80.0, None)
+
+    @pytest.mark.parametrize('wrong', [
+        (80.0, 12.25),                                      # a plain mean
+        (80.0, (12.0 * 50 + 12.5 * 30) / 80),               # weights swapped
+        (80.0, 12.0), (80.0, 12.5), (80.0, None),
+        (50.0, 12.3125), (30.0, 12.3125), (81.0, 12.3125),
+        (80.0, 12.3125 * (1 + 2 * REL)), (80.0, 12.3125 * (1 - 2 * REL)),
+    ])
+    def test_the_contract_refuses_an_exit_that_lost_or_invented_notional_or_shares(self, wrong):
+        assert fp._exit_keeps_its_notional(30.0, 12.0, 50.0, 12.5, (80.0, 12.3125)) is True
+        assert fp._exit_keeps_its_notional(30.0, 12.0, 50.0, 12.5, (80.0, 12.3125 * (1 + 0.5 * REL))) is True
+        assert fp._exit_keeps_its_notional(30.0, 12.0, 50.0, 12.5, wrong) is False
+
+    def test_the_contract_refuses_an_exit_price_when_a_partial_is_unpriced(self):
+        assert fp._exit_keeps_its_notional(30.0, None, 50.0, 12.5, (80.0, None)) is True
+        assert fp._exit_keeps_its_notional(30.0, None, 50.0, 12.5, (80.0, 12.5)) is False
+        assert fp._exit_keeps_its_notional(30.0, 12.0, 50.0, None, (80.0, 12.0)) is False
+        assert fp._exit_keeps_its_notional(30.0, None, 50.0, 12.5, (81.0, None)) is False
+
+    @pytest.mark.parametrize('trade_qty, trade_px, close_qty, px', [
+        (1e300, 12.0, 50.0, 12.5), (30.0, 12.0, 50.0, 1e-12), (1e-12, 12.0, 50.0, 12.5),
+        (30.0, 1e16, 50.0, 12.5), (30.0, 1e-12, 50.0, 12.5), (30.0, 12.0, 1e16, 12.5),
+        (30.0, 12.0, 1e-12, 12.5), (30.0, 12.0, 50.0, 1e16),
+    ])
+    def test_outside_the_book_range_the_notional_statement_is_silent(self, trade_qty, trade_px,
+                                                                     close_qty, px):
+        assert fp._exit_keeps_its_notional(trade_qty, trade_px, close_qty, px,
+                                           (trade_qty + close_qty, 999.0)) is True
+
+    @pytest.mark.parametrize('trade_qty, close_qty', [(0.0, 1.0), (-1.0, 1.0), (math.nan, 1.0),
+                                                      (1.0, 0.0), (1.0, math.inf), (1.0, math.nan)])
+    def test_an_exit_without_shares_is_refused(self, trade_qty, close_qty):
+        with pytest.raises(deal.PreContractError):
+            merged_exit(trade_qty, 12.0, close_qty, 12.5)
+
+    def test_the_pnl_of_an_exit_is_the_sum_of_its_partials(self):
+        assert summed_pnl(20.0, -5.5) == 14.5
+        assert summed_pnl(0.0, 0.0) == 0.0
+        assert summed_pnl(math.inf, 1.0) == math.inf        # an overflowed total is not hidden
+
+    @pytest.mark.parametrize('trade_pnl, pnl', [(None, 5.0), (20.0, None), (None, None)])
+    def test_one_unknown_partial_makes_the_pnl_of_the_exit_unknown(self, trade_pnl, pnl):
+        assert summed_pnl(trade_pnl, pnl) is None
+
+    def test_the_contract_refuses_a_pnl_that_is_not_the_sum(self):
+        assert fp._pnl_is_summed_or_unknown(20.0, -5.5, 14.5) is True
+        assert fp._pnl_is_summed_or_unknown(20.0, -5.5, 25.5) is False
+        assert fp._pnl_is_summed_or_unknown(20.0, -5.5, None) is False
+        assert fp._pnl_is_summed_or_unknown(None, -5.5, None) is True
+        assert fp._pnl_is_summed_or_unknown(20.0, None, None) is True
+        assert fp._pnl_is_summed_or_unknown(None, -5.5, -5.5) is False
+        assert fp._pnl_is_summed_or_unknown(20.0, None, 20.0) is False
+
+    @pytest.mark.parametrize('trade_pnl, pnl', [(math.nan, 1.0), (1.0, math.nan), (1.0, math.inf),
+                                                (1.0, -math.inf)])
+    def test_a_pnl_that_is_not_a_number_is_refused(self, trade_pnl, pnl):
+        with pytest.raises(deal.PreContractError):
+            summed_pnl(trade_pnl, pnl)
+
+
+# ---------------------------------------------------------------------------
+# Which rows are fills, and at what price
+# ---------------------------------------------------------------------------
+
+class TestFillRows:
+
+    @pytest.mark.parametrize('quantity, shares', [
+        (1, 1.0), (10.5, 10.5), (5e-324, 5e-324), (1e300, 1e300), ('7', 7.0), (' 2.5 ', 2.5),
+    ])
+    def test_a_positive_finite_quantity_is_the_shares_moved(self, quantity, shares):
+        assert fill_quantity_or_none(quantity) == shares
+
+    @pytest.mark.parametrize('quantity', [0, 0.0, -0.0, -1, -1e-300, math.nan, math.inf, -math.inf,
+                                          True, False, None, '', 'ten', 'nan', 'inf', 10 ** 400,
+                                          [], [1.0], {}, object()], ids=repr)
+    def test_anything_else_is_not_a_fill(self, quantity):
+        assert fill_quantity_or_none(quantity) is None
+
+    @pytest.mark.parametrize('price, proven', [
+        (10.0, 10.0), (1, 1.0), ('12.5', 12.5), (5e-324, 5e-324),
+        (math.nextafter(sys.float_info.max, 0.0), math.nextafter(sys.float_info.max, 0.0)),
+    ])
+    def test_a_positive_finite_price_below_the_sentinel_is_proven(self, price, proven):
+        assert fill_price_or_none(price) == proven
+        assert fill_price_or_none(price, price_evaluable=True) == proven
+
+    @pytest.mark.parametrize('price', [None, 0, 0.0, -0.0, -1.0, math.nan, math.inf, -math.inf,
+                                       sys.float_info.max, True, False, 'missing', '', 10 ** 400,
+                                       [], object()], ids=repr)
+    def test_anything_else_is_not_a_price(self, price):
+        assert fill_price_or_none(price) is None
+
+    @pytest.mark.parametrize('flag', [False, None, 0, 1, 'true', 1.0])
+    def test_a_price_is_proven_only_when_the_row_says_exactly_true(self, flag):
+        assert fill_price_or_none(10.0, price_evaluable=flag) is None
+
+    def test_a_row_the_guard_refuses_is_skipped_and_the_rows_after_it_are_read(self):
+        book = [_row('BUY', 10, 100.0), _row('SELL', 10, 110.0, seconds=9)]
+        for stray in (0, -3, math.nan, math.inf, True, None, 'ten', 10 ** 400, [], object()):
+            for side in ('BUY', 'SELL'):
+                rows = [book[0], _row(side, stray, 105.0, seconds=1), book[1]]
+                closed, open_lots, unmatched = pair_fills_long_only(rows)
+                assert [trade['pnl'] for trade in closed] == [pytest.approx(100.0)], (stray, side)
+                assert open_lots == [] and unmatched == 0, (stray, side)
+
+
+# ---------------------------------------------------------------------------
+# The books: what the contract on the pairing accepts and refuses
+# ---------------------------------------------------------------------------
+
+BOOK = [
+    _row('BUY', 100.0, 10.0, 'e1', seconds=0),
+    _row('BUY', 10.0, 20.0, 'e2', seconds=1),                              # basis 1200 / 110
+    _row('SELL', 30.0, 12.0, 'x1', seconds=2),
+    _row('SELL', 50.0, 12.5, 'x1', seconds=3),                             # one exit, two partials
+    _row('BUY', 7.0, 50.0, 'e3', strategy='vwap_b', conid=2, seconds=4),   # another book, stays open
+    _row('SELL', 3.0, 9.0, 'x2', strategy='vwap_b', conid=1, seconds=5),   # nothing attributed
+    _row('SELL', 40.0, 9.5, 'x3', seconds=6),                              # oversized: 30 are held
+    _row('BUY', 2.0, 31.0, 'e4', seconds=7),
+]
+
+
+def _paired_book():
+    closed, open_lots, unmatched = pair_fills_long_only(BOOK)
+    return [dict(trade) for trade in closed], [dict(lot) for lot in open_lots], unmatched
+
+
+class TestTheBooksBalance:
+
+    def test_the_book_the_refusals_below_start_from(self):
+        closed, open_lots, unmatched = _paired_book()
+        basis = 1200.0 / 110
+        assert [(t['quantity'], t['fills']) for t in closed] == [(80.0, 2), (30.0, 1)]
+        assert closed[0]['exit_price'] == pytest.approx(12.3125)
+        assert closed[0]['pnl'] == pytest.approx(30 * (12.0 - basis) + 50 * (12.5 - basis))
+        assert closed[1]['pnl'] == pytest.approx(30 * (9.5 - basis))
+        assert open_lots == [{'strategy': 'vwap_b', 'conid': 2, 'quantity': 7.0, 'entry_price': 50.0},
+                             {'strategy': 'orb_a', 'conid': 1, 'quantity': 2.0, 'entry_price': 31.0}]
+        assert unmatched == 1
+        assert fp._books_balance(BOOK, (closed, open_lots, unmatched)) is True
+
+    @pytest.mark.parametrize('doctor', [
+        lambda closed, lots: closed[0].update(quantity=79.0),              # a share lost
+        lambda closed, lots: closed[0].update(quantity=81.0),              # a share invented
+        lambda closed, lots: closed[1].update(quantity=40.0),              # the cap ignored: 10 never held
+        lambda closed, lots: closed.pop(),                                 # a trade lost
+        lambda closed, lots: closed.append(dict(closed[1])),               # a trade counted twice
+        lambda closed, lots: lots.pop(),                                   # the open lot lost
+        lambda closed, lots: lots.append(dict(lots[1])),                   # ... or held twice
+        lambda closed, lots: lots[1].update(quantity=3.0),
+        lambda closed, lots: lots[1].update(quantity=0.0),
+        lambda closed, lots: lots[1].update(quantity=-2.0),
+        lambda closed, lots: lots[0].update(conid=7),                      # a lot in something never bought
+        lambda closed, lots: closed[0].update(strategy='nobody'),          # a trade nobody made
+        lambda closed, lots: closed[1].update(strategy='vwap_b'),          # ... in a book that only sold
+        lambda closed, lots: lots[0].update(conid=1),                      # a lot in a book that only sold
+        lambda closed, lots: closed[0].update(quantity=0.0),
+        lambda closed, lots: closed[0].update(quantity=math.nan),
+        lambda closed, lots: closed[0].update(fills=0),
+        lambda closed, lots: closed[0].update(pnl=closed[0]['pnl'] + 1.0),     # a dollar invented
+        lambda closed, lots: closed[0].update(pnl=closed[0]['pnl'] - 0.01),    # a cent lost
+        lambda closed, lots: closed[0].update(pnl=-closed[0]['pnl']),
+        lambda closed, lots: closed[0].update(pnl=None),                   # every price known, no PnL
+        lambda closed, lots: closed[0].update(exit_price=None),
+        lambda closed, lots: closed[0].update(exit_price=12.25),           # a plain mean of the partials
+        lambda closed, lots: lots[1].update(entry_price=None),
+        lambda closed, lots: lots[1].update(entry_price=30.0),             # the cost in the lot changed
+        lambda closed, lots: lots[0].update(entry_price=51.0),
+    ])
+    def test_the_contract_refuses_a_report_that_lost_or_invented_a_share_or_a_dollar(self, doctor):
+        closed, open_lots, unmatched = _paired_book()
+        doctor(closed, open_lots)
+        assert fp._books_balance(BOOK, (closed, open_lots, unmatched)) is False
+
+    def test_a_trade_or_a_lot_without_shares_is_not_a_report_even_when_nothing_else_is_wrong(self):
+        closed, open_lots, unmatched = _paired_book()
+        empty_trade = dict(closed[1], quantity=0.0, pnl=0.0)
+        assert fp._books_balance(BOOK, (closed + [empty_trade], open_lots, unmatched)) is False
+        assert fp._books(BOOK, (closed + [empty_trade], open_lots, unmatched)) is None
+        # A flat book reported with a lot of nothing.
+        rows = [_row('BUY', 10.0, 100.0), _row('SELL', 10.0, 110.0, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert open_lots == [] and fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        nothing = {'strategy': 'orb_a', 'conid': 1, 'quantity': 0.0, 'entry_price': 100.0}
+        assert fp._books_balance(rows, (closed, [nothing], unmatched)) is False
+        assert fp._books(rows, (closed, [nothing], unmatched)) is None
+
+    def test_the_two_sides_of_each_book_as_they_are_drawn_up(self):
+        """What the fill rows say (left) and what the report says (right), for
+        the three books of the fixture. The allowances are computed from
+        these counts, so the counts are part of the statement."""
+        books = fp._books(BOOK, pair_fills_long_only(BOOK))
+        assert set(books) == {('orb_a', 1), ('vwap_b', 2), ('vwap_b', 1)}
+        basis = 1200.0 / 110
+
+        orb = books[('orb_a', 1)]
+        assert (orb.fills, orb.sells, orb.sized, orb.priced) == (6, 3, True, True)
+        assert (orb.bought, orb.cost, orb.buy_px) == (112.0, 1000.0 + 200.0 + 62.0, 31.0)
+        assert (orb.sold, orb.proceeds, orb.sell_px) == (120.0, 360.0 + 625.0 + 380.0, 12.5)
+        assert orb.closed == 110.0 and orb.open == 2.0 and orb.basis == 31.0
+        assert orb.realized == pytest.approx(30 * (12.0 - basis) + 50 * (12.5 - basis) + 30 * (9.5 - basis))
+        assert orb.exits == pytest.approx(360.0 + 625.0 + 285.0)
+
+        held = books[('vwap_b', 2)]
+        assert (held.fills, held.sells, held.bought, held.cost, held.buy_px) == (1, 0, 7.0, 350.0, 50.0)
+        assert (held.sold, held.proceeds, held.sell_px, held.closed) == (0.0, 0.0, 0.0, 0.0)
+        assert (held.realized, held.exits, held.open, held.basis) == (0.0, 0.0, 7.0, 50.0)
+
+        stray = books[('vwap_b', 1)]                       # sold what it was never attributed
+        assert (stray.fills, stray.sells, stray.bought, stray.cost) == (1, 1, 0.0, 0.0)
+        assert (stray.sold, stray.proceeds, stray.sell_px) == (3.0, 27.0, 9.0)
+        assert (stray.closed, stray.open, stray.realized, stray.exits, stray.basis) == (0.0, 0.0, 0.0, 0.0, 0.0)
+
+    def test_a_book_with_an_unknown_or_outsized_price_is_drawn_up_as_unpriced(self):
+        rows = [_row('BUY', 10.0, None), _row('BUY', 5.0, 0.5, seconds=1),
+                _row('SELL', 4.0, 1e16, seconds=2), _row('SELL', 2.0, 0.75, seconds=3),
+                _row('BUY', 1e-12, 20.0, strategy='vwap_b', seconds=4)]
+        books = fp._books(rows, pair_fills_long_only(rows))
+        book = books[('orb_a', 1)]
+        assert book.priced is False and book.sized is True
+        # Only the rows with a usable price are in the money columns.
+        assert (book.cost, book.buy_px, book.proceeds, book.sell_px) == (2.5, 0.5, 1.5, 0.75)
+        assert (book.bought, book.sold, book.fills, book.sells) == (15.0, 6.0, 4, 2)
+        assert book.realized is None and book.exits == pytest.approx(4e16 + 1.5) and book.basis is None
+        dust = books[('vwap_b', 1)]
+        assert dust.sized is False and dust.priced is True and dust.cost == pytest.approx(2e-11)
+
+    def test_an_empty_book(self):
+        book = fp._Book()
+        assert (book.fills, book.sells, book.sized, book.priced) == (0, 0, True, True)
+        assert (book.bought, book.cost, book.buy_px, book.sold, book.proceeds, book.sell_px) == (0.0,) * 6
+        assert (book.closed, book.realized, book.exits, book.open, book.basis) == (0.0,) * 5
+        assert fp._books([], ([], [], 0)) == {}
+        assert fp._books_balance([], ([], [], 0)) is True
+
+    @pytest.mark.parametrize('unmatched, possible', [(1, True), (0, True), (2, True), (4, True),
+                                                     (5, False), (-1, False)])
+    def test_there_cannot_be_more_unmatched_sells_than_sell_rows(self, unmatched, possible):
+        closed, open_lots, _unmatched = _paired_book()
+        assert fp._books_balance(BOOK, (closed, open_lots, unmatched)) is possible
+
+    def test_a_consistently_wrong_exit_is_caught_at_the_proceeds(self):
+        """PnL and exit price moved together keep 'realized = exits - cost'
+        true. With every share sold matched, the exits must still be what the
+        SELL rows brought in."""
+        rows = BOOK[:4]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        trade = dict(closed[0])
+        trade['exit_price'] += 1.0
+        trade['pnl'] += 80.0
+        assert fp._books_balance(rows, ([trade], open_lots, unmatched)) is False
+
+    def test_what_the_books_cannot_see_in_a_book_with_an_oversized_sell(self):
+        """The limit, written down. Shares sold beyond the lot are capped and
+        their proceeds are nobody's, so in such a book the SELL rows no longer
+        say what the exits must add up to: an exit price and its PnL moved
+        TOGETHER pass the books. Each alone does not, and the step that
+        computes them carries its own contract."""
+        closed, open_lots, unmatched = _paired_book()                  # SELL 40 against 30 held
+        basis = 1200.0 / 110
+        closed[1].update(exit_price=12.0, pnl=30 * (12.0 - basis))
+        assert fp._books_balance(BOOK, (closed, open_lots, unmatched)) is True
+        closed[1].update(pnl=30 * (9.5 - basis))                       # the PnL put back: inconsistent
+        assert fp._books_balance(BOOK, (closed, open_lots, unmatched)) is False
+
+    def test_an_unpriced_book_is_still_held_to_its_shares(self):
+        rows = [_row('BUY', 10.0, None), _row('SELL', 4.0, 110.0, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert closed[0]['pnl'] is None and open_lots[0]['entry_price'] is None
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        # No money statement without prices: any PnL is unverifiable, not refused ...
+        assert fp._books_balance(rows, ([dict(closed[0], pnl=123.0)], open_lots, unmatched)) is True
+        # ... but a share is a share.
+        assert fp._books_balance(rows, ([dict(closed[0], quantity=5.0)], open_lots, unmatched)) is False
+        assert fp._books_balance(rows, (closed, [], unmatched)) is False
+
+    def test_one_unpriced_book_does_not_excuse_another(self):
+        rows = [_row('BUY', 10.0, None, strategy='vwap_b'), _row('BUY', 10.0, 100.0),
+                _row('SELL', 10.0, 110.0, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        assert fp._books_balance(rows, ([dict(closed[0], pnl=101.0)], open_lots, unmatched)) is False
+
+    @pytest.mark.parametrize('price', [1e-12, 1e16, 9.9e-10, 1.01e15])
+    def test_a_price_outside_the_book_range_silences_the_money_and_not_the_shares(self, price):
+        rows = [_row('BUY', 10.0, price), _row('SELL', 4.0, 110.0, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert fp._books_balance(rows, ([dict(closed[0], pnl=123.0)], open_lots, unmatched)) is True
+        assert fp._books_balance(rows, ([dict(closed[0], quantity=5.0)], open_lots, unmatched)) is False
+
+    @pytest.mark.parametrize('quantity', [1e-12, 1e16, 9.9e-10, 1.01e15, 1e300])
+    def test_a_quantity_outside_the_book_range_silences_the_book(self, quantity):
+        rows = [_row('BUY', quantity, 100.0), _row('BUY', 10.0, 100.0, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        doctored = [dict(open_lots[0], quantity=open_lots[0]['quantity'] * 2)]
+        assert fp._books_balance(rows, (closed, doctored, unmatched)) is True
+        # ... but not a book of ordinary size beside it.
+        rows.append(_row('BUY', 5.0, 50.0, strategy='vwap_b', seconds=2))
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        other = [lot for lot in open_lots if lot['strategy'] == 'vwap_b'][0]
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        other['quantity'] = 6.0
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is False
+
+    @pytest.mark.parametrize('edge', [1e-9, 1e15])
+    def test_a_book_at_the_edge_of_the_range_is_held_to_account(self, edge):
+        rows = [_row('BUY', edge, edge), _row('BUY', edge, edge, seconds=1)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        assert fp._books_balance(rows, (closed, [dict(open_lots[0], entry_price=edge * 1.5)], unmatched)) is False
+        assert fp._books_balance(rows, (closed, [dict(open_lots[0], quantity=edge * 3)], unmatched)) is False
+
+    def test_rows_that_are_not_fills_are_on_neither_side_of_the_books(self):
+        rows = BOOK + [_row('HOLD', 5.0, 10.0), _row('BUY', 0.0, 10.0), _row('SELL', math.nan, 10.0),
+                       _row(None, 5.0, 10.0), _row('buy', True, 10.0), ('orb_a', 1, 'SELL', 'x', 1.0, T0)]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert (closed, open_lots, unmatched) == pair_fills_long_only(BOOK)
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+        assert fp._books_balance(rows, (closed, open_lots, 4)) is True
+        assert fp._books_balance(rows, (closed, open_lots, 5)) is False     # still only four SELL fills
+
+    def test_lower_case_sides_are_fills_on_both_sides_of_the_books(self):
+        rows = [_row('buy', 10.0, 100.0), _row('Sell', 4.0, 110.0, seconds=1)]
+        result = pair_fills_long_only(rows)
+        assert fp._books_balance(rows, result) is True
+        assert fp._books_balance(rows, (result[0], result[1], 1)) is True
+        assert fp._books_balance(rows, (result[0], result[1], 2)) is False
+
+    def test_six_field_rows_balance_like_seven_field_rows(self):
+        rows = [row[:6] for row in BOOK]
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        assert [(t['quantity'], t['fills']) for t in closed] == [(30.0, 1), (50.0, 1), (30.0, 1)]
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+
+
+class TestTheToleranceOfTheBooks:
+    """Each statement, from just inside its allowance and from just outside."""
+
+    def _book(self, **figures):
+        book = fp._Book()
+        for name, value in figures.items():
+            setattr(book, name, value)
+        return book
+
+    def _flat(self, **figures):
+        """Bought 1,000 @ 10 in two fills, sold 1,000 @ 12 in two fills, flat."""
+        base = dict(fills=4, sells=2, bought=1_000.0, cost=10_000.0, buy_px=10.0, sold=1_000.0,
+                    proceeds=12_000.0, sell_px=12.0, closed=1_000.0, realized=2_000.0,
+                    exits=12_000.0, open=0.0, basis=0.0)
+        base.update(figures)
+        return self._book(**base)
+
+    def test_a_balanced_book_balances(self):
+        assert fp._book_balances(self._flat()) is True
+        assert fp._book_balances(fp._Book()) is True
+
+    def test_shares_bought_and_not_accounted_for(self):
+        slack = REL * 4 * 1_000.0                 # 4e-9
+        dust = FLAT_SHARES * 2                    # 2e-9: each of two exits may leave a billionth
+        for gap, balanced in ((0.9 * (dust + slack), True), (1.1 * (dust + slack), False)):
+            assert fp._book_balances(self._flat(closed=1_000.0 - gap, sold=1_000.0 - gap,
+                                                proceeds=12_000.0 - 12 * gap,
+                                                exits=12_000.0 - 12 * gap,
+                                                realized=2_000.0 - 2 * gap)) is balanced
+            assert fp._book_balances(self._flat(open=gap, basis=10.0, closed=1_000.0,
+                                                priced=False)) is balanced
+        # With no exit there is no flat rule: only rounding is allowed.
+        only_bought = dict(fills=4, sells=0, sold=0.0, proceeds=0.0, sell_px=0.0, closed=0.0,
+                           realized=0.0, exits=0.0, basis=10.0)
+        assert fp._book_balances(self._flat(open=1_000.0, **only_bought)) is True
+        assert fp._book_balances(self._flat(open=1_000.0 - 0.9 * slack, priced=False, **only_bought)) is True
+        assert fp._book_balances(self._flat(open=1_000.0 - 1.1 * slack, priced=False, **only_bought)) is False
+        assert fp._book_balances(self._flat(open=1_000.0 + 1.1 * slack, priced=False, **only_bought)) is False
+
+    def test_the_allowances_grow_with_the_number_of_fills_and_of_exits(self):
+        gap = 5e-9
+        tight = dict(closed=1_000.0 - gap, priced=False)
+        assert fp._book_balances(self._flat(fills=1, sells=1, **tight)) is False       # 1e-9 + 1e-9
+        assert fp._book_balances(self._flat(fills=4, sells=1, **tight)) is True        # 1e-9 + 4e-9
+        assert fp._book_balances(self._flat(fills=1, sells=4, **tight)) is True        # 4e-9 + 1e-9
+        assert fp._book_balances(self._flat(fills=2, sells=2, **tight)) is False       # 2e-9 + 2e-9
+
+    def test_shares_closed_and_never_sold(self):
+        slack = REL * 4 * 800.0
+        for excess, balanced in ((0.9 * slack, True), (1.1 * slack, False)):
+            assert fp._book_balances(self._flat(bought=800.0 + excess, closed=800.0 + excess,
+                                                sold=800.0, priced=False)) is balanced
+
+    def test_money_in_the_lot(self):
+        slack = REL * 4 * (10_000.0 + 12_000.0)   # 8.8e-8
+        dust = FLAT_SHARES * 2 * 10.0             # 2e-8: two flat lots at the highest buy price
+        for gap, balanced in ((0.9 * (dust + slack), True), (1.1 * (dust + slack), False)):
+            assert fp._book_balances(self._flat(realized=2_000.0 + gap)) is balanced
+            assert fp._book_balances(self._flat(realized=2_000.0 - gap)) is balanced
+        # The same book with half still open at a basis of 10.
+        half = dict(sold=500.0, proceeds=6_000.0, closed=500.0, exits=6_000.0, open=500.0, basis=10.0,
+                    realized=1_000.0)
+        assert fp._book_balances(self._flat(**half)) is True
+        assert fp._book_balances(self._flat(**dict(half, basis=10.0 + 1e-9))) is False
+        assert fp._book_balances(self._flat(**dict(half, realized=1_000.0 + 1e-6))) is False
+        assert fp._book_balances(self._flat(**dict(half, cost=10_000.0 + 1e-6))) is False
+        assert fp._book_balances(self._flat(**dict(half, exits=6_000.0 + 1e-6, proceeds=6_000.0 + 1e-6))) is False
+
+    def test_money_at_the_exit(self):
+        allowance = (FLAT_SHARES * 2 + REL * 4 * 1_000.0) * 12.0      # 7.2e-8
+        for gap, balanced in ((0.9 * allowance, True), (1.1 * allowance, False)):
+            assert fp._book_balances(self._flat(proceeds=12_000.0 + gap)) is balanced
+            assert fp._book_balances(self._flat(proceeds=12_000.0 - gap)) is balanced
+        # Shares sold beyond what was matched are capped: their proceeds are nobody's.
+        oversold = dict(sold=1_000.0 + 3e-9, proceeds=12_000.0 + 500.0)
+        assert fp._book_balances(self._flat(**oversold)) is True
+        assert fp._book_balances(self._flat(sold=1_000.0 + 1.9e-9, proceeds=12_000.0 + 500.0)) is False
+
+    def test_the_proceeds_are_held_to_account_up_to_and_including_the_flat_rule(self):
+        """Two exits may each leave a billionth of a share: 2e-9 sold and not
+        matched is still 'every share sold was matched'. One bit more is an
+        oversized sell, and its proceeds are nobody's."""
+        allowed = FLAT_SHARES * 2
+        book = dict(bought=4e-9, cost=4e-8, closed=2e-9, open=2e-9, basis=10.0,
+                    realized=2e-9 * 2.0, exits=2e-9 * 12.0)
+        assert 4e-9 - 2e-9 == allowed
+        # 2e-9 unmatched shares at 12 may account for 2.4e-8 of proceeds, no more.
+        assert fp._book_balances(self._flat(sold=4e-9, proceeds=4e-9 * 12.0, **book)) is True
+        assert fp._book_balances(self._flat(sold=4e-9, proceeds=1.0, **book)) is False       # judged
+        beyond = math.nextafter(4e-9, 1.0)
+        assert fp._book_balances(self._flat(sold=beyond, proceeds=1.0, **book)) is True      # not judged
+
+    def test_a_priced_book_has_no_unknown_figure(self):
+        assert fp._book_balances(self._flat(realized=None)) is False
+        assert fp._book_balances(self._flat(exits=None)) is False
+        assert fp._book_balances(self._flat(basis=None)) is False
+        for figure in ('realized', 'exits', 'basis'):
+            assert fp._book_balances(self._flat(priced=False, **{figure: None})) is True
+
+    def test_a_book_with_a_quantity_outside_the_range_is_not_judged(self):
+        assert fp._book_balances(self._flat(sized=False, closed=1.0, realized=None)) is True
+        assert fp._book_balances(self._flat(sized=True, closed=1.0)) is False
+
+
+# ---------------------------------------------------------------------------
+# A wrong step makes the ledger refuse to answer
+# ---------------------------------------------------------------------------
+
+def _swapped_weights(held_qty, held_px, qty, px):
+    new_qty = held_qty + qty
+    return new_qty, qty / new_qty * held_px + held_qty / new_qty * px
+
+
+def _plain_mean(held_qty, held_px, qty, px):
+    return held_qty + qty, (held_px + px) / 2
+
+
+def _sign_flipped(held_qty, held_px, qty, px):
+    close_qty = min(qty, held_qty)
+    return close_qty, (held_px - px) * close_qty, held_qty - close_qty
+
+
+def _uncapped(held_qty, held_px, qty, px):
+    return qty, (px - held_px) * qty, max(0.0, held_qty - qty)
+
+
+def _nothing_left(held_qty, held_px, qty, px):
+    close_qty = min(qty, held_qty)
+    return close_qty, (px - held_px) * close_qty, 0.0
+
+
+def _mean_exit(trade_qty, trade_exit_px, close_qty, px):
+    return trade_qty + close_qty, (trade_exit_px + px) / 2
+
+
+def _last_exit(trade_qty, trade_exit_px, close_qty, px):
+    return close_qty, px
+
+
+@pytest.mark.parametrize('step, wrong', [
+    ('extended_lot', _swapped_weights),
+    ('extended_lot', _plain_mean),
+    ('extended_lot', lambda held_qty, held_px, qty, px: (held_qty + qty, held_px)),
+    ('extended_lot', lambda held_qty, held_px, qty, px: (held_qty + qty, None)),
+    ('extended_lot', lambda held_qty, held_px, qty, px: (qty, px)),
+    ('closed_against_lot', _sign_flipped),
+    ('closed_against_lot', _uncapped),
+    ('closed_against_lot', _nothing_left),
+    ('closed_against_lot', lambda held_qty, held_px, qty, px: (min(qty, held_qty), None, held_qty - min(qty, held_qty))),
+    ('closed_against_lot', lambda held_qty, held_px, qty, px: (min(qty, held_qty), 0.0, held_qty - min(qty, held_qty))),
+    ('merged_exit', _mean_exit),
+    ('merged_exit', _last_exit),
+    ('merged_exit', lambda trade_qty, trade_exit_px, close_qty, px: (trade_qty + close_qty, None)),
+    ('summed_pnl', lambda trade_pnl, pnl: pnl),
+    ('summed_pnl', lambda trade_pnl, pnl: trade_pnl - pnl),
+    ('summed_pnl', lambda trade_pnl, pnl: None),
+])
+def test_a_wrong_step_makes_the_ledger_refuse_to_answer(monkeypatch, step, wrong):
+    """The steps' own contracts are bypassed here (the wrong step is a plain
+    function). The books still have to balance, and they do not."""
+    assert fp._books_balance(BOOK, pair_fills_long_only(BOOK)) is True
+    monkeypatch.setattr(fp, step, wrong)
+    with pytest.raises(deal.PostContractError, match='the ledger does not balance'):
+        pair_fills_long_only(BOOK)
+
+
+@pytest.mark.parametrize('reader, wrong', [
+    ('fill_price_or_none', lambda price, price_evaluable=True: None),
+    ('fill_price_or_none', lambda price, price_evaluable=True: float(price) * 2),
+    ('fill_quantity_or_none', lambda quantity: float(quantity) * 2),
+])
+def test_the_books_take_the_row_readers_at_their_word(monkeypatch, reader, wrong):
+    """The limit, written down. The books are drawn up with the same two
+    readers the pairing uses, so a reader that doubles every price or
+    quantity, or knows no price, is wrong on both sides and the books
+    balance. What a reader may answer is its own contract's business: "the
+    price reported is the price given", "a fill quantity is positive and
+    finite"."""
+    monkeypatch.setattr(fp, reader, wrong)
+    assert fp._books_balance(BOOK, pair_fills_long_only(BOOK)) is True
+
+
+@pytest.mark.parametrize('price, evaluable, refused', [
+    (sys.float_info.max, True, 'below the unset sentinel'),
+    (0.0, True, 'positive, finite'),
+    (math.inf, True, 'positive, finite'),
+    (True, True, 'never a price'),
+    (10.0, False, 'never a price'),
+    (10.0, 1, 'never a price'),
+])
+def test_a_reader_that_called_anything_a_price_is_refused_by_its_own_contract(price, evaluable, refused):
+    def wrong(price, *, price_evaluable=True):
+        return float(price)
+
+    # The contracts as production holds them, handed the wrong reader's answer.
+    ensures = [contract for contract in introspection.get_contracts(fill_price_or_none)
+               if isinstance(contract, introspection.Ensure)]
+    assert len(ensures) == 3
+    with pytest.raises(deal.PostContractError, match=refused):
+        for contract in ensures:
+            contract.validate(price, price_evaluable=evaluable,
+                              result=wrong(price, price_evaluable=evaluable))
+
+
+@pytest.mark.parametrize('rows, error', [
+    ([_row('BUY', 100.0, 10.0), _row('BUY', 10.0, 20.0)], 'adding to a lot'),
+])
+def test_a_wrong_step_is_refused_by_its_own_contract_first(monkeypatch, rows, error):
+    def swapped(held_qty, held_px, qty, px):
+        return _swapped_weights(held_qty, held_px, qty, px)
+
+    contracted = deal.ensure(
+        lambda _: fp._lot_keeps_its_cost(_.held_qty, _.held_px, _.qty, _.px, _.result),
+        message='adding to a lot must add exactly the shares bought and their cost')(swapped)
+    monkeypatch.setattr(fp, 'extended_lot', contracted)
+    with pytest.raises(deal.PostContractError, match=error):
+        pair_fills_long_only(rows)
+
+
+# ---------------------------------------------------------------------------
+# On the arithmetic as it is, no contract fires - for any input
+# ---------------------------------------------------------------------------
+
+_ANY_NUMBER = st.one_of(
+    st.floats(allow_nan=True, allow_infinity=True),
+    st.floats(min_value=1e-9, max_value=1e15),
+    st.integers(min_value=-5, max_value=10 ** 6),
+    st.sampled_from([None, True, False, '', '5', 'x', 0, 1e-9, 1e15, 1e300, 1e308, 5e-324,
+                     sys.float_info.max, 10 ** 400, 2e-9, 1.5e-9, 0.1, 0.2, 0.3]))
+_ANY_ROW = st.tuples(st.sampled_from(['orb_a', 'vwap_b', '']), st.sampled_from([1, 2, None]),
+                     st.sampled_from(['BUY', 'SELL', 'BUY', 'SELL', 'buy', 'sell', '', None, 'HOLD']),
+                     _ANY_NUMBER, _ANY_NUMBER, st.just(T0), st.sampled_from([None, 'o1', 'o2', '']))
+
+
+@settings(max_examples=1_500, deadline=None)
+@given(rows=st.lists(_ANY_ROW, max_size=16))
+def test_no_contract_fires_on_the_arithmetic_as_it_is_whatever_the_rows(rows):
+    """A contract stricter than the code would turn a report that works today
+    into an exception. Garbage, absurd sizes, dust: the ledger answers, and
+    what it answers balances."""
+    result = pair_fills_long_only(rows)
+    assert fp._books_balance(rows, result) is True
+    assert fp._books(rows, result) is not None
+
+
+@_SETTINGS
+@given(held_qty=st.one_of(st.floats(min_value=5e-324, allow_nan=False), st.just(math.inf)),
+       qty=st.floats(min_value=5e-324, max_value=sys.float_info.max),
+       held_px=st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True)),
+       px=st.one_of(st.none(), st.floats(min_value=5e-324, max_value=sys.float_info.max,
+                                         exclude_max=True)))
+def test_the_lot_steps_answer_every_lot_and_fill_the_pairing_can_hand_them(held_qty, qty, held_px, px):
+    new_qty, basis = extended_lot(held_qty, held_px, qty, px)
+    assert new_qty == held_qty + qty and (basis is None) == (held_px is None or px is None)
+    close_qty, pnl, remaining = closed_against_lot(held_qty, held_px, qty, px)
+    assert close_qty == min(qty, held_qty) and remaining == held_qty - close_qty
+    assert pnl is None or math.isfinite(pnl)
+
+
+@_SETTINGS
+@given(trade_qty=st.one_of(st.floats(min_value=5e-324, allow_nan=False), st.just(math.inf)),
+       close_qty=st.floats(min_value=5e-324, max_value=sys.float_info.max),
+       trade_px=st.one_of(st.none(), st.floats(allow_nan=True, allow_infinity=True)),
+       px=st.one_of(st.none(), st.floats(min_value=5e-324, max_value=sys.float_info.max,
+                                         exclude_max=True)),
+       trade_pnl=st.one_of(st.none(), st.floats(allow_nan=False, allow_infinity=True)),
+       pnl=st.one_of(st.none(), st.floats(allow_nan=False, allow_infinity=False)))
+def test_the_merge_steps_answer_every_exit_the_pairing_can_hand_them(trade_qty, close_qty, trade_px, px,
+                                                                    trade_pnl, pnl):
+    merged_qty, exit_price = merged_exit(trade_qty, trade_px, close_qty, px)
+    assert merged_qty == trade_qty + close_qty
+    assert (exit_price is None) == (trade_px is None or px is None)
+    total = summed_pnl(trade_pnl, pnl)
+    assert (total is None) == (trade_pnl is None or pnl is None)
+
+
+# ---------------------------------------------------------------------------
+# What the pairing does with the steps: the rules around the arithmetic
+# ---------------------------------------------------------------------------
+
+class TestThePairingAroundTheSteps:
+
+    def test_a_buy_between_two_partials_of_one_order_ends_the_exit(self):
+        closed, open_lots, unmatched = pair_fills_long_only([
+            _row('BUY', 10, 100.0, 'e'), _row('SELL', 5, 110.0, 'x', seconds=1),
+            _row('BUY', 5, 120.0, 'a', seconds=2), _row('SELL', 10, 110.0, 'x', seconds=3)])
+        assert [(t['quantity'], t['fills'], t['entry_price']) for t in closed] == [
+            (5.0, 1, 100.0), (10.0, 1, pytest.approx(110.0))]
+        assert open_lots == [] and unmatched == 0
+
+    def test_a_buy_in_one_book_does_not_end_an_exit_in_another(self):
+        closed, _lots, _unmatched = pair_fills_long_only([
+            _row('BUY', 10, 100.0, 'e'), _row('SELL', 5, 110.0, 'x', seconds=1),
+            _row('BUY', 5, 120.0, 'a', strategy='vwap_b', seconds=2),
+            _row('SELL', 5, 112.0, 'x', seconds=3)])
+        assert [(t['strategy'], t['quantity'], t['fills']) for t in closed] == [('orb_a', 10.0, 2)]
+
+    def test_the_merged_exit_carries_the_last_partial_s_instant_and_every_figure(self):
+        closed, _lots, _unmatched = pair_fills_long_only([
+            _row('BUY', 80, 10.0, 'e'), _row('SELL', 30, 12.0, 'x', seconds=5),
+            _row('SELL', 50, 12.5, 'x', seconds=9)])
+        assert closed == [{'strategy': 'orb_a', 'conid': 1, 'quantity': 80.0, 'entry_price': 10.0,
+                           'exit_price': pytest.approx(12.3125), 'pnl': pytest.approx(185.0),
+                           'closed_at': T0 + dt.timedelta(seconds=9), 'fills': 2}]
+
+    def test_the_rest_of_an_order_that_flattened_the_lot_is_not_an_unmatched_sell(self):
+        rows = [_row('BUY', 10, 100.0, 'e'), _row('SELL', 10, 110.0, 'x', seconds=1),
+                _row('SELL', 5, 110.0, 'x', seconds=2), _row('SELL', 5, 110.0, 'x', seconds=3)]
+        assert pair_fills_long_only(rows)[2] == 0
+        assert pair_fills_long_only(rows + [_row('SELL', 5, 110.0, 'y', seconds=4)])[2] == 1
+        assert pair_fills_long_only(rows + [_row('SELL', 5, 110.0, None, seconds=4)])[2] == 1
+        # Without an order key nothing says the second sell continues the first.
+        keyless = [row[:6] + (None,) for row in rows]
+        assert pair_fills_long_only(keyless)[2] == 2
+
+    def test_an_unmatched_sell_does_not_become_the_order_a_later_sell_continues(self):
+        closed, _lots, unmatched = pair_fills_long_only([
+            _row('SELL', 5, 110.0, 'x'), _row('SELL', 5, 110.0, 'x', seconds=1),
+            _row('BUY', 10, 100.0, 'e', seconds=2), _row('SELL', 10, 111.0, 'x', seconds=3)])
+        assert unmatched == 2
+        assert [(t['quantity'], t['fills']) for t in closed] == [(10.0, 1)]
+
+    def test_the_seventh_field_is_the_order_key_and_six_fields_have_none(self):
+        seven = [_row('BUY', 10, 100.0, 'e'), _row('SELL', 4, 110.0, 'x', seconds=1),
+                 _row('SELL', 6, 111.0, 'x', seconds=2)]
+        assert [t['fills'] for t in pair_fills_long_only(seven)[0]] == [2]
+        assert [t['fills'] for t in pair_fills_long_only([row[:6] for row in seven])[0]] == [1, 1]
+        eight = [row + ('ignored',) for row in seven]
+        assert [t['fills'] for t in pair_fills_long_only(eight)[0]] == [2]
+
+    def test_a_book_is_one_strategy_in_one_instrument(self):
+        closed, open_lots, unmatched = pair_fills_long_only([
+            _row('BUY', 10, 100.0), _row('BUY', 10, 200.0, strategy='vwap_b'),
+            _row('BUY', 10, 300.0, conid=2), _row('SELL', 10, 101.0, seconds=1)])
+        assert [(t['strategy'], t['conid'], t['pnl']) for t in closed] == [('orb_a', 1, pytest.approx(10.0))]
+        assert {(lot['strategy'], lot['conid'], lot['entry_price']) for lot in open_lots} == {
+            ('vwap_b', 1, 200.0), ('orb_a', 2, 300.0)}
+        assert unmatched == 0
+
+    def test_a_new_lot_after_a_flat_one_starts_at_its_own_price(self):
+        closed, open_lots, _unmatched = pair_fills_long_only([
+            _row('BUY', 10, None), _row('SELL', 10, 110.0, seconds=1),
+            _row('BUY', 5, 100.0, seconds=2), _row('BUY', 5, 110.0, seconds=3)])
+        assert closed[0]['pnl'] is None
+        assert open_lots == [{'strategy': 'orb_a', 'conid': 1, 'quantity': 10.0, 'entry_price': 105.0}]
+
+    def test_a_lot_with_exactly_a_billionth_of_a_share_left_is_flat(self):
+        def left(bought, sold):
+            return [lot['quantity'] for lot in pair_fills_long_only(
+                [_row('BUY', bought, 10.0), _row('SELL', sold, 11.0, seconds=1)])[1]]
+
+        assert FLAT_SHARES == 1e-9 and 2e-9 - 1e-9 == FLAT_SHARES
+        assert left(2e-9, 1e-9) == []                              # exactly FLAT_SHARES left
+        assert left(3e-9, 1e-9) == [1.9999999999999997e-09]        # more: still a lot
+        assert left(1.5, 1.0) == [0.5]
+        assert left(1.0 + 2 ** -29, 1.0) == [2 ** -29]             # 1.86e-9
+        assert left(1.0 + 2 ** -30, 1.0) == []                     # 9.3e-10
+
+    def test_a_lot_smaller_than_a_billionth_of_a_share_can_still_be_bought_and_sold(self):
+        # The flat rule is about what a SELL leaves, not about how small a lot may be.
+        closed, open_lots, unmatched = pair_fills_long_only([
+            _row('BUY', 1e-12, 10.0), _row('BUY', 1e-12, 30.0, seconds=1),
+            _row('SELL', 2e-12, 25.0, seconds=2)])
+        assert [(t['quantity'], t['entry_price']) for t in closed] == [(2e-12, pytest.approx(20.0))]
+        assert open_lots == [] and unmatched == 0
+        _closed, open_lots, _unmatched = pair_fills_long_only([_row('BUY', 1e-12, 10.0)])
+        assert open_lots == [{'strategy': 'orb_a', 'conid': 1, 'quantity': 1e-12, 'entry_price': 10.0}]
+
+    def test_nothing_in_nothing_out(self):
+        assert pair_fills_long_only([]) == ([], [], 0)
+        assert pair_fills_long_only(iter(())) == ([], [], 0)
