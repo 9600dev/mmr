@@ -14,6 +14,7 @@ connect it makes is ib_async's own: the handshake, the start-up requests, and
 the ``connectedEvent`` at the end that the trader's whole setup hangs off.
 """
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import backoff._sync
@@ -295,6 +296,43 @@ def test_a_starting_service_that_is_turned_away_tries_again_as_the_same_client_f
             ('DU5550001', BHP.conId, -40.0)]
         assert client.history_worker is not None and client.history_worker.ib_client_id == 24
         assert wire.errors == []
+    finally:
+        wire.close()
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-22-2: the synchronous connect says "clientId already in use" at ERROR for EVERY socket that closes '
+    'during a connect - one hung up on inside the handshake, one it closed itself after its own ten-second '
+    'timeout - although IB said 326 in neither case.'))
+@pytest.mark.parametrize('first_try, what_happened', [('hangup', 'Peer closed connection during the handshake'),
+                                                      ('mute', 'TimeoutError')])
+def test_a_synchronous_connect_says_the_client_id_is_in_use_only_when_ib_said_so(
+        monkeypatch, caplog, first_try, what_happened):
+    """An ERROR that names a cause is read as the cause. "clientId already in
+    use" sends an operator looking for a second instance of the service, or
+    for a connection the gateway has not let go of; during a gateway restart
+    there is neither. IB says when the id is in use (326, and ib_async 3
+    reports it: the test above), so anything else that closes the socket is
+    something else.
+
+    (Only the last line is the property. That the scenario happened - a
+    first try that failed for the reason named, with nothing said by IB - is
+    checked with an error of another type, so that this expected failure
+    cannot be met by a scenario that never took place.)"""
+    wire = Wire(monkeypatch)
+    _synchronous_tries_without_their_waits(monkeypatch)
+    try:
+        client = wire.wrapper(client_id=23)
+        wire.gateway.connects.append(first_try)
+        with caplog.at_level(logging.INFO), collector_off():
+            client.connect()
+        said = [record.getMessage() for record in caplog.records]
+        happened = (client.ib.isConnected()
+                    and any(what_happened in line for line in said if line.startswith('Backing off connect'))
+                    and [session.told for session in wire.gateway.sessions] == [[], []])
+        if not happened:
+            raise RuntimeError(f'the scenario did not take place: {wire.connections()}, {said[-5:]}')
+        assert not [line for line in said if 'already in use' in line]
     finally:
         wire.close()
 
