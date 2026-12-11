@@ -81,6 +81,21 @@ def test_bars_of_a_ticker_with_one_listing_are_filed_under_its_conid_and_it_is_r
 
 
 def test_a_listing_already_registered_is_not_registered_twice(stores, monkeypatch, capsys):
+    """AMD has one listing and `downloads` holds it already: its bars follow it, and the
+    universe still holds it once."""
+    UniverseAccessor(stores.main, LIBRARY).update(Universe('downloads', [definition(**AMD)]))
+    ticker_keyed_bars(stores.history, 'AMD', tz='America/New_York')
+    answer, _ = migrate(stores, monkeypatch, capsys, listings(AMD, BHP_ASX))
+    assert answer['migrated'] == 1
+    assert bar_keys(stores.history) == {'4391': 3}
+    assert stored(stores.main, 'downloads') == [definition(**AMD)]
+
+
+def test_today_bars_follow_the_one_registered_listing_of_a_ticker_although_ib_lists_another(
+        stores, monkeypatch, capsys):
+    """TODAY, pinned by name (BUG-71's local-first lookup as this command sees it; owner decision
+    19): STM is registered in `downloads` as the Paris listing while IB lists Paris and Milan.
+    The bars are filed under the registered listing and IB is never asked about the ticker."""
     UniverseAccessor(stores.main, LIBRARY).update(Universe('downloads', [definition(**STM_PARIS)]))
     ticker_keyed_bars(stores.history, 'STM', tz='Europe/Paris')
     answer, service = migrate(stores, monkeypatch, capsys, listings(STM_PARIS, STM_MILAN))
