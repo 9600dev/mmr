@@ -14,6 +14,11 @@ Two related jobs live here:
    ``Error <code>, reqId ...`` line on an IB instance whose ``errorEvent`` MMR
    handles and logs (MMR's line carries the classification, so the raw line
    was a duplicate of every IB error).
+4. ``is_live_order_notice(code, message)``: which order messages say that an
+   ACCEPTED order was adjusted or is being held - read by
+   ``order_acceptance.classify``, so that such a notice arriving before an
+   order's first status is not taken for a rejection. It is narrower than
+   "logged below ERROR" on purpose (see its docstring).
 
 Teach ib_async which IB order messages are informational, not fatal.
 
@@ -117,6 +122,42 @@ _WARNING_MESSAGES = (
     # ERROR. It stays visible because a held EXIT is not protection.
     (399, 'will not be placed at the exchange until'),
 )
+
+
+def is_live_order_notice(code: Any, message: Any = '') -> bool:
+    """Does this IB message state an adjustment to, or a hold on, an order IB
+    ACCEPTED - as opposed to anything that could be a refusal of it?
+
+    True for exactly the order messages this module already documents that
+    way, and for nothing else:
+
+    * the 2100-2199 warning range (2109 on every MARKET / STOP order);
+    * ``INFO_CODES``: 2109, and 10349 "Order TIF was set to DAY based on
+      order preset";
+    * a ``_WARNING_MESSAGES`` pair whose text is in the message - today 399
+      with "will not be placed at the exchange until": the order was accepted
+      and is held until the venue opens.
+
+    It is deliberately NOT ``ib_log_level(...) < ERROR``. 202 (a confirmed
+    cancel, DEBUG) and 10148 "cannot be cancelled, state: Cancelled" (INFO)
+    are quiet in the log and say nothing about an order being alive.
+
+    Every other code, a 399 with any other text, and a code that is not a
+    number are NOT known to be notices: the answer is False and the caller
+    keeps the conclusion it would have reached without this function
+    (``order_acceptance.classify``: rejected, if the order never worked).
+    Which of the remaining warning codes ib_async keeps live (404, 481,
+    10233, ...) leave a NEW order alive is not written down anywhere in MMR
+    and is not decided here.
+    """
+    try:
+        number = int(code)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if 2100 <= number < 2200 or number in INFO_CODES:
+        return True
+    text = str(message or '')
+    return any(number == notice and needle in text for notice, needle in _WARNING_MESSAGES)
 
 
 def ib_log_level(code: int, message: str = '') -> int:
