@@ -522,11 +522,14 @@ class TestAnEmptyVariable:
         ('APPROVER_REQUIRED_ABOVE_USD', 'float'), ('PROPOSAL_TTL_HOURS', 'float'),
     ])
     @pytest.mark.parametrize('blank', [' ', '\t'], ids=['a space', 'a tab'])
-    def test_container_resolve_a_blank_flag_or_amount_variable_refuses_the_constructor(self, stack, variable, kind, blank):
+    @pytest.mark.parametrize('mode', ['paper', 'live'])
+    def test_container_resolve_a_blank_flag_or_amount_variable_refuses_the_constructor(
+            self, stack, variable, kind, blank, mode):
         """It is not read as unset (the YAML's value, or the mode's flag, would then be in
         force as if the variable had never been exported): it is a value that is neither a
-        flag nor a number, and the Trader is not built."""
-        path = stack.write('trader.yaml', 'trading_mode: paper\nrequire_proposal_approval: false\n'
+        flag nor a number, and the Trader is not built. In either mode - live is the one in
+        which the gate, the threshold and the time-to-live guard real money."""
+        path = stack.write('trader.yaml', f'trading_mode: {mode}\nrequire_proposal_approval: false\n'
                                           'approver_required_above_usd: 0\nproposal_ttl_hours: 24\n')
         stack.env(**{variable: blank})
         container = Container(path)                                      # a CLI process still loads
