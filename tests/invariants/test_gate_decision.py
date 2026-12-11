@@ -1061,3 +1061,52 @@ def test_net_liquidation_is_evaluable_exactly_when_its_row_carries_a_number(text
     assert inputs.portfolio_value_evaluable is (carried is not None), (
         f'row {text!r}: evaluable={inputs.portfolio_value_evaluable}, the row carries {carried!r}')
     assert inputs.portfolio_value == (0.0 if carried is None else carried)
+
+
+# ---------------------------------------------------------------------------
+# The same for an exchange-rate row
+# ---------------------------------------------------------------------------
+#
+# The gates value an order in the account's base currency, and the approver
+# tier in USD. A rate row holding an unset sentinel was a rate of 2.1 billion
+# (or 9.2e18, or 1.8e308) to float(): multiplied by it an order is worth more
+# than any account, divided by it next to nothing.
+
+from types import SimpleNamespace  # noqa: E402
+
+
+@settings(max_examples=400, deadline=None, suppress_health_check=list(HealthCheck))
+@example(text='2147483647', tag='ExchangeRate')
+@example(text='2147483647', tag='$LEDGER-ExchangeRate')
+@example(text='9223372036854775807', tag='ExchangeRate')
+@example(text='1.7976931348623157E308', tag='$LEDGER-ExchangeRate')
+@example(text='1e300', tag='ExchangeRate')
+@example(text='1.42_', tag='ExchangeRate')
+@example(text='2147483646', tag='ExchangeRate')
+@example(text='1.3774216', tag='$LEDGER-ExchangeRate')
+@example(text='0', tag='ExchangeRate')
+@example(text='-1.42', tag='$LEDGER-ExchangeRate')
+@given(text=_account_row_text, tag=st.sampled_from(['ExchangeRate', '$LEDGER-ExchangeRate']))
+def test_a_currency_has_a_rate_exactly_when_its_row_carries_a_number_above_zero(text, tag):
+    """For ALL texts the account's row for a currency can carry, under either
+    tag IB uses for it: the currency has a rate exactly when the row carries a
+    number above zero, and the rate is that number. With no rate, a value in
+    that currency has no value in the base currency and a base-currency value
+    has none in it: the conversion answers None in both directions, never a
+    figure computed from something that was not a rate."""
+    trader, books = gate_trader()
+    del books.fx['USD']                         # the only USD row of the account is the one below
+    account, other_rows = trader.ib_account, books.account_values
+    trader.client.ib.accountValues = lambda: other_rows() + [
+        SimpleNamespace(account=account, tag=tag, currency='USD', value=text)]
+    try:
+        rates = trader.fx_rates_to_base()
+        into_base = trader.convert_notional(1_000.0, 'USD')
+        out_of_base = trader.convert_notional(1_000.0, books.base_currency, 'USD')
+    finally:
+        shut_down(trader)
+    carried = _the_number_a_row_carries(text)
+    rate = carried if carried is not None and carried > 0 else None
+    assert rates.get('USD') == rate, f'row {text!r} under {tag}: rate {rates.get("USD")!r}, the row carries {carried!r}'
+    if rate is None:
+        assert into_base is None and out_of_base is None
