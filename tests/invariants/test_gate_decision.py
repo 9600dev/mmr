@@ -32,8 +32,9 @@ NaN, both infinities, IBKR's unset sentinel (1.797e308), negatives, and
 The facts are written out below (``_every_limit_holds``), not imported from
 the implementation, so a change to the implementation cannot rewrite the spec.
 
-One property does not hold today and is marked xfail(strict): BUG-17, the
-account-value reader believes the unset sentinel.
+Every property here holds. One did not when the file was written and was
+marked xfail(strict) until the reader was repaired: BUG-17, the account-value
+reader believed the unset sentinel.
 """
 
 from __future__ import annotations
@@ -956,7 +957,7 @@ def test_limits_built_from_coerced_values_make_the_decision_exact(raw, inputs):
 
 
 # ---------------------------------------------------------------------------
-# BUG-17: the account-value reader believes the unset sentinel
+# BUG-17 (repaired): the account-value reader believed the unset sentinel
 # ---------------------------------------------------------------------------
 
 _net_liquidation_text = st.one_of(
@@ -966,10 +967,6 @@ _net_liquidation_text = st.one_of(
     st.integers(-10 ** 6, 10 ** 12).map(str))
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-17: gather_risk_inputs marks any text float() parses as an evaluable NetLiquidation, so '
-    "IBKR's unset sentinel (1.7976931348623157E308) is believed as the portfolio value and the "
-    'concentration and leverage checks pass for any size'))
 @settings(max_examples=200, deadline=None, suppress_health_check=list(HealthCheck))
 @example(text='1.7976931348623157E308')
 @example(text='-1.7976931348623157e+308')
