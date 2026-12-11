@@ -24,6 +24,12 @@ Everything below the command line is real: the parser, ``main()``, the handler,
 ``MMR.portfolio()``, ``MMR.cancel_all()`` and ``MMR.close_position()``. The fake is
 the RPC client, which reports the account and records the orders it is asked for.
 
+Scope: the books here are ones NO STRATEGY OWNS (the fake answers
+``list_strategy_holdings`` with none). A holding a strategy attributes to itself
+is closed through that strategy's executor, not by a direct market order, so
+"exactly one market order for the size held" (statement 2) is a statement about
+operator-owned positions; the hand-over to the executor is not this file's.
+
 BUG-76: the loop over positions has no isolation, and ``MMR.close_position`` lets an
 RPC timeout out as an exception - the first close that does not answer ends the
 liquidation. Statement 3 is xfail(strict) for a close that raises.
@@ -145,8 +151,10 @@ class TestOneFailureNeverStrandsTheRest:
     def test_a_refused_close_or_a_refused_cancel_stops_nothing_and_is_reported(self, book, data, cancel_refused):
         """Any subset of the closes answered with a refusal, and the cancel-all itself
         refused or not: every position is still attempted, the server's reason for
-        each refusal reaches the caller (and for no close that was not refused), and
-        the exit status says the liquidation is incomplete."""
+        each refusal reaches the caller, and the exit status says the liquidation
+        is incomplete exactly when a close was refused. (What is printed about a
+        close that was NOT refused is not judged here beyond that status: how the
+        report is worded is pinned in tests/test_helper_argv_contract.py.)"""
         open_rows = [h for h in book if h.position != 0]
         refused = set(data.draw(st.lists(st.sampled_from([h.con_id for h in open_rows]), unique=True)))
         answers = {'cancel_all': lambda: SuccessFail.fail(error='cancel failed: not connected')} if cancel_refused else {}
