@@ -409,6 +409,35 @@ def test_a_login_that_does_not_manage_the_traders_account_is_no_reason_to_take_o
         world.close()
 
 
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-22-3: a reconnect never looks at the login again - Trader._assert_account_pinned runs at start only - '
+    'so on a login that does not manage its account the trader ends connected, subscribed and green, reads the '
+    'account as flat, and says nothing.'))
+def test_a_trader_reconnected_to_a_login_that_does_not_manage_its_account_says_so(tmp_path, monkeypatch, caplog):
+    """At START the service refuses such a login ("SAFETY: configured
+    ib_account ... is not among IB managed accounts ... Refusing to
+    continue"). After a reconnect the same login is accepted in silence: no
+    position is listed for an account the login cannot see, which the trader
+    reads as "flat"; every status flag is green. The least that is owed is
+    the sentence - at WARNING or above, naming the account and the accounts
+    the login does manage. (What else the trader should do then is the
+    owner's decision; this pins only that it is not silent.)"""
+    world = LinkWorld(tmp_path, monkeypatch, account=MINE, client_id=23, host='ib-gateway', port=4004)
+    try:
+        with caplog.at_level(logging.WARNING):
+            _a_trader_whose_gateway_comes_back_on_a_login_that_does_not_manage_its_account(world)
+            world.advance(61)                               # two heartbeats on that login
+        # today: subscribed, green, and "flat"
+        if not (world.set_up() and world.trader.status()['ib_connected'] is True
+                and world.trader.get_positions() == []):
+            raise RuntimeError('the scenario did not take place')
+        said = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+        assert [line for line in said if MINE in line and 'DU_SIBLING' in line], (
+            'nothing said that the login manages ' + ', '.join(THE_OTHER_LOGIN) + ' and not ' + MINE)
+    finally:
+        world.close()
+
+
 def test_a_tick_on_the_new_connection_is_published_once(world):
     world.start()
     world.publish(NVDA, delayed=False)
