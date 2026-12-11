@@ -14,6 +14,7 @@ What is not:
     hands the client an in-memory transport; what the client writes is decoded
     frame by frame and answered in protobuf frames, so every reply travels
     through ib_async's own decoder. It can refuse or time out a connection,
+    tell a client that its client id is in use and close on it (IB 326),
     leave a request unanswered, close the socket when a named request arrives,
     and push ticks and error codes. Everything the client asked is kept, per
     connection, in the order it arrived: that record is what the tests read.
@@ -65,7 +66,9 @@ differently). Message contents are the minimum each decoder path needs.
 IB streams ONE account's updates per connection and lets a second request
 replace the first; this gateway answers every such request it gets, so a
 test reads which accounts were asked for, not which one "won". The master
-account has no orders, no executions and no PnL.
+account has no orders, no executions and no PnL. And the gateway says "client
+id in use" when a test tells it to: it does not find out by itself that two of
+its connections share an id.
 """
 from __future__ import annotations
 
@@ -123,6 +126,13 @@ MASTER_ACCOUNT = 'DF_MASTER'
 CLIENT_ID = 7
 # Where a wrapper is told the gateway is, unless a test says otherwise.
 HOST, PORT = '127.0.0.1', 4002
+# What TWS answers the start-API message with when another connection holds
+# the client id - and then it closes the socket. Seen live on 2026-12-09: a
+# link that had died on the gateway's side kept the id, and every reconnect
+# was told this until the gateway dropped the dead connection. The text ends
+# in an invitation ("Retry with a unique client id") that a trader must
+# decline: its orders belong to the id it journals them under.
+CLIENT_ID_IN_USE = (326, 'Unable to connect as the client id is already in use. Retry with a unique client id.')
 
 # Canonical ids of the messages the gateway SENDS (ib_async/decoder.py).
 IN_TICK_PRICE, IN_ORDER_STATUS, IN_ERROR = 1, 3, 4
@@ -302,13 +312,19 @@ class Session:
         # position's PnL, each order.
         self.accounts: List[Tuple[str, str]] = []
         self.mute = False                              # True: the gateway answers nothing at all
+        self.in_use = False                            # True: its client id is held by another connection
         # (name, detail) for every request the client sent on this connection, in order.
         self.requests: List[Tuple[str, Any]] = []
         self.request_times: List[float] = []
         # What the gateway did with each of them: 'answered', 'silent' (scripted: no
-        # answer), 'hangup' (scripted: the socket was closed instead) or 'noted'
-        # (a request that has no answer, such as a market-data type switch).
+        # answer), 'hangup' (scripted: the socket was closed instead), 'noted'
+        # (a request that has no answer, such as a market-data type switch) or
+        # 'refused' (the start-API message of a connection whose client id is in
+        # use: IB 326, and then the socket was closed).
         self.outcomes: List[str] = []
+        # (code, message) of everything the gateway said on the error channel of
+        # this connection, in order.
+        self.told: List[Tuple[int, str]] = []
         # reqId -> (conId, snapshot) for market-data requests that are live.
         self.market_data: Dict[int, Tuple[int, bool]] = {}
         self.unhandled: List[int] = []
@@ -414,6 +430,9 @@ class FakeGateway:
         #   'hangup'  accepted, closed before the API handshake finishes
         #   'mute'    accepted, and nothing is ever answered - not even the handshake
         #   'oserror' the network is unreachable    (OSError)
+        #   'in_use'  accepted, the handshake answered; the start-API message - in which
+        #             the client says who it is - is answered with IB 326 "client id is
+        #             already in use", and the socket is closed (CLIENT_ID_IN_USE)
         self.connects: Deque[str] = collections.deque()
         # True: the gateway is down - every connection attempt is refused until it is False again.
         self.down = False
@@ -466,11 +485,12 @@ class FakeGateway:
             raise OSError(51, 'Network is unreachable (fake gateway)')
         if outcome == 'timeout':
             await self.loop.create_future()        # until the client's own bound gives up
-        if outcome not in ('ok', 'hangup', 'mute'):
+        if outcome not in ('ok', 'hangup', 'mute', 'in_use'):
             raise AssertionError(f'unknown connection outcome {outcome!r}')
         session = Session(self, conn, len(self.sessions))
         session.host, session.port = host, port
         session.mute = outcome == 'mute'
+        session.in_use = outcome == 'in_use'
         self.sessions.append(session)
         conn.reset()
         conn.transport = _Transport(session)
@@ -496,6 +516,12 @@ class FakeGateway:
         session.requests.append((name, detail))
         session.request_times.append(self.loop.time())
         self.wake()
+        if name == 'startApi' and session.in_use:
+            # As TWS does it: the reason first, on the error channel, and then the close.
+            session.outcomes.append('refused')
+            self.error(*CLIENT_ID_IN_USE, session=session)
+            self.loop.call_soon(session.close)
+            return
         how = self._nth_rule(session, name)
         if how == 'hangup' or (how is None and self.hangup_on[name] > 0):
             if how is None:
@@ -673,8 +699,12 @@ class FakeGateway:
         return sent
 
     def error(self, code: int, message: str, req_id: int = -1, session: Optional[Session] = None) -> None:
-        """An IB message on the error channel: 1100 / 1101 / 1102, 10197, the farm codes."""
-        (session or self.session).deliver(proto_frame(IN_ERROR, _pb('ErrorMessage')(
+        """An IB message on the error channel: 1100 / 1101 / 1102, 10197, the
+        farm codes (and 326, which the gateway says by itself to a connection
+        whose client id is in use)."""
+        session = session or self.session
+        session.told.append((code, message))
+        session.deliver(proto_frame(IN_ERROR, _pb('ErrorMessage')(
             id=req_id, errorCode=code, errorMsg=message)))
 
     def drop(self) -> None:
@@ -803,7 +833,8 @@ class Wire:
 
         The host and port are the ones the client NAMED; the client id is the
         one in its start-API message (None for a connection that ended before
-        it); the accounts are those of its account-update requests. ib_async's
+        it - a connection told "client id in use" had said it, and asked for
+        nothing after); the accounts are those of its account-update requests. ib_async's
         connect makes one, for the account it is given - and none at all when
         it is given no account and the login manages several, which is how a
         connection that does not name its account looks from here."""
