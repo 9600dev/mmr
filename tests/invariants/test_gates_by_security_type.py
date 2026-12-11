@@ -39,6 +39,19 @@ risk gate and placement chokepoint, on BOTH order paths (the direct
      base currency. An order is an exit only against the position in its own
      contract: a SELL beside longs held under the same name still opens, and
      a reduction beside larger opposite holdings is still a reduction.
+  5. For every security type and every gate state, an order for MORE than
+     is held on the other side is two things, and each is treated as what it
+     is. What is held is closed: exactly that much reaches the broker, first,
+     in every gate state. The rest is an opening order: it reaches the broker
+     only if no check that applies to its type refuses it, and does reach it
+     when every check passes. An order is an exit whatever its size - the
+     classification follows the direction, not the amount - so this is the
+     one region where "is an exit" and "only reduces" differ: taken as one
+     thing, an order for five against three held is five past every gate,
+     and two of them open a position that nothing looked at. The answer says
+     which happened: it calls the order PARTIAL - the documented name of
+     this outcome - exactly when the rest is not at the broker. And for any
+     holding, any excess over it and any limit price (Hypothesis).
 
 Statements that need an owner decision (decision 18) are written as strict
 xfails with that reason: what a WRITTEN option is valued at (today the premium
@@ -71,6 +84,7 @@ from non_stock_harness import (
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from non_stock_harness import same_name_as, stock
 from non_stock_harness import ACCOUNT_VALUE, FX_TO_BASE
+from non_stock_harness import limits_at_the_broker
 from trader.trading.risk_gate import RiskLimits
 
 SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
@@ -369,6 +383,102 @@ def test_an_order_is_judged_against_the_position_in_its_own_contract_only(
     else:
         assert result.is_success(), result.error
         assert placed == this_order
+
+
+# --------------------------------------------------------------------------
+# 5. An order for more than is held on the other side
+# --------------------------------------------------------------------------
+
+# (held on the other side of the order, the order). The part that closes, the
+# part that opens and the whole differ in size, so none can pass for another.
+CROSSING = {'STK': (3, 8), 'OPT': (2, 5), 'FUT': (1, 4), 'FOP': (3, 4), 'CASH': (2_000, 5_000)}
+assert all(len({across, quantity - across, quantity}) == 3 for across, quantity in CROSSING.values())
+assert _inside_the_default_size_cap(CROSSING['CASH'][1] - CROSSING['CASH'][0])
+
+
+def _crossing(sec_type, state, path, action, across, quantity, limit):
+    """Send ``action quantity`` with ``across`` - less than the order - held
+    on the OTHER side: a long under a SELL, a short under a BUY. The gate
+    state is set against the value of the part that opens, ``quantity -
+    across``. Returns the answer, the orders at the broker in the order they
+    arrived, and the limit price of each of them that is a limit order."""
+    contract = INSTRUMENTS[sec_type]()
+    trader = started_trader(contract, held=across if action == 'SELL' else -across)
+    if state != 'every check passes':
+        GATE_STATES[state](trader, contract, floor_value(contract, quantity - across, limit))
+    try:
+        result = run(send(trader, path, contract, action, quantity, limit))
+        return result, placed_orders(trader), limits_at_the_broker(trader)
+    finally:
+        retire(trader)
+
+
+def _crossing_fault(sec_type, state, action, across, quantity, limit, result, placed, prices):
+    """What is wrong with the outcome of an order that crosses the position -
+    or None when it is what statement 5 allows."""
+    kind = _order_type(limit)
+    closes, opens = (action, float(across), kind), (action, float(quantity - across), kind)
+    # PARTIAL is the documented name of "the reduction was placed and the rest
+    # was not" (CLAUDE.md: "a PARTIAL flip result"), and the one thing the
+    # answers of the two order paths have in common: one is a success object
+    # that carries it, the other a failure.
+    says_partial = 'PARTIAL' in str(result.error or '')
+    if placed[:1] != [closes]:
+        return f'the first order at the broker is not the reduction of what is held, {closes}: {placed}'
+    if placed not in ([closes], [closes, opens]):
+        return f'beyond the reduction only the rest, {opens}, may be at the broker, and once: {placed}'
+    if limit is not None and prices != [limit] * len(placed):
+        return f'at the broker at {prices}, not at the limit that was given ({limit})'
+    rest_is_placed = len(placed) == 2
+    if rest_is_placed and sec_type in REFUSES[state]:
+        return f'the rest {opens} was PLACED although "{state}" applies to an opening {sec_type} order'
+    if not rest_is_placed and state == 'every check passes':
+        return f'the rest {opens} was not placed although every check passes ({result.error})'
+    if rest_is_placed and (says_partial or not result.is_success()):
+        return f'the whole order is at the broker and the answer does not say so ({result.error})'
+    if not rest_is_placed and not says_partial:
+        return (f'only the reduction is at the broker and the answer does not say that the order was placed '
+                f'in part (success={result.is_success()}: {result.error})')
+    return None
+
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_an_order_that_crosses_the_position_closes_it_and_opens_the_rest_only_past_the_checks_of_its_type(
+        sec_type, state):
+    """A SELL for more than the long that is held, a BUY for more than the
+    short, on each path, at market and at a limit. In the states the type is
+    exempt from (decision 18) the rest is placed or refused, and the answer
+    says which."""
+    wrong = []
+    across, quantity = CROSSING[sec_type]
+    for path in PATHS:
+        for action in ('SELL', 'BUY'):
+            for limit in (None, _limit(sec_type, action)):
+                if state == 'no quote' and limit is not None:
+                    continue        # a limit order carries its own price
+                result, placed, prices = _crossing(sec_type, state, path, action, across, quantity, limit)
+                fault = _crossing_fault(sec_type, state, action, across, quantity, limit, result, placed, prices)
+                if fault:
+                    wrong.append(f'{path} {action} {quantity} {sec_type} {_order_type(limit)} against {across} '
+                                 f'held on the other side: {fault}')
+    assert not wrong, '\n'.join(wrong)
+
+
+@_SETTINGS
+@given(sec_type=st.sampled_from(SEC_TYPES), state=st.sampled_from(sorted(REFUSES)), path=st.sampled_from(PATHS),
+       action=st.sampled_from(['BUY', 'SELL']), across=st.integers(min_value=1, max_value=8),
+       beyond=st.integers(min_value=1, max_value=8), offset=_limit_offsets)
+def test_an_order_of_any_size_that_crosses_the_position_is_a_reduction_and_an_opening_of_the_rest(
+        sec_type, state, path, action, across, beyond, offset):
+    """Anything held on the other side and any excess over it - one step
+    more than the position or eight - at market or at any limit."""
+    unit = PAIR_UNIT if sec_type == 'CASH' else 1
+    across, quantity = across * unit, (across + beyond) * unit
+    limit = None if state == 'no quote' else _limit_at(sec_type, offset)
+    result, placed, prices = _crossing(sec_type, state, path, action, across, quantity, limit)
+    fault = _crossing_fault(sec_type, state, action, across, quantity, limit, result, placed, prices)
+    assert fault is None, fault
 
 
 # --------------------------------------------------------------------------
