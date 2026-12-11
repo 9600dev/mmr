@@ -45,6 +45,15 @@ xfails with that reason: what a WRITTEN option is valued at (today the premium
 it collects - three statements), and whether forex stays unbounded under the
 shipped default limits (one order, and a sequence of them under a daily cap).
 
+No statement here needs a pair to be exempt in order to hold. Every pair
+order in the tables and the properties, together with what is held on its
+side, is worth less than the default size cap allows any instrument (asserted
+beside the quantities), so "placed when every check passes" is true of a pair
+whether or not that cap applies to it; in the states a pair is exempt from,
+either outcome is accepted. For a pair, "held" is IB's position in that pair -
+the reading in force today; the other one (the currency balance) is also the
+owner's decision 18, written as strict xfails in tests/test_forex_order_gates.py.
+
 Fixtures are not unit: multipliers 100 and 50, a pair whose two currencies are
 both foreign to the account (EUR.GBP at 1.25 USD per GBP), bid != ask != last,
 no last trade for the pair, and up to three other instruments of the same
@@ -61,6 +70,8 @@ from non_stock_harness import (
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from non_stock_harness import same_name_as, stock
+from non_stock_harness import ACCOUNT_VALUE, FX_TO_BASE
+from trader.trading.risk_gate import RiskLimits
 
 SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
 PATHS = ('direct', 'expressive')
@@ -94,7 +105,27 @@ REFUSES = {
 assert set(REFUSES) == set(GATE_STATES) | {'every check passes'}
 
 # Quantities that are not 1, per type: contracts for derivatives, currency units for a pair.
-QUANTITY = {'STK': 7, 'OPT': 3, 'FUT': 2, 'FOP': 4, 'CASH': 20_000}
+QUANTITY = {'STK': 7, 'OPT': 3, 'FUT': 2, 'FOP': 4, 'CASH': 3_000}
+# One step of size in the properties: a share or a contract, or this many units of a pair.
+PAIR_UNIT = 500
+
+
+
+def _inside_the_default_size_cap(pair_units):
+    """True when a position of ``pair_units`` in the pair - at the highest
+    price a case can put on it, a limit 3% above the ask - is worth less than
+    the default size cap allows ANY instrument on this harness's account."""
+    worth = pair_units * QUOTES['CASH'][1] * 1.03 * FX_TO_BASE['GBP']
+    return worth < RiskLimits().max_position_size_pct * ACCOUNT_VALUE
+
+
+# No statement of this file needs a pair to be EXEMPT from the size cap in
+# order to hold: the largest pair position a case builds - the table's order
+# from flat, or eight steps ordered beside eight held on the same side in the
+# properties - is inside the cap that applies to everything else. Whether the
+# cap should apply to a pair is the owner's decision 18; "placed when every
+# check passes" is true of these orders either way.
+assert _inside_the_default_size_cap(max(QUANTITY['CASH'], 16 * PAIR_UNIT))
 
 
 @pytest.fixture(autouse=True)
@@ -209,7 +240,7 @@ def _limit_at(sec_type, offset):
 def test_an_opening_order_of_any_size_meets_the_checks_of_its_type(
         sec_type, state, path, action, size, already_held, offset):
     """From flat, or ADDING to a holding on the same side: every unit opens."""
-    unit = 5_000 if sec_type == 'CASH' else 1
+    unit = PAIR_UNIT if sec_type == 'CASH' else 1
     quantity, held = size * unit, already_held * unit * (1 if action == 'BUY' else -1)
     limit = None if state == 'no quote' else _limit_at(sec_type, offset)
     result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
@@ -231,7 +262,7 @@ def test_an_opening_order_of_any_size_meets_the_checks_of_its_type(
 def test_a_reduction_of_any_size_is_placed_whatever_the_gates_say(
         sec_type, state, path, action, size, beyond, offset):
     """Up to and including the whole position, long or short."""
-    unit = 5_000 if sec_type == 'CASH' else 1
+    unit = PAIR_UNIT if sec_type == 'CASH' else 1
     quantity = size * unit
     held = (size + beyond) * unit * (1 if action == 'SELL' else -1)
     limit = _limit_at(sec_type, offset)
@@ -326,7 +357,7 @@ def test_an_order_is_judged_against_the_position_in_its_own_contract_only(
         sec_type, state, path, action, size, elsewhere, offset):
     """Nothing held in the contract ordered; anything - long or short, less
     or more than the order - held in the other contracts of its name."""
-    unit = 5_000 if sec_type == 'CASH' else 1
+    unit = PAIR_UNIT if sec_type == 'CASH' else 1
     quantity = size * unit
     limit = None if state == 'no quote' else _limit_at(sec_type, offset)
     result, placed = _outcome_beside(sec_type, state, path, action, quantity, limit, 0, elsewhere * unit)
