@@ -4604,20 +4604,30 @@ class Trader():
             # at this moment. While the line stands, _gateway_files_seen says
             # it when that word changes.
             self._gateway_prospects_said = {prospect}
+            # ... and what a person can do: a restart of the gateway by hand,
+            # unless this very line has just said that one could not log in.
             logging.error(
                 'the gateway has been logged out of IBKR for %ds with its API port up: IB reported the '
                 'connection lost (1100) at %s and has not restored it, every class of data farm is reported '
-                'broken (%s) and no market data has arrived. Stated for the gateway watchdog (spell %s/%d): %s. '
-                'By hand: `docker restart` the ib-gateway container (on a live account the new login needs '
-                'the IBKR Mobile approval).',
+                'broken (%s) and no market data has arrived. Stated for the gateway watchdog (spell %s/%d): %s. %s',
                 statement.held, at, ', '.join(self._farms().down()), statement.boot[:8], statement.spell,
-                prospect)
+                prospect, gateway_marker.operator_advice(prospect))
         elif alert == 'unasserted':
             self._gateway_prospects_said = None
-            logging.error(
-                'IB reported its IBKR connection lost (1100) %ds ago and has not restored it, but this is NOT '
-                'being stated for automatic recovery: %s. Check the gateway (VNC) and restart it by hand if it '
-                'is logged out.', unanswered, self._gateway_unstated_reason(assessment))
+            if assessment.state == gateway_recovery.LOST:
+                # It IS stated, and the watchdog is counting it: a sign of
+                # life started the count again, so it is not old enough yet.
+                logging.error(
+                    'IB reported its IBKR connection lost (1100) %ds ago and has not restored it. It is stated '
+                    'for automatic recovery, but not yet for long enough to be acted on: %s, and the %ds the '
+                    'watchdog acts at are counted from there. Check the gateway (VNC) and restart it by hand '
+                    'if it is logged out.',
+                    unanswered, self._gateway_unstated_reason(assessment), statement.need)
+            else:
+                logging.error(
+                    'IB reported its IBKR connection lost (1100) %ds ago and has not restored it, but this is '
+                    'NOT being stated for automatic recovery: %s. Check the gateway (VNC) and restart it by '
+                    'hand if it is logged out.', unanswered, self._gateway_unstated_reason(assessment))
         elif alert == 'over':
             self._gateway_prospects_said = None
             logging.warning('the IBKR-session loss (1100) reported above is over: %s',

@@ -193,6 +193,30 @@ def watchdog_would_withhold(verdict: str) -> str:
     return '' if obstacle is None else 'Armed, it would be withholding the restart as well: %s' % obstacle[0]
 
 
+# The end of the trader's "logged out" ERROR: what a person can do about it.
+# In every case but one that is a restart of the gateway container. The one is
+# a login server that is out of reach from the gateway container: the same
+# line has just said that a restart made by hand could not log in either, and
+# until 2026-12-11 it went on to recommend one.
+BY_HAND = ('By hand: `docker restart` the ib-gateway container (on a live account the new login needs the IBKR '
+           'Mobile approval)')
+NOT_BY_HAND = ('Do not restart the gateway by hand while that lasts: the new login could not complete either, and '
+               'the session may resume by itself once the server can be reached')
+# ... and what not to do in any case. The reflex is to restart the service
+# that is complaining. A new trader_service has heard no 1100: it states `ok`,
+# every status flag reads healthy again, and the recovery is disarmed for this
+# outage (evidence belongs to one connection - docs/AUDIT_ROADMAP.md J1).
+NOT_THE_TRADER = ('Do not restart trader_service instead: a new process has not heard the 1100, so it would report '
+                  'a healthy gateway and state nothing for the watchdog')
+
+
+def operator_advice(prospect: str) -> str:
+    """The sentences that end "the gateway has been logged out of IBKR ...",
+    for what that line has just said the watchdog will do."""
+    by_hand = NOT_BY_HAND if WATCHDOG_OBSTACLES['unreachable'][0] in prospect else BY_HAND
+    return '%s. %s.' % (by_hand, NOT_THE_TRADER)
+
+
 def parse_watchdog_state(text: Any) -> Optional[WatchdogState]:
     """``watchdog_state`` read strictly: exactly one line of the format, or None."""
     if not isinstance(text, str):

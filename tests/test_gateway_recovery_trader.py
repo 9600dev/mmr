@@ -106,6 +106,20 @@ def _incident(trader, clock):
     _error(trader, 1100, LOST_TEXT)
 
 
+def test_the_trader_s_part_is_the_nine_methods_the_documents_name():
+    """CLAUDE.md ("Behaviours changed 2026-12-11", the bullet on what
+    trader_service states) names the Trader's part of the recovery method by
+    method. It said "five small methods" after two more had been added. A
+    method added or renamed here fails until that sentence - and
+    ``scripts/gateway_glue_mutants.py``, which holds each of them to a test -
+    has been read again."""
+    part = {name for name, value in vars(Trader).items() if 'gateway' in name and callable(value)} | {'_farm_epoch'}
+    assert part == {'_publish_gateway_state', '_say_gateway_state', '_gateway_unstated_reason', '_gateway_prospect',
+                    '_say_gateway_prospect_change', '_gateway_files_seen', '_gateway_pulse_text', '_gateway_status',
+                    '_farm_epoch'}
+    assert callable(Trader._farm_epoch)
+
+
 # ---------------------------------------------------------------- the incident
 
 def test_the_incident_pulse_by_pulse(state, monkeypatch, caplog):
@@ -133,7 +147,9 @@ def test_the_incident_pulse_by_pulse(state, monkeypatch, caplog):
         f'apachmds, secdefil, usfarm, ushmds) and no market data has arrived. Stated for the gateway watchdog (spell '
         f'{BOOT[:8]}/1): NO gateway watchdog is reading it (the gateway container has not been restarted since this '
         'was deployed, or its monitor is not running): nothing will be restarted. By hand: `docker restart` the '
-        'ib-gateway container (on a live account the new login needs the IBKR Mobile approval).')
+        'ib-gateway container (on a live account the new login needs the IBKR Mobile approval). Do not restart '
+        'trader_service instead: a new process has not heard the 1100, so it would report a healthy gateway and '
+        'state nothing for the watchdog.')
     assert 'NOT being stated' not in caplog.text
     status = trader.status()
     block = status['gateway_recovery']
@@ -387,39 +403,57 @@ def test_1100_without_every_farm_class_is_said_once_and_never_stated(state, monk
 
 
 def test_the_reason_it_is_not_stated_is_named(state, monkeypatch, caplog):
+    """A 1100 that has stood for the threshold and is not a statement the
+    watchdog will act on. Two different things, said differently. A `partial`
+    is NOT stated: a clause is missing, and nothing will count it. A `lost`
+    whose count a sign of life started again IS stated - the watchdog is
+    counting it - and is not old enough yet. (Until the second review of
+    2026-12-11 both read "NOT being stated", the second one beside a
+    statement that said `lost` and a watchdog at 1/3 checks.)"""
     clock = Clock(monkeypatch)
     caplog.set_level(logging.ERROR)
 
-    def reason_after(prepare):
+    def after_ten_minutes(prepare):
         caplog.clear()
         trader = _trader(state)
         prepare(trader)
         clock.advance(600)
         trader._publish_gateway_state()
-        said = [r.getMessage() for r in caplog.records if 'NOT being stated' in r.getMessage()]
+        said = [r.getMessage() for r in caplog.records]
         assert len(said) == 1
-        return said[0].split('automatic recovery: ')[1].split('. Check the gateway')[0]
+        return _statement(state).state, said[0]
 
-    assert reason_after(lambda t: _error(t, 1100, LOST_TEXT)) == \
-        'not every class of data farm is reported broken (broken: none)'
+    def not_stated(reason):
+        return ('partial', 'IB reported its IBKR connection lost (1100) 600s ago and has not restored it, but this '
+                           f'is NOT being stated for automatic recovery: {reason}. Check the gateway (VNC) and '
+                           'restart it by hand if it is logged out.')
+
+    def not_old_enough(unanswered, reason):
+        return ('lost', f'IB reported its IBKR connection lost (1100) {unanswered}s ago and has not restored it. It '
+                        f'is stated for automatic recovery, but not yet for long enough to be acted on: {reason}, '
+                        'and the 600s the watchdog acts at are counted from there. Check the gateway (VNC) and '
+                        'restart it by hand if it is logged out.')
+
+    assert after_ten_minutes(lambda t: _error(t, 1100, LOST_TEXT)) == \
+        not_stated('not every class of data farm is reported broken (broken: none)')
 
     def silent(trader):
         _incident(trader, clock)
         trader._link_state = runtime._LinkState(False, clock.mono, 3, 'TimeoutError')
-    assert reason_after(silent) == \
-        'IB is not answering live requests on this socket, so a restored session could not be heard'
+    assert after_ten_minutes(silent) == \
+        not_stated('IB is not answering live requests on this socket, so a restored session could not be heard')
 
     def ticking(trader):
         _incident(trader, clock)
         trader.client._md_last_tick_at = clock.wall + 600 - 34
-    assert reason_after(ticking) == 'market data arrived 34s ago'
+    assert after_ten_minutes(ticking) == not_old_enough(600, 'market data arrived 34s ago')
 
     def a_farm_came_back(trader):
         _incident(trader, clock)
         clock.advance(100)
         trader._on_farm_ok(2106, 'HMDS data farm connection is OK:ushmds')
         clock.advance(-100)
-    assert reason_after(a_farm_came_back) == 'a data farm was reported OK 500s ago'
+    assert after_ten_minutes(a_farm_came_back) == not_old_enough(600, 'a data farm was reported OK 500s ago')
 
     def farms_broke_late(trader):
         _error(trader, 1100, LOST_TEXT)
@@ -427,7 +461,8 @@ def test_the_reason_it_is_not_stated_is_named(state, monkeypatch, caplog):
         for code, text in BROKEN:
             _error(trader, code, text)
         clock.advance(-590)
-    assert reason_after(farms_broke_late) == 'every class of data farm has been reported broken for only 10s'
+    assert after_ten_minutes(farms_broke_late) == \
+        not_old_enough(600, 'every class of data farm has been reported broken for only 10s')
 
 
 def test_a_silent_link_is_never_stated_as_lost(state, monkeypatch):
@@ -718,6 +753,14 @@ OBSTACLES = {                # what is in the way, and what ends that on a gatew
 WITHHELD = {verdict: f'the watchdog is withholding the restart: {obstacle}. {ending}'
             for verdict, (obstacle, ending) in OBSTACLES.items()}
 UNUSABLE = ('stale', 'foreign', 'invalid', 'clock')
+# How "the gateway has been logged out of IBKR ..." ends: what a person can
+# do - and, when the line has just said that a restart could not log in, that.
+NOT_THE_TRADER = ('Do not restart trader_service instead: a new process has not heard the 1100, so it would report '
+                  'a healthy gateway and state nothing for the watchdog.')
+BY_HAND = ('By hand: `docker restart` the ib-gateway container (on a live account the new login needs the IBKR '
+           'Mobile approval). ' + NOT_THE_TRADER)
+NOT_BY_HAND = ('Do not restart the gateway by hand while that lasts: the new login could not complete either, and '
+               'the session may resume by itself once the server can be reached. ' + NOT_THE_TRADER)
 # Nothing is withheld that the policy and the hold file do not already say.
 # (`held` is the watchdog's reading of a hold file the trader reads for itself:
 # it may be gone since the check.)
@@ -824,7 +867,8 @@ def test_a_restart_the_watchdog_withholds_is_said_when_the_trader_learns_of_it(s
     assert len(errors()) == 3
     pulses(5, 'unreachable')                                                 # 2400 s: the line itself is due again ...
     assert len(errors()) == 4 and errors()[3].startswith('the gateway has been logged out of IBKR for 2400s')
-    assert f'(spell {BOOT[:8]}/1): {WITHHELD["unreachable"]}. By hand:' in errors()[3]      # ... and says what is true now
+    # ... and says what is true now - which is not "restart it by hand"
+    assert errors()[3].endswith(f'(spell {BOOT[:8]}/1): {WITHHELD["unreachable"]}. {NOT_BY_HAND}')
     pulses(1, 'settling')                                                    # and what changes after it is news again
     assert len(errors()) == 5 and errors()[4].endswith(WITHHELD['settling'])
 
@@ -862,8 +906,8 @@ def test_nothing_is_said_about_the_watchdog_once_the_loss_is_over(state, monkeyp
 
 def test_nothing_is_said_about_the_watchdog_while_the_loss_is_not_being_stated(state, monkeypatch, caplog):
     """A tick after the line was said: the count starts again, the trader says
-    that it is NOT being stated - and what the watchdog would do with a
-    statement that is no longer due is not news."""
+    that the statement is not old enough to be acted on any more - and what
+    the watchdog would do with a statement that is no longer due is not news."""
     clock = Clock(monkeypatch)
     trader = _trader(state)
     caplog.set_level(logging.ERROR)
@@ -879,7 +923,9 @@ def test_nothing_is_said_about_the_watchdog_while_the_loss_is_not_being_stated(s
         (state / 'watchdog_state').write_text(_watchdog_line(int(clock.wall) - 12, 'cooldown'))
         trader._publish_gateway_state()
     said = [r.getMessage() for r in caplog.records]
-    assert len(said) == 2 and 'NOT being stated for automatic recovery: market data arrived 34s ago' in said[1]
+    assert len(said) == 2 and ('It is stated for automatic recovery, but not yet for long enough to be acted on: '
+                               'market data arrived 34s ago, and the 600s the watchdog acts at are counted from '
+                               'there.') in said[1]
 
 
 def test_a_partial_is_never_told_that_the_watchdog_will_restart(state, monkeypatch):
@@ -945,6 +991,39 @@ def test_the_error_names_what_an_armed_watchdog_will_do(state, monkeypatch, capl
     assert (f'Stated for the gateway watchdog (spell {BOOT[:8]}/1): the watchdog restarts the gateway container once '
             'it has read this at 3 consecutive checks (one every 300s; at most one restart per 30 minutes). By hand:'
             ) in said[0]
+    # ... and it ends with what a person can do, and the one thing not to do
+    assert said[0].endswith(
+        'By hand: `docker restart` the ib-gateway container (on a live account the new login needs the IBKR Mobile '
+        'approval). Do not restart trader_service instead: a new process has not heard the 1100, so it would report '
+        'a healthy gateway and state nothing for the watchdog.')
+
+
+@pytest.mark.parametrize('policy,reason', [('restart', 'armed'), ('report', 'live-not-armed')])
+def test_the_error_does_not_recommend_a_restart_by_hand_that_could_not_log_in(state, monkeypatch, caplog, policy,
+                                                                              reason):
+    """IBKR's login server is out of reach from the gateway container. The
+    line says so - "a restart - also one made by hand - could not log in" -
+    and until the second review of 2026-12-11 it went on, in the same breath,
+    "By hand: `docker restart` the ib-gateway container". On a live account
+    that advice is a phone prompt for a login that cannot complete. On a
+    gateway that only reports the same sentence follows "Armed, it would be
+    withholding the restart as well", and the same advice."""
+    clock = Clock(monkeypatch)
+    trader = _trader(state)
+    caplog.set_level(logging.ERROR)
+    _incident(trader, clock)
+    for _ in range(20):
+        clock.advance(30)
+        (state / 'watchdog_state').write_text(_watchdog_line(int(clock.wall) - 12, 'unreachable', policy, reason))
+        trader._publish_gateway_state()
+    said = [r.getMessage() for r in caplog.records]
+    assert len(said) == 1 and said[0].startswith('the gateway has been logged out of IBKR for 600s')
+    assert 'so a restart - also one made by hand - could not log in' in said[0]
+    assert said[0].endswith(
+        'Do not restart the gateway by hand while that lasts: the new login could not complete either, and the '
+        'session may resume by itself once the server can be reached. Do not restart trader_service instead: a new '
+        'process has not heard the 1100, so it would report a healthy gateway and state nothing for the watchdog.')
+    assert 'By hand:' not in said[0] and '`docker restart`' not in said[0]
 
 
 def test_a_restart_by_the_watchdog_is_said_once_after_reconnecting(state, monkeypatch, caplog):
@@ -1420,7 +1499,9 @@ def test_what_the_trader_says_while_the_watchdog_withholds_the_restart(tmp_path,
                          f'will do is no longer what was said above: {withheld}')
     # ... and the line itself, due again at 2400 s, says what is true
     assert errors[2].startswith('the gateway has been logged out of IBKR for 2400s with its API port up')
-    assert f'(spell {BOOT[:8]}/1): {withheld}. By hand:' in errors[2]
+    # (with the login server out of reach it has just said that a restart by hand could not log in either)
+    assert errors[2].endswith(f'(spell {BOOT[:8]}/1): {withheld}. '
+                              f'{NOT_BY_HAND if verdict == "unreachable" else BY_HAND}')
     clock.advance(2)
     block = trader.status()['gateway_recovery']
     assert (block['state'], block['prospect'], block['watchdog']['verdict']) == ('lost', withheld, verdict)

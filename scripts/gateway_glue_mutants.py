@@ -164,6 +164,18 @@ MUTANTS = [
                         f'{_WATCHDOG_COULD_NOT_ACT[verdict]}')
 ''', '',
      CLI_TESTS, 'test_the_row or order_of_the_rows'),
+    # -- what the ERROR tells a person to do (second review of 2026-12-11) --
+    ('p78 a restart by hand is recommended into a login server that is out of reach', MARKER,
+     "    by_hand = NOT_BY_HAND if WATCHDOG_OBSTACLES['unreachable'][0] in prospect else BY_HAND\n",
+     '    by_hand = BY_HAND\n',
+     TRADER_TESTS, 'does_not_recommend_a_restart_by_hand or trader_says_while'),
+    ('p79 the logged-out line does not warn against restarting trader_service', MARKER,
+     "    return '%s. %s.' % (by_hand, NOT_THE_TRADER)\n", "    return '%s.' % by_hand\n",
+     TRADER_TESTS, 'error_names_what_an_armed_watchdog_will_do or incident_pulse_by_pulse'),
+    ('p80 a statement that is not old enough yet is said not to be stated at all', RUNTIME,
+     '            if assessment.state == gateway_recovery.LOST:\n                # It IS stated',
+     '            if False:\n                # It IS stated',
+     TRADER_TESTS, 'reason_it_is_not_stated_is_named or not_being_stated'),
     # -- smaller rules of the same review --
     ('p67 a status block that raises takes status() down', RUNTIME,
      '''            self._gateway_status_problem = None
