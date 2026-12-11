@@ -21,8 +21,8 @@ macOS has bash 3.2, the gateway image bash 5.x, and they differ (a NUL byte in
 the statement is dropped by one and ends the line for the other; an empty
 string in `$((10#))` is 0 for one and the end of the script for the other).
 
-About ten minutes on a quiet machine (three of the mutants block on a FIFO
-until the sandbox gives up on them, two minutes each). Dev-only, like
+About a quarter of an hour on a busy machine (three of the mutants block on a
+FIFO until the sandbox gives up on them, two minutes each). Dev-only, like
 scripts/run_mutation.sh; not part of the suite.
 
 HOW TO FIND WHAT IS NOT HERE. Most entries from s41 on were written after the
@@ -35,13 +35,15 @@ against the changed script, and a green run is a finding.
     uv run python scripts/watchdog_shell_mutants.py --every-test s62
     uv run python scripts/watchdog_shell_mutants.py --every-test --without one_closed_check_after s62
 
-The first asks whether ANY test notices the wrong script (the session file,
-the reference file, the closed-loop tests of the trader, and the API-port
-trigger's own file run against a copy of it): about seven minutes for a
-survivor. The second leaves out the case written for the entry: an entry
+The first asks whether ANY test notices the wrong script (every file that
+runs the watchdog: the session file, the reference file, the closed-loop
+tests of the trader, the drill tool's, and the API-port trigger's own file
+run against a copy of it - tests/test_gateway_wrong_code_lists.py holds that
+list complete): about seven minutes for a survivor. The second leaves out the case written for the entry: an entry
 that is killed there too was already held, and one that survives is why its
-case exists. A new line in the script gets its wrong version here, and both
-runs, in the same commit.
+case exists (s60, s62-s64 and s67-s70 survived it on 2026-12-11; s48-s50,
+s53 under bash 3.2 and s54 are the second review's). A new line in the script
+gets its wrong version here, and both runs, in the same commit.
 """
 from __future__ import annotations
 
@@ -60,7 +62,7 @@ TESTS = ROOT / 'tests' / 'test_ib_gateway_watchdog_session.py'
 # --every-test: the files that run the script through the sandbox (they follow
 # MMR_WATCHDOG_SCRIPT) ...
 EVERY_TEST = [TESTS, ROOT / 'tests' / 'test_gateway_watchdog_reference.py',
-              ROOT / 'tests' / 'test_gateway_recovery_trader.py']
+              ROOT / 'tests' / 'test_gateway_recovery_trader.py', ROOT / 'tests' / 'test_gateway_recovery_drill.py']
 # ... and the API-port trigger's original file, which does not.
 PORT_TESTS = ROOT / 'tests' / 'test_ib_gateway_watchdog.py'
 

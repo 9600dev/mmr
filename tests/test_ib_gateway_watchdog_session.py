@@ -10,12 +10,21 @@ check and the one before, the policy of THIS container's environment, and the
 same cooldown / clock / persist block the API-port trigger has always used.
 
 These tests EXECUTE ``scripts/ib_gateway_watchdog.sh`` (see
-``gateway_watchdog_sandbox``). They are the guard: every gate has a case that
-passes it and a case it stops, and each case exists because a specific wrong
-script would pass without it - ``scripts/watchdog_shell_mutants.py`` holds
-those wrong scripts and fails if any of them goes unnoticed (mutmut does not
-reach bash). ``tests/test_gateway_watchdog_reference.py`` samples histories
-against the reference model on top; it is not the guard.
+``gateway_watchdog_sandbox``). They are the guard: each rule of the script has
+a case that fails without it, and ``scripts/watchdog_shell_mutants.py`` holds
+the wrong scripts that show it and fails if one of them goes unnoticed (mutmut
+does not reach bash). ``tests/test_gateway_watchdog_reference.py`` samples
+histories against the reference model on top; it is not the guard.
+
+"Each rule has a case" is a claim about THESE TESTS, and reading them does not
+check it. Two reviews, and a pass made after them, each found rules that the
+script had and that no case held (2026-12-11): a clock that could only FAIL
+and never answer with something that is not a time; a count that survived a
+check at which nothing could be believed; what one check concluded, carried
+into the next; which of two reasons is named. It is checked by changing the
+script and running EVERY test against the change -
+``scripts/watchdog_shell_mutants.py --every-test`` - and a rule added to the
+script gets its case here and its wrong version there in the same commit.
 
 ``tests/test_ib_gateway_watchdog.py`` (the API-port trigger) is not edited:
 the existing contract is shown intact by an untouched file.
