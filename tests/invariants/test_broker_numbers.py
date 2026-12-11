@@ -301,6 +301,12 @@ class TestOnlyARealNumberLandsOnAnOrder:
 # because of "a fake 1.8e308 / 2.1B NetLiquidation". ``float()``, the reader
 # these rows had, believes each one.
 #
+# Which rows are read with it today: NetLiquidation. The exchange-rate rows
+# still go through ``float()`` (``Trader.fx_rates_to_base``). What dropping a
+# sentinel rate does to orders is with the owner and is recorded outside this
+# spec (tests/test_account_rows_exchange_rate_today.py). The properties here
+# are about the reader, whoever calls it.
+#
 # THE HARM
 #     An account row with no number in it read as money: an account worth 2.1
 #     billion or 1.8e308, against which the concentration and leverage checks
