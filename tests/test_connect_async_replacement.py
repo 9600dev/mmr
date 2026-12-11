@@ -14,7 +14,9 @@ connect it makes is ib_async's own: the handshake, the start-up requests, and
 the ``connectedEvent`` at the end that the trader's whole setup hangs off.
 """
 import asyncio
+from types import SimpleNamespace
 
+import backoff._sync
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
@@ -239,6 +241,60 @@ def test_the_synchronous_connect_of_a_starting_service_is_made_as_the_same_wrapp
         wire.run(client.connect_async())                    # ... and the asynchronous one replaces it
         assert wire.connections() == [me, me]
         assert handler_count(client.ib.errorEvent, client._IBAIORx__handle_error) == 1
+    finally:
+        wire.close()
+
+
+def _synchronous_tries_without_their_waits(monkeypatch) -> list:
+    """The synchronous connect is retried by ``backoff`` (five tries), which
+    sleeps a random time of up to a second, two, four ... between them. That
+    sleep is taken out - nothing here is about its length - and each wait it
+    asked for is kept instead."""
+    waits = []
+    monkeypatch.setattr(backoff._sync, 'time', SimpleNamespace(sleep=waits.append))
+    return waits
+
+
+TURNED_AWAY = [
+    pytest.param(['in_use'], id='told once that the client id is in use'),
+    pytest.param(['hangup'], id='hung up on inside the handshake'),
+    pytest.param(['in_use', 'hangup', 'in_use', 'in_use'], id='four times: in use, hung up on, in use twice'),
+]
+
+
+@pytest.mark.parametrize('turned_away', TURNED_AWAY)
+def test_a_starting_service_that_is_turned_away_tries_again_as_the_same_client_for_the_same_account(
+        monkeypatch, turned_away):
+    """A service that is restarted while the gateway still holds its previous
+    connection is told IB 326 on its FIRST connection - the synchronous one,
+    which has a retry of its own and a handler of its own for a socket that
+    closes on it (it takes every such close for "clientId already in use").
+    That handler is where a change of client id would be written for a
+    starting service, and until this test no failed synchronous connect was
+    run at all. Each try is the same wrapper's: the configured address, the
+    configured client id, and - on the one that is let in - the configured
+    account."""
+    wire = Wire(monkeypatch, account='DU5550001')
+    waits = _synchronous_tries_without_their_waits(monkeypatch)
+    try:
+        wire.gateway.positions.append((BHP, -40.0, 45.5))
+        client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+        wire.gateway.connects.extend(turned_away)
+
+        with collector_off():
+            assert client.connect() is client
+
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        seen_as = {'in_use': ('ib-gateway', 4004, 23, []),          # it had said who it was
+                   'hangup': ('ib-gateway', 4004, None, [])}        # it had not got that far
+        assert wire.connections() == [seen_as[outcome] for outcome in turned_away] + [me]
+        assert wire.gateway.attempt_addresses == [me[:2]] * (len(turned_away) + 1)
+        assert len(waits) == len(turned_away), 'one wait before each new try, and none after the one that got in'
+        assert client.ib.isConnected() is True and len(wire.gateway.live) == 1
+        assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+            ('DU5550001', BHP.conId, -40.0)]
+        assert client.history_worker is not None and client.history_worker.ib_client_id == 24
+        assert wire.errors == []
     finally:
         wire.close()
 
