@@ -1002,3 +1002,116 @@ def test_every_order_an_exit_cancels_is_one_this_client_placed(case):
     assert all(case.book[index].ours for index in outcome.cancelled), (
         f'cancel sent for an order this client did not place\n{what}')
     assert outcome.refusal is None or 'UNKNOWN' not in outcome.refusal, what
+
+
+# The two tests above say what must NOT happen to such an order. This one says
+# what happens instead: it holds its shares, like an order of another owner.
+
+@settings(max_examples=300, **_SETTINGS)
+@given(case=_cases(other_clients_in_the_exits_class=True))
+# Client 9's order under the operator's own name holds everything: the close
+# waits (the four books that pinned BUG-11 follow).
+@example(case=_case(100, 100, 'global', _stop('', 100, client_id=OTHER_CLIENT, status='Submitted')))
+@example(case=_case(100, 100, 'proposal', _stop('manual', 100, client_id=TWS, status='Submitted'), door='direct'))
+@example(case=_case(-100, 100, 'orb_googl', _stop('orb_googl', 100, client_id=OTHER_CLIENT), door='protect'))
+# Our stop and client 9's order under one name, half the position each: ours
+# makes room, theirs does not, and the close is the half that is free.
+@example(case=_case(100, 100, 'global', _stop('', 50), _stop('', 50, client_id=OTHER_CLIENT)))
+# It holds 40 of 100 and nothing else is working: the exit is the other 60 --
+# not refused, and not 100.
+@example(case=_case(100, 100, 'global', _stop('', 40, client_id=OTHER_CLIENT, status='Submitted')))
+# An exit of 60 fits beside it exactly and goes out whole; one more is cut to 60.
+@example(case=_case(100, 60, 'orb_googl', _stop('orb_googl', 40, client_id=OTHER_CLIENT)))
+@example(case=_case(100, 61, 'orb_googl', _stop('orb_googl', 40, client_id=OTHER_CLIENT), door='direct'))
+# A short position in eighths, on the option, an order of API client 0 with a
+# number: our stop (8) makes room, theirs (8) holds, the cover is the 16 left.
+@example(case=_case(-24, 24, 'orb_pltr', _stop('orb_pltr', 8, client_id=TWS), _stop('orb_pltr', 8), door='direct',
+                    unit=0.125, instrument=2))
+# Our stop and theirs are legs of ONE blocking group under the operator's
+# name: only our leg is cancelled, and theirs goes on holding its 4.
+@example(case=_case(10, 10, 'global', _stop('', 6, oca=('g', 1)),
+                    _stop('', 4, client_id=OTHER_CLIENT, oca=('g', 1), status='Submitted')))
+# Their order (6) and an unconfirmed earlier send (4) hold everything between
+# them: the exit waits, and our own stop is not cancelled for it.
+@example(case=_case(10, 5, 'global', _stop('', 5), _stop('', 6, client_id=OTHER_CLIENT, status='Submitted'),
+                    unconfirmed=4))
+# A take-profit through `protect`: our stop (6) makes room, client 9's
+# take-profit under the operator's name (4) does not.
+@example(case=_protecting('LMT', 10, 10, '', _stop('manual', 6),
+                          _resting('LMT', 'proposal', 4, client_id=OTHER_CLIENT)))
+# Theirs under the exit's name (3) and another owner's (3) add up: 4 are free.
+@example(case=_case(10, 10, 'orb_googl', _stop('orb_googl', 3, client_id=OTHER_CLIENT, status='Submitted'),
+                    _stop('orb_pltr', 3), limit=True))
+def test_an_order_another_client_placed_holds_its_shares_whatever_owner_name_it_carries(case):
+    """Property 1 again, for ALL books whose competing orders carry an order
+    id -- other clients' orders under the exit's OWN owner name included.
+    "The exit owner's own orders" are the ones of its owner class that THIS
+    CLIENT placed; every other competing order is held by somebody else:
+
+      (i)   OVERSELL. If anything was placed, then the exit + everything
+            still working on that side + every unconfirmed earlier send does
+            not exceed the position.
+      (ii)  WRONG CANCEL. Every order sent a cancel is a working order on the
+            exit's side of the exit's instrument and account, of the exit's
+            own owner class, placed by this client under an order id. Nothing
+            else changes state.
+      (iii) NEEDLESS CANCEL. If the exit fits beside everything that is
+            working, nothing is cancelled.
+      (iv)  NEEDLESS LOSS. Call FREE the position less what everybody else's
+            working orders -- another owner's, or another client's under any
+            name -- and unconfirmed sends hold. If FREE is positive the exit
+            is placed, at exactly min(requested, FREE): never refused, never
+            smaller. If nothing is free, the exit is refused DEFERRED and
+            nothing has been cancelled.
+      (v)   One order at most is sent, on the exit's instrument and side.
+
+    An implementation that merely stops cancelling the other client's order
+    satisfies the two tests above; (iv) is what makes it count: ignoring the
+    order oversells or ends UNKNOWN, and waiting behind it when shares are
+    free loses an exit that had room.
+    """
+    outcome = _run(case)
+    held = abs(case.held)
+    competing = case.competing
+    own = [order for order in competing if order.ours and _class(order.owner) == _class(case.owner)]
+    elsewhere = [order for order in competing if not (order.ours and _class(order.owner) == _class(case.owner))]
+    under_the_exits_name = [order for order in elsewhere if _class(order.owner) == _class(case.owner)]
+    free = held - _capacity(elsewhere) - case.unconfirmed
+    fits = _capacity(competing) + case.unconfirmed + case.quantity <= held
+    what = _describe(case, outcome)
+
+    event("another client's order under the exit's name: " + (
+        'none' if not under_the_exits_name else 'beside our own' if own else 'alone'))
+    event('position: short' if case.held < 0 else 'position: long')
+    event(f'door: {case.door}')
+    event('outcome: ' + ('placed as requested, nothing cancelled' if fits else
+                         'refused, nothing free' if free <= 0 else
+                         'own orders displaced' if own else 'clamped around everybody else'))
+
+    # (v)
+    side = 'SELL' if case.held > 0 else 'BUY'
+    assert len(outcome.placed) <= 1 and outcome.stray_cancels == 0, what
+    assert all(on == (INSTRUMENTS[case.instrument].conId, side) for on in outcome.placed_on), what
+    # (i)
+    if outcome.placed:
+        total = outcome.placed[0] + _working_after(case, outcome) + case.unconfirmed
+        assert total <= held, f'{total} unit(s) can execute against {held} held\n{what}'
+    # (ii)
+    for index in outcome.cancelled:
+        order = case.book[index]
+        assert order.competes and order.ours and _class(order.owner) == _class(case.owner), (
+            f'cancel sent for [{index}], which is not a working reduction of the exit\'s owner that this '
+            f'client placed\n{what}')
+    assert len(outcome.cancelled) == len(set(outcome.cancelled)), what
+    assert outcome.untouched, f'an order that was not sent a cancel changed state\n{what}'
+    # (iii)
+    if fits:
+        assert outcome.cancelled == [], f'the exit fitted, yet orders were cancelled\n{what}'
+    # (iv)
+    if free > 0:
+        assert outcome.refusal is None, f'{free} unit(s) were free, yet the exit was refused\n{what}'
+        assert outcome.placed == [min(case.quantity, free)], (
+            f'{free} unit(s) were free; the exit should be {min(case.quantity, free)}\n{what}')
+    else:
+        assert outcome.placed == [] and outcome.cancelled == [], what
+        assert outcome.refusal is not None and 'DEFERRED' in outcome.refusal and 'UNKNOWN' not in outcome.refusal, what
