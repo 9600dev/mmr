@@ -21,8 +21,8 @@ from __future__ import annotations
 import pytest
 
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, LIBRARY, STM_MILAN, STM_PARIS, Service, definition, details, listings,
-    sdk_for,
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, ES_JUN, ES_MAR, LIBRARY, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2,
+    Service, definition, details, listings, sdk_for,
 )
 from trader.data.universe import Universe, UniverseAccessor
 
@@ -55,7 +55,7 @@ def refusal(call) -> str:
 @pytest.mark.parametrize('layout', ['two universes', 'one universe', 'three rows'])
 def test_two_local_listings_of_a_ticker_are_refused_naming_both(db, layout):
     """However the two BHP listings are stored, an unhinted order is refused and the refusal
-    names both conIds; nothing reaches the order RPC and IB is not asked."""
+    names both conIds; nothing reaches the order RPC."""
     if layout == 'two universes':
         accessor = catalogue(db, asx_watch=[BHP_ASX], us_watch=[BHP_ADR])
     elif layout == 'one universe':
@@ -66,7 +66,7 @@ def test_two_local_listings_of_a_ticker_are_refused_naming_both(db, layout):
     sdk = sdk_for(service)
     message = refusal(lambda: sdk.buy('BHP', quantity=10, market=True))
     assert 'Ambiguous contract' in message and '4036812' in message and '4721' in message
-    assert service.orders == [] and service.ib_requests == []
+    assert service.orders == []
 
 
 def test_a_hint_chooses_between_two_local_listings(db):
@@ -126,6 +126,59 @@ def test_two_conids_sharing_ticker_and_currency_are_two_listings(db, long_names,
     assert service.orders == []
 
 
+# ---------------------------------------------------------------------------
+# Two instruments that nothing but the conId tells apart: one ticker, one
+# currency AND one listing venue
+# ---------------------------------------------------------------------------
+
+EVERY_HINT = ({}, {'currency': 'EUR'}, {'exchange': 'SBF'}, {'exchange': 'SBF', 'currency': 'EUR'})
+
+
+@pytest.mark.parametrize('where', ['at IB', 'in the catalogue'])
+@pytest.mark.parametrize('listed_first', [1001, 1003])
+def test_two_conids_on_one_listing_venue_are_two_listings_and_no_hint_chooses(db, where, listed_first):
+    """Two lines of one share - conIds 1001 and 1003, both `STM`, both EUR, both listed on SBF -
+    answered by IB or stored in the catalogue, in either order. Both satisfy every exchange and
+    currency hint, so every spelling of the ticker question is refused naming BOTH conIds and
+    nothing reaches the order RPC; only the conId names one of them. (A resolver that counts
+    listing venues instead of conIds sends the order for whichever comes first.)"""
+    lines = [STM_PARIS, STM_PARIS_LINE_2] if listed_first == 1001 else [STM_PARIS_LINE_2, STM_PARIS]
+    if where == 'at IB':
+        service = Service(UniverseAccessor(db, LIBRARY), ib=listings(*lines))
+    else:
+        service = Service(catalogue(db, watch=lines))
+    sdk = sdk_for(service)
+    for hints in EVERY_HINT:
+        message = refusal(lambda: sdk._resolve_contract('STM', **hints))
+        assert 'Ambiguous contract' in message and '1001' in message and '1003' in message, (hints, message)
+        assert 'Ambiguous contract' in refusal(lambda: sdk.buy('STM', quantity=5, market=True, **hints))
+    assert service.orders == []
+    assert sdk._resolve_contract(1003).conId == 1003 and sdk._resolve_contract(1001).conId == 1001
+    sdk.sell(1003, quantity=5, market=True)
+    assert service.sent_conids() == [1003]
+
+
+@pytest.mark.parametrize('listed_first', [0, 1, 2])
+def test_the_contract_months_of_a_future_are_never_one_listing(db, listed_first):
+    """The same shape where it is the rule, not the exception: ES has a contract per quarter -
+    one symbol, one exchange, one currency, one multiplier, three conIds. Whichever month IB
+    lists first, `ES` asked for as a future is refused naming all three, with or without the
+    exchange and the currency; a month is named by its conId."""
+    months = [ES_DEC, ES_MAR, ES_JUN]
+    months = months[listed_first:] + months[:listed_first]
+    service = Service(UniverseAccessor(db, LIBRARY), ib=listings(*months))
+    sdk = sdk_for(service)
+    for hints in ({}, {'exchange': 'CME'}, {'currency': 'USD'}, {'exchange': 'CME', 'currency': 'USD'}):
+        message = refusal(lambda: sdk._resolve_contract('ES', sec_type='FUT', **hints))
+        assert 'Ambiguous contract' in message, (hints, message)
+        assert all(str(month['con_id']) in message for month in months), (hints, message)
+    assert 'Ambiguous contract' in refusal(lambda: sdk.buy('ES', quantity=1, market=True, sec_type='FUT'))
+    assert service.orders == []
+    march = sdk._resolve_contract(ES_MAR['con_id'], sec_type='FUT')
+    assert (march.conId, march.secType, march.exchange, march.currency, march.multiplier) == (
+        ES_MAR['con_id'], 'FUT', 'CME', 'USD', '50')
+
+
 def test_venue_copies_of_one_conid_are_one_listing(db):
     """IB lists AAPL once per venue it trades on; all rows share the conId: one listing, and
     the row kept is the home listing."""
@@ -172,12 +225,23 @@ def test_a_row_ib_returns_without_a_positive_integer_conid_is_never_a_contract(d
 @pytest.mark.parametrize('bad_conid', ['4391', -1, 0])
 def test_a_stored_row_without_a_positive_integer_conid_is_never_a_contract(db, bad_conid):
     """The same for a row the catalogue holds (a CSV import stores text conIds, a details row
-    without a contract stores -1): the ticker is refused."""
+    without a contract stores -1): no contract and no order ever carries that conId. Today the
+    ticker is refused outright - the stored row answers and IB, which lists the real AMD, is
+    not asked (BUG-91: the xfail in test_universe_cli_handlers.py says the ticker should
+    trade). Whatever a fix does, what goes out is for a positive integer conId."""
     accessor = UniverseAccessor(db, LIBRARY)
     accessor.update(Universe('imported', [definition(bad_conid, 'AMD', 'SMART', 'NASDAQ', 'USD')]))
     service = Service(accessor, ib=listings(AMD))
-    assert 'No exact contract' in refusal(lambda: sdk_for(service).buy('AMD', quantity=1, market=True))
-    assert service.orders == []
+    sdk = sdk_for(service)
+    for attempt in (lambda: sdk._resolve_contract('AMD'), lambda: sdk.buy('AMD', quantity=1, market=True)):
+        try:
+            contract = attempt()
+        except ValueError as refused:
+            assert 'No exact contract' in str(refused)
+        else:
+            assert not hasattr(contract, 'conId') or (type(contract.conId) is int and contract.conId > 0)
+    assert all(type(con_id) is int and con_id > 0 for con_id in service.sent_conids()), (
+        f'an order went out for conId {service.sent_conids()}')
 
 
 # ---------------------------------------------------------------------------
@@ -230,6 +294,15 @@ def test_a_symbol_nobody_knows_is_refused(db):
 # ---------------------------------------------------------------------------
 # One local listing while IB lists more (BUG-71, owner decision 19)
 # ---------------------------------------------------------------------------
+
+def test_today_two_local_listings_are_refused_from_the_catalogue_alone(db):
+    """TODAY's rule, pinned by name (the same local-first lookup as the single listing below):
+    when the catalogue holds the listings of a ticker, IB is not asked about it - here the
+    refusal of the two BHP listings is decided by the stored rows alone."""
+    service = Service(catalogue(db, asx_watch=[BHP_ASX], us_watch=[BHP_ADR]), ib=listings(BHP_ASX, BHP_ADR))
+    assert 'Ambiguous contract' in refusal(lambda: sdk_for(service).buy('BHP', quantity=10, market=True))
+    assert service.ib_requests == []
+
 
 def test_today_one_local_listing_answers_an_unhinted_ticker_and_ib_is_not_asked(db):
     """TODAY's rule, pinned by name (resolve()'s documented local-first lookup): with ONE BHP

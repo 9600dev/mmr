@@ -72,6 +72,9 @@ BHP_ADR = dict(con_id=4721, symbol='BHP', exchange='NYSE', primary='NYSE', curre
 # One ticker, one currency, two instruments (STMicroelectronics in Paris and in Milan).
 STM_PARIS = dict(con_id=1001, symbol='STM', exchange='SBF', primary='SBF', currency='EUR', valid='SBF,SMART')
 STM_MILAN = dict(con_id=1002, symbol='STM', exchange='BVME', primary='BVME', currency='EUR', valid='BVME,SMART')
+# One ticker, one currency AND one listing venue, two instruments (a second line of the Paris
+# share): nothing but the conId tells them apart, and no exchange or currency hint can.
+STM_PARIS_LINE_2 = dict(con_id=1003, symbol='STM', exchange='SBF', primary='SBF', currency='EUR', valid='SBF,SMART')
 # conId 4391 is AMD; the TICKER 4391 is a Tokyo listing (the 2026-11 incident).
 AMD = dict(con_id=4391, symbol='AMD', exchange='SMART', primary='NASDAQ', currency='USD', valid='SMART,NASDAQ')
 TOKYO_4391 = dict(con_id=128221987, symbol='4391', exchange='TSEJ', primary='TSEJ', currency='JPY',
@@ -80,6 +83,9 @@ AAPL_PUT = dict(con_id=700010, symbol='AAPL', exchange='SMART', primary='', curr
                 multiplier='100')
 ES_DEC = dict(con_id=495512563, symbol='ES', exchange='CME', primary='', currency='USD', sec_type='FUT',
               multiplier='50')
+# The same future, two more contract months: one symbol, exchange, currency and multiplier.
+ES_MAR = dict(ES_DEC, con_id=533620665)
+ES_JUN = dict(ES_DEC, con_id=551601561)
 EURUSD = dict(con_id=12087792, symbol='EUR', exchange='IDEALPRO', primary='', currency='USD', sec_type='CASH')
 EURGBP = dict(con_id=12087807, symbol='EUR', exchange='IDEALPRO', primary='', currency='GBP', sec_type='CASH')
 
