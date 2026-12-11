@@ -19,7 +19,10 @@ was found by applying a plausible fix and watching a test say the wrong thing:
 * a thread the loop did not start can wait out a virtual wait, and the clock
   still stands still while a job of the loop's is at work (a gate that gave up
   on a read made in a thread pool of its own sent an order at 0 s that was
-  reported sent at 3600 s).
+  reported sent at 3600 s);
+* more jobs can be waiting out a virtual wait at once than a default pool has
+  threads (thirty orders in one hold, each of whose reads a deadline gave up
+  on, brought a correct cure to a standstill for thirty real seconds).
 
 And ``LaterClocks``, which a statement about an order LATER in an outage rests
 on: the clocks it moves are the ones code could ask - however that code got
@@ -151,6 +154,28 @@ def test_a_thread_the_loop_did_not_start_waits_out_its_wait_without_moving_the_c
 
     assert run_on_virtual_clock(main) == 3600.0
     assert woken_at == [3600.0]
+
+
+def test_more_jobs_can_be_waiting_out_a_virtual_wait_than_a_default_pool_has_threads():
+    """A deadline gives up on a read that takes an hour - forty times in one
+    hold, as a row of forty orders would. Each read keeps its thread until its
+    hour is over. With Python's default pool (cpus + 4 threads, 32 at the
+    most) the next job could not start once they were all waiting: the clock
+    could not move, and the run stood still for thirty real seconds - a row of
+    thirty orders took a correct deadline cure three minutes instead of none."""
+    real = time.monotonic
+
+    async def main(loop):
+        for _read in range(40):
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(asyncio.to_thread(loop.takes, 3600.0), timeout=2.0)
+        assert loop.time() == 80.0
+        assert await asyncio.to_thread(lambda: 'started at once') == 'started at once'
+        assert loop.time() == 80.0
+
+    started = real()
+    run_on_virtual_clock(main)
+    assert real() - started < 20.0, 'the run stood still in real time'
 
 
 # --------------------------------------------------------------------------- the lock and its placements

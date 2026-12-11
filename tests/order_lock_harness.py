@@ -84,6 +84,14 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
     #: thread) before saying the test can never finish.
     REAL_STALL_LIMIT_S = 30.0
     _REAL_SLICE_S = 0.02
+    #: How many jobs can be in a worker thread at once. A job that a deadline
+    #: gave up on keeps its thread until its virtual wait is over, so a row of
+    #: orders in one long hold parks one thread per order. Python's default
+    #: (cpus + 4, at most 32) ran out at the twenty-first such order on a
+    #: sixteen-core machine and sooner on a smaller one: the next job could
+    #: not start, the clock could not move, and the run stood still for thirty
+    #: real seconds. Threads are only started when they are needed.
+    WORKER_THREADS = 512
 
     def __init__(self) -> None:
         super().__init__()
@@ -98,7 +106,8 @@ class VirtualClockLoop(asyncio.SelectorEventLoop):
         self._waiting_since: Optional[float] = None
         #: What was handed to a worker thread, in order: the function's name.
         self.thread_jobs: list[str] = []
-        self._pool = concurrent.futures.ThreadPoolExecutor(thread_name_prefix='asyncio')
+        self._pool = concurrent.futures.ThreadPoolExecutor(
+            max_workers=self.WORKER_THREADS, thread_name_prefix='asyncio')
         self.set_default_executor(self._pool)
         self._real_select = self._selector.select
         self._selector.select = self._select  # type: ignore[method-assign]
