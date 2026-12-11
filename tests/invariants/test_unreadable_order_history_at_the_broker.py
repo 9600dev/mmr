@@ -44,8 +44,9 @@ that carries on without the history after that passes.
 
 Not in the mutation oracle, on purpose (``tests/test_verification_wiring.py``):
 what this file constrains is the two call sites, which are outside the
-mutation scope, and it says it by sending some five thousand orders through
-the whole kernel. The gate's half of both statements is in the oracle.
+mutation scope, and it says it by sending some three thousand orders through
+the whole kernel (15 s; 40 s on a busy machine). The gate's half of both
+statements is in the oracle.
 """
 import asyncio
 import tempfile

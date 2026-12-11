@@ -155,10 +155,10 @@ _ORACLE_EXCLUSIONS = {
     # history read fails, a hundred opens in one outage, an outage that lasts a
     # day. What it constrains is the two call sites, in trading_runtime.py and
     # executioner.py, which are outside the mutation scope; it says it by
-    # sending some five thousand orders through the whole kernel (about 40 s),
-    # which every mutant of a kernel function on the order path would pay. The
-    # gate's half of both statements is in test_unreadable_order_history.py,
-    # which IS in the oracle.
+    # sending some three thousand orders through the whole kernel (15 s, 40 s
+    # on a busy machine), which every mutant of a kernel function on the order
+    # path would pay. The gate's half of both statements is in
+    # test_unreadable_order_history.py, which IS in the oracle.
     'tests/invariants/test_unreadable_order_history_at_the_broker.py',
     # WP-26: an exhaustive table and a sampled property over journal states,
     # each state built by two or three real trader starts (about 20 s). Its
