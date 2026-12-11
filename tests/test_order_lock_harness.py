@@ -212,3 +212,46 @@ def test_placements_over_returns_at_once_when_nothing_is_left_and_says_so_when_o
         stuck.cancel()
 
     run_on_virtual_clock(main)
+
+
+# --------------------------------------------------------------------------- the quote source
+
+def test_the_waits_of_the_quote_source_are_what_the_adapters_own_constants_add_up_to():
+    """``Quotes`` takes 4.1 / 6.1 / 15.0 / 17.0 s where the real
+    ``IBAIORx.get_snapshot`` was measured to. Those are sums of the adapter's
+    three waits and the 0.1 s it pauses before it returns - so a wait that is
+    changed in the adapter makes the fake, and every second the tests of this
+    package state with it, out of date HERE rather than nowhere. (That the real
+    adapter takes exactly these sums is ``tests/test_snapshot_waits_bounds.py``,
+    on a wire of its own.)
+
+    17.0 s is a first tick 0.1 s before the request gives up, the grace for a
+    previous close that does not come, and the pause. It is not the longest a
+    request can take: a first tick later still, at 14.99 s, makes 17.09."""
+    from order_lock_harness import Quotes
+    from trader.listeners import ibreactive
+    settle = 0.1
+    assert Quotes.LAST_AND_NO_BOOK_S == pytest.approx(ibreactive.PARTIAL_WAIT + settle)
+    assert Quotes.BOOK_AND_NO_LAST_S == pytest.approx(ibreactive.PARTIAL_WAIT + ibreactive.EXTRAS_GRACE + settle)
+    assert Quotes.SILENT_S == ibreactive.HARD_WAIT
+    assert Quotes.LATE_FIRST_TICK_S == pytest.approx((ibreactive.HARD_WAIT - 0.1) + ibreactive.EXTRAS_GRACE + settle)
+    assert Quotes.LATE_FIRST_TICK_S > max(Quotes.SILENT_S, Quotes.BOOK_AND_NO_LAST_S, Quotes.LAST_AND_NO_BOOK_S)
+
+
+def test_the_quote_source_answers_each_request_after_its_wait_and_counts_it():
+    from order_lock_harness import LONG, SHORT, Quotes, full_quote
+
+    async def main(loop):
+        quotes = Quotes()
+        quotes.full(LONG)
+        quotes.late_first_tick(SHORT)
+        assert await quotes.get_snapshot(LONG) == full_quote(LONG) and loop.time() == 0.0
+        late = await quotes.get_snapshot(SHORT)
+        assert loop.time() == 17.0
+        assert late.last == 12.50 and all(value != value for value in (late.bid, late.ask, late.close))
+        quotes.silent(SHORT)
+        with pytest.raises(TimeoutError):
+            await quotes.get_snapshot(SHORT)
+        assert quotes.asked == [(LONG.conId, 0.0), (SHORT.conId, 0.0), (SHORT.conId, 17.0)]
+
+    run_on_virtual_clock(main)

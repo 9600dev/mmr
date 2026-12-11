@@ -397,11 +397,17 @@ class Quotes:
     real ``IBAIORx.get_snapshot`` at a46ee8a, BUG-66): 4.1 s for a stream that
     has a last trade and no book, 6.1 s for an instrument that is quoted and
     never trades (a currency pair), 15.0 s of silence and then an error.
+    And 17.0 s for a first tick that comes 0.1 s before the request would have
+    given up, with no previous close to come in the 2 s it is then given: the
+    sum of the adapter's two timers, which is the bound the census of waits
+    states for a quote. (``tests/test_order_lock_harness.py`` holds the four
+    to the adapter's own constants.)
     """
 
     LAST_AND_NO_BOOK_S = 4.1
     BOOK_AND_NO_LAST_S = 6.1
     SILENT_S = 15.0
+    LATE_FIRST_TICK_S = 17.0
 
     def __init__(self) -> None:
         self._script: dict[int, tuple[float, Any]] = {}
@@ -430,6 +436,11 @@ class Quotes:
     def refused_at_once(self, contract) -> None:
         self._script[contract.conId] = (0.0, RuntimeError(
             'reqId: 77, errorCode: 10197, errorString: No market data during competing live session'))
+
+    def late_first_tick(self, contract) -> None:
+        """A first tick - a last trade, nothing else - when the request has all but given up."""
+        _bid, _ask, last, _close = _PRICES[contract.conId]
+        self._script[contract.conId] = (self.LATE_FIRST_TICK_S, quote(contract, last=last))
 
     # -- the broker edge
     async def get_snapshot(self, contract, *args, **kwargs):
