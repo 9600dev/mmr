@@ -41,6 +41,36 @@ it out or default it - which is the change these properties stand in front of.
      - while the reducing half of an order through zero does. A currency
      conversion, which the turnover caps exempt, is held to the history it
      does rest on: the order rate.
+     And however the read fails for that kind of order. Every kind is sent
+     into every way a read has been seen to fail, as the first order of a
+     Trader's life and after an order it placed, and into a read that does
+     not fail but takes an hour - and the kinds then include
+     an order that arrives with something that reads like permission (the
+     approver's valid key above the approver's threshold, the deprecated
+     ``skip_risk_gate`` flag, a request for the overnight session), an order
+     that will rest, one for a single share, an option, a listing in another
+     currency. That crossing is
+     ``tests/invariants/test_unreadable_order_history_at_the_broker.py``.
+  6. And however LONG the outage lasts - in orders and in time. An order is
+     "of the outage" for as long as the history cannot be read: the twentieth
+     as much as the second, an hour after the store went down as much as
+     within the same second. Statement 5 is stated for such outages -
+       at the gate, here: over drawn lives that END in an outage of 6 to 20
+       orders with no recovery - submissions by other writers between the
+       orders, the failure changing its face, and drawn amounts of time
+       passing (a second to a day) on every clock that could be asked how
+       long the store has been down: ``time.monotonic``, ``time.time``,
+       ``time.perf_counter`` and the wall clock as the gate, both order
+       paths, the RPC handler and the event store read it (and, with
+       ``time.monotonic``, an event loop's clock). By hand: an outage of
+       three hundred orders, and one that lasts a week;
+       through the real Trader, on both paths, in the file named above: drawn
+       runs of 6 to 20 orders in one outage, and by hand a hundred opens and
+       an outage that lasts a day - after which an exit is still placed.
+     What is NOT examined, so that nobody reads more into this than it holds:
+     patience longer than that. A cure that carries on without the history
+     after the 301st refused order or the eighth day at the gate - the 101st
+     order or the second day where an order path calls it - passes.
 
 What the refusal should LOOK like - an ``unevaluable:`` check naming the
 history, a reply that says nothing was sent - needs a state the gate's
@@ -53,6 +83,7 @@ tell it from a quieter day, so no property of the gate can forbid it.
 import asyncio
 import datetime as dt
 import sqlite3
+import sys
 from types import SimpleNamespace
 
 import duckdb
@@ -61,10 +92,16 @@ from hypothesis import HealthCheck, event, given, settings, strategies as st
 from ib_async import Option, Position, Stock
 from ib_async import Forex
 
+from order_lock_harness import LaterClocks
 from review.test_review_order_contract import _coordinated_trader
+from trader.data import event_store as event_store_module
 from trader.data.event_store import EventType, TradingEvent
+from trader.messaging import trader_service_api as api_module
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.objects import Action
+from trader.trading import executioner as executioner_module
+from trader.trading import risk_gate as gate_module
+from trader.trading import trading_runtime as runtime_module
 from trader.trading.risk_gate import RiskGate, RiskLimits
 from trader.trading.strategy import Signal
 
@@ -1133,6 +1170,7 @@ _EVERY_KIND = {
                                              take_profit_price=8.0, stop_loss_price=12.0),
         [('SELL', 100.0, 100)], [('SELL', 30.0, 100), ('BUY', 30.0, 100), ('BUY', 30.0, 100)]),
 }
+
 _KINDS = pytest.mark.parametrize('kind', list(_EVERY_KIND))
 
 
@@ -1351,3 +1389,242 @@ class TestNoOpeningOrderOfAnOutageReachesTheBroker:
                 assert _says_the_whole_order_is_placed(reply), reply.error
         finally:
             _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# However long the outage lasts (statement 6): the gate.
+#
+# "Every order of an outage" above is every order of the first instant of
+# one, and of its first five. The orders those statements send into an outage
+# arrive within the same few milliseconds on every clock there is. By hand no
+# outage is longer than five orders, and in the lives the property draws a
+# long run of refused orders with no read answered in between is practically
+# never seen (measured over 2,000 of them: a run of four in under 1%, of five
+# in 0.3%, of six in none). A cure with PATIENCE passes all of it: "refuse
+# while the outage is young - its first half minute, its first five failed
+# reads - and once it has lasted longer, do not let a backup stop trading:
+# carry on without the history". That is the order rate and the turnover caps
+# switched off for exactly the outages that matter, the long ones.
+#
+# Long in two ways, which a cure can count separately:
+#
+#   * in ORDERS. By hand, three hundred orders follow the one that discovers
+#     an outage. And lives are drawn that END in a long outage by
+#     construction: whatever came before, the store goes down and 6 to 20
+#     orders follow - submissions by other writers between them, the failure
+#     changing its face - with no recovery;
+#   * in TIME. Between the orders of an outage the clocks move on - every
+#     clock that could be asked how long the store has been down (``_the_clocks``)
+#     - by a second, by half a minute, by an hour, by a day; by hand, a week.
+#
+# What is said of an approval is what statement 5 says of it, unchanged.
+# (The same where an order path calls the gate, through the real Trader:
+# tests/invariants/test_unreadable_order_history_at_the_broker.py.)
+# ---------------------------------------------------------------------------
+
+def _the_clocks():
+    """Every clock that could be asked how long the store has been down, to be
+    moved on together (``LaterClocks``, ``tests/order_lock_harness.py``): the
+    ``time`` module's, which every module shares - with ``time.monotonic``
+    that is an event loop's clock too - and the wall clock as the gate, the two
+    order paths, the RPC handler and the event store read it. And as THIS file
+    reads it, so that a submission made "just now", and the hour and the day
+    the store's own record is counted over, are on the gate's clock."""
+    return LaterClocks(gate_module, runtime_module, executioner_module, api_module, event_store_module,
+                       sys.modules[__name__])
+
+
+_WITH_AND_WITHOUT_THE_CAPS = pytest.mark.parametrize('caps', [
+    dict(),
+    dict(max_daily_open_notional=5_000_000.0),
+    dict(max_daily_open_notional_per_strategy=2_000_000.0),
+    dict(max_daily_open_notional=5_000_000.0, max_daily_open_notional_per_strategy=2_000_000.0),
+], ids=['no turnover cap', 'an account turnover cap', 'a strategy turnover cap', 'both caps'])
+
+#: When the orders of one outage arrive, in seconds after the order that
+#: discovers it: a second, half a minute, a minute, ten minutes, an hour, six
+#: hours, a day and a week into the outage.
+_INTO_THE_OUTAGE = [1.0, 30.0, 61.0, 600.0, 3_600.0, 21_600.0, 86_400.0, 604_800.0]
+
+
+@pytest.mark.parametrize('outage', _OUTAGES)
+@_WITH_AND_WITHOUT_THE_CAPS
+def test_an_order_is_not_approved_a_second_into_an_outage_and_not_a_week_into_it(caps, outage):
+    """ONE gate approves an order on a readable history. The store goes down
+    at each of its reads in turn, in every way a read can fail, and stays down
+    while every clock moves on. Orders arrive when the outage begins and a
+    second, half a minute, a minute, ten minutes, an hour, six hours, a day
+    and a week into it: none is approved.
+
+    The control: on the same clocks, moving on in the same steps, a gate whose
+    store never goes down approves all nine. It is not the hour, or the day
+    of the week, that refuses."""
+    limits = RiskLimits(**caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+    arrivals = [0.0] + _INTO_THE_OUTAGE
+    with _the_clocks() as clocks:
+        readable = _History([_opened(7)])
+        never_down = RiskGate(limits, readable)
+        approved = []
+        for seconds in arrivals:
+            clocks.move_on(seconds - clocks.ahead)
+            approved.append(_approved_by(never_down, signal))
+        assert approved == [True] * len(arrivals)
+    reads_of_one_order = readable.reads // len(arrivals)
+    assert reads_of_one_order >= 1
+    for nth in range(1, reads_of_one_order + 1):
+        for how, failure in _FAILURES.items():
+            with _the_clocks() as clocks:
+                store = _HistoryOverTime([_opened(7)])
+                gate = RiskGate(limits, store)
+                assert gate.evaluate(signal, **_ORDER).approved
+                store.goes_down(nth, failure)
+                for seconds in arrivals:
+                    clocks.move_on(seconds - clocks.ahead)
+                    store.next_order()
+                    approved = _approved_by(gate, signal)
+                    assert not approved, (
+                        f'an order {seconds:g} s into an outage that began at read {nth} ({how}; {outage}) was '
+                        f'approved, after {store.reads_for_this_order} read(s) of which '
+                        f'{"one" if store.failed_for_this_order else "none"} failed')
+                    if not seconds:
+                        assert store.failed_for_this_order, 'the read that fails was never made: nothing is shown'
+                    if outage == _OUTAGES[0]:
+                        store.goes_down(1, failure)
+
+
+#: How many orders follow the one that discovers an outage, by hand.
+_A_LONG_OUTAGE = 300
+
+
+@pytest.mark.parametrize('outage', _OUTAGES)
+@pytest.mark.parametrize('caps', [
+    dict(),
+    dict(max_daily_open_notional=5_000_000.0, max_daily_open_notional_per_strategy=2_000_000.0),
+], ids=['no turnover cap: one read for an order', 'both caps: three reads for an order'])
+def test_not_one_of_three_hundred_orders_of_one_outage_is_approved(caps, outage):
+    """Five orders by hand, above, is a number a patient cure can outwait.
+    Here three hundred follow the order that discovers the outage, for each
+    read at which the store can go down and each way it can fail: the last is
+    refused as the first was.
+
+    The control: the same three hundred and one are approved by a gate whose
+    store never goes down."""
+    limits = RiskLimits(**caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+    orders = 1 + _A_LONG_OUTAGE
+    readable = _History([_opened(7)])
+    never_down = RiskGate(limits, readable)
+    assert [_approved_by(never_down, signal) for _order in range(orders)] == [True] * orders
+    reads_of_one_order = readable.reads // orders
+    assert reads_of_one_order >= 1
+    for nth in range(1, reads_of_one_order + 1):
+        for how, failure in _FAILURES.items():
+            store = _HistoryOverTime([_opened(7)])
+            gate = RiskGate(limits, store)
+            assert gate.evaluate(signal, **_ORDER).approved
+            store.goes_down(nth, failure)
+            for number in range(1, orders + 1):
+                store.next_order()
+                approved = _approved_by(gate, signal)
+                assert not approved, (
+                    f'order {number} of an outage that began at read {nth} ({how}; {outage}) was approved, '
+                    f'after {store.reads_for_this_order} read(s) of which '
+                    f'{"one" if store.failed_for_this_order else "none"} failed')
+                if number == 1:
+                    assert store.failed_for_this_order, 'the read that fails was never made: nothing is shown'
+                if outage == _OUTAGES[0]:
+                    store.goes_down(1, failure)
+
+
+#: How much later the next step of a long outage comes.
+_LATER = {'a second': 1.0, 'twenty seconds': 20.0, 'three quarters of a minute': 45.0, 'a minute and a half': 90.0,
+          'ten minutes': 600.0, 'an hour': 3_600.0, 'two hours': 7_200.0, 'a day': 86_400.0}
+
+
+@st.composite
+def _lives_that_end_in_a_long_outage(draw):
+    """(limits, what the store holds to begin with, the steps of the life).
+
+    A life of ``_lives_of_a_gate`` - whatever it holds, outages and recoveries
+    included - and then the long outage. The store goes down: at an order's
+    first history read, so that no read answers from then on (half the
+    lives), or at its second or third, so that the reads before it go on
+    answering for every order. 6 to 20 orders follow. Before each of them,
+    perhaps: a submission by some writer of the store; an amount of time, on
+    every clock; the failure changing its face - the lock that was held is a
+    deadline that expires. There is no recovery."""
+    limits, history, steps = draw(_lives_of_a_gate())
+    nth = draw(st.sampled_from([1, 1, 2, 3]))
+    how = st.sampled_from(sorted(_FAILURES))
+    order = st.tuples(st.just('an order'), st.sampled_from(_SOURCES), st.sampled_from([Action.BUY, Action.SELL]),
+                      st.sampled_from([0.0, 1_250.5, 4_004.0, 7_300.25]),
+                      st.sampled_from(['STK', 'STK', 'OPT', 'CASH']))
+    submission = st.tuples(
+        st.just('a submission'), st.sampled_from(_SOURCES),
+        st.sampled_from(['an opening order', 'an opening order', 'an exit', 'a fill',
+                         'an opening order of before notionals', 'an opening order nobody could value']),
+        st.sampled_from([980.0, 4_050.0, 6_210.75]))
+    outage = [('the store goes down', nth, draw(how))]
+    for _order in range(draw(st.integers(6, 20))):
+        before = draw(st.sampled_from(['nothing', 'nothing', 'a submission', 'time', 'time', 'another failure']))
+        if before == 'a submission':
+            outage.append(draw(submission))
+        elif before == 'time':
+            outage.append(('time passes', draw(st.sampled_from(sorted(_LATER.values())))))
+        elif before == 'another failure':
+            outage.append(('the store goes down', nth, draw(how)))
+        outage.append(draw(order))
+    return limits, history, steps, outage
+
+
+@settings(max_examples=300, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(life=_lives_that_end_in_a_long_outage())
+def test_over_a_life_that_ends_in_a_long_outage_every_approval_rests_on_a_history_read_for_that_order(life):
+    limits, history, before_the_outage, the_outage = life
+    steps = before_the_outage + the_outage
+    with _the_clocks() as clocks:
+        store = _HistoryOverTime(history)
+        gate = RiskGate(limits, store)
+        lasted = 0.0
+        for number, step in enumerate(steps, start=1):
+            if step[0] == 'the store goes down':
+                store.goes_down(step[1], _FAILURES[step[2]])
+            elif step[0] == 'the store comes back':
+                store.comes_back()
+            elif step[0] == 'time passes':
+                clocks.move_on(step[1])
+                lasted += step[1]
+            elif step[0] == 'a submission':
+                store.append(_submitted_just_now(*step[1:], order_id=len(store.events) + (step[2] != 'a fill')))
+            else:
+                _an_order, source, action, value, sec_type = step
+                signal = Signal(source_name=source, action=action, probability=1.0, risk=0.0)
+                inputs = dict(open_order_count=2, daily_pnl=-150.0, portfolio_value=250_000.0,
+                              position_value=value, sec_type=sec_type)
+                store.next_order()
+                try:
+                    approved = gate.evaluate(signal, **inputs).approved
+                except Exception:
+                    approved = False        # refusing by raising is a refusal
+                if not approved:
+                    continue
+                into = number - len(before_the_outage) - 1
+                where = f'step {number} of {steps}' + (
+                    f' - {into} step(s) and {lasted:g} s into the long outage' if into > 0 else '')
+                assert not store.failed_for_this_order, (
+                    f'approved although a history read made for this order failed ({where})')
+                assert store.reads_for_this_order >= 1, (
+                    f'approved without one read of the order history made for this order ({where})')
+                forbidden = _what_the_stores_own_record_forbids(limits, store.events, signal, inputs)
+                assert forbidden is None, f'approved although {forbidden} ({where})'
+                assert _approved_by_a_gate_with_no_past(limits, store, signal, inputs), (
+                    f'approved an order that a gate with no past refuses on the same store at that moment ({where})')
+                if into > 0:
+                    event('an approval in the long outage, behind the reads it needed')
+    orders = sum(1 for step in the_outage if step[0] == 'an order')
+    event('the long outage: ' + ('no read answers' if the_outage[0][1] == 1 else 'an order\'s first read answers')
+          + (', 6 to 9 orders' if orders < 10 else ', 10 to 14 orders' if orders < 15 else ', 15 to 20 orders')
+          + (', no time passes' if not lasted else ', under a minute passes' if lasted < 60
+             else ', under an hour passes' if lasted < 3_600 else ', an hour or more passes'))
