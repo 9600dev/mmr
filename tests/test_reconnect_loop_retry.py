@@ -29,7 +29,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from reconnect_harness import CLIENT_ID_IN_USE, LinkWorld, stock
+from reconnect_harness import CLIENT_ID, CLIENT_ID_IN_USE, LinkWorld, stock
 
 AAPL = stock(265598, 'AAPL')
 BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
@@ -195,6 +195,40 @@ def test_while_the_gateway_still_holds_its_client_id_the_trader_asks_again_under
     assert world.set_up() and not world.reconnecting()
     assert world.gateway.session.streams() == {NVDA.conId: 1}
     assert world.errors == [], 'the loop itself died'
+
+
+def test_the_gateway_holds_the_traders_id_and_no_other_and_the_trader_is_not_let_in_as_anybody_else(world):
+    """The gateway of the tests above says "in use" to whoever connects
+    next. This one holds ONE id - the trader's, for 400 s after the drop, as
+    a gateway does that has not yet dropped the dead connection - and would
+    let any other client id in at once. That is what makes the invitation in
+    IB 326 worth taking, from every point of view but the orders': a trader
+    that comes back under another id is connected six seconds after the
+    drop.
+
+    The trader that declines it is refused eight times, is not connected at
+    any moment of those 400 s, and is let in at the ninth attempt, 486 s
+    after the drop, as client 7."""
+    world.start()
+    world.publish(NVDA)
+    dropped = _drop(world)
+    world.gateway.held_client_ids[CLIENT_ID] = dropped + 400
+
+    world.advance(399)
+    assert not world.ib.isConnected() and world.gateway.live == [], (
+        f'let in as {world.connections()[-1]} while the gateway held the id of client {CLIENT_ID}')
+    assert world.reconnecting() and world.reconnect_loops() == 1
+    told_in_use = ('127.0.0.1', 4002, CLIENT_ID, [])
+    assert world.connections()[1:] == [told_in_use] * 8
+    assert [session.told for session in world.gateway.sessions[1:]] == [[CLIENT_ID_IN_USE]] * 8
+
+    world.reconnected()
+    assert _gaps(world, dropped) == [2, 4, 8, 16, 32, 64, 120, 120, 120]
+    assert world.connections()[-1] == ('127.0.0.1', 4002, CLIENT_ID, ['DU_FAKE'])
+    assert world.gateway.session.told == [] and len(world.gateway.sessions) == 10
+    assert world.set_up() and not world.reconnecting()
+    assert world.gateway.session.streams() == {NVDA.conId: 1}
+    assert world.errors == []
 
 
 # What can go wrong AFTER the socket is up, by where setup_subscriptions is waiting

@@ -73,11 +73,12 @@ IB streams ONE account's updates per connection and lets a second request
 replace the first; this gateway answers every such request it gets, so a
 test reads which accounts were asked for, not which one "won". The accounts
 beside the trader's have no orders, no executions and no PnL. And the gateway
-says "client id in use" when a test tells it to: it does not find out by
-itself that two of its connections share an id. Asked about an account the
-login does not manage, it answers with nothing and an end marker; what IB
-says in that case is not known here, and a test of such a login reads what
-the trader ASKED, not what it was told.
+says "client id in use" when a test tells it to - to whoever connects next
+('in_use'), or to one client id until a given instant (``held_client_ids``):
+it does not find out by itself that two of its connections share an id.
+Asked about an account the login does not manage, it answers with nothing
+and an end marker; what IB says in that case is not known here, and a test
+of such a login reads what the trader ASKED, not what it was told.
 """
 from __future__ import annotations
 
@@ -465,6 +466,12 @@ class FakeGateway:
         self.connects: Deque[str] = collections.deque()
         # True: the gateway is down - every connection attempt is refused until it is False again.
         self.down = False
+        # client id -> the loop time until which the gateway HOLDS it: a connection
+        # that says this id before then is told IB 326 and closed, as with 'in_use',
+        # and one that says any other id is let in. ('in_use' refuses whoever
+        # connects next; this is the gateway that still has ONE client's dead
+        # connection and will drop it by itself.)
+        self.held_client_ids: Dict[int, float] = {}
         # request name -> how many of the next ones get NO answer.
         self.unanswered: Dict[str, int] = collections.defaultdict(int)
         # request name -> how many of the next ones make the gateway close the socket.
@@ -547,7 +554,7 @@ class FakeGateway:
         session.requests.append((name, detail))
         session.request_times.append(self.loop.time())
         self.wake()
-        if name == 'startApi' and session.in_use:
+        if name == 'startApi' and (session.in_use or self.held_client_ids.get(detail, 0.0) > self.loop.time()):
             # As TWS does it: the reason first, on the error channel, and then the close.
             session.outcomes.append('refused')
             self.error(*CLIENT_ID_IN_USE, session=session)
