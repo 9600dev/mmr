@@ -275,14 +275,12 @@ def extended_lot(held_qty: float, held_px: Optional[float], qty: float,
 
 def _close_stays_within_the_lot(held_qty: float, held_px: Optional[float], qty: float,
                                 px: Optional[float], result: Closing) -> bool:
-    """Never more shares than the lot holds or the fill sold; the lot is emptied
-    exactly when the fill covers it; a sale above the basis never loses, one
-    below it never gains, one at it does neither; PnL is the proceeds less the
-    cost removed."""
+    """The fill closes every share it sold, up to what the lot holds and no
+    more, and the lot is left with exactly the rest; a sale above the basis
+    never loses, one below it never gains, one at it does neither; PnL is the
+    proceeds less the cost removed."""
     close_qty, pnl, remaining = result
-    if not 0 < close_qty <= qty or close_qty > held_qty:
-        return False
-    if remaining < 0 or (remaining == 0) != (qty >= held_qty):
+    if close_qty != min(qty, held_qty) or remaining != held_qty - close_qty:
         return False
     if held_px is None or px is None:
         return pnl is None
