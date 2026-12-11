@@ -31,6 +31,7 @@ from non_stock_harness import (
     FX_TO_BASE, GATE_STATES, floor_value, pair, placed_orders, run, same_name_as, send, started_trader, stock,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
+from non_stock_harness import one_calendar_day  # noqa: F401  (autouse: "today" does not change during a test)
 from trader.messaging.trader_service_api import TraderServiceApi
 
 PATHS = ('direct', 'expressive')

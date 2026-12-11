@@ -249,6 +249,41 @@ def retire_traders():
         retire(_OPEN[-1])
 
 
+@pytest.fixture(autouse=True)
+def one_calendar_day(monkeypatch):
+    """Import this name into a test module that counts orders "today": every
+    order of a test then falls on the calendar day the test started on,
+    whatever the clock does meanwhile.
+
+    The daily turnover cap sums the opening orders recorded since local
+    midnight (``RiskGate._daily_open_notional`` asks ``date.today()`` each time
+    it is consulted). A test that sends a sequence of orders under such a cap
+    would otherwise pass or fail by the wall clock: started a few
+    milliseconds before midnight, its first order is yesterday's by the time
+    the second is judged, and the cap has a fresh budget.
+
+    Only the gate's reading of the DATE is held still. Times of day, the
+    stamps on the recorded orders and the one-hour window of the order-rate
+    check are the real clock's.
+    """
+    import trader.trading.risk_gate as risk_gate
+    started_on = dt.date.today()
+
+    class _TheDayTheTestStarted(dt.date):
+        @classmethod
+        def today(cls):
+            return started_on
+
+    class _Clock:
+        """The ``datetime`` module as the gate sees it, with that one answer replaced."""
+        date = _TheDayTheTestStarted
+
+        def __getattr__(self, name):
+            return getattr(dt, name)
+
+    monkeypatch.setattr(risk_gate, 'dt', _Clock())
+
+
 def _instrumented(trader, contract: Contract, held: float, portfolio_value: float, quote, beside=()):
     """Point a review-harness Trader at ``contract``: the broker position, the
     quote, the account's value and FX rates, and a margin preview that passes.
@@ -492,6 +527,6 @@ def run(coroutine):
 __all__ = [
     'ACCOUNT_CURRENCY', 'FX_TO_BASE', 'GATE_STATES', 'INSTRUMENTS', 'QUOTES', 'ListingDesk', 'OptionDesk',
     'as_sent', 'base_per_unit', 'coordinated_trader', 'definition', 'floor_value', 'future', 'future_option',
-    'limits_at_the_broker', 'multiplier_of', 'option', 'pair', 'placed_orders', 'retire', 'retire_traders', 'run',
-    'same_name_as', 'sdk_over', 'send', 'started_trader', 'stock',
+    'limits_at_the_broker', 'multiplier_of', 'one_calendar_day', 'option', 'pair', 'placed_orders', 'retire',
+    'retire_traders', 'run', 'same_name_as', 'sdk_over', 'send', 'started_trader', 'stock',
 ]
