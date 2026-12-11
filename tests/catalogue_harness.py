@@ -17,24 +17,32 @@ quotes stop at the RPC boundary: ``place_order_simple`` and ``get_snapshot``
 record the contract they were handed, because which contract arrives there IS
 the answer to "what does this symbol mean".
 
+One exception, named where it is used: a property that draws a whole catalogue
+per example keeps it in a ``MemoryStore`` instead of a DuckDB file. What the
+accessor and the handlers decide is still production's; the example tests
+beside such a property read and write a file.
+
 Not a test module (no ``test_`` prefix): imported by the catalogue / resolver
 test files in ``tests/`` and ``tests/invariants/``.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import copy
 import json
 import logging
 import os
 from types import SimpleNamespace
 from typing import Callable, Iterable, List, Optional
 
+from hypothesis import strategies as st
 from ib_async import Contract, ContractDetails
 
 from trader.common.ib_compat import new_ticker
 from trader.common.reactivex import SuccessFail
 from trader.data.data_access import SecurityDefinition
-from trader.data.universe import UniverseAccessor
+from trader.data.universe import Universe, UniverseAccessor
 from trader.messaging.clientserver import pack, unpack
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.sdk import MMR
@@ -127,6 +135,94 @@ def listings(*rows: dict) -> Callable[[Contract], List[ContractDetails]]:
                 continue
             out.append(details(**row))
         return out
+    return answer
+
+
+# ---------------------------------------------------------------------------
+# Near misses. Tickers, venues, security types and conIds that are PARTS of one
+# another, so that a lookup comparing anything but whole values answers one
+# with another's row. They are IB's spellings: A, AA, AAP and AAPL are four US
+# listings, and PL, BH, BHP and HP four more; BRK A and BRK B are two share
+# classes; 1, 11, 113, 1113 and 13 are Hong Kong tickers and 4391 a Tokyo one
+# (439 is just its beginning); TSE is Toronto and TSEJ Tokyo; SEHKNTL, IBIS2,
+# ASXCEN and ARCAEDGE are venues beside SEHK, IBIS, ASX and ARCA; the security
+# types IOPT and CONTFUT end in OPT and FUT. The conIds begin with one another
+# as text, and three of them are also the number a ticker above spells.
+# ---------------------------------------------------------------------------
+
+NEAR_TICKERS = ('A', 'AA', 'AAP', 'AAPL', 'PL', 'BH', 'BHP', 'HP', 'BRK A', 'BRK B',
+                '1', '11', '113', '1113', '13', '439', '4391')
+NEAR_VENUES = ('TSE', 'TSEJ', 'SEHK', 'SEHKNTL', 'IBIS', 'IBIS2', 'ASX', 'ASXCEN', 'ARCA', 'ARCAEDGE', 'SMART')
+NEAR_TYPES = ('STK', 'OPT', 'IOPT', 'FUT', 'CONTFUT')
+NEAR_CONIDS = (439, 4391, 43910, 1113, 11130, 403681, 4036812, 12822198, 128221987)
+
+
+def near_parts(text: str) -> List[str]:
+    """Every proper part of ``text``: a prefix, a suffix, an inner piece. Never empty, and
+    never with space at either end - a padded spelling of a text is not another text."""
+    parts = {text[start:stop] for start in range(len(text)) for stop in range(start + 1, len(text) + 1)}
+    return sorted(part for part in parts - {text} if part == part.strip())
+
+
+def near_changes(text: str) -> List[str]:
+    """``text`` one keystroke away: one more character (at either end or inside), one character
+    changed, two neighbours swapped, one dropped from inside. `J` turns TSE into TSEJ, `2` IBIS
+    into IBIS2, `1` the ticker 1 into 11. Never ``text`` itself, a padded spelling of it, or
+    ``text`` with only a space dropped."""
+    size = len(text)
+    changed = {text[:at] + extra + text[at:] for at in range(size + 1) for extra in 'AJX12'}
+    changed |= {text[:at] + extra + text[at + 1:] for at in range(size) for extra in 'AJX12'}
+    changed |= {text[:at] + text[at + 1] + text[at] + text[at + 2:] for at in range(size - 1)}
+    changed |= {text[:at] + text[at + 1:] for at in range(1, size - 1)}
+    squeezed = text.replace(' ', '')
+    return sorted(candidate for candidate in changed - {text}
+                  if candidate == candidate.strip() and candidate.replace(' ', '') != squeezed)
+
+
+def near_texts(text: str) -> List[str]:
+    """Everything near ``text`` and not ``text``: its proper parts and its one-keystroke
+    changes - what a whole-value comparison has to tell apart from ``text``."""
+    return sorted(set(near_parts(text)) | set(near_changes(text)))
+
+
+def as_numbers(texts: Iterable[str]) -> List[int]:
+    """The texts that spell a positive number as IB writes a conId (digits, no leading zero),
+    as ints: ``as_numbers(near_parts('4391'))`` are the conIds whose digits are part of 4391's."""
+    return sorted({int(text) for text in texts if text.isdigit() and not text.startswith('0')})
+
+
+@st.composite
+def near_instruments(draw, sec_types=NEAR_TYPES, max_size=6):
+    """Hypothesis strategy: one to ``max_size`` instruments with distinct conIds, as row specs
+    for ``definition`` / ``details``. Ticker, route, listing venue (IB leaves it blank for
+    some), security type and conId all come from the near pools; ``valid`` names the route and
+    up to three further venues that are neither the route nor the listing venue."""
+    specs = []
+    for con_id in draw(st.lists(st.sampled_from(NEAR_CONIDS), min_size=1, max_size=max_size, unique=True)):
+        sec_type = draw(st.sampled_from(sec_types))
+        route = draw(st.sampled_from(NEAR_VENUES))
+        also_valid = draw(st.lists(st.sampled_from(NEAR_VENUES), max_size=3))
+        specs.append(dict(
+            con_id=con_id, symbol=draw(st.sampled_from(NEAR_TICKERS)), exchange=route,
+            primary=draw(st.sampled_from(NEAR_VENUES[:-1] + ('',))),          # a listing venue is never SMART
+            currency=draw(st.sampled_from(('USD', 'HKD', 'JPY', 'CAD'))), sec_type=sec_type,
+            multiplier='' if sec_type == 'STK' else '100',
+            valid=','.join(dict.fromkeys([route] + also_valid))))
+    return specs
+
+
+def listed_exactly(*rows: dict) -> Callable[[Contract], List[ContractDetails]]:
+    """An IB that answers a question with exactly what it states and nothing near it: the rows
+    whose conId, ticker, security type and currency ARE the ones asked for and whose route or
+    listing venue IS the exchange asked for (an unset field is "any"). Unlike ``listings`` it
+    has no SMART wildcard, so in a test that uses it every near answer is production's own."""
+    def answer(contract: Contract) -> List[ContractDetails]:
+        return [details(**row) for row in rows
+                if contract.conId in (0, row['con_id'])
+                and contract.symbol in ('', row['symbol'])
+                and contract.secType in ('', row.get('sec_type', 'STK'))
+                and contract.currency in ('', row['currency'])
+                and contract.exchange in ('', row['exchange'], row['primary'])]
     return answer
 
 
@@ -266,6 +362,20 @@ def run_cli(sdk, capsys, *argv) -> str:
     return ' '.join(capsys.readouterr().out.split())
 
 
+@contextlib.contextmanager
+def quiet_logs():
+    """Log records switched off for the block, and put back after it. A property that puts some
+    hundred questions to the service would otherwise bury its one failing example under the
+    service's DEBUG and "not found" lines: the console handler writes them to the stdout pytest
+    captures and prints for a failing test."""
+    was_disabled = logging.root.manager.disable
+    logging.disable(logging.CRITICAL)
+    try:
+        yield
+    finally:
+        logging.disable(was_disabled)
+
+
 def json_cli(sdk, capsys, *argv):
     """``mmr --json <argv>``: the one JSON document the command prints, parsed."""
     out = run_cli(sdk, capsys, '--json', *argv)
@@ -280,3 +390,43 @@ def stored(db_path: str, name: str) -> List[SecurityDefinition]:
 
 def stored_ids(db_path: str, name: str) -> List[tuple]:
     return [(d.conId, d.primaryExchange or d.exchange, d.currency) for d in stored(db_path, name)]
+
+
+class MemoryStore:
+    """A catalogue kept in memory: the four methods ``UniverseAccessor`` calls on its object
+    store, over a dict.
+
+    For properties that draw a whole catalogue per example. A DuckDB write and a cold read cost
+    tens of milliseconds each on a busy machine, and a question the catalogue cannot answer is
+    never remembered, so a few hundred generated near misses over generated catalogues would
+    take minutes. Everything the accessor - or a CLI handler - DECIDES is still production code
+    (which universes are asked and in which order, which rows answer, what is remembered, what
+    is written back); only where the stored objects are kept is replaced, with the store's own
+    behaviour: a read is a new object every time (a caller cannot change what is stored by
+    changing what it read, so a handler that forgets to write has stored nothing), names are
+    listed in code-point order, and deleting a name that is not there is not an error.
+
+    The example tests beside each such property read and write a DuckDB file.
+    """
+
+    def __init__(self, universes: Optional[dict] = None):
+        self._objects: dict = {}
+        for name, rows in (universes or {}).items():
+            self.write(name, Universe(name, list(rows)))
+
+    def read(self, key):
+        return copy.deepcopy(self._objects.get(key))
+
+    def write(self, key, data, **kwargs):
+        self._objects[key] = copy.deepcopy(data)
+
+    def delete(self, key):
+        self._objects.pop(key, None)
+
+    def list_symbols(self) -> List[str]:
+        return sorted(self._objects)
+
+    def rows(self, name: str) -> List[SecurityDefinition]:
+        """What the store holds for a universe now (what ``stored`` is for a DuckDB file)."""
+        universe = self._objects.get(name)
+        return list(universe.security_definitions) if universe is not None else []
