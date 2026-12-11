@@ -398,6 +398,17 @@ only_mutate = [
     # no mutation run had measured any of it: "portfolio first" could be
     # removed and the whole universe order reversed with the suite green.
     "trader/data/universe.py",
+    # WP-17 (2026-12-11). The arithmetic of the per-strategy PnL ledger
+    # (`mmr strategies pnl`): which rows are fills and at what price, the
+    # volume-weighted cost basis of a lot, the cap on a sell, the merge of the
+    # partial fills of one exit. Extracted from event_store.py because it was
+    # pure, uncontracted and unmeasured: swapping the cost-basis weights, or
+    # replacing them with a plain mean, passed every test in the repository.
+    "trader/data/fill_pairing.py",
+    # What an EXECUTED proposal's orders came to (filled, partially filled,
+    # cancelled, rejected, working) and at what average price. Pure; read by
+    # `mmr proposals`, and by reconcile to downgrade a warning to info.
+    "trader/trading/proposal_outcome.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -844,4 +855,21 @@ pytest_add_cli_args_test_selection = [
     # catalogue's mutants face them too (the pinned cache behaviour).
     "tests/test_universe_resolver.py",
     "tests/test_universe_cache_misses.py",
+    # WP-17 (2026-12-11): the fill-pairing ledger and proposal outcomes. The
+    # two spec files, the tests of the contracts themselves, the tables for
+    # fill_outcome, the row-selection tests on a real EventStore, and the
+    # example files that existed before and were in no oracle. NOT
+    # tests/test_fill_pairing_characterization.py: it compares a digest of
+    # 4,000 answers with the one recorded before the extraction, which kills
+    # any mutant without saying what was wrong, and would hide a gap in the
+    # tests that do say.
+    "tests/invariants/test_fill_pairing.py",
+    "tests/invariants/test_fill_outcome_average.py",
+    "tests/test_fill_pairing_contracts.py",
+    "tests/test_proposal_outcome_table.py",
+    "tests/test_proposal_outcome_bounds.py",
+    "tests/test_ledger_row_selection.py",
+    "tests/test_strategy_pnl_ledger.py",
+    "tests/test_ledger_unknown_prices.py",
+    "tests/test_proposal_fill_outcome.py",
 ]

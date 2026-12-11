@@ -249,6 +249,21 @@ TARGETS = [
     # that shape; every wrong schedule tried is found inside 10 s.
     "trader.data.lock_retry.is_lock_contention",
     ("trader.data.lock_retry.backoff_delays", 10),
+    # WP-17: the fill-pairing arithmetic of the PnL ledger. The two row readers
+    # and the four steps are scalar: nine seeded defects in them (swapped
+    # weights, a plain mean, a flipped sign, no cap, the unset sentinel as a
+    # price ...) are each found inside this budget. _paired loops over a
+    # symbolic list of rows and is reached only shallowly here - of three
+    # defects seeded in the loop it finds the one a single row shows - so what
+    # the loop is held to (the books balance) is carried by Hypothesis and by
+    # the check that runs on every call, not by this gate.
+    "trader.data.fill_pairing.fill_price_or_none",
+    "trader.data.fill_pairing.fill_quantity_or_none",
+    "trader.data.fill_pairing.extended_lot",
+    "trader.data.fill_pairing.closed_against_lot",
+    "trader.data.fill_pairing.merged_exit",
+    "trader.data.fill_pairing.summed_pnl",
+    "trader.data.fill_pairing._paired",
 ]
 
 
