@@ -259,6 +259,120 @@ def test_an_order_through_zero_asks_market_data_at_most_once_and_its_reduction_g
     run_on_virtual_clock(main)
 
 
+# --------------------------------------------------------------------------- the order that does need its quote
+#
+# Every order counted above states its quantity. The order the direct path's
+# ``needs_quote`` exists for is the other one - an order sized from an AMOUNT,
+# which cannot become shares without a price - and of that order only "it is
+# refused without a quote" was stated. So it is the one order that may ask
+# again when its quote does not come, and nothing counted: asked three times on
+# a silent stream it is refused all the same, 45 s later instead of 15, with
+# the account order lock held throughout. (Written as a call of the function
+# to itself, that is no loop and no new wait either: the census of
+# tests/test_placement_await_budget.py lists it as a circle, 1b.)
+#
+# What holds today, and has to hold through any fix of BUG-66 - this order
+# keeps its quote: ONE request, whatever market data does; the lock held for
+# exactly that one request; and whatever is sent, sent when it is over.
+
+#: (contract, action, amount, limit, the orders it becomes with a book to size it at)
+SIZED_FROM_AN_AMOUNT = [
+    # 500 at the bid of 9.98 is 50 whole shares of the 100 held: a reduction
+    pytest.param(LONG, 'SELL', 500.0, None, [('SELL', 50.0, LONG.conId)], id='sell 500 worth of the long'),
+    # 250 at the ask of 12.52 is 19 whole shares of the 40 short: a partial cover
+    pytest.param(SHORT, 'BUY', 250.0, None, [('BUY', 19.0, SHORT.conId)], id='cover 250 worth of the short'),
+    # 1,500 at the bid of 9.98 is 150 whole shares: through the long of 100, as its two halves
+    pytest.param(LONG, 'SELL', 1_500.0, None, [('SELL', 100.0, LONG.conId), ('SELL', 50.0, LONG.conId)],
+                 id='sell 1,500 worth of the long, through zero'),
+    # 5,000 at the ask of 101.30 is 49 whole shares; 3,000 is A$4,615.38 at 0.65, 99 shares at the ask of 46.20
+    pytest.param(UNHELD, 'BUY', 5_000.0, None, [('BUY', 49.0, UNHELD.conId)],
+                 id='buy 5,000 worth of the US listing'),
+    pytest.param(FOREIGN, 'BUY', 3_000.0, None, [('BUY', 99.0, FOREIGN.conId)],
+                 id='buy 3,000 worth of the AUD listing'),
+    # an amount at a limit is sized at the book all the same: it asks, though the order is priced without a quote
+    pytest.param(UNHELD, 'BUY', 5_000.0, 101.0, [('BUY', 49.0, UNHELD.conId)],
+                 id='buy 5,000 worth of the US listing at a limit'),
+]
+
+
+def _sized_from_an_amount(trader, contract, action, amount, limit=None):
+    """`mmr buy --amount` / `mmr sell --amount` as the RPC handler receives it."""
+    return TraderServiceApi(trader).place_order_simple(
+        contract, action, amount, None, limit, market_order=limit is None)
+
+
+@pytest.mark.parametrize('kind, one_request', ONE_REQUEST)
+@pytest.mark.parametrize('contract, action, amount, limit, sized', SIZED_FROM_AN_AMOUNT)
+def test_an_order_sized_from_an_amount_asks_market_data_once_and_holds_the_lock_for_that_one_request(
+        tmp_path, contract, action, amount, limit, sized, kind, one_request):
+    """With the durable intent journal, as in production: an amount that
+    cannot be sized is refused by an exception, and it is the intent wrapper
+    that answers an exception with a reply."""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(contract, kind), journal_dir=tmp_path)
+        try:
+            reply = await named('order', _sized_from_an_amount(trader, contract, action, amount, limit))
+            assert trader.quotes.asked == [(contract.conId, 0.0)], (
+                f'one order sized from an amount asked market data {len(trader.quotes.asked)} times: '
+                f'{trader.quotes.asked}')
+            assert trader.lock.held_for('order') == one_request, (
+                f'it held the account order lock for {trader.lock.held_for("order"):g} s; ONE request for its '
+                f'quote takes {one_request:g} s')
+            assert loop.time() == one_request, 'something on this path waited after the one request was over'
+            assert all(when == one_request for *_order, when in trader.sent), (
+                f'sent at {[when for *_order, when in trader.sent]}; the one request was over at {one_request:g} s')
+            # With a book to size it at the order is placed, as the whole shares the amount buys;
+            # with a quote that did not come nothing is. (A quote that came without a book - a last
+            # trade and nothing else - sizes nothing today; that is not stated here.)
+            if kind in ('full', 'book_and_no_last'):
+                assert reply.is_success(), reply.error
+                assert [order[:3] for order in trader.sent] == sized
+            if kind in ('silent', 'refused_at_once'):
+                assert not reply.is_success() and trader.sent == []
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+#: (which of SIZED_FROM_AN_AMOUNT, market data): an amount there is no price to size at - a quote that
+#: came without a book for an amount at the market, and anything short of a book for an amount at a limit.
+_NOTHING_TO_SIZE_IT_AT = [
+    pytest.param(*order.values, kind, id=f'{order.id}: {kind.replace("_", " ")}')
+    for order in SIZED_FROM_AN_AMOUNT
+    for kind in (('last_and_no_book', 'late_first_tick') if order.values[3] is None
+                 else ('refused_at_once', 'silent', 'last_and_no_book', 'late_first_tick'))]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-24-1: an order sized from an amount that has no price to be sized at is refused as "price must be '
+    'a finite number > 0, got nan" - the sizing kernel\'s own precondition, raised through '
+    'executioner.py:882. That is a quote with a last trade and no book, and an amount at a LIMIT whenever '
+    'market data is dark: needs_quote (trading_runtime.py:4200) does not count that order as needing its '
+    'quote, although it is sized at the book like any other, and logs that it is "placing the '
+    'quantity-specified" order without one. Nothing is sent; the refusal names neither the instrument nor '
+    'what is missing'))
+@pytest.mark.parametrize('contract, action, amount, limit, _sized, kind', _NOTHING_TO_SIZE_IT_AT)
+def test_an_amount_with_no_price_to_size_it_at_is_refused_by_name(
+        tmp_path, contract, action, amount, limit, _sized, kind):
+    """The refusal an operator can act on says which instrument could not be
+    sized and that it is a price that is missing - as the refusal for a quote
+    that did not come at all already does ("Cannot size AUDIT from an amount:
+    no market data")."""
+    async def main(loop):
+        trader = book_trader(BOOK, quotes=_quotes(contract, kind), journal_dir=tmp_path)
+        try:
+            refused = await named('order', _sized_from_an_amount(trader, contract, action, amount, limit))
+            if refused.is_success() or trader.sent:
+                # Not an AssertionError: this is not the finding, and the strict xfail must not hide it.
+                raise RuntimeError(f'an amount with no price to size it at was not refused: {trader.sent}')
+            assert contract.symbol in str(refused.error) and 'nan' not in str(refused.error), refused.error
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
 # --------------------------------------------------------------------------- BUG-66
 
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
