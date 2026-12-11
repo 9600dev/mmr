@@ -22,6 +22,11 @@ quantify over fill sequences and say nothing about how the answer is reached:
     reported under the day the shares were actually sold.
   * UNMATCHED - a sell that finds its book empty is counted, once, whatever
     came before it; it is never a trade and never dropped.
+  * NOTHING SOLD - a sell that finds its book empty closed no share, so it
+    changes no trade: not its shares, its prices or its PnL, not the number
+    of fills it is made of, not the instant it is dated by. That holds for
+    the rest of an exit order that arrives after the order's earlier fill
+    sold the last share, as for a stranger's sell.
 
 Before these, swapping the cost-basis weights, or replacing them with a plain
 mean, passed every test in the repository (every example added equal
@@ -503,6 +508,80 @@ class TestASellWithNothingToSellIsCountedOnce:
         closed, open_lots, unmatched = pair_fills_long_only(_rows(rows))
         assert unmatched == 3
         assert [trade['quantity'] for trade in closed] == [10.0] and open_lots == []
+
+
+# A sell that arrives where its book is flat: after how many of the fills,
+# for which book, how many shares, at what price, and under which order - any
+# order, or the one whose fill last closed shares of that book.
+_THE_CLOSING_ORDER = 'the order that last closed shares of the book'
+_SELL_WITH_NOTHING_TO_SELL = st.tuples(
+    st.integers(0, 14), _KEY, st.integers(1, 500).map(float), st.one_of(_PRICE, _NO_PRICE),
+    st.sampled_from([_THE_CLOSING_ORDER, _THE_CLOSING_ORDER, None, 'o1', 'o2', 'o3']))
+
+
+class TestASellThatClosedNoShareChangesNoTrade:
+
+    @_SETTINGS
+    @given(fills=st.lists(st.tuples(_KEY, _SIDE, st.integers(1, 500).map(float),
+                                    st.one_of(_PRICE, _NO_PRICE), _ORDER), max_size=14),
+           strays=st.lists(_SELL_WITH_NOTHING_TO_SELL, min_size=1, max_size=6))
+    @example(fills=[(('orb_a', 1), 'BUY', 10.0, 100.0, 'o1'), (('orb_a', 1), 'SELL', 10.0, 110.0, 'o2')],
+             strays=[(2, ('orb_a', 1), 5.0, 110.0, _THE_CLOSING_ORDER)])
+    def test_a_sell_that_arrives_when_its_book_is_flat_changes_no_trade_and_no_lot(self, fills, strays):
+        """A trade is the shares it closed. A SELL that finds its book flat
+        closed none - whether it is a stranger's, or the rest of the very
+        order whose earlier fill sold the last share. Wherever such sells are
+        put into a ledger, every trade is what it was without them: the same
+        shares, prices and PnL, the same number of fills, the same instant.
+        Re-dated by such a row, a trade closed at 23:59:59 is reported under
+        the next day; counted among its fills, the row makes one fill two.
+
+        Each of those rows is the rest of the order that last closed shares
+        of its book, or it is an unmatched sell - never a third thing."""
+        rows, with_strays, held, closing_order, counted = [], [], {}, {}, 0
+        for index in range(len(fills) + 1):
+            for position, key, quantity, price, order in strays:
+                if min(position, len(fills)) != index or held.get(key, 0.0) > 0:
+                    continue
+                if order == _THE_CLOSING_ORDER:
+                    order = closing_order.get(key)
+                if order is None or order != closing_order.get(key):
+                    counted += 1
+                # Between two fills: an instant no fill of the ledger carries.
+                with_strays.append((key[0], key[1], 'SELL', quantity, price,
+                                    T0 + dt.timedelta(seconds=2 * index - 1), order))
+            if index == len(fills):
+                break
+            key, side, quantity, price, order = fills[index]
+            row = (key[0], key[1], side, quantity, price, T0 + dt.timedelta(seconds=2 * index), order)
+            rows.append(row)
+            with_strays.append(row)
+            if side == 'BUY':
+                held[key] = held.get(key, 0.0) + quantity
+                closing_order.pop(key, None)
+            elif held.get(key, 0.0) > 0:
+                held[key] = max(0.0, held[key] - quantity)
+                closing_order[key] = order
+        closed, open_lots, unmatched = pair_fills_long_only(rows)
+        closed_beside, open_lots_beside, unmatched_beside = pair_fills_long_only(with_strays)
+        assert closed_beside == closed
+        assert open_lots_beside == open_lots
+        assert unmatched_beside == unmatched + counted
+
+    def test_the_rest_of_an_exit_order_that_finds_the_lot_flat_is_no_part_of_its_trade(self):
+        """Pinned. An exit order for 15 against a lot of 10, filled 10 then 5.
+        One trade: the 10 shares, in ONE fill, at the price they sold for,
+        dated by the fill that sold them. The 5 are the order's capped excess:
+        not a trade, not a fill of the trade, not an unmatched sell."""
+        closed, open_lots, unmatched = pair_fills_long_only(_rows([
+            (('orb_a', 1), 'BUY', 10.0, 100.0, 'entry'),
+            (('orb_a', 1), 'SELL', 10.0, 110.0, 'exit'),
+            (('orb_a', 1), 'SELL', 5.0, 120.0, 'exit'),
+        ]))
+        assert closed == [{'strategy': 'orb_a', 'conid': 1, 'quantity': 10.0, 'entry_price': 100.0,
+                           'exit_price': 110.0, 'pnl': 100.0, 'closed_at': T0 + dt.timedelta(seconds=1),
+                           'fills': 1}]
+        assert open_lots == [] and unmatched == 0
 
 
 class TestTheNumbersTheAllowancesAreWrittenWith:
