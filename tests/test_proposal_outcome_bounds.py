@@ -213,6 +213,29 @@ def test_reconcile_counts_an_event_within_the_day_of_slack(book, monkeypatch):
     assert finding['detail'].endswith('the outcome: filled')
 
 
+@pytest.mark.parametrize('hours_before, kind, severity', [
+    (0, 'executed_outcome_known', 'info'),
+    (23, 'executed_outcome_known', 'info'),
+    (24, 'executed_outcome_known', 'info'),                  # a day of slack, inclusive
+    (25, 'executed_no_broker_record', 'warning'),            # one hour beyond it
+    (24 * 30, 'executed_no_broker_record', 'warning'),
+    (24 * 90, 'executed_no_broker_record', 'warning'),
+])
+def test_reconcile_reads_an_order_s_events_from_a_day_before_the_proposal_and_no_earlier(
+        book, monkeypatch, hours_before, kind, severity):
+    """The bound from both sides, as for the SDK above. A fill of an order with
+    this id, `hours_before` the proposal was created: up to a day before, it
+    is the proposal's own and settles the finding; an hour more and it is a
+    stranger's, and the finding stays a warning to verify by hand. With the
+    day widened to sixty, a month-old order of the same number downgraded the
+    warning and nothing failed."""
+    proposal = book.executed(NOW)
+    book.filled(NOW - dt.timedelta(hours=hours_before, seconds=1), 5.0, 9.5)
+
+    finding = book.reconcile(monkeypatch)[proposal]
+    assert (finding['kind'], finding['severity']) == (kind, severity), finding
+
+
 # ---------------------------------------------------------------------------
 # BUG-45: the bounds that are missing
 # ---------------------------------------------------------------------------

@@ -134,6 +134,29 @@ def test_a_proposal_is_filled_when_its_shares_reach_the_target(filled, target, o
     assert fill_outcome(events, [1], target, action='BUY')['outcome'] == outcome
 
 
+@pytest.mark.parametrize('filled, target, outcome', [
+    (1.0, 1.0, FILLED),                  # one share
+    (0.5, 0.5, FILLED),                  # half a share: forex, crypto, a fractional stock order
+    (0.25, 0.5, PARTIAL),
+    (1.0, 2.0, PARTIAL),
+])
+def test_a_target_of_one_share_or_less_is_a_target_like_any_other(filled, target, outcome):
+    """The order's own row says a share remains, so only the target can call
+    the proposal filled. With targets up to one share read as "no target",
+    only a randomly drawn quarter share noticed - in most runs, not in all."""
+    events = [ev('ORDER_FILLED', 1, filled, 10.0, 1, 'BUY', cumulative_filled=filled, remaining=1.0)]
+    assert fill_outcome(events, [1], target, action='BUY')['outcome'] == outcome
+
+
+@pytest.mark.parametrize('price', [1.0, 0.5, 0.0625, 0.01])
+def test_a_price_of_a_dollar_or_less_is_a_price_like_any_other(price):
+    """Penny stocks, and every currency pair quoted below one."""
+    events = [ev('ORDER_FILLED', 1, 5.0, price, 1, 'BUY', cumulative_filled=5.0, remaining=0.0)]
+    result = fill_outcome(events, [1], 5.0, action='BUY')
+    assert (result['outcome'], result['filled_quantity']) == (FILLED, 5.0)
+    assert result['avg_fill_price'] == pytest.approx(price, rel=1e-12)
+
+
 def test_nothing_filled_is_not_partial_however_small_the_target():
     events = [ev('ORDER_SUBMITTED', 1, 5.0, action='BUY'),
               ev('ORDER_FILLED', 1, 5e-10, 10.0, 1, 'BUY', cumulative_filled=5e-10, remaining=5.0)]
@@ -416,6 +439,23 @@ def test_the_cumulative_figure_stands_when_a_delta_row_is_missing_from_the_read(
     assert result['orders'][1] == {'filled_quantity': 5.0, 'state': 'filled', 'role': 'entry'}
 
 
+def test_the_price_of_a_read_with_a_delta_row_missing_is_the_price_of_the_rows_read():
+    """Today's behaviour, written out. Five shares filled and the first delta
+    (2 @ 10.00) fell outside the read. The shares are the cumulative five; the
+    price is that of the three shares the read does have, 11.00 - not what
+    those three cost spread over all five (6.60, below every fill). The same
+    for an exit leg. The spec (tests/invariants/test_fill_outcome_average.py)
+    would also accept the price withheld; a price nobody traded at, never."""
+    events = [ev('ORDER_FILLED', 1, 3.0, 11.0, 2, 'BUY', cumulative_filled=5.0, remaining=0.0)]
+    result = fill_outcome(events, [1], 5.0, action='BUY')
+    assert (result['outcome'], result['filled_quantity'], result['avg_fill_price']) == (FILLED, 5.0, 11.0)
+
+    leg = [ev('ORDER_FILLED', 2, 3.0, 12.0, 3, 'SELL', cumulative_filled=5.0, remaining=0.0)]
+    result = fill_outcome(events + leg, [1, 2], 5.0, action='BUY')
+    assert (result['avg_fill_price'], result['exit_filled_quantity'], result['exit_avg_fill_price']) == (
+        11.0, 5.0, 12.0)
+
+
 def test_the_largest_cumulative_figure_is_the_one_that_stands():
     events = [ev('ORDER_FILLED', 1, 1.0, 10.0, 1, 'BUY', cumulative_filled=4.0, remaining=1.0),
               ev('ORDER_FILLED', 1, 1.0, 10.0, 2, 'BUY', cumulative_filled=2.0, remaining=1.0)]
@@ -443,6 +483,20 @@ def test_a_fill_row_without_shares_fills_nothing(quantity):
               ev('ORDER_FILLED', 1, quantity, 10.0, 1, 'BUY', remaining=5.0)]
     result = fill_outcome(events, [1], 5.0, action='BUY')
     assert (result['outcome'], result['filled_quantity'], result['avg_fill_price']) == (WORKING, 0.0, None)
+
+
+@pytest.mark.parametrize('price', [float('inf'), float('nan'), 12.0, 0.0, -1.0], ids=repr)
+@pytest.mark.parametrize('quantity', [0.0, -0.0, -2.0, None], ids=repr)
+def test_a_row_that_fills_nothing_changes_no_figure_whatever_its_price_column_holds(quantity, price):
+    """A zero-share row beside a real fill. With an infinite price column its
+    notional is zero times infinity - not a number - and an order whose
+    notional is not a number would lose its average altogether."""
+    fill = ev('ORDER_FILLED', 1, 5.0, 10.0, 1, 'BUY', cumulative_filled=5.0, remaining=0.0)
+    empty = ev('ORDER_FILLED', 1, quantity, price, 2, 'BUY', cumulative_filled=5.0, remaining=0.0)
+    alone = fill_outcome([fill], [1], 5.0, action='BUY')
+    assert (alone['filled_quantity'], alone['avg_fill_price']) == (5.0, 10.0)
+    assert fill_outcome([fill, empty], [1], 5.0, action='BUY') == alone
+    assert fill_outcome([empty, fill], [1], 5.0, action='BUY') == alone
 
 
 @pytest.mark.parametrize('remaining, state', [(0.0, 'filled'), (5e-10, 'filled'), (1e-9, 'filled'),
