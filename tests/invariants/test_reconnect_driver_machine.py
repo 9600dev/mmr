@@ -26,6 +26,12 @@ THE HARMS
 * TRIGGER-HAPPY: a connection that had answered is closed for silence before
   four requests in a row went unanswered on it.
 * UNDEAD: after shutdown, something connects again.
+* STRANGER: a connection made somewhere else, under another client id, or for
+  no account or another one. The orders the service placed belong to the
+  client id it journals them under, and the login manages a master account
+  beside the one the trader is pinned to (the gateway lists it first): a
+  trader that comes back as somebody else is up, subscribed, green - and
+  watching the wrong book, or none.
 
 The system under test is the real driver on the real stack
 (``tests/reconnect_harness.py``): ``Trader.connected_event``,
@@ -417,6 +423,32 @@ class ReconnectDriver(RuleBasedStateMachine):
         assert self.gateway.live == [] and world.reconnect_loops() == 0
 
     @invariant()
+    def every_connection_was_made_as_this_trader(self) -> None:
+        """STRANGER. Who the trader is, in the model's own words - where its
+        gateway is, the client id it journals its orders under, the account
+        it is pinned to - and every connection the gateway has seen, however
+        the one before it ended and whatever the attempts in between met."""
+        world = getattr(self, 'world', None)
+        if world is None:
+            return
+        trader = world.trader
+        me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+        assert (trader.ib_server_address, trader.ib_server_port,
+                trader.trading_runtime_ib_client_id, [trader.ib_account]) == me
+        assert set(self.gateway.attempt_addresses) == {me[:2]}, 'STRANGER: an attempt was made somewhere else'
+        for session in self.gateway.sessions:
+            # a connection that ended inside its handshake had not yet said who it was
+            assert session.client_id in (None, me[2]), (
+                f'STRANGER: connection {session.index} was made as client {session.client_id}')
+            assert session.asked('accountUpdates') in ([], me[3]), (
+                f'STRANGER: connection {session.index} asked for the updates of {session.asked("accountUpdates")}')
+            assert set(session.accounts_named('pnl', 'pnlSingle', 'placeOrder')) <= set(me[3]), (
+                f'STRANGER: connection {session.index} named {session.accounts}')
+        if self.outage is None and not self.shut_down:
+            assert world.connections()[-1] == me, (
+                f'STRANGER: the trader is connected as {world.connections()[-1]}')
+
+    @invariant()
     def nothing_failed_where_nobody_was_looking(self) -> None:
         world = getattr(self, 'world', None)
         if world is not None and not self.shut_down:
@@ -437,6 +469,7 @@ INVARIANTS = ('connected_and_subscribed_or_still_trying', 'nothing_is_there_twic
               'the_current_connection_is_believed_only_for_what_it_said',
               'a_connection_that_answered_is_closed_for_silence_only_after_four_misses_in_a_row',
               'after_shutdown_nothing_connects_again', 'nothing_failed_where_nobody_was_looking')
+INVARIANTS += ('every_connection_was_made_as_this_trader',)
 
 
 def _run(*steps) -> ReconnectDriver:
@@ -597,6 +630,40 @@ def test_pinned_the_hundredth_reconnect_leaves_the_trader_as_the_first_did():
     assert len(silent) == 34
     assert {tuple(session.outcomes_of('currentTime')) for session in silent} == {
         ('answered', 'answered', 'silent', 'silent', 'silent', 'silent')}
+
+
+def test_pinned_however_its_connections_end_the_trader_comes_back_as_itself():
+    """STRANGER as one sequence, so that it does not depend on a draw. The
+    socket drops and the reconnect meets a refused attempt, an attempt that
+    is hung up on inside its handshake, and a setup cut by a second drop; the
+    gateway is down for two minutes; IB says 1101; a link falls silent and is
+    closed by the trader. After every step, every connection the gateway has
+    seen was made at the trader's address, under its client id and for its
+    account - and seven were made in all, six of them complete.
+
+    A trader that comes back under another client id after a failed attempt
+    (the tempting answer to IB 326), that names its account on the first
+    connection only, or that names the first account the login manages, fails
+    here every time."""
+    def trouble(machine):
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(
+            connect_failures=['refuse', 'hangup'], setup_failures=[('positions', 'hangup', 2)])
+
+    state = _run(trouble,
+                 lambda machine: machine.the_gateway_goes_down(),
+                 lambda machine: machine.time_passes(seconds=125.0),
+                 lambda machine: machine.the_gateway_comes_back(),
+                 lambda machine: machine.ib_reports_its_own_connectivity(code=1101),
+                 lambda machine: machine.time_passes(seconds=61.0),
+                 lambda machine: machine.the_next_live_requests_get_no_answer(silent=4),
+                 lambda machine: machine.time_passes(seconds=125.0))
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    hung_up_on = ('127.0.0.1', 4002, None, [])              # it had not yet said who it was
+    assert state.world.connections() == [me, hung_up_on, me, me, me, me, me]
+    # thirteen attempts in all (six of them refused: one scripted, five while the gateway was down)
+    assert state.gateway.attempt_addresses == [me[:2]] * 13
+    assert [session.closed_by for session in state.gateway.sessions] == [
+        'gateway', 'gateway', 'gateway', 'gateway', 'client', 'client', None]
 
 
 # ------------------------------------------------------------------------- the model's own arithmetic
