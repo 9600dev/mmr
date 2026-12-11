@@ -22,8 +22,8 @@ import pytest
 from ib_async import Contract
 
 from non_stock_harness import (
-    INSTRUMENTS, QUOTES, coordinated_trader, future, future_option, multiplier_of, option, placed_orders, run,
-    same_name_as, send, started_trader,
+    GATE_STATES, INSTRUMENTS, QUOTES, coordinated_trader, floor_value, future, future_option, multiplier_of, option,
+    placed_orders, run, same_name_as, send, started_trader,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
 from trader.objects import Action, ExecutorCondition
@@ -260,6 +260,118 @@ def test_adding_to_a_derivative_position_is_judged_on_the_holding_it_makes(path,
     over = run(send(trader, path, contract, action, 2, 10.0))
     assert not over.is_success() and placed_orders(trader) == []
     assert 'position concentration too high' in str(over.error)
+
+
+# --------------------------------------------------------------------------
+# An order for more than is held on the other side: a reduction, and an opening of the rest
+# --------------------------------------------------------------------------
+#
+# Three contracts are held and five are ordered the other way. Three close the
+# position; two open a new one on the other side - for a SELL that is two
+# contracts WRITTEN. An order is an exit whatever its size, so labelled as one
+# thing this would be five contracts past every gate. The server splits it.
+
+CROSSINGS = [(3, 'SELL'), (-3, 'BUY')]          # held, the side of an order for 5
+
+
+def _every_question(trader):
+    """Record every question the risk gate is asked, without changing its answers."""
+    asked = []
+    evaluate = trader.risk_gate.evaluate
+
+    def recording(**kwargs):
+        asked.append(kwargs)
+        return evaluate(**kwargs)
+
+    trader.risk_gate.evaluate = recording
+    return asked
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('sec_type', DERIVATIVES)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+@pytest.mark.parametrize('limit_kind', ['market', 'limit'])
+def test_the_rest_of_a_crossing_derivative_order_is_valued_and_previewed_as_the_rest_alone(
+        path, sec_type, held, action, limit_kind):
+    """The three that close are placed first and judged by nothing. The two
+    that open are judged once, as the two they are: two contracts x price x
+    multiplier at the size check, two contracts at the margin preview - not
+    the five that were ordered, and not nothing."""
+    contract = INSTRUMENTS[sec_type]()
+    limit, price = _priced(sec_type, action, limit_kind)
+    trader = started_trader(contract, held=held)
+    asked = _every_question(trader)
+
+    result = run(send(trader, path, contract, action, 5, limit))
+
+    assert result.is_success(), result.error
+    kind = 'MKT' if limit is None else 'LMT'
+    assert placed_orders(trader) == [(action, 3.0, kind), (action, 2.0, kind)]
+    question, = asked
+    assert question['position_value'] == pytest.approx(2 * price * multiplier_of(contract))
+    assert question['aggregate_position_value'] == pytest.approx(2 * price * multiplier_of(contract))
+    assert question['sec_type'] == sec_type
+    previewed, = trader.check_order_margin.await_args_list
+    asked_contract, asked_order = previewed.args
+    assert asked_contract.conId == contract.conId
+    assert (asked_order.action, float(asked_order.totalQuantity)) == (action, 2.0)
+
+
+# gate state -> what the answer says about the two contracts it did not place
+THE_REST_IS_REFUSED = {
+    'no risk gate object': 'risk gate unavailable',
+    'trading filter denies the type': 'is denied',
+    'margin preview raises': 'margin impact could not be computed',
+    'margin preview over the leverage limit': 'post-trade leverage 2.50x exceeds limit 1.00x',
+    'size cap exceeded': 'position concentration too high',
+    'approver tier above the threshold, no key': 'exceeds the approver threshold',
+    'proposal approval required': 'requires an approved proposal',
+}
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('sec_type', DERIVATIVES)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+@pytest.mark.parametrize('state', sorted(THE_REST_IS_REFUSED))
+def test_a_crossing_derivative_order_closes_the_position_and_opens_nothing_that_a_gate_refuses(
+        path, sec_type, held, action, state):
+    """Whatever is wrong with the account, the order or the policy, the three
+    that are held are closed. The two that would open are not placed, and the
+    answer says both things: that the order was placed in part, and why the
+    rest was not."""
+    contract = INSTRUMENTS[sec_type]()
+    trader = started_trader(contract, held=held)
+    GATE_STATES[state](trader, contract, floor_value(contract, 2))
+
+    result = run(send(trader, path, contract, action, 5))
+
+    assert placed_orders(trader) == [(action, 3.0, 'MKT')]
+    assert 'PARTIAL' in str(result.error) and THE_REST_IS_REFUSED[state] in str(result.error)
+    # ... and in the form the callers read: the direct path's answer carries
+    # the two halves beside the order it placed, the expressive path's in place of it
+    halves = result.execution_outcome if path == 'direct' else result.obj
+    assert halves['reduction'] == {'status': 'SUBMITTED', 'quantity': 3.0,
+                                   'order_ids': [trader.placed[0].order.orderId]}
+    assert (halves['opening']['status'], halves['opening']['quantity']) == ('REJECTED', 2.0)
+    assert THE_REST_IS_REFUSED[state] in str(halves['opening']['error'])
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('sec_type', DERIVATIVES)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+def test_the_part_of_a_crossing_derivative_order_that_closes_asks_for_no_preview(path, sec_type, held, action):
+    """With the preview failing, the only order placed is the reduction, and
+    the one preview that was asked for was about the two contracts that open."""
+    from unittest.mock import AsyncMock
+    contract = INSTRUMENTS[sec_type]()
+    trader = started_trader(contract, held=held)
+    trader.check_order_margin = AsyncMock(side_effect=RuntimeError('whatIf failed'))
+
+    run(send(trader, path, contract, action, 5))
+
+    assert placed_orders(trader) == [(action, 3.0, 'MKT')]
+    previewed, = trader.check_order_margin.await_args_list
+    assert (previewed.args[1].action, float(previewed.args[1].totalQuantity)) == (action, 2.0)
 
 
 # --------------------------------------------------------------------------

@@ -13,6 +13,10 @@ refusal gives:
     as today's answer to the owner's decision 18;
   * that a position in ANOTHER pair with the same base currency (EUR.USD
     beside EUR.GBP) is not a position in this one, in either direction;
+  * that an order for MORE than the pair position is two things - a reduction
+    of what is held, which nothing refuses, and an opening of the rest, which
+    meets every gate a flat pair meets (and is valued by the tier as the rest
+    alone);
   * that the approver tier values a pair through its QUOTE currency;
   * that "held" for a pair is IB's position in that pair - both directions of
     which need an owner decision (decision 18) and are written here as strict
@@ -220,9 +224,9 @@ def test_a_reduction_of_eur_gbp_is_placed_beside_a_larger_opposite_position_in_e
 # The approver tier: a pair is valued through its quote currency, in USD
 # --------------------------------------------------------------------------
 
-def _tier(threshold):
+def _tier(threshold, held=0):
     contract = pair()
-    trader = started_trader(contract, held=0)
+    trader = started_trader(contract, held=held)
     trader.approver_required_above_usd = threshold
     trader.approver_key = 'held-by-the-approver-only'
     return contract, trader
@@ -268,6 +272,103 @@ def test_the_tier_refuses_a_pair_whose_quote_currency_has_no_rate(path):
     result = run(send(trader, path, contract, 'BUY', 20_000))
     assert not result.is_success() and placed_orders(trader) == []
     assert 'could not be valued' in str(result.error)
+
+
+# --------------------------------------------------------------------------
+# An order for more than the pair position: a reduction, and an opening of the rest
+# --------------------------------------------------------------------------
+#
+# 20,000 EUR.GBP are held and 50,000 are ordered the other way: 20,000 close
+# the position, 30,000 open one on the other side. An exit is "any order
+# against the position, whatever its size" - so an order that is all exit by
+# its label would open 30,000 that no gate ever saw. The server splits it:
+# the reduction goes first and nothing refuses it, the rest is an opening.
+
+CROSSINGS = [(20_000, 'SELL'), (-20_000, 'BUY')]        # held, the side of an order for 50,000
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+@pytest.mark.parametrize('state', sorted(SAYS))
+def test_the_rest_of_an_order_that_crosses_a_pair_position_is_refused_by_each_gate_a_flat_pair_meets(
+        state, held, action, path):
+    """The position is closed in every one of these states; the 30,000 that
+    would open the other way are not placed, and the answer says both - that
+    the order was placed in part, and which gate refused the rest."""
+    contract = pair()
+    trader = started_trader(contract, held=held)
+    GATE_STATES[state](trader, contract, floor_value(contract, 30_000))
+    result = run(send(trader, path, contract, action, 50_000))
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+    assert 'PARTIAL' in str(result.error) and SAYS[state] in str(result.error)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+def test_with_approval_required_an_order_that_crosses_a_pair_position_closes_it_and_opens_nothing(
+        path, held, action):
+    contract = pair()
+    trader = started_trader(contract, held=held)
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, action, 50_000))
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+    assert 'PARTIAL' in str(result.error) and 'requires an approved proposal' in str(result.error)
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action, price', [(20_000, 'SELL', BID), (-20_000, 'BUY', ASK)])
+def test_the_tier_values_the_rest_of_a_crossing_pair_order_and_not_the_part_that_closes(path, held, action, price):
+    """The tier is the only value check that reaches a pair, and what it has
+    to judge is the 30,000 that open: 30,000 x 0.8599 GBP = 25,797 GBP =
+    32,246.25 USD for the sale (a purchase is valued at the ask). One dollar
+    under that it refuses them; one over, it does not - although the whole
+    order is worth 53,743.75 and the part that closes 21,497.50. The 20,000
+    that close the position are placed either way."""
+    rest = 30_000 * price * FX_TO_BASE['GBP']
+    assert round(rest, 2) == {'SELL': 32_246.25, 'BUY': 32_253.75}[action]
+
+    contract, trader = _tier(rest - 1, held=held)
+    refused = run(send(trader, path, contract, action, 50_000))
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+    assert 'PARTIAL' in str(refused.error) and f'${rest:,.2f}' in str(refused.error)
+
+    contract, trader = _tier(rest + 1, held=held)
+    placed = run(send(trader, path, contract, action, 50_000))
+    assert placed.is_success(), placed.error
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT'), (action, 30_000.0, 'MKT')]
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+def test_the_right_key_admits_the_rest_of_a_crossing_pair_order_and_a_wrong_one_only_the_reduction(
+        path, held, action):
+    contract, trader = _tier(1_000.0, held=held)
+    wrong = run(send(trader, path, contract, action, 50_000, approver_key='not-the-key'))
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+    assert 'PARTIAL' in str(wrong.error) and 'exceeds the approver threshold' in str(wrong.error)
+
+    contract, trader = _tier(1_000.0, held=held)
+    right = run(send(trader, path, contract, action, 50_000, approver_key='held-by-the-approver-only'))
+    assert right.is_success(), right.error
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT'), (action, 30_000.0, 'MKT')]
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', CROSSINGS)
+@pytest.mark.parametrize('state', EXEMPT_TODAY)
+def test_today_the_rest_of_a_crossing_pair_order_is_placed_in_the_states_a_pair_is_exempt_from(
+        state, held, action, path):
+    """Pin of today's behaviour (owner decision 18), by name: the 30,000 that
+    open are an opening order in a pair, and a pair is exempt from the margin
+    preview, the size cap and the turnover cap. Both halves are placed, the
+    reduction first, and no preview is asked for either."""
+    contract = pair()
+    trader = started_trader(contract, held=held)
+    GATE_STATES[state](trader, contract, floor_value(contract, 30_000))
+    result = run(send(trader, path, contract, action, 50_000))
+    assert result.is_success(), result.error
+    assert placed_orders(trader) == [(action, 20_000.0, 'MKT'), (action, 30_000.0, 'MKT')]
+    assert trader.check_order_margin.await_count == 0
 
 
 # --------------------------------------------------------------------------
