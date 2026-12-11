@@ -21,10 +21,12 @@ and the durable intent journal above it are the real ones):
 
 THE RESULT OF THE COMPARISON. Every scenario here put exactly these orders and
 cancels at the broker on both trees: nothing that reached the broker differed
-- in particular for none of the thirteen exits whose own value underflows, for
-which the only thing the repair changed was the ``notional_evaluable`` flag of
-their audit row. To repeat it for a later repair: run this file before and
-after; every test passes on 768b2d5 as it does here.
+- in particular in none of the thirteen scenarios of the underflow state
+(twelve exits whose own value rounds to zero, and an ordinary exit on a day
+that holds an open worth nothing), where the only thing the repair changed was
+the ``notional_evaluable`` flag of an audit row. To repeat it for a later
+repair: run this file before and after; every test passes on 768b2d5 as it
+does here.
 
 WHERE THE REPAIR DID CHANGE WHAT REACHED THE BROKER IS NOT IN THIS SET, and is
 why it was taken out. Every request here is made while the position can be
@@ -286,7 +288,8 @@ async def _(run):
 
 
 # ---------------------------------------------------------------------------
-# Exits whose own value underflows: 1e-200 shares at a price of 1e-200
+# The underflow state: exits whose own value rounds to zero (1e-200 shares at a
+# price of 1e-200), and one ordinary exit on a day that holds such an open
 # ---------------------------------------------------------------------------
 
 @scenario('underflow: part of a long, direct MARKET, tier on', held=100, sent=[
@@ -375,7 +378,7 @@ async def _(run):
                             client_intent_id='close:orb_audit:100:2'))
 
 
-@scenario('underflow: exit on a day that holds an open nobody could value, turnover cap on', other_held=30, sent=[
+@scenario('underflow: exit on a day that holds an open worth nothing, turnover cap on', other_held=30, sent=[
     ('AUDIT', 'BUY', TINY, 'MKT', None, None, None, 0, True, 'DAY', 'global'),
     ('OTHER', 'SELL', 30.0, 'MKT', None, None, None, 0, True, 'DAY', 'global')])
 async def _(run):

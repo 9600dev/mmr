@@ -45,10 +45,11 @@ broker, pinned at what the server does TODAY, on the real stack
 chokepoint, reduction coordination and the durable intent journal; only the far
 side of the IB adapter is a fake). Every row whose name says "nothing" fails if
 an approved amount stops covering a value of zero while the handler stays as it
-is - except the retry that is worth nothing at both attempts, which fails only
-when the two attempts are made by builds on different sides of that change. The
-rows beside them are the same requests at an ordinary value the amount covers:
-placed today, and placed with the repair applied.
+is - except the retry that is worth nothing at both attempts: a build agrees
+with itself, and the two mixed rows beside it are what stands for a retry
+across such a change (the last test says why). The other rows are the same
+requests at an ordinary value the amount covers: placed today, and placed with
+the repair applied.
 
 What such an exit does when the handler CAN read the position is in
 ``tests/test_exits_at_the_broker.py`` and did not change.
@@ -346,13 +347,20 @@ async def test_a_deferred_cover_is_placed_when_it_is_retried_under_its_intent_id
     Today it is placed.
 
     The verdict of the approved-amount match is part of what an intent is journaled under
-    (``allow_open`` is hashed into its fingerprint), so the retry is the same intent only
-    while that verdict is the same at both attempts. Today a value of zero and a value of
-    400 dollars are both covered. With the repair applied they were not the same: the two
+    (``allow_open`` is hashed into its fingerprint; the quote is not), so the retry is the
+    same intent only while that verdict is the same at both attempts. Today a value of zero
+    and a value of 400 dollars are both covered, and the journal row is the same at either
+    quote (the next test).
+
+    With the repair applied the verdict at 5e-324 was a no and the row another one: the two
     mixed rows were refused "intent ID reused with a different account or payload" and
-    nothing was sent - and so was the first row whenever the build that deferred it and the
-    build that retried it stood on different sides of the repair (measured 2026-12-11 with
-    two processes on one journal)."""
+    nothing was sent. Those two rows are also the retry ACROSS the repair, on one tree. The
+    row a build writes at 1000.0 is the row 768b2d5 writes at 5e-324 (measured 2026-12-11:
+    one fingerprint for the three, another for the tree with the repair at 5e-324), so
+    "deferred at 1000.0, retried at 5e-324" is what a build meets when it retries an intent
+    that 768b2d5 deferred, and the other mixed row is the reverse - measured as such with
+    two processes on one journal: refused both ways. The first row, worth nothing at both
+    attempts in one build, is placed on either side of the repair."""
     request, deferred, sent, row = await _cover_of_forty(tmp_path, at_the_deferral, order_book_readable=False)
     assert not deferred.is_success() and deferred.error.startswith('DEFERRED:'), deferred.error
     assert sent == [] and row['status'] == 'RETRYABLE' and row['orders'] == []
@@ -362,3 +370,24 @@ async def test_a_deferred_cover_is_placed_when_it_is_retried_under_its_intent_id
     assert retried.is_success(), retried.error
     assert sent == [('MICRO', 'BUY', 40.0, 'MKT', ACCOUNT, True)]
     assert row['status'] == 'SUBMITTED' and len(row['orders']) == 1
+
+
+@pytest.mark.asyncio
+async def test_a_deferred_cover_is_journaled_under_one_identity_whatever_it_was_worth(tmp_path):
+    """Why the two mixed rows above stand for a retry across builds. The same cover, deferred
+    in two fresh services at two quotes: worth nothing, or worth 400 dollars, the intent is
+    journaled under one fingerprint - the durable identity of a deferred exit does not depend
+    on the quote it was deferred at. So the row any build writes at 1000.0 is the row this
+    build writes at 5e-324.
+
+    With the repair applied the two fingerprints differed: the verdict of the approved-amount
+    match is part of the identity, and a zero was no longer covered."""
+    journaled = []
+    for name, quote in (('worth-nothing', SMALLEST), ('worth-400-dollars', 1000.0)):
+        folder = tmp_path / name
+        folder.mkdir()
+        request, deferred, sent, row = await _cover_of_forty(folder, quote, order_book_readable=False)
+        assert not deferred.is_success() and sent == [] and row['status'] == 'RETRYABLE'
+        journaled.append((request['client_intent_id'], row['fingerprint']))
+
+    assert journaled[0] == journaled[1]
