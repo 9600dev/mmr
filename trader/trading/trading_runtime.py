@@ -4657,22 +4657,25 @@ class Trader():
         if state is None or time.time() - state.at > gateway_marker.WATCHDOG_SILENT_CHECKS * state.interval + 60:
             return ('NO gateway watchdog is reading it (the gateway container has not been restarted since '
                     'this was deployed, or its monitor is not running): nothing will be restarted')
-        withheld = gateway_marker.WATCHDOG_VERDICTS.get(state.verdict, '')
         if state.verdict in gateway_marker.WATCHDOG_UNUSABLE:
-            return withheld
+            return gateway_marker.watchdog_withholds(state.verdict)
         if state.policy == 'restart':
             if seen.get('hold'):
                 return 'an operator hold file is present: nothing will be restarted until it is removed'
+            withheld = gateway_marker.watchdog_withholds(state.verdict)
             if withheld:
                 return withheld
             return ('the watchdog restarts the gateway container once it has read this at %d consecutive checks '
                     '(one every %ds; at most one restart per 30 minutes)'
                     % (gateway_recovery.WATCH_CHECKS, state.interval))
         if state.policy == 'report':
+            # Report mode is how the operator learns what arming would do: say
+            # so when an armed watchdog would not be restarting either.
+            would_withhold = gateway_marker.watchdog_would_withhold(state.verdict)
             return ('the watchdog is REPORT ONLY on this gateway (%s) and will restart nothing%s%s'
                     % (state.reason, '; MMR_GATEWAY_UPSTREAM_RECOVERY_LIVE=1 in .env and a gateway recreate arm it'
                        if state.reason == 'live-not-armed' else '',
-                       '. ' + gateway_marker.WATCHDOG_UNREACHABLE_NOTE if state.verdict == 'unreachable' else ''))
+                       '. ' + would_withhold if would_withhold else ''))
         return "the watchdog's IBKR-session recovery is off (%s): nothing will be restarted" % state.reason
 
     def _say_gateway_prospect_change(self) -> None:

@@ -16,7 +16,7 @@ that must FAIL when it is applied. A mutant that survives is a rule nothing
 holds the code to.
 
     uv run python scripts/gateway_glue_mutants.py              # every mutant
-    uv run python scripts/gateway_glue_mutants.py p9 p61       # by name prefix
+    uv run python scripts/gateway_glue_mutants.py p9 w0        # by name prefix
 
 Exit 0 when every mutant is killed, 1 when one survives or its anchor is gone
 (the code changed: update the entry, do not delete it). The working tree is
@@ -136,20 +136,23 @@ MUTANTS = [
      "                         if statement.state == gateway_recovery.PARTIAL else self._gateway_prospect()),\n",
      "                         if False else self._gateway_prospect()),\n",
      TRADER_TESTS, 'partial_is_never_told'),
-    ('p72 a report-only gateway does not say that IBKR is out of reach', RUNTIME,
-     "                       '. ' + gateway_marker.WATCHDOG_UNREACHABLE_NOTE if state.verdict == 'unreachable' else ''))\n",
+    ('p72 a report-only gateway does not say what would be in an armed one\'s way', RUNTIME,
+     "                       '. ' + would_withhold if would_withhold else ''))\n",
      "                       ''))\n",
-     TRADER_TESTS, 'prospect_is_what_the_watchdog_concluded'),
+     TRADER_TESTS, 'prospect_is_what_the_watchdog_concluded or report_only_gateway_says'),
     ('p73 a statement the watchdog cannot use is promised a restart under a hold or a report', RUNTIME,
-     '        if state.verdict in gateway_marker.WATCHDOG_UNUSABLE:\n            return withheld\n', '',
+     '        if state.verdict in gateway_marker.WATCHDOG_UNUSABLE:\n'
+     '            return gateway_marker.watchdog_withholds(state.verdict)\n', '',
      TRADER_TESTS, 'prospect_is_what_the_watchdog_concluded'),
     ('p74 the hold is not said before a withheld restart', RUNTIME,
      '''            if seen.get('hold'):
                 return 'an operator hold file is present: nothing will be restarted until it is removed'
+            withheld = gateway_marker.watchdog_withholds(state.verdict)
             if withheld:
                 return withheld
 ''',
-     '''            if withheld:
+     '''            withheld = gateway_marker.watchdog_withholds(state.verdict)
+            if withheld:
                 return withheld
             if seen.get('hold'):
                 return 'an operator hold file is present: nothing will be restarted until it is removed'
@@ -200,6 +203,85 @@ MUTANTS = [
      "        if record.cause == 'upstream':\n            logging.warning(\n                'gateway recovery: the gateway container",
      "        if True:\n            logging.warning(\n                'gateway recovery: the gateway container",
      TRADER_TESTS, 'said_once_after_reconnecting'),
+    # -- every place the statement is published, and the evidence it is made from. These were held by a test
+    #    when the list was written (2026-12-11); they are here so that they stay held --
+    ('w01 connect() does not state `down` before it connects', RUNTIME,
+     """                # Replaces a previous process's last word ('down': no socket
+                # yet). No loop is running here, so it is written where it stands.
+                self._publish_gateway_state()
+""", '', TRADER_TESTS, 'connect_states_down'),
+    ('w02 shutdown() does not state `down`', RUNTIME,
+     "            self._publish_gateway_state()        # 'down': the socket is closed\n", '',
+     TRADER_TESTS, 'shutdown_leaves_down or shutdown_returns_only'),
+    ('w03 a farm reported OK waits for the pulse', RUNTIME,
+     '                self._publish_gateway_state()     # the count starts again: say so now, not at the next pulse\n',
+     '                pass\n', TRADER_TESTS, 'farm_reported_ok_restarts'),
+    ('w04 a restored session waits for the pulse', RUNTIME,
+     """                # rest of a pulse is a statement the watchdog may still act on.
+                self._publish_gateway_state()
+""", """                # rest of a pulse is a statement the watchdog may still act on.
+                pass
+""", TRADER_TESTS, '1102_withdraws or 1101_withdraws'),
+    ('w05 a new connection waits for the pulse', RUNTIME,
+     '        self._publish_gateway_state()       # a 1100 belongs to the IB object that delivered it\n', '',
+     TRADER_TESTS, 'closed_socket_says_down_at_once or reconnected_trader_can_state'),
+    ('w06 a closed socket waits for the pulse', RUNTIME,
+     "        self._publish_gateway_state()       # 'down', at once\n", '',
+     TRADER_TESTS, 'closed_socket_says_down_at_once or statement_the_trader_writes'),
+    ('w07 the pulse does not publish', RUNTIME,
+     """        # disposes a periodic action that raises).
+        self._publish_gateway_state()
+""", """        # disposes a periodic action that raises).
+""", TRADER_TESTS, 'pulse_carries_the_state'),
+    ('w08 a 1100 does not start the clock', RUNTIME,
+     "                watch.lost(getattr(getattr(self, 'client', None), 'ib', None), time.monotonic(), time.time())\n",
+     '                pass\n', TRADER_TESTS, 'incident_pulse_by_pulse'),
+    ('w09 a restored session is not withdrawn', RUNTIME,
+     '                watch.restored()            # first: nothing below may leave it asserting\n',
+     '                pass\n', TRADER_TESTS, '1102_withdraws'),
+    ('w10 a farm reported OK is not a sign of life', RUNTIME,
+     "            watch.farm_ok(getattr(getattr(self, 'client', None), 'ib', None), time.monotonic())\n",
+     '', TRADER_TESTS, 'farm_reported_ok_restarts'),
+    ('w11 an inactive message is a sign of life', RUNTIME,
+     '        if watch is not None and int(code) in (2104, 2106, 2158):     # OK - "inactive" is not a sign of life\n',
+     '        if watch is not None:\n', TRADER_TESTS, 'inactive_message_is_not_a_sign_of_life'),
+    ('w12 the farm list of an older connection is kept at the first message of a new one', RUNTIME,
+     """        # First: what an older connection was told is not this one's.
+        farms = self._farm_epoch()
+""", """        # First: what an older connection was told is not this one's.
+        farms = self._farms()
+""", TRADER_TESTS, 'handshake_report_is_kept'),
+    ("w13 farms reported by an older connection are this one's evidence", RUNTIME,
+     "                       if getattr(self, '_ib_farms_ib', None) is ib else None)\n",
+     '                       if True else None)\n', TRADER_TESTS, 'farms_reported_by_an_older_connection'),
+    ('w14 a tick is not a sign of life', RUNTIME,
+     '            tick_s = max(0.0, time.time() - last_tick) if last_tick > 0 else None\n',
+     '            tick_s = None\n', TRADER_TESTS, 'tick_restarts_the_count'),
+    ('w15 a silent link is stated as lost', RUNTIME,
+     "                watch.evidence(ib, ib.isConnected() is True, self.link_state()['answering'], farms_s, tick_s, now),\n",
+     '                watch.evidence(ib, ib.isConnected() is True, True, farms_s, tick_s, now),\n',
+     TRADER_TESTS, 'silent_link_is_never_stated'),
+    ('w16 a closed socket is stated as connected', RUNTIME,
+     "                watch.evidence(ib, ib.isConnected() is True, self.link_state()['answering'], farms_s, tick_s, now),\n",
+     "                watch.evidence(ib, True, self.link_state()['answering'], farms_s, tick_s, now),\n",
+     TRADER_TESTS, 'closed_socket_says_down_at_once'),
+    ('w17 status() does not carry how long the 1100 has stood', RUNTIME,
+     "            if _recovery.get('unanswered_s') is not None:\n"
+     "                status['ib_upstream_down_s'] = _recovery['unanswered_s']\n",
+     '', TRADER_TESTS, 'incident_pulse_by_pulse'),
+    ('w18 an old restart read by a new process is announced', RUNTIME,
+     '        if first_read and time.time() - record.at > 900:\n'
+     '            return                          # an old restart, read by a new process\n',
+     '', TRADER_TESTS, 'old_restart_read_by_a_new_process'),
+    ('w19 a restart is announced at every pulse', RUNTIME,
+     '        if record is None or record == previous:\n            return\n',
+     '        if record is None:\n            return\n', TRADER_TESTS, 'said_once_after_reconnecting'),
+    ('w20 a would-restart line is announced as a restart', MARKER,
+     '        if match is not None and match.group(3) == action:\n',
+     '        if match is not None:\n', TRADER_TESTS, 'would_restart_line_is_not_a_restart'),
+    ('w21 the pulse has no gateway suffix', RUNTIME,
+     "(f' farms_down=[{\",\".join(farms_down)}]' if farms_down else '') + self._gateway_pulse_text(),\n",
+     "(f' farms_down=[{\",\".join(farms_down)}]' if farms_down else ''),\n", TRADER_TESTS, 'pulse_carries_the_state'),
 ]
 
 

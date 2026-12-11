@@ -684,35 +684,39 @@ HELD = 'an operator hold file is present: nothing will be restarted until it is 
 # The verdicts with which the watchdog is NOT restarting a gateway whose
 # statement is due, and what trader_service then tells the operator. Until
 # 2026-12-11 it told them DEFAULT_PROSPECT in every one of these.
-WITHHELD = {
+OBSTACLES = {                # what is in the way, and what ends that on a gateway that restarts
     'unreachable': (
-        "the watchdog is withholding the restart: at its last check IBKR's login server could not be reached from "
-        'the gateway container, so a restart - also one made by hand - could not log in. It restarts the gateway '
-        'once the server has answered at 2 consecutive checks'),
+        "at its last check IBKR's login server could not be reached from the gateway container, so a restart - also "
+        'one made by hand - could not log in',
+        'It restarts the gateway once the server has answered at 2 consecutive checks'),
     'reach-unknown': (
-        "the watchdog is withholding the restart and will go on doing so: it cannot tell whether IBKR's login "
-        "server is reachable from the gateway container (no usable Peer in the gateway's jts.ini, or its probe "
-        'cannot run; the gateway log says which). Nothing will be restarted until that is fixed'),
+        "it cannot tell whether IBKR's login server is reachable from the gateway container (no usable Peer in the "
+        "gateway's jts.ini, or its probe cannot run; the gateway log says which)",
+        'Nothing will be restarted until that is fixed'),
     'settling': (
-        "the watchdog is giving the gateway one more check to recover by itself, because IBKR's login server has "
-        'only just become reachable from its container: it restarts the gateway at its next check if this still '
-        'stands'),
+        "IBKR's login server has only just become reachable from the gateway container, and the gateway gets one "
+        'more check to recover by itself',
+        'It restarts the gateway at its next check if this still stands'),
     'bad-restart-state': (
-        'the watchdog cannot read its cooldown stamp (.mmr-recovery/last_restart is not a valid stamp): nothing '
-        'will be restarted, by either of its triggers, until that file is repaired or removed'),
+        'it cannot read its cooldown stamp (.mmr-recovery/last_restart is not a valid stamp)',
+        'Nothing will be restarted, by either of its triggers, until that file is repaired or removed'),
     'restart-state-unavailable': (
-        'the watchdog cannot write its cooldown stamp in .mmr-recovery: nothing will be restarted, by either of '
-        'its triggers, until it can'),
+        'it cannot write its cooldown stamp in .mmr-recovery',
+        'Nothing will be restarted, by either of its triggers, until it can'),
     'cooldown': (
-        "the watchdog's 30-minute cooldown since its last restart of the gateway is holding this one back: it "
-        'restarts the gateway when the cooldown ends, if this still stands'),
+        'it is inside the 30-minute cooldown of its last restart of the gateway',
+        'It restarts the gateway when the cooldown ends, if this still stands'),
     'api-port-closed': (
-        "the watchdog found the gateway's API port closed at its last check, and it reads this statement only "
-        'while the port is open: its API-port trigger restarts the gateway after three such checks'),
+        "it found the gateway's API port closed at its last check, and it reads this statement only while the port "
+        'is open',
+        'Its API-port trigger restarts the gateway after three such checks'),
     'probe-unavailable': (
-        "the watchdog's own probe of the API port cannot run (`probe unavailable` in the gateway log), so it is "
-        'not reading this statement: nothing will be restarted, by either of its triggers, until that is fixed'),
+        'its own probe of the API port cannot run (`probe unavailable` in the gateway log), so it is not reading '
+        'this statement',
+        'Nothing will be restarted, by either of its triggers, until that is fixed'),
 }
+WITHHELD = {verdict: f'the watchdog is withholding the restart: {obstacle}. {ending}'
+            for verdict, (obstacle, ending) in OBSTACLES.items()}
 UNUSABLE = ('stale', 'foreign', 'invalid', 'clock')
 # Nothing is withheld that the policy and the hold file do not already say.
 # (`held` is the watchdog's reading of a hold file the trader reads for itself:
@@ -753,14 +757,15 @@ def test_the_prospect_is_what_the_watchdog_concluded_at_its_last_check(state, mo
         assert armed == unusable
     else:
         assert armed == DEFAULT_PROSPECT
-    # a gateway that only reports restarts nothing whatever it concluded - but
-    # says the one thing that changes what a restart BY HAND would do
+    # a gateway that only reports restarts nothing whatever it concluded - and
+    # says so when an ARMED one would not be restarting either: report mode
+    # is how the operator learns what arming would do (and, for a login
+    # server that is out of reach, what a restart by hand would meet)
     report = prospect('report', 'live-not-armed')
     if verdict in UNUSABLE:
         assert report == unusable
-    elif verdict == 'unreachable':
-        assert report == REPORT_ONLY + (". At its last check IBKR's login server could not be reached from the "
-                                        'gateway container: a restart - also one made by hand - could not log in')
+    elif verdict in OBSTACLES:
+        assert report == f'{REPORT_ONLY}. Armed, it would be withholding the restart as well: {OBSTACLES[verdict][0]}'
     else:
         assert report == REPORT_ONLY
     assert prospect('off', 'set-off') == (
@@ -1332,7 +1337,7 @@ def test_a_report_only_gateway_is_named_in_the_trader_s_error(tmp_path, monkeypa
 
 # ---------------------------------------------------------------- closed loop: the trader and the watchdog, check by check
 
-def _through_checks(guard, monkeypatch, checks, published=None):
+def _through_checks(guard, monkeypatch, checks, published=None, mode='paper'):
     """One pass of a Trader over the incident: ten pulses, then a watchdog
     check twelve seconds after the tenth - ``checks`` times.
 
@@ -1342,7 +1347,7 @@ def _through_checks(guard, monkeypatch, checks, published=None):
     at each check and the watchdog's clock at each check.
     """
     clock = Clock(monkeypatch)
-    trader = _trader(guard.state)
+    trader = _trader(guard.state, mode=mode)
 
     def publish(k):
         if published is not None:
@@ -1424,6 +1429,46 @@ def test_what_the_trader_says_while_the_watchdog_withholds_the_restart(tmp_path,
         assert guard.stamp.read_text() == 'not a stamp\n'
     else:
         assert not guard.stamp.exists()
+
+
+def test_a_report_only_gateway_says_what_would_be_in_an_armed_one_s_way(tmp_path, monkeypatch, caplog):
+    """The live default, closed loop: a LIVE gateway that is not armed, the
+    incident, and no `Peer` in its jts.ini. The watchdog restarts nothing
+    because it only reports - and it would restart nothing if it were armed,
+    because it cannot tell whether IBKR is reachable. Report mode is how the
+    operator learns what arming would do: a `REPORT ONLY ... will restart
+    nothing` that says no more leaves them to arm a watchdog that can never
+    act. (Its own log says `cannot tell ...; not intervening` instead of `a
+    restart would be requested now`, and `restart_log` gets no line.)"""
+    from gateway_watchdog_sandbox import Guard, said
+    from trader.mmr_cli import gateway_recovery_row
+    guard = Guard(tmp_path)
+    guard.jts.write_text('[Communication]\nRegion=usr\n')
+    _, _, texts, clocks = _through_checks(guard, monkeypatch, 8, mode='live')
+    result, _ = guard.run(texts, now=clocks, mode='live')
+    assert result.returncode == 0, said(result)
+    assert said(result).count('cannot tell whether IBKR is reachable (no Peer in jts.ini); not intervening') == 6
+    assert 'a restart would be requested now' not in said(result) and guard.log_lines() == []
+    published = guard.published()
+    assert [guard.echo_fields(text)['verdict'] for text in published] == \
+        ['started', 'counting', 'counting'] + ['reach-unknown'] * 6
+    assert {guard.echo_fields(text)['policy'] for text in published} == {'report'}
+
+    caplog.clear()
+    caplog.set_level(logging.ERROR)
+    trader, clock, again, _ = _through_checks(guard, monkeypatch, 8, published, mode='live')
+    assert again == texts
+    told = f'{REPORT_ONLY}. Armed, it would be withholding the restart as well: {OBSTACLES["reach-unknown"][0]}'
+    errors = [r.getMessage() for r in caplog.records]
+    assert len(errors) == 3, errors
+    assert f'(spell {BOOT[:8]}/1): {REPORT_ONLY}. By hand:' in errors[0]                # at 600 s: one check counted
+    assert errors[1] == (f'the gateway is still logged out of IBKR (spell {BOOT[:8]}/1, 930s), and what its watchdog '
+                         f'will do is no longer what was said above: {told}')
+    assert errors[2].startswith('the gateway has been logged out of IBKR for 2400s')
+    assert f'(spell {BOOT[:8]}/1): {told}. By hand:' in errors[2]
+    clock.advance(2)
+    block = trader.status()['gateway_recovery']
+    assert gateway_recovery_row(block) == ('WARN', f'IB reported the IBKR session lost (lost, 2400s): {told}')
 
 
 @pytest.mark.parametrize('last_word_s,restarted', [(23, True), (83, True), (113, True), (143, False), (203, False)])
