@@ -174,6 +174,34 @@ def test_an_option_that_ib_does_not_know_places_no_order(capsys):
 
 
 # --------------------------------------------------------------------------
+# A limit typed together with --market (owner decision 22)
+# --------------------------------------------------------------------------
+
+BOTH_INSTRUCTIONS = ['-e', '2026-03-20', '-s', '250', '-r', 'C', '-q', '3', '--limit', '2.5', '--market']
+
+
+@pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
+def test_today_a_limit_typed_with_market_reaches_the_server_as_both(side, action):
+    """Pin of today's behaviour, by name - not a statement of what is right.
+    `--limit 2.5 --market` is two price instructions, not one. Neither the
+    command nor the SDK chooses between them or refuses: the order reaches
+    the server carrying both (and the server then builds a MARKET order -
+    tests/test_option_reply_envelope.py). That is the option twin of BUG-77;
+    whether the pair is refused, and at which layer, is the owner's decision
+    22. Until then this protects what is not in question: the side, the size
+    and the contract are the ones typed, and nothing else rides on the order."""
+    desk = OptionDesk([_option_row(con_id=4242)])
+    _run(sdk_over(desk), 'options', side, 'aapl', *BOTH_INSTRUCTIONS)
+
+    order, = desk.orders
+    assert (order['limit_price'], order['market_order']) == (2.5, True)
+    assert (order['action'], order['quantity'], order['equity_amount']) == (action, 3.0, None)
+    assert order['contract'].conId == 4242
+    assert (order['contract'].strike, order['contract'].right) == (250.0, 'C')
+    assert {name: order[name] for name in NOT_ASKED_FOR} == NOT_ASKED_FOR
+
+
+# --------------------------------------------------------------------------
 # BUG-72
 # --------------------------------------------------------------------------
 

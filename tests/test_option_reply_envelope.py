@@ -138,6 +138,51 @@ def test_an_option_order_placed_in_full_is_at_the_broker_at_the_price_that_was_g
 
 
 # --------------------------------------------------------------------------
+# A limit together with market=True (owner decision 22; the option twin of BUG-77)
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('held, method, action', [
+    (0, 'buy_option', 'BUY'), (0, 'sell_option', 'SELL'),
+    (3, 'sell_option', 'SELL'), (-3, 'buy_option', 'BUY'),
+], ids=['buy to open', 'sell to open', 'sell to reduce', 'buy to reduce'])
+def test_today_an_option_order_that_states_a_limit_and_market_is_at_the_broker_at_market(
+        held, method, action, tmp_path):
+    """Pin of today's behaviour, by name - not a statement of what is right.
+    The caller stated a limit of 1.00 AND market. Both reach the server, the
+    server builds a MARKET order, and the answer is a success: the limit
+    bounds nothing and nobody is told. Whether the pair is refused, and by
+    which layer, is the owner's decision 22."""
+    trader = coordinated_trader(tmp_path, option(), held=held, gate_enabled=True)
+    service = _Service(trader, rows=[definition(**OPTION_ROW)])
+
+    told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 200.0, 'C', 2, limit_price=1.0, market=True)
+
+    sent, = service.sent
+    assert (sent['limit_price'], sent['market_order']) == (1.0, True)
+    assert told.is_success(), told.error
+    assert placed_orders(trader) == [(action, 2.0, 'MKT')]
+    assert limits_at_the_broker(trader) == []
+
+
+@pytest.mark.xfail(strict=True, reason='decision needed: 22 - (the option twin of BUG-77) an option order that '
+                                       'states a limit AND market=True is forwarded with both, the server builds '
+                                       'a market order and answers success')
+@pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
+def test_an_opening_option_order_that_states_a_limit_and_market_is_not_placed(method, tmp_path):
+    """Whichever layer refuses it - the command, the SDK, the server - an
+    order whose price instruction contradicts itself opens nothing, and the
+    caller is not told it succeeded."""
+    trader = coordinated_trader(tmp_path, option(), held=0, gate_enabled=True)
+    service = _Service(trader, rows=[definition(**OPTION_ROW)])
+    try:
+        told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 200.0, 'C', 2, limit_price=1.0, market=True)
+    except ValueError:
+        told = None
+    assert placed_orders(trader) == []
+    assert told is None or not told.is_success()
+
+
+# --------------------------------------------------------------------------
 # The server's reply to an order that crosses the position (true today)
 # --------------------------------------------------------------------------
 
