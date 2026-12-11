@@ -32,7 +32,7 @@ from trader.objects import Action
 from trader.trading.order_math import order_notional
 
 BUG_61 = ('BUG-61: arithmetic nits - debug=True shades a BUY limit twice (x0.81 where the comment '
-          'says 10%), and order_notional returns an evaluable zero by underflow')
+          'says 10%)')
 
 
 # ---------------------------------------------------------------------------
@@ -450,9 +450,8 @@ def test_debug_shades_a_buy_limit_down_by_ten_percent_once(stack):
     assert float(order.lmtPrice) == 90.0
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_61)
 def test_a_notional_that_underflows_is_not_an_evaluable_zero():
     """"An unvaluable order is distinguishable from a $0 one": price 1e-200 x quantity 1e-200
-    underflows to 0.0 and is reported as a VALID valuation of zero."""
+    underflows to 0.0. Until 2026-12-11 that was reported as a VALID valuation of zero."""
     notional, evaluable = order_notional((1e-200,), 1e-200)
     assert not (evaluable and notional == 0.0)

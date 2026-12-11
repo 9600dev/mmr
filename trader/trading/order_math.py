@@ -164,6 +164,9 @@ def whole_shares_for_notional(amount: float, price: float, multiplier: float = 1
 @deal.ensure(
     lambda _: _.result[1] or _.result[0] == 0.0,
     message='a non-evaluable notional must be reported as 0.0, never guessed')
+@deal.ensure(
+    lambda _: not _.result[1] or _.result[0] > 0.0,
+    message='an evaluable notional is strictly positive: zero is "could not value", never a valuation')
 def order_notional(
     price_candidates: tuple, quantity: float, multiplier: float = 1.0,
 ) -> tuple:
@@ -189,6 +192,16 @@ def order_notional(
     1.7976931348623157e+308.
 
     Quantity is taken as ``abs`` — a notional is a size, not a direction.
+
+    A PRODUCT THAT LEAVES THE FLOAT RANGE IS NOT A VALUATION, IN EITHER
+    DIRECTION. ``quantity x price x multiplier`` of three finite, positive
+    numbers can still overflow to ``inf`` or underflow to ``0.0`` (1e-200 x
+    1e-200). Both come back ``(0.0, False)``. An infinite notional exceeds
+    every cap; a zero one is under every threshold and free in a cumulative
+    total — the "$0 with confidence" this function exists to prevent, which it
+    reported as ``(0.0, True)`` until 2026-12-11. So an evaluable notional is
+    always strictly positive (a postcondition), and the first usable price
+    decides: when its product is degenerate a later candidate is not tried.
 
     THE LARGEST FINITE DOUBLE IS A SENTINEL, NOT A PRICE. ib_async represents an
     unset numeric order field as ``sys.float_info.max`` (``UNSET_DOUBLE``), so a
@@ -221,7 +234,9 @@ def order_notional(
         if price >= _UNSET_SENTINEL:
             continue      # an unset field, not a price — see the docstring
         value = qty * price * mult
-        if math.isfinite(value):
+        if math.isfinite(value) and value > 0:
             return (value, True)
-        return (0.0, False)   # overflowed to inf — not a usable valuation
+        # Overflowed to inf, or underflowed to 0.0 — not a usable valuation.
+        # The first usable price decides: a later candidate is not tried.
+        return (0.0, False)
     return (0.0, False)
