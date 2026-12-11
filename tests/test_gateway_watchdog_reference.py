@@ -9,10 +9,11 @@ Three things do, and this file is two of them:
 1. the texts they must agree on are compared AS TEXT: the statement's pattern,
    the constants, and the two lines the watchdog writes for trader_service;
 2. a differential test: a good run of three to five checks with up to three
-   faults injected (two drawn, one dealt), the real script's exit code and
-   what it publishes after EVERY check - the verdict and the count - against
-   the model's. A SAMPLER, not the guard - faults are injected into a good run
-   because a uniformly random history almost never reaches a restart;
+   faults injected (two drawn, one dealt) - in the statement, the API-port
+   probe, the hold, reachability, the gateway's clock - the real script's exit
+   code and what it publishes after EVERY check - the verdict and the count -
+   against the model's. A SAMPLER, not the guard - faults are injected into a
+   good run because a uniformly random history almost never reaches a restart;
 3. (elsewhere) the table cases of ``tests/test_ib_gateway_watchdog_session.py``,
    one or more per gate, each tied to a named wrong script in
    ``scripts/watchdog_shell_mutants.py``. Those are the guard.
@@ -30,7 +31,7 @@ import sys
 
 import pytest
 
-from gateway_statements import BOOT, NOW, OTHER_BOOT, lost_run, statement
+from gateway_statements import BOOT, GATES_IN_ORDER, NOW, OTHER_BOOT, REASONS_IN_ORDER, lost_run, statement
 from gateway_watchdog_sandbox import REPOSITORY_WATCHDOG, Guard, said
 from trader.trading import gateway_marker, gateway_recovery as gr
 
@@ -185,11 +186,24 @@ def test_the_restart_record_is_the_line_the_trader_reads(tmp_path):
 
 FAULTS = ['none', 'none', 'absent', 'garbage', 'nul', 'ok', 'partial', 'port-closed', 'damaged-partial', 'stale',
           'future', 'foreign', 'other-boot', 'other-spell', 'frozen', 'immature', 'probe-broken', 'hold', 'unreachable',
-          'reach-unknown']
+          'reach-unknown',
+          # The gateway's clock (added 2026-12-11: until then nothing here made it fail, and the script's
+          # three readings of it were compared with the model at a readable clock only) ...
+          'clock-gone', 'clock-late', 'clock-not-a-time',
+          # ... and a port that closes and STAYS closed: the only way a history of three to five checks
+          # brings the API-port trigger to its own third check, and to the block it shares with this one.
+          'port-stays-closed']
 # Each kind once, in this order. The sixth and the fifteenth are dealt to the
 # seeds whose policy is `off` (5 and 14 of every nine): the two faults of the
 # API-port probe, which is the only thing such a monitor still looks at.
 DEALT = [fault for fault in dict.fromkeys(FAULTS) if fault != 'none']
+# ... and the port that stays closed twice more, so that the API-port trigger
+# meets the stamps and the policies dealt to those seeds: after a stamp in the
+# future (seed 21), an empty one under policy `off` (23) and none at all on a
+# live gateway that only reports (24: the API-port trigger restarts that one
+# all the same - the policy is the other trigger's). Nothing is dealt to seed
+# 22: it is the clean run of THIS trigger into an invalid stamp.
+DEALT += [None, 'port-stays-closed', 'port-stays-closed']
 STAMPS = [None, None, None, f'{NOW - 1800}\n', f'{NOW - 1799}\n', f'{NOW + 9}\n', 'junk\n', '']
 POLICY_ENVS = [('paper', None, None)] * 4 + [('paper', 'report', None), ('paper', 'off', None), ('live', None, None),
                                                ('live', None, '1'), ('paper', 'bogus', None)]
@@ -199,32 +213,44 @@ DEFAULT_SEEDS = 30
 def _case(seed):
     """The faults are drawn; the stamp and the policy environment are dealt in
     turn (8 and 9 of them: every pair comes up within 72 seeds), so a short run
-    still meets each of them. And one fault per seed is DEALT as well, for the
-    first ``len(DEALT)`` seeds: each kind in turn, put between the first check
-    and the last. Drawn alone, the first thirty histories held no absent
+    still meets each of them. And one fault per seed is DEALT as well, to the
+    seeds ``DEALT`` names one for: each kind in turn, put between the first
+    check and the last. Drawn alone, the first thirty histories held no absent
     statement between two counted checks - the one place the rule "three
-    CONSECUTIVE checks" can be broken by keeping quiet."""
+    CONSECUTIVE checks" can be broken by keeping quiet.
+
+    Two kinds are dealt where they can do what they are for: a clock that is
+    gone at the LAST step only matters at a check that is due, so it goes to
+    the last check; a port that stays closed needs three checks to bring the
+    API-port trigger to its block, so it closes at the first."""
     rng = random.Random(seed)
     checks = rng.choice([3, 4, 4, 5])
     faults = ['none'] * checks
     for _ in range(rng.choice([0, 0, 1, 1, 2])):
         faults[rng.randrange(checks)] = rng.choice(FAULTS)
-    if seed < len(DEALT):
-        faults[1 + seed % (checks - 2)] = DEALT[seed]
+    dealt = DEALT[seed] if seed < len(DEALT) else None
+    if dealt is not None:
+        position = {'clock-late': checks - 1, 'port-stays-closed': 0}.get(dealt, 1 + seed % (checks - 2))
+        faults[position] = dealt
     stamp = STAMPS[seed % len(STAMPS)]
     mode, raw, arm = POLICY_ENVS[seed % len(POLICY_ENVS)]
     return checks, faults, stamp, mode, raw, arm
 
 
 def _world(faults, mode):
-    """Per check: (statement text or None, probe code, hold, reach code). A
-    hold stays in place from the check it is first set at, as in the sandbox."""
-    rows, seq, held_off = [], 10, False
+    """Per check: (statement text or None, probe code, hold, reach code, clock).
+    A hold stays in place from the check it is first set at, as in the
+    sandbox; so does a port that stays closed. ``clock``: 'ok', 'gone' (it
+    cannot be read at this check), 'not-a-time' (it answers `soon`), or 'late'
+    (readable at the check's first reading, gone at its second: for a
+    statement that is due, and for a port closed for the third time, the
+    second reading is the shared block's)."""
+    rows, seq, held_off, closed = [], 10, False, False
     for index, fault in enumerate(faults):
         seq += 10
         held = 700 + 300 * index
         kw = dict(seq=seq, held=held, mode=mode)
-        text, code, reach = statement(**kw), 0, 0
+        text, code, reach, clock = statement(**kw), 0, 0, 'ok'
         if fault == 'absent':
             text = None
         elif fault == 'garbage':
@@ -262,7 +288,17 @@ def _world(faults, mode):
             reach = 1
         elif fault == 'reach-unknown':
             reach = 127
-        rows.append((text, code, held_off, reach))
+        elif fault == 'clock-gone':
+            clock = 'gone'
+        elif fault == 'clock-late':
+            clock = 'late'
+        elif fault == 'clock-not-a-time':
+            clock = 'not-a-time'
+        elif fault == 'port-stays-closed':
+            closed = True
+        if closed and code == 0:
+            code = 1
+        rows.append((text, code, held_off, reach, clock))
     return rows
 
 
@@ -271,14 +307,19 @@ def _model(rows, stamp, mode, raw, arm):
     each check it makes - ``(verdict, count)`` - and the reach probes it makes)."""
     policy = gr.effective_policy(mode, False, raw or '', arm or '')
     watch, failures, trace, probes = gr.NO_WATCH, 0, [], []
-    for text, code, hold, reach_code in rows:
+    for text, code, hold, reach_code, clock in rows:
+        # The clock as the statement's age is read by it, and as the shared
+        # block reads it. A clock that does not answer with a time is no clock.
+        now_step = NOW if clock in ('ok', 'late') else None
+        now_block = NOW if clock == 'ok' else None
         if code == 1:
             failures += 1
             watch = gr.NO_WATCH
             trace.append(('api-port-closed', 0))
             # The API-port trigger enters the same block the gate models:
             # stamp, clock, cooldown - and no hold, reach or policy.
-            if failures >= 3 and gr.watchdog_gate('restart', False, True, gr.REACH_CHECKS, stamp, NOW) == 'restart':
+            if failures >= 3 and gr.watchdog_gate('restart', False, True, gr.REACH_CHECKS, stamp,
+                                                  now_block) == 'restart':
                 return 42, trace, probes
             continue
         failures = 0
@@ -291,16 +332,25 @@ def _model(rows, stamp, mode, raw, arm):
             continue
         reach = {0: True, 1: False}.get(reach_code)
         watch, verdict = gr.watchdog_step(watch, text is not None, gr.parse(text) if text is not None else None,
-                                          NOW, mode, reach)
+                                          now_step, mode, reach)
         if verdict in ('counting', 'due'):
             probes.append(reach_code)
         if verdict == 'due':
-            verdict = gr.watchdog_gate(policy.policy, hold, reach, watch.reach_ok, stamp, NOW)
+            verdict = gr.watchdog_gate(policy.policy, hold, reach, watch.reach_ok, stamp, now_block)
             if verdict == 'restart':
                 trace.append(('restart-requested', watch.streak))
                 return 42, trace, probes
         trace.append((verdict, watch.streak))
     return 0, trace, probes
+
+
+def _clocks(rows):
+    """The sandbox's clock for these checks: one reading per check (None: it
+    cannot be read; a text: what it answers instead of a time), and the
+    readings that fail by themselves."""
+    readings = [{'gone': None, 'not-a-time': 'soon'}.get(row[4], NOW) for row in rows]
+    late = [(index + 1, 2) for index, row in enumerate(rows) if row[4] == 'late']
+    return readings, late
 
 
 @pytest.mark.parametrize('seed', range(int(os.environ.get('MMR_WATCHDOG_DIFF_SEEDS', str(DEFAULT_SEEDS)))))
@@ -311,9 +361,10 @@ def test_the_real_script_agrees_with_the_reference_model(tmp_path, seed):
     if stamp is not None:
         guard.stamp.write_text(stamp)
     expected_code, trace, probes = _model(rows, stamp, mode, raw, arm)
+    readings, late = _clocks(rows)
     result, events = guard.run([row[0] for row in rows], codes=[row[1] for row in rows],
                                holds=[row[2] for row in rows], reach=probes or [0], mode=mode, policy=raw,
-                               live_arm=arm)
+                               live_arm=arm, now=readings, date_fail=late)
     context = f'seed {seed}: {faults} stamp={stamp!r} {mode}/{raw}/{arm}\n{said(result)}'
     assert result.returncode == expected_code, context
     # What the monitor concluded at EVERY check, and the count it published
@@ -332,20 +383,58 @@ def test_the_real_script_agrees_with_the_reference_model(tmp_path, seed):
         assert guard.stamp.read_text() == stamp, context                    # what was there is untouched
 
 
+def test_the_model_asks_in_the_order_the_script_is_held_to():
+    """The sampler injects one fault per check and never meets two at once.
+    Which of two reasons is NAMED is held by two tables that the script's own
+    tests run it against (``REASONS_IN_ORDER`` and ``GATES_IN_ORDER`` in
+    ``gateway_statements``); here the model is held to the same tables, so the
+    two implementations cannot name different things."""
+    for now, column in ((NOW, 1), (None, 2)):
+        watch = gr.NO_WATCH
+        for row in REASONS_IN_ORDER:
+            text = row[0]
+            watch, verdict = gr.watchdog_step(watch, text is not None, gr.parse(text) if text is not None else None,
+                                              now, 'paper', True)
+            assert verdict == row[column], (row, now)
+    for hold, codes, stamp, clock, setting, verdict in GATES_IN_ORDER:
+        watch = gr.NO_WATCH
+        for index, text in enumerate(lost_run(3)):
+            reach = {0: True, 1: False}.get(codes[min(index, len(codes) - 1)])
+            watch, step = gr.watchdog_step(watch, True, gr.parse(text), NOW, 'paper', reach)
+        assert step == 'due'
+        policy = gr.effective_policy('paper', False, setting or '', '').policy
+        gate = gr.watchdog_gate(policy, hold, reach, watch.reach_ok, stamp, NOW if clock else None)
+        assert {'restart': 'restart-requested'}.get(gate, gate) == verdict, (hold, codes, stamp, clock, setting)
+
+
 def test_the_sampler_reaches_what_it_is_for():
     """A differential test that never sees a restart, a refusal or a count
     compares nothing. Over the default seeds the MODEL must visit all of them
     - and a statement that is ABSENT between two counted checks, with the
-    count starting again after it."""
+    count starting again after it; a check with NO CLOCK between two counted
+    ones; a clock that is gone only when the cooldown is checked; and the
+    API-port trigger at its own third check, both restarting and declined."""
     ends, gaps, kinds = set(), 0, set()
+    clock_gaps, late_clocks, port_restarts, port_declined = 0, 0, 0, 0
     for seed in range(DEFAULT_SEEDS):
         _checks, faults, stamp, mode, raw, arm = _case(seed)
-        code, trace, _ = _model(_world(faults, mode), stamp, mode, raw, arm)
+        rows = _world(faults, mode)
+        code, trace, _ = _model(rows, stamp, mode, raw, arm)
         ends.add('exit-42' if code == 42 else trace[-1][0])
         kinds.update(faults)
         gaps += any(before == ('counting', 1) and gap == ('no-statement', 0) and after == ('counting', 1)
                     for before, gap, after in zip(trace, trace[1:], trace[2:]))
+        clock_gaps += any(before[0] == 'counting' and gap == ('clock', 0) and after == ('counting', 1)
+                          for before, gap, after in zip(trace, trace[1:], trace[2:]))
+        late_clocks += ('clock', 3) in trace
+        # the checks the monitor made at which the port was closed for the third time running (or more)
+        closed = [row[1] == 1 for row in rows[:len(trace)]]
+        thirds = [index for index in range(2, len(closed)) if all(closed[index - 2:index + 1])]
+        by_the_port = code == 42 and trace[-1] == ('api-port-closed', 0)
+        port_restarts += by_the_port
+        port_declined += len(thirds) - by_the_port > 0
     assert {'exit-42', 'would-restart', 'counting', 'cooldown'} <= ends, ends
     assert len(ends) >= 8, ends
-    assert gaps >= 1
+    assert gaps >= 1 and clock_gaps >= 1 and late_clocks >= 1
+    assert port_restarts >= 1 and port_declined >= 2
     assert kinds == set(FAULTS)                                             # every kind of fault, within the default run

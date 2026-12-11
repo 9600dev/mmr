@@ -29,7 +29,8 @@ import sys
 
 import pytest
 
-from gateway_statements import BOOT, DAMAGED, NOW, OTHER_BOOT, POLICIES, lost_run, statement
+from gateway_statements import (BOOT, DAMAGED, GATES_IN_ORDER, NOW, OTHER_BOOT, POLICIES, REASONS_IN_ORDER, lost_run,
+                                statement)
 from gateway_watchdog_sandbox import ROOT, Guard, said
 
 pytestmark = pytest.mark.skipif(sys.platform == 'win32', reason='bash script')
@@ -166,6 +167,25 @@ def test_the_count_stops_at_three_however_long_a_restart_is_withheld(guard, with
         assert [line.split(' :: ')[0].split()[-1] for line in guard.log_lines()] == ['checks=3']
 
 
+@pytest.mark.parametrize('fourth,why', [
+    (statement(seq=30, held=1600, at=NOW + 1), 'it has stopped advancing'),
+    (statement(seq=40, held=1600, at=NOW + 1, boot=OTHER_BOOT), 'another trader_service'),
+    (statement(seq=40, held=1600, at=NOW + 1, spell=2), 'another spell'),
+])
+def test_a_statement_must_go_on_advancing_while_a_restart_is_withheld(guard, fourth, why):
+    """Three checks counted, the restart withheld by a cooldown with a second
+    to run. At the fourth check the cooldown is over - and the statement is
+    not the third check's advanced. Having been due once buys nothing: it is
+    a first sighting again, and nothing is restarted on it."""
+    guard.stamp.write_text(f'{NOW - 1799}\n')
+    result, _ = guard.run(lost_run(3) + [fourth], now=[NOW, NOW, NOW, NOW + 1])
+    assert result.returncode == 0, why + '\n' + said(result)
+    assert said(result).count('restart suppressed by 1800s cooldown') == 1
+    assert guard.stamp.read_text() == f'{NOW - 1799}\n' and guard.log_lines() == []
+    fields = guard.echo_fields()
+    assert (fields['verdict'], fields['checks']) == ('counting', '1')
+
+
 def test_a_restart_that_was_withheld_for_a_long_time_is_still_three_checks(guard):
     """Released at the seventh check: the request and its record say 3."""
     statements = lost_run(7)
@@ -210,6 +230,132 @@ def test_an_unreadable_clock_counts_nothing(guard):
     assert not guard.stamp.exists()
 
 
+# What `date +%s` may ANSWER instead of a time (it exits 0). The script reads
+# the answer with one anchored pattern - one to ten digits - before anything is
+# computed from it, at each of the three places it asks. Each entry is what a
+# weaker reading lets through, by what `$((10#$now))` then does with it:
+NOT_A_TIME = {
+    'a word': 'soon',                               # "value too great for base": the monitor dies at every check
+    'an empty line': '',                            # bash 3.2 reads 0, i.e. 1970; bash 5 dies
+    'eleven digits': '18000000000',                 # the year 2540 - and a stamp no later monitor can read
+    'a sign': '-5',
+    'two numbers': '1800000000 1',                  # a syntax error
+    'a bait': 'a[$(id)]',
+    'a bait behind a digit': '0+a[$(id)]',          # RUNS `id` (a subscript is evaluated), and reads 0
+    'digits that are not ASCII': '１８００００００００',
+}
+
+
+@pytest.mark.parametrize('name', sorted(NOT_A_TIME))
+def test_a_clock_that_does_not_answer_with_a_time_counts_nothing(guard, name):
+    """The other half of an unreadable clock: `date` succeeds, and what it
+    prints is not a time. Used unchecked, `soon` ends the monitor at every
+    check (run.sh starts it again five minutes later, and neither trigger ever
+    counts to three), an empty line is 1970 for one shell and the end of the
+    monitor for the other, and `0+a[$(id)]` is a command the gateway container
+    runs. Nothing is counted, nothing is probed, and what the monitor
+    publishes says "no time" as it does for a clock that failed."""
+    result, events = guard.run(lost_run(4), now=NOT_A_TIME[name])
+    assert result.returncode == 0, name + '\n' + said(result)
+    assert said(result).count('clock unavailable; IBKR-session statement not counted') == 1     # said once
+    assert '/3 checks' not in said(result) and not any(row[0] == 'reach' for row in events)
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['verdict'], fields['checks'], fields['at']) for fields in after] == \
+        [('started', '0', '0')] + [('clock', '0', '0')] * 4
+    assert result.stderr == '', result.stderr                            # the shell had nothing to say about it
+
+
+@pytest.mark.parametrize('name', sorted(NOT_A_TIME))
+def test_a_clock_that_does_not_answer_with_a_time_at_the_last_step_authorises_nothing(guard, name):
+    """A time when the statement's age is read, something else when the
+    cooldown is checked - the second reading of the third check is the shared
+    block's, for either trigger. Used unchecked there, an empty line or
+    `0+a[$(id)]` is 1970: no cooldown applies, the restart is requested and
+    the stamp it leaves is `0`; eleven digits leave a stamp that every later
+    monitor refuses as invalid, for both triggers, until somebody removes it."""
+    says = [(3, 2, NOT_A_TIME[name])]
+    result, _ = guard.run(lost_run(3), date_says=says)
+    assert result.returncode == 0, name + '\n' + said(result)
+    assert '3/3 checks' in said(result) and 'clock unavailable; not intervening' in said(result)
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    assert guard.echo_fields()['verdict'] == 'clock' and guard.echo_fields()['at'] == str(NOW)
+    assert result.stderr == '', result.stderr
+    # the same block, entered by the API-port trigger
+    result, _ = guard.run([None] * 3, codes=[1, 1, 1], date_says=says)
+    assert result.returncode == 0, name + '\n' + said(result)
+    assert 'clock unavailable; not intervening' in said(result)
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    assert result.stderr == '', result.stderr
+
+
+@pytest.mark.parametrize('gap', ['the clock cannot be read', 'the clock does not answer with a time',
+                                 'a statement of the other mode', 'a statement left behind',
+                                 'a statement from the future'])
+def test_a_check_at_which_the_statement_cannot_be_believed_breaks_the_count(guard, gap):
+    """Three CONSECUTIVE checks. A check at which the statement could not be
+    believed - no clock to tell its age by, another gateway's trader, a
+    statement that is not live - is not one that counted, and it does not
+    keep what was counted before it: the statement that follows starts again
+    at one. (A monitor that only SAID so, and kept its count, requested the
+    restart at the fourth check of lost / lost / <not believed> / lost.)"""
+    statements, kw = lost_run(5), {}
+    if gap == 'the clock cannot be read':
+        verdict, kw['date_fail'] = 'clock', [(3, 1)]                    # the reading the statement's age is taken from
+    elif gap == 'the clock does not answer with a time':
+        verdict, kw['date_says'] = 'clock', [(3, 1, 'soon')]
+    elif gap == 'a statement of the other mode':
+        verdict, statements[2] = 'foreign', statement(seq=30, held=1300, mode='live')
+    elif gap == 'a statement left behind':
+        verdict, statements[2] = 'stale', statement(seq=30, held=1300, at=NOW - 121)
+    else:
+        verdict, statements[2] = 'stale', statement(seq=30, held=1300, at=NOW + 121)
+    result, events = guard.run(statements, **kw)
+    assert result.returncode == 0, said(result)
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    assert '3/3 checks' not in said(result)
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['checks'], fields['verdict']) for fields in after] == [
+        ('0', 'started'), ('1', 'counting'), ('2', 'counting'), ('0', verdict), ('1', 'counting'), ('2', 'counting')]
+    assert sum(row[0] == 'reach' for row in events) == 4                # nothing is probed for a statement that does not count
+
+
+@pytest.mark.parametrize('clock', ['a clock', 'no clock', 'a clock that does not answer with a time'])
+def test_the_first_reason_a_statement_does_not_count_is_the_one_published(guard, clock):
+    """One check can have more than one thing wrong with it. The monitor asks
+    in one order - the file, the mode, the clock, the age, the state - and
+    what it publishes is the first that applies: that verdict is what
+    trader_service and `mmr verify` tell the operator is wrong. (A statement
+    from a LIVE trader_service read by a paper gateway whose clock is gone is
+    foreign; told "the gateway's clock cannot be read", the operator looks in
+    the wrong place.)"""
+    now = {'a clock': NOW, 'no clock': None}.get(clock, 'soon')
+    result, _ = guard.run([row[0] for row in REASONS_IN_ORDER], now=now)
+    assert result.returncode == 0, said(result)
+    published = [guard.echo_fields(text)['verdict'] for text in guard.published()[1:]]
+    assert published == [row[1 if clock == 'a clock' else 2] for row in REASONS_IN_ORDER]
+    assert not guard.stamp.exists() and guard.log_lines() == []
+
+
+@pytest.mark.parametrize('hold,reach,stamp,clock,setting,verdict', GATES_IN_ORDER,
+                         ids=[row[-1] for row in GATES_IN_ORDER])
+def test_the_first_thing_in_the_way_of_a_due_restart_is_the_one_published(guard, hold, reach, stamp, clock, setting,
+                                                                          verdict):
+    """The same for a statement that is due. In each row everything later in
+    the monitor's order is in the way too - and `would-restart`, the last but
+    one, is therefore only ever said when an armed gateway would have
+    restarted: report mode is how the operator learns what arming would do."""
+    if stamp is not None:
+        guard.stamp.write_text(stamp)
+    result, _ = guard.run(lost_run(3), holds=[hold], reach=reach, policy=setting,
+                          date_fail=[] if clock else [(3, 2)])
+    assert result.returncode == (42 if verdict == 'restart-requested' else 0), said(result)
+    assert guard.echo_fields()['verdict'] == verdict and guard.echo_fields()['checks'] == '3'
+    assert ('a restart would be requested now' in said(result)) is (verdict == 'would-restart')
+    if verdict != 'restart-requested':
+        assert (guard.stamp.read_text() if guard.stamp.exists() else None) == stamp      # nothing was spent
+
+
 @pytest.mark.parametrize('state', ['ok', 'down', 'partial'])
 def test_any_other_state_clears_the_count(guard, state):
     statements = lost_run(2) + [statement(state=state, seq=30)] + lost_run(2, start_seq=40)
@@ -218,6 +364,21 @@ def test_any_other_state_clears_the_count(guard, state):
     assert not guard.stamp.exists()
     assert f'no longer reports the IBKR session lost ({state}); count cleared' in said(result)
     assert '3/3 checks' not in said(result)
+
+
+def test_a_healthy_gateway_says_nothing_after_its_start_lines(guard):
+    """Six checks with the port open and trader_service saying `ok` - there
+    are 288 of them in a day. The log is the monitor's start lines and nothing
+    else: "no longer reports the IBKR session lost" is said when a count ENDS,
+    not at every check at which there is none."""
+    result, events = guard.run([statement(state='ok', seq=10 * (index + 1)) for index in range(6)])
+    assert result.returncode == 0, said(result)
+    assert said(result) == (
+        '[gateway recovery] monitor started: native API check every 300s; 3 failures before recovery\n'
+        '[gateway recovery] IBKR-session recovery: ARMED on this paper gateway (container restart when '
+        'trader_service states the IBKR session lost: 3 checks, shared 1800s cooldown)\n')
+    assert events == [['sleep', 300], ['probe', 0]] * 6 + [['sleep', 300], ['signal', 'TERM']]
+    assert not guard.stamp.exists() and guard.log_lines() == []
 
 
 # ---------------------------------------------------------------- damaged statements
@@ -323,6 +484,62 @@ def test_the_port_trigger_is_unchanged_by_a_lost_statement(guard):
 def test_a_healthy_port_clears_the_port_streak_as_before(guard):
     result, _ = guard.run([None] * 5, codes=[1, 1, 0, 1, 1])
     assert result.returncode == 0 and 'native API listener recovered' in said(result)
+
+
+def test_an_unassessable_probe_clears_the_port_streak_as_before(guard):
+    """Two closed checks, a probe that could not run, two closed checks: not
+    three consecutive failures. (Pinned by the API-port trigger's own file
+    under /bin/bash; this is the case that also runs under the gateway
+    image's shell.)"""
+    result, _ = guard.run([None] * 5, codes=[1, 1, 2, 1, 1])
+    assert result.returncode == 0, said(result)
+    assert 'probe unavailable (exit 2); failure streak cleared' in said(result)
+    assert 'native API listener unavailable (3/3 checks)' not in said(result) and not guard.stamp.exists()
+    result, _ = guard.run([None] * 6, codes=[1, 1, 2, 1, 1, 1])
+    assert result.returncode == 42, said(result)
+
+
+def test_one_closed_check_after_a_withheld_session_restart_is_one_closed_check(guard):
+    """The session trigger was due and the shared block declined: a cooldown
+    with one second to run. At the next check the PORT is closed, for the
+    first time, and the cooldown is over. That is one failed check of the
+    API-port trigger and nothing more: what the check before concluded is not
+    carried into this one. (A monitor that still held "the cause is the
+    session" skipped the count of closed checks, went straight to the shared
+    block and requested the restart - on ONE closed check, recorded against a
+    statement it had not read at that check.)"""
+    guard.stamp.write_text(f'{NOW - 1799}\n')
+    clocks = [NOW, NOW, NOW, NOW + 1, NOW + 1]
+    result, _ = guard.run(lost_run(3) + ['KEEP', 'KEEP'], codes=[0, 0, 0, 1, 1], now=clocks)
+    assert result.returncode == 0, said(result)
+    assert said(result).count('restart suppressed by 1800s cooldown') == 1          # at the third check, and only there
+    assert 'native API listener unavailable (1/3 checks)' in said(result)
+    assert 'native API listener unavailable (2/3 checks)' in said(result)
+    assert guard.stamp.read_text() == f'{NOW - 1799}\n' and guard.log_lines() == []
+    after = [guard.echo_fields(text) for text in guard.published()]
+    assert [(fields['verdict'], fields['checks']) for fields in after] == [
+        ('started', '0'), ('counting', '1'), ('counting', '2'), ('cooldown', '3'), ('api-port-closed', '0'),
+        ('api-port-closed', '0')]
+
+
+def test_the_closed_checks_stop_at_three_however_long_the_port_restart_is_withheld(guard):
+    """The API-port trigger's own count, inside a cooldown: 3/3 at every
+    check, never 4/3, and the record of the restart that follows says three.
+    `restart_log` carries the count as ONE digit and trader_service reads it
+    as one. Counted on, a port that stayed closed behind a withheld restart
+    for ten checks (fifty minutes: an invalid stamp until somebody removes it)
+    left `checks=10` - a line the trader does not read, so it never said that
+    the watchdog had restarted the gateway, and `mmr status` showed no last
+    restart: the line to read before approving a login nobody expected."""
+    guard.stamp.write_text(f'{NOW - 60}\n')
+    result, _ = guard.run([None] * 12, codes=[1] * 12, now=[NOW] * 11 + [NOW + 1740])
+    assert result.returncode == 42, said(result)
+    assert said(result).count('native API listener unavailable (3/3 checks)') == 10
+    assert '4/3 checks' not in said(result)
+    assert said(result).count('restart suppressed by 1800s cooldown') == 9         # checks 3 to 11
+    assert guard.log_lines() == [f'mmr-restart-v1 at={NOW + 1740} cause=api-port action=restart gateway=paper '
+                                 'policy=restart checks=3 :: -']
+    assert guard.stamp.read_text() == f'{NOW + 1740}\n'
 
 
 def test_two_closed_checks_and_a_lost_statement_do_not_add_up(guard):
@@ -434,6 +651,18 @@ def test_an_invalid_stamp_authorises_nothing(guard, contents):
     assert guard.log_lines() == []
 
 
+def test_a_stamp_with_a_leading_zero_is_a_decimal_number(guard):
+    """`0999999999` is one second before 1_000_000_000, not an octal number
+    (which it cannot be: read as one, the monitor ends at every check that is
+    due, and neither trigger ever restarts anything)."""
+    guard.stamp.write_text('0999999999\n')
+    result, _ = guard.run(lost_run(3, at=1_000_000_000), now=1_000_000_000)
+    assert result.returncode == 0, said(result)
+    assert 'restart suppressed by 1800s cooldown' in said(result)
+    assert guard.stamp.read_text() == '0999999999\n' and guard.echo_fields()['verdict'] == 'cooldown'
+    assert result.stderr == '', result.stderr
+
+
 def test_a_fifo_in_place_of_the_stamp_does_not_block_the_monitor(guard):
     os.mkfifo(guard.stamp)
     result, _ = guard.run(lost_run(3))
@@ -510,6 +739,16 @@ def test_a_dangling_symlink_named_hold_still_holds(guard):
     assert result.returncode == 0 and 'held off by the operator' in said(result)
 
 
+def test_whatever_is_named_hold_holds(guard):
+    """`touch` is what the guide says; `mkdir hold` is what a hand may type.
+    The rule is that it EXISTS."""
+    guard.hold.mkdir()
+    result, _ = guard.run(lost_run(4))
+    assert result.returncode == 0, said(result)
+    assert said(result).count('held off by the operator') == 2 and guard.echo_fields()['verdict'] == 'held'
+    assert not guard.stamp.exists()
+
+
 def test_the_hold_does_not_hold_the_port_trigger(guard):
     result, _ = guard.run([None] * 3, codes=[1, 1, 1], holds=[True])
     assert result.returncode == 42
@@ -547,6 +786,23 @@ def test_report_mode_says_so_at_every_check_and_records_once_per_spell(guard):
     # another spell is another line
     result, _ = guard.run(lost_run(3, mode='live', spell=2), mode='live')
     assert len(guard.log_lines()) == 2
+
+
+def test_a_second_spell_seen_by_the_same_monitor_is_recorded_too(guard):
+    """A gateway that only reports keeps ONE monitor process for days - it is
+    the live default - and `restart_log` is what the operator reads before
+    arming it: a `would-restart` line from one of IBKR's maintenance windows
+    is the wrong firing nothing else can exclude. One line per spell, not one
+    per monitor: the second loss of the week is recorded as the first was."""
+    first = lost_run(3, mode='live')
+    second = lost_run(3, mode='live', spell=2, start_seq=60)
+    result, _ = guard.run(first + [statement(state='ok', seq=50, mode='live')] + second, mode='live')
+    assert result.returncode == 0, said(result)
+    assert said(result).count('a restart would be requested now; not intervening') == 2
+    lines = guard.log_lines()
+    assert len(lines) == 2 and all(' cause=upstream action=would-restart ' in line for line in lines)
+    assert lines[0].endswith(first[2].strip()) and lines[1].endswith(second[2].strip())
+    assert not guard.stamp.exists()
 
 
 def test_report_mode_reports_only_what_would_really_happen(guard):
@@ -619,6 +875,40 @@ def test_without_a_usable_peer_the_trigger_never_acts(guard, ini):
     assert 'cannot tell whether IBKR is reachable (no Peer in jts.ini); not intervening' in said(result)
     assert not any(row[0] == 'reach' for row in events)
     assert not guard.stamp.exists()
+
+
+@pytest.mark.parametrize('kind', ['a FIFO', 'a directory', 'unreadable'])
+def test_only_a_regular_readable_jts_ini_is_ever_opened(guard, kind):
+    """jts.ini is in the settings directory, which the mmr container can write.
+    A FIFO of that name, opened, blocks the monitor at its first counted check
+    for ever - and takes the API-port trigger with it. It is not opened: the
+    trigger cannot tell whether IBKR is reachable, says so, and the monitor
+    goes on to its next check."""
+    if kind == 'unreadable':
+        if hasattr(os, 'geteuid') and os.geteuid() == 0:
+            pytest.skip('root reads any file')
+        guard.jts.chmod(0o000)
+    else:
+        guard.jts.unlink()
+        if kind == 'a FIFO':
+            os.mkfifo(guard.jts)
+        else:
+            guard.jts.mkdir()
+    try:
+        result, events = guard.run(lost_run(4))
+        assert result.returncode == 0, said(result)
+        assert said(result).count('cannot tell whether IBKR is reachable (no Peer in jts.ini); not intervening') == 2
+        assert said(result).count('IBKR login server: unknown)') == 4
+        assert not any(row[0] == 'reach' for row in events)
+        assert not guard.stamp.exists() and guard.echo_fields()['verdict'] == 'reach-unknown'
+        assert result.stderr == '', result.stderr                        # not even opened: the shell has nothing to say
+        # ... and the API-port trigger is still there when the port closes after a counted check
+        result, events = guard.run(lost_run(1) + ['KEEP'] * 3, codes=[0, 1, 1, 1])
+        assert result.returncode == 42, said(result)
+        assert 'native API unavailable across three checks; requesting gateway container restart' in said(result)
+    finally:
+        if kind == 'unreadable':
+            guard.jts.chmod(0o644)
 
 
 def test_the_peer_is_read_with_windows_line_endings(guard):
@@ -726,6 +1016,22 @@ def test_the_state_is_published_at_start_and_at_every_check(guard):
     assert [path.name for path in guard.state.iterdir() if path.name.startswith('.')] == []
 
 
+@pytest.mark.skipif(hasattr(os, 'geteuid') and os.geteuid() == 0, reason='root writes any file')
+def test_the_state_file_is_replaced_never_rewritten(guard):
+    """trader_service reads `watchdog_state` whenever it writes its own
+    statement, with no lock between the two containers. It must see the line
+    of one check or of the next, never a part of one: the monitor writes a
+    temporary and renames it over the file. (A file that cannot be written in
+    place can still be replaced - which is what shows the difference.)"""
+    guard.echo.write_text('what an earlier monitor left\n')
+    guard.echo.chmod(0o444)
+    result, _ = guard.run([statement(state='ok', seq=5)])
+    assert result.returncode == 0, said(result)
+    assert guard.echo_fields()['verdict'] == 'says-ok'
+    assert oct(guard.echo.stat().st_mode & 0o777) == '0o644'
+    assert [path.name for path in guard.state.iterdir() if path.name.startswith('.')] == []
+
+
 def test_the_state_says_what_the_port_trigger_saw(guard):
     guard.run([None], codes=[1])
     assert guard.echo_fields()['verdict'] == 'api-port-closed'
@@ -736,6 +1042,21 @@ def test_the_state_says_what_the_port_trigger_saw(guard):
 def test_sigterm_between_checks_exits_without_a_request(guard):
     result, events = guard.run(lost_run(2))
     assert result.returncode == 0 and events[-1] == ['signal', 'TERM'] and not guard.stamp.exists()
+
+
+def test_a_timer_that_fails_ends_the_monitor_without_a_check_or_a_request(guard):
+    """`sleep` is what keeps two checks five minutes apart. If it fails the
+    monitor stops (run.sh starts another after 300 s): going on would be a
+    loop of checks with nothing between them, and three of those are not
+    three checks. (The API-port trigger's own file pins this under /bin/bash;
+    this is the case that also runs under the gateway image's shell.)"""
+    guard._executable(guard.bin / 'sleep', guard.common + "record('sleep', 300)\nraise SystemExit(1)\n")
+    result, events = guard.run(lost_run(3))
+    assert result.returncode == 2, said(result)
+    assert 'monitor timer failed; not intervening' in said(result)
+    assert events == [['sleep', 300]]                                    # no probe was made
+    assert not guard.stamp.exists() and guard.log_lines() == []
+    assert guard.echo_fields()['verdict'] == 'started'
 
 
 def test_the_monitor_creates_its_directory_and_nothing_else_when_healthy(tmp_path):

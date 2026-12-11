@@ -7,9 +7,20 @@ state directory has a space in its path; ``docker`` / ``launchctl`` /
 ``crontab`` stubs fail the test if anything calls them. No Docker, no network,
 no wall-clock wait.
 
+``id`` is among the commands nothing may call, for the baits: a statement, a
+clock, a ``Peer`` or a drill interval that carries ``$(id)`` is text the
+monitor was handed, and a monitor that RAN it fails whichever test handed it
+over. (``$((10#$x))`` runs a command substitution inside an array subscript:
+with ``x='0+a[$(id)]'`` bash calls ``id`` and reads 0.)
+
 The probe stub also plays the world between two checks: before it answers it
 installs the statement trader_service would have written by then (or a FIFO or
 a directory in its place) and creates or removes the operator's hold file.
+
+The ``date`` stub is the gateway's clock. It can fail (exit 1: no clock), and
+it can ANSWER with something that is not a time - the other half of "a
+missing clock never authorises a restart", and the half a stub that only ever
+fails does not exercise.
 
 Two environment variables, both for whoever is testing the tests:
 
@@ -100,9 +111,15 @@ now = control['now']
 if isinstance(now, list):                 # one clock reading per check
     index = max(0, probes - 1)
     now = now[min(index, len(now) - 1)]
+for check, reading, text in control.get('date_says', []):
+    if [check, reading] == [probes, nth]:
+        now = text
 if now is None:
     raise SystemExit(1)
-print(now)
+# A number is the time. Anything else is a clock that answers with something
+# that is not one - written as bytes, so that this stub's own locale has no
+# say in what the monitor is shown.
+sys.stdout.buffer.write(str(now).encode('utf-8') + b'\\n')
 ''')
         self._executable(self.bin / 'timeout', common + '''
 assert sys.argv[1:5] == ['-k', '1', '5', 'bash'], sys.argv
@@ -153,7 +170,7 @@ raise SystemExit(code)
         self.probe.write_text('#!/bin/bash\nexec ' + shlex.quote(sys.executable)
                               + ' ' + shlex.quote(str(probe_driver)) + '\n')
         self.probe.chmod(0o755)
-        for name in ('docker', 'launchctl', 'crontab'):
+        for name in ('docker', 'launchctl', 'crontab', 'id'):
             self._executable(self.bin / name, common + f'''
 record('forbidden', {name!r})
 raise SystemExit(99)
@@ -165,18 +182,24 @@ raise SystemExit(99)
         path.chmod(0o755)
 
     def run(self, statements, *, codes=None, now=NOW, mode='paper', policy=None, live_arm=None, reach=(0,),
-            holds=(), extra_env=None, checks=None, interval=300, dual='no', date_fail=(), probe=None):
+            holds=(), extra_env=None, checks=None, interval=300, dual='no', date_fail=(), date_says=(),
+            probe=None):
         """Run the watchdog over ``len(codes)`` checks and stop it with SIGTERM.
 
         ``statements[i]``: what ``upstream_state`` holds at check ``i`` - a
         text, None (no file), 'KEEP' (leave it), 'FIFO' or 'DIR'.
         ``codes[i]``: the API-port probe's exit code (default 0: port open).
-        ``now``: the clock, or one reading per check. ``reach``: the exit code
-        of each reachability probe that is MADE, in order (the last repeats).
+        ``now``: the clock, or one reading per check. A number is the time;
+        None is a clock that cannot be read (``date`` exits 1); a text is what
+        the clock ANSWERS instead of a time (``date`` exits 0).
+        ``reach``: the exit code of each reachability probe that is MADE, in
+        order (the last repeats).
         ``holds[i]``: create (True) or remove (False) the hold file at check
         ``i``; beyond the list it is left as it is. ``date_fail``: pairs
         ``(check, n)`` - the clock cannot be read at its ``n``-th reading
         during check number ``check`` (1-based; 0 = before the first check).
+        ``date_says``: triples ``(check, n, text)`` - at that reading the
+        clock answers ``text``.
         ``probe``: another probe script than the stub (the stub is what
         installs the statements and the hold).
         """
@@ -185,6 +208,7 @@ raise SystemExit(99)
             'codes': list(codes), 'checks': len(codes) if checks is None else checks, 'now': now,
             'statements': list(statements), 'holds': list(holds), 'reach': list(reach), 'interval': interval,
             'date_fail': [list(pair) for pair in date_fail],
+            'date_says': [list(triple) for triple in date_says],
         }))
         self.calls.unlink(missing_ok=True)
         (self.root / 'date_calls.json').unlink(missing_ok=True)
@@ -240,6 +264,20 @@ if any('.last_restart.' in argument for argument in sys.argv[1:]):
 os.environ['PATH'] = os.pathsep.join(part for part in os.environ['PATH'].split(os.pathsep)
                                      if part != {str(self.bin)!r})
 os.execvp('mktemp', ['mktemp'] + sys.argv[1:])
+''')
+
+    def break_stamp_rename(self):
+        """From now on ``mv`` fails when it is to put the cooldown stamp in
+        place and works for everything else (the monitor's own
+        ``watchdog_state`` is still published): the stamp was written and
+        cannot be made the stamp."""
+        self._executable(self.bin / 'mv', f'''import os, sys
+if sys.argv[-1].endswith('/last_restart'):
+    sys.stderr.write('mv: cannot move to last_restart: Permission denied\\n')
+    raise SystemExit(1)
+os.environ['PATH'] = os.pathsep.join(part for part in os.environ['PATH'].split(os.pathsep)
+                                     if part != {str(self.bin)!r})
+os.execvp('mv', ['mv'] + sys.argv[1:])
 ''')
 
     def log_lines(self):

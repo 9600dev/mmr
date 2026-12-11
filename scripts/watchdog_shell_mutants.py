@@ -18,16 +18,36 @@ Exit 0 when every mutant is killed, 1 when one survives or its anchor is gone
 (the script changed: update the entry, do not delete it). The repository's
 script is only read. Run it under BOTH shells after changing the watchdog:
 macOS has bash 3.2, the gateway image bash 5.x, and they differ (a NUL byte in
-the statement is dropped by one and ends the line for the other).
+the statement is dropped by one and ends the line for the other; an empty
+string in `$((10#))` is 0 for one and the end of the script for the other).
 
-About eight minutes (two of the mutants block on a FIFO until the sandbox
-gives up on them, two minutes each). Dev-only, like scripts/run_mutation.sh;
-not part of the suite.
+About ten minutes on a quiet machine (three of the mutants block on a FIFO
+until the sandbox gives up on them, two minutes each). Dev-only, like
+scripts/run_mutation.sh; not part of the suite.
+
+HOW TO FIND WHAT IS NOT HERE. Most entries from s41 on were written after the
+fact: the rule was in the script, a wrong script without it passed every
+test, and somebody noticed - two reviews, and each time "every gate has a
+case that stops it" had been the claim. That claim is about the tests, and it
+is only checked by doing it: change ONE rule, run EVERY test of the watchdog
+against the changed script, and a green run is a finding.
+
+    uv run python scripts/watchdog_shell_mutants.py --every-test s62
+    uv run python scripts/watchdog_shell_mutants.py --every-test --without one_closed_check_after s62
+
+The first asks whether ANY test notices the wrong script (the session file,
+the reference file, the closed-loop tests of the trader, and the API-port
+trigger's own file run against a copy of it): about seven minutes for a
+survivor. The second leaves out the case written for the entry: an entry
+that is killed there too was already held, and one that survives is why its
+case exists. A new line in the script gets its wrong version here, and both
+runs, in the same commit.
 """
 from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -35,7 +55,14 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = ROOT / 'scripts' / 'ib_gateway_watchdog.sh'
+HEALTHCHECK = ROOT / 'scripts' / 'ib_gateway_healthcheck.sh'
 TESTS = ROOT / 'tests' / 'test_ib_gateway_watchdog_session.py'
+# --every-test: the files that run the script through the sandbox (they follow
+# MMR_WATCHDOG_SCRIPT) ...
+EVERY_TEST = [TESTS, ROOT / 'tests' / 'test_gateway_watchdog_reference.py',
+              ROOT / 'tests' / 'test_gateway_recovery_trader.py']
+# ... and the API-port trigger's original file, which does not.
+PORT_TESTS = ROOT / 'tests' / 'test_ib_gateway_watchdog.py'
 
 # (name, the text to find - exactly once, what replaces it, the pytest -k expression that must fail)
 MUTANTS = [
@@ -175,14 +202,157 @@ MUTANTS = [
     ('s47 the range of need is not checked',
      '    if [ "$st_need" -lt 60 ] || [ "$st_need" -gt 86400 ]; then return 2; fi\n', '',
      'damaged_statement and need'),
+    # -- found by the second review of 2026-12-11: the clock was only ever made to FAIL, never to answer with
+    #    something that is not a time, and only at every check or at the last step, never at one check in between --
+    ("s48 the clock is used unchecked when the statement's age is read",
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]{1,10}$ ]]; then\n        upstream_forget clock',
+     '    if ! now=$(date +%s); then\n        upstream_forget clock',
+     'not_answer_with_a_time_counts_nothing'),
+    ('s49 a check with no clock keeps the count',
+     '        upstream_forget clock "clock unavailable; IBKR-session statement not counted"\n',
+     '        if [ "$upstream_verdict" != clock ]; then log "clock unavailable; IBKR-session statement not counted"; fi; '
+     'upstream_verdict=clock\n',
+     'cannot_be_believed and clock'),
+    ('s50 the clock is used unchecked when the cooldown is spent',
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]{1,10}$ ]]; then\n        log "clock unavailable; not intervening"',
+     '    if ! now=$(date +%s); then\n        log "clock unavailable; not intervening"',
+     'not_answer_with_a_time_at_the_last_step'),
+    ('s51 eleven digits are a time when the cooldown is spent',
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]{1,10}$ ]]; then\n        log "clock unavailable; not intervening"',
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]+$ ]]; then\n        log "clock unavailable; not intervening"',
+     'not_answer_with_a_time_at_the_last_step and eleven'),
+    ("s52 the clock's pattern is not anchored when the cooldown is spent",
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]{1,10}$ ]]; then\n        log "clock unavailable; not intervening"',
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ [0-9]{1,10} ]]; then\n        log "clock unavailable; not intervening"',
+     'not_answer_with_a_time_at_the_last_step'),
+    ('s53 the clock is used unchecked when the state is published',
+     '    if [[ ! "$stamp" =~ ^[0-9]{1,10}$ ]]; then stamp=0; fi\n', '',
+     'not_answer_with_a_time_counts_nothing'),
+    ('s54 a jts.ini that is not a regular file is opened (a FIFO blocks the monitor, and the API-port trigger with it)',
+     '    if [ ! -f "$JTS_INI" ] || [ ! -r "$JTS_INI" ]; then return 0; fi\n', '',
+     'jts_ini and FIFO'),
+    ('s55 a jts.ini that cannot be read is opened anyway (and bash says so at every counted check)',
+     '    if [ ! -f "$JTS_INI" ] || [ ! -r "$JTS_INI" ]; then return 0; fi\n',
+     '    if [ ! -f "$JTS_INI" ]; then return 0; fi\n',
+     'jts_ini and unreadable'),
+    # -- the same hole, looked for at every other check that does not count: these two were held only by dealt
+    #    seeds of the differential test, which is a sampler; the next two had a table case and no entry --
+    ('s56 a statement of the other mode keeps the count',
+     '        upstream_forget foreign "IBKR-session statement is from a $st_mode trader_service and this gateway is '
+     '$gateway_mode; not counting"\n',
+     '        log "IBKR-session statement is from a $st_mode trader_service and this gateway is $gateway_mode; not '
+     'counting"; upstream_verdict=foreign\n',
+     'cannot_be_believed and mode'),
+    ('s57 a statement that is not live keeps the count',
+     '        upstream_forget stale "IBKR-session statement is ${age}s from this clock (limit ${UPSTREAM_MAX_AGE}s): '
+     'trader_service is not reporting, or the two clocks disagree; not counting"\n',
+     '        log "IBKR-session statement is ${age}s from this clock (limit ${UPSTREAM_MAX_AGE}s): trader_service is '
+     'not reporting, or the two clocks disagree; not counting"; upstream_verdict=stale\n',
+     'cannot_be_believed and (behind or future)'),
+    ('s58 a damaged statement keeps the count',
+     '        *) upstream_forget invalid "IBKR-session statement unreadable or invalid; not counting"; return 1 ;;',
+     '        *) log "IBKR-session statement unreadable or invalid; not counting"; upstream_verdict=invalid; return 1 ;;',
+     'damaged_statement and empty'),
+    ('s59 a statement that no longer says lost keeps the count',
+     '        upstream_forget "says-$st_state"\n', '        upstream_verdict="says-$st_state"\n',
+     'any_other_state'),
+    # -- two rules of the monitor's manners that nothing in this file ran --
+    ('s60 a healthy gateway is told at every check that the session is no longer lost',
+     '        if [ "$was" -gt 0 ]; then log "trader_service no longer reports the IBKR session lost ($st_state); '
+     'count cleared"; fi\n',
+     '        log "trader_service no longer reports the IBKR session lost ($st_state); count cleared"\n',
+     'healthy_gateway_says_nothing'),
+    ('s61 a timer that fails does not end the monitor',
+     '        log "monitor timer failed; not intervening"\n        exit 2\n',
+     '        log "monitor timer failed; not intervening"\n',
+     'timer_that_fails'),
+    # -- and two that passed EVERY test of the watchdog (three files, 299 tests) when they were tried --
+    ('s62 what the last check concluded is carried into this one (one closed check after a withheld session '
+     'restart requests the restart)',
+     '    cause=api-port\n    case "$result" in', '    cause=${cause:-api-port}\n    case "$result" in',
+     'one_closed_check_after'),
+    ('s63 the closed checks are counted past three (a restart after ten of them is a record the trader cannot read)',
+     '        if [ "$failures" -gt "$FAIL_THRESHOLD" ]; then failures=$FAIL_THRESHOLD; fi\n', '',
+     'closed_checks_stop_at_three'),
+    # -- which of two reasons is named: the differential test injects one fault per check and never meets two --
+    ('s64 the clock is asked before the mode is compared',
+     '    if [ "$st_mode" != "$gateway_mode" ]; then\n'
+     '        upstream_forget foreign "IBKR-session statement is from a $st_mode trader_service and this gateway is '
+     '$gateway_mode; not counting"\n        return 1\n    fi\n'
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]{1,10}$ ]]; then\n'
+     '        upstream_forget clock "clock unavailable; IBKR-session statement not counted"\n        return 1\n    fi\n',
+     '    if ! now=$(date +%s) || [[ ! "$now" =~ ^[0-9]{1,10}$ ]]; then\n'
+     '        upstream_forget clock "clock unavailable; IBKR-session statement not counted"\n        return 1\n    fi\n'
+     '    if [ "$st_mode" != "$gateway_mode" ]; then\n'
+     '        upstream_forget foreign "IBKR-session statement is from a $st_mode trader_service and this gateway is '
+     '$gateway_mode; not counting"\n        return 1\n    fi\n',
+     'first_reason_a_statement_does_not_count'),
+    ("s65 the operator's hold is only named when IBKR can be reached",
+     '    if [ -e "$HOLD_FILE" ] || [ -L "$HOLD_FILE" ]; then\n        upstream_verdict=held',
+     '    if { [ -e "$HOLD_FILE" ] || [ -L "$HOLD_FILE" ]; } && [ "$reach" = ok ]; then\n        upstream_verdict=held',
+     'first_thing_in_the_way'),
+    ('s66 a gateway that only reports says a restart would be requested from inside the cooldown',
+     '    if [ "$last_restart" -gt 0 ] && [ $((now - last_restart)) -lt "$RESTART_COOLDOWN" ]; then',
+     '    if [ "$UPSTREAM_POLICY" = restart ] && [ "$last_restart" -gt 0 ] && [ $((now - last_restart)) -lt '
+     '"$RESTART_COOLDOWN" ]; then',
+     'first_thing_in_the_way or reports_only_what_would_really_happen'),
+    # -- more of the same kind, looked for by changing the script one rule at a time --
+    ('s67 the state file is rewritten in place (trader_service can read half a line)',
+     '&& chmod 0644 "$temporary" 2>/dev/null && mv -f "$temporary" "$WATCHDOG_FILE" 2>/dev/null; then',
+     '&& chmod 0644 "$temporary" 2>/dev/null && cat "$temporary" > "$WATCHDOG_FILE" && rm -f "$temporary"; then',
+     'replaced_never_rewritten'),
+    ('s68 a statement that was due once need not advance any more',
+     '    if [ "$upstream_streak" -ge 1 ] && [ "$st_boot" = "$upstream_boot" ] && [ "$st_spell" -eq "$upstream_spell" ] \\\n'
+     '            && [ "$st_seq" -gt "$upstream_seq" ]; then',
+     '    if [ "$upstream_streak" -ge "$UPSTREAM_CHECKS" ] || { [ "$upstream_streak" -ge 1 ] && [ "$st_boot" = '
+     '"$upstream_boot" ] && [ "$st_spell" -eq "$upstream_spell" ] \\\n'
+     '            && [ "$st_seq" -gt "$upstream_seq" ]; }; then',
+     'go_on_advancing'),
+    ('s69 a gateway that only reports records its first would-be restart and no later one',
+     '        if [ "$would_reported" != "$st_boot/$st_spell" ]; then\n            would_reported="$st_boot/$st_spell"\n',
+     '        if [ -z "$would_reported" ]; then\n            would_reported=yes\n',
+     'second_spell_seen'),
+    ('s70 only a regular file named hold holds',
+     '    if [ -e "$HOLD_FILE" ] || [ -L "$HOLD_FILE" ]; then\n        upstream_verdict=held',
+     '    if [ -f "$HOLD_FILE" ] || [ -L "$HOLD_FILE" ]; then\n        upstream_verdict=held',
+     'whatever_is_named_hold'),
+    ('s71 the listener is said to have recovered at every healthy check',
+     '            if [ "$failures" -gt 0 ]; then log "native API listener recovered"; fi\n',
+     '            log "native API listener recovered"\n',
+     'healthy_gateway_says_nothing'),
+    # -- rules of the shared block and of the API-port trigger that only the API-port trigger's own file ran:
+    #    under /bin/bash, never under the gateway image's shell, and not by this list --
+    ('s72 the stamp is read as octal when it starts with a zero',
+     '        last_restart=$((10#$last_restart))\n', '        last_restart=$((last_restart))\n',
+     'leading_zero'),
+    ('s73 an unassessable probe does not clear the port streak',
+     '        *)\n            failures=0\n            upstream_forget probe-unavailable\n',
+     '        *)\n            upstream_forget probe-unavailable\n',
+     'unassessable_probe_clears'),
 ]
+
+
+def _pytest(tests, expression, env, cwd):
+    command = [sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', '-q', '-x', '--timeout=900']
+    command += [str(test) for test in tests]
+    if expression:
+        command += ['-k', expression]
+    return subprocess.run(command, cwd=cwd, env=env, capture_output=True, text=True)
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--bash', default='/bin/bash', help='the shell to run the watchdog with (default /bin/bash)')
+    parser.add_argument('--every-test', action='store_true',
+                        help='run EVERY test of the watchdog against each mutant instead of its named case(s): '
+                             'the question is then "does anything notice", and a survivor is a finding')
+    parser.add_argument('--without', metavar='EXPR',
+                        help='with --every-test: leave these tests out (pytest -k syntax). A new entry should '
+                             'SURVIVE without the case that was written for it')
     parser.add_argument('names', nargs='*', help='only mutants whose name starts with one of these')
     args = parser.parse_args()
+    if args.without and not args.every_test:
+        parser.error('--without goes with --every-test')
 
     script = SCRIPT.read_text()
     chosen = [m for m in MUTANTS if not args.names or any(m[0].startswith(name) for name in args.names)]
@@ -196,21 +366,36 @@ def main() -> int:
             print(f'ANCHOR x{script.count(old)}  {name}', flush=True)
             continue
         with tempfile.TemporaryDirectory() as directory:
-            mutant = Path(directory) / 'ib_gateway_watchdog.sh'
+            root = Path(directory)
+            (root / 'scripts').mkdir()
+            mutant = root / 'scripts' / SCRIPT.name
             mutant.write_text(script.replace(old, new))
             env = {**os.environ, 'MMR_WATCHDOG_SCRIPT': str(mutant), 'MMR_WATCHDOG_BASH': args.bash,
                    'PYTHONDONTWRITEBYTECODE': '1'}
-            proc = subprocess.run([sys.executable, '-m', 'pytest', '-p', 'no:cacheprovider', '-q', '-x',
-                                   '--timeout=900', str(TESTS), '-k', selector],
-                                  cwd=ROOT, env=env, capture_output=True, text=True)
-        dead = proc.returncode == 1
-        tail = [line for line in proc.stdout.splitlines() if ' passed' in line or ' failed' in line][-1:]
+            if not args.every_test:
+                asked = f'-k {selector}'
+                runs = [_pytest([TESTS], selector, env, ROOT)]
+            else:
+                expression = f'not ({args.without})' if args.without else ''
+                asked = 'every test' + (f' but {args.without}' if args.without else '')
+                runs = [_pytest(EVERY_TEST, expression, env, ROOT)]
+                if runs[0].returncode != 1:
+                    # The API-port trigger's own file runs the script BESIDE it
+                    # (a harness of its own, on purpose): give it a root of
+                    # its own, with the mutant in it.
+                    shutil.copy2(HEALTHCHECK, root / 'scripts' / HEALTHCHECK.name)
+                    (root / 'tests').mkdir()
+                    shutil.copy2(PORT_TESTS, root / 'tests' / PORT_TESTS.name)
+                    runs.append(_pytest([root / 'tests' / PORT_TESTS.name], expression, env, root))
+        dead = any(run.returncode == 1 for run in runs)
+        tail = [line for run in runs for line in run.stdout.splitlines() if ' passed' in line or ' failed' in line]
         if dead:
             killed += 1
         else:
             problems.append(name)
-        print(f'{"KILLED  " if dead else "SURVIVED"} {name}  [-k {selector}] {" ".join(tail)}', flush=True)
-    print(f'{killed} of {len(chosen)} mutants killed by their named table cases ({args.bash})')
+        print(f'{"KILLED  " if dead else "SURVIVED"} {name}  [{asked}] {" | ".join(tail[-len(runs):])}', flush=True)
+    by = 'some test of the watchdog' if args.every_test else 'their named table cases'
+    print(f'{killed} of {len(chosen)} mutants killed by {by} ({args.bash})')
     if problems:
         print('NOT KILLED: ' + '; '.join(problems), file=sys.stderr)
     return 1 if problems else 0

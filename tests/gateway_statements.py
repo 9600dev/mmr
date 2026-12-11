@@ -98,6 +98,50 @@ DAMAGED = {
     'NUL after the line': GOOD + '\x00',
 }
 
+# One check can have more than one thing wrong with it: a statement of the
+# other mode that is also stale, read at a check with no clock. Both
+# implementations ask in ONE order - the file, the mode, the clock, the age,
+# the state - and the first reason that applies is the one the monitor
+# publishes, which is what trader_service and `mmr verify` then tell the
+# operator is wrong. The differential test injects one fault per check and
+# never meets two, so the order is held here:
+#   (the statement, the verdict at a check with a clock, the verdict at one without)
+REASONS_IN_ORDER = [
+    (None, 'no-statement', 'no-statement'),
+    ('junk\n', 'invalid', 'invalid'),
+    (GOOD.replace('mode=paper', 'mode=live').replace('held=1300', 'held=-1300'), 'invalid', 'invalid'),   # ... of the other mode
+    (statement(seq=1, mode='live'), 'foreign', 'foreign'),
+    (statement(seq=2, mode='live', at=NOW - 500), 'foreign', 'foreign'),            # ... and left behind
+    (statement(state='ok', seq=3, mode='live'), 'foreign', 'foreign'),              # ... and not lost
+    (statement(seq=4, at=NOW - 500), 'stale', 'clock'),
+    (statement(state='ok', seq=5, at=NOW + 500), 'stale', 'clock'),                 # ... and not lost
+    (statement(state='partial', seq=6, held=40, at=NOW - 500), 'stale', 'clock'),
+    (statement(state='down', seq=7), 'says-down', 'clock'),
+    (statement(seq=8), 'counting', 'clock'),
+]
+
+# The same for a statement that is DUE: what stands between it and the
+# restart is asked in one order - the operator's hold, whether IBKR can be
+# reached now, whether it could at the check before, the cooldown stamp, the
+# clock, the cooldown, the policy - and the first that applies is published.
+# In each row everything LATER in that order is in the way as well, so a
+# script (or a model) that asked in another order names something else. The
+# order is what makes "REPORT ONLY ... a restart would be requested now" true:
+# it is said only when an armed gateway would have restarted.
+#   (hold, the reach probe's exit codes, the stamp, a clock at the last step, the setting) -> the verdict
+_NO_COOLDOWN_LEFT, _IN_COOLDOWN = None, f'{NOW - 60}\n'
+GATES_IN_ORDER = [
+    (True, [1], 'junk\n', False, 'report', 'held'),
+    (False, [127], 'junk\n', False, 'report', 'reach-unknown'),
+    (False, [1], 'junk\n', False, 'report', 'unreachable'),
+    (False, [1, 1, 0], 'junk\n', False, 'report', 'settling'),
+    (False, [0], 'junk\n', False, 'report', 'bad-restart-state'),
+    (False, [0], _IN_COOLDOWN, False, 'report', 'clock'),
+    (False, [0], _IN_COOLDOWN, True, 'report', 'cooldown'),
+    (False, [0], _NO_COOLDOWN_LEFT, True, 'report', 'would-restart'),
+    (False, [0], _NO_COOLDOWN_LEFT, True, None, 'restart-requested'),
+]
+
 # The policy table of the design, one row per line of it and per way of
 # getting it wrong:
 #   TRADING_MODE, MMR_GATEWAY_UPSTREAM_RECOVERY, ..._LIVE, DUAL_MODE -> policy, reason
