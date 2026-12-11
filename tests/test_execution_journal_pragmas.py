@@ -813,6 +813,79 @@ def test_a_thread_that_asks_for_the_journal_while_another_is_inside_waits_for_as
         journal._finalizer()               # not `close`: a thread that ended holding the journal would keep it out
 
 
+# `close`, with somebody there. The test of `close` further up asks who could
+# have the journal at the moment the connection is closed - with nobody else
+# about. A close that asks for the lock without waiting, and closes whether
+# it got it or not, passed this file every run.
+
+def test_a_close_asked_for_while_a_thread_is_inside_a_transaction_waits_until_it_is_over(tmp_path):
+    """One thread is held inside its transaction, its row written and not
+    committed, and another closes the journal. The connection is not closed
+    until the transaction is over, however long that takes; then the row is
+    in the file and the journal is closed. A close that asks for the lock
+    without waiting, or gives up waiting, takes the connection from under the
+    transaction, whose caller is handed `Cannot operate on a closed database`
+    for a write it had every right to make."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    path, told = journal.path, {}
+    inside, leave, closer_waits_or_has_ended = threading.Event(), threading.Event(), threading.Event()
+    journal._lock = watched = _WatchedLock(
+        journal._lock, waits=lambda name: closer_waits_or_has_ended.set() if name == 'closer' else None)
+
+    def claim():
+        try:
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, ('held',))
+                inside.set()
+                assert leave.wait(120), 'the test never let the first thread go on'
+            told['held'] = 'written'
+        except BaseException as ex:        # reported to the test thread, which decides
+            told['held'] = ex
+
+    def close():
+        try:
+            journal.close()
+            told['close'] = 'closed'
+        except BaseException as ex:        # reported to the test thread, which decides
+            told['close'] = ex
+        finally:
+            closer_waits_or_has_ended.set()
+
+    first = threading.Thread(target=claim, name='first', daemon=True)
+    closer = threading.Thread(target=close, name='closer', daemon=True)
+    try:
+        first.start()
+        assert inside.wait(60), f'the first thread never got inside its transaction: {told}'
+        closer.start()
+        assert closer_waits_or_has_ended.wait(60), 'the closing thread neither waited for the journal nor ended'
+
+        assert 'close' not in told, (
+            f'the journal was closed ({told["close"]!r}) while a thread was inside a transaction on its connection '
+            f'(the closing thread had been refused the lock {watched.refused.get("closer", 0)} time(s) for asking '
+            f'with a time limit or without waiting)')
+
+        leave.set()
+        first.join(60)
+        closer.join(60)
+        assert not first.is_alive() and not closer.is_alive()
+        assert told == {'held': 'written', 'close': 'closed'}, told
+        check = sqlite3.connect(path)
+        try:
+            assert check.execute('SELECT intent_id FROM execution_intents').fetchall() == [('held',)], (
+                'a write the journal acknowledged is not in the file')
+        finally:
+            check.close()
+        with pytest.raises(sqlite3.ProgrammingError):
+            with journal.transaction():
+                pass
+    finally:
+        leave.set()
+        for thread in (first, closer):
+            if thread.ident is not None:
+                thread.join(60)
+        journal._finalizer()               # not `close`: a thread that ended holding the journal would keep it out
+
+
 # A finding made while writing the tests above, with no BUG id yet. The lock
 # is re-entrant, so the one thread it does not keep out is the thread that is
 # already inside: asked for a second transaction from inside its first, that
