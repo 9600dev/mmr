@@ -781,6 +781,16 @@ class RecordingSdk(_Recorder):
         return [call for call in self.calls if call.name not in self.PLUMBING]
 
 
+# The endpoints of trader_service that only ANSWER a question: the portfolio, the
+# link state, who holds what. Asking them changes nothing, so a test that says
+# "nothing else was sent" does not count them (RecordingRpc.more_than_reads). Only
+# the reads the commands under test make are listed: a call that is not here
+# counts as more than a read, so one that is missing fails loudly instead of
+# passing unseen - and each one that IS here is held to the service's own
+# classification of its endpoints (tests/test_sdk_direct_order_unknown.py).
+TRADER_READS = frozenset({'get_portfolio_summary', 'get_status', 'list_strategy_holdings'})
+
+
 class RecordingRpc(_Recorder):
     """The trader_service API as the SDK's client sees it. Each call also keeps the
     options the SDK asked the client for (``timeout=`` among them)."""
@@ -794,6 +804,14 @@ class RecordingRpc(_Recorder):
             raise AttributeError(name)
         options = dict(self._options)
         return lambda *args, **kwargs: self._answer(Call(name, args, kwargs, options))
+
+    @property
+    def more_than_reads(self) -> list:
+        """The NAMES of the calls that are not reads (:data:`TRADER_READS`), oldest
+        first: everything trader_service was asked for that could change something
+        - an order through ANY of its order entries, a cancel, a strategy switched
+        on - whether or not the call was answered."""
+        return [call.name for call in self.calls if call.name not in TRADER_READS]
 
 
 def sdk_over(rpc: RecordingRpc) -> MMR:
@@ -847,13 +865,24 @@ class AccountRpc(RecordingRpc):
     A close of a conId in ``refuses`` is answered with a clean refusal; one in
     ``raises`` does not answer at all (the client's RPC timeout). Every order the
     SDK ATTEMPTED is in :attr:`orders`, whether or not it was answered, and every
-    refusal that was given is in :attr:`refusals` (conId -> the server's words)."""
+    refusal that was given is in :attr:`refusals` (conId -> the server's words).
+
+    ``raises`` may also be a mapping, conId -> the exception the call ends in, for
+    the other ways a call goes unanswered (the socket dropped, a reply that
+    cannot be read): what is raised then is that exception, as given.
+
+    :attr:`orders` are the orders that reached the DIRECT order entry
+    (``place_order_simple``), which is the one the liquidation paths use. An order
+    sent through any other entry of the service is not among them: it is in
+    :attr:`more_than_reads`, by the name of the entry."""
 
     def __init__(self, holdings, *, refuses=(), raises=(), account: str = 'DU1234567', **answers):
         from ib_async import Contract
         from trader.data.data_access import PortfolioSummary
         self.holdings = list(holdings)
-        self.refuses, self.raises = set(refuses), set(raises)
+        self.refuses = set(refuses)
+        self.raises = (dict(raises) if isinstance(raises, dict) else
+                       {con_id: TimeoutError('RPC place_order_simple timed out after 30s') for con_id in raises})
         self.refusals: dict = {}
         summaries = [PortfolioSummary(
             contract=Contract(conId=h.con_id, symbol=h.symbol, secType='STK', exchange=h.exchange,
@@ -871,7 +900,7 @@ class AccountRpc(RecordingRpc):
     def _place(self, **order):
         con_id = int(order['contract'].conId)
         if con_id in self.raises:
-            raise TimeoutError('RPC place_order_simple timed out after 30s')
+            raise self.raises[con_id]
         if con_id in self.refuses:
             # The conId is in the text so that every refusal reads differently: a
             # test can then ask whether THIS position's refusal reached the caller.
