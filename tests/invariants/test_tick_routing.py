@@ -25,8 +25,10 @@ variant the child process is a recorder.
 
 Two regressions were pinned here as ``xfail(strict)`` under BUG-22 and hold since
 its fix: the definition a strategy is subscribed to is the one for the conId
-that was asked for, and a quoted conId in the configuration is refused, never
-looked up as a TICKER.
+that was asked for, and a quoted conId in the configuration is never subscribed
+to the listing whose TICKER it is. (The entry still loads and the resolver is
+still asked the quoted number; its answer is not used. What the loader should
+do with such an entry is undecided: tests/test_runtime_conid_identity.py.)
 """
 import dataclasses
 import os
