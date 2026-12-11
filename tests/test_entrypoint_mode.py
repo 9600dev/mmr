@@ -23,7 +23,7 @@ import subprocess
 
 import pytest
 
-from launch_mode_sandbox import AVAILABLE, BASH, Sandbox
+from launch_mode_sandbox import AVAILABLE, BASH, REPO, Sandbox, mode_lines, shipped_template
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
@@ -131,3 +131,35 @@ class TestWhatIsHandedOn:
         assert (box.home / '.local' / 'share' / 'mmr' / 'data').is_dir()
         assert (box.home / '.local' / 'share' / 'mmr' / 'logs').is_dir()
         assert run.commands('docker') == [] and run.commands('uv') == [] and run.commands('python3') == []
+
+
+class TestTheConfigurationFileItLeavesForTheLauncher:
+    """The entrypoint does not write the mode into trader.yaml - start_mmr.sh, which it execs,
+    does (tests/test_launcher_mode.py, tests/test_compose_mode.py). What it decides is WHICH
+    file that will be: the shipped template on a first start, the operator's own ever after.
+    Until these the sandbox had no config_defaults/ beside the launcher, so the copy found
+    nothing in every test and said nothing."""
+
+    def test_a_first_start_installs_the_shipped_defaults_as_they_ship(self, box):
+        box.install_config_defaults()
+        assert not box.trader_yaml.exists()
+        run = run_entrypoint(box, TRADING_MODE='live')
+        assert run.returncode == 0
+        # byte for byte, the mode line included: `trading_mode: paper` on line 19, in a
+        # container that was told live. The launcher is what makes the two agree.
+        assert box.trader_yaml.read_text() == shipped_template()
+        assert mode_lines(box.trader_yaml) == ['trading_mode: paper']
+        shipped = sorted(path.name for path in (REPO / 'config_defaults').glob('*.yaml'))
+        assert len(shipped) > 3 and sorted(path.name for path in box.config_dir.glob('*.yaml')) == shipped
+
+    @pytest.mark.parametrize('mode', ['paper', 'live'])
+    def test_a_configuration_that_is_there_is_never_replaced_by_the_shipped_defaults(self, box, mode):
+        """The mounted file is the operator's: its accounts, its mode, whatever was added by
+        hand. A copy that overwrote it on every container start would put the template's
+        empty accounts and its `trading_mode: paper` back."""
+        box.install_config_defaults()
+        box.write_template('trading_mode: live', below="\n# this deployment's own\nib_note: kept\n")
+        was = box.trader_yaml.read_bytes()
+        run = run_entrypoint(box, TRADING_MODE=mode)
+        assert run.returncode == 0
+        assert box.trader_yaml.read_bytes() == was

@@ -17,13 +17,19 @@ WHAT IS HERE
       the REAL scripts/docker-entrypoint.sh, which execs the REAL start_mmr.sh, in the
       sandbox of tests/launch_mode_sandbox.py. What each service was launched with is read
       from the recorder that stood in for it. docker is never run.
+    * The same chain on the file a container has: the shipped config_defaults/trader.yaml,
+      installed by the entrypoint on a first start or already mounted with whatever its mode
+      line (line 19) has come to hold - not the small file with the mode on its first line.
 """
 import re
 
 import pytest
 import yaml
 
-from launch_mode_sandbox import AVAILABLE, COMPOSE, LONG_LIVED, Sandbox, container_services_are_up
+from launch_mode_sandbox import (
+    AVAILABLE, COMPOSE, LONG_LIVED, Sandbox, container_services_are_up, lines_that_do_not_state_the_mode, mode_lines,
+    mode_resolved_without_a_variable, shipped_template,
+)
 from trader.config import IB_GATEWAY_LIVE_PORT, IB_GATEWAY_PAPER_PORT, IB_LIVE_PORT, IB_PAPER_PORT
 
 
@@ -141,3 +147,48 @@ class TestTheModeComposeNamesIsTheModeEveryServiceGets:
         run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
         assert run.returncode == 64 and run.calls == []
         assert box.trader_yaml.read_text().splitlines()[0] == 'trading_mode: paper'
+
+    # ── on the file a container has ──────────────────────────────────────────────────────────
+    # The files above have the mode on their FIRST line. The one mounted into a container is the
+    # shipped template - the entrypoint installs it when ~/.config/mmr has none - with the key on
+    # line 19 and whatever the wizard or a hand left on it. A launcher that rewrites line 1 only,
+    # or only a line it wrote itself, passes every case above and leaves the real file saying one
+    # mode while the services run in the other.
+
+    #: What an operator has put into the mounted file, so that it is not the shipped one:
+    #: an entrypoint that replaced an existing file with the defaults would lose it.
+    THE_OPERATORS_OWN = "\n# this deployment's own\nib_note: kept\n"
+
+    @pytest.mark.parametrize('dotenv, before, mode, port', [
+        pytest.param({'TRADING_MODE': 'live', 'IB_ACCOUNT': 'U777'}, None, 'live', '4003',
+                     id='a first start, no file yet: the shipped template is installed, then live'),
+        pytest.param({'TRADING_MODE': 'live', 'IB_ACCOUNT': 'U777'}, 'trading_mode: paper', 'live', '4003',
+                     id='the template as shipped, a live container'),
+        pytest.param({}, 'trading_mode: Live', 'paper', '4004', id='a file the wizard left Live in, a paper container'),
+        pytest.param({'TRADING_MODE': 'Live'}, 'trading_mode: ~', 'live', '4003',
+                     id='a file the wizard left a tilde in, a live container'),
+    ])
+    def test_end_to_end_on_the_shipped_template(self, tmp_path, compose, dotenv, before, mode, port):
+        box = Sandbox(tmp_path)
+        box.install_config_defaults()           # /home/trader/mmr/config_defaults, as in the image
+        if before is None:
+            was = shipped_template()            # what the entrypoint is about to install
+        else:
+            box.write_template(before, below=self.THE_OPERATORS_OWN)
+            was = box.trader_yaml.read_text()
+        environment = environment_in_the_sandbox(compose, dotenv, box)
+
+        run = box.run(box.entrypoint(start_mmr_stub=False), env=environment, until=container_services_are_up)
+
+        assert run.returncode is None, run.output
+        for module in LONG_LIVED:
+            given = run.launches()[module]['env']
+            assert (given['TRADING_MODE'], given['IB_SERVER_PORT'], given['TRADER_CONFIG']) == \
+                (mode, port, str(box.trader_yaml)), module
+        # the file a later process would read: its mode line - wherever it is, whatever it said -
+        # states the container's mode, a service resolves that mode from it, nothing else moved
+        now = box.trader_yaml.read_text()
+        assert mode_lines(box.trader_yaml) == [f'trading_mode: {mode}']
+        assert mode_resolved_without_a_variable(box.trader_yaml, box.home) == mode
+        assert lines_that_do_not_state_the_mode(now) == lines_that_do_not_state_the_mode(was)
+        assert run.banner('Trading mode:') == mode and set(run.probes()) == {('ib-gateway', port)}
