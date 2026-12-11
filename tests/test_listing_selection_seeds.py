@@ -22,7 +22,7 @@ import pytest
 
 from catalogue_harness import (
     AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, ES_JUN, ES_MAR, LIBRARY, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2,
-    Service, definition, details, listings, sdk_for,
+    TOKYO_4391, Service, definition, details, listings, sdk_for,
 )
 from trader.data.universe import Universe, UniverseAccessor
 
@@ -305,6 +305,78 @@ def test_ib_answering_a_conid_question_with_another_conid_is_refused(db):
     assert 'No exact contract' in refusal(lambda: sdk_for(service)._resolve_contract(111))
     asked, = service.ib_requests
     assert (asked.conId, asked.symbol) == (111, '')
+
+
+# ---------------------------------------------------------------------------
+# The listing predicate: a currency, an exchange and a security type are WHOLE
+# ---------------------------------------------------------------------------
+# The far misses above (ASX against NYSE, AUD against USD, a stock against an
+# option) do not show that the predicate compares whole values. These are the
+# near ones: a hint that is part of what the row carries, or holds it.
+
+def test_a_currency_that_is_part_of_a_listings_currency_or_holds_it_does_not_choose_the_listing(db):
+    """The catalogue has no currency filter, so BOTH stored BHP listings reach the SDK's
+    predicate whatever currency was typed, and the predicate alone decides. `AU` is not AUD and
+    `USDT` is not USD: with a part of a listing's currency, or a text that holds it, the order
+    is refused - it does not go out for the listing whose currency starts with, ends with or
+    contains the hint. IB is then asked for the currency as typed and lists nothing in it."""
+    service = Service(catalogue(db, asx_watch=[BHP_ASX], us_watch=[BHP_ADR]), ib=listings(BHP_ASX, BHP_ADR))
+    sdk = sdk_for(service)
+    assert sdk._resolve_contract('BHP', currency='AUD').conId == 4036812
+    near = ('AU', 'UD', 'U', 'AUDX', 'US', 'SD', 'USDT', 'XUSD')
+    for currency in near:
+        message = refusal(lambda: sdk._resolve_contract('BHP', currency=currency))
+        assert 'No exact contract' in message, f'currency {currency!r}: {message}'
+        assert 'No exact contract' in refusal(lambda: sdk.buy('BHP', quantity=140, market=True, currency=currency))
+    assert service.orders == []
+    assert {asked[3] for asked in service.asked_of_ib()} == set(near)
+
+
+def test_an_exchange_that_is_part_of_a_listings_venue_or_holds_it_does_not_choose_the_listing(db):
+    """The exchange is a requirement of the SDK's own predicate as well, not only of whoever
+    answered its question. Here IB answers every question about the ticker 4391 with the Tokyo
+    row whatever exchange was asked for - an answer NEAR the question, as a catalogue or a
+    gateway that matched venues loosely would give. `TSE` is Toronto: a prefix of the row's
+    venue and not the row's venue. It is refused, like SEJ, T, TSEJ2 and XTSEJ, and nothing is
+    ordered; `TSEJ`, whole and in either case, is the listing."""
+    service = Service(UniverseAccessor(db, LIBRARY), ib=lambda contract: [details(**TOKYO_4391)])
+    sdk = sdk_for(service)
+    assert sdk._resolve_contract('4391', exchange='TSEJ').conId == 128221987
+    assert sdk._resolve_contract('4391', exchange='tsej').conId == 128221987
+    for exchange in ('TSE', 'SEJ', 'T', 'TSEJ2', 'XTSEJ'):
+        message = refusal(lambda: sdk._resolve_contract('4391', exchange=exchange))
+        assert 'No exact contract' in message, f'exchange {exchange!r}: {message}'
+        assert 'No exact contract' in refusal(lambda: sdk.buy('4391', quantity=300, market=True, exchange=exchange))
+    assert service.orders == []
+
+
+def test_a_conid_that_is_part_of_the_conid_ib_answers_with_or_holds_it_is_refused(db):
+    """A conId with a digit dropped or added is another instrument or none. IB answers every
+    conId question with AAPL (265598): asked for 26559, 65598, 2655980 or 1265598 the row is not
+    the instrument asked for and nothing is ordered; asked for 265598 it is."""
+    service = Service(UniverseAccessor(db, LIBRARY), ib=lambda contract: [details(**AAPL)])
+    sdk = sdk_for(service)
+    for con_id in (26559, 65598, 2655980, 1265598):
+        assert 'No exact contract' in refusal(lambda: sdk._resolve_contract(con_id)), con_id
+        assert 'No exact contract' in refusal(lambda: sdk.sell(con_id, quantity=25, market=True)), con_id
+    assert service.orders == []
+    assert sdk._resolve_contract(265598).conId == 265598
+
+
+def test_a_security_type_that_is_part_of_a_rows_type_or_holds_it_is_not_that_type(db):
+    """IB's IOPT (a structured product) ends in OPT. IB answers a question about AAPL with an
+    IOPT row: asked for as an option it is refused - `OPT` is inside the row's type and is not
+    the row's type - and so is `OP`, `PT` and `IOPTS`; as IOPT, whole, it is the row."""
+    product = dict(con_id=900100, symbol='AAPL', exchange='FWB', primary='FWB', currency='EUR', sec_type='IOPT',
+                   multiplier='100')
+    service = Service(UniverseAccessor(db, LIBRARY), ib=lambda contract: [details(**product)])
+    sdk = sdk_for(service)
+    for sec_type in ('OPT', 'OP', 'PT', 'IOPTS'):
+        message = refusal(lambda: sdk._resolve_contract('AAPL', sec_type=sec_type))
+        assert 'No exact contract' in message, f'security type {sec_type!r}: {message}'
+    assert 'No exact contract' in refusal(lambda: sdk.sell('AAPL', quantity=25, market=True, sec_type='OPT'))
+    assert service.orders == []
+    assert sdk._resolve_contract('AAPL', sec_type='IOPT').conId == 900100
 
 
 def test_a_symbol_nobody_knows_is_refused(db):
