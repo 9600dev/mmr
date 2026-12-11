@@ -61,6 +61,45 @@ WHAT THEY DO NOT SAY
     The books are drawn up with the same two row readers the pairing uses
     (``fill_quantity_or_none``, ``fill_price_or_none``). What a reader may
     answer is stated by the reader's own contract, not by the books.
+
+    The count of unmatched sells is held to a range only: it is not negative
+    and there are not more of them than SELL rows. Inside that range a wrong
+    count passes - zero, for a ledger of nothing but sells with no lot -
+    because saying which SELL rows found no lot means replaying the pairing.
+    That each such row is counted, once, is held by the spec
+    (tests/invariants/test_fill_pairing.py), not here.
+
+    The books are totals per (strategy, instrument). A report can add up and
+    still be divided wrongly. None of these is constrained by the books; each
+    is held by the spec and by tests/test_fill_pairing_contracts.py:
+
+      * which SELL rows are merged into one closed trade, and so the number
+        of trades and each trade's ``fills`` (a BUY ends an exit's merge; rows
+        with no order key are never merged);
+      * the entry price shown on a trade;
+      * the instant a trade is stamped with (``closed_at``, its last fill),
+        which decides the day its PnL is reported under.
+
+    CrossHair explores the two row readers and the four steps in depth. It
+    barely enters the loop in ``_paired``, which runs over a symbolic list of
+    rows: of six defects seeded there it found one at the gate's budget
+    (unmatched sells counted twice) and reported the function clean for the
+    other five - among them a new lot holding twice the shares bought, which
+    a single BUY row turns into a contract error at runtime. For the loop the
+    evidence is the check that runs on every call and the Hypothesis
+    properties; a clean CrossHair run on ``_paired`` is not.
+
+WHAT THEY COST
+    The contracts run on every call: about 13 microseconds per fill row
+    against half a microsecond without them (a 20,000-row ledger pairs in
+    roughly 260 ms instead of 9 ms). That is nothing for a report a person
+    reads and too much for anything computed per tick or per order: this
+    module does not belong on a hot path.
+
+    The contract of ``fill_price_or_none`` reads the price a second time
+    (``float(price)``). A value whose ``__float__`` answers differently on
+    each call is refused where the uncontracted reader answered. Nothing the
+    event store hands over is such a value (a DuckDB DOUBLE, a float, None).
 """
 from __future__ import annotations
 
