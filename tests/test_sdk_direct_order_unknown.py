@@ -13,6 +13,18 @@ order again. That verdict was asserted nowhere: replaced by "order was not place
 it passed every test - and "not placed" is the sentence that makes a caller send
 the order a second time.
 
+``MMR.close_position`` - what `close` and every row of `close-all-positions`
+call - sends through the same order entry and has no such envelope: an RPC that
+raises leaves it as the exception (BUG-76 names those lines), and the CLI prints
+it. What is stated for a close in the last section is the half that must hold
+whatever is done about that: ONE order went to the order entry - the position's
+own, on the reducing side, for the size asked - nothing else was asked for, the
+caller was not told that it was submitted, and what the transport said (for the
+client's own timeout that includes "outcome UNKNOWN") reached the caller. A
+``close_position`` that sent the order again after a timeout passed every test
+before it: the second market close, once the first has filled, opens the
+opposite position.
+
 The SDK here is the real ``trader.sdk.MMR``; the fake is the RPC client under it.
 """
 from __future__ import annotations
@@ -24,8 +36,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from agent_surface_harness import (RecordingRpc, no_role_from_the_shell, nothing_leaves_the_process,  # noqa: F401
-                                   run_mmr, sdk_over)
+from agent_surface_harness import (TRADER_READS, AccountRpc, Holding, RecordingRpc, SentOrder,  # noqa: F401
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 
@@ -201,3 +213,130 @@ def test_whatever_the_answer_the_cli_sends_the_order_once(side, json_mode, answe
     result = run_mmr((['--json'] if json_mode else []) + argv, sdk)
     assert len(rpc.made('place_order_simple')) == 1
     assert result.returncode == (0 if answer == 'placed' else 1)
+
+
+# --------------------------------------------------------------------------- a close is a direct order too
+
+# A long, a short in Sydney with its ADR under the same ticker, a fractional holding.
+BOOK = (Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=14.0),
+        Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6, daily_pnl=-9.0),
+        Holding('BHP', 14094, 55.0, exchange='NYSE', primary='NYSE', price=57.3, daily_pnl=3.0),
+        Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=-20.0))
+
+# The ways the command names a position, each with the ONE order that closes what it named.
+CLOSES = {
+    'a long by its symbol': (['close', 'F', '--yes'], SentOrder(9599491, 'F', 'SELL', 100.0, True, None)),
+    'a short by its conId, where two listings share the ticker': (
+        ['close', 'BHP', '--conid', '4036812', '--yes'], SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)),
+    'part of a fractional holding': (
+        ['close', 'WDS', '--quantity', '3', '--yes'], SentOrder(500001, 'WDS', 'SELL', 3.0, True, None)),
+    'in json mode': (['--json', 'close', 'F', '--yes'], SentOrder(9599491, 'F', 'SELL', 100.0, True, None)),
+    'by the alias': (['c', 'WDS', '--yes'], SentOrder(500001, 'WDS', 'SELL', 7.5, True, None)),
+}
+
+# What the order's RPC ends in when it is not answered: the client's own verdict
+# once the request has left (its two wordings), and what a broken connection or a
+# failure on the far side comes back as.
+CLOSE_NOT_ANSWERED = {
+    "the client's timeout": TimeoutError('RPC place_order_simple timed out after 30s; outcome UNKNOWN'),
+    'the reply was lost after the request left': TimeoutError(
+        'RPC place_order_simple: reply unavailable after submission; outcome UNKNOWN'),
+    'the connection closed': ConnectionError('trader_service closed the connection'),
+    'the connection was reset': ConnectionResetError('Connection reset by peer'),
+    'a reply that cannot be read': RuntimeError('reply could not be decoded'),
+    'the socket is gone': OSError('Bad file descriptor'),
+}
+
+
+@pytest.mark.parametrize('answer', ANSWERS)
+@pytest.mark.parametrize('named', CLOSES)
+def test_whatever_the_answer_a_close_is_sent_once(named, answer):
+    """`close`, for every answer the server can give its order: ONE order reached the
+    order entry - the position's own conId, the reducing side, the size asked - and
+    nothing else was asked of trader_service: no second attempt after "failed" (an
+    UNKNOWN, a PARTIAL), no cancel, no other order entry."""
+    argv, closing_order = CLOSES[named]
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: ANSWERS[answer]())
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == (0 if answer == 'placed' else 1)
+
+
+@pytest.mark.parametrize('ending', CLOSE_NOT_ANSWERED)
+@pytest.mark.parametrize('named', CLOSES)
+def test_a_close_that_is_not_answered_is_sent_once_and_the_caller_hears_what_the_transport_said(named, ending):
+    """`close X --yes` whose order is not answered, in every way a call can end
+    without an answer. The order may be working: it went to the order entry ONCE
+    (sent again, the second market close opens the opposite position as soon as the
+    first has filled), nothing else was asked for, the command failed, it did not
+    say "submitted" or that nothing was sent - and the transport's own words, which
+    for the client's timeout are "outcome UNKNOWN", reached the caller."""
+    argv, closing_order = CLOSES[named]
+    error = CLOSE_NOT_ANSWERED[ending]
+    rpc = AccountRpc(BOOK, place_order_simple=_never_answers(error))
+    result = run_mmr(argv, sdk_over(rpc))
+    assert rpc.orders == [closing_order]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert result.returncode == 1
+    assert str(error) in result.flat
+    assert 'submitted' not in result.flat and not _says_nothing_was_sent(result.flat)
+
+
+_held = st.one_of(st.integers(min_value=1, max_value=250_000).map(float),
+                  st.floats(min_value=1e-4, max_value=5e4, allow_nan=False, allow_infinity=False))
+
+
+@settings(max_examples=120, deadline=None)
+@given(size=_held, short=st.booleans(),
+       failure=st.sampled_from([TimeoutError, ConnectionError, RuntimeError, ValueError, KeyError, OSError]),
+       message=st.text(max_size=60))
+def test_whatever_was_raised_the_sdk_makes_one_attempt_at_a_close(size, short, failure, message):
+    """``MMR.close_position`` itself, for a long or a short of any size and every
+    exception the transport can raise, with any text in it - text that says it
+    timed out, text that says the order was refused: ONE attempt, on the reducing
+    side, for the size held, nothing through any other entry, and never a success.
+    (Today the exception reaches the caller as it is; an SDK that answered UNKNOWN
+    instead, as it does for buy and sell, satisfies this as well.)"""
+    held = -size if short else size
+    rpc = AccountRpc([Holding('BHP', 4036812, held, currency='AUD', exchange='ASX', primary='ASX', price=41.6)],
+                     place_order_simple=_never_answers(failure(message)))
+    try:
+        outcome = sdk_over(rpc).close_position('BHP', con_id=4036812)
+    except Exception as raised:
+        outcome = raised
+    assert rpc.orders == [SentOrder(4036812, 'BHP', 'BUY' if short else 'SELL', size, True, None)]
+    assert rpc.more_than_reads == ['place_order_simple']
+    assert isinstance(outcome, failure) or not outcome.is_success()
+
+
+def test_nothing_else_was_asked_for_counts_every_call_that_is_not_a_read():
+    """The reader the statements above (and statement 4 of
+    tests/invariants/test_close_all_liquidation.py) rely on: the account's reads are
+    left out; an order through ANY entry of the service, a cancel and a call nobody
+    has heard of are counted, in the order they were made - also the one that was
+    not answered."""
+    rpc = AccountRpc(BOOK, place_standalone_order=_never_answers(CLOSE_NOT_ANSWERED["the client's timeout"]))
+    rpc.get_status()
+    rpc.get_portfolio_summary()
+    rpc.cancel_all()
+    rpc.list_strategy_holdings(500001)
+    with pytest.raises(TimeoutError):
+        rpc.place_standalone_order(contract=None, action='SELL', quantity=7.5, order_type='MKT')
+    rpc.close_strategy_holding('orb_wds', 500001, 'mmr close')
+    rpc.an_endpoint_added_tomorrow()
+    assert rpc.more_than_reads == ['cancel_all', 'place_standalone_order', 'close_strategy_holding',
+                                   'an_endpoint_added_tomorrow']
+    assert rpc.orders == []                              # none of it went through the direct order entry
+
+
+def test_what_the_harness_leaves_out_as_a_read_is_a_read_of_the_real_service():
+    """Each endpoint ``more_than_reads`` leaves out is one the service itself classes
+    READ - in the table of tests/test_rpc_surface_classification.py, which is held
+    to the real @rpcmethod set. Nothing that can send, cancel or change anything
+    is on the list, and none can be put there without failing here."""
+    from test_rpc_surface_classification import READ, TRADER_ENDPOINTS
+    assert TRADER_READS, 'nothing is listed as a read'
+    classed = {name: TRADER_ENDPOINTS.get(name, ('not an endpoint of trader_service',))[0] for name in TRADER_READS}
+    assert classed == dict.fromkeys(TRADER_READS, READ)
+    assert not {'cancel_all', 'place_order_simple'} & TRADER_READS
