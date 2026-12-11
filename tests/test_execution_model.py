@@ -1886,7 +1886,7 @@ _shown('FN-A: a conversion places what was left of an order as the reported posi
        [('I10/legs SIMX cover=60 grant=30 opened=30 opening=30 owed=60 own=40 position=60 reducing=60 working=40 '
          '| ok SUBMITTED', 'FN-A'),
         ('I1b/value SIMX beyond=30 cover=60 grant=30 needed=300 opening=30 owed=60 position=60 reducing=60 sent=90 '
-         '| ok no-row', 'FN-A')],
+         '| ok SUBMITTED', 'FN-A')],
        [('the position report had caught up when the conversion was asked', 1, _position('reported', 60.0), []),
         ('not all of what was left of the order went out', 1, _numbers(sent=60.0), []),
         ('the risk gate did approve something, and too little', 1, _evidence(approvals=(S.Approval(10.0),)), []),
@@ -1902,7 +1902,7 @@ _shown('FN-A: after a conversion, its replacement stands where the stale exit st
          'working=40 orders=2 | ok SUBMITTED', 'FN-A'),
         ('I2/now SIMX cover_now=60 executable=80 position_now=60 orders=2', 'FN-A'),
         ('I2/now SIMX cover=60 cover_now=60 executable=80 owed=40 own=40 position=60 position_now=60 reducing=40 '
-         'working=40 orders=2 | ok no-row', 'FN-A'),
+         'working=40 orders=2 | ok SUBMITTED', 'FN-A'),
         ('I2/now SIMX cover_now=60 executable=80 position_now=60 orders=2', 'FN-A')],
        [('more stands outside the envelope than the stale exit can trade', 2, _numbers(executable=500.0), []),
         ('the exit beside it was sent when the position report had caught up: it is no stale exit', 2,
@@ -1930,7 +1930,7 @@ _shown('FN-J: a conversion to market does not say what its replacement displaced
        'path\'s answer: the waiting stop of another entry, cancelled to make room for the market order, is not '
        'named',
        'conversions/nominal/long-100/prompt/d3', 'simple.sell-100-lmt approve.buy-100-lmt.stop to-market',
-       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=100 orders=1 | ok no-row',
+       [('I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 working=100 orders=1 | ok SUBMITTED',
          'FN-J')],
        [('the answer names an order it cancelled', 0, _report(disclosed=(999,)), []),
         ('the conversion failed', 0, _report(ok=False), []),
@@ -2045,7 +2045,7 @@ _shown('FN-G: a conversion to market brings back the stop the operator had cance
        'finds the cancelled stop among the trades (it does not ask what became of it) and attaches it to the '
        'market order, at its old trigger',
        'conversions/nominal/long-100/prompt/d3', 'approve.buy-100-lmt.stop cancel.newest to-market',
-       [('I10/legs SIMX grant=100 opened=100 opening=100 position=100 orders=1 | ok no-row', 'FN-G')],
+       [('I10/legs SIMX grant=100 opened=100 opening=100 position=100 orders=1 | ok SUBMITTED', 'FN-G')],
        [('the stop of the order was working when the conversion began', 0, _orders('before', done=False), []),
         ('the conversion was asked with a stop: the order it converts had a working one', 0,
          _action(legs=('STP',)), []),
@@ -2059,7 +2059,7 @@ _shown('FN-G: ... and one that an exit had displaced', 'FN-G',
        'is working, and the entry is converted to market: the stop comes back with it, a second claim on the '
        'shares the exit already has',
        'conversions/nominal/long-100/prompt/d3', 'approve.buy-100-lmt.stop simple.sell-100-lmt to-market',
-       [('I10/legs SIMX grant=100 opened=100 opening=100 position=100 orders=1 | ok no-row', 'FN-G')],
+       [('I10/legs SIMX grant=100 opened=100 opening=100 position=100 orders=1 | ok SUBMITTED', 'FN-G')],
        [('the stop that went out is on the side of the entry: it is no stop of that order', 0,
          _legs_sent(side='BUY'), [])])
 

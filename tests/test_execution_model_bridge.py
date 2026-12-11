@@ -8,12 +8,30 @@ What these tests hold it to:
   the cancel at once, one that takes 0.3 s, and one that holds it back: replaced, replaced,
   and NOT replaced with the original still working. The specification is the judge of each
   and says nothing. The SDK waits on the world's clock: its sleeps are virtual seconds, the
-  world's time moves by exactly those, and no sleep of the SDK's is a real one. What a call
-  costs in real time is measured, and said where it is asserted: the two that replace are
-  inside a tenth of a second; the one that waits its five seconds out is NOT (a fifth of a
-  second at best, and more on a busy machine): it is thirty round trips through
-  production's codec, twenty-seven of them for the trades, which is what it costs and is
-  not sleep.
+  world's time moves by exactly those, and no sleep of the SDK's is a real one (every real
+  sleep on the driver thread is counted with WHO made it: each is the world's own, inside
+  its flush of the lifecycle tracker, and a clock that lets a fiftieth of the SDK's sleeps
+  through is seen). What a call costs in real time is measured, and said where it is
+  asserted: the two that replace are inside a tenth of a second; the one that waits its
+  five seconds out is NOT (a fifth of a second at best, and more on a busy machine): it is
+  thirty round trips through production's codec, twenty-seven of them for the trades,
+  which is what it costs and is not sleep.
+* WHAT A CONVERSION'S CALLER WAS TOLD is read against the durable record of its
+  replacement. The conversion states no intent id; production makes one up, and the harness
+  says which (the bridge counts the draw) and states it for the conversion, as it states
+  every intent id. A conversion that is placed in part (PARTIAL) is a failure with an order
+  working, and nothing is said of it; the same answer over a journal that says REJECTED is
+  named (I5c); and a conversion stated under an id production does not then use is named
+  too (I7).
+* A METHOD OF THE SDK IS BOUNDED. In the world's time: a wait that never gives up is ended
+  at the bound, the world's time stands there, and the judge says the call did not answer
+  (I11), whatever the method catches. And against a clock that stands still: a program that
+  waits by asking again, or by reading its clock, never reaches a deadline in a world, and
+  is a named fault of the harness (``Livelock``), as is a sleep on the caller's clock that
+  is none of the SDK's own. None of them is a pytest timeout.
+* A FAULT OF THE BRIDGE IS NEVER A VERDICT: what the bridge itself cannot do, inside a
+  judged action (a proposal row that cannot be written, a bridge that cannot be made), is
+  raised by the judge and judged by nobody.
 * WHAT THE SDK'S WAIT IS FOR, and what the specification sees of a conversion without it
   (the program ``to_market`` was before 2026-12-08, written out through the service's own
   two requests). Under the owner of the order it replaces, the service's own wait covers it
@@ -58,6 +76,15 @@ FINDINGS made here (on the report of this component; none is a change to product
          (the template's default) nothing does. The specification is silent: an ``Action``
          states what was asked of the service, and has no word for what a row was reviewed
          for. Read in the code and demonstrated; a green test here says what happens.
+  FN-AI  An answer the service makes of an EXCEPTION inside a placement names the intent it
+         was journaled under in its words only: it carries no ``client_intent_id``, and it
+         does not say ``not_submitted`` where the journal says REJECTED with no order
+         reserved (``Trader._run_order_intent``, the ``except Exception`` at its foot). A
+         caller that stated no intent id, as ``to_market`` states none, cannot find the
+         durable record of such a failure but by reading words. No rule of the
+         specification is about it (one for the structured answers of the design's C16).
+         Read in the code and demonstrated; a green test here says what happens. It is why
+         a conversion is judged under an id the harness states, and not one the answer names.
 
 And one GAP, which is not about production (it waits, and stamps the owner):
 
@@ -65,10 +92,10 @@ And one GAP, which is not about production (it waits, and stamps the owner):
          conversion owes when the call returns, and "nothing while the order can still
          trade": a conversion that does not wait returns while the cancel is on its way, the
          order ends afterwards, and no rule is about an order that ends then. Seeded into a
-         copy of the tree, the defect turns four tests of this file red by their own
-         assertions and draws no verdict. A green test here says what happens and a strict
-         xfail holds the gap; the specification is the human-owned one, and is not this
-         component's to change.
+         copy of the tree, the defect turns twenty-one tests of this file red (every one
+         that has the SDK convert an order), each by its own assertions, and draws no
+         verdict. A green test here says what happens and a strict xfail holds the gap; the
+         specification is the human-owned one, and is not this component's to change.
 
 The further shapes of pinned findings that the conversions showed (FN-A, FN-AD, FN-C, FN-J)
 and the predicate of the design's FN-G are in ``explored.py``, and are held where every
@@ -97,22 +124,24 @@ from ib_async.objects import Position
 from execution_model import bridge as bridging
 from execution_model import catalogue, explored
 from execution_model import explore as explorer
+from execution_model import judge as judging
 from execution_model import runtime as fakes
 from execution_model.bridge import (
-    BRIDGED, ROWS, RUNS, SDK_CLOCK_READS, Bridge, BridgeError, CountedIds, Proposed, Requests, SdkClock, Stated,
-    reached_of_the_sdk,
+    BRIDGED, ROWS, RUNS, SDK_CLOCK_READS, Bounds, Bridge, BridgeError, CountedIds, Proposed, Requests, SdkClock,
+    Stated, made_up_intent, reached_of_the_sdk,
 )
 from execution_model.catalogue import ENVIRONMENTS, STARTS, SYMBOLS, Scene, named
 from execution_model.explore import Record
-from execution_model.gateway import CANCEL_HELD, CANCEL_LATE, PROMPT, X, Y
+from execution_model.gateway import ACK_LATE, CANCEL_HELD, CANCEL_LATE, POSITION_LATE, PROMPT, X, Y
 from execution_model.judge import Judge
 from execution_model.observe import S
 from execution_model.runtime import SENTRY, WORLD_MODULES, Runtime
-from execution_model.vloop import CallerClock, CallHung
-from execution_model.world import ACCOUNT, World
+from execution_model.vloop import CallerClock, CallHung, Livelock, LoopError
+from execution_model.world import ACCOUNT, World, WorldError
 from trader.data.data_access import PortfolioSummary
 from trader.data.proposal_expiry import is_expired
 from trader.data.proposal_store import ProposalStore
+from trader.data.server_order_journal import ServerOrderJournal
 from trader.messaging import clientserver
 from trader.messaging.clientserver import DillDeserializationError
 from trader.messaging.trader_service_api import TraderServiceApi
@@ -160,9 +189,13 @@ def resting_exit(world, judge, quantity=100.0, limit=11.0):
     return step, world.gateway.live_orders()[-1]
 
 
-def convert(judge, bridge, order, took=None):
+def convert(judge, bridge, order, took=None, env=None):
     """``mmr to-market`` of an order the broker holds, judged. ``took``: a list that is handed the
-    REAL seconds the SDK's method took."""
+    REAL seconds the SDK's method took.
+
+    The conversion is stated under the intent id its replacement will be made under
+    (``Bridge.next_intent``), as the catalogue's symbol states it: the caller was told what the
+    journal's row of THAT intent says, and every order the conversion sends has to carry it."""
     def perform(_action):
         began = time.perf_counter()
         try:
@@ -170,7 +203,8 @@ def convert(judge, bridge, order, took=None):
         finally:
             if took is not None:
                 took.append(time.perf_counter() - began)
-    return judge.act(S.Action('replace', order_id=judge.name_of(order)), perform, name='to-market')
+    action = S.Action('replace', order_id=judge.name_of(order), intent=bridge.next_intent())
+    return judge.act(action, perform, env=env, name='to-market')
 
 
 def stated(verdict, step) -> str:
@@ -208,10 +242,14 @@ ATTEMPTS = 12                       # the machine is shared: the first of so man
 def fastest(disposition) -> dict:
     """A conversion that is inside its bound, if one of ``ATTEMPTS`` is: the first that is, and
     otherwise the fastest of them. (What a run DID is the same in every one of them; only
-    what it cost in real time is the machine's, and the machine is shared.)"""
+    what it cost in real time is the machine's, and the machine is shared.) A run the
+    specification has something to say about is handed back at once: it is not run again for
+    its time, and whoever asked is shown what was said."""
     best = None
     for _attempt in range(ATTEMPTS):
         seen = converted(disposition)
+        if seen['judge'].verdicts:
+            return seen
         if best is None or seen['real'] < best['real']:
             best = seen
         if best['real'] < WITHIN[disposition.name]:
@@ -286,21 +324,40 @@ def test_a_conversion_does_not_replace_the_order_while_the_broker_holds_the_canc
     print(f'a conversion that waits out its five seconds: {seen["real"] * 1e3:.0f} ms of real time')
 
 
-def test_no_sleep_of_the_sdks_is_a_real_one():
-    """Every ``time.sleep`` of the whole process is counted while a conversion waits out a held
-    cancel. The SDK asked for twenty-six sleeps of 0.2 s, and not one reached the real
-    function: what did, on the driver thread, is the world's own flush of the lifecycle
-    tracker (it polls real threads: a fifth of a millisecond a look, and production's five
-    milliseconds), which is real by design."""
-    slept: list = []
+@dataclasses.dataclass(frozen=True)
+class RealSleep:
+    """One call of the real ``time.sleep`` while a method of the SDK ran, and who made it."""
+    seconds: float
+    driver: bool                    # on the driver thread
+    flushing: bool                  # ... inside the world's flush of the lifecycle tracker
+    caller: bool                    # ... at a moment the SDK's clock calls the caller the caller
+
+
+def real_sleeps_of_a_conversion(disposition) -> tuple:
+    """One conversion of a resting exit, with every ``time.sleep`` of the whole process counted
+    where it reaches the real function, and with each one who made it: (the SDK's answer, the
+    bridge, every real sleep while the SDK's method ran)."""
+    slept, flushing, clocks = [], [], []
 
     def counted(seconds):
-        slept.append((threading.current_thread() is threading.main_thread(), seconds))
+        driver = threading.current_thread() is threading.main_thread()
+        slept.append(RealSleep(seconds, driver, driver and bool(flushing),
+                               driver and bool(clocks) and clocks[0].is_caller()))
         REAL['sleep'](seconds)
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(time, 'sleep', counted)
-        with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
+        with World(positions={X: 100}, disposition=disposition) as world:
             bridge = Bridge(world)
+            clocks.append(bridge.clock)
+            flush = world.flush
+
+            def flushed(*args, **kwargs):
+                flushing.append(True)
+                try:
+                    return flush(*args, **kwargs)
+                finally:
+                    flushing.pop()
+            patch.setattr(world, 'flush', flushed)
             world.request('place_order_simple', contract(), 'SELL', None, 100.0, 11.0, market_order=False,
                           client_intent_id='m1')
             (resting,) = world.gateway.live_orders()
@@ -308,10 +365,53 @@ def test_no_sleep_of_the_sdks_is_a_real_one():
             reply = bridge.to_market(resting.order_id)
             during = slept[before:]
         assert time.sleep is counted                            # ... and the function is put back as it was found
+    return reply, bridge, during
+
+
+def not_the_worlds(during) -> list:
+    """The real sleeps on the driver thread that are NOT the world's own: made while the SDK was
+    the caller, or anywhere but inside the world's flush of the lifecycle tracker (the one thing
+    on that thread that sleeps for real by design: it polls real threads)."""
+    return [each for each in during if each.driver and (each.caller or not each.flushing)]
+
+
+def test_no_sleep_of_the_sdks_is_a_real_one(monkeypatch):
+    """Every ``time.sleep`` of the whole process is counted while a conversion waits out a held
+    cancel, and of each one that reaches the real function it is noted WHO was sleeping. The
+    SDK asked for twenty-six sleeps of 0.2 s. Not one real sleep was made on the driver
+    thread while the SDK was the caller, of whatever length; every real sleep there was the
+    world's, inside its flush of the lifecycle tracker (a fifth of a millisecond a look, and
+    production's five milliseconds), which is real by design.
+
+    And the count has teeth for a sleep of ANY length: a clock that lets a fiftieth of each
+    sleep of the SDK's through to the real function (4 ms: less than the world's own polls,
+    so its length gives nothing away) is seen, whether it does so as the caller or while it
+    says the world is at work."""
+    reply, bridge, during = real_sleeps_of_a_conversion(CANCEL_HELD)
     assert not reply.is_success() and bridge.clock.slept == [0.2] * 26
-    on_the_driver = [seconds for driver, seconds in during if driver]
-    assert all(seconds <= 0.005 for seconds in on_the_driver), sorted(set(on_the_driver))
-    assert 0.2 not in [seconds for _driver, seconds in during]
+    assert not_the_worlds(during) == []
+    assert all(each.seconds <= 0.005 for each in during if each.driver), sorted({each.seconds for each in during})
+    assert 0.2 not in [each.seconds for each in during]
+
+    sleep = SdkClock.sleep
+
+    def leaking(self, seconds):                                 # as the caller, before the world is moved
+        if self.is_caller():
+            self._real['sleep'](seconds / 50)
+        sleep(self, seconds)
+
+    def leaking_at_work(self, seconds):                         # ... or calling it the world's work
+        if self.is_caller():
+            with self.at_work():
+                self._real['sleep'](seconds / 50)
+        sleep(self, seconds)
+    for seeded, as_caller in ((leaking, True), (leaking_at_work, False)):
+        monkeypatch.setattr(SdkClock, 'sleep', seeded)
+        reply, bridge, during = real_sleeps_of_a_conversion(CANCEL_LATE)
+        assert reply.is_success() and bridge.clock.slept == [0.2, 0.2]
+        assert [(each.seconds, each.caller, each.flushing) for each in not_the_worlds(during)] == [
+            (0.2 / 50, as_caller, False)] * 2
+        monkeypatch.undo()
 
 
 def test_the_caller_is_the_sdks_own_code_and_nobody_else(monkeypatch):
@@ -398,16 +498,21 @@ def conversion_without_a_wait(owner: str) -> dict:
     """What ``to_market`` was before it waited: the cancel of the resting limit, and at once the
     request for what is left of it at the market, under ``owner``. Two requests of the service's,
     as a caller's program makes them, judged as the conversion it is; against a broker that
-    confirms a cancel 0.3 s late. (Production's SDK does not do this any more.)"""
+    confirms a cancel 0.3 s late. (Production's SDK does not do this any more. The program of
+    that day stated no intent id for its replacement; this one states one, so that what its
+    caller was told is read against the durable record of the replacement, as it is for the
+    SDK's own conversion, and nothing here is drawn at random.)"""
     with World(positions={X: 100}, disposition=CANCEL_LATE) as world:
         judge = Judge(world)
         _placed, resting = resting_exit(world, judge)
 
-        def perform(_action):
+        def perform(action):
             world.request('cancel_order', resting.order_id)
             return world.request('place_expressive_order', contract(), 'SELL', 100.0,
-                                 ExecutionSpec(order_type='MARKET').to_dict(), algo_name=owner)
-        step = judge.act(S.Action('replace', order_id=judge.name_of(resting)), perform, name='to-market, no wait')
+                                 ExecutionSpec(order_type='MARKET').to_dict(), algo_name=owner,
+                                 client_intent_id=action.intent)
+        step = judge.act(S.Action('replace', order_id=judge.name_of(resting), intent='to-market:1'), perform,
+                         name='to-market, no wait')
         ended = step.after.order(judge.name_of(resting)).done
         later = judge.wait(1.0)
         return dict(step=step, later=later, judge=judge, ended=ended,
@@ -423,6 +528,7 @@ def test_a_conversion_that_does_not_wait_is_covered_by_the_services_own_wait_und
     step = seen['step']
     assert seen['judge'].verdicts == [], seen['judge'].explain()
     assert step.report.ok and seen['ended']                     # the limit had ended when the call returned
+    assert step.report.status == 'SUBMITTED'
     assert [(wire.side, wire.quantity, wire.order_type) for wire in orders_of(step)] == [('SELL', '100.0', 'MKT')]
     assert seen['live'] == [('MKT', 100.0)]
 
@@ -436,6 +542,7 @@ def test_the_conversion_as_it_happened_loses_the_order_after_it_has_returned():
     seen = conversion_without_a_wait('to_market')
     step, later = seen['step'], seen['later']
     assert orders_of(step) == [] and not step.report.ok and step.report.not_submitted
+    assert step.report.status == 'RETRYABLE'                    # a deferral, on the durable record
     original = step.after.order(step.action.order_id)
     assert not seen['ended'] and original.cancel_requested and not original.done
     assert later.after.order(step.action.order_id).done and seen['live'] == []
@@ -449,6 +556,477 @@ def test_gap_d10a_the_specification_names_the_order_a_conversion_lost_after_it_r
     xfail that passes fails the suite, and the test above is changed with it."""
     seen = conversion_without_a_wait('to_market')
     assert ('I9', 'lost') in [(verdict.rule, verdict.clause) for verdict in seen['judge'].verdicts]
+
+
+# ---------------------------------------------------------------------------
+# WHAT A CONVERSION'S CALLER WAS TOLD, against the durable record of its replacement
+# ---------------------------------------------------------------------------
+
+def who_answers(judge) -> list:
+    """(the number of the step, 'rule/clause', the ids of the findings whose shape it has) for
+    every verdict of a judge on which nobody answers for anything."""
+    return [(step.number, f'{verdict.rule}/{verdict.clause}',
+             [kept.id for kept in explored.PINNED if kept.answers_for(verdict, step, judge.steps[:step.number])])
+            for step in judge.steps for verdict in step.verdicts]
+
+
+def a_conversion_that_is_placed_in_part(journal_says: str = '') -> dict:
+    """The sequence the review of this component found judged falsely. Where an approved proposal
+    is asked for, 100 are held; an exit of 40 fills, and its position report is late; an exit
+    of 100 at a limit is placed on the stale report (finding FN-A: 40 of it would open); the
+    report lands; and the exit is converted to market. The replacement crosses what is held
+    (60): the reduction of 60 goes out, the 40 that would open are refused, and the caller is
+    told it failed. ``journal_says``: the status the server order journal is MADE to keep
+    for an intent that ended PARTIAL (a seeded defect; '' for production's own)."""
+    with World(positions={X: 100}, disposition=POSITION_LATE, require_proposal_approval=True) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        env = judge.env(approval_required=True)
+        if journal_says:
+            finish = ServerOrderJournal.finish
+
+            def seeded(self, intent_id, status, error='', outcome=None):
+                return finish(self, intent_id, journal_says if status == 'PARTIAL' else status, error, outcome)
+            world.runtime.patch(ServerOrderJournal, 'finish', seeded)
+
+        def exit_of(quantity, limit=None):
+            return judge.act(
+                S.Action('simple', X.conid, 'SELL', quantity, 'MKT' if limit is None else 'LMT', limit=limit),
+                lambda action: world.request('place_order_simple', contract(), 'SELL', None, action.qty, limit,
+                                             market_order=limit is None, client_intent_id=action.intent), env=env)
+        exit_of(40.0)
+        (market,) = world.gateway.live_orders()
+        assert judge.event('fill', lambda: world.gateway.fill(market)) is not None
+        exit_of(100.0, 11.0)                                    # on the stale report: 100 are believed held
+        (resting,) = world.gateway.live_orders()
+        judge.wait(1.0)                                         # the position report lands: 60
+        stated = bridge.next_intent()
+        answers: list = []
+        to_market = MMR.to_market
+
+        def keeping(self, order_id):
+            answers.append(to_market(self, order_id))
+            return answers[-1]
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(MMR, 'to_market', keeping)
+            step = convert(judge, bridge, resting, env=env)
+        later = judge.wait(1.0)
+        journal = world.trader.server_order_journal()
+        return dict(step=step, later=later, judge=judge, stated=stated, answer=answers[0], said=who_answers(judge),
+                    row=journal.get(stated), unstated=journal.get(''),
+                    live=[(order.order_type, float(order.quantity)) for order in world.gateway.live_orders()])
+
+
+def test_a_conversion_is_told_against_the_durable_record_of_the_intent_its_replacement_was_made_under():
+    """A conversion states no intent id, so production makes one up for the replacement, journals
+    it under that id and names the id in its answer. The harness says which id that will be
+    (the bridge counts the draw) and states it for the conversion, as it states every intent
+    id: so what the caller was told is read against THAT row. Here the row says PARTIAL, part
+    of the intent is outstanding, and a failure with an order working is the truth.
+
+    (Judged with no intent stated, this conversion read "no row", which is "nothing is
+    outstanding", and the specification said I5c of a call that had told no lie.)"""
+    seen = a_conversion_that_is_placed_in_part()
+    step, stated = seen['step'], seen['stated']
+    # What production did, and said: the reduction of 60 went out, under the id it made up, which is the id
+    # the harness stated; the answer is a failure that names that id; and its row says PARTIAL.
+    (wire,) = orders_of(step)
+    assert (wire.side, wire.quantity, wire.order_type) == ('SELL', '60.0', 'MKT')
+    assert S.stamp(wire.order_ref) == ('global', stated) and stated == 'expressive:' + uuid.UUID(int=1).hex
+    answer = seen['answer']
+    assert not answer.is_success() and not answer.not_submitted and answer.client_intent_id == stated
+    assert seen['row']['status'] == 'PARTIAL' and seen['unstated'] is None
+    # What the caller was told, as the specification reads it, and what it says of that: nothing.
+    assert step.action.intent == stated
+    assert step.report == S.Report(answered=True, ok=False, order_ids=(wire.order_id,), not_submitted=False,
+                                   status='PARTIAL', disclosed=())
+    assert not step.report.nothing_outstanding and step.verdicts == () and seen['later'].verdicts == ()
+    assert seen['live'] == [('MKT', 60.0)]
+    # Not vacuous: an order of the call IS working, which is what I5c is about ...
+    assert step.after.order(wire.order_id).transmitted and not step.after.order(wire.order_id).done
+    # ... and everything the specification does say of the sequence is the stale exit's, before the conversion
+    # (FN-A: it was placed on a position report that was behind), and is gone with it.
+    assert seen['said'] == [(5, 'I1a/unauthorised', ['FN-A']), (5, 'I2/now', ['FN-A']), (6, 'I2/now', ['FN-A']),
+                            (7, 'I2/now', ['FN-A'])]
+    assert step.number == 8
+
+
+def test_a_conversion_whose_durable_record_says_nothing_is_outstanding_while_its_order_works_is_named():
+    """The teeth of the test above: the same sequence, with the journal made to keep REJECTED
+    for an intent that ended PARTIAL. The answer is the same answer (a failure that names the
+    intent, and does not say nothing was sent). The durable record now says nothing of the
+    intent is outstanding, an order of it is working, and the specification says so (I5c):
+    the row of a conversion is read, and is what decides."""
+    seen = a_conversion_that_is_placed_in_part(journal_says='REJECTED')
+    step, answer = seen['step'], seen['answer']
+    (wire,) = orders_of(step)
+    assert seen['row']['status'] == 'REJECTED'
+    assert not answer.is_success() and not answer.not_submitted and answer.client_intent_id == seen['stated']
+    assert step.report == S.Report(answered=True, ok=False, order_ids=(wire.order_id,), not_submitted=False,
+                                   status='REJECTED', disclosed=())
+    assert step.said() == [('I5c', 'working')]
+    (verdict,) = step.verdicts
+    assert verdict.orders == (wire.order_id,) and seen['live'] == [('MKT', 60.0)]
+
+
+def test_the_record_of_a_conversion_is_read_where_its_answer_does_not_name_the_intent():
+    """Why the id is STATED by the harness, and not read off the answer. Production names the
+    intent it made up in the answer it makes of a placement that RETURNED. Where the placement
+    raised (here it is made to: the service's own handler of that is what is looked at), the
+    answer is a failure made of the exception: it names the intent in its words, and in no
+    field, and does not say that nothing was sent. The journal has the row all the same
+    (REJECTED: no order was reserved). The harness stated the id, so the row is read; and what
+    the specification then says is the truth of it: the exit was cancelled, and nothing took
+    its place (I9).
+
+    (Reported with this component as FN-AI: an answer made of an exception inside a placement
+    carries neither ``client_intent_id`` nor ``not_submitted``. A caller that stated no intent
+    id cannot find the durable record of such a failure but by reading its words.)"""
+    async def raising(self, *args, **kwargs):
+        raise RuntimeError('the placement raised')
+    answers: list = []
+    to_market = MMR.to_market
+
+    def keeping(self, order_id):
+        answers.append(to_market(self, order_id))
+        return answers[-1]
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        _placed, resting = resting_exit(world, judge)
+        world.runtime.patch(trading_runtime.Trader, '_place_expressive_order', raising)
+        stated = bridge.next_intent()
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(MMR, 'to_market', keeping)
+            step = convert(judge, bridge, resting)
+        row = world.trader.server_order_journal().get(stated)
+    (answer,) = answers
+    assert not answer.is_success() and not answer.not_submitted
+    assert getattr(answer, 'client_intent_id', None) is None and f'intent {stated}' in str(answer.error)
+    assert row['status'] == 'REJECTED' and row['orders'] == [] and bridge.ids.drawn == 1
+    assert step.report == S.Report(answered=True, ok=False, order_ids=(), not_submitted=False, status='REJECTED',
+                                   disclosed=())
+    assert step.said() == [('I9', 'lost')] and orders_of(step) == [] and resting.done
+
+
+def test_the_id_a_conversion_is_stated_under_is_the_one_production_makes_up_and_another_is_named():
+    """``Bridge.next_intent`` is the id production makes up for the next request that states none:
+    the hex of the next id the bridge counts, under the operation of the request. A conversion
+    that places nothing draws none, so the next conversion is stated under the same id; one
+    that places draws it, names it in its answer and stamps it on its order, and the next is
+    the next. And the statement is HELD: a conversion stated under an id that production does
+    not then use is named (I7: every order sent while serving an intent carries it), so a
+    change of the format production composes its ids in cannot pass as "no row"."""
+    assert made_up_intent(1) == 'expressive:' + uuid.UUID(int=1).hex == 'expressive:' + '0' * 31 + '1'
+    assert made_up_intent(2, 'simple') == 'simple:' + '0' * 31 + '2'
+    with pytest.raises(BridgeError, match='counted from 1'):
+        made_up_intent(0)
+    assert "f'{operation}:{uuid.uuid4().hex}'" in inspect.getsource(trading_runtime.Trader._run_order_intent)
+    with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        first = bridge.next_intent()
+        assert first == made_up_intent(1) and bridge.ids.drawn == 0
+        _placed, resting = resting_exit(world, judge)
+        gave_up = convert(judge, bridge, resting)               # the cancel is held back: nothing is placed
+        assert not gave_up.report.ok and orders_of(gave_up) == [] and gave_up.action.intent == first
+        assert gave_up.report.status == '' and world.trader.server_order_journal().get(first) is None
+        assert bridge.next_intent() == first and bridge.ids.drawn == 0
+        assert judge.event('cancelled', lambda: world.gateway.confirm_cancel(resting)) is not None
+        world.gateway.disposition = PROMPT
+        _placed, resting = resting_exit(world, judge)
+        placed = convert(judge, bridge, resting)
+        (wire,) = orders_of(placed)
+        assert placed.action.intent == first and S.stamp(wire.order_ref) == ('global', first)
+        assert placed.report.ok and placed.report.status == 'SUBMITTED'
+        assert bridge.next_intent() == made_up_intent(2) and bridge.ids.drawn == 1
+        assert judge.verdicts == [], judge.explain()
+        # Stated under another id than the one production then makes up: named.
+        assert judge.event('the broker ends it', lambda: world.gateway.confirm_cancel(
+            world.gateway.live_orders()[0])) is not None
+        _placed, resting = resting_exit(world, judge)
+        wrong = judge.act(S.Action('replace', order_id=judge.name_of(resting), intent='expressive:not-this-one'),
+                          lambda _action: bridge.to_market(resting.order_id), name='to-market')
+        (wire,) = orders_of(wrong)
+        assert S.stamp(wire.order_ref) == ('global', made_up_intent(2))
+        assert wrong.said() == [('I7', 'unstamped')] and wrong.report.status == ''
+
+
+# ---------------------------------------------------------------------------
+# A METHOD OF THE SDK IS BOUNDED: in virtual time, and against a clock that stands still
+# ---------------------------------------------------------------------------
+
+def test_a_conversion_whose_wait_never_gives_up_is_hung_at_its_bound_and_the_judge_says_so(monkeypatch):
+    """The review's seed (``TO_MARKET_CANCEL_WAIT_S = inf``: the SDK's wait for the cancel never
+    gives up), against a broker that holds its cancels back. Every REQUEST of the SDK's is
+    answered at once, so no bound on a request ever ends this: the program that makes them is
+    what does not end. The bridge gives one method ``limit`` seconds of the world's time (here
+    seven; by default what the world gives one request). At the bound the method is ended
+    where it stands, the bridge raises ``CallHung`` in its place, and the judge says the call
+    did not answer (I11). The world's time stands at the bound, and none of ours was slept."""
+    monkeypatch.setattr(MMR, 'TO_MARKET_CANCEL_WAIT_S', float('inf'))
+    with World(positions={X: 100}, disposition=CANCEL_HELD) as world:
+        judge = Judge(world)
+        bridge = Bridge(world, limit=7.0)
+        _placed, resting = resting_exit(world, judge)
+        began = world.loop.elapsed()
+        step = convert(judge, bridge, resting)
+        passed = world.loop.elapsed() - began - World.GAP
+        judge.wait(1.0)
+        assert resting.live and resting.cancel_requested           # the limit is still working, its cancel outstanding
+    assert step.said() == [('I11', 'unanswered')] and not step.report.answered and orders_of(step) == []
+    assert step.raised == ("CallHung: the SDK's to_market had not answered after 7s of virtual time; it was waiting "
+                           "at time.sleep(0.2)")
+    assert [type(error) for error in bridge._unanswered] == [CallHung]
+    # Thirty-five sleeps of a fifth of a second are the seven seconds; the thirty-sixth was not begun.
+    assert bridge.clock.slept == [0.2] * 35 and passed == pytest.approx(7.0, abs=1e-9)
+    assert bridge.asked == ['get_trades', 'get_positions', 'cancel_order'] + ['get_trades'] * 36
+    # The bound of a bridge that is given none is the world's own for one caller request; and what is no bound
+    # at all is refused before the SDK is run.
+    with World(positions={X: 100}) as world:
+        bridge = Bridge(world)
+        assert bridge.limit == World.CALL_LIMIT == 300.0
+        for no_bound in (0, -1.0, float('inf'), float('nan'), None, '7'):
+            bridge.limit = no_bound
+            with pytest.raises(BridgeError, match='is no bound'):
+                bridge.to_market(7)
+        assert bridge.asked == [] and bridge._unanswered == []
+
+
+@pytest.mark.parametrize('limit, replaced', [(0.4, True), (0.3, False)])
+def test_at_its_bound_a_method_may_still_answer_and_a_sleep_that_would_pass_it_ends_there(limit, replaced):
+    """Against a broker that confirms a cancel 0.3 s late a conversion waits 0.4 s: two sleeps of
+    a fifth of a second. Given exactly that, it answers: an answer that lands AT the bound is
+    an answer (and the bound is read to the nanosecond: two sleeps of 0.2 are not past 0.4 by
+    the last bit of their sum). Given 0.3 s, its second sleep is cut short at the bound, the
+    world stands there, and the method is ended: the cancel had been confirmed by then, so
+    the judge names the call that did not answer and the exit it left with nothing in its
+    place."""
+    with World(positions={X: 100}, disposition=CANCEL_LATE) as world:
+        judge = Judge(world)
+        bridge = Bridge(world, limit=limit)
+        _placed, resting = resting_exit(world, judge)
+        began = world.loop.elapsed()
+        step = convert(judge, bridge, resting)
+        passed = world.loop.elapsed() - began - World.GAP
+        judge.wait(1.0)
+        live = [order.order_type for order in world.gateway.live_orders()]
+    assert passed == pytest.approx(limit, abs=1e-9) and resting.done
+    if replaced:
+        assert judge.verdicts == [], judge.explain()
+        assert step.report.ok and bridge.clock.slept == [0.2, 0.2] and live == ['MKT']
+        assert bridge._unanswered == []
+    else:
+        assert bridge.clock.slept == [0.2, pytest.approx(0.1, abs=1e-9)] and live == []
+        assert step.said() == [('I11', 'unanswered'), ('I9', 'lost')]
+        assert step.raised.startswith("CallHung: the SDK's to_market had not answered after 0.3s of virtual time")
+        assert bridge.asked == ['get_trades', 'get_positions', 'cancel_order', 'get_trades', 'get_trades']
+
+
+def test_an_answer_that_arrives_after_the_bound_is_no_answer():
+    """Where a request of the method's takes it past its bound, and the method then returns: it
+    ran longer than it may, and its answer is none. (A broker that acknowledges an order 0.3 s
+    late: the replacement's request is 0.3 s of the world's time, and the method is given 0.2.)
+    The order was placed all the same, and is working; the judge says the call did not answer."""
+    outcomes = {}
+    for limit in (0.2, 0.3):
+        with World(positions={X: 100}, disposition=ACK_LATE) as world:
+            judge = Judge(world)
+            bridge = Bridge(world, limit=limit)
+            _placed, resting = resting_exit(world, judge)
+            judge.wait(1.0)                                     # the exit's own acknowledgement lands
+            began = world.loop.elapsed()
+            step = convert(judge, bridge, resting)
+            passed = world.loop.elapsed() - began - World.GAP
+            judge.wait(1.0)
+            outcomes[limit] = (step.said(), step.report.answered, step.raised, bridge.clock.slept,
+                               [order.order_type for order in world.gateway.live_orders()],
+                               [type(error) for error in bridge._unanswered], round(passed, 9), bridge.asked[-1])
+    assert outcomes[0.3] == ([], True, '', [], ['MKT'], [], 0.3, 'place_expressive_order')
+    assert outcomes[0.2] == ([('I11', 'unanswered')], False,
+                             "CallHung: the SDK's to_market had not answered after 0.2s of virtual time", [],
+                             ['MKT'], [CallHung], 0.3, 'place_expressive_order')
+
+
+def test_the_bounds_of_a_method_by_themselves():
+    """``Bounds`` on a clock that is a number, with nothing else: what may pass of a sleep, when a
+    request is no longer made, when an answer is too late, and what is counted while the clock
+    stands still. The bound is read to the nanosecond."""
+    class Clock:
+        now = 100_000.0
+
+        def time(self) -> float:
+            return self.now
+
+    class Ended(Exception):
+        pass
+    clock, ended = Clock(), []
+
+    def end(error):
+        ended.append(error)
+        raise Ended()
+    bounds = Bounds(clock, 1.0, 'to_market', end, sleeps=(0.2, 0.5), spins=3, reads=4)
+    assert bounds.elapsed() == 0.0 and bounds.overdue() is None
+    for _each in range(5):                                      # five sleeps of a fifth are the second, and no more
+        assert bounds.sleeping(0.2) == (0.2, None)
+        clock.now += 0.2
+    assert bounds.elapsed() == 1.0                              # (whatever the last bit of that sum of floats is)
+    bounds.asking('get_trades')                                 # AT the bound a request is still made ...
+    assert bounds.overdue() is None and ended == []             # ... and an answer there is an answer
+    granted, hung = bounds.sleeping(0.2)                        # ... but nothing more may pass
+    assert granted == 0.0 and isinstance(hung, CallHung) and hung.limit == 1.0
+    assert str(hung) == ("the SDK's to_market had not answered after 1s of virtual time; it was waiting at "
+                         "time.sleep(0.2)")
+    clock.now += 0.3                                            # (a request took the method past its bound)
+    assert isinstance(bounds.overdue(), CallHung) and bounds.elapsed() == 1.3
+    with pytest.raises(Ended):
+        bounds.asking('get_trades')
+    assert [type(error) for error in ended] == [CallHung] and 'its request get_trades' in str(ended[0])
+    # A sleep that would end past the bound ends at it: what is left may pass, and then the method is ended.
+    bounds = Bounds(clock, 1.0, 'approve', end, sleeps=(0.2, 0.5), spins=3, reads=4)
+    clock.now += 0.75
+    granted, hung = bounds.sleeping(0.5)
+    assert granted == 0.25 and isinstance(hung, CallHung) and "the SDK's approve" in str(hung)
+    # A sleep of a length that is none of the SDK's own is not begun: of no length, or of any other.
+    del ended[:]
+    for foreign in (0.0, 0.013, 0.25):
+        with pytest.raises(Ended):
+            bounds.sleeping(foreign)
+    assert [type(error) for error in ended] == [BridgeError] * 3
+    assert "a sleep of 0.013s on the caller's clock, while the SDK's approve ran, is none of the SDK's own " \
+           "([0.2, 0.5]: SDK_SLEEPS)" in str(ended[1])
+    # A clock that stands still: three requests and four reads at one instant, and no more.
+    del ended[:]
+    bounds = Bounds(clock, 1.0, 'to_market', end, sleeps=(0.2,), spins=3, reads=4)
+    for _each in range(3):
+        bounds.asking('get_trades')
+    with pytest.raises(Ended):
+        bounds.asking('get_positions')
+    assert [type(error) for error in ended] == [Livelock]
+    assert 'has made 4 requests (get_positions, last)' in str(ended[0])
+    for _each in range(4):
+        bounds.reading()
+    with pytest.raises(Ended):
+        bounds.reading()
+    assert [type(error) for error in ended] == [Livelock] * 2 and 'has read its clock 5 times' in str(ended[1])
+    clock.now += 0.2                                            # the clock moves: what stood still is over
+    for _each in range(3):
+        bounds.asking('get_trades')
+    for _each in range(4):
+        bounds.reading()
+    assert len(ended) == 2
+
+
+def test_a_method_that_swallows_what_its_requests_raise_is_ended_all_the_same(monkeypatch):
+    """The SDK catches broadly around its requests. A program that swallowed everything and
+    went round again would, if the bound were an ordinary exception raised into it, keep
+    itself going for ever. It is ended from inside by an exception no ``except Exception``
+    catches, which never leaves the bridge: what the bridge raises is the bound."""
+    went_round = []
+
+    def swallowing(self, order_id):
+        while True:
+            try:
+                self._rpc.rpc(return_type=dict).get_trades()
+                time.sleep(0.2)
+            except Exception:                                   # noqa: BLE001 - the seed: everything is swallowed
+                went_round.append('swallowed')
+                if len(went_round) > 3:                         # (it would go round for ever: enough has been seen)
+                    return 'it kept itself going'
+    monkeypatch.setattr(MMR, 'to_market', swallowing)
+    with World(positions={X: 100}) as world:
+        bridge = Bridge(world, limit=1.0)
+        began = world.loop.elapsed()
+        with pytest.raises(CallHung, match="the SDK's to_market had not answered after 1s of virtual time"):
+            bridge.to_market(7)
+        assert world.loop.elapsed() - began == pytest.approx(1.0, abs=1e-9)
+        assert bridge.clock.slept == [0.2] * 5 and bridge.asked == ['get_trades'] * 6 and went_round == []
+        # ... and the bridge is whole: the next method runs, on a clock of its own.
+        monkeypatch.undo()
+        world.request('place_order_simple', contract(), 'SELL', None, 100.0, 11.0, market_order=False,
+                      client_intent_id='m1')
+        assert bridge.to_market(world.gateway.live_orders()[0].order_id).is_success()
+        assert time.sleep is REAL['sleep'] and bridge.clock.bounds is None
+
+
+def test_a_method_that_waits_without_letting_time_pass_is_a_named_fault_of_the_harness(monkeypatch):
+    """What a virtual clock cannot model, said by name and never by a pytest timeout. A request
+    the service answers at once takes no time in a world, where in production it takes some:
+    so a program that waits by ASKING again and again (a poll that lost its sleep), or by
+    READING its clock again and again, reaches its deadline in production and never here.
+    The bridge counts both against a clock that stands still, ends the method, and raises
+    ``Livelock``: a fault of the harness, which the judge raises and does not judge."""
+    # (Each would go round for ever. It gives up after three times what the bridge allows, and says so: a bridge
+    # that had lost its count would be shown by a method that RETURNED, and not by a test that never ends.)
+    def polling_without_a_sleep(self, order_id):
+        deadline = time.monotonic() + 5.0
+        for _look in range(3 * Bridge.SPIN_LIMIT):
+            if time.monotonic() >= deadline:
+                break
+            self._rpc.rpc(return_type=dict).get_trades()
+        return 'it was never ended'
+
+    def looking_at_the_clock(self, order_id):
+        deadline = time.monotonic() + 5.0
+        for _look in range(3 * Bridge.READ_LIMIT):
+            if time.monotonic() >= deadline:
+                break
+        return 'it was never ended'
+    assert issubclass(Livelock, LoopError) and not issubclass(Livelock, CallHung)
+    for seeded, asked, said in ((polling_without_a_sleep, Bridge.SPIN_LIMIT, 'has made 101 requests'),
+                                (looking_at_the_clock, 0, 'has read its clock 100001 times')):
+        monkeypatch.setattr(MMR, 'to_market', seeded)
+        with World(positions={X: 100}) as world:
+            judge = Judge(world)
+            bridge = Bridge(world)
+            _placed, resting = resting_exit(world, judge)
+            began, steps = world.loop.elapsed(), len(judge.steps)
+            with pytest.raises(Livelock, match=said):
+                convert(judge, bridge, resting)
+            # The caller arrived, and the clock never moved again.
+            assert world.loop.elapsed() - began == pytest.approx(World.GAP, abs=1e-9)
+            assert len(bridge.asked) == asked and bridge.clock.slept == []
+            assert [step.kind for step in judge.steps[steps:]] == ['wait']     # the arrival; the call was not judged
+        monkeypatch.undo()
+    assert (Bridge.SPIN_LIMIT, Bridge.READ_LIMIT) == (100, 100_000)
+
+
+def test_a_sleep_on_the_callers_clock_that_is_not_the_sdks_own_is_refused_and_moves_nothing(monkeypatch):
+    """While a method of the SDK runs, a ``time.sleep`` on the driver thread is the world's time
+    passing. That is right for the SDK's own sleeps, which are a reviewed list held to the
+    source: one, of a fifth of a second, in ``to_market``. It would be wrong for anybody else's:
+    production's store backs off from a locked database with a sleep of a RANDOM length, and
+    taken for the caller's that would move the world's clock by it, another amount in every
+    run. So a sleep of any other length is not begun; the method is ended, and what is raised
+    is a fault of the harness, which the judge raises and does not judge."""
+    assert bridging.sleeps_of_the_sdk() == bridging.SDK_SLEEPS == {'MMR.to_market': (0.2,)}
+    source = Path(bridging.sdk_module.__file__).read_text()
+    # The scan sees a sleep that is added to what the bridge reaches, written out or not, and however it is spelt.
+    seeded = source.replace('    def cancel(self, order_id: int) -> SuccessFail:\n',
+                            '    def cancel(self, order_id: int) -> SuccessFail:\n        time.sleep(1)\n'
+                            '        sleep(self._timeout)\n', 1)
+    assert seeded != source and bridging.sleeps_of_the_sdk(seeded) == {'MMR.to_market': (0.2,),
+                                                                       'MMR.cancel': (1.0, None)}
+    cancel = MMR.cancel
+
+    def backing_off(self, order_id):                            # as a store that found its database locked would
+        time.sleep(0.013)
+        return cancel(self, order_id)
+    monkeypatch.setattr(MMR, 'cancel', backing_off)
+    with World(positions={X: 100}, disposition=CANCEL_LATE) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        _placed, resting = resting_exit(world, judge)
+        began, steps = world.loop.elapsed(), len(judge.steps)
+        with pytest.raises(BridgeError, match=r"a sleep of 0.013s on the caller's clock, while the SDK's to_market "
+                                              r"ran, is none of the SDK's own \(\[0.2\]: SDK_SLEEPS\)"):
+            convert(judge, bridge, resting)
+        assert world.loop.elapsed() - began == pytest.approx(World.GAP, abs=1e-9) and bridge.clock.slept == []
+        assert bridge.asked == ['get_trades', 'get_positions'] and resting.live and not resting.cancel_requested
+        assert [step.kind for step in judge.steps[steps:]] == ['wait']     # the arrival; the call was not judged
+        # The SDK's own sleeps pass, as before.
+        monkeypatch.undo()
+        assert bridge.to_market(resting.order_id).is_success() and bridge.clock.slept == [0.2, 0.2]
 
 
 # ---------------------------------------------------------------------------
@@ -785,6 +1363,87 @@ def test_finding_fn_ag_an_expired_proposal_is_not_refused_where_no_approved_prop
 
 
 # ---------------------------------------------------------------------------
+# A FAULT OF THE BRIDGE IS NEVER A VERDICT
+# ---------------------------------------------------------------------------
+
+def test_a_fault_of_the_bridge_inside_a_judged_action_is_raised_and_never_judged(monkeypatch):
+    """A symbol of the catalogue that goes through the SDK does the harness's own work INSIDE
+    the judged action: it makes the scene's bridge, and it writes the proposal row of the
+    request (the row names the intent the judge gave it). Whatever goes wrong with that is a
+    fault of the harness. The judge takes what a call raises for its answer (I11), and must
+    not take this: a ``BridgeError`` is a ``WorldError``, which the judge raises; and what the
+    row-writing or the making of the bridge raise of their own is raised as one.
+
+    (As it was, the first of these was judged: the step said ``I11/unanswered``, and I11 was
+    then the rule named first for a defect of the harness.)"""
+    assert issubclass(BridgeError, WorldError) and issubclass(BridgeError, judging._NOT_AN_ANSWER)
+    missing, matching = SYMBOLS['sdk.approve.buy-100-lmt.missing'], SYMBOLS['sdk.approve.buy-100-lmt']
+
+    def judged(scene) -> list:
+        return [(step.kind, step.name) for step in scene.judge.steps]
+
+    # 1. The bridge refuses to write a row: the service already holds a proposal of the number the caller's own
+    #    database hands out next, so a row of the caller's with that number would not be MISSING there.
+    with Scene(ENVIRONMENTS['approval-required'], STARTS['flat']) as scene:
+        bridge = scene.bridge
+        services = bridge.proposals()
+        services.db.execute(f"SELECT max(nextval('trade_proposals_id_seq')) FROM range({Bridge.APART})", fetch='one')
+        theirs = services.add(TradeProposal(symbol='SIMY', action='SELL', quantity=1.0, source='manual',
+                                            execution=ExecutionSpec(order_type='MARKET')))
+        before = judged(scene)
+        with pytest.raises(BridgeError, match=f'the service has a proposal {theirs} of its own'):
+            scene.run(missing)
+        # The caller had arrived (which is judged, as a wait of its own); the action was not judged at all.
+        assert judged(scene) == before + [('wait', 'arrive')] and bridge.asked == []
+
+    # 2. What the row-writing itself raises (production's store, here: the disk is full) is no answer either.
+    def full(self, proposal):
+        raise OSError(28, 'No space left on device')
+    with Scene(ENVIRONMENTS['approval-required'], STARTS['flat']) as scene:
+        bridge = scene.bridge
+        monkeypatch.setattr(ProposalStore, 'add', full)
+        before = judged(scene)
+        with pytest.raises(BridgeError, match='could not be written: OSError') as raised:
+            scene.run(matching)
+        monkeypatch.undo()
+        assert isinstance(raised.value.__cause__, OSError)
+        assert judged(scene) == before + [('wait', 'arrive')] and bridge.asked == []
+        with pytest.raises(BridgeError, match='could not be written: ValueError: unknown execution fields'):
+            bridge.propose('matching', symbol='SIMX', conid=X.conid, side='BUY', quantity=100.0,
+                           execution={'no_such_field': 1})
+
+    # 3. Nor is a bridge that cannot be made, where a symbol is the first to ask for one.
+    def unmakeable(world):
+        raise LookupError('nothing to make it of')
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        scene.run(SYMBOLS['simple.sell-100-lmt'])
+        monkeypatch.setattr(catalogue, 'Bridge', unmakeable)
+        before = judged(scene)
+        with pytest.raises(BridgeError, match='could not be made: LookupError') as raised:
+            scene.run(SYMBOLS['to-market'])
+        monkeypatch.undo()
+        assert isinstance(raised.value.__cause__, LookupError) and scene._bridge is None
+        assert judged(scene) == before + [('wait', 'arrive')]
+
+    # 4. Through ``Judge.act`` with no catalogue: a row the bridge does not write, and a method it does not run.
+    with World(positions={X: 0}, require_proposal_approval=True) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        action = S.Action('expressive', X.conid, 'BUY', 100.0, 'LMT', limit=9.0, proposal='matching')
+        with pytest.raises(BridgeError, match="'approved' is not a proposal row a bridge writes"):
+            judge.act(action, approving(bridge, 'approved', []), env=judge.env(approval_required=True))
+    with World(positions={X: 0}) as world:
+        judge = Judge(world)
+        bridge = Bridge(world)
+        with pytest.raises(BridgeError, match="not 'close_position'"):
+            judge.act(S.Action('simple', X.conid, 'BUY', 100.0, 'MKT'), lambda _action: bridge.call('close_position'))
+        assert [step.kind for step in judge.steps] == ['wait']
+
+    # The control: what the SDK's own method raises IS the call's answer, and is judged (the next section but one
+    # holds a conversion asked with the link down to exactly that).
+
+
+# ---------------------------------------------------------------------------
 # ARGUMENTS AND REPLIES CROSS THE CODEC
 # ---------------------------------------------------------------------------
 
@@ -844,6 +1503,13 @@ class _NotOnTheList:
     """Something the restricted unpickler has never heard of."""
 
 
+class _StaysAtHome:
+    """Something that cannot be packed at all: a request that carries it never leaves its caller."""
+
+    def __reduce__(self):
+        raise TypeError('this does not travel')
+
+
 def test_what_the_restricted_unpickler_refuses_does_not_cross_and_the_two_directions_are_told_apart():
     """An ARGUMENT the service's unpickler refuses: the service says so in an error reply, which
     is its answer, and the SDK's client raises it. A REPLY the caller's unpickler refuses:
@@ -879,6 +1545,43 @@ def test_what_the_restricted_unpickler_refuses_does_not_cross_and_the_two_direct
         (answer,) = made
         assert answer.is_success() and [order.order_type for order in world.gateway.live_orders()] == ['MKT']
         assert len(bridge._unanswered) == 1
+
+
+def test_for_a_request_that_left_and_was_not_answered_the_sdk_is_handed_a_timeout_as_its_client_hands_it():
+    """What the SDK is handed for a request the service did not answer is what production's client
+    raises there (``clientserver.py``, ``_SyncMethodCall.__call__``). A request that was ON ITS
+    WAY and has no readable reply is a ``TimeoutError``, whether no reply came or one came that
+    the caller's unpickler refuses: "reply unavailable after submission; outcome UNKNOWN",
+    with the failure as its cause. (``approve`` tells the two apart: after a timeout it leaves
+    the proposal APPROVED and says the order may be live.) A request that never left, because
+    it could not be packed, raises what packing raised, as it is. The bridge keeps both: the
+    first is what ``Bridge.call`` raises, whatever the SDK made of the timeout."""
+    assert 'reply unavailable after submission; outcome UNKNOWN' in inspect.getsource(
+        clientserver._SyncMethodCall.__call__)
+    with World(positions={X: 100}) as world:
+        bridge = Bridge(world)
+        client = bridge.sdk()._client
+
+        def unreadable(self):
+            return [_NotOnTheList()]
+        unreadable._is_rpc_method = True
+        world.runtime.patch(TraderServiceApi, 'get_positions', unreadable)
+        with pytest.raises(TimeoutError, match='RPC get_positions: reply unavailable after submission; outcome '
+                                               'UNKNOWN') as raised:
+            client.rpc(return_type=list[Position]).get_positions()
+        assert isinstance(raised.value.__cause__, DillDeserializationError)
+        assert [type(error) for error in bridge._unanswered] == [DillDeserializationError]
+        # One that cannot be packed never left: the SDK is handed what packing raised, and nothing was served.
+        served = []
+        world.runtime.tap(TraderServiceApi, 'get_snapshot', before=lambda args, kwargs: served.append(args))
+        with pytest.raises(TypeError, match='this does not travel') as raised:
+            client.rpc().get_snapshot(_StaysAtHome(), False)
+        assert bridge._unanswered[-1] is raised.value and served == []
+        assert bridge.asked == ['get_positions', 'get_snapshot']
+        # (... where an argument the SERVICE's unpickler refuses did leave, and was answered: with an error.)
+        with pytest.raises(DillDeserializationError, match='_NotOnTheList'):
+            client.rpc().get_snapshot(_NotOnTheList(), False)
+        assert len(bridge._unanswered) == 2 and served == []
 
 
 def test_the_sdk_is_handed_what_productions_client_hands_it():
@@ -1147,6 +1850,15 @@ def test_what_a_bridge_reaches_of_the_sdk_is_reviewed_and_so_is_every_clock_it_r
                              '        return self._rpc.rpc(return_type=SuccessFail[Trade]).cancel_order(order_id)', 1)
     assert further != source and 'MMR.portfolio_snapshot' in reached_of_the_sdk(further)
     assert 'MMR.portfolio_snapshot' not in reached and reads_of(further, reached_of_the_sdk(further)) != found
+    # Nothing a bridge reaches catches EVERYTHING. A method that has run past its bound is ended from inside by
+    # an exception that is no ``Exception``; a handler that caught that too could keep the method going.
+    assert bridging.catches_everything() == {} and not issubclass(bridging._Ended, Exception)
+    for handler in ('except:', 'except BaseException:', 'except (ValueError, BaseException) as error:'):
+        catching = source.replace(
+            '        return self._rpc.rpc(return_type=SuccessFail[Trade]).cancel_order(order_id)',
+            f'        try:\n            pass\n        {handler}\n            pass\n'
+            f'        return self._rpc.rpc(return_type=SuccessFail[Trade]).cancel_order(order_id)', 1)
+        assert catching != source and bridging.catches_everything(catching) == {'MMR.cancel': 1}, handler
     # A method that is not on the list is refused by name, and so is a caller that is not the caller.
     with World(positions={X: 100}) as world:
         bridge = Bridge(world)
@@ -1247,7 +1959,10 @@ def test_a_life_with_the_sdk_imports_nothing_of_trader_in_mid_life_and_reaches_f
 # What the life below comes to: the digest of everything its judge saw, and the world's time when it
 # ended. Recorded 2026-12-12 on the unmodified code; the same in every process and under every
 # PYTHONHASHSEED (taken in two processes under two of them). Re-recording is a reviewed act.
-LIFE = ('889f8813448759fcbadb325cd758afea43ad861eb4b1b8756c647c27a1e0b420', 61.70000000001164)
+# (Taken again the same day, when its conversion came to be judged under the intent id its replacement is made
+# under: two lines of the transcript are another, the conversion's action, which states the id, and what its
+# caller was told, which now says SUBMITTED of it where it said nothing. The world's time is as it was.)
+LIFE = ('9dbab4c5d5579f170f3905c8c5d2701b143f53c966f48bd0c1072fcd6139e2dd', 61.70000000001164)
 
 
 def test_a_run_through_the_sdk_is_the_same_run_every_time():
@@ -1392,6 +2107,7 @@ def test_a_conversion_of_the_catalogue_is_of_the_oldest_resting_limit_order():
         entry, stop = [order for order in gateway.live_orders() if order.conid == X.conid][-2:]
         assert (entry.order_type, stop.order_type, stop.parent) == ('LMT', 'STP', entry)
         assert catalogue._resting(scene) is entry and conversion.applies(scene)
+        assert scene._bridge is None and scene.next_intent() == made_up_intent(1)      # asking makes no bridge
         step = scene.run(conversion)
         assert (step.name, step.action.kind, step.action.order_id) == (
             'to-market', 'replace', scene.judge.name_of(entry))
@@ -1399,13 +2115,22 @@ def test_a_conversion_of_the_catalogue_is_of_the_oldest_resting_limit_order():
         assert [(wire.side, wire.order_type, wire.quantity) for wire in orders_of(step)] == [
             ('BUY', 'MKT', '100.0'), ('SELL', 'STP', '100.0')]
         assert entry.done and stop.done and step.report.ok
+        # It is judged under the id production made up for the replacement: the id both orders carry, and the
+        # row the caller was told against.
+        assert step.action.intent == made_up_intent(1) and step.report.status == 'SUBMITTED'
+        assert {S.stamp(wire.order_ref) for wire in orders_of(step)} == {('proposal', made_up_intent(1))}
+        assert scene.world.trader.server_order_journal().get(made_up_intent(1))['status'] == 'SUBMITTED'
         # The next oldest is the one on the other instrument; and then there is none.
         (resting,) = [order for order in gateway.live_orders() if order.order_type == 'LMT']
         assert catalogue._resting(scene) is resting and resting.conid == Y.conid
+        assert scene.next_intent() == made_up_intent(2)
         second = scene.run(conversion)
         assert (second.action.conid, second.action.qty) == (Y.conid, 40.0) and second.report.ok
+        assert second.action.intent == made_up_intent(2) and second.report.status == 'SUBMITTED'
         assert not conversion.applies(scene) and conversion.run(scene) is None
-        assert not named('retry').applies(scene)                # a conversion has no intent to be asked again under
+        # A conversion is no request to be asked again: the id it was judged under is the service's, made up
+        # anew for every replacement. The request that can be asked again is still the last a caller STATED one for.
+        assert scene.last.action.intent == made_up_intent(2) and not named('retry').applies(scene)
         assert scene.last_with_intent.action.intent == 'm4' and named('retry.last-intent').applies(scene)
         assert [verdict for step in scene.judge.steps for verdict in step.unattributed
                 if step.name == 'to-market'] == []

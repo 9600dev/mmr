@@ -1611,7 +1611,7 @@
     "FN-K": 27
    },
    "dead": 32,
-   "digest": "c33842d9abf9a05108a222a2b67fe3c06791527d5fa7f929e5ceb98794573fc6",
+   "digest": "d7ba168aafe877982c6775f1e79b284f20abfd723802badf356a9d9960164a60",
    "given": 0,
    "judged": 867,
    "orders": 245,
@@ -1728,7 +1728,7 @@
     "FN-L": 1
    },
    "dead": 42,
-   "digest": "4457a98c3c570dc43178c0f44b69a27dd9f827b6217d7733ab28ca0f222b9f66",
+   "digest": "ce46e729a5e51b4dcdab6c02b4975dcf3edd352356dc9703e6b8ed525f00816e",
    "given": 0,
    "judged": 1577,
    "orders": 509,
@@ -1838,7 +1838,7 @@
     "FN-C": 1
    },
    "dead": 5,
-   "digest": "92fba6b856a50f82e3f2281a38daf117b2243ca800c239dd624410451db98f30",
+   "digest": "b91394fe344ce6ce87d29e53795b15f51618f8a684b5eec07ba06a08aea3ca87",
    "given": 0,
    "judged": 88,
    "orders": 33,
@@ -1907,7 +1907,7 @@
     "FN-L": 1
    },
    "dead": 16,
-   "digest": "7e4151d1396e1397b0358e9dc324b30a3deae65d0649073bb14470bf74601ce7",
+   "digest": "c381491a21eb5424ee6d71ca642a665f2e871089ea1b997eaf49a9075c462c37",
    "given": 0,
    "judged": 737,
    "orders": 284,
@@ -1983,7 +1983,7 @@
     "FN-H": 2
    },
    "dead": 6,
-   "digest": "8b56f61e51f6882017d81f1953ad3c57ed768ade53042a2d472446449ad93704",
+   "digest": "abc3d589bd86f18a33ef4bdae8536469bbb6fd007ca84f9056198ea086b922e8",
    "given": 1000,
    "judged": 6874,
    "orders": 1416,
@@ -2812,7 +2812,7 @@
     "FN-J": 94
    },
    "dead": 7,
-   "digest": "9d4b3529c30db802e6cb2fcacf43f36e9be93200451da32c79db33ea2222dc73",
+   "digest": "212372d6a68799deb22863640c8b5be8e3a310cae6cc87c3abde3011dbe65645",
    "given": 910,
    "judged": 4922,
    "orders": 1636,
@@ -3383,7 +3383,7 @@
     "FN-J": 19
    },
    "dead": 3,
-   "digest": "8b69824cc5d0f03a896f55e011cf77fcd1436a7dab1a542025c2eb509836507b",
+   "digest": "4f49ade31b6047e0e9b119ac6ed041bdd70e9a64c70b1f44f65c9fdab95b67a1",
    "given": 1006,
    "judged": 4896,
    "orders": 1864,
@@ -4138,7 +4138,7 @@
     "FN-J": 150
    },
    "dead": 6,
-   "digest": "19c8b0837ad262e4197e237e8e608cfb30d1d8030186ce118d753a44ebd89250",
+   "digest": "710275f959a923d18e01a57f68f10cf109805a1b9aeaac39f9a66fbc1035d822",
    "given": 1500,
    "judged": 7175,
    "orders": 2524,
@@ -17478,7 +17478,7 @@
    "answers": {},
    "attributed": {},
    "dead": 13,
-   "digest": "8e64b47bb7210b35558c2602702d96ae536b8871d1bb9f07885f67a8f5c5929f",
+   "digest": "622e26b8cfb594f0d59497845335fdc9e961d6d1b81821a776ef11937f699fa4",
    "given": 0,
    "judged": 386,
    "orders": 36,
@@ -17522,7 +17522,7 @@
     "FN-J": 5
    },
    "dead": 11,
-   "digest": "a9702b8b341793c702b6f77b10bd1719358be979d4dffee932e2864010557b61",
+   "digest": "bb8d3aae9c3510ad6f89314614eaa79d381e925d368c009ff68dc6b88fbe6962",
    "given": 0,
    "judged": 397,
    "orders": 74,

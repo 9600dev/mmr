@@ -54,7 +54,13 @@ runs of the loop, as the CLI runs it between replies. What stands under it:
                       the ONE thing on this path that is drawn at random. It is on the wire
                       (the order's reference) and so in every digest. While a bridge exists
                       the name ``uuid`` in ``trading_runtime`` counts instead of drawing: the
-                      ids are as unique as before, and the same in every run
+                      ids are as unique as before, and the same in every run. So the id
+                      is the HARNESS's to supply here too, as every intent id is, only
+                      through another door: ``Bridge.next_intent()`` says which id the next
+                      request that states none will be made under, and whoever has a
+                      conversion judged states it (the durable record of the replacement
+                      is the journal's row under that id, and every order the conversion
+                      sends has to carry it)
 
 ``BRIDGED`` declares all of it, as ``runtime.REPLACED`` declares what a World replaces.
 
@@ -63,19 +69,59 @@ its requests (``except Exception`` in five places on these two paths), as it sho
 caller in another process a timeout is one more failure to report. In a world that would
 bury what the harness is there to see: a request that hung past the world's bound, one the
 server sent no reply to, a reply that could not be unpacked, a failure of the harness
-itself. So whatever ``World.exchange`` RAISES is kept. The SDK is handed it (a hang, or no
-reply, as the ``TimeoutError`` its own client would have raised; anything else as it is),
-makes of it what it makes, and when its method returns or raises, the first such failure
-is raised in its place. The caller of ``Bridge.call`` never mistakes a call the service
-left unanswered for one it answered; the judge calls it what it is (I11). An ERROR REPLY
-is not that: it is the service's answer, and the SDK's to handle, as in production.
+itself. So whatever ``World.exchange`` RAISES is kept. The SDK is handed what production's
+client would have raised in its place (for a request that was on its way, a ``TimeoutError``:
+its client cannot tell a reply it could not read from one that never came; for one that
+never left, because it could not be packed, the error as it is), makes of it what it makes,
+and when its method returns or raises, the first such failure is raised in its place. The
+caller of ``Bridge.call`` never mistakes a call the service left unanswered for one it
+answered; the judge calls it what it is (I11). An ERROR REPLY is not that: it is the
+service's answer, and the SDK's to handle, as in production.
+
+A METHOD OF THE SDK IS BOUNDED, as every caller request of a world is. A request is bounded
+by the world (``World.CALL_LIMIT``); but these two are PROGRAMS, and a program that makes a
+bounded request again and again, or sleeps between two looks for ever, is bounded by
+nothing. So ``Bridge.limit`` is the virtual time ONE method may run (by default what the
+world gives one request), counted from the moment it is called, its sleeps and its
+requests together:
+
+    past the bound    the method is HUNG. It is ended where it stands (a sleep is cut short
+                      at the bound; a request is not made at all; an answer that arrives
+                      after the bound is no answer) and ``CallHung`` is raised in its place,
+                      which the judge calls what it is (I11). It is ended from inside,
+                      with an exception no ``except Exception`` of the SDK's can catch: a
+                      loop that swallows what its requests raise cannot keep itself going
+    a clock that      a program that asks again and again, or reads its clock again and
+    stands still      again, WITHOUT LETTING TIME PASS never reaches a deadline here: a
+                      request the service answers at once takes no time in a world, where
+                      in production it takes some. That is the model's limit and not a
+                      verdict: past ``SPIN_LIMIT`` requests, or ``READ_LIMIT`` reads of the
+                      clock, at one instant of the world the method is ended and
+                      ``Livelock`` is raised, a fault of the harness with a name
+    a sleep that is   the caller's clock turns a sleep on the driver thread into the world's
+    not the SDK's     time. The sleeps that are the SDK's own are a reviewed list, held to
+                      the source (``SDK_SLEEPS``: one, of a fifth of a second). Any other
+                      while a method of the SDK runs is somebody else waiting (a store that
+                      backs off from a lock sleeps a random while): let pass, it would move
+                      the world's clock by it. It is not begun, and the method is ended:
+                      a ``BridgeError``
+
+None of them is ever a pytest timeout. (What is left for one: a method that neither
+sleeps, nor asks, nor reads its clock, and never returns. Nothing it calls is the bridge's,
+so nothing of the bridge's can end it.)
+
+A FAULT OF THE BRIDGE IS NEVER A VERDICT. What the bridge itself cannot do (a proposal row
+that cannot be written, a method it does not run, a caller that is not the caller) is a
+``BridgeError``, which is a ``WorldError``: the judge never takes one for the answer of a
+call, wherever in a judged action it is raised.
 
 What a bridge does not model: the client's own deadline (production's client gives a
 request thirty seconds; here a request is bounded as every request of the world is, by
 ``World.CALL_LIMIT``, and ``runtime.REPLACED`` already says of the server without a socket
-that it hides the client side of a deadline); two callers at once; a caller that dies
-between two of its requests; the CLI around the SDK (argument parsing, the role gate, the
-proxy into a container); ``MMR.connect()`` and the container (above).
+that it hides the client side of a deadline); the real time a request takes (above); two
+callers at once; a caller that dies between two of its requests; the CLI around the SDK
+(argument parsing, the role gate, the proxy into a container); ``MMR.connect()`` and the
+container (above).
 
 WHAT IT REACHES OF THE SDK is a reviewed list (``RUNS``: the two methods, and what they
 call of their own class), and the clock reads of exactly those are on a reviewed list too
@@ -102,22 +148,33 @@ from . import runtime as fakes                                   # isort: skip
 
 import trader.sdk as sdk_module                                  # noqa: E402
 from trader.data.proposal_store import ProposalStore             # noqa: E402
-from trader.messaging.clientserver import _convert_return_type   # noqa: E402
+from trader.messaging.clientserver import _convert_return_type, pack    # noqa: E402
 from trader.sdk import MMR                                       # noqa: E402
 from trader.trading import trading_runtime                       # noqa: E402
 from trader.trading.proposal import ExecutionSpec, TradeProposal  # noqa: E402
 
-from .vloop import CallerClock, CallHung                         # noqa: E402
-from .world import NO_ZMQ, World                                 # noqa: E402
+from .vloop import CallerClock, CallHung, Livelock               # noqa: E402
+from .world import NO_ZMQ, World, WorldError                     # noqa: E402
 
 __all__ = [
-    'BRIDGED', 'Bridge', 'BridgeError', 'CountedIds', 'Proposed', 'ROWS', 'RUNS', 'Requests', 'SDK_CLOCK_READS',
-    'SdkClock', 'Stated', 'reached_of_the_sdk',
+    'BRIDGED', 'Bounds', 'Bridge', 'BridgeError', 'CountedIds', 'Proposed', 'ROWS', 'RUNS', 'Requests',
+    'SDK_CLOCK_READS', 'SDK_SLEEPS', 'SdkClock', 'Stated', 'catches_everything', 'made_up_intent',
+    'reached_of_the_sdk', 'sleeps_of_the_sdk',
 ]
 
 
-class BridgeError(Exception):
-    """The bridge was asked for something it does not do. A fault in the harness, never a verdict."""
+class BridgeError(WorldError):
+    """The bridge was asked for something it does not do, or could not do what it is there to
+    do. A fault in the harness, never a verdict: it is a ``WorldError``, which the judge never
+    takes for the answer of a call, wherever in a judged action it is raised."""
+
+
+class _Ended(BaseException):
+    """Raised INSIDE a method of the SDK, to end it: the bridge does not let it go on (it has
+    run past its bound in virtual time, it keeps asking while the world's clock stands still,
+    or a sleep on its clock is not its own). Not an ``Exception``, so that no ``except
+    Exception`` of the SDK's keeps the method going; why it was ended is on the bridge's
+    record, and is what ``Bridge.call`` raises. It never leaves ``Bridge.call``."""
 
 
 # ---------------------------------------------------------------------------
@@ -161,33 +218,86 @@ SDK_CLOCK_READS = {
 }
 
 
+# Every SLEEP in what a bridge reaches of ``trader/sdk.py``: {function: (seconds, ...)}. A test holds it to the
+# source. These, and no others, are the caller's: a sleep of any other length on the driver thread while a
+# method of the SDK runs is somebody else waiting (a store that backs off from a lock sleeps a RANDOM while), and
+# to let it pass as the world's time would move the world's clock by it. It is refused (``Bounds.sleeping``).
+SDK_SLEEPS = {'MMR.to_market': (0.2,)}
+
+
+def _functions_of_the_sdk(source: Optional[str]) -> tuple:
+    """(the functions of the module, the methods of ``MMR``): name -> its node in the syntax tree."""
+    tree = ast.parse(Path(sdk_module.__file__).read_text() if source is None else source)
+    functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    (owner,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'MMR']
+    methods = {node.name: node for node in owner.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return functions, methods
+
+
 def reached_of_the_sdk(source: Optional[str] = None) -> tuple:
     """The functions of ``trader/sdk.py`` that the methods of ``RUNS`` can reach, by name
     ('MMR.to_market', '_utc_now'), in the order they are found: each method, what it calls
     of its own class (``self.<name>``, ``cls.<name>``, ``MMR.<name>``, properties included)
     and the module's own functions it names, and so on from those. Read off the syntax
     tree: what a method reaches through another OBJECT is that object's module's affair."""
-    tree = ast.parse(Path(sdk_module.__file__).read_text() if source is None else source)
-    functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
-    (owner,) = [node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == 'MMR']
-    methods = {node.name: node for node in owner.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    return tuple(name for name, _node in _reached(source))
+
+
+def _reached(source: Optional[str]) -> list:
+    """[(name, node)] of what ``reached_of_the_sdk`` names."""
+    functions, methods = _functions_of_the_sdk(source)
     missing = [name for name in RUNS if name not in methods]
     if missing:
         raise BridgeError(f'the SDK has no method {missing}: RUNS names what a bridge runs of it')
-    reached, pending = [], [f'MMR.{name}' for name in RUNS]
+    reached, pending = {}, [f'MMR.{name}' for name in RUNS]
     while pending:
         name = pending.pop(0)
         if name in reached:
             continue
-        reached.append(name)
-        node = methods[name[4:]] if name.startswith('MMR.') else functions[name]
+        node = reached[name] = methods[name[4:]] if name.startswith('MMR.') else functions[name]
         for inner in ast.walk(node):
             if isinstance(inner, ast.Attribute) and isinstance(inner.value, ast.Name) \
                     and inner.value.id in ('self', 'cls', 'MMR') and inner.attr in methods:
                 pending.append(f'MMR.{inner.attr}')
             elif isinstance(inner, ast.Name) and inner.id in functions:
                 pending.append(inner.id)
-    return tuple(reached)
+    return list(reached.items())
+
+
+def sleeps_of_the_sdk(source: Optional[str] = None) -> dict:
+    """{function: (seconds, ...)}: every sleep in what a bridge reaches of ``trader/sdk.py`` (a
+    call of anything called ``sleep``), by the length it asks for; None for a length that is
+    not written out as a number. What ``SDK_SLEEPS`` is held to."""
+    found = {}
+    for name, node in _reached(source):
+        lengths = []
+        for inner in ast.walk(node):
+            called = inner.func if isinstance(inner, ast.Call) else None
+            if getattr(called, 'attr', getattr(called, 'id', None)) != 'sleep':
+                continue
+            length = inner.args[0] if len(inner.args) == 1 and not inner.keywords else None
+            written = isinstance(length, ast.Constant) and type(length.value) in (int, float)
+            lengths.append(float(length.value) if written else None)
+        if lengths:
+            found[name] = tuple(lengths)
+    return found
+
+
+def catches_everything(source: Optional[str] = None) -> dict:
+    """{function: handlers}: in what a bridge reaches of ``trader/sdk.py``, the handlers that catch
+    EVERYTHING (a bare ``except:``, an ``except BaseException``). There are none, and a test
+    holds that: a method that is past its bound is ended from inside by an exception that is
+    no ``Exception`` (``_Ended``), and such a handler is the one thing that could keep it going."""
+    def everything(handler: ast.ExceptHandler) -> bool:
+        caught = handler.type.elts if isinstance(handler.type, ast.Tuple) else [handler.type]
+        return any(each is None or getattr(each, 'id', getattr(each, 'attr', '')) == 'BaseException'
+                   for each in caught)
+    found = {}
+    for name, node in _reached(source):
+        handlers = sum(1 for inner in ast.walk(node) if isinstance(inner, ast.ExceptHandler) and everything(inner))
+        if handlers:
+            found[name] = handlers
+    return found
 
 
 # ---------------------------------------------------------------------------
@@ -262,13 +372,22 @@ class SdkClock(CallerClock):
 
     A sleep of the caller's is a STEP OF THE WORLD (``World.advance``): that much virtual
     time passes, everything due meanwhile happens, and the tracker is flushed before the
-    SDK looks at anything again. ``slept`` keeps every one of them, in seconds."""
+    SDK looks at anything again. ``slept`` keeps every one of them, in seconds. None of it
+    reaches the real ``time.sleep``: the only real sleeps on the driver thread while a method
+    of the SDK runs are the world's own, while it is at work.
+
+    ``bounds``: what the method that is running may use of the world (``Bounds``), set by
+    the bridge for the length of one call. A sleep that would take the method past its
+    bound is cut short AT the bound, and the method is ended there; a sleep that is none of
+    the SDK's own is not begun; and a read of the clock is counted against a clock that
+    stands still."""
 
     def __init__(self, world: World):
         super().__init__(world.loop)
         self._world = world
         self._working = 0
         self.slept: list = []
+        self.bounds: Optional['Bounds'] = None
 
     def is_caller(self) -> bool:
         return not self._working and super().is_caller()
@@ -288,9 +407,112 @@ class SdkClock(CallerClock):
             return
         if seconds < 0:
             raise ValueError('sleep length must be non-negative')
-        self.slept.append(float(seconds))
-        with self.at_work():
-            self._world.advance(seconds)
+        bounds, hung = self.bounds, None
+        if bounds is not None:
+            seconds, hung = bounds.sleeping(seconds)
+        if hung is None or seconds > 0:
+            self.slept.append(float(seconds))
+            with self.at_work():
+                self._world.advance(seconds)
+        if hung is not None:
+            bounds.end(hung)
+
+    def monotonic(self) -> float:
+        self._read()
+        return super().monotonic()
+
+    def time(self) -> float:
+        self._read()
+        return super().time()
+
+    def _read(self) -> None:
+        if self.bounds is not None and self.is_caller():
+            self.bounds.reading()
+
+
+# ---------------------------------------------------------------------------
+# What one method of the SDK may use of the world
+# ---------------------------------------------------------------------------
+
+class Bounds:
+    """What ONE method of the SDK may use of the world before the bridge ends it (the module
+    docstring, A METHOD OF THE SDK IS BOUNDED). Made when the method is called.
+
+        limit     virtual seconds it may run, from that moment: its sleeps and its requests
+                  together. AT the bound it may still answer (an answer that lands at the
+                  bound is an answer, as for a request of the world's); it may not wait or
+                  ask its way PAST it. To the nanosecond, as the harness reads every instant:
+                  a method whose sleeps add up to its bound has not passed it by the last
+                  bit of a sum of floats
+        sleeps    the lengths of the sleeps that are the SDK's own (``SDK_SLEEPS``). A sleep
+                  of any other length on the caller's clock is not the SDK waiting for the
+                  world, and is not let pass as the world's time: a fault of the harness
+        spins     requests it may make at ONE instant of the world
+        reads     reads of its clock it may make at one instant
+
+    ``end(error)`` is the bridge's: it puts the error on record and ends the method from
+    inside. Every method here that finds a bound passed calls it, but for a sleep that is
+    cut short at the bound: ``sleeping`` hands that error back, and the world is taken to
+    the bound first."""
+
+    def __init__(self, loop, limit: float, method: str, end, *, sleeps, spins: int, reads: int):
+        self.limit, self.method, self.end = float(limit), method, end
+        self._loop, self._sleeps, self._spins, self._reads = loop, frozenset(sleeps), spins, reads
+        self.began = self._instant = loop.time()
+        self._asked = self._read = 0
+
+    def elapsed(self) -> float:
+        """Virtual seconds since the method was called."""
+        return round(self._loop.time() - self.began, 9)
+
+    def hung(self, waiting_at: str = '') -> CallHung:
+        return CallHung(self.limit, (waiting_at,) if waiting_at else (), what=f"the SDK's {self.method}")
+
+    def overdue(self) -> Optional[CallHung]:
+        """Has the method run past its bound? (Asked when it returns: an answer that arrives
+        after the bound is no answer.)"""
+        return self.hung() if self.elapsed() > self.limit else None
+
+    def _at_this_instant(self) -> None:
+        now = self._loop.time()
+        if now != self._instant:                        # the clock has moved: what stood still is over
+            self._instant, self._asked, self._read = now, 0, 0
+
+    def asking(self, request: str) -> None:
+        """Before a request is made: past its bound the method makes none, and no more than
+        ``spins`` of them while the world's clock stands still."""
+        if self.elapsed() > self.limit:
+            self.end(self.hung(f'its request {request}'))
+        self._at_this_instant()
+        self._asked += 1
+        if self._asked > self._spins:
+            self.end(Livelock(
+                f"the SDK's {self.method} has made {self._asked} requests ({request}, last) without the world's "
+                f"clock moving. A request the service answers at once takes no time in a world, so a program "
+                f"that waits by asking again never reaches its deadline here: the model's limit, and no verdict"))
+
+    def sleeping(self, seconds: float) -> tuple:
+        """(the seconds of a sleep that may pass, what ends the method once they have: None if
+        it goes on). A sleep that would end past the bound ends AT it. A sleep that is none
+        of the SDK's own is not begun."""
+        if seconds not in self._sleeps:
+            self.end(BridgeError(
+                f"a sleep of {seconds!r}s on the caller's clock, while the SDK's {self.method} ran, is none of "
+                f"the SDK's own ({sorted(self._sleeps)}: SDK_SLEEPS). Somebody else on the driver thread is "
+                f"waiting, and to let it pass would move the world's clock by it"))
+        left = round(self.limit - self.elapsed(), 9)
+        if seconds > left:
+            return max(left, 0.0), self.hung(f'time.sleep({seconds:g})')
+        return seconds, None
+
+    def reading(self) -> None:
+        """A read of the caller's clock: time does not pass by being looked at."""
+        self._at_this_instant()
+        self._read += 1
+        if self._read > self._reads:
+            self.end(Livelock(
+                f"the SDK's {self.method} has read its clock {self._read} times without the world's clock "
+                f"moving: a wait that neither sleeps nor asks never ends here"))
 
 
 # ---------------------------------------------------------------------------
@@ -313,6 +535,18 @@ class CountedIds:
 
     def __getattr__(self, name: str):
         return getattr(_uuid, name)
+
+
+def made_up_intent(number: int, operation: str = 'expressive') -> str:
+    """The intent id production makes up for the ``number``-th request of a world (from 1)
+    that states none, while a bridge counts the draws: ``<operation>:<the hex of the id>``,
+    as ``Trader._run_order_intent`` composes it. ``expressive`` is the operation of the one
+    such request the SDK makes: the replacement of a conversion. (Production's own format,
+    restated: a test holds it to an answer of production's, and a conversion whose order
+    does not carry the id that was stated for it is named by the specification.)"""
+    if number < 1:
+        raise BridgeError(f'the ids a world makes up are counted from 1, not {number!r}')
+    return f'{operation}:{_uuid.UUID(int=number).hex}'
 
 
 # ---------------------------------------------------------------------------
@@ -360,12 +594,20 @@ class Bridge:
     What it keeps, for whoever wants to know what the SDK did: ``asked`` (the method of
     every request, in order), ``clock.slept`` (every sleep of the SDK's, in virtual
     seconds), ``ids.drawn`` (how many ids production made up).
+
+    ``limit``: the virtual seconds ONE method of the SDK may run before it is hung (by
+    default what the world gives one request, ``World.CALL_LIMIT``). It can be set later.
     """
 
     CALLERS_DATABASE = 'caller.duckdb'      # the caller's OWN database, where it has one: in the world's data directory
     APART = 100_000                         # ... which has numbered that many proposals before the first one here
+    # What one method may do while the world's clock stands still (``Bounds``). The two methods a bridge runs
+    # make five requests at one instant at the most (a conversion against a prompt broker), and read their clock
+    # once between two sleeps: both limits are far above anything that waits by letting time pass.
+    SPIN_LIMIT = 100                        # requests at one instant
+    READ_LIMIT = 100_000                    # reads of the caller's clock at one instant
 
-    def __init__(self, world: World, *, timeout: float = 30):
+    def __init__(self, world: World, *, timeout: float = 30, limit: Optional[float] = None):
         runtime = world.runtime
         if runtime is None or world.trader is None:
             raise BridgeError('a bridge is made for a world that has booted')
@@ -373,11 +615,15 @@ class Bridge:
             raise BridgeError('this world already has a bridge: one caller\'s shell at a time')
         self.world = world
         self.timeout = timeout                              # production's default: MMR(timeout=30)
+        self.limit = World.CALL_LIMIT if limit is None else limit
         self.clock = SdkClock(world)
         self.ids = CountedIds()
         self.asked: list = []
-        self._unanswered: list = []                         # what World.exchange raised, oldest first
+        # What was left unanswered, oldest first: what World.exchange raised for a request, and what the bridge
+        # ended a method for (it had run past its bound, or the clock stood still under it).
+        self._unanswered: list = []
         self._running = False
+        self._bounds: Optional[Bounds] = None               # of the method that is running
         self._numbered_apart = False                        # the caller's own database, once it has been written to
         built = world.constructor_arguments()               # what the service was constructed with: ONE trader.yaml
         self.configuration = {name: built[name] for name in ('duckdb_path', 'proposal_ttl_hours',
@@ -390,6 +636,14 @@ class Bridge:
         """The database the caller's configuration names: the service's own file, or
         (``own``) a file of the caller's own that the service never opens."""
         return str(self.world.data_dir / self.CALLERS_DATABASE) if own else self.configuration['duckdb_path']
+
+    def next_intent(self) -> str:
+        """The intent id production will make up for the NEXT request of this world that states
+        none (``made_up_intent``). The SDK makes one such request: the replacement of a
+        conversion. So this is the id a conversion's replacement is journaled under, and
+        carries on the wire, if the conversion gets as far as placing one; whoever has a
+        conversion judged states it before the call, as the harness states every intent id."""
+        return made_up_intent(self.ids.drawn + 1)
 
     def sdk(self, database: Optional[str] = None) -> MMR:
         """A new SDK object, as a new ``mmr`` process has one: production's class, with every
@@ -415,9 +669,11 @@ class Bridge:
 
     def call(self, method: str, *args, database: Optional[str] = None, **kwargs):
         """Run one method of the SDK to its answer, as the CLI runs it: on the driver thread,
-        between runs of the loop, on the caller's clock. Returns what the SDK returned and
-        raises what it raised, UNLESS a request of its was left unanswered: then that is
-        raised, whatever the SDK made of it (see the module docstring)."""
+        between runs of the loop, on the caller's clock, and within its bound (``limit``
+        virtual seconds, and a clock that moves: ``Bounds``). Returns what the SDK returned
+        and raises what it raised, UNLESS a request of its was left unanswered or the
+        bridge had to end it: then that is raised, whatever the SDK made of it (see the
+        module docstring)."""
         if method not in RUNS:
             raise BridgeError(f'a bridge runs {RUNS} of the SDK, not {method!r}: whoever adds a method reviews what '
                               f'it reaches and the clocks it reads (RUNS, SDK_CLOCK_READS)')
@@ -425,32 +681,74 @@ class Bridge:
         if not loop.on_driver_thread() or loop.is_running() or self._running:
             raise BridgeError('the SDK is run by the caller: on the driver thread, between runs of the loop, one '
                               'method at a time')
+        if not (isinstance(self.limit, (int, float)) and math.isfinite(self.limit) and self.limit > 0):
+            raise BridgeError(f'a method of the SDK is bounded in virtual time: {self.limit!r} is no bound')
         sdk = self.sdk(database)
+        bounds = Bounds(loop, self.limit, method, self._end, spins=self.SPIN_LIMIT, reads=self.READ_LIMIT,
+                        sleeps=(seconds for lengths in SDK_SLEEPS.values() for seconds in lengths))
         heard = len(self._unanswered)
-        self._running = True
+        answer, raised = None, None
+        self._running, self._bounds, self.clock.bounds = True, bounds, bounds
         try:
             with self.clock.patched():
-                return getattr(sdk, method)(*args, **kwargs)
+                answer = getattr(sdk, method)(*args, **kwargs)
+        except _Ended:
+            pass                                            # the bridge ended it: why is on record, and is raised below
+        except Exception as error:                          # noqa: BLE001 - the SDK's own: raised below, unless ...
+            raised = error
         finally:
-            self._running = False
-            if len(self._unanswered) > heard:
-                raise self._unanswered[heard]               # never the SDK's to swallow
+            self._running, self._bounds, self.clock.bounds = False, None, None
+        if len(self._unanswered) == heard:
+            overdue = bounds.overdue()                      # it answered, and after its bound: that is no answer
+            if overdue is not None:
+                self._unanswered.append(overdue)
+        if len(self._unanswered) > heard:
+            raise self._unanswered[heard] from raised       # never the SDK's to swallow
+        if raised is not None:
+            raise raised
+        return answer
+
+    def _end(self, error: Exception) -> None:
+        """End the method of the SDK that is running, from inside it: ``error`` goes on record
+        (it is what ``call`` raises), and the method is unwound by an exception that none of
+        its ``except Exception`` can catch."""
+        self._unanswered.append(error)
+        raise _Ended()
 
     def _ask(self, method: str, args: tuple, kwargs: dict):
         """One request of the SDK's, served by the world; what production's client hands back."""
+        if self._bounds is not None:
+            self._bounds.asking(method)                     # past its bound, or with the clock standing still: none
         self.asked.append(method)
         try:
             with self.clock.at_work():
                 reply = self.world.exchange(method, *args, **kwargs)
         except BaseException as error:
             self._unanswered.append(error)
+            if not isinstance(error, Exception) or not self._was_on_its_way(method, args, kwargs):
+                raise
+            # What the SDK's own client makes of a request that left and was not answered: a timeout, whether
+            # no reply came or one came that it could not read (clientserver.py: "reply unavailable after
+            # submission").
             if isinstance(error, (CallHung, fakes.NoReply)):
-                # What the SDK's own client makes of a request nobody answered: a timeout.
                 raise TimeoutError(f'RPC {method}: no reply ({type(error).__name__}); outcome UNKNOWN') from error
-            raise
+            raise TimeoutError(f'RPC {method}: reply unavailable after submission; outcome UNKNOWN') from error
         if reply.get('error'):
             raise fakes.reconstruct_rpc_error(reply.get('exc_type', 'Exception'), reply.get('exc_args', ()))
         return reply.get('result')
+
+    def _was_on_its_way(self, method: str, args: tuple, kwargs: dict) -> bool:
+        """Did a request that ``World.exchange`` raised for ever leave the caller? It did, unless
+        there was no process to send it to or it could not be packed: the two things an
+        exchange does, in that order, before it dispatches anything. (Asked only of a request
+        that failed: packing it once more decides, and changes nothing.)"""
+        if self.world.trader is None:
+            return False
+        try:
+            pack({'method': method, 'args': args, 'kwargs': kwargs, 'req_id': ''})
+        except Exception:                                   # noqa: BLE001 - whatever packing raises, it did not leave
+            return False
+        return True
 
     # ------------------------------------------------------------------ the two programs
 
@@ -497,9 +795,25 @@ class Bridge:
 
         ``intent``: the client intent id the order is to carry (the row's metadata names it,
         as a strategy's proposal does); with none, production's own ``proposal:<id>``.
-        ``owner``: the strategy the proposal is for; the operator's when there is none."""
+        ``owner``: the strategy the proposal is for; the operator's when there is none.
+
+        WRITING THE ROW IS THE HARNESS'S ACT, not the call under test: it stands for a
+        ``mmr propose`` of some time before. A symbol of the catalogue has to do it inside
+        the judged action (the row names the intent the judge gave the request), so
+        whatever goes wrong here is raised as a ``BridgeError``, which the judge never
+        takes for the answer of the approval."""
         if row not in ROWS:
             raise BridgeError(f'{row!r} is not a proposal row a bridge writes: {ROWS}')
+        try:
+            return self._write(row, symbol, conid, side, quantity, execution, intent, owner)
+        except BridgeError:
+            raise
+        except Exception as error:                          # noqa: BLE001 - whatever it is, it is no answer
+            raise BridgeError(f'the proposal row of a request ({row}: {side!r} {quantity!r} {symbol!r}) could not '
+                              f'be written: {type(error).__name__}: {error}') from error
+
+    def _write(self, row: str, symbol: str, conid: int, side: str, quantity: float, execution: Mapping,
+               intent: str, owner: str) -> Proposed:
         reviewed = float(quantity)
         metadata: dict = {'con_id': int(conid)}
         if intent:
@@ -530,10 +844,15 @@ class Bridge:
     def age(store: ProposalStore, proposal_id: int, *, hours: float) -> None:
         """Make a row ``hours`` old: its ``created_at`` and ``updated_at`` are moved back. (The
         store stamps a row with the real clock and has no way to write an old one: a row
-        that IS old was written long ago. This is that row.)"""
-        then = dt.datetime.now() - dt.timedelta(hours=hours)
-        store.db.execute('UPDATE trade_proposals SET created_at = ?, updated_at = ? WHERE id = ?',
-                         [then, then, proposal_id])
+        that IS old was written long ago. This is that row.) The harness's act, like the
+        writing of the row: what goes wrong with it is a ``BridgeError``."""
+        try:
+            then = dt.datetime.now() - dt.timedelta(hours=hours)
+            store.db.execute('UPDATE trade_proposals SET created_at = ?, updated_at = ? WHERE id = ?',
+                             [then, then, proposal_id])
+        except Exception as error:                          # noqa: BLE001 - whatever it is, it is no answer
+            raise BridgeError(f'proposal {proposal_id!r} could not be made {hours!r} hours old: '
+                              f'{type(error).__name__}: {error}') from error
 
 
 def stated_attributes() -> tuple:

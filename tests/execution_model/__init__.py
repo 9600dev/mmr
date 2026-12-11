@@ -58,8 +58,10 @@ THE CALLER'S OWN PROGRAMS, which are not one request but several, with decisions
                    caller runs it: on the driver thread, between runs of the loop. Every
                    request it makes is served by the world through the codec both ways; its
                    sleeps and its deadline are on the world's clock (and nobody else's
-                   are); its proposals are in production's own store; and a request the
-                   service left unanswered is never the SDK's to swallow
+                   are); its proposals are in production's own store; a request the
+                   service left unanswered is never the SDK's to swallow; one method of
+                   it is bounded in the world's time, as one request is; and a fault
+                   of the bridge itself is never taken for the answer of a call
 
 Its tests are ``tests/test_execution_model_bridge.py``. The caller actions that go through
 it (a conversion to market; an approval under each proposal row the service can find) are

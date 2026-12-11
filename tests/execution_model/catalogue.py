@@ -126,12 +126,12 @@ from trader.listeners.ibreactive import IBAIORx                  # noqa: E402
 from trader.trading.approved_order import ExitReason, mint_approved_order      # noqa: E402
 
 from . import findings                                           # noqa: E402
-from .bridge import ROWS, Bridge                                 # noqa: E402
+from .bridge import ROWS, Bridge, BridgeError, made_up_intent    # noqa: E402
 from .gateway import (                                           # noqa: E402
     ACK_HELD, ACK_LATE, CANCEL_HELD, CANCEL_LATE, EXEC_LATE, POSITION_HELD, POSITION_LATE, PROMPT, QUIET,
     Disposition, Instrument, X, Y,
 )
-from .judge import Judge, Step                                   # noqa: E402
+from .judge import PLACING, Judge, Step                          # noqa: E402
 from .observe import S                                           # noqa: E402
 from .world import ACCOUNT, World                                # noqa: E402
 
@@ -611,9 +611,19 @@ _caller('cancel-all', 'cancel', 1,
 
 def _again(scene: 'Scene') -> Optional[Ask]:
     """The request this scene made last, under the intent id it was judged with. There is none
-    at a start (``Scene.clear`` is a start again), and a cancel has no intent to repeat."""
+    at a start (``Scene.clear`` is a start again), and a cancel has no intent to repeat. Nor
+    has a conversion: the id it is judged under is one the SERVICE makes up for its
+    replacement, anew every time, and no caller can ask again under it (``_asked_under``)."""
     last = scene.last
-    return None if last is None or not last.action.intent else last
+    return last if last is not None and _asked_under(last.action) else None
+
+
+def _asked_under(action: Any) -> bool:
+    """Was a request made under an intent id that its caller STATED, and so can state again?
+    One whose entry point takes an intent id (``judge.PLACING``) was. A conversion was not:
+    ``MMR.to_market`` takes none, and the id its action names is the harness saying which id
+    production will make up for it (``Scene.next_intent``)."""
+    return bool(action.intent) and action.kind in PLACING
 
 
 _caller('retry', 'retry', 2, _again, 'the request before, again, with the same intent id',
@@ -755,10 +765,18 @@ def _resting(scene: 'Scene') -> Any:
 
 
 def _conversion(scene: 'Scene') -> Optional[Ask]:
+    """``MMR.to_market`` of the oldest resting limit order. The conversion is stated WITH THE
+    INTENT ID ITS REPLACEMENT WILL BE MADE UNDER (``Scene.next_intent``): the caller states
+    none, production makes one up, and the bridge counts the draw, so the harness knows which
+    it will be. So what the caller was told is read against the durable record of that
+    intent, as for every request that places an order, and every order the conversion sends
+    has to carry it. (Read off the ANSWER instead, the id would be missing exactly where it
+    matters: an answer production makes of an exception inside the placement does not name
+    it.)"""
     order = _resting(scene)
     if order is None:
         return None
-    action = S.Action('replace', order_id=scene.judge.name_of(order))
+    action = S.Action('replace', order_id=scene.judge.name_of(order), intent=scene.next_intent())
     return Ask(action, lambda _action: scene.bridge.to_market(order.order_id))
 
 
@@ -1116,10 +1134,24 @@ class Scene:
     def bridge(self) -> Bridge:
         """The SDK bridge of this scene's world: production's ``trader.sdk.MMR``, run as its
         caller runs it. Made when a symbol first asks through the SDK, and one for the life
-        of the scene: what it puts in place comes out with the world."""
+        of the scene: what it puts in place comes out with the world. (It is made inside a
+        judged action, and making it is the harness's act: whatever goes wrong with that is
+        a ``BridgeError``, which the judge never takes for the answer of a call.)"""
         if self._bridge is None:
-            self._bridge = Bridge(self.world)
+            try:
+                self._bridge = Bridge(self.world)
+            except BridgeError:
+                raise
+            except Exception as error:                      # noqa: BLE001 - whatever it is, it is no answer
+                raise BridgeError(f'the SDK bridge of this scene could not be made: {type(error).__name__}: '
+                                  f'{error}') from error
         return self._bridge
+
+    def next_intent(self) -> str:
+        """The intent id production will make up for the next request of this world that states
+        none: the replacement of a conversion (``Bridge.next_intent``). Asking makes no bridge:
+        a world that has none yet has drawn no id, and the first is the first."""
+        return self._bridge.next_intent() if self._bridge is not None else made_up_intent(1)
 
     def run(self, symbol: Symbol) -> Optional[Step]:
         """Run a symbol and judge it; None if it does not apply in the world as it stands."""
@@ -1129,8 +1161,8 @@ class Scene:
         """A caller action, judged in the world this scene's environment states."""
         step = self.judge.act(asked.action, asked.perform, env=self.env, name=name)
         self.last = Ask(step.action, asked.perform)         # as it was judged: with its intent id
-        if step.action.intent:                              # (a cancel has none, and leaves this one where it was)
-            self.last_with_intent = self.last
+        if _asked_under(step.action):                       # (a cancel has none to state again, and no more has a
+            self.last_with_intent = self.last               # conversion: either leaves this one where it was)
         return step
 
     def clear(self) -> Optional[Step]:
@@ -1841,12 +1873,13 @@ _family('asked-again', 'a request made again under its intent id, after what bec
 # before it made of it: an exit of all that is held; an entry with its stop; what is left of
 # either after a partial fill; an entry whose stop the caller has cancelled (the newest working
 # order is the stop: `approve.buy-100-lmt.stop > cancel.newest > to-market`), or whose stop an
-# exit has displaced. The conversion's own request states no intent id, so the request asked
-# again after it is asked as only a sequence can ask it: the last one that was made under an id,
-# which is the request whose order has just been converted. Against a prompt broker the SDK
-# never has to wait; against one that takes its time over a cancel it waits, a fifth of a
-# second at a time, and against one that holds cancels back it gives up after its five seconds
-# with the limit still working.
+# exit has displaced. The conversion's own request states no intent id (production makes one
+# up for its replacement, and the conversion is JUDGED under that one: ``_conversion``), so the
+# request asked again after it is asked as only a sequence can ask it: the last one a caller
+# made under an id of its own, which is the request whose order has just been converted.
+# Against a prompt broker the SDK never has to wait; against one that takes its time over a
+# cancel it waits, a fifth of a second at a time, and against one that holds cancels back it
+# gives up after its five seconds with the limit still working.
 #
 # PROPOSALS. ``mmr approve`` where the service asks for an approved proposal, under each row it
 # can find when the order arrives (``bridge.ROWS``), on both sides of a position: the row that
@@ -1871,11 +1904,11 @@ _family('proposals', 'an approved proposal is asked for: the SDK\'s approve unde
 # These four put every class beside every other, and beside every event a broker of each
 # kind can produce: every pair but TWO. Their retry is the product's (the request before),
 # which straight after a cancel is no request at all, and no more is it after a conversion
-# (neither is made under an intent id). A cancel and then a retry is the family's that asks a
-# request again, where it is asked of the request whose order was cancelled; a conversion and
-# then a retry is the conversions', where it is asked of the request whose order was
-# converted. What is GIVEN in each is what lets every one of its symbols apply at the start,
-# and still apply after any other:
+# (neither is made under an intent id of the caller's). A cancel and then a retry is the
+# family's that asks a request again, where it is asked of the request whose order was
+# cancelled; a conversion and then a retry is the conversions', where it is asked of the
+# request whose order was converted. What is GIVEN in each is what lets every one of its
+# symbols apply at the start, and still apply after any other:
 #
 #   a prompt broker           an exit of 40 and a resting open of 100 are working: a fill leaves
 #                             a position to close, and there is an order that can fill in part
