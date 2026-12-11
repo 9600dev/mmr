@@ -25,6 +25,9 @@ the 1,777 tests of the 77 files that use the journal.
     consequence; here is the mechanism, deterministically, on one thread).
 """
 import sqlite3
+import sys
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -352,6 +355,183 @@ def test_the_connection_is_shared_between_the_threads_of_one_service(tmp_path):
             assert conn.execute('SELECT count(*) FROM execution_intents').fetchone()[0] == 8
     finally:
         journal.close()
+
+
+# ── one thread at a time, from the BEGIN to the COMMIT ───────────────────────
+#
+# The eight threads above overlap, or do not, as the scheduler has it. With
+# the journal's lock removed this file passed 8 runs in 40 (2 in 40 on a
+# busier machine), and with the lock held for the BEGIN only 16 in 40 (7 in
+# 40). `transaction` is a context manager, which the mutation runner does not
+# mutate, so the lock rested on that race alone. Nothing below is left to the
+# scheduler.
+#
+# What the lock is for: the threads of one service share ONE connection, and
+# SQLite knows a transaction per connection, not per thread. A second thread's
+# `BEGIN IMMEDIATE` on a connection that has a transaction open is refused as
+# `cannot start a transaction within a transaction`, and the rollback that
+# follows undoes what the FIRST thread wrote. One caller is handed a storage
+# error; the other was told its write succeeded, and it is not in the journal.
+
+def _another_thread_could_take(lock) -> bool:
+    """Asked without waiting, and by a thread of its own: the journal's lock is
+    re-entrant, so the thread that holds it would simply be given it again."""
+    answer = []
+
+    def ask():
+        answer.append(lock.acquire(blocking=False))
+        if answer[0]:
+            lock.release()
+
+    asker = threading.Thread(target=ask)
+    asker.start()
+    asker.join(60)
+    return answer[0]
+
+
+def _is_inside(thread, function) -> bool:
+    """Is `thread`, at this moment, somewhere inside a call of `function`?"""
+    frame = sys._current_frames().get(thread.ident)
+    while frame is not None:
+        if frame.f_code is function.__code__:
+            return True
+        frame = frame.f_back
+    return False
+
+
+_A_CLAIM = "INSERT INTO execution_intents VALUES (?, 'orb_bhp', 4036812, 'CLOSE', 'CREATED', '{}', 2.0)"
+
+
+@pytest.mark.parametrize('ending, statements', [
+    ('it commits', ['BEGIN', 'INSERT', 'SELECT', 'COMMIT']),
+    ('its body raises', ['BEGIN', 'INSERT', 'ROLLBACK']),
+])
+def test_no_other_thread_can_have_the_journal_at_any_statement_of_a_transaction(tmp_path, ending, statements):
+    """Asked at EVERY statement the connection runs for a transaction - its
+    BEGIN, each statement of its body, its COMMIT or its ROLLBACK - another
+    thread cannot have the journal; when the transaction is over, it can.
+    A lock held for the BEGIN alone, taken only after it, let go before the
+    commit or before the rollback, or not let go when the body raised, fails
+    here every time."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    free_at = []
+    journal._connection.set_trace_callback(
+        lambda statement: free_at.append((statement.split()[0], _another_thread_could_take(journal._lock))))
+    try:
+        if ending == 'it commits':
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, ('claimed',))
+                conn.execute('SELECT count(*) FROM execution_intents').fetchone()
+        else:
+            with pytest.raises(KeyError):
+                with journal.transaction() as conn:
+                    conn.execute(_A_CLAIM, ('decided against',))
+                    raise KeyError('decided against it')
+        journal._connection.set_trace_callback(None)
+
+        assert [statement for statement, _ in free_at] == statements, (
+            'the transaction was not watched from its first statement to its last')
+        open_to_others = [statement for statement, free in free_at if free]
+        assert open_to_others == [], (
+            f'another thread could have had the journal while a transaction was open on its connection: '
+            f'at the {" and the ".join(open_to_others)}')
+        assert _another_thread_could_take(journal._lock), 'the journal was still held when the transaction was over'
+    finally:
+        journal.close()
+
+
+def test_a_thread_that_asks_while_another_is_inside_a_transaction_gets_its_own_afterwards(tmp_path):
+    """One thread is held inside its transaction, its row written and not yet
+    committed, and a second thread asks for a transaction. The second has
+    neither failed nor begun for as long as the first is inside; when the
+    first has left, both were told their write succeeded, the connection ran
+    one transaction after the other, and both rows are in the file.
+
+    Where the second thread is made to run is scheduling only, as in
+    tests/invariants/test_sidecar_two_connections.py: if the journal would let
+    it in beside the open transaction it is run there to its end, otherwise it
+    is left at the journal's door until the first has gone. What is asserted
+    is what each thread was told and what the file holds."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    committed = _other_connection(journal)
+    ran = []                               # (thread, statement) in the order the shared connection ran them
+    journal._connection.set_trace_callback(
+        lambda statement: ran.append((threading.current_thread().name, statement.split()[0])))
+    inside, leave, told = threading.Event(), threading.Event(), {}
+
+    def claim(intent_id, held):
+        try:
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, (intent_id,))
+                if held:
+                    inside.set()
+                    assert leave.wait(60), 'the test never let the first thread go on'
+            told[intent_id] = 'written'
+        except BaseException as ex:        # reported to the test thread, which decides
+            told[intent_id] = ex
+
+    first = threading.Thread(target=claim, args=('held', True), name='first', daemon=True)
+    second = threading.Thread(target=claim, args=('asked', False), name='second', daemon=True)
+    try:
+        first.start()
+        assert inside.wait(60), f'the first thread never got inside its transaction: {told}'
+        nothing_in_its_way = _another_thread_could_take(journal._lock)
+        second.start()
+        if nothing_in_its_way:
+            second.join(60)                # it runs to its end, whatever that is, beside the open transaction
+        else:
+            waited_from = time.monotonic()
+            while (second.is_alive() and not _is_inside(second, ExecutionJournal.transaction.__wrapped__)
+                   and time.monotonic() - waited_from < 60):
+                time.sleep(0.001)          # until it is at the journal's door
+
+        assert 'asked' not in told and 'second' not in {thread for thread, _ in ran}, (
+            f'with the first thread still inside its transaction, the second thread ran '
+            f'{[statement for thread, statement in ran if thread == "second"]} on the shared connection '
+            f'and was told {told.get("asked", "nothing yet")!r}')
+        assert _is_inside(second, ExecutionJournal.transaction.__wrapped__), (
+            'the second thread was not asking for its transaction while the first was inside')
+
+        leave.set()
+        first.join(60)
+        second.join(60)
+        assert not first.is_alive() and not second.is_alive()
+        journal._connection.set_trace_callback(None)
+        assert told == {'held': 'written', 'asked': 'written'}, told
+        assert ran == [('first', 'BEGIN'), ('first', 'INSERT'), ('first', 'COMMIT'),
+                       ('second', 'BEGIN'), ('second', 'INSERT'), ('second', 'COMMIT')]
+        assert committed.execute('SELECT intent_id FROM execution_intents ORDER BY intent_id').fetchall() == [
+            ('asked',), ('held',)], 'a write the journal acknowledged is not in the file'
+    finally:
+        leave.set()
+        for thread in (first, second):
+            if thread.ident is not None:
+                thread.join(60)
+        committed.close()
+        journal.close()
+
+
+def test_the_connection_is_closed_only_by_a_thread_that_has_the_journal_to_itself(tmp_path):
+    """`close` takes the same lock: asked at the moment the connection is
+    closed, no other thread can have the journal - so none is inside a
+    transaction on it. A close that does not wait takes the connection from
+    under a transaction whose caller is then handed `Cannot operate on a
+    closed database` for a write it had every right to make."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    close_the_connection, free_when_closed = journal._finalizer, []
+
+    def closing():
+        free_when_closed.append(_another_thread_could_take(journal._lock))
+        close_the_connection()
+
+    journal._finalizer = closing
+    journal.close()
+
+    assert free_when_closed == [False], 'the connection was closed while another thread could have been using it'
+    assert _another_thread_could_take(journal._lock), 'the journal was still held after it was closed'
+    with pytest.raises(sqlite3.ProgrammingError):
+        with journal.transaction():
+            pass
 
 
 def test_close_ends_the_connection_and_may_be_called_twice(tmp_path):
