@@ -1,4 +1,4 @@
-"""A deployment's conIds are integers, and it is subscribed only to the conId it asked for (BUG-22).
+"""A deployment is subscribed only to the conId it asked for (BUG-22).
 
 ``strategy_runtime.yaml`` reaches the loader untyped, and the resolver decides
 what a value means by its TYPE: an ``int`` is a conId, a ``str`` is a TICKER.
@@ -15,26 +15,32 @@ AMD (conId 4391) beside a Tokyo listing whose ticker is '4391':
 and, separately, the first row of a resolver's answer was subscribed (and its
 history backfilled) without comparing its conId with the one that was asked.
 
-What is stated here:
+What is fixed, and stated here:
 
-* the loader accepts ``conids`` only when it is absent or a list of integers
-  that are not booleans. Every other shape is that ENTRY's failure - nothing is
-  loaded for it, the deployment it would have replaced is retired, the retry is
-  bounded - and never the file's: the entries around it are applied;
-* nothing is coerced: a quoted number is not read as the number;
 * the three places that resolve a configured conId (the reconcile pass, the
   service's startup, the history backfill) use a row only when its conId IS the
   one asked, compared by value, and say so once when an answer is for something
   else;
+* so a quoted number is subscribed to nothing: not to the listing whose ticker
+  it is, and - nothing is coerced - not to the conId it spells either;
 * for ALL configurations and ALL resolver answers, a deployment is routed only
-  instruments it declared as integers or that are members of its universe;
-* an exit is untouched: the holding of a deployment whose edited entry is
-  refused still gets its time exit and an operator's close, exactly as it does
-  after any other edit that does not load.
+  an instrument whose conId equals a number it declared, or a member of its
+  universe.
 
-Real ``StrategyRuntime`` (loader, reconcile, startup, backfill), a real
-``UniverseAccessor`` over a temporary DuckDB, and for the exits a real
-``AutoExecutor``. The trader service is a stand-in that records what it is asked.
+What is NOT fixed, and pinned here as ``xfail(strict)``: the loader still
+accepts an entry whose conids are not all integers. It loads; the resolver is
+still ASKED the quoted number as a ticker (the answer is refused, above), a
+float and a boolean as themselves, a bare string one character at a time; and
+unless another instrument's row comes back, a reconcile pass says nothing
+about it. Refusing such an entry was the first shape of this fix and was taken
+out: with nothing loaded under the strategy's name, a holding whose exit
+policy was not recorded with it lost its time exit at the next restart
+(tests/test_runtime_conid_exits.py). What the loader should do with such an
+entry is the owner's decision.
+
+Real ``StrategyRuntime`` (loader, reconcile, startup, backfill) and a real
+``UniverseAccessor`` over a temporary DuckDB. The trader service is a stand-in
+that records what it is asked. What exits a holding is the other file's.
 """
 import asyncio
 import dataclasses
@@ -45,25 +51,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
-import pandas as pd
 import pytest
 import yaml
 from hypothesis import HealthCheck, given, settings, strategies as st
 from ib_async import Contract
 
-import trader.strategy.callback_worker as callback_worker_module
 import trader.strategy.strategy_runtime as runtime_module
-from test_intent_support import inline_worker
-from test_runtime_authority_machine import (  # noqa: F401  (_environment: the stack's autouse fixture)
-    BASE, ELSEWHERE, Stack, _EXECUTOR_NOW, _armed_and_running, _dispatch_one_bar, _environment)
 from test_runtime_executor_composition import _row, _started, service  # noqa: F401  (service: a fixture)
 from trader.data.data_access import SecurityDefinition
 from trader.data.duckdb_store import DuckDBConnection
 from trader.data.universe import Universe, UniverseAccessor
-from trader.objects import Action, BarSize
-from trader.strategy.callback_worker import CallbackResult
-from trader.strategy.strategy_runtime import StrategyRuntime, _conids_refusal
-from trader.trading.strategy import Signal, StrategyState
+from trader.objects import BarSize
+from trader.strategy.strategy_runtime import StrategyRuntime
+from trader.trading.strategy import StrategyState
 
 AMD, TOKYO = 4391, 999001                               # AMD's conId; the Tokyo listing whose TICKER is '4391'
 
@@ -82,7 +82,11 @@ def _listing(conid, symbol=None, venue='NASDAQ'):
 
 class Resolver:
     """Stands in for trader_service. Records every argument of resolve_symbol AS
-    IT ARRIVED - value and type - and every contract it was asked to publish."""
+    IT ARRIVED - value and type - and every contract it was asked to publish.
+
+    It is more generous than the real resolver: it answers with the rows filed
+    under whatever EQUALS the value asked, so a float 22.0 finds what is filed
+    under 22 and a quoted '22' what is filed under the string."""
 
     def __init__(self, rows=None):
         self.rows = rows if rows is not None else {}
@@ -93,7 +97,10 @@ class Resolver:
 
     def resolve_symbol(self, symbol):
         self.asked.append(symbol)
-        return list(self.rows.get(symbol, [])) if isinstance(symbol, (int, str)) else []
+        try:
+            return list(self.rows.get(symbol, []))
+        except TypeError:                                # a value that cannot be a key answers nothing
+            return []
 
     def publish_contract(self, contract, delayed=False):
         self.published.append(contract.conId)
@@ -216,121 +223,26 @@ def _no_enforcement_and_no_leaked_connections(monkeypatch):
     DuckDBConnection._instances.clear()
 
 
+def _inexact(messages):
+    return [message for message in messages if 'the resolver answered with' in message]
+
+
 # ---------------------------------------------------------------------------
-# The rule, as a function.
+# The case the project's rules name, against the real universe store.
 # ---------------------------------------------------------------------------
 
-ACCEPTED = [None, [], (), [4391], (4391,), [4391, 265598], [0], [-1], [2 ** 40]]
-REFUSED = {
-    # (the value, what the refusal must name)
-    'a quoted number in a list': (['4391'], "'4391' (str)"),
-    'a ticker in a list': (['AMD'], "'AMD' (str)"),
-    'a float in a list': ([4391.0], '4391.0 (float)'),
-    'a fractional float in a list': ([4391.5], '4391.5 (float)'),
-    'true in a list': ([True], 'True (bool)'),
-    'false in a list': ([False], 'False (bool)'),
-    'null in a list': ([None], 'None (NoneType)'),
-    'a nested list': ([[1]], '[1] (list)'),
-    'a mapping in a list': ([{'conid': 1}], "{'conid': 1} (dict)"),
-    'one bad member among good ones': ([7, '4391', 8], "'4391' (str)"),
-    'a bare quoted number': ('4391', "'4391' (str, not a list)"),
-    'a bare ticker': ('AMD', "'AMD' (str, not a list)"),
-    'a bare integer': (4391, '4391 (int, not a list)'),
-    'a bare zero': (0, '0 (int, not a list)'),
-    'a bare float': (4391.0, '4391.0 (float, not a list)'),
-    'a bare true': (True, 'True (bool, not a list)'),
-    'a bare false': (False, 'False (bool, not a list)'),
-    'an empty string': ('', "'' (str, not a list)"),
-    'a mapping': ({}, '{} (dict, not a list)'),
-    'a set': ({4391}, '{4391} (set, not a list)'),
+# conids as written in the file -> what the strategy is routed. AMD only where
+# the INTEGER 4391 is written; the Tokyo listing never.
+QUOTED_4391 = {
+    '["4391"]': [],
+    "['4391']": [],
+    '"4391"': [],                                       # a bare string: asked '4', '3', '9', '1'
+    '[4391, "4391"]': [AMD],
+    '["4391", 4391]': [AMD],
 }
 
 
-class TestTheRule:
-    @pytest.mark.parametrize('conids', ACCEPTED, ids=repr)
-    def test_absent_or_a_list_of_integers_is_accepted(self, conids):
-        assert _conids_refusal(conids) is None
-
-    @pytest.mark.parametrize('label', sorted(REFUSED))
-    def test_every_other_shape_is_refused_naming_what_is_wrong(self, label):
-        conids, named = REFUSED[label]
-        assert _conids_refusal(conids) == named
-
-    def test_every_offending_member_is_named_and_no_good_one(self):
-        assert _conids_refusal([7, '4391', 4391.0, True, 8]) == "'4391' (str), 4391.0 (float), True (bool)"
-
-    @settings(max_examples=300, deadline=None)
-    @given(st.recursive(
-        st.one_of(st.none(), st.booleans(), st.integers(), st.floats(allow_nan=True), st.text(max_size=4)),
-        lambda children: st.lists(children, max_size=4), max_leaves=8))
-    def test_it_is_accepted_exactly_when_it_is_absent_or_a_list_of_integers_that_are_not_booleans(self, conids):
-        """The whole rule, over values of the shapes a YAML document can hold."""
-        is_a_list_of_conids = isinstance(conids, list) and all(type(conid) is int for conid in conids)
-        assert (_conids_refusal(conids) is None) == (conids is None or is_a_list_of_conids)
-
-
-# ---------------------------------------------------------------------------
-# The shapes, through the YAML parser and the real loader, against the real
-# universe store.
-# ---------------------------------------------------------------------------
-
-# conids as written in the file -> does the entry load, and if not, what the
-# failure names. The first nine are the shapes of the remediation brief.
-YAML_SHAPES = {
-    '[4391]': None,
-    '["4391"]': "'4391' (str)",
-    '[4391.0]': '4391.0 (float)',
-    '[true]': 'True (bool)',
-    '"4391"': "'4391' (str, not a list)",
-    '4391': '4391 (int, not a list)',
-    '[AMD]': "'AMD' (str)",
-    '[null]': 'None (NoneType)',
-    '[[1]]': '[1] (list)',
-    # ... and the ones found while writing the fix.
-    "['4391']": "'4391' (str)",
-    '[4391, "4391"]': "'4391' (str)",
-    # What the YAML parser makes of a spelling decides the type, so these are
-    # written as measured (PyYAML, YAML 1.1), not as one might expect:
-    '[0x1127]': None,                                   # a hex integer: it IS 4391
-    '[+4391]': None,                                    # a signed integer: 4391
-    '[4.391e+3]': '4391.0 (float)',                     # a float needs a point AND a signed exponent ...
-    '[4391e0]': "'4391e0' (str)",                       # ... without them it is a string
-    '[04391]': "'04391' (str)",                         # a zero-padded number is a string, not 4391
-    '[yes]': 'True (bool)',                             # yes / no / on / off are booleans
-    '[~]': 'None (NoneType)',
-    'AMD': "'AMD' (str, not a list)",
-    '0': '0 (int, not a list)',
-    'false': 'False (bool, not a list)',
-    '""': "'' (str, not a list)",
-    '{}': '{} (dict, not a list)',
-    '[]': None,
-    '~': None,                                          # an explicit null: the key is absent
-}
-
-
-class TestEveryShapeAConfigurationFileCanHold:
-    @pytest.mark.parametrize('written', sorted(YAML_SHAPES))
-    def test_it_loads_only_as_a_list_of_integers_and_a_refusal_names_the_value(self, tmp_path, written, runtime_log):
-        trader = Catalogue(tmp_path)
-        runtime = _runtime(tmp_path, trader)
-
-        _apply(runtime, _file(_entry_text(conids_line=f'conids: {written}')))
-
-        named = YAML_SHAPES[written]
-        strategy = runtime.get_strategy('a')
-        if named is None:
-            assert strategy is not None, f'conids: {written} did not load'
-            parsed = yaml.safe_load(f'c: {written}')['c']
-            assert strategy.conids == (parsed or []), 'and it holds the integers as written, or none'
-            assert all(type(conid) is int for conid in strategy.conids)
-            return
-        assert strategy is None, f'conids: {written} loaded with conids {getattr(strategy, "conids", None)!r}'
-        assert 'a' in runtime._load_failures, 'it is this entry\'s recorded failure'
-        said, = [message for message in runtime_log if 'failed to load strategy a ' in message]
-        assert f'conids must be a list of integer conIds, got {named}; a quoted number is a ticker' in said
-        assert trader.asked == [] and trader.published == [] and runtime.strategies == {}, (
-            'nothing was asked of the resolver, published or routed for it')
-
+class TestAQuotedNumberIsNeitherTheListingWhoseTickerItIsNorTheNumber:
     def test_control_the_integer_is_amd_and_only_amd(self, tmp_path):
         trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
@@ -338,115 +250,142 @@ class TestEveryShapeAConfigurationFileCanHold:
         assert _routed(runtime, 'a') == [AMD] and trader.published == [AMD]
         assert trader.asked == [AMD] and trader.asked_types() == ['int']
 
-    @pytest.mark.parametrize('written', ['["4391"]', '"4391"', '[4391, "4391"]', "['4391']"])
-    def test_a_quoted_4391_never_reaches_the_tokyo_listing_whose_ticker_it_is(self, tmp_path, written):
-        """The case the project's rules name. Nothing is asked as a string,
-        nothing is published, nothing is routed - and it is not read as AMD
-        either: a quoted number is refused, not guessed at."""
+    @pytest.mark.parametrize('written', sorted(QUOTED_4391))
+    def test_it_is_never_subscribed_to_the_tokyo_listing_and_nothing_is_coerced(self, tmp_path, written):
         trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
 
-        for _ in range(4):                               # the first pass and every retry of the failed load
-            _apply(runtime, _file(_entry_text(conids_line=f'conids: {written}')))
-
-        assert runtime.get_strategy('a') is None
-        assert trader.asked == [], f'the resolver was asked {trader.asked!r}'
-        assert TOKYO not in runtime.strategies and TOKYO not in trader.published
-        assert AMD not in runtime.strategies and AMD not in trader.published, 'and nothing was coerced'
-
-    def test_no_shape_is_ever_asked_of_the_resolver_as_anything_but_an_integer(self, tmp_path):
-        trader = Catalogue(tmp_path)
-        runtime = _runtime(tmp_path, trader)
-        for index, written in enumerate(sorted(YAML_SHAPES)):
-            _apply(runtime, _file(_entry_text(name=f's{index}', conids_line=f'conids: {written}')))
-        assert trader.asked_types() in ([], ['int']), f'asked: {trader.asked!r}'
-        assert set(trader.published) <= {AMD}
-
-    def test_the_refusal_is_retried_a_bounded_number_of_times_and_then_parked(self, tmp_path, runtime_log):
-        trader = Catalogue(tmp_path)
-        runtime = _runtime(tmp_path, trader)
-        _apply(runtime, _file(_entry_text(conids_line='conids: ["4391"]')))
-        for _ in range(6):
+        _apply(runtime, _file(_entry_text(conids_line=f'conids: {written}')))
+        for _ in range(3):
             runtime._reconcile_sync()
-        attempts = [message for message in runtime_log if 'failed to load strategy a ' in message]
-        assert len(attempts) == runtime_module._MAX_LOAD_ATTEMPTS
-        assert 'giving up until its YAML entry or source changes' in attempts[-1]
-        assert runtime._load_retry_pending() == []
 
-    def test_repairing_the_entry_loads_it(self, tmp_path):
+        assert TOKYO not in runtime.strategies and TOKYO not in trader.published
+        assert _routed(runtime, 'a') == QUOTED_4391[written], 'AMD only where the integer is written'
+        assert sorted(set(trader.published)) == QUOTED_4391[written]
+
+    def test_it_is_said_once_what_the_quoted_number_was_answered_with(self, tmp_path, runtime_log):
         trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
         _apply(runtime, _file(_entry_text(conids_line='conids: ["4391"]')))
-        assert runtime.get_strategy('a') is None
-        _apply(runtime, _file(_entry_text(conids_line='conids: [4391]')))
-        assert _routed(runtime, 'a') == [AMD] and 'a' not in runtime._load_failures
+        for _ in range(3):
+            runtime._reconcile_sync()
+        said, = _inexact(runtime_log)                    # once, over four passes
+        assert "strategy a declares conId '4391'" in said and "(conId 999001, '4391', 'TSEJ')" in said
+        assert 'it is not subscribed and its history is not backfilled' in said
 
-
-class TestARefusedEntryIsItsOwnFailureAndNotTheFiles:
-    """Raised beside the loader's required-field check, the same refusal would
-    end the pass over the file (and, at startup, the service). It is raised
-    inside the loader's own handling instead: the entries around it are applied."""
-
-    @pytest.mark.parametrize('position', ['first', 'middle', 'last'])
-    def test_the_entries_around_it_are_loaded_and_subscribed(self, tmp_path, position):
-        trader = Resolver({11: [_listing(11)], 22: [_listing(22)]})
+    def test_its_history_is_not_backfilled_either(self, tmp_path):
+        trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
-        good = [_entry_text(name='left', conids_line='conids: [11]'),
-                _entry_text(name='right', conids_line='conids: [22]')]
-        bad = _entry_text(name='bad', conids_line='conids: ["4391"]')
-        entries = {'first': [bad] + good, 'middle': [good[0], bad, good[1]], 'last': good + [bad]}[position]
+        _apply(runtime, _file(_entry_text(conids_line='conids: [4391, "4391"]')))
+        assert _backfill(runtime) == [(AMD, 'a')], 'history is fetched for AMD and never for the Tokyo listing'
 
-        _apply(runtime, _file(*entries))
 
-        assert sorted(s.name for s in runtime.strategy_implementations) == ['left', 'right']
-        assert (_routed(runtime, 'left'), _routed(runtime, 'right')) == ([11], [22])
-        assert runtime._config_mtime == _STAMP[0], 'the file was accepted as applied'
+# ---------------------------------------------------------------------------
+# Every shape a configuration file can hold: only a declared integer is routed.
+# ---------------------------------------------------------------------------
 
-    def test_config_loader_does_not_raise_for_it(self, tmp_path):
-        """What the service's startup awaits, unguarded."""
-        runtime = _runtime(tmp_path, Resolver())
-        Path(runtime.strategy_config_file).write_text(_file(_entry_text(conids_line='conids: ["4391"]')))
-        runtime.config_loader(runtime.strategy_config_file)
-        assert runtime.get_strategy('a') is None and 'a' in runtime._load_failures
+# What the YAML parser makes of a spelling decides the type, so the comments
+# are as measured (PyYAML, YAML 1.1), not as one might expect. The first nine
+# are the shapes of the remediation brief.
+YAML_SHAPES = [
+    '[4391]',
+    '["4391"]',
+    '[4391.0]',
+    '[true]',
+    '"4391"',
+    '4391',
+    '[AMD]',
+    '[null]',
+    '[[1]]',
+    "['4391']",
+    '[4391, "4391"]',
+    '[0x1127]',                                         # a hex integer: it IS 4391
+    '[+4391]',                                          # a signed integer: 4391
+    '[4.391e+3]',                                       # a float needs a point AND a signed exponent ...
+    '[4391e0]',                                         # ... without them it is a string
+    '[04391]',                                          # a zero-padded number is a string, not 4391
+    '[yes]',                                            # yes / no / on / off are booleans
+    '[~]',
+    'AMD',
+    '0',
+    'false',
+    '""',
+    '{}',
+    '[]',
+    '~',                                                # an explicit null: the key is absent
+]
 
-    def test_load_strategy_itself_does_not_raise_for_it(self, tmp_path):
-        runtime = _runtime(tmp_path, Resolver())
-        runtime.load_strategy(name='a', bar_size_str='1 min', conids=['4391'], universe=None,
-                              historical_days_prior=0, module='watcher.py', class_name='Watcher', description='')
-        assert runtime.get_strategy('a') is None and 'a' in runtime._load_failures
 
-    def test_control_load_strategy_still_raises_for_a_missing_required_field(self, tmp_path):
-        """Untouched: the check that precedes the loader's own handling."""
-        runtime = _runtime(tmp_path, Resolver())
-        with pytest.raises(ValueError, match='need name, bar_size, class_name and module'):
-            runtime.load_strategy(name='a', bar_size_str='1 min', conids=[4391], universe=None,
-                                  historical_days_prior=0, module='watcher.py', class_name='', description='')
+def _integers_written(written):
+    """The members of ``conids: <written>`` that the YAML parser reads as integers."""
+    parsed = yaml.safe_load(f'c: {written}')['c']
+    return sorted({member for member in parsed if type(member) is int}) if isinstance(parsed, list) else []
 
-    def test_an_edit_from_integers_to_a_refused_shape_retires_the_running_deployment(self, tmp_path):
-        """As every edit that does not load does: the old deployment's opening
-        authority does not outlive the entry that granted it."""
-        trader = Resolver({11: [_listing(11)]})
+
+class TestEveryShapeAConfigurationFileCanHold:
+    @pytest.mark.parametrize('written', YAML_SHAPES)
+    def test_only_an_integer_it_declared_is_ever_routed_or_published(self, tmp_path, written):
+        """Whether the entry loads is not this test's business (most of these
+        do, as they did before). Whatever it does, the deployment watches AMD
+        exactly when the integer 4391 is written, and nothing else ever."""
+        trader = Catalogue(tmp_path)
         runtime = _runtime(tmp_path, trader)
-        _apply(runtime, _file(_entry_text(conids_line='conids: [11]', extra='    auto_execute: true\n')))
-        assert runtime.enable_strategy('a') == StrategyState.RUNNING
-        strategy = runtime.get_strategy('a')
-        generation = strategy.ctx.deployment_generation
-        assert runtime._opening_authorized('a', generation)
 
-        _apply(runtime, _file(_entry_text(conids_line='conids: [11, "4391"]', extra='    auto_execute: true\n')))
+        _apply(runtime, _file(_entry_text(conids_line=f'conids: {written}')))
+        for _ in range(2):
+            runtime._reconcile_sync()
 
-        assert runtime.get_strategy('a') is None and strategy in runtime._retired_strategies
-        assert not runtime._opening_authorized('a', generation)
-        assert strategy.state == StrategyState.DISABLED and strategy.ctx.auto_execute is False
-        assert all(strategy not in subscribers for subscribers in runtime.strategies.values())
+        expected = [AMD] if AMD in _integers_written(written) else []
+        if runtime.get_strategy('a') is not None:
+            assert _routed(runtime, 'a') == expected
+        assert sorted(runtime.strategies) in ([], expected) and sorted(set(trader.published)) in ([], expected)
+        assert TOKYO not in runtime.strategies and TOKYO not in trader.published
 
-    def test_an_unchanged_integer_entry_is_not_reloaded(self, tmp_path):
-        trader = Resolver({11: [_listing(11)]})
+    def test_control_the_spellings_that_are_the_integer(self):
+        assert [written for written in YAML_SHAPES if _integers_written(written) == [AMD]] == [
+            '[4391]', '[4391, "4391"]', '[0x1127]', '[+4391]']
+
+
+# ---------------------------------------------------------------------------
+# NOT fixed: the loader accepts an entry whose conids are not all integers.
+# ---------------------------------------------------------------------------
+#
+# Each of these LOADS today (a quoted number, a float and a boolean pass the
+# loader's int(); a falsy value reads as 'no conIds'). The resolver is then
+# asked the value as it was written - a string is a TICKER to it - and when
+# nothing answers, as here, a reconcile pass says nothing. The pin states the
+# defect and no particular repair: it is met by an entry that is refused AND
+# by one that is loaded with the offending member reported and skipped. It is
+# not met today, for any of them (an entry that did NOT load would meet it:
+# nothing asked, and a failed load is an ERROR that names the strategy).
+
+LOADS_THOUGH_NOT_ALL_INTEGERS = [
+    '["4391"]', '[4391, "4391"]', '[04391]', '[4391.0]', '[4.391e+3]', '[true]', '[yes]', '"4391"',
+    '0', 'false', '""', '{}',
+]
+
+
+class TestTheLoaderStillAcceptsAnEntryWhoseConIdsAreNotAllIntegers:
+    @pytest.mark.xfail(strict=True, reason=(
+        'decision needed: new - BUG-22, the loader half (no number in the decision list yet). An entry whose '
+        'conids are not all integers still loads: the resolver is asked the quoted number as a TICKER, a float '
+        'or a boolean as itself, a bare string per character, and when nothing answers a reconcile pass says '
+        'nothing about it. '
+        'Refusing the entry was taken out of U11: with nothing loaded under the name, a holding with no '
+        'recorded exit policy lost its time exit after a restart (tests/test_runtime_conid_exits.py). The '
+        'owner decides between refusing it (and then what gives such a holding its bar interval and session) '
+        'and loading it with the offending member reported and never asked'))
+    @pytest.mark.parametrize('written', LOADS_THOUGH_NOT_ALL_INTEGERS)
+    def test_a_conid_that_is_not_an_integer_is_reported_and_never_asked_of_the_resolver(
+            self, tmp_path, written, runtime_log):
+        trader = Resolver()                              # answers nothing: what is said is not about an answer
         runtime = _runtime(tmp_path, trader)
-        _apply(runtime, _file(_entry_text(conids_line='conids: [11]')))
-        strategy = runtime.get_strategy('a')
-        _apply(runtime, _file(_entry_text(conids_line='conids: [11]')))
-        assert runtime.get_strategy('a') is strategy
+
+        _apply(runtime, _file(_entry_text(name='watcher', conids_line=f'conids: {written}')))
+        runtime._reconcile_sync()
+
+        assert all(type(asked) is int for asked in trader.asked), f'the resolver was asked {trader.asked!r}'
+        assert any('watcher' in message for message in runtime_log), 'and nothing was said about the entry'
 
 
 # ---------------------------------------------------------------------------
@@ -468,10 +407,6 @@ def _backfill(runtime):
     return fetched
 
 
-def _inexact(messages):
-    return [message for message in messages if 'the resolver answered with' in message]
-
-
 class TestTheRowUsedIsTheInstrumentAskedFor:
     def test_exact_definitions_keeps_the_rows_for_the_conid_and_drops_the_rest(self, tmp_path):
         runtime = _runtime(tmp_path, Resolver())
@@ -486,6 +421,12 @@ class TestTheRowUsedIsTheInstrumentAskedFor:
         runtime = _runtime(tmp_path, Resolver())
         row = _listing(4391.0, 'AMD')
         assert runtime._exact_definitions([row], 4391, SimpleNamespace(name='a')) == [row]
+
+    def test_no_row_is_the_instrument_a_quoted_number_asks_for(self, tmp_path):
+        """Not the listing whose ticker it is, and not the conId it spells."""
+        runtime = _runtime(tmp_path, Resolver())
+        rows = [_listing(TOKYO, '4391', 'TSEJ'), _listing(AMD, 'AMD'), _listing(4391.0, 'AMD')]
+        assert runtime._exact_definitions(rows, '4391', SimpleNamespace(name='a')) == []
 
     @pytest.mark.parametrize('answer', ['another instrument', 'another instrument first, then the one asked',
                                         'the one asked first, then another'])
@@ -505,6 +446,7 @@ class TestTheRowUsedIsTheInstrumentAskedFor:
             assert _routed(runtime, 'a') == [] and trader.published == []
             said, = _inexact(runtime_log)                # once, over four passes
             assert 'strategy a declares conId 22' in said and "(conId 999, 'OTHER', 'NASDAQ')" in said
+            assert runtime.get_strategy('a').state != StrategyState.ERROR, 'a reconcile pass fails no strategy'
         else:
             assert _routed(runtime, 'a') == [22] and trader.published == [22]
             assert _inexact(runtime_log) == []
@@ -602,12 +544,15 @@ _MEMBER = st.one_of(
     st.sampled_from(POOL).map(float),
     st.sampled_from(['AMD', True, False, None, [11], 11.5]))
 _CONIDS = st.one_of(
-    st.lists(st.sampled_from(POOL), unique=True, max_size=3),            # weighted towards entries that load
+    st.lists(st.sampled_from(POOL), unique=True, max_size=3),            # weighted towards plain integers
     st.lists(_MEMBER, max_size=3),
     st.sampled_from(['11', 11, 0, True, {}]))
 _DEPLOYMENT = st.fixed_dictionaries({'conids': _CONIDS, 'universe': st.sampled_from([None, None, 'left', 'right'])})
-# What the resolver answers for one conId: any rows, in any order - the one
-# asked, the same number as a float, strangers, or nothing.
+# What the resolver answers for one number: any rows, in any order - the one
+# asked, the same number as a float, strangers, or nothing. Generated once for
+# the number asked as a number and once for it asked as a QUOTED string (a
+# ticker to the resolver), so that a string can be answered with the very
+# instrument whose conId it spells.
 _ANSWER = st.lists(st.sampled_from(['exact', 'as a float', 'stranger', 'other stranger']), max_size=3, unique=True)
 
 
@@ -617,15 +562,31 @@ def _answer_rows(conid, answer):
     return [rows[kind] for kind in answer]
 
 
+def _members(conids):
+    """The members of a ``conids`` value that is a list; nothing else has any
+    that could be an instrument of the pool (a bare string is its characters)."""
+    return conids if isinstance(conids, list) else []
+
+
+def _numbers_declared(conids):
+    """The pool instruments a ``conids`` value declares: a member that is a
+    NUMBER equal to one. A quoted number declares nothing, wherever it stands."""
+    return {conid for conid in POOL
+            if any(isinstance(member, (int, float)) and member == conid for member in _members(conids))}
+
+
 @settings(max_examples=150, deadline=None, suppress_health_check=list(HealthCheck))
 @given(deployments=st.fixed_dictionaries({name: _DEPLOYMENT for name in ('a', 'b', 'c')}),
        answers=st.fixed_dictionaries({conid: _ANSWER for conid in POOL}),
+       quoted_answers=st.fixed_dictionaries({str(conid): _ANSWER for conid in POOL}),
        passes=st.integers(min_value=1, max_value=3))
-def test_a_deployment_is_routed_only_instruments_it_declared_as_integers_or_that_are_in_its_universe(
-        deployments, answers, passes):
+def test_a_deployment_is_routed_only_an_instrument_whose_conid_is_a_number_it_declared_or_a_universe_member(
+        deployments, answers, quoted_answers, passes):
     directory = tempfile.mkdtemp(prefix='u11-identity-')
     try:
-        trader = Resolver({conid: _answer_rows(conid, answer) for conid, answer in answers.items()})
+        rows = {conid: _answer_rows(conid, answer) for conid, answer in answers.items()}
+        rows.update({quoted: _answer_rows(int(quoted), answer) for quoted, answer in quoted_answers.items()})
+        trader = Resolver(rows)
         runtime = _runtime(directory, trader, universes=UNIVERSES)
         entries = [dict(name=name, module='watcher.py', class_name='Watcher', bar_size='1 min',
                         historical_days_prior=0, conids=deployment['conids'],
@@ -638,253 +599,29 @@ def test_a_deployment_is_routed_only_instruments_it_declared_as_integers_or_that
             runtime._reconcile_sync()
         fetched = _backfill(runtime)
 
-        declared = {}
+        allowed = set()
         for name, deployment in deployments.items():
-            conids = deployment['conids']
-            loads = isinstance(conids, list) and all(type(conid) is int for conid in conids)
-            assert (runtime.get_strategy(name) is not None) == loads, (
-                f'{name}: conids {conids!r} {"did not load" if loads else "loaded"}')
-            if loads:
-                declared[name] = (set(conids), set(UNIVERSES.get(deployment['universe'], ())))
-
-        # No resolver call was ever made with anything but an integer.
-        assert all(type(asked) is int for asked in trader.asked), trader.asked
-
-        for name, (integers, members) in declared.items():
+            if runtime.get_strategy(name) is None:
+                assert _routed(runtime, name) == []
+                continue
+            numbers, members = _numbers_declared(deployment['conids']), set(UNIVERSES.get(deployment['universe'], ()))
+            allowed |= numbers | members
             routed = set(_routed(runtime, name))
             # Only what it declared ...
-            assert routed <= integers | members, (
-                f'{name} declared conIds {sorted(integers)} and universe members {sorted(members)} '
+            assert routed <= numbers | members, (
+                f'{name} declared {deployment["conids"]!r} and universe members {sorted(members)} '
                 f'and is routed {sorted(routed)}')
-            # ... and every instrument it declared for which the resolver HAD the
-            # row: refusing the wrong row must not cost a deployment the right one.
+            # ... and every INTEGER it declared for which the resolver HAD the row:
+            # refusing the wrong row must not cost a deployment the right one.
+            integers = {member for member in _members(deployment['conids']) if type(member) is int} & set(POOL)
             resolvable = {conid for conid in integers if {'exact', 'as a float'} & set(answers[conid])}
             assert resolvable | members <= routed, (
                 f'{name} is routed {sorted(routed)} and not {sorted((resolvable | members) - routed)}')
 
         # Nothing was published, routed or backfilled that nobody declared.
-        everything = set().union(*[integers | members for integers, members in declared.values()]) if declared else set()
-        assert set(trader.published) <= everything and set(runtime.strategies) <= everything
+        assert set(trader.published) <= allowed and set(runtime.strategies) <= allowed
         assert not set(STRANGERS) & (set(trader.published) | set(runtime.strategies))
-        assert {conid for conid, _ in fetched} <= everything
+        assert {conid for conid, _ in fetched} <= allowed
     finally:
         DuckDBConnection._instances.clear()
         shutil.rmtree(directory, ignore_errors=True)
-
-
-# ---------------------------------------------------------------------------
-# An exit is untouched.
-# ---------------------------------------------------------------------------
-#
-# The state this fix newly refuses for opens: a deployment whose edited entry
-# holds a conId that is not an integer is not loaded, and the deployment it
-# would have replaced is retired. The reference is an edit that already did
-# not load before this fix (a weekly bar size): the holding's exits after the
-# two must be the same.
-
-HELD = 2222                                              # BHP
-
-EDITS_THAT_DO_NOT_LOAD = {
-    'the reference: a weekly bar size': dict(bar_size='1 week'),
-    'a quoted conId beside the integers': dict(conids=[1111, 2222, 3333, '4391']),
-    'every conId quoted': dict(conids=['1111', '2222', '3333']),
-    'a float conId': dict(conids=[1111, 2222.0, 3333]),
-    'conids as a bare string': dict(conids='2222'),
-}
-
-
-@pytest.fixture
-def stack(tmp_path):
-    built = Stack(tmp_path)
-    yield built
-    built.close()
-
-
-def _a_signal_comes_back(stack, item, action, **exit_rule):
-    _EXECUTOR_NOW[0] = pd.Timestamp(item.bar_ts) + pd.Timedelta(seconds=70)
-    item.worker.inbox.remove(item)
-    item.on_result(CallbackResult(item.conid, item.bar_ts, item.generation,
-                                  Signal('x', action, 0.6, 0.4, conid=ELSEWHERE, quantity=7, **exit_rule)))
-    stack.run_executor()
-
-
-def _orders(stack):
-    return [(call['action'], call['symbol'], call['quantity']) for call in stack.sdk.propose_calls]
-
-
-def _holding(stack, **exit_rule):
-    strategy = _armed_and_running(stack)
-    _a_signal_comes_back(stack, _dispatch_one_bar(stack, HELD), Action.BUY, **exit_rule)
-    assert _orders(stack) == [('BUY', 'BHP', 7.0)] and stack.sdk.broker == {HELD: 7.0}
-    return strategy
-
-
-def _edited(stack, edit):
-    """The operator edits the entry of the strategy that holds the position."""
-    stack.entries['alpha'] = stack.entry('alpha', **EDITS_THAT_DO_NOT_LOAD[edit])
-    stack.apply()
-    assert stack.runtime.get_strategy('alpha') is None, 'the edit did not load'
-
-
-@pytest.mark.parametrize('edit', sorted(EDITS_THAT_DO_NOT_LOAD))
-class TestTheHoldingOfADeploymentWhoseEditedEntryIsRefused:
-    def test_the_deployment_is_retired_and_kept_for_its_exits(self, stack, edit):
-        strategy = _holding(stack)
-        generation = strategy.ctx.deployment_generation
-        _edited(stack, edit)
-        assert strategy in stack.runtime._retired_strategies
-        assert not stack.authorized('alpha', generation)
-        assert stack.executor.state.open_position('alpha', HELD)['quantity'] == 7.0, 'the holding is still its own'
-
-    def test_its_time_exit_fires_on_the_bar_it_is_due(self, stack, edit):
-        _holding(stack, max_hold_bars=2)
-
-        _edited(stack, edit)
-        sold_after = []
-        for _ in range(4):
-            stack.bar(HELD)
-            _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
-            stack.run_executor()
-            sold_after.append(_orders(stack)[1:])
-
-        assert sold_after == [[], [('SELL', 'BHP', 7.0)], [('SELL', 'BHP', 7.0)], [('SELL', 'BHP', 7.0)]]
-        assert stack.sdk.broker == {HELD: 0.0} and stack.flat('alpha', HELD)
-
-    def test_an_operator_close_goes_through_its_executor(self, stack, edit):
-        _holding(stack)
-
-        _edited(stack, edit)
-        _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
-        report = inline_worker(stack.executor).operator_close('alpha', HELD, 'the operator closes it')
-
-        assert report['status'] in ('SUBMITTED', 'CLOSED'), report
-        assert _orders(stack) == [('BUY', 'BHP', 7.0), ('SELL', 'BHP', 7.0)]
-        assert stack.sdk.broker == {HELD: 0.0}
-
-    def test_no_new_position_is_opened_for_it(self, stack, edit):
-        _holding(stack)
-        stack.bar(HELD)
-        waiting, = stack.in_flight()                     # a BUY its code was still computing
-
-        _edited(stack, edit)
-        _a_signal_comes_back(stack, waiting, Action.BUY)
-        for _ in range(3):
-            stack.bar(HELD)
-        stack.run_executor()
-
-        assert _orders(stack) == [('BUY', 'BHP', 7.0)], 'only the position it already held'
-        assert stack.in_flight() == [], 'and no bar is handed to code nobody deployed'
-
-
-def _everything_the_executor_and_the_broker_saw(directory, edit):
-    """A holding, a SELL already with the strategy's code, the edit that does
-    not load, that SELL coming back, and then three more bars."""
-    directory.mkdir()
-    stack = Stack(directory)
-    try:
-        _holding(stack, max_hold_bars=5)
-        stack.bar(HELD)
-        waiting, = stack.in_flight()
-        _edited(stack, edit)
-        _a_signal_comes_back(stack, waiting, Action.SELL)
-        for _ in range(3):
-            stack.bar(HELD)
-            _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
-            stack.run_executor()
-        decisions = [(action, decision) for action, decision, _reason in stack.executor.state.db.execute(
-            'SELECT action, decision, reason FROM auto_exec_bar_log ORDER BY rowid', fetch='all')]
-        return dict(orders=_orders(stack), approved=len(stack.sdk.approve_calls), broker=dict(stack.sdk.broker),
-                    decisions=decisions, flat=stack.flat('alpha', HELD))
-    finally:
-        stack.close()
-
-
-@pytest.mark.parametrize('edit', sorted(set(EDITS_THAT_DO_NOT_LOAD) - {'the reference: a weekly bar size'}))
-def test_what_reaches_the_broker_is_what_reaches_it_after_any_other_edit_that_does_not_load(edit, tmp_path):
-    """No outcome is written down here: the reference is an edit this fix did
-    not touch. Whatever the executor does with a SELL the retired deployment
-    had computed, and with the bars that follow, it does the same for a
-    refused conId."""
-    reference = _everything_the_executor_and_the_broker_saw(tmp_path / 'reference', 'the reference: a weekly bar size')
-    refused = _everything_the_executor_and_the_broker_saw(tmp_path / 'refused', edit)
-    assert refused == reference
-    assert reference['orders'][0] == ('BUY', 'BHP', 7.0), 'the holding both sides started from'
-
-
-# ---------------------------------------------------------------------------
-# The stated limit.
-# ---------------------------------------------------------------------------
-#
-# The one thing that reaches the broker before this fix and does not after it,
-# measured against the tree before it: an entry edited so that it holds a
-# non-integer BESIDE valid integers (`[1111, 2222, 3333, '4391']`, a float
-# member, a boolean member) used to load a replacement that kept the feed of the
-# valid integers - and was authorized to open on a configuration naming an
-# instrument nobody meant. That replacement went on computing bars, so a SELL
-# it computed afterwards closed the holding. Now nothing is loaded for such an
-# entry, as for every other entry that cannot be loaded: no bar is handed to
-# any code, so no signal - a SELL included - is computed for it. It is the
-# documented outcome ('the strategy will log an error and be disabled'), it is
-# why the refusal is logged at ERROR on every attempt, and it is stated here so
-# that it is a known fact and not a discovery: the holding is NOT stranded. Its
-# time exit and an operator's close are what exit it.
-
-VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE = {
-    'a quoted conId beside the integers': [1111, 2222, 3333, '4391'],
-    'a float beside the integers': [1111, 2222.0, 3333],
-    'a boolean beside the integers': [1111, 2222, 3333, True],
-}
-
-
-@pytest.mark.parametrize('shape', sorted(VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE))
-class TestTheStatedLimit:
-    def _held_and_then_edited(self, stack, shape, **exit_rule):
-        _holding(stack, **exit_rule)
-        stack.entries['alpha'] = stack.entry('alpha', conids=VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE[shape])
-        stack.apply()
-
-    def test_nothing_is_deployed_under_the_name_and_nothing_may_open(self, stack, shape):
-        self._held_and_then_edited(stack, shape)
-        assert stack.runtime.get_strategy('alpha') is None
-        assert stack.current_generation('alpha') is None, 'no deployment generation holds opening authority'
-        assert all(s.name != 'alpha' for subscribers in stack.runtime.strategies.values() for s in subscribers)
-
-    def test_no_bar_is_handed_to_any_code_so_no_signal_is_computed_for_it(self, stack, shape):
-        self._held_and_then_edited(stack, shape)
-        for conid in (1111, 2222, 3333) * 2:             # the valid integers trade on
-            stack.bar(conid)
-        assert stack.in_flight() == [], 'the replacement that used to keep these feeds is not there to compute'
-        stack.run_executor()
-        assert _orders(stack) == [('BUY', 'BHP', 7.0)] and stack.sdk.broker == {HELD: 7.0}, 'and the holding is held'
-
-    def test_the_holding_is_exited_by_its_time_exit(self, stack, shape):
-        self._held_and_then_edited(stack, shape, max_hold_bars=2)
-        for _ in range(3):
-            stack.bar(HELD)
-            _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
-            stack.run_executor()
-        assert _orders(stack) == [('BUY', 'BHP', 7.0), ('SELL', 'BHP', 7.0)]
-        assert stack.sdk.broker == {HELD: 0.0} and stack.flat('alpha', HELD)
-
-    def test_the_holding_is_exited_by_an_operator_close(self, stack, shape):
-        self._held_and_then_edited(stack, shape)
-        _EXECUTOR_NOW[0] = BASE + pd.Timedelta(minutes=stack.minute, seconds=70)
-        report = inline_worker(stack.executor).operator_close('alpha', HELD, 'the operator closes it')
-        assert report['status'] in ('SUBMITTED', 'CLOSED'), report
-        assert _orders(stack) == [('BUY', 'BHP', 7.0), ('SELL', 'BHP', 7.0)] and stack.sdk.broker == {HELD: 0.0}
-
-    def test_repairing_the_entry_deploys_it_again_under_a_new_generation(self, stack, shape):
-        """The way back is the operator's: write the integers."""
-        strategy = _armed_and_running(stack)
-        before = strategy.ctx.deployment_generation
-        stack.entries['alpha'] = stack.entry('alpha', conids=VALID_INTEGERS_BESIDE_A_MEMBER_THAT_IS_NOT_ONE[shape])
-        stack.apply()
-        assert stack.runtime.get_strategy('alpha') is None
-
-        stack.entries['alpha'] = stack.entry('alpha')
-        stack.apply()
-
-        repaired = stack.runtime.get_strategy('alpha')
-        assert repaired is not None and repaired.state == StrategyState.RUNNING, 'the operator had it enabled'
-        assert repaired.ctx.deployment_generation != before
-        assert stack.authorized('alpha', repaired.ctx.deployment_generation) and not stack.authorized('alpha', before)
