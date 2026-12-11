@@ -309,13 +309,27 @@ class TradeExecutioner():
         # earlier send still reserving capacity — left the position naked.
         # Nothing has been sent at this point, so a shortfall against orders
         # owned elsewhere is a clean DEFERRED refusal, never an UNKNOWN.
+        #
+        # "Own" is the caller's owner class AND an order this client placed.
+        # An order another API client (or TWS) placed under the same owner
+        # name is not ours to cancel: IB's cancel carries a bare order id and
+        # applies it in the id space of the connection it is written on, so
+        # it lands on OUR order of that number or on nothing, and no status
+        # for the other client's order comes back to end the wait below. Such
+        # an order holds its shares like any order owned elsewhere.
         owner = self._owner_class(order.orderRef)
-        own = [t for t in working if self._owner_class(t.order.orderRef) == owner]
-        foreign = [t for t in working if self._owner_class(t.order.orderRef) != owner]
+        own = [t for t in working if self._owner_class(t.order.orderRef) == owner
+               and not self._placed_by_another_client(t)]
+        foreign = [t for t in working if not any(t is mine for mine in own)]
         untouchable = capacity(foreign) + unobserved
         if abs(held) - untouchable <= 0:
+            # An order of the caller's own class is in this list only because
+            # another API client placed it. Say so: without it the text reads
+            # "owned elsewhere" beside the caller's own name.
             competing = ', '.join(
-                f'{t.order.orderId} (owner {split_order_reference(t.order.orderRef)[0] or "operator"})'
+                f'{t.order.orderId} (owner {split_order_reference(t.order.orderRef)[0] or "operator"}'
+                + (f', placed by API client {t.order.clientId}'
+                   if self._owner_class(t.order.orderRef) == owner else '') + ')'
                 for t in foreign)
             claims = f' and {unobserved:g} by unconfirmed earlier sends' if unobserved else ''
             if unobserved:
@@ -392,6 +406,27 @@ class TradeExecutioner():
     def _owner_class(cls, order_ref) -> str:
         owner = split_order_reference(order_ref)[0]
         return 'operator' if owner in cls._OPERATOR_OWNERS else owner
+
+    def _placed_by_another_client(self, trade: Trade) -> bool:
+        """Was this working order placed by an API client other than ours?
+
+        Order ids are per client, and a cancel names nothing else: sent for
+        another client's order it is applied to OUR order of that number.
+        Reduction coordination therefore never cancels such an order,
+        whatever owner name it carries.
+
+        True only when BOTH client ids are known integers and they differ.
+        An identity that cannot be read (a stub trader, an order without the
+        field) is not evidence of a foreign order, and the order keeps the
+        owner class its name gives it. In production both are always
+        integers: ib_async stamps every order this session places with the
+        id it connected with (``trading_runtime_ib_client_id``), and IB
+        re-delivers this client's earlier-session orders under the same id
+        (measured on the paper gateway, 2026-12-10).
+        """
+        ours = getattr(self.trader, 'trading_runtime_ib_client_id', None)
+        theirs = getattr(getattr(trade, 'order', None), 'clientId', None)
+        return type(ours) is int and type(theirs) is int and theirs != ours
 
     async def subscribe_place_order_direct(
         self,
