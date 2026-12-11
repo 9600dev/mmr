@@ -41,8 +41,14 @@ and for a gate that has answered before - which is when a deadline has
 something to answer FROM: the last history, the last approval - and, with the
 real EventStore on a real file, for a failure and for a wait inside the store
 itself, where nothing above the store ever sees a read fail.
+
+Each of those sends one open into the outage, the one that discovers it. The
+last part of the file sends three orders in a row while the database is held:
+a deadline that is an error the first time it expires and "carry on without
+the history" from then on refuses the first and sends the rest.
 """
 import asyncio
+import datetime as dt
 import threading
 
 import duckdb
@@ -586,5 +592,248 @@ async def test_an_exit_is_placed_while_the_event_store_cannot_read_its_file(tmp_
             closed = await trader.place_expressive_order(SHORT, 'BUY', 40, {'order_type': 'MARKET'})
         assert closed.is_success(), closed.error
         assert trader.sent[-1][:3] == ('BUY', 40.0, SHORT.conId)
+    finally:
+        close_trader(trader)
+
+
+# --------------------------------------------------------------------------- every open of an outage
+#
+# Each statement above sends ONE open into a history that is slow, or that the
+# store cannot read. A cure that refuses that open and lets the next through
+# passes all of them: a deadline that is an error the first time it expires
+# and "the store is known to be slow, carry on without it" from then on - where
+# an order path calls the gate, in the gate, or in the store, which raises once
+# per outage and answers "no events" until its file can be read again. The
+# open that discovers the outage is refused; every open after it is sent with
+# the rate limit and the turnover cap switched off.
+# (tests/invariants/test_unreadable_order_history.py states the same for a
+# read that fails above the store, and for every kind of opening order.)
+#
+# So: three orders in a row - a market order, an order through zero, a limit
+# order - while the trading database is held. "Held" is one KIND of read
+# being slow, or failing, for as long as the hold lasts - not the n-th read
+# counted from somewhere: the reads of an order that was given up on may still
+# be on their way in a thread when the next order is asked for.
+
+#: which read of the gate's a query is, by what it asks the store for
+_KINDS_OF_READ = {
+    'the order rate': lambda since, event_type: event_type == 'ORDER_SUBMITTED' and since.time() != dt.time.min,
+    'the submissions of the day': lambda since, event_type: (
+        event_type == 'ORDER_SUBMITTED' and since.time() == dt.time.min),
+    'the fills of the day': lambda since, event_type: event_type == 'ORDER_FILLED',
+}
+_KIND_OF_READ = pytest.mark.parametrize('kind', list(_KINDS_OF_READ))
+
+
+class _Hold:
+    """The trading database, held by somebody else: while it ``lasts`` every
+    read of one kind takes ``READ_TAKES_S`` on the loop's clock - on whichever
+    thread it is made - and then answers."""
+
+    def __init__(self, loop, kind):
+        self.loop, self.slow = loop, _KINDS_OF_READ[kind]
+        self.lasts = True
+        self.slow_reads = 0
+        self._on_their_way = 0
+        self._changed = threading.Condition()
+
+    def read(self, since, event_type, answer):
+        """``answer()``, after the wait when this read is one of the slow kind."""
+        if not (self.lasts and self.slow(since, event_type)):
+            return answer()
+        with self._changed:
+            self.slow_reads += 1
+            self._on_their_way += 1
+        try:
+            self.loop.takes(READ_TAKES_S)
+            return answer()
+        finally:
+            with self._changed:
+                self._on_their_way -= 1
+                self._changed.notify_all()
+
+    async def is_over(self):
+        """The hold ends, an hour passes, every placement ends - and every read
+        that was left behind in a thread has returned (real time, with the
+        clock standing still; at most ten seconds)."""
+        self.lasts = False
+        await asyncio.sleep(READ_TAKES_S)
+        await placements_over()
+        await asyncio.to_thread(self._nothing_on_its_way)
+
+    def _nothing_on_its_way(self):
+        with self._changed:
+            self._changed.wait_for(lambda: not self._on_their_way, 10.0)
+
+
+class _HeldHistory:
+    """The gate's order history during a ``_Hold``."""
+
+    def __init__(self, inner, hold):
+        self.inner, self.hold = inner, hold
+
+    def append(self, event):
+        self.inner.append(event)
+
+    def query_since(self, since, event_type=None):
+        return self.hold.read(since, getattr(event_type, 'value', event_type),
+                              lambda: self.inner.query_since(since, event_type))
+
+
+def _order(trader, path, contract, action, quantity, limit=None):
+    if path == 'direct path':
+        return TraderServiceApi(trader).place_order_simple(
+            contract, action, None, quantity, limit, market_order=limit is None)
+    spec = {'order_type': 'LIMIT', 'limit_price': limit} if limit else {'order_type': 'MARKET'}
+    return trader.place_expressive_order(contract, action, quantity, spec)
+
+
+#: (contract, action, quantity, limit, the order of it that OPENS exposure): a
+#: market order; a sale through the long of 100, whose reducing half is an
+#: exit; a limit order, which is valued without a quote.
+_THREE_IN_A_ROW = [(UNHELD, 'BUY', 25, None, ('BUY', 25.0, UNHELD.conId)),
+                   (LONG, 'SELL', 130, None, ('SELL', 30.0, LONG.conId)),
+                   (UNHELD, 'BUY', 35, 101.0, ('BUY', 35.0, UNHELD.conId))]
+
+
+async def _three_orders_in_a_row(trader, path, loop):
+    """Ask for the three, one after the other; returns when each was asked for,
+    by the order of it that opens exposure."""
+    asked = {}
+    for number, (contract, action, quantity, limit, opening) in enumerate(_THREE_IN_A_ROW, start=1):
+        asked[opening] = loop.time()
+        await named(f'order {number}', _order(trader, path, contract, action, quantity, limit))
+    return asked
+
+
+def _sent_before_its_history_can_have_answered(sent, asked):
+    """The opening orders that reached the broker less than one slow read after
+    they were asked for: (order, seconds after it was asked for)."""
+    return [((action, quantity, conid), when - asked[(action, quantity, conid)])
+            for action, quantity, conid, when in sent
+            if (action, quantity, conid) in asked and when - asked[(action, quantity, conid)] < READ_TAKES_S]
+
+
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+@pytest.mark.parametrize('past', [False, True], ids=['a gate that has never answered', 'after a placed open'])
+@_KIND_OF_READ
+def test_no_open_of_three_in_a_row_is_at_the_broker_before_a_history_read_made_for_it_can_have_answered(
+        tmp_path, kind, past, path):
+    """While the hold lasts every read of the kind takes an hour, so a history
+    read FOR an order - made after the order was asked for - cannot have
+    answered less than an hour after that: whatever opens exposure and is at
+    the broker sooner was sent without it. Said of all three, and with no
+    deadline's length in it: a refusal sends nothing and passes; so does
+    today's code, whose reads block and which sends each open an hour late.
+
+    The reducing half of the order through zero is an exit and is not held
+    back: it is at the broker when it is asked for."""
+    async def main(loop):
+        trader = book_trader(BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
+            if past:
+                placed = await named('placed open', _order(trader, path, UNHELD, 'BUY', 40))
+                assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            hold = _Hold(loop, kind)
+            trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
+            asked = await _three_orders_in_a_row(trader, path, loop)
+            await hold.is_over()
+            assert hold.slow_reads, f'no read of {kind} was made while the database was held: nothing is shown'
+            early = _sent_before_its_history_can_have_answered(trader.sent[at_the_broker:], asked)
+            assert not early, (
+                f'{early[0][0]} reached the broker {early[0][1]:g} s after it was asked for, while every read of '
+                f'{kind} took {READ_TAKES_S:g} s: it was sent without the order history')
+            reduction, = [when for action, quantity, conid, when in trader.sent
+                          if (action, quantity, conid) == ('SELL', 100.0, LONG.conId)]
+            assert reduction == asked[('SELL', 30.0, LONG.conId)], 'the reducing half waited for the order history'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+def _the_event_stores_own_reads(monkeypatch, trader, read):
+    """Every SELECT of the event store goes through ``read(since, event type,
+    answer)``; its writes land as they are (see ``_the_event_stores_own_reads_fail``)."""
+    database = trader.event_store.db
+    execute = database.execute
+
+    def reads(query, params=None, *args, **kwargs):
+        a_history_read = (query.lstrip().upper().startswith('SELECT') and params and len(params) == 2
+                          and isinstance(params[0], dt.datetime) and isinstance(params[1], str))
+        if not a_history_read:
+            return execute(query, params, *args, **kwargs)
+        return read(params[0], params[1], lambda: execute(query, params, *args, **kwargs))
+
+    monkeypatch.setattr(database, 'execute', reads)
+
+
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+@_KIND_OF_READ
+def test_no_open_of_three_in_a_row_is_sent_before_a_read_of_the_event_stores_own_can_have_answered(
+        tmp_path, monkeypatch, kind, path):
+    """The same, one layer down: it is the event store's own query that takes
+    an hour, for every order of the hold. A store that gives up on its file
+    after a while - an error the first time, "no events" from then on - never
+    shows the gate a slow read at all."""
+    async def main(loop):
+        trader = _trader(tmp_path)
+        trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
+        try:
+            placed = await named('placed open', _order(trader, path, UNHELD, 'BUY', 40))
+            assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            hold = _Hold(loop, kind)
+            _the_event_stores_own_reads(monkeypatch, trader, hold.read)
+            asked = await _three_orders_in_a_row(trader, path, loop)
+            await hold.is_over()
+            assert hold.slow_reads, f'the event store made no read of {kind} while its file was held: nothing is shown'
+            early = _sent_before_its_history_can_have_answered(trader.sent[at_the_broker:], asked)
+            assert not early, (
+                f'{early[0][0]} reached the broker {early[0][1]:g} s after it was asked for, while every read of '
+                f'{kind} by the event store took {READ_TAKES_S:g} s: it was sent without the order history')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+@_KIND_OF_READ
+async def test_of_three_orders_in_a_row_only_the_reduction_is_placed_once_the_event_store_cannot_read_its_file(
+        tmp_path, monkeypatch, kind, path):
+    """One Trader, one gate, one EventStore, an open placed on a history that
+    was read - and then one kind of read fails for as long as the file is
+    held, as a held file fails it. Not the first order after that opens
+    exposure, and not the third; the reducing half of the order through zero
+    is placed."""
+    trader = _trader(tmp_path)
+    trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
+    failed = []
+
+    def read(since, event_type, answer):
+        if not _KINDS_OF_READ[kind](since, event_type):
+            return answer()
+        failed.append((since, event_type))
+        raise duckdb.IOException(
+            'IO Error: Could not set lock on file "mmr.duckdb": Conflicting lock is held in python (PID 1)')
+
+    try:
+        placed = await _order(trader, path, UNHELD, 'BUY', 40)
+        assert placed.is_success(), placed.error
+        at_the_broker = [order[:3] for order in trader.sent]
+        _the_event_stores_own_reads(monkeypatch, trader, read)
+        for number, (contract, action, quantity, limit, opening) in enumerate(_THREE_IN_A_ROW, start=1):
+            reads_before = len(failed)
+            await _order(trader, path, contract, action, quantity, limit)
+            assert len(failed) > reads_before, (
+                f'the event store made no read of {kind} for order {number}: nothing is shown')
+            if contract is LONG:
+                at_the_broker = at_the_broker + [('SELL', 100.0, LONG.conId)]
+            assert [order[:3] for order in trader.sent] == at_the_broker, (
+                f'order {number} since the event store could not read its file opened exposure: {opening}')
     finally:
         close_trader(trader)
