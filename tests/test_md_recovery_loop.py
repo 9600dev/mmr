@@ -522,3 +522,45 @@ def test_for_any_streams_asked_for_each_dark_pass_asks_again_for_every_instrumen
             assert wire.errors == []
         finally:
             wire.close()
+
+
+def test_a_stream_asked_for_as_delayed_is_requested_with_delayed_data_allowed(tmp_path, monkeypatch):
+    """What "asked for as delayed" is on the wire, where the next test reads
+    it: the request goes out between 'delayed data allowed' (market-data type
+    3) and 'live' (1), so 3 is the type in force for it - and the connection
+    is left on 1."""
+    world = LinkWorld(tmp_path, monkeypatch)
+    try:
+        world.start()
+        world.publish(BHP, delayed=True)
+        session = world.gateway.session
+        assert session.stream_requests() == [(BHP.conId, 3)]
+        assert session.asked('marketDataType')[-1] == 1
+    finally:
+        world.close()
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-22-1: the 10197 recovery pass asks again for every recorded stream with a bare reqMktData, under '
+    'whatever market-data type the connection was left in - and a delayed request leaves it on 1, live only. A '
+    'stream that was asked for as DELAYED (under type 3) is therefore asked for again live-only: the request '
+    'a reconnect, which remembers how each stream was asked for, never makes.'))
+def test_a_dark_pass_asks_for_a_delayed_stream_again_with_delayed_data_allowed(tmp_path, monkeypatch):
+    """A reconnect asks for each instrument the way it was asked for (the
+    publication machine's DELAYED FOR LIVE). The recovery pass is the other
+    place the trader asks again, and it has only the contract to go by. (What
+    IBKR serves for a live-only request where the account has no live
+    subscription is not measured here; a client asks for delayed data when it
+    has none.)"""
+    world = LinkWorld(tmp_path, monkeypatch)
+    try:
+        world.start()
+        world.publish(BHP, delayed=True)
+        session = world.gateway.session
+        _lose_the_feed(world, session)
+        world.advance(61)
+        (_first, asked_as), (again, asked_again_as) = session.stream_requests()
+        assert (again, asked_again_as) == (BHP.conId, asked_as), (
+            f'asked for under market-data type {asked_as}, asked for again under {asked_again_as}')
+    finally:
+        world.close()
