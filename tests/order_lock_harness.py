@@ -66,9 +66,17 @@ from trader.trading.risk_gate import RiskInputs
 
 #: The functions of the ``time`` module that read a clock, with how many of
 #: their units make one second. (``process_time`` and ``thread_time`` measure
-#: work done, not time passed.)
+#: work done, not time passed.) The last two are told WHICH clock to read -
+#: ``time.clock_gettime(time.CLOCK_MONOTONIC)`` - and exist where the
+#: platform has them.
 _CLOCKS_OF_TIME = {'monotonic': 1, 'time': 1, 'perf_counter': 1,
-                   'monotonic_ns': 10 ** 9, 'time_ns': 10 ** 9, 'perf_counter_ns': 10 ** 9}
+                   'monotonic_ns': 10 ** 9, 'time_ns': 10 ** 9, 'perf_counter_ns': 10 ** 9,
+                   'clock_gettime': 1, 'clock_gettime_ns': 10 ** 9}
+_CLOCKS_OF_TIME = {name: per_second for name, per_second in _CLOCKS_OF_TIME.items() if hasattr(time, name)}
+_TOLD_WHICH_CLOCK = {'clock_gettime', 'clock_gettime_ns'}
+#: ... of which these two measure the work a process or a thread has done.
+_CLOCKS_OF_WORK_DONE = {getattr(time, name) for name in ('CLOCK_PROCESS_CPUTIME_ID', 'CLOCK_THREAD_CPUTIME_ID')
+                        if hasattr(time, name)}
 #: ... as they were when this module was imported: the real ones. What this
 #: module itself measures in real time is read off these, whatever a test has
 #: done to the ``time`` module since (``LaterClocks``).
@@ -357,9 +365,10 @@ class LaterClocks:
     ``clocks.ahead`` seconds later than they would:
 
     * ``time.monotonic``, ``time.time`` and ``time.perf_counter`` (and their
-      ``_ns`` forms) for EVERY module - one that imports ``time`` inside a
-      function included, and with ``time.monotonic`` the clock of an ordinary
-      asyncio event loop;
+      ``_ns`` forms, and ``time.clock_gettime`` for every clock but the two
+      that measure work done) for EVERY module - one that imports ``time``
+      inside a function included, and with ``time.monotonic`` the clock of an
+      ordinary asyncio event loop;
     * the same functions where one of the named modules has bound them by name
       (``from time import monotonic``);
     * ``datetime.now`` / ``utcnow`` / ``today`` and ``date.today`` as the named
@@ -378,8 +387,9 @@ class LaterClocks:
 
     Not reached: a clock read in C (a lock's timeout, ``threading`` waits,
     SQLite's and DuckDB's own busy waits), ``time.sleep``, and ``datetime.now``
-    in a module that was not named (``date.today`` and ``datetime.today`` call
-    ``time.time`` and so read later everywhere).
+    in a module that was not named - or in a named one that imports
+    ``datetime`` for itself inside a function (``date.today`` and
+    ``datetime.today`` call ``time.time`` and so read later everywhere).
     """
 
     def __init__(self, *modules, following: Optional[Callable[[], float]] = None) -> None:
@@ -396,11 +406,15 @@ class LaterClocks:
         assert seconds >= 0, 'time does not run backwards in an outage'
         self._moved_on += seconds
 
-    def _later(self, name: str) -> Callable[[], Any]:
+    def _later(self, name: str) -> Callable[..., Any]:
         real, per_second = _REAL_CLOCK[name], _CLOCKS_OF_TIME[name]
-        if per_second == 1:
-            return lambda: real() + self.ahead
-        return lambda: real() + int(self.ahead * per_second)
+
+        def ahead() -> Any:
+            return self.ahead if per_second == 1 else int(self.ahead * per_second)
+
+        if name in _TOLD_WHICH_CLOCK:
+            return lambda clock: real(clock) + (0 if clock in _CLOCKS_OF_WORK_DONE else ahead())
+        return lambda: real() + ahead()
 
     def _put(self, owner, name: str, value) -> None:
         self._replaced.append((owner, name, getattr(owner, name)))

@@ -305,9 +305,26 @@ def imported_inside_a_function():
     return imported_here.monotonic()
 
 
+def work_done():
+    """The clocks that measure work, not time: seconds of processor time."""
+    readings = {'time.process_time()': time.process_time(), 'time.thread_time()': time.thread_time()}
+    if hasattr(time, 'clock_gettime'):
+        readings['time.clock_gettime(CLOCK_PROCESS_CPUTIME_ID)'] = time.clock_gettime(time.CLOCK_PROCESS_CPUTIME_ID)
+    return readings
+
+
+def told_which_clock():
+    """``time.clock_gettime``, where the platform has it."""
+    if not hasattr(time, 'clock_gettime'):
+        return {}
+    return {'time.clock_gettime(CLOCK_MONOTONIC)': time.clock_gettime(time.CLOCK_MONOTONIC),
+            'time.clock_gettime_ns(CLOCK_REALTIME)': time.clock_gettime_ns(time.CLOCK_REALTIME) / 1e9}
+
+
 def seconds():
     """Each clock this module can ask, in seconds."""
     return {
+        **told_which_clock(),
         'time.monotonic()': time.monotonic(),
         'time.monotonic(), imported inside a function': imported_inside_a_function(),
         'time.monotonic_ns()': time.monotonic_ns() / 1e9,
@@ -328,7 +345,8 @@ def seconds():
 #: ``datetime.now`` reads the system clock itself.)
 _THROUGH_THE_TIME_MODULE = {
     'time.monotonic()', 'time.monotonic(), imported inside a function', 'time.monotonic_ns()',
-    'time.perf_counter()', 'time.time()', 'time.time_ns()', 'dt.datetime.today()'}
+    'time.perf_counter()', 'time.time()', 'time.time_ns()', 'dt.datetime.today()',
+    'time.clock_gettime(CLOCK_MONOTONIC)', 'time.clock_gettime_ns(CLOCK_REALTIME)'}
 
 # Real seconds a few lines of a test may take on a machine that is busy with something else.
 _A_MOMENT = 30.0
@@ -350,7 +368,7 @@ def test_every_clock_a_named_module_can_ask_reads_later_by_what_the_clocks_were_
         assert clocks.ahead == 3_600.0
         an_hour_later = module.seconds()
     afterwards = module.seconds()
-    assert len(before) == 13
+    assert len(before) == 13 + len(module.told_which_clock())
     for clock in before:
         assert -1e-3 <= at_once[clock] - before[clock] < _A_MOMENT, f'{clock} moved before it was told to'
         assert 3_600.0 - 1e-3 <= an_hour_later[clock] - before[clock] < 3_600.0 + _A_MOMENT, (
@@ -370,8 +388,22 @@ def test_a_module_that_was_not_named_keeps_its_own_names_and_not_the_time_module
         clocks.move_on(3_600.0)
         an_hour_later = another.seconds()
     moved = {clock for clock in before if an_hour_later[clock] - before[clock] >= 3_600.0 - 1e-3}
-    assert moved == _THROUGH_THE_TIME_MODULE
+    assert moved == _THROUGH_THE_TIME_MODULE & set(before)
     assert all(an_hour_later[clock] - before[clock] < _A_MOMENT for clock in set(before) - moved)
+
+
+def test_the_clocks_that_measure_work_done_are_left_alone():
+    """How long an outage has lasted is not read off processor time: those
+    clocks stay what they are, the one ``time.clock_gettime`` is told to read
+    included."""
+    module = _a_module_that_reads_its_clocks()
+    before = module.work_done()
+    with LaterClocks(module) as clocks:
+        clocks.move_on(3_600.0)
+        an_hour_later = module.work_done()
+    assert len(before) >= 2
+    for clock in before:
+        assert 0.0 <= an_hour_later[clock] - before[clock] < _A_MOMENT, f'{clock} was moved on'
 
 
 def test_what_the_stand_ins_for_the_wall_clock_build_is_the_real_thing():
