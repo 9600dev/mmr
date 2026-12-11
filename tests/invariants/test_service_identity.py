@@ -35,6 +35,11 @@ WHAT IS STATED
        shows it). And past the lattice: for ANY text in IB_ACCOUNT, any accepted spelling of
        PAPER_TRADING, any port and any accounts in the file, the executor believes what the
        mode its runtime was given says, and nothing else decides it.
+       (ANY text: account ids of the length IBKR issues - ``DU1234567``, ``U12345678`` - the
+       same written badly, and generated text, in IB_ACCOUNT, in the per-mode account
+       variables and in the file; and the ports IB itself calls paper and live. Until review
+       it was said of eight ids of at most five characters: "what the property below draws
+       for an account", further down, and ``TestWhatIsDrawnForAnAccount``.)
 
        Beside the lattice: an account that is NOT EMPTY but blank, or has whitespace around
        it. It is the account exactly as written - for all such text in the pure function,
@@ -65,6 +70,7 @@ import gc
 import inspect
 import itertools
 import os
+import random
 import re
 from typing import NamedTuple, Optional
 from unittest.mock import MagicMock
@@ -74,6 +80,7 @@ import pytest
 import yaml
 from hypothesis import given, settings
 from hypothesis import example
+from hypothesis import Phase, find
 from hypothesis import strategies as st
 
 import trader.strategy.strategy_runtime as runtime_module
@@ -943,6 +950,104 @@ def _tried(**shape):
     return example(**{**plain, **shape})
 
 
+# ── what the property below draws for an account ─────────────────────────────────────────────
+# (added in review - nothing above this line was edited)
+#
+# `as_written` - the empty text, eight ids of at most five characters (DU222 U888 F123 du1 DU111
+# DF7 U999 I5) and whitespace around them - is what every property above draws, and what the
+# one below drew until review. No account IBKR issues is among them: a paper account is `DU` and
+# seven digits, a live one `U` and seven or eight (an advisor's, `DF` / `F`). So "for ANY text in
+# IB_ACCOUNT" and "for ALL accounts" were said of eight texts, and an executor that RECOGNISES an
+# account - one that believes paper when IB_ACCOUNT holds an id of the shape IBKR issues, live
+# ids included - passed this file whole, and every other test that builds an executor. Built for
+# real, TRADING_MODE=live, IB_SERVER_PORT=4003 and IB_ACCOUNT=U12345678 over a file that says
+# paper - a live container whose .env pins its account - gave a trader on U12345678 whose pin
+# passes, beside an executor that believed paper: the harm of BUG-86.
+#
+# The two names are bound AGAIN here, to everything they drew and four things more. The property
+# below - whose own lines are as they were - therefore draws account ids as IBKR issues them, the
+# same written badly, and any text a variable can hold: for IB_ACCOUNT, for the per-mode account
+# variables and for the three account keys of the file. (An agent adds to this file and the owner
+# edits it. The properties above took the first binding when they were defined, and draw exactly
+# what they drew.) The ids themselves are also among the inputs tried in EVERY run, with the ports
+# IB itself calls paper and live: the last block of `_tried` lines on the property.
+
+# An account id as IBKR issues one. Made up: nobody's account.
+issued_paper = st.from_regex(r'D[UF][0-9]{7}', fullmatch=True)          # DU1234567, an advisor's DF1234567
+issued_live = st.from_regex(r'[UF][0-9]{7,8}', fullmatch=True)          # U1234567, U12345678, F1234567
+# ... as a hand writes one into a .env or a YAML file: in lower case, with whitespace around it
+issued_badly = st.builds(
+    lambda before, account, lowered, after: before + (account.lower() if lowered else account) + after,
+    st.text(alphabet=BLANK, max_size=2), st.one_of(issued_paper, issued_live), st.booleans(),
+    st.text(alphabet=BLANK, max_size=2))
+# Any text a variable can hold: an environment has no NUL character and no lone surrogate.
+# (Written into a file by yaml.safe_dump, all of it reads back character for character.)
+any_text = st.text(alphabet=st.characters(exclude_categories=('Cs',), exclude_characters='\x00'), max_size=12)
+
+as_written = st.one_of(as_written, issued_paper, issued_live, issued_badly, any_text)     # all it drew, and four more
+in_the_file = st.one_of(st.just(NOT_IN_THE_FILE), st.none(), as_written)
+
+
+def handed_to(test) -> dict:
+    """name -> the strategy ``@given`` was handed for it, as the test holds them now. (Hypothesis
+    keeps them on the test's handle under a name of its own; were an upgrade to move it, this
+    fails by name - it cannot pass on nothing.)"""
+    return test.hypothesis._given_kwargs
+
+
+# kind -> is this text one?  Each answered from the text alone, not by asking a strategy above.
+KINDS_OF_ACCOUNT = {
+    'a paper id as IBKR issues one': lambda text: re.fullmatch(r'DU[0-9]{7}', text) is not None,
+    "an advisor's paper id": lambda text: re.fullmatch(r'DF[0-9]{7}', text) is not None,
+    'a live id of seven digits': lambda text: re.fullmatch(r'U[0-9]{7}', text) is not None,
+    'a live id of eight digits': lambda text: re.fullmatch(r'U[0-9]{8}', text) is not None,
+    'an issued id in lower case': lambda text: re.fullmatch(r'd?u[0-9]{7,8}', text) is not None,
+    'an issued id with whitespace around it':
+        lambda text: text != text.strip() and re.fullmatch(r'D?U[0-9]{7,8}', text.strip()) is not None,
+    'text that is no id at all, with a character outside ASCII':
+        lambda text: len(text) > 5 and not text.isascii() and text == text.strip(),
+    # ... and everything that was drawn until review
+    'the empty text': lambda text: text == '',
+    'one of the eight short ids': lambda text: text in WELL_FORMED,
+    'nothing but whitespace': lambda text: text != '' and text.strip() == '',
+    'a short id with whitespace around it': lambda text: text != text.strip() and text.strip() in WELL_FORMED,
+}
+
+
+class TestWhatIsDrawnForAnAccount:
+    """So that the second binding cannot be taken out, moved below the property or emptied
+    unnoticed: what the executor property IS HANDED draws each kind of account - for the
+    variable, for the per-mode variables and for each account key of the file."""
+
+    @pytest.mark.parametrize('kind', list(KINDS_OF_ACCOUNT))
+    def test_each_kind_of_account_is_among_what_the_executor_property_draws(self, kind):
+        is_one = KINDS_OF_ACCOUNT[kind]
+        handed = handed_to(TestTheExecutorIsBuiltFromTheModeAndNothingElse
+                           .test_for_any_accounts_ports_and_flags_the_executor_believes_what_its_mode_says)
+        drawn_for = {'IB_ACCOUNT': handed['ib_account'], "the file's paper account": handed['paper'],
+                     "the file's live account": handed['live'], "the file's ib_account": handed['ib_account_in_the_file']}
+        for variable in ('IB_PAPER_ACCOUNT', 'IB_LIVE_ACCOUNT'):
+            drawn_for[variable] = handed['per_mode_variables'].map(
+                lambda variables, variable=variable: variables.get(variable, NOT_IN_THE_FILE))
+        for where, strategy in drawn_for.items():
+            # generation only: the first one drawn is enough, the smallest one is not needed
+            found = find(strategy, lambda drawn: isinstance(drawn, str) and is_one(drawn), random=random.Random(20),
+                         settings=settings(max_examples=20_000, database=None, deadline=None, phases=(Phase.generate,)))
+            assert is_one(found), f'{kind}, for {where}'
+
+    @given(account=st.one_of(issued_paper, issued_live))
+    @settings(max_examples=200, deadline=None)
+    def test_an_issued_id_is_of_the_length_and_kind_ibkr_issues(self, account):
+        """What the two patterns generate, held to the shape by a route of its own: one or two
+        capital letters, then seven digits - or eight, for a live id; and a paper id is
+        exactly one that begins with D - the rule the trader's pin goes by."""
+        letters, digits = account.rstrip('0123456789'), account.lstrip('DUF')
+        assert letters + digits == account and letters in ('DU', 'DF', 'U', 'F')
+        paper = letters in ('DU', 'DF')
+        assert digits.isascii() and digits.isdigit() and len(digits) in ((7,) if paper else (7, 8))
+        assert account.startswith('D') is paper
+
+
 class TestTheExecutorIsBuiltFromTheModeAndNothingElse:
     @given(mode=st.sampled_from(['paper', 'live']),
            case=st.sampled_from(['lower', 'upper', 'capitalize']), spelling=st.sampled_from(['{}', ' {}', '{} ', '{}\t\n']),
@@ -974,6 +1079,35 @@ class TestTheExecutorIsBuiltFromTheModeAndNothingElse:
     @_tried(ib_server_port='4003', mode='paper')
     @_tried(mode='paper', case='capitalize', named_by='TRADING_MODE and the file')      # `Paper` in the variable
     @_tried(mode='paper', case='capitalize')                                            # `Paper` in the file
+    # Accounts of the length IBKR issues, and the ports IB itself calls paper and live (added in
+    # review: see the note above TestWhatIsDrawnForAnAccount). The executors these are for:
+    # one that believes paper when IB_ACCOUNT holds an issued id, of either kind or of the paper
+    # kind only; when a per-mode variable or the file does; when the id is merely long, padded or
+    # in lower case; when the port is TWS's or the gateway's own paper port - and one that stops
+    # believing paper beside an issued live id or on a live port, the shape of a fix of BUG-86.
+    @_tried(ib_account='DU1234567')                                     # a paper id, under live
+    @_tried(ib_account='U12345678')                                     # a live id of eight digits, under live ...
+    @_tried(ib_account='U12345678', ib_server_port='4003',              # ... as a live container has it whose .env pins
+            named_by='TRADING_MODE over a file that says the other mode')               # its account, over a paper file
+    @_tried(ib_account='U1234567')                                      # seven digits
+    @_tried(ib_account='DF1234567')                                     # an advisor's paper id
+    @_tried(ib_account=' DU1234567 ')                                   # padded
+    @_tried(ib_account='du1234567')                                     # in lower case
+    @_tried(ib_account='U12345678', mode='paper')                       # the live id under paper: built for paper all the same
+    @_tried(ib_account='U12345678', mode='paper', paper_trading='false')        # ... and where two overrides meet (BUG-86)
+    @_tried(per_mode_variables={'IB_PAPER_ACCOUNT': 'DU1234567'})       # the paper account's variable, under live
+    @_tried(per_mode_variables={'IB_PAPER_ACCOUNT': 'DU1234567', 'IB_LIVE_ACCOUNT': 'U12345678'})
+    @_tried(per_mode_variables={'IB_LIVE_ACCOUNT': 'U12345678'}, mode='paper')
+    @_tried(paper='DU1234567', live='U12345678')                        # the file a deployment has, started live
+    @_tried(paper='DU1234567', live='U12345678', mode='paper')          # ... and paper
+    @_tried(paper='DU1234567', live='U12345678', ib_account_in_the_file='DU1234567')
+    @_tried(ib_server_port='4002')                                      # the gateway's own paper port, under live
+    @_tried(ib_server_port='7497')                                      # TWS's
+    @_tried(ib_server_port='4001', mode='paper')                        # the gateway's own live port, under paper
+    @_tried(ib_server_port='7496', mode='paper')                        # TWS's
+    # ... and all three at once: the account, the port and the flag say one thing, the mode the other
+    @_tried(ib_account='DU1234567', ib_server_port='4002', paper_trading='true')
+    @_tried(ib_account='U12345678', ib_server_port='4001', paper_trading='false', mode='paper')
     @settings(max_examples=250, deadline=None)
     def test_for_any_accounts_ports_and_flags_the_executor_believes_what_its_mode_says(
             self, workshop, mode, case, spelling, named_by, ib_account, paper_trading, ib_server_port,
