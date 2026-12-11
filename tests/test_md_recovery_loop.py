@@ -541,10 +541,10 @@ def test_a_stream_asked_for_as_delayed_is_requested_with_delayed_data_allowed(tm
 
 
 @pytest.mark.xfail(strict=True, reason=(
-    'NEW-WP-22-1: the 10197 recovery pass asks again for every recorded stream with a bare reqMktData, under '
-    'whatever market-data type the connection was left in - and a delayed request leaves it on 1, live only. A '
-    'stream that was asked for as DELAYED (under type 3) is therefore asked for again live-only: the request '
-    'a reconnect, which remembers how each stream was asked for, never makes.'))
+    'NEW-WP-22-1: the 10197 recovery pass asks again for every recorded stream with a bare reqMktData under '
+    'whatever market-data type the connection was left in, so a stream that was asked for as DELAYED (type 3) '
+    'is asked for again live-only (type 1, where every delayed request leaves the connection) - which a '
+    'reconnect, remembering how each stream was asked for, never does.'))
 def test_a_dark_pass_asks_for_a_delayed_stream_again_with_delayed_data_allowed(tmp_path, monkeypatch):
     """A reconnect asks for each instrument the way it was asked for (the
     publication machine's DELAYED FOR LIVE). The recovery pass is the other
