@@ -74,7 +74,10 @@ replace the first; this gateway answers every such request it gets, so a
 test reads which accounts were asked for, not which one "won". The accounts
 beside the trader's have no orders, no executions and no PnL. And the gateway
 says "client id in use" when a test tells it to: it does not find out by
-itself that two of its connections share an id.
+itself that two of its connections share an id. Asked about an account the
+login does not manage, it answers with nothing and an end marker; what IB
+says in that case is not known here, and a test of such a login reads what
+the trader ASKED, not what it was told.
 """
 from __future__ import annotations
 
@@ -648,6 +651,8 @@ class FakeGateway:
     def holdings(self, account: str) -> List[Tuple[Contract, float, float]]:
         """What one managed account holds (nothing, for an account the login
         does not manage - or for no account at all)."""
+        if account not in self.managed:
+            return []
         return self.positions if account == self.account else self.other_positions.get(account, [])
 
     def _answer(self, session: Session, name: str, detail: Any) -> List[bytes]:

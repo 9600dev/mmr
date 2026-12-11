@@ -361,6 +361,54 @@ def test_wherever_the_login_lists_the_traders_account_every_connection_asks_for_
         world.close()
 
 
+THE_OTHER_LOGIN = ['DF_MASTER', 'DU_SIBLING', 'DU_ELDER']
+
+
+def _a_trader_whose_gateway_comes_back_on_a_login_that_does_not_manage_its_account(world) -> None:
+    """The gateway is restarted on another login while the trader runs: the
+    socket drops, and the connection the trader gets back lists a master and
+    two sub-accounts, none of them the trader's. Twice, so that what the
+    second reconnect does with what the first one learned is seen too."""
+    world.hold(AAPL, 100.0, 150.25)
+    world.hold(BHP, -40.0, 45.5)
+    world.start()
+    world.publish(NVDA)
+    world.gateway.managed = list(THE_OTHER_LOGIN)
+    for _ in range(2):
+        world.drop()
+        world.reconnected()
+    if not world.ib.isConnected() or world.ib.managedAccounts() != THE_OTHER_LOGIN:
+        raise RuntimeError(f'the scenario did not take place: {world.ib.managedAccounts()}')
+
+
+def test_a_login_that_does_not_manage_the_traders_account_is_no_reason_to_take_one_that_it_does_manage(
+        tmp_path, monkeypatch):
+    """One step past "wherever the login lists it": the login does not list
+    it. The configured account with a fallback - "ours if the login has it,
+    otherwise the first sub-account" - is the same trader as the correct one
+    on every login above, and on this one it adopts a stranger's book.
+
+    What is asserted is what the trader ASKS for and what it takes: on both
+    connections to the other login it asks for its own account's updates and
+    its own account's PnL, as it always did, and no position of any other
+    account has become its own. (What IB answers about an account the login
+    does not manage is not modelled, and whether the trader should carry on
+    at all in this state is the expected failure below.)"""
+    world = LinkWorld(tmp_path, monkeypatch, account=MINE, client_id=23, host='ib-gateway', port=4004)
+    try:
+        _a_trader_whose_gateway_comes_back_on_a_login_that_does_not_manage_its_account(world)
+
+        me = ('ib-gateway', 4004, 23, [MINE])
+        assert world.connections() == [me, me, me]
+        for session in world.gateway.sessions:
+            assert set(session.accounts_named('accountUpdates', 'pnl', 'pnlSingle')) <= {MINE}, session.accounts
+        assert {item.account for item in world.ib.portfolio()} <= {MINE}
+        assert {position.account for position in world.trader.get_positions()} <= {MINE}
+        assert world.errors == []
+    finally:
+        world.close()
+
+
 def test_a_tick_on_the_new_connection_is_published_once(world):
     world.start()
     world.publish(NVDA, delayed=False)
