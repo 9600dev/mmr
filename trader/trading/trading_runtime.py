@@ -2959,6 +2959,23 @@ class Trader():
         intent_id = _CURRENT_INTENT.get()
         if not intent_id:
             return
+        from trader.data.server_order_journal import EmergencyOrderJournal
+        if not is_exit and isinstance(_CURRENT_JOURNAL.get(), EmergencyOrderJournal):
+            # The in-memory journal carries reductions through a storage outage
+            # and nothing else (EmergencyOrderJournal: it "cannot authorize
+            # opens"). An intent is on it when its claim was made there
+            # (_run_order_intent: the durable claim failed, or an earlier
+            # attempt of this id was claimed in memory) or when the durable
+            # reservation of an earlier leg failed (below: the reduction of a
+            # position-crossing order). A reservation in memory cannot fail, so
+            # the refusal below was never reached for such an intent and its
+            # opening order went out with nothing durable behind it. Refuse it
+            # here, before an order id is taken or anything is written; a
+            # reduction already placed stands. The text is fixed and carries
+            # neither UNKNOWN nor DEFERRED: nothing was sent, and a retry of
+            # this intent would meet the same journal.
+            raise RuntimeError('order journal degraded: the in-memory emergency journal is in force for this '
+                               'intent; an opening order requires a durable reservation and was not sent')
         broker_reference = split_order_reference(order.orderRef)[1] or intent_id
         if broker_reference != intent_id:
             # Resize changes OCA metadata on a proved existing order without
@@ -2996,7 +3013,6 @@ class Trader():
             self._journal_degraded = str(ex)
             if not is_exit:
                 raise
-            from trader.data.server_order_journal import EmergencyOrderJournal
             emergency = getattr(self, '_emergency_order_journal', None)
             if emergency is None:
                 emergency = EmergencyOrderJournal()

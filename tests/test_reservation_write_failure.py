@@ -447,9 +447,6 @@ async def test_the_reduction_of_a_flip_still_goes_out_when_its_reservation_canno
     assert reduction[4:] == (action, float(abs(held)), True)
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-12: when the durable reservation write fails on the reduction half of a position-crossing order, '
-    'the journal in force stays the in-memory one and the opening half is reserved there and sent'))
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', ['expressive', 'simple'])
 @pytest.mark.parametrize('held,action,quantity', FLIPS)
