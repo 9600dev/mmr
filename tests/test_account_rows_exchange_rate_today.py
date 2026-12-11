@@ -1,14 +1,13 @@
 """An unset sentinel in an exchange-rate row, TODAY: what goes out and what is refused.
 
-BUG-17 names two raw reads of the account rows: the NetLiquidation row
-(tests/test_account_rows_order_paths.py) and the exchange-rate rows, which
-``Trader.fx_rates_to_base`` reads with ``float()`` on the branch every repair
-starts from, so that IBKR's unset integer in the USD row is a rate of
-2,147,483,647 base units per dollar.
+BUG-17 names two raw reads of the account rows. The NetLiquidation row is
+repaired (tests/test_account_rows_order_paths.py). The exchange-rate rows are
+NOT: ``Trader.fx_rates_to_base`` reads them with ``float()``, so IBKR's unset
+integer in the USD row is a rate of 2,147,483,647 base units per dollar.
 
-Repairing the second read (a rate row that carries no number is dropped, as
-``ib_compat.account_money`` reads it) is not only a refusal. Measured at
-review, 2026-12-11:
+The repair of that reader was written (a rate row that carries no number is
+dropped, as ``ib_compat.account_money`` reads it) and taken out again at
+review, 2026-12-11, because it is not only a refusal:
 
   1. It REFUSES an order the server classifies as an exit and sends today. An
      order sized from a base-currency AMOUNT needs the rate, and with the rate
@@ -23,14 +22,17 @@ review, 2026-12-11:
      trims in proportion where today it sells everything.
 
 Whether an exit may be refused for that, and which row answers for a currency
-that has two, are the owner's to say. This file is what the system does
-WITHOUT that repair in those two states, order by order, on the review
-harness (real RPC handlers, real Trader on its durable-intent branch, real
-splitter, gate, chokepoint and audit writer, the real ``MMR`` and the real
-``AutoExecutor``; the broker acknowledges, and fills only when told). The
-tests are named ``today``: they are a record, not an endorsement, and some of
-what they record is wrong. They exist so that no change to the rate reader
-alters what reaches the broker without failing here.
+that has two, are the owner's to say. Until then this file holds both sides.
+
+PART 1 is what the system does today in those two states, order by order, on
+the review harness (real RPC handlers, real Trader on its durable-intent
+branch, real splitter, gate, chokepoint and audit writer, the real ``MMR`` and
+the real ``AutoExecutor``; the broker acknowledges, and fills only when told).
+These tests PASS and their names say ``today``: they are a record, not an
+endorsement, and some of what they record is wrong. They exist so that no
+change to the rate reader alters what reaches the broker without failing here.
+
+PART 2 is what is wrong, as strict xfails that name the decision.
 
 HARM, one way: an exit that goes out today is refused because an account row
 holds a sentinel. The other way: an opening order that is refused today is
@@ -55,15 +57,6 @@ from trader.sdk import MMR
 # IBKR's unset integer as an account row spells it. float() reads 2147483647.0.
 SENTINEL = '2147483647'
 UNSET_DOUBLE = '1.7976931348623157E308'
-
-
-# The repair of the rate reader is in this tree (2d47e91), and every test
-# named ``today`` fails against it: that is what the review measured. Strict,
-# so the marker has to leave in the commit that takes the repair out.
-_fails_while_the_rate_repair_is_in = pytest.mark.xfail(
-    strict=True,
-    reason='U03 review, 2026-12-11: the repair of the exchange-rate reader (2d47e91) changes what reaches the '
-           'broker in this state - it refuses an exit that goes out today, or places an order refused today')
 
 
 # --------------------------------------------------------------------------
@@ -122,7 +115,7 @@ async def _by_amount(trader, action, amount):
 
 
 # ==========================================================================
-# Today
+# PART 1 - today
 # ==========================================================================
 
 # --------------------------------------------------------------------------
@@ -132,7 +125,6 @@ async def _by_amount(trader, action, amount):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('approval_required', [False, True], ids=['', 'approval-required'])
 @pytest.mark.parametrize('state', list(SENTINEL_STATES))
-@_fails_while_the_rate_repair_is_in
 async def test_today_an_exit_sized_from_a_very_large_amount_goes_out_under_a_sentinel_rate(
         tmp_path, approval_required, state):
     """`sell --amount 3e10` against 100 AUDIT held. Divided by a rate of
@@ -196,7 +188,6 @@ async def _an_open(trader, books, path, name):
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
 @pytest.mark.parametrize('name', list(OPENS))
-@_fails_while_the_rate_repair_is_in
 async def test_today_an_open_is_refused_when_the_ledger_row_is_the_sentinel(path, name):
     """BUY 100 AUDIT at 10.00 is 1,420 CAD, 0.57% of the account. Valued at
     the ledger row's 2,147,483,647 it is a position many times the size of the
@@ -230,7 +221,6 @@ async def test_the_same_open_is_placed_on_an_account_with_the_plain_row_alone(pa
 @pytest.mark.parametrize('approval_required', [False, True], ids=['', 'approval-required'])
 @pytest.mark.parametrize('held, action', [(500, 'SELL'), (-500, 'BUY'), (0, 'BUY')],
                          ids=['sell-of-a-long', 'cover-of-a-short', 'open'])
-@_fails_while_the_rate_repair_is_in
 async def test_today_an_order_sized_from_an_ordinary_amount_is_refused_when_the_ledger_row_is_the_sentinel(
         tmp_path, approval_required, held, action):
     """500 CAD divided by 2,147,483,647 "does not cover one whole share",
@@ -293,7 +283,6 @@ ENTRIES = {'four-shares': dict(quantity=4), 'an-amount-of-500': dict(trade_amoun
 
 
 @pytest.mark.parametrize('entry', list(ENTRIES))
-@_fails_while_the_rate_repair_is_in
 def test_today_a_strategys_entry_is_refused_when_the_ledger_row_is_the_sentinel(native, entry):
     ctx = native
     _the_strategys_account_rows(ctx, ledger_usd=SENTINEL)
@@ -353,7 +342,6 @@ def _the_strategy_says_buy_again(ctx) -> list:
     return added
 
 
-@_fails_while_the_rate_repair_is_in
 def test_today_a_strategys_add_is_refused_and_its_working_stop_left_alone_when_the_ledger_row_is_the_sentinel(
         native, monkeypatch):
     """The add is refused like any other open, so the stop that covers the
@@ -421,7 +409,6 @@ def _resize_the_book(trader, books, max_bound):
 
 
 @pytest.mark.parametrize('max_bound', [2_000.0, 5_000.0], ids=['a-real-trim', 'a-bound-the-book-is-inside'])
-@_fails_while_the_rate_repair_is_in
 def test_today_a_resize_plan_sells_the_whole_book_when_the_ledger_row_is_the_sentinel(tmp_path, max_bound):
     """The SDK values the 1,000 USD position at 2.1 trillion CAD, scales every
     position to zero, and the server sells all of both - also under a bound
@@ -452,3 +439,95 @@ def test_with_readable_rates_a_resize_plan_trims_in_proportion_or_not_at_all(tmp
     shut_down(trader)
     assert plan['adjustments'] == [] and _sent(trader) == []
 
+
+# ==========================================================================
+# PART 2 - what is wrong with it
+# ==========================================================================
+#
+# Three statements that do not depend on how the owner answers: whichever
+# row answers for a currency that has two, and whatever becomes of an exit
+# sized from an amount, an unset sentinel is not a rate, the approver tier is
+# not divided by one, and a book inside its bound is not sold. Each fails
+# today. They are strict, so they say so the day the reader is repaired.
+
+_DECISION_NEEDED = (
+    'BUG-17, exchange-rate rows - decision needed (new: returned to the owner by fix unit U03, 2026-12-11). '
+    'Trader.fx_rates_to_base believes an unset sentinel in an ExchangeRate / $LEDGER-ExchangeRate row as a rate. '
+    'Dropping the row refuses an exit that goes out today and places orders that are refused today (PART 1 of '
+    'this file), so the repair is the owner\'s decision.')
+
+
+@pytest.mark.xfail(strict=True, reason=_DECISION_NEEDED)
+@pytest.mark.parametrize('tag', ['ExchangeRate', '$LEDGER-ExchangeRate'])
+@pytest.mark.parametrize('text', [SENTINEL, '9223372036854775807', UNSET_DOUBLE],
+                         ids=['unset-integer', 'unset-long', 'unset-double'])
+def test_an_unset_sentinel_in_the_only_rate_row_of_a_currency_is_not_a_rate(tag, text):
+    """The account has ONE row for USD and it holds a sentinel: USD has no
+    rate, and a value is converted neither into the base currency through it
+    nor out of it. (Which row answers when a currency has two is the question
+    PART 1 leaves with the owner; this says nothing about it.)"""
+    trader, books = _trader()
+    del books.fx['USD']
+    rows = books.account_values
+    trader.client.ib.accountValues = lambda: rows() + [
+        SimpleNamespace(account=trader.ib_account, tag=tag, currency='USD', value=text)]
+    rates = trader.fx_rates_to_base()
+    into_base = trader.convert_notional(1_000.0, 'USD')
+    out_of_base = trader.convert_notional(1_000.0, books.base_currency, 'USD')
+    shut_down(trader)
+    assert 'USD' not in rates, rates
+    assert into_base is None and out_of_base is None
+
+
+async def _an_aud_order_over_the_tier_without_a_key(trader, books, path):
+    """BUY 100 BHP at 41.00 on the CAD account with the tier at 1,000 USD
+    and no key: 3,731 CAD, about 2,627 USD."""
+    books.quote(bhp(), bid=39.0, ask=41.0)
+    trader.approver_required_above_usd = 1_000.0
+    trader.approver_key = 'the-approver-key'
+    return await place(trader, path, bhp(), 'BUY', 100, limit=41.0)
+
+
+@pytest.mark.xfail(strict=True, reason=_DECISION_NEEDED)
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_the_approver_tier_is_not_divided_away_by_a_sentinel_usd_rate(path):
+    """The tier converts INTO USD. Divided by a USD row of 2,147,483,647 an
+    order of 2,627 USD is worth a fraction of a cent to it, and goes out
+    without a key."""
+    trader, books = _trader()
+    _the_usd_row_is_the_sentinel(trader, books)
+    result = await _an_aud_order_over_the_tier_without_a_key(trader, books, path)
+    shut_down(trader)
+    assert not result.is_success()
+    assert _sent(trader) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_the_same_order_is_refused_by_the_tier_when_the_usd_row_is_a_rate(path):
+    """The control, which holds today."""
+    trader, books = _trader()
+    result = await _an_aud_order_over_the_tier_without_a_key(trader, books, path)
+    shut_down(trader)
+    assert not result.is_success()
+    assert 'exceeds the approver threshold' in result.error, result.error
+    assert _sent(trader) == []
+
+
+@pytest.mark.xfail(strict=True, reason=_DECISION_NEEDED)
+@pytest.mark.parametrize('state', ['USD-row', 'ledger-row-beside-a-real-plain-row'])
+def test_a_resize_under_a_bound_the_book_is_inside_sells_nothing(tmp_path, state):
+    """The book is worth 3,240 CAD and the bound is 5,000: there is nothing
+    to trim. Valued through a sentinel it is worth trillions, and all of it is
+    sold. A plan that refuses to value the book is one way of selling nothing;
+    a plan with nothing in it is the other."""
+    options, apply = SENTINEL_STATES[state]
+    trader, books = _trader(durable_dir=tmp_path, **options)
+    apply(trader, books)
+    try:
+        _resize_the_book(trader, books, max_bound=5_000.0)
+    except ValueError as refusal:
+        assert 'FX rate unavailable' in str(refusal)
+    shut_down(trader)
+    assert _sent(trader) == []
