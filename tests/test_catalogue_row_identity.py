@@ -8,6 +8,17 @@ the accessor's own identity decisions - int vs text, the exchange and type
 filters, `TICKER.EXCHANGE`, one row per identical definition, the type ranking -
 which at a46ee8a no mutation run measured.
 
+Each of those decisions compares WHOLE values, and that is stated separately
+(the NEAR MISSES sections): a text that is part of a stored ticker, venue,
+security type or conId, or one keystroke away from it, names nothing. `BH` is
+not BHP, `TSE` (Toronto) is not TSEJ (Tokyo), 439 is not conId 4391. Shown at
+the accessor, at trader_service, through the SDK and through dispatched
+commands, by examples on a DuckDB file and for generated catalogues whose
+tickers, venues, types and conIds are parts of one another. The SDK's listing
+predicate never looks at the symbol, so on the order path the catalogue's
+ticker comparison is the only thing between a mistyped ticker and an order for
+its neighbour.
+
 Stack: the real SDK, the real service methods and a real UniverseAccessor on a
 temp DuckDB file; IB is scripted (``catalogue_harness``). The writers exercised
 are production's: the trader's portfolio writer and its wipe at start-up,
@@ -19,20 +30,24 @@ deploy-time registration.
 from __future__ import annotations
 
 import asyncio
+import collections
 from types import SimpleNamespace
 
 import pytest
 from eventkit import Event
+from hypothesis import event, given, settings, strategies as st
 from ib_async import Contract, PortfolioItem
 
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2,
-    TOKYO_4391, Service, catalogue_config, definition, details, idealpro, listings, run_cli, sdk_for, stored,
-    stored_ids,
+    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, LIBRARY, NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES,
+    NEAR_VENUES, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391, MemoryStore, Service, as_numbers,
+    catalogue_config, definition, details, idealpro, listed_exactly, listings, near_changes, near_instruments,
+    near_parts, quiet_logs, run_cli, sdk_for, stored, stored_ids,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
+from trader.data.proposal_store import ProposalStore
 from trader.data.universe import Universe, UniverseAccessor
 from trader.trading.trading_runtime import Trader
 
@@ -42,6 +57,15 @@ AIG_HOME = dict(con_id=61319701, symbol='AIG', exchange='NYSE', primary='NYSE', 
                 valid='SMART,NYSE')
 AAPL = dict(con_id=265598, symbol='AAPL', exchange='SMART', primary='NASDAQ', currency='USD',
             valid='SMART,NASDAQ')
+# Neighbours for the near misses. BH (Biglari Holdings) is a ticker of its own and a prefix of
+# BHP; Royal Bank of Canada is listed in Toronto, which IB calls TSE - a prefix of TSEJ, Tokyo;
+# `BRK B` is IB's spelling of a class share; `0700` is Tencent's ticker as Hong Kong writes it.
+BH = dict(con_id=316162093, symbol='BH', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+RY_TORONTO = dict(con_id=4458964, symbol='RY', exchange='SMART', primary='TSE', currency='CAD',
+                  valid='SMART,TSE')
+BRK_B = dict(con_id=72063691, symbol='BRK B', exchange='SMART', primary='NYSE', currency='USD',
+             valid='SMART,NYSE')
+TENCENT = dict(con_id=1101616, symbol='0700', exchange='SEHK', primary='SEHK', currency='HKD', valid='SEHK')
 
 # One row per security type the order path trades, each with what makes it NOT a unit fixture:
 # a non-US listing in another currency, an option and a future with multipliers, a currency
@@ -329,6 +353,227 @@ def test_conflicting_multipliers_for_one_instrument_refuse_cold_and_warm(db):
 
 
 # ---------------------------------------------------------------------------
+# NEAR MISSES at the accessor: every comparison is of whole values
+# ---------------------------------------------------------------------------
+
+def test_a_text_that_is_only_near_a_stored_ticker_finds_no_row(db):
+    """BHP, AMD and the Tokyo ticker 4391 are stored. `BH` is Biglari Holdings and `HP` is
+    Helmerich & Payne - a proper prefix and a proper suffix of BHP; `H` is its inner letter;
+    `BHPX` and `XBHP` have one character more, `BHQ` one changed, `BPH` two swapped and `BP` one
+    dropped. None of them IS BHP and none finds its row. The same for a piece, an extension and
+    a changed digit of the number that is a ticker, and for an int that is one of those of a
+    stored conId. Asked after the whole ticker and the whole conId have been answered and
+    remembered, so no remembered answer becomes theirs."""
+    accessor = accessor_for(db)
+    sydney, amd, tokyo = definition(**BHP_ASX), definition(**AMD), definition(**TOKYO_4391)
+    accessor.update(Universe('watch', [sydney, amd, tokyo]))
+    assert accessor.resolve_symbol('BHP') == [sydney] and accessor.resolve_symbol('4391') == [tokyo]
+    assert accessor.resolve_symbol(4391) == [amd] and accessor.resolve_symbol(4036812) == [sydney]
+    for text in ('BH', 'HP', 'H', 'BHPX', 'XBHP', 'BHQ', 'BPH', 'BP', '439', '43910', '4381'):
+        assert accessor.resolve_symbol(text) == [], f'the text {text!r} was answered with the row of another ticker'
+    for number in (439, 43910, 4381, 4319, 403681, 40368127):
+        assert accessor.resolve_symbol(number) == [], f'the int {number} was answered with the row of another conId'
+    assert accessor.resolve_symbol('BHP') == [sydney] and accessor.resolve_symbol(4391) == [amd]
+
+
+def test_an_exchange_hint_that_is_only_near_a_stored_venue_finds_no_row(db):
+    """IB's `TSE` is Toronto and `TSEJ` is Tokyo. The Tokyo listing 4391 asked for on TSE - a
+    prefix of its venue - is not found, and Royal Bank of Canada, listed in Toronto, is not
+    found on TSEJ - a text its venue is a prefix of. Nor is BHP found on SX (a suffix of ASX),
+    on ASXCEN (ASX Centre Point, another venue) or on SMART: the Sydney row is VALID on SMART,
+    which is neither its route nor its listing venue. By ticker, by conId and written as
+    `TICKER.EXCHANGE`; the route and the listing venue themselves, whole, still find the row."""
+    accessor = accessor_for(db)
+    tokyo, toronto, sydney = definition(**TOKYO_4391), definition(**RY_TORONTO), definition(**BHP_ASX)
+    accessor.update(Universe('watch', [tokyo, toronto, sydney]))
+    assert sydney.validExchanges == 'ASX,SMART' and (sydney.exchange, sydney.primaryExchange) == ('ASX', 'ASX')
+    assert accessor.resolve_symbol('4391', exchange='TSEJ') == [tokyo]
+    assert accessor.resolve_symbol('RY', exchange='TSE') == [toronto]                # its listing venue
+    assert accessor.resolve_symbol('RY', exchange='SMART') == [toronto]              # its route
+    for text, exchange in (('4391', 'TSE'), ('RY', 'TSEJ'), ('BHP', 'SX'), ('BHP', 'ASXCEN'), ('BHP', 'SMART'),
+                           (128221987, 'TSE'), (4458964, 'TSEJ')):
+        assert accessor.resolve_symbol(text, exchange=exchange) == [], (
+            f'{text!r} on {exchange!r} was answered with a row that is neither routed nor listed there')
+    assert accessor.resolve_symbol('4391.TSE') == [] and accessor.resolve_symbol('RY.TSEJ') == []
+    assert accessor.resolve_symbol('4391.TSEJ') == [tokyo] and accessor.resolve_symbol('RY.TSE') == [toronto]
+
+
+def test_a_security_type_hint_that_is_only_near_a_stored_type_finds_no_row(db):
+    """IB's security types hold one another too: IOPT (a structured product) ends in OPT and
+    CONTFUT (a continuous future) in FUT. An option is not found as OP or as IOPT, a future not
+    as UT or as CONTFUT; each is found by its own type, whole."""
+    accessor = accessor_for(db)
+    put, future, stock = definition(**AAPL_PUT), definition(**ES_DEC), definition(**AAPL)
+    accessor.update(Universe('derivs', [put, future, stock]))
+    assert accessor.resolve_symbol('AAPL', sec_type='OPT') == [put]
+    assert accessor.resolve_symbol('ES', sec_type='FUT') == [future]
+    for text, sec_type in (('AAPL', 'OP'), ('AAPL', 'IOPT'), ('ES', 'UT'), ('ES', 'CONTFUT'), (700010, 'IOPT')):
+        assert accessor.resolve_symbol(text, sec_type=sec_type) == [], (
+            f'{text!r} as {sec_type!r} was answered with a row of another security type')
+    assert accessor.resolve_symbol('AAPL', sec_type='STK') == [stock]
+
+
+def test_today_the_catalogue_compares_a_ticker_and_a_security_type_as_written_too(db):
+    """TODAY, pinned by name beside the exchange pin above: a ticker and a security type are
+    compared character for character as well. Another case, a space before or after, the
+    spellings other sources use for IB's `BRK B` (`BRKB`, `BRK.B`, `BRK-B`) and Hong Kong's
+    `0700` without its zero find nothing. None of these names ANOTHER instrument - unlike the
+    near misses above, which do - so reading one as the stored spelling is a convenience the
+    owner may add, at the catalogue or in front of it; this pin is then the one to revise."""
+    accessor = accessor_for(db)
+    sydney, class_b, tencent, put = (definition(**row) for row in (BHP_ASX, BRK_B, TENCENT, AAPL_PUT))
+    accessor.update(Universe('watch', [sydney, class_b, tencent, put]))
+    assert accessor.resolve_symbol('BHP') == [sydney] and accessor.resolve_symbol('BRK B') == [class_b]
+    assert accessor.resolve_symbol('0700') == [tencent] and accessor.resolve_symbol('AAPL', sec_type='OPT') == [put]
+    for text in ('bhp', 'Bhp', ' BHP', 'BHP ', 'BRKB', 'BRK.B', 'BRK-B', 'BRK  B', '700', '00700'):
+        assert accessor.resolve_symbol(text) == [], text
+    for sec_type in ('opt', 'Opt', ' OPT', 'OPT '):
+        assert accessor.resolve_symbol('AAPL', sec_type=sec_type) == [], sec_type
+    for exchange in (' ASX', 'ASX '):
+        assert accessor.resolve_symbol('BHP', exchange=exchange) == [], exchange
+
+
+# ---------------------------------------------------------------------------
+# NEAR MISSES through trader_service, the SDK and dispatched commands
+# ---------------------------------------------------------------------------
+
+@pytest.fixture
+def near_stack(db, monkeypatch):
+    """BHP (Sydney), AMD and the Tokyo listing whose ticker is 4391 in `watch`; Royal Bank of
+    Canada, listed in Toronto, in `ca`. IB lists those four and nothing else unless a test
+    says so. The real SDK over the real service methods; the CLI's own catalogue handle and
+    the proposal store open the same temp database."""
+    config = catalogue_config(monkeypatch, db)
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**BHP_ASX), definition(**AMD), definition(**TOKYO_4391)]))
+    accessor.update(Universe('ca', [definition(**RY_TORONTO)]))
+    service = Service(accessor, ib=listings(BHP_ASX, AMD, TOKYO_4391, RY_TORONTO))
+    sdk = sdk_for(service)
+    sdk._container = SimpleNamespace(config=lambda: config)        # where `propose` would store a proposal
+    return SimpleNamespace(db=db, accessor=accessor, service=service, sdk=sdk)
+
+
+@pytest.mark.parametrize('text', ['BH', 'B', 'HP', 'BHPX', 'BPH'],
+                         ids=['a proper prefix', 'its first letter', 'a proper suffix', 'one character more',
+                              'two letters swapped'])
+def test_a_text_near_a_stored_ticker_is_not_that_ticker_for_the_service_or_the_sdk(near_stack, text):
+    """BHP is stored and the text is not. trader_service answers the text with no row, the SDK
+    resolves it to nothing, and an order typed with it - by quantity, by amount, a buy or a
+    sell - is refused and never reaches the order RPC. (The SDK's own listing predicate checks
+    the conId, the type, the exchange and the currency of a row and never its symbol: were the
+    catalogue to answer `BH` with the BHP row, the order would go out for BHP.) What IB is then
+    asked about is the text as typed, never its stored neighbour."""
+    service, sdk = near_stack.service, near_stack.sdk
+    assert service.resolve_symbol(text) == [] and service.resolve_symbol(text, sec_type='STK') == []
+    assert sdk.resolve(text) == []
+    with pytest.raises(ValueError, match=f'Could not resolve symbol: {text}$'):
+        sdk._resolve_contract(text)
+    for order in (lambda: sdk.buy(text, quantity=140, market=True),
+                  lambda: sdk.sell(text, quantity=140, market=True),
+                  lambda: sdk.buy(text, amount=5250.0, limit_price=41.37)):
+        with pytest.raises(ValueError, match=f'Could not resolve symbol: {text}$'):
+            order()
+    assert service.orders == [], f'an order typed as {text} went out for conId {service.sent_conids()}'
+    assert set(service.asked_of_ib()) == {(text, 'STK', '', '')}
+    assert sdk.resolve('BHP') == [definition(**BHP_ASX)]                       # the whole ticker is still BHP
+
+
+def test_a_stored_ticker_does_not_stand_in_for_the_instrument_a_shorter_text_names(near_stack):
+    """`BH` is a listing of its own (Biglari Holdings) that the catalogue does not hold; BHP is
+    held. IB lists BH: the text resolves to BH and the order typed as BH is an order for BH -
+    the stored BHP row neither answers for it nor hides it from IB."""
+    service, sdk = near_stack.service, near_stack.sdk
+    service.ib_script = listings(BHP_ASX, AMD, TOKYO_4391, RY_TORONTO, BH)
+    assert sdk.resolve('BH') == [definition(**BH)]
+    sdk.buy('BH', quantity=140, market=True)
+    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [(316162093, 'BH')]
+
+
+@pytest.mark.parametrize('stored_first', ['BHP', 'BH'])
+def test_the_whole_ticker_is_traded_when_a_ticker_it_is_part_of_is_stored_beside_it(db, stored_first):
+    """BH and BHP both stored, in either order: `BH` is the one BH row - not two candidates, and
+    not the BHP row because it was stored first - and `BHP` is the one BHP row. Each order goes
+    out for its own conId and IB is not asked."""
+    rows = [definition(**BHP_ASX), definition(**BH)] if stored_first == 'BHP' else [
+        definition(**BH), definition(**BHP_ASX)]
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', rows))
+    service = Service(accessor, ib=listings(BHP_ASX, BH))
+    sdk = sdk_for(service)
+    assert service.resolve_symbol('BH') == [definition(**BH)]
+    assert sdk.resolve('BH') == [definition(**BH)] and sdk.resolve('BHP') == [definition(**BHP_ASX)]
+    sdk.buy('BH', quantity=140, market=True)
+    sdk.sell('BHP', quantity=25, market=True)
+    assert service.sent_conids() == [316162093, 4036812]
+    assert service.ib_requests == []
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'BH'),
+    ('buy', 'BH', '--market', '--quantity', '140'),
+    ('sell', 'BH', '--limit', '41.37', '--quantity', '140'),
+    ('snapshot', 'BH', '--source', 'ib'),
+    ('universe', 'add', 'us_watch', 'BH'),
+    ('propose', 'BH', 'BUY', '--market', '--quantity', '140'),
+], ids=lambda argv: ' '.join(argv[:2]))
+def test_no_dispatched_command_takes_a_text_near_a_stored_ticker_for_that_ticker(near_stack, capsys, argv):
+    """The same through the real parser and dispatch: `BH` typed where BHP is stored is not
+    resolved, ordered, quoted, added to a universe or proposed as BHP. The command says it
+    could not resolve the text and names no BHP."""
+    out = run_cli(near_stack.sdk, capsys, *argv)
+    service = near_stack.service
+    assert service.orders == [], f'`{" ".join(argv)}` sent an order for conId {service.sent_conids()}'
+    assert service.snapshots == [], f'`{" ".join(argv)}` took a quote for {[c.symbol for c in service.snapshots]}'
+    assert stored(near_stack.db, 'us_watch') == [], f'`{" ".join(argv)}` stored a row'
+    assert ProposalStore(near_stack.db).query() == [], f'`{" ".join(argv)}` stored a proposal'
+    assert 'Could not resolve' in out and 'BHP' not in out and '4036812' not in out, out
+
+
+def test_an_exchange_near_a_stored_venue_is_not_that_venue_for_the_service_or_the_sdk(near_stack):
+    """`TSE` is Toronto; Tokyo is `TSEJ`. The Tokyo ticker 4391 on TSE and Royal Bank of Canada
+    on TSEJ - a hint that is a prefix of the stored venue, and one the stored venue is a prefix
+    of: trader_service answers neither with a row, the SDK resolves neither, IB is asked for
+    the ticker on exactly the exchange typed, and no order goes out. On the venue each IS
+    listed on, each is found."""
+    service, sdk = near_stack.service, near_stack.sdk
+    for text, exchange in (('4391', 'TSE'), ('RY', 'TSEJ')):
+        assert service.resolve_symbol(text, exchange=exchange) == []
+        assert service.resolve_symbol(text, exchange=exchange, sec_type='STK') == []
+        assert sdk.resolve(text, exchange=exchange) == [], f'{text} on {exchange} resolved to a listing elsewhere'
+        with pytest.raises(ValueError, match=f'Could not resolve symbol: {text}$'):
+            sdk.buy(text, quantity=300, market=True, exchange=exchange)
+    assert service.orders == []
+    assert set(service.asked_of_ib()) == {('4391', 'STK', 'TSE', ''), ('RY', 'STK', 'TSEJ', '')}
+    assert sdk.resolve('4391', exchange='TSEJ') == [definition(**TOKYO_4391)]
+    assert sdk.resolve('RY', exchange='TSE') == [definition(**RY_TORONTO)]
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', '4391', '--exchange', 'TSE'),
+    ('universe', 'add', 'ca_watch', '4391', '--exchange', 'TSE', '--currency', 'CAD'),
+    ('buy', '4391', '--market', '--quantity', '300', '--exchange', 'TSE'),
+    ('propose', '4391', 'BUY', '--market', '--quantity', '300', '--exchange', 'TSE'),
+    ('resolve', 'RY', '--exchange', 'TSEJ'),
+    ('universe', 'add', 'jp_watch', 'RY', '--exchange', 'TSEJ', '--currency', 'JPY'),
+], ids=lambda argv: ' '.join(argv))
+def test_no_dispatched_command_takes_an_exchange_near_a_stored_venue_for_that_venue(near_stack, capsys, argv):
+    """The same through the real parser and dispatch. `mmr universe add ca_watch 4391 --exchange
+    TSE` is the one that would do lasting harm: `universe add` stores the first row `resolve`
+    gives it, with no check of its own, so a catalogue that read TSE as TSEJ would file the
+    Tokyo listing in a Canadian watchlist as the answer to a Toronto question. Nothing is
+    shown, stored, proposed or ordered for the listing on the other exchange."""
+    out = run_cli(near_stack.sdk, capsys, *argv)
+    for name in ('ca_watch', 'jp_watch'):
+        assert stored(near_stack.db, name) == [], (
+            f'`{" ".join(argv)}` stored {stored_ids(near_stack.db, name)} in {name}')
+    assert near_stack.service.orders == [], f'an order went out for {near_stack.service.sent_conids()}'
+    assert ProposalStore(near_stack.db).query() == []
+    assert '128221987' not in out and '4458964' not in out, out      # neither listing is shown for the other venue
+    if argv[0] in ('resolve', 'universe'):                           # the two whose answer IS the catalogue's
+        assert out == f'Could not resolve: {"4391" if "4391" in argv else "RY"}'
+
+
+# ---------------------------------------------------------------------------
 # The accessor: universes
 # ---------------------------------------------------------------------------
 
@@ -386,6 +631,223 @@ def test_a_universe_finds_a_row_by_conid_or_by_ticker_and_never_confuses_the_two
     assert universe.find_contract(Contract(conId=4391, symbol='4391')) == definition(**AMD)
     assert universe.find_contract(Contract(conId=1, symbol='BHP')) is None
     assert (universe.name, len(universe.security_definitions)) == ('jp', 3)
+
+
+# ---------------------------------------------------------------------------
+# NEAR MISSES for all catalogues: tickers, venues, types and conIds that are
+# parts of one another, and questions that are a part of what is stored or one
+# keystroke away from it
+# ---------------------------------------------------------------------------
+#
+# The rule, literally - it is not imported from the implementation. An int is a
+# conId and a text is a ticker, and either names a row only when it is the WHOLE
+# of that row's conId or ticker. An exchange names the row's route or its
+# listing venue, whole, and nothing else about the row (not a venue it is merely
+# valid on). A security type is the row's, whole. A hint that is not stated is
+# no condition. (A text with a dot is `TICKER.EXCHANGE` and is pinned above;
+# none is drawn here. Case and surrounding space are today's pins above; the
+# texts drawn here are upper case and unpadded.)
+#
+# "Near" is what a lookup that is merely close would confuse: a proper part (a
+# prefix, a suffix, an inner piece) and one keystroke (a character more, one
+# changed, two swapped, one dropped) - a matcher by prefix, by containment or by
+# edit distance answers one of them with the stored row.
+
+def names_the_row(row, question) -> bool:
+    return row.conId == question if type(question) is int else row.symbol == question
+
+
+def asked_for(row, question, exchange='', sec_type='') -> bool:
+    return (names_the_row(row, question)
+            and exchange in ('', row.exchange, row.primaryExchange)
+            and sec_type in ('', row.secType))
+
+
+@st.composite
+def near_catalogues(draw, sec_types=('STK', 'STK') + NEAR_TYPES):
+    """Instruments from the near pools, and one to three universes each holding up to four of
+    them (the first at least one): an instrument can be stored in several universes, twice in
+    one, or in none (then only IB knows it)."""
+    specs = draw(near_instruments(sec_types=sec_types))
+    names = draw(st.lists(st.sampled_from(('portfolio', 'watch', 'downloads')), min_size=1, max_size=3,
+                          unique=True))
+    return specs, {name: draw(st.lists(st.sampled_from(specs), min_size=0 if index else 1, max_size=4))
+                   for index, name in enumerate(names)}
+
+
+RIGHT, ANYTHING = 'right', 'anything'
+NAME_PART, NAME_CHANGED = 'a part of its name', 'its name one keystroke away'
+EXCHANGE_PART = 'a part of its exchange'
+EXCHANGE_CHANGED = 'its exchange one keystroke away, or one it is only valid on'
+TYPE_PART, TYPE_CHANGED = 'a part of its security type', 'its security type one keystroke away'
+NEAR_SHAPES = (NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED, TYPE_PART, TYPE_CHANGED)
+SHAPES = (RIGHT,) + NEAR_SHAPES + (ANYTHING,)
+
+
+def some(*choices):
+    """One of the non-empty lists with equal weight, then one of its members."""
+    return st.one_of(*[st.sampled_from(list(values)) for values in choices if values])
+
+
+@st.composite
+def near_questions(draw, specs, universes, shape, tickers_only=False):
+    """A question ABOUT one stored instrument, of the shape asked for:
+
+      right             its whole ticker (or conId), with hints that are its own or absent
+      a part of ...     a proper prefix, suffix or inner piece of its name (ticker or conId), of
+                        its route or listing venue, or of its security type; the rest right
+      ... one keystroke away
+                        that value with one character more, one changed, two swapped or one
+                        dropped from inside - for the exchange also a venue the instrument is
+                        only VALID on, for the name also the number a digit ticker spells, as an
+                        int; the rest right
+      anything          every field drawn freely: right, near or from the pools
+
+    so that a near miss in one filter is never hidden by a miss in another. The universe hint
+    is absent or names a universe that holds the instrument (any universe in the last shape).
+    With ``tickers_only`` the name is always a text. The properties below ask one question of
+    EVERY shape in every example: how often a near miss is asked does not depend on the draw."""
+    about = draw(st.sampled_from([spec for held in universes.values() for spec in held]))
+    symbol, con_id, own_type = about['symbol'], about['con_id'], about['sec_type']
+    own_venues = [venue for venue in (about['exchange'], about['primary']) if venue]
+    whole_names = [symbol]
+    name_parts = [near_parts(symbol) or near_changes(symbol)]      # a one-letter ticker has no proper part
+    name_changes = [near_changes(symbol)]
+    pools = [NEAR_TICKERS]
+    if not tickers_only:
+        whole_names.append(con_id)
+        name_parts.append(as_numbers(near_parts(str(con_id))))
+        name_changes.append(as_numbers(near_changes(str(con_id))))
+        name_changes.append([int(symbol)] if symbol.isdigit() else [])
+        pools.append(NEAR_CONIDS)
+    venue_parts = sorted({part for own in own_venues for part in near_parts(own)} - set(own_venues))
+    venue_changes = sorted({change for own in own_venues for change in near_changes(own)} - set(own_venues))
+    only_valid_on = sorted(set(about['valid'].split(',')) - set(own_venues))
+    right_exchange, right_type = ['', ''] + own_venues, ['', '', own_type]
+    if shape == ANYTHING:
+        return (draw(some(whole_names, *name_parts, *name_changes, *pools)),
+                draw(some(right_exchange, venue_parts, venue_changes, only_valid_on, NEAR_VENUES)),
+                draw(st.sampled_from([''] + sorted(universes))),
+                draw(some(right_type, near_parts(own_type), near_changes(own_type), NEAR_TYPES)))
+    question = draw(some(*name_parts) if shape == NAME_PART else some(*name_changes) if shape == NAME_CHANGED
+                    else some(whole_names))
+    exchange = draw(some(venue_parts) if shape == EXCHANGE_PART
+                    else some(venue_changes, only_valid_on) if shape == EXCHANGE_CHANGED else some(right_exchange))
+    sec_type = draw(some(near_parts(own_type)) if shape == TYPE_PART else some(near_changes(own_type))
+                    if shape == TYPE_CHANGED else some(right_type))
+    universe = draw(st.sampled_from(['', '', ''] + sorted(name for name, held in universes.items() if about in held)))
+    return question, exchange, universe, sec_type
+
+
+def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_asked_for(db):
+    """For ALL such catalogues and, on each, one question of EVERY shape - each asked twice
+    (from the store, then from what the accessor remembers), all on one accessor: the answer is
+    exactly the stored rows the rule above names - each once - and nothing else. A part of a
+    ticker, a venue, a type or a conId, or one of them a keystroke away, names nothing. Every
+    stored ticker and conId is asked whole at the end, so an answer remembered for a near
+    question has not become the answer to it.
+
+    The store is in memory here (``MemoryStore``: some thousand questions on a DuckDB file take
+    minutes); the accessor is production's. The test counts what it asked and fails unless,
+    for each near shape, most questions were ones the catalogue had to answer with no row."""
+    accessor = accessor_for(db)
+    examples, asked = 150, collections.Counter()
+
+    @settings(max_examples=examples, deadline=None)
+    @given(data=st.data())
+    def check(data):
+        specs, universes = data.draw(near_catalogues())
+        held = {name: [definition(**spec) for spec in rows] for name, rows in universes.items()}
+        accessor.library = MemoryStore(held)
+        accessor.invalidate_resolver_cache()
+        everything = [row for name in sorted(held) for row in held[name]]
+        questions = [(shape, *data.draw(near_questions(specs, universes, shape))) for shape in SHAPES]
+        questions += [('whole', whole, '', '', '') for whole in dict.fromkeys(
+            key for row in everything for key in (row.symbol, row.conId))]
+        for shape, question, exchange, universe, sec_type in questions:
+            scope = held[universe] if universe else everything
+            expected = {row for row in scope if asked_for(row, question, exchange, sec_type)}
+            for attempt in ('from the store', 'remembered'):
+                answer = accessor.resolve_symbol(question, exchange=exchange, universe=universe, sec_type=sec_type)
+                assert set(answer) == expected and len(answer) == len(expected), (
+                    f'{question!r} (exchange {exchange!r}, type {sec_type!r}, universe {universe!r}), {attempt}: '
+                    f'answered {[(r.conId, r.symbol, r.exchange, r.primaryExchange, r.secType) for r in answer]}; '
+                    f'the rows asked for are '
+                    f'{[(r.conId, r.symbol, r.exchange, r.primaryExchange, r.secType) for r in expected]}; '
+                    f'stored: {[(r.conId, r.symbol, r.exchange, r.primaryExchange, r.secType) for r in scope]}')
+            asked[(shape, 'a row' if expected else 'no row')] += 1
+            event(f'{shape}: {"a row" if expected else "no row"}')
+
+    check()
+    assert asked[(RIGHT, 'a row')] >= examples and asked[('whole', 'a row')] >= examples, asked
+    assert asked[(RIGHT, 'no row')] == 0 and asked[('whole', 'no row')] == 0, asked
+    for shape in NEAR_SHAPES:
+        assert asked[(shape, 'no row')] >= examples // 2, f'{shape}: {asked[(shape, "no row")]} of {examples}'
+
+
+def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_exchange_typed(db):
+    """The same through trader_service and the SDK, on the order path, for catalogues of stocks.
+    IB lists every instrument drawn, stored or not, and answers a question with exactly what
+    it states (``listed_exactly``), so anything near is production's own doing.
+
+    For ALL such catalogues and, on each, one ticker question of every shape - right; a part
+    of the ticker; the ticker a keystroke away; a part of the exchange; the exchange a keystroke
+    away or one the instrument is only valid on; anything:
+      - every row trader_service answers with, and every row the SDK resolves, has the WHOLE
+        ticker typed and is routed or listed on the WHOLE exchange typed; the SDK resolves
+        something exactly when some instrument is that;
+      - IB is asked for the text and the exchange as typed, never for a neighbour;
+      - an order is only ever for such an instrument, and carries the ticker typed; when
+        exactly one instrument is that, the order goes out for it.
+    The test counts what it asked and fails unless, for each near shape, most questions were
+    ones no instrument answers to, and most right questions ended in an order."""
+    accessor = accessor_for(db)
+    examples, asked = 40, collections.Counter()
+    shapes = (RIGHT, NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED, ANYTHING)   # stocks: no type hint
+
+    @settings(max_examples=examples, deadline=None)
+    @given(data=st.data())
+    def check(data):
+        specs, universes = data.draw(near_catalogues(sec_types=('STK',)))
+        accessor.library = MemoryStore({name: [definition(**spec) for spec in rows]
+                                        for name, rows in universes.items()})
+        accessor.invalidate_resolver_cache()
+        listed = [(spec['con_id'], spec['symbol'], spec['exchange'], spec['primary']) for spec in specs]
+        for shape in shapes:
+            text, exchange, _, _ = data.draw(near_questions(specs, universes, shape, tickers_only=True))
+            service = Service(accessor, ib=listed_exactly(*specs))     # one running service, a command at a time
+            sdk = sdk_for(service)
+            typed = {spec['con_id'] for spec in specs
+                     if spec['symbol'] == text and exchange in ('', spec['exchange'], spec['primary'])}
+            what = f'{text!r} on {exchange!r} (instruments: {listed})'
+
+            served = service.resolve_symbol(text, exchange=exchange, sec_type='STK')
+            resolved = sdk.resolve(text, exchange=exchange)
+            for row in list(served) + list(resolved):
+                assert row.symbol == text and exchange in ('', row.exchange, row.primaryExchange), (
+                    f'{what}: answered with {(row.conId, row.symbol, row.exchange, row.primaryExchange)}')
+            assert bool(resolved) == bool(typed), f'{what}: resolved {[row.conId for row in resolved]}'
+            try:
+                sdk.buy(text, quantity=140, market=True, exchange=exchange)
+            except ValueError:
+                pass                                               # a refusal is never the harm
+            assert set(service.sent_conids()) <= typed, f'{what}: an order went out for {service.sent_conids()}'
+            assert all(order['contract'].symbol == text for order in service.orders), what
+            if len(typed) == 1:
+                assert service.sent_conids() == sorted(typed), f'{what}: the one instrument typed was not ordered'
+            assert set(service.asked_of_ib()) <= {(text, 'STK', exchange, '')}, (
+                f'{what}: IB was asked {service.asked_of_ib()}')
+
+            outcome = 'an order' if service.orders else 'nothing typed exists' if not typed else 'a refusal'
+            asked[(shape, outcome)] += 1
+            event(f'{shape}: {outcome}')
+
+    with quiet_logs():                                             # the service logs every question it is put
+        check()
+    assert asked[(RIGHT, 'an order')] >= examples // 2, asked
+    for shape in (NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED):
+        assert asked[(shape, 'nothing typed exists')] >= examples // 2, (
+            f'{shape}: {asked[(shape, "nothing typed exists")]} of {examples}')
 
 
 # ---------------------------------------------------------------------------
