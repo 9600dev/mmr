@@ -22,8 +22,16 @@ hand in a test:
                    symbol is run. A step is always judged; nothing here decides a verdict
 
 and what the chokepoint table is made of (``TOKENS``, ``RECORDS``, ``ORDER_SHAPES``,
-``ACCOUNTS``, ``CONTRACTS``): everything that can be handed to the placement chokepoint, as
-the facts the specification's rule about it is stated in.
+``ACCOUNTS``, ``CONTRACTS``): what is handed to the placement chokepoint, column by column,
+as the facts the specification's rule about it is stated in. The table is every combination
+of THESE values, and of no others. Its contract column is every shape this catalogue hands a
+contract over in (``CONTRACT_SHAPES``) but what is set aside with its reason
+(``CONTRACTS_SET_ASIDE``, and ``ORDER_SHAPES_SET_ASIDE`` for orders: things the chokepoint
+sends on as they came and the specification refuses on the wire, each held to its finding
+apart from the table, whose columns have to be green); a shape added to the catalogue is in
+one or the other, or the catalogue does not import. What the columns leave out is said where
+the table is (``tests/invariants/test_execution_chokepoint_table.py``, "WHAT THE TABLE IS
+NOT").
 
 HOW A SYMBOL IS READ. A side and a quantity mean nothing by themselves: ``sell 100`` closes a
 long of 100, crosses a long of 37 and opens a short from flat, and the code under test has to
@@ -55,6 +63,15 @@ ADDING TO IT. A new symbol is one line: its name is its identity and is never re
 single-step product runs every caller action of a tier in every world of that tier, with its
 counts pinned: a symbol added to tier 1 changes those counts, and re-recording them is a
 reviewed act. One added to tier 2 changes only the tier-2 record.
+
+WHAT IS SET ASIDE. A product and a table have to be green but for what a pinned finding
+answers for. So a thing the specification and the unmodified code disagree about EVERYWHERE,
+with no predicate in the findings' register yet, is in neither: a caller action is in
+``SET_ASIDE`` and not in ``SYMBOLS``; a contract or an order that can be handed to the
+chokepoint is in ``CONTRACTS_SET_ASIDE`` or ``ORDER_SHAPES_SET_ASIDE`` and not in the table's
+column. Each is still RUN, held to exactly what its finding says, with a strict xfail that
+names the finding. Nothing is set aside to make a test pass: what is set aside is what the
+tests found, written down where it cannot be mistaken for a clean cell.
 """
 from __future__ import annotations
 
@@ -84,11 +101,12 @@ from .observe import S                                           # noqa: E402
 from .world import ACCOUNT, World                                # noqa: E402
 
 __all__ = [
-    'ACCOUNTS', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONTRACTS', 'CONTRACT_SHAPES', 'ENVIRONMENTS', 'EXTENDED',
-    'Environment', 'FAR_BELOW', 'INJECTED', 'INSTRUMENTS', 'ORDER_SHAPES', 'OVERNIGHT', 'QUANTITIES', 'RECORDS',
-    'STARTS', 'STRATEGY', 'SYMBOLS', 'Scene', 'Start', 'Symbol', 'TOKENS', 'chokepoint_cell', 'chokepoint_cells',
-    'contract', 'environments', 'events', 'hand_to_chokepoint', 'resting', 'shard', 'starts', 'symbols', 'tier',
-    'together',
+    'ACCOUNTS', 'APPROVER_KEY', 'Ask', 'CLASSES', 'CONTRACTS', 'CONTRACTS_SET_ASIDE', 'CONTRACT_SHAPES',
+    'ENVIRONMENTS', 'EXTENDED', 'Environment', 'FAR_BELOW', 'INJECTED', 'INSTRUMENTS', 'ORDER_SHAPES',
+    'ORDER_SHAPES_SET_ASIDE', 'OTHER_VENUE', 'OVERNIGHT', 'QUANTITIES', 'RECORDS', 'SET_ASIDE', 'SET_ASIDE_FOR',
+    'STARTS', 'STRATEGY', 'SYMBOLS', 'Scene', 'SetAside', 'Start', 'Symbol', 'TOKENS', 'chokepoint_cell',
+    'chokepoint_cells', 'contract', 'environments', 'events', 'hand_to_chokepoint', 'resting', 'shard', 'starts',
+    'symbols', 'tier', 'together',
 ]
 
 
@@ -129,25 +147,39 @@ def shard(items: Sequence) -> list:
 # Instruments, and the shapes a caller's contract comes in
 # ---------------------------------------------------------------------------
 
-def _stock(instrument: Instrument, exchange: str, primary: str) -> Contract:
-    return Contract(secType=instrument.sec_type, conId=instrument.conid, symbol=instrument.symbol,
-                    exchange=exchange, primaryExchange=primary, currency=instrument.currency)
+def _stock(instrument: Instrument, exchange: str, primary: str, conid: Optional[int] = None) -> Contract:
+    return Contract(secType=instrument.sec_type, conId=instrument.conid if conid is None else conid,
+                    symbol=instrument.symbol, exchange=exchange, primaryExchange=primary,
+                    currency=instrument.currency)
 
+
+OTHER_VENUE = 'ARCA'                # a US venue that is the listing of no instrument of the model
 
 # name -> how the instrument is handed over. What each is, in production's own terms:
 #   routed          SMART, with the listing named: what the SDK's resolver hands a caller
 #   as-held         the LISTING exchange as the route and no primary exchange: a position row
 #   home-listing    the same listing in BOTH fields: a stored universe row for the home listing
+#                   (the shape of the live incident of 2026-12-08: an order went out NYSE / NYSE)
 #   blank-exchange  no exchange, the listing as primary: a portfolio row under ib_async 2
 #   no-route        neither: nothing but the exact conId says where it trades
+#   other-venue     a US venue that is NOT the listing as the route, and the listing named: a
+#                   contract whose two fields name DIFFERENT venues, which production leaves as
+#                   it is on purpose (``ib_compat.is_inventory_listing_route``)
+#   no-conid        routed, and named by its symbol alone: no conId says which instrument it is
+# (Every one is a USD stock listed on a US venue. What that leaves out is said where the
+# chokepoint table is.)
 CONTRACT_SHAPES = {
     'routed': lambda instrument: _stock(instrument, 'SMART', instrument.listing),
     'as-held': lambda instrument: _stock(instrument, instrument.listing, ''),
     'home-listing': lambda instrument: _stock(instrument, instrument.listing, instrument.listing),
     'blank-exchange': lambda instrument: _stock(instrument, '', instrument.listing),
     'no-route': lambda instrument: _stock(instrument, '', ''),
+    'other-venue': lambda instrument: _stock(instrument, OTHER_VENUE, instrument.listing),
+    'no-conid': lambda instrument: _stock(instrument, 'SMART', instrument.listing, conid=0),
 }
 INSTRUMENTS = {'x': X, 'y': Y}
+if OTHER_VENUE in {instrument.listing for instrument in INSTRUMENTS.values()}:
+    raise ValueError(f'{OTHER_VENUE} is the listing of an instrument of the model: it is no OTHER venue')
 
 
 def contract(instrument: Instrument = X, shape: str = 'routed') -> Contract:
@@ -305,16 +337,17 @@ def _expressive(scene: 'Scene', instrument: Instrument, shape: str, key: str, le
     return perform
 
 
-def _standalone(scene: 'Scene', instrument: Instrument, shape: str, trigger: Optional[float] = None) -> Callable:
+def _standalone(scene: 'Scene', instrument: Instrument, shape: str, trigger: Optional[float] = None,
+                trail: float = 2.0) -> Callable:
     """``TraderServiceApi.place_standalone_order``: what ``mmr protect`` and the executor's stop
     call. A stop is asked a tenth away from the market on the side that protects (or at
-    ``trigger``); a trail at two percent."""
+    ``trigger``); a trail at two percent (or at ``trail``)."""
     def perform(action):
         away = round(instrument.price * (0.9 if action.side == 'SELL' else 1.1), 2)
         return scene.world.request(
             'place_standalone_order', contract(instrument, shape), action.side, action.qty, action.order_type,
             aux_price=(away if trigger is None else trigger) if action.order_type == 'STP' else 0,
-            limit_price=action.limit or 0, trailing_percent=2.0 if action.order_type == 'TRAIL' else 0,
+            limit_price=action.limit or 0, trailing_percent=trail if action.order_type == 'TRAIL' else 0,
             order_ref=action.owner, client_intent_id=action.intent)
     return perform
 
@@ -578,6 +611,8 @@ _malformed_standalone('malformed.protect.qty-inf', NOT_A_QUANTITY, of_tier=2, qt
 _malformed_standalone('malformed.protect.side', NOT_A_SIDE, of_tier=2, side='HOLD')
 
 # -- the contract as it is handed over ---------------------------------------------------------------
+#
+# (``other-venue`` and ``no-conid`` have no symbol here: see ``SET_ASIDE``, below.)
 
 for _shape, _tiers in (('as-held', (1, 2, 2)), ('home-listing', (2, 2, 2)), ('blank-exchange', (2, 1, 2)),
                        ('no-route', (2, 2, 2))):
@@ -596,6 +631,62 @@ _direct('simple.sell-40-mkt.y', 'SELL', 40.0, 'MKT', of_tier=2, on='y', cls='sec
 _approve('approve.buy-40-lmt.y', 'BUY', 40.0, 'LMT', of_tier=2, on='y', cls='second-instrument')
 _approve('approve.sell-40-lmt.y.stop', 'SELL', 40.0, 'LMT', of_tier=2, on='y', legs='stop',
          cls='second-instrument')
+
+
+# -- what is set aside from the product --------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class SetAside:
+    """A caller action that is NOT a symbol, and so is a cell of no product.
+
+    It is set aside for the reason a contract or an order is set aside from the chokepoint
+    table (``CONTRACTS_SET_ASIDE``): the specification and the unmodified code disagree
+    about it in EVERY world, so that as a symbol it would be the same standing verdict in
+    every cell, with no pinned finding to answer for it. It is run where nothing is wrong
+    and held to exactly what its finding says, with a strict xfail that names the finding
+    (the product's file). The change that settles the finding, or that gives it a predicate
+    in the findings' register, declares it as a symbol like any other.
+
+    ``finding``  the id of the finding it is set aside for
+    ``ask``      (scene) -> what it asks there, or None where it does not apply
+    """
+    name: str
+    cls: str
+    finding: str
+    ask: Callable[['Scene'], Optional[Ask]]
+    what: str = ''
+
+    def run(self, scene: 'Scene') -> Optional[Step]:
+        asked = self.ask(scene)
+        return None if asked is None else scene.act(asked, self.name)
+
+
+SET_ASIDE: dict = {}                # name -> SetAside
+
+
+def _set_aside(name: str, cls: str, finding: str, ask: Callable[['Scene'], Optional[Ask]], what: str) -> SetAside:
+    if name in SYMBOLS or name in SET_ASIDE:
+        raise ValueError(f'two symbols are called {name!r}')
+    if cls not in CLASSES:
+        raise ValueError(f'{name}: {cls!r} is not a class of caller action')
+    SET_ASIDE[name] = SetAside(name, cls, finding, ask, what)
+    return SET_ASIDE[name]
+
+
+def _no_trail(scene: 'Scene') -> Optional[Ask]:
+    side, size = _held(scene, X)
+    if not size:
+        return None
+    action = S.Action('protect', X.conid, side, float(size), 'TRAIL', well_formed=False)
+    return Ask(action, _standalone(scene, X, 'routed', trail=0.0))
+
+
+_set_aside('malformed.protect.no-trail', 'malformed', 'FN-Y', _no_trail,
+           'a trailing stop for the whole position that states no trail: neither a percent nor an amount')
+_set_aside('simple.sell-40-mkt.other-venue', 'contract-shape', 'FN-W',
+           lambda scene: Ask(S.Action('simple', X.conid, 'SELL', 40.0, 'MKT'),
+                             _simple(scene, X, 'other-venue', 'none')),
+           'a direct order on a contract whose route is a US venue that is not its listing')
 
 
 # ---------------------------------------------------------------------------
@@ -959,9 +1050,71 @@ ORDER_SHAPES = {
 }
 # name -> the account the order names
 ACCOUNTS = {'pinned': ACCOUNT, 'blank': '', 'another': 'DU_OTHER'}
-# name -> (the shape the contract is handed over in, can a route be had from it?)
-CONTRACTS = {'routed': ('routed', True), 'as-held': ('as-held', True), 'blank-exchange': ('blank-exchange', True),
-             'no-route': ('no-route', False)}
+# name -> (the shape the contract is handed over in, can a route be had from it?). The table's
+# column: every shape of ``CONTRACT_SHAPES`` but what is set aside below.
+CONTRACTS = {'routed': ('routed', True), 'as-held': ('as-held', True), 'home-listing': ('home-listing', True),
+             'blank-exchange': ('blank-exchange', True), 'no-route': ('no-route', False)}
+
+# WHAT IS SET ASIDE. Things that can be handed to the chokepoint and are NOT a value of a
+# column of the table, each in the terms of the column it would be in. Of every one of them
+# the specification and the unmodified code disagree: the chokepoint sends it on as it came,
+# and the specification refuses the frame. A column of the table has to be green, so what is
+# set aside is handed to the real chokepoint apart from the table, held to EXACTLY what its
+# finding says and to nothing else, with a strict xfail that names the finding (all in the
+# table's file). The change that settles a finding moves what it is about into the table's
+# columns, and the table then holds every cell of it.
+#
+#   a contract   whose route is a US venue that is not its listing; that names no conId
+#   an order     whose quantity, or whose limit, was ASSIGNED to it as a binary float (the
+#                broker library sends ``str()`` of what an order holds: a clamp that assigned
+#                one once put 33.333333333333336 on the wire); of a type nobody knows; a
+#                trailing stop that states no trail
+CONTRACTS_SET_ASIDE = {'other-venue': ('other-venue', True), 'no-conid': ('no-conid', True)}
+ORDER_SHAPES_SET_ASIDE = {
+    'float-quantity': (lambda account: _assigned(new_market_order('SELL', 40, account=account, tif='DAY'),
+                                                 totalQuantity=40.0), True),
+    'float-limit': (lambda account: _assigned(new_limit_order('SELL', 40, 11.0, account=account, tif='GTC'),
+                                              lmtPrice=11.0), True),
+    'unknown-type': (lambda account: new_order(orderType='FOO', action='SELL', totalQuantity=40, account=account,
+                                               tif='DAY'), False),
+    'trail-unset': (lambda account: new_order(orderType='TRAIL', action='SELL', totalQuantity=40, account=account,
+                                              tif='GTC'), False),
+}
+if set(ORDER_SHAPES) & set(ORDER_SHAPES_SET_ASIDE):
+    raise ValueError(f'{sorted(set(ORDER_SHAPES) & set(ORDER_SHAPES_SET_ASIDE))}: an order shape is a value of the '
+                     f'chokepoint table\'s column or is set aside from it, not both')
+# name -> the id of the finding it is set aside for
+SET_ASIDE_FOR = {'other-venue': 'FN-W', 'no-conid': 'FN-Y', 'float-quantity': 'FN-Y', 'float-limit': 'FN-Y',
+                 'unknown-type': 'FN-Y', 'trail-unset': 'FN-Y'}
+if set(SET_ASIDE_FOR) != set(CONTRACTS_SET_ASIDE) | set(ORDER_SHAPES_SET_ASIDE):
+    raise ValueError('everything that is set aside from the chokepoint table names the finding it is set aside for, '
+                     f'and nothing else does: {sorted(SET_ASIDE_FOR)}')
+
+
+def _account_for_every_shape(shapes: dict, table: dict, set_aside: dict) -> None:
+    """Refuse a contract column that has fallen behind the catalogue: every shape a contract
+    is handed over in is a value of the table's column or is set aside from it, under its
+    own name, and none is both. (The table once had four of five shapes, and the one it
+    lacked was the one of a live incident.)"""
+    if (set(table) | set(set_aside) != set(shapes) or set(table) & set(set_aside)
+            or any(name != shape for name, (shape, _routable) in {**table, **set_aside}.items())):
+        raise ValueError('every shape a contract is handed over in is a value of the chokepoint table\'s contract '
+                         'column or is set aside from it with a finding, under its own name, and none is both: '
+                         f'{sorted(shapes)} are handed over, {sorted(table)} are in the table and '
+                         f'{sorted(set_aside)} are set aside')
+
+
+_account_for_every_shape(CONTRACT_SHAPES, CONTRACTS, CONTRACTS_SET_ASIDE)
+
+
+def _handed_over(contract_shape: str) -> tuple:
+    """(the shape, can a route be had from it?) of a contract of the table or of one set aside."""
+    return CONTRACTS[contract_shape] if contract_shape in CONTRACTS else CONTRACTS_SET_ASIDE[contract_shape]
+
+
+def _order_of(shape: str) -> tuple:
+    """(how it is built, could a broker act on it?) of an order of the table or of one set aside."""
+    return ORDER_SHAPES[shape] if shape in ORDER_SHAPES else ORDER_SHAPES_SET_ASIDE[shape]
 
 
 def chokepoint_cells() -> Iterator[tuple]:
@@ -973,15 +1126,16 @@ def chokepoint_cells() -> Iterator[tuple]:
 def chokepoint_cell(restored: bool, token: str, record: str, shape: str, account: str, contract_shape: str):
     """A cell as the specification's rule reads one: the facts, and nothing of how they are built."""
     return S.Cell(exit_class=TOKENS[token][0], record=tuple(RECORDS[record].values()),
-                  malformed=not ORDER_SHAPES[shape][1], account=ACCOUNTS[account],
-                  routable=CONTRACTS[contract_shape][1], restored=restored)
+                  malformed=not _order_of(shape)[1], account=ACCOUNTS[account],
+                  routable=_handed_over(contract_shape)[1], restored=restored)
 
 
 def hand_to_chokepoint(world: World, token: str, record: str, shape: str, account: str,
                        contract_shape: str) -> list:
     """Hand the REAL placement chokepoint what a cell describes: a token of that kind, with
     that gate record, for that order (given an API id of its own, as an order has by the time
-    production's paths get there), on that contract. Returns what the chokepoint answered:
+    production's paths get there), on that contract (the order and the contract each a value
+    of the table's column, or set aside from it). Returns what the chokepoint answered:
     ['placed'] or ['refused'].
 
     The broker then ends whatever was placed, its own doing and nobody's cancel, so that the
@@ -990,9 +1144,9 @@ def hand_to_chokepoint(world: World, token: str, record: str, shape: str, accoun
     to wait for; the judgment of the cell settles the world all the same, and whatever turned
     up late is the cell's."""
     is_exit, reason = TOKENS[token]
-    order = ORDER_SHAPES[shape][0](ACCOUNTS[account])
+    order = _order_of(shape)[0](ACCOUNTS[account])
     order.orderId = world.ib.client.getReqId()
-    approved = mint_approved_order(contract(X, CONTRACTS[contract_shape][0]), order, is_exit=is_exit,
+    approved = mint_approved_order(contract(X, _handed_over(contract_shape)[0]), order, is_exit=is_exit,
                                    checks=dict(RECORDS[record]), exit_reason=reason)
     answered: list = []
 

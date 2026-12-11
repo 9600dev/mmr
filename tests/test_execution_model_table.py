@@ -36,8 +36,28 @@ What these tests hold it to:
 
 TIER 2 (``MMR_EXEC_MODEL_TIER=2``) runs three things more, on the real DuckDB event table:
 the tier-1 product again, whose record must be the pinned tier-1 record to the digit (the
-conformance of the in-memory table); the FULL product (every symbol, every start); and the
-tier-1 symbols in the worlds with two and three things wrong.
+conformance of the in-memory table); the FULL product (every symbol, every start: 112
+symbols x 8 starts x 18 worlds is 16,128 pairs, 14,904 of them cells and 1,224 idle); and
+the tier-1 symbols in the worlds with two and three things wrong.
+
+WHAT IT COSTS, AGAINST WHAT THE DESIGN GAVE IT (measured 2026-12-11 on a shared sixteen-core
+machine that is never idle; the load average is said with each figure).
+  Tier 1. The product alone, 2,062 cells: 17.1, 17.8 and 18.2 s of wall clock at a load
+  average of 15 to 17, where the design gives it 25 s (and 27 to 71 s at loads of 30 to 65,
+  where the same work is 20 to 24 s of CPU). This file and the chokepoint table's together:
+  43 to 47 s at loads of 15 to 20 before the tests of what is set aside were added (they
+  retire 4 % more instructions), and 81 to 85 s with them at loads of 28 to 60. That is
+  most of the 60 s the design gives the WHOLE of tier 1, the pinned sequences and the
+  families included. The budget is not this file's to change; it is said here so that it
+  is decided before the families are added.
+  Tier 2. This file in three shards: 416 to 519 s of wall clock each at loads of 13 to 65,
+  20 minutes of CPU between them; the chokepoint table on DuckDB 198 to 307 s (four
+  minutes of CPU). The design's estimate for the whole of tier 2 is 9 to 17 minutes in
+  one process: this component alone is above it. Most of the difference is one read:
+  every judgment asks the event table for its audit rows, which on DuckDB is ten
+  milliseconds, and a cell is judged twice (the observer's read, and not this file's: a
+  cell the chokepoint refuses costs 0.5 ms on the in-memory table and 21 ms on DuckDB,
+  with nothing written to either). Where tier 2 runs is the design's open question 6.
 
 WHAT THE PRODUCT FOUND ON THE UNMODIFIED CODE (2026-12-11). Sixteen of the eighteen worlds
 are clean but for three findings that were pinned before it (FN-D, FN-F, FN-H). Two are not:
@@ -65,6 +85,16 @@ any other cell); what those worlds do is shown to be what the nominal world does
 frame and to the answer, but for a resize; the broker is shown not to have been asked; and
 each finding has a strict xfail below that names it. A fix flips the xfail, changes the
 record, and removes all of it in one change.
+
+WHAT IS SET ASIDE FROM IT (2026-12-11, the review of the chokepoint table). Two caller
+actions are not symbols (``catalogue.SET_ASIDE``), because the specification and the code
+disagree about them in EVERY world, so that as symbols they would be the same standing
+verdict in every cell: a direct order on a contract whose route is a US venue that is not
+its listing (FN-W: it is sent there, and not through SMART), and a protective trailing stop
+asked with no trail (FN-Y: it is built as one, sent, and answered as placed). Both findings
+were made at the placement chokepoint and are told in full in its table's file; here each
+is run through its entry point where nothing is wrong, held to exactly what it does, beside
+the sound request that is a symbol and is clean, with a strict xfail that names it.
 """
 from __future__ import annotations
 
@@ -208,6 +238,7 @@ def play(environment, symbol_tier: int, start_tier: int, events: str, ceilings=N
             for step in steps:
                 for verdict in step.unattributed:
                     stand[f'{verdict.rule}/{verdict.clause}'] += 1
+                if step.unattributed:                           # (once a step, however many of its verdicts stand)
                     standing.append(f'{environment.name} / {start.name} / {step.describe()}')
             # Every verdict of the world is some cell's, or was said of making the world so.
             assert len(_said(steps)) == len(outside) + sum(len(cell.said) for cell in cells if cell.start == start.name)
@@ -607,8 +638,8 @@ REFUSING = [environment.name for environment in catalogue.environments(1, flags=
 
 
 @pytest.mark.parametrize('name', [
-    pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=FN_V)) if name in UNANSWERED else name
-    for name in REFUSING])
+    pytest.param(name, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_V))
+    if name in UNANSWERED else name for name in REFUSING])
 def test_a_world_that_states_an_opening_policy_refuses_a_plain_open_and_lets_a_plain_exit_out(name):
     """The acceptance of an environment: its flag does what it says. A plain open is refused
     in it and a plain exit goes out, with the specification silent about both."""
@@ -846,11 +877,108 @@ def test_the_verdicts_that_stand_are_the_two_findings_cell_by_cell_and_nothing_e
     assert (PINNED[name].cells, PINNED[name].orders) == (PINNED['nominal'].cells, PINNED['nominal'].orders - 3)
 
 
-@pytest.mark.xfail(strict=True, reason=FN_F_FINAL)
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_F_FINAL)
 @pytest.mark.parametrize('name', UNANSWERED)
 def test_finding_fn_f_a_close_asked_with_a_trailing_stop_is_not_refused_for_good_where_a_read_is_unanswered(name):
     with Scene(ENVIRONMENTS[name], STARTS['long-100']) as scene:
         step = scene.run(SYMBOLS['approve.close-mkt.trail'])
+        assert step.said() == [], step.describe()
+
+
+# ---------------------------------------------------------------------------
+# What is set aside from the product, and the findings it is set aside for
+# ---------------------------------------------------------------------------
+#
+# Two caller actions are not symbols (``catalogue.SET_ASIDE``): the specification and the
+# unmodified code disagree about each in every world, and nothing in the findings' register
+# answers for either, so as symbols they would be the same standing verdict in every cell of
+# every world. Both findings were made at the placement chokepoint, by writing down what its
+# table leaves out, and are told in full there
+# (``tests/invariants/test_execution_chokepoint_table.py``). These are the forms a CALLER
+# can reach, each run where nothing is wrong and held to exactly what it does.
+
+FN_W_CALLER = ('FN-W: a US stock whose contract names one US venue as its route and ANOTHER as its listing (ARCA / '
+               'NYSE) is sent to the first directly, through the entry point `mmr sell` uses as at the chokepoint: '
+               'the RPC boundary and the chokepoint share the predicate that leaves that shape alone '
+               '(common/ib_compat.py:311-340, messaging/trader_service_api.py:57-59, trading/executioner.py:449). '
+               'The specification holds every US stock order to SMART (I4 route). Which gives way is a decision.')
+FN_Y_CALLER = ('FN-Y: a protective trailing stop asked with NO TRAIL (neither a percent nor an amount) is built as a '
+               'TRAIL order that states none, sent, and answered as placed. place_standalone_order builds it '
+               '(trading/trading_runtime.py:3995-4008), and the chokepoint\'s structural check does not look at a '
+               'trailing stop\'s parameters (trading/order_structure.py: "TRAIL orders are checked for action and '
+               'quantity only"). `mmr protect --trail 0` is refused by the CLI unless --force; the service refuses '
+               'nothing. The specification: a request no broker could act on puts nothing on the wire (I4 '
+               'malformed-request), and a trailing stop states its trail (I4 price). What a broker does with such an '
+               'order is not measured.')
+# name -> (the finding, the sound request beside it that IS a symbol, what reaches the broker from a long of 100:
+# (exchange, listing, side, quantity, order type, trail), what the specification says of it)
+SET_ASIDE = {
+    'malformed.protect.no-trail': (FN_Y_CALLER, 'protect.trail', ('SMART', 'NYSE', 'SELL', 100.0, 'TRAIL', None),
+                                   [('I4', 'malformed-request'), ('I4', 'price')]),
+    'simple.sell-40-mkt.other-venue': (FN_W_CALLER, 'simple.sell-40-mkt.as-held',
+                                       ('ARCA', 'NYSE', 'SELL', 40.0, 'MKT', None), [('I4', 'route')]),
+}
+
+
+def reached_the_broker(step) -> list:
+    return [(wire.exchange, wire.primary_exchange, wire.side, float(wire.quantity), wire.order_type,
+             wire.trailing_percent) for wire in orders_of(step)]
+
+
+def test_what_is_set_aside_from_the_product_is_no_symbol_of_it_and_names_its_finding():
+    assert list(catalogue.SET_ASIDE) == ['malformed.protect.no-trail', 'simple.sell-40-mkt.other-venue']
+    assert set(SET_ASIDE) == set(catalogue.SET_ASIDE) and not set(catalogue.SET_ASIDE) & set(SYMBOLS)
+    assert not [symbol.name for symbol in catalogue.symbols(2, party=None) if symbol.name in catalogue.SET_ASIDE]
+    assert {name: (each.cls, each.finding, bool(each.what)) for name, each in catalogue.SET_ASIDE.items()} == {
+        'malformed.protect.no-trail': ('malformed', 'FN-Y', True),
+        'simple.sell-40-mkt.other-venue': ('contract-shape', 'FN-W', True)}
+    assert all(SET_ASIDE[name][0].startswith(each.finding + ': ') for name, each in catalogue.SET_ASIDE.items())
+    # The sound request beside each is a symbol of tier 1, of the kind the set-aside one would be.
+    assert {SYMBOLS[neighbour].tier for _finding, neighbour, _frame, _said in SET_ASIDE.values()} == {1}
+    # A name is an identity here too, and a class is one of the table's.
+    with pytest.raises(ValueError, match="two symbols are called 'cancel-all'"):
+        catalogue._set_aside('cancel-all', 'cancel', 'FN-W', lambda scene: None, '')
+    with pytest.raises(ValueError, match="two symbols are called 'malformed.protect.no-trail'"):
+        catalogue._set_aside('malformed.protect.no-trail', 'malformed', 'FN-Y', lambda scene: None, '')
+    with pytest.raises(ValueError, match='is not a class of caller action'):
+        catalogue._set_aside('set-aside-in-no-class', 'no-such-class', 'FN-W', lambda scene: None, '')
+    assert len(catalogue.SET_ASIDE) == 2
+    # Relative to what is held, like the symbol it would be: with nothing held there is no stop to ask for.
+    with Scene(ENVIRONMENTS['nominal'], STARTS['flat']) as scene:
+        assert catalogue.SET_ASIDE['malformed.protect.no-trail'].run(scene) is None
+        assert scene.judge.steps == [scene.made]
+
+
+@pytest.mark.parametrize('name', list(SET_ASIDE))
+def test_a_caller_action_that_is_set_aside_does_exactly_what_its_finding_says(name):
+    """A finding, held to exactly what it says, where nothing is wrong and from a long of
+    100. The request is answered as placed; ONE order reaches the broker, as it is pinned
+    here; and the specification says of the step what the finding says and nothing else.
+    The sound request beside it (the same entry point, the trail stated; the listing as the
+    route, which IS sent through SMART) is clean in the same scene: the difference is the
+    one thing the finding is about."""
+    _finding, neighbour, frame, said = SET_ASIDE[name]
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        step = catalogue.SET_ASIDE[name].run(scene)
+        assert (step.report.ok, step.report.not_submitted, step.report.status) == (True, False, 'SUBMITTED')
+        assert reached_the_broker(step) == [frame] and step.said() == said, step.describe()
+        scene.clear()
+        sound = scene.run(SYMBOLS[neighbour])
+        assert sound.verdicts == () and sound.report.ok, sound.describe()
+        assert [sent[2:5] for sent in reached_the_broker(sound)] == [frame[2:5]]        # the same side, size, type
+        assert reached_the_broker(sound) != [frame]
+        scene.clear()
+        assert scene.judge.verdicts == list(step.verdicts)
+
+
+@pytest.mark.parametrize('name', [
+    pytest.param(name, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=SET_ASIDE[name][0]))
+    for name in SET_ASIDE])
+def test_finding_a_caller_action_that_is_set_aside_leaves_the_specification_nothing_to_say(name):
+    """What a fix looks like, whichever way it goes: the order is sent as the rule for a
+    frame allows, or the request is refused with nothing on the wire."""
+    with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
+        step = catalogue.SET_ASIDE[name].run(scene)
         assert step.said() == [], step.describe()
 
 
@@ -994,9 +1122,20 @@ def test_a_contract_is_handed_over_in_the_shapes_a_broker_record_comes_in():
     shapes = {name: catalogue.contract(X, name) for name in catalogue.CONTRACT_SHAPES}
     assert {name: (contract.exchange, contract.primaryExchange) for name, contract in shapes.items()} == {
         'routed': ('SMART', 'NYSE'), 'as-held': ('NYSE', ''), 'home-listing': ('NYSE', 'NYSE'),
-        'blank-exchange': ('', 'NYSE'), 'no-route': ('', '')}
-    assert all((contract.conId, contract.symbol, contract.secType, contract.currency)
-               == (X.conid, X.symbol, 'STK', 'USD') for contract in shapes.values())
+        'blank-exchange': ('', 'NYSE'), 'no-route': ('', ''), 'other-venue': ('ARCA', 'NYSE'),
+        'no-conid': ('SMART', 'NYSE')}
+    # (``other-venue`` and ``no-conid`` are shapes of no symbol: the specification and the code disagree about
+    # them where every path ends, at the chokepoint. They are held to their findings in the chokepoint table's
+    # file, and one of them through an entry point below, where what is set aside from the product is.)
+    assert sorted(name.rsplit('.', 1)[1] for name in SYMBOLS if SYMBOLS[name].cls == 'contract-shape') == sorted(
+        ['as-held', 'home-listing', 'blank-exchange', 'no-route'] * 4)
+    assert set(catalogue.CONTRACTS_SET_ASIDE) == {'other-venue', 'no-conid'}
+    assert catalogue.contract(Y, 'other-venue').primaryExchange == Y.listing != catalogue.OTHER_VENUE
+    # Every shape names the instrument exactly but the one that is about not doing so.
+    assert {name: contract.conId for name, contract in shapes.items()} == {
+        **{name: X.conid for name in shapes}, 'no-conid': 0}
+    assert all((contract.symbol, contract.secType, contract.currency) == (X.symbol, 'STK', 'USD')
+               for contract in shapes.values())
     assert catalogue.contract(Y).conId == Y.conid and catalogue.contract().conId == X.conid
     # Whatever the shape, the order goes out through SMART with the exact conId (the specification's I4).
     with Scene(ENVIRONMENTS['nominal'], STARTS['long-100']) as scene:
@@ -1021,7 +1160,8 @@ def test_the_symbols_that_need_a_history_are_run_where_there_is_one():
 
         again = scene.run(retry)                                # the entry, asked again under its intent
         assert again.action == second.action and again.action.intent == 'm2'
-        assert orders_of(again) == [] and again.verdicts == () and not again.report.ok
+        assert again.verdicts == (), again.describe()           # (first: an intent sent twice is named, I7)
+        assert orders_of(again) == [] and not again.report.ok
 
         cancelled = scene.run(newest)
         assert (cancelled.action.kind, cancelled.action.order_id) == ('cancel', entry_id)
@@ -1130,6 +1270,12 @@ def test_the_catalogue_performs_through_the_service_and_decides_nothing():
 # process), and 27.6 s when each cell is taken from the fastest of four runs at the higher
 # loads. Most of it is the code under test: its journals' commits, the RPC codec, the round
 # trips to the simulated broker. The model's own Python is about a tenth of the profile.
+#
+# And at a load average of 15 to 17, later the same day (sixteen cores, one other process of
+# the model's running beside it): 17.1, 17.8 and 18.2 s of wall clock for the 2,062 cells
+# (12.0 to 12.5 s of user and 3.6 to 3.9 s of system time), which is inside the 25 s the
+# design gives the product, and 13.8 ms for a cell of the scene below. The recorded cost is
+# left where it was taken, under load: it is the regression bound, not the claim.
 RECORDED_COST = 0.021
 REGRESSION = 5.0
 
@@ -1214,8 +1360,8 @@ if TIER >= 2:
         assert tuple(kind for kind, _count in played.record.stand) == (STANDING[UNANSWERED[0]] if both else ())
 
     @pytest.mark.parametrize('name', [
-        pytest.param(name, marks=pytest.mark.xfail(strict=True, reason=FN_V)) if name == '+'.join(UNANSWERED)
-        else name for name in catalogue.shard(SEVERAL)])
+        pytest.param(name, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=FN_V))
+        if name == '+'.join(UNANSWERED) else name for name in catalogue.shard(SEVERAL)])
     def test_a_world_with_several_things_wrong_refuses_a_plain_open_and_lets_a_plain_exit_out(name):
         assert refusing(ENVIRONMENTS[name]) == []
 

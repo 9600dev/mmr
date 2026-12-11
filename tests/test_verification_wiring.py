@@ -261,7 +261,7 @@ _ORACLE_EXCLUSIONS = {
     'tests/invariants/test_concentration_counts_every_order.py',
     # Self-tests of execution_spec.py, which imports nothing from trader/: no mutant can reach it.
     'tests/invariants/test_execution_spec.py',
-    # Sequence-level test of orchestration (7,200 cells through the real chokepoint in a booted
+    # Sequence-level test of orchestration (9,000 cells through the real chokepoint in a booted
     # trader_service): too slow to run per mutant; its teeth are the execution-model kill matrix.
     'tests/invariants/test_execution_chokepoint_table.py',
 }

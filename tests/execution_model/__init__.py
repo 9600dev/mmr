@@ -62,8 +62,9 @@ WHAT IS DONE TO A WORLD, defined once and by name:
 
 Its tests are ``tests/test_execution_model_table.py`` (the single-step product: every
 caller action in every world from every start) and
-``tests/invariants/test_execution_chokepoint_table.py`` (every token that can be handed to
-the real placement chokepoint, against the rule restated in the specification).
+``tests/invariants/test_execution_chokepoint_table.py`` (the chokepoint decision table:
+every combination of its six columns through the real placement chokepoint, against the
+rule restated in the specification; what the columns leave out is said there).
 
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
