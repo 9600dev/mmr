@@ -63,6 +63,24 @@ WHAT IS PINNED
     the spec.
 
     Examples are derandomised: two runs execute the same cases.
+
+SINCE 2026-12-11 (fix unit U01 of the remediation plan)
+    BUG-03 and the gate half of BUG-02 are closed, by ONE change: with the
+    requirement on, the RPC handler never hands the server authority to open
+    (``allow_open=False`` for every direct order, whatever its own look at
+    the position concluded), so the server places what reduces the position
+    IT reads and no other share. C, D and their joint statement hold now.
+    "Fails today" above is how this file read until then; the markers that
+    said so expired with the fix and are gone, and the cases pinned by name
+    beside them are ordinary regression tests.
+
+    What is NOT closed: the bypass in D was shut by withholding the authority,
+    not by deciding what a zero quantity sent with an amount MEANS. The gate
+    still does not size such a request; the server still sizes it from the
+    amount, without the base-currency conversion, and places what reduces.
+    Refusing it outright, or sizing it as ``quantity=None`` is sized, is the
+    owner's call (decision 22(c) of the remediation plan), and the pin of that
+    half stays: ``_BUG_02_UNCONVERTED``.
 """
 import math
 
@@ -75,15 +93,11 @@ from order_paths_world import (
 
 _SETTINGS = settings(max_examples=300, deadline=None, derandomize=True, report_multiple_bugs=False)
 
-_BUG_02 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-02: a zero quantity sent with an amount passes require_proposal_approval '
-    '(the gate sizes only when quantity is None) and is then sized from the amount.'))
 _BUG_02_UNCONVERTED = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-02: a zero quantity sent with an amount is sized without the base-currency conversion '
-    'that quantity=None gets.'))
-_BUG_03 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-03: a close the RPC gate classified as a pure reduction keeps allow_open=True, so it '
-    'is placed as an open when the position is gone by the server\'s read.'))
+    'decision needed: 22(c) - the undecided half of BUG-02: a zero quantity sent with an amount is '
+    'sized without the base-currency conversion that quantity=None gets. Whether such a request '
+    'is refused or sized from the amount is the owner\'s call; the gate half was closed by '
+    'withholding opening authority (fix unit U01).'))
 
 # Base-currency (CAD) amounts. 50 * n + 15 CAD is 40 * n + 12 USD, which at every quote
 # in this world stays at least 0.008 away from a whole number of shares or contracts: the
@@ -292,7 +306,6 @@ def test_position_moving_what_the_gate_saw_opening_shares_in_opens_nothing(instr
         f'{sent - can_reduce} of them NEW exposure with no approved proposal')
 
 
-@_BUG_03
 @_SETTINGS
 @example(instrument=stock, moving=(100.0, 0.0, 'SELL', 100.0, None), limit=None)
 @example(instrument=option, moving=(-1.0, 0.0, 'BUY', 1.0, None), limit=12.0)
@@ -315,7 +328,6 @@ class TestACloseThatRacesAFill:
     tree. Each is a `mmr close` (or a typed sell) of a position that was there
     when the gate looked and is not when the order is built."""
 
-    @_BUG_03
     @pytest.mark.parametrize('at_gate, at_server, action, quantity', [
         pytest.param(100.0, 0.0, 'SELL', 100.0, id='long-closed-meanwhile'),
         pytest.param(100.0, 40.0, 'SELL', 100.0, id='long-partly-closed-meanwhile'),
@@ -340,7 +352,6 @@ class TestACloseThatRacesAFill:
 
 # --------------------------------------------------------------------------- D. a zero quantity with an amount
 
-@_BUG_02
 @_SETTINGS
 @example(instrument=stock, held=0.0, action='BUY', request=(0, 1015.0), limit=None)
 @example(instrument=option, held=0.0, action='SELL', request=('', 1015.0), limit=None)
@@ -361,14 +372,12 @@ def test_a_zero_quantity_sent_with_an_amount_opens_nothing(instrument, held, act
 class TestAZeroQuantitySentWithAnAmount:
     """BUG-02 by name. `mmr buy AUDIT --market --amount 1015 --quantity 0`."""
 
-    @_BUG_02
     @pytest.mark.parametrize('action', ['BUY', 'SELL'])
     @pytest.mark.parametrize('zero', _ZEROS, ids=['0', '0.0', 'False', 'empty-string'])
     def test_it_opens_nothing_from_flat(self, zero, action):
         sent = _send([0.0], stock(), action, zero, 1015.0)
         assert sent == 0.0, f'{action} quantity={zero!r} amount=1015 opened {sent} shares with no approved proposal'
 
-    @_BUG_02
     def test_it_does_not_cross_the_position(self):
         """held +50: 1015 CAD is 101 shares at the bid, so the request crosses
         zero. Only what closes the 50 may go out."""
@@ -397,12 +406,6 @@ class TestAZeroQuantitySentWithAnAmount:
 
 
 # --------------------------------------------------------------------------- C and D in one statement
-
-_BUG_02_AND_03 = pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-02 / BUG-03: a request of ANY shape against a position that moves still opens exposure by '
-    'either defect - a zero quantity sent with an amount passes the gate unsized, and a close the gate '
-    'classified as a pure reduction keeps allow_open=True. It holds only once both are fixed.'))
-
 
 def _send_while_the_position_moves(at_gate, at_server, contract, action, quantity, amount, limit):
     """As ``_send`` with proposals required, the move placed by WHO is looking instead of by how
@@ -435,7 +438,6 @@ def _moving_and_a_request_of_any_shape(draw):
     return at_gate, at_server, draw(actions), quantity, amount
 
 
-@_BUG_02_AND_03
 @_SETTINGS
 @example(instrument=stock, moving=(500.0, 0.0, 'SELL', 0, 1015.0), limit=None)
 @given(instrument=instruments, moving=_moving_and_a_request_of_any_shape(), limit=_LIMITS)
@@ -450,7 +452,11 @@ def test_position_moving_and_a_request_of_any_shape_no_share_opens_exposure(inst
     size a zero quantity, and a close made reduce-only unless it arrived with one - clear
     every marker of C and of D's first half, and leave this open (tried: they do). The pinned
     case needs both defects gone: 500 held when the request arrived, none when the server
-    acts, and `mmr sell AUDIT --amount 1015 --quantity 0` sells 126 short."""
+    acts, and `mmr sell AUDIT --amount 1015 --quantity 0` sells 126 short.
+
+    (Written while both defects stood, and marked as an expected failure naming both. They
+    went together on 2026-12-11 - the gate withholds the authority to open from every direct
+    order - and the marker with them: see the module docstring.)"""
     contract = instrument()
     at_gate, at_server, action, quantity, amount = moving
     sent = _send_while_the_position_moves(at_gate, at_server, contract, action, quantity, amount, limit)
