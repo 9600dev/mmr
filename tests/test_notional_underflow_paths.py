@@ -1,318 +1,364 @@
-"""An order whose value underflows: what refuses it, and what never does (BUG-61).
+"""An order whose value rounds to zero, under an approved amount: the exits its repair refused.
 
 ``quantity x price x multiplier`` can round to zero: 1e-200 shares of an
-instrument quoted at 1e-200. ``order_notional`` reported that as a valuation of
-0.0 until 2026-12-11. It now says the order could not be valued, as it always
-did for a product that overflows. Nothing reachable with market data changes.
-What changes formally, and only for OPENING orders, is pinned here through the
-real stack (``tests/staged_broker.py``: the RPC entry, the Trader, the gates,
-the chokepoint and its audit writer; only the far side of the IB adapter is a
-fake):
+instrument quoted at 1e-200, or forty contracts of a future with a multiplier
+of 0.01 quoted at the smallest double. ``order_notional`` reports such a
+product as a valuation of 0.0, flagged evaluable. That is the first half of
+BUG-61, pinned as a strict xfail in ``tests/test_standalone_boundaries.py`` and
+in ``tests/invariants/test_order_notional.py``.
 
-  * the approver tier refuses the open as "could not be valued" - a zero is
-    under every threshold, so it used to go out with no key;
-  * the audit record of a submission says it could not be valued - it used to
-    say $0, with confidence;
-  * a day holding such a submission refuses further opens while a turnover cap
-    is on - it used to count as free;
-  * an approved AMOUNT does not cover the quantity - a zero fits every budget;
-  * ``propose`` records no leverage estimate for it.
+THAT HALF IS NOT REPAIRED, AND WHY. Reporting the product as "could not be
+valued" was committed on 2026-12-11 and taken out again the same day. The
+valuation has one reader that runs BEFORE an order is classified as an exit or
+an open: the approved-amount match of the expressive RPC handler
+(``TraderServiceApi.place_expressive_order``). With ``require_proposal_approval``
+on, a request that names an APPROVED proposal sized by an amount is valued
+there, and the verdict - does the amount cover this quantity - is forwarded as
+``allow_open``. A zero fits every amount, so today the verdict is yes. "Could
+not be valued" fits none, for an exit as much as for an open, and with the
+verdict a no two things changed for an order that today is sent and stamped
+exit-class:
 
-And what does not change: in each of those states an EXIT reaches the broker
-exactly as it did. The valuation is never asked whether an exit may go out.
+  * the handler then asks, at once, whether any share of the request reduces
+    the position, and refuses the whole request when the position cannot be
+    read as a reduction AT THAT INSTANT. Today it does not ask: the placement
+    reads the position one lock wait and one thread hop later, and places the
+    exit if it is one by then;
+  * ``allow_open`` is part of the durable identity of an intent, so an exit
+    that was deferred under one verdict could not be retried under the other
+    ("intent ID reused with a different account or payload").
+
+Both need a value below 2.5e-324. No market price produces one, and the sizing
+``sdk.approve`` uses does not produce a quantity worth one; a raw RPC client
+naming an approved amount-sized proposal can. Refusing an exit that today's
+code sends is not something a repair of arithmetic does without the owner
+saying so, so the question went back to the owner: is an order whose value
+rounds to zero covered by an approved amount - for exits as well as opens?
+Today's answer for a value that OVERFLOWS, or that exceeds the amount, is
+already no (measured 2026-12-11: the first request below for 60 shares at
+10.00 against 500 dollars, or for 1e200 shares at 1e200, is refused at the
+handler when the position cannot be read there).
+
+The tests here are the requests on which the repair changed what reached the
+broker, pinned at what the server does TODAY, on the real stack
+(``tests/staged_broker.py``: the RPC handler, the Trader, the gates, the
+chokepoint, reduction coordination and the durable intent journal; only the far
+side of the IB adapter is a fake). Every row whose name says "nothing" fails if
+an approved amount stops covering a value of zero while the handler stays as it
+is - except the retry that is worth nothing at both attempts, which fails only
+when the two attempts are made by builds on different sides of that change. The
+rows beside them are the same requests at an ordinary value the amount covers:
+placed today, and placed with the repair applied.
+
+What such an exit does when the handler CAN read the position is in
+``tests/test_exits_at_the_broker.py`` and did not change.
 """
+import asyncio
 import datetime as dt
+import functools
 from types import SimpleNamespace
-from unittest.mock import MagicMock
 
 import pytest
+from ib_async import Future, Position
 
-from gate_harness import GateClock
-from staged_broker import ACCOUNT, audit, other, staged_stack
+from staged_broker import ACCOUNT, audit, staged_stack
 from trader.data.event_store import EventType
 from trader.data.proposal_store import ProposalStore
-from trader.sdk import MMR
+from trader.data.server_order_journal import ServerOrderJournal
+from trader.trading.order_math import order_notional
 from trader.trading.proposal import ExecutionSpec, TradeProposal
-from trader.trading.risk_gate import RiskLimits
+from trader.trading.trading_runtime import Trader
 
 TINY = 1e-200                 # a number of shares, and the price of one: their product rounds to zero
-KEY = 'server-secret'
-NOT_VALUED = 'could not be valued'
-BOTH_PATHS = pytest.mark.parametrize('path', ['direct', 'expressive'])
+SMALLEST = 5e-324             # the smallest positive double
+AMOUNT = 500.0                # the approved amount, in account-base dollars
+
+
+def micro() -> Future:
+    """A future with a multiplier of 0.01. Anything up to forty-five contracts quoted at the
+    smallest double is worth less than half of it (sixty would round UP to it): a value that
+    rounds to zero at an ordinary size, which is what lets a working stop stand beside the
+    exit - 1e-200 shares never compete with a stop for the position."""
+    return Future('MICRO', '202703', 'CME', multiplier='0.01', currency='USD', conId=600)
 
 
 def _quote_at(stack, contract, price):
     stack.broker.quote(contract, bid=price, ask=price, last=price)
 
 
-def _tier_on(stack, threshold=3000.0):
-    """The approver tier, with a key configured that no order here supplies unless it says so."""
-    stack.trader.approver_required_above_usd = threshold
-    stack.trader.approver_key = KEY
-
-
-async def _order(stack, path, contract, action, quantity, **kwargs):
-    """A MARKET order through one of the two order paths, entered at the RPC handler."""
-    if path == 'direct':
-        return await stack.api.place_order_simple(
-            contract, action, None, quantity, None, market_order=True, **kwargs)
-    return await stack.api.place_expressive_order(
-        contract, action, quantity, {'order_type': 'MARKET'}, algo_name='global', **kwargs)
+def _approved_amount(stack, contract, action):
+    """An APPROVED proposal for a MARKET order sized by an account-base AMOUNT, as the store
+    holds it once it has been reviewed, and the wire request that names it."""
+    stack.trader.require_proposal_approval = True
+    store = ProposalStore(stack.trader.duckdb_path)
+    proposal = TradeProposal(symbol=contract.symbol, action=action, amount=AMOUNT, sec_type=contract.secType,
+                             execution=ExecutionSpec(order_type='MARKET'), metadata={'con_id': contract.conId})
+    pid = store.add(proposal)
+    assert store.try_transition(pid, 'PENDING', 'APPROVED')
+    return dict(contract=contract, action=action, execution_spec=proposal.execution.to_dict(),
+                algo_name='proposal', client_intent_id=f'proposal:{pid}', proposal_id=pid)
 
 
 def _sent(stack):
-    return [(s.symbol, s.action, s.quantity, s.order_type) for s in stack.broker.sent]
+    return [(s.symbol, s.action, s.quantity, s.order_type, s.account, s.transmit) for s in stack.broker.sent]
 
 
 def _submissions(stack):
-    """The ORDER_SUBMITTED rows, oldest first: (side, quantity, exit-class, notional, evaluable)."""
+    """The ORDER_SUBMITTED rows, oldest first: (side, quantity, stamped exit-class)."""
     rows = stack.trader.event_store.query_since(dt.datetime(2000, 1, 1), EventType.ORDER_SUBMITTED)
-    return [(row.action, row.quantity, bool((row.metadata or {}).get('exit_class')),
-             row.metadata['notional'], row.metadata['notional_evaluable'])
+    return [(row.action, row.quantity, bool((row.metadata or {}).get('exit_class')))
             for row in sorted(rows, key=lambda row: row.order_id)]
 
 
-def _flip_outcome(result, path):
-    return result.execution_outcome if path == 'direct' else result.obj
+# ---------------------------------------------------------------------------
+# The position, between the RPC handler and the placement
+# ---------------------------------------------------------------------------
+#
+# The handler runs first. The placement runs after the account order lock and the durable
+# intent claim, which is written in a worker thread: broker events are delivered in between.
+
+def _the_read_raises(stack, contract, quantity):
+    """The position read fails until ``arrive()``: the handler cannot classify the request."""
+    read, state = stack.trader.get_positions, {'dark': True}
+
+    def positions():
+        if state['dark']:
+            raise ConnectionError('positions unavailable')
+        return read()
+    stack.trader.get_positions = positions
+    return lambda: state.update(dark=False)
+
+
+def _the_first_sync_has_not_arrived(stack, contract, quantity):
+    """A service that has just connected, on the REAL ``Trader.get_positions``: the broker has
+    sent no position row yet, this connection has not completed a position sync and the
+    portfolio cache is empty, so the account reads as flat. ``arrive()`` is the first sync."""
+    ib, rows = stack.trader.client.ib, []
+    ib.positions = lambda account=None: list(rows)
+    stack.trader.portfolio = SimpleNamespace(get_positions=lambda: [])
+    stack.trader._positions_synced_ib = None
+    stack.trader.get_positions = Trader.get_positions.__get__(stack.trader)
+
+    def arrive():
+        if not rows:
+            rows.append(Position(ACCOUNT, contract, quantity, 10.0))
+            stack.trader._positions_synced_ib = ib
+    return arrive
+
+
+def _as_the_placement_starts(stack, monkeypatch, arrive):
+    """``arrive()`` runs when the expressive placement begins under the account order lock."""
+    original = stack.trader._place_expressive_order
+
+    @functools.wraps(original)
+    async def placement(*args, **kwargs):
+        arrive()
+        return await original(*args, **kwargs)
+    stack.trader._place_expressive_order = placement
+
+
+def _during_the_intent_claim(stack, monkeypatch, arrive):
+    """Nothing of the Trader is wrapped: ``arrive()`` is delivered as an event-loop callback
+    queued from the worker thread in which the durable intent claim runs - a broker update
+    that lands while the journal is being written. It is queued before the claim returns, so
+    the loop runs it before the placement goes on."""
+    loop, original = asyncio.get_running_loop(), ServerOrderJournal.claim
+
+    def claim(journal, *args, **kwargs):
+        loop.call_soon_threadsafe(arrive)
+        return original(journal, *args, **kwargs)
+    monkeypatch.setattr(ServerOrderJournal, 'claim', claim)
+
+
+HANDLER_CANNOT_SEE_AN_EXIT = pytest.mark.parametrize(
+    'before', [_the_read_raises, _the_first_sync_has_not_arrived],
+    ids=['the-position-read-raises', 'the-first-position-sync-has-not-arrived'])
+THE_POSITION_ARRIVES = pytest.mark.parametrize(
+    'arrives', [_as_the_placement_starts, _during_the_intent_claim],
+    ids=['as-the-placement-starts', 'during-the-intent-claim'])
 
 
 # ---------------------------------------------------------------------------
-# The approver tier
+# The state
 # ---------------------------------------------------------------------------
 
-@BOTH_PATHS
-@pytest.mark.asyncio
-@pytest.mark.parametrize('action', ['BUY', 'SELL'], ids=['a-long', 'a-short'])
-async def test_an_open_whose_value_underflows_is_not_valued_at_the_tier(tmp_path, path, action):
-    """It is not "worth nothing, so under the threshold": the tier cannot say what it is
-    worth, and what the tier cannot value does not open - with the key or without it."""
-    stack = staged_stack(tmp_path, gate=True)
-    try:
-        _quote_at(stack, audit(), TINY)
-        _tier_on(stack)
-
-        refused = await _order(stack, path, audit(), action, TINY)
-        assert not refused.is_success() and NOT_VALUED in refused.error
-        keyed = await _order(stack, path, audit(), action, TINY, approver_key=KEY)
-        assert not keyed.is_success() and NOT_VALUED in keyed.error       # a key is not a price
-        assert stack.broker.sent == []
-
-        # The control: ONE share at that price is worth 1e-200 - a number, and under the
-        # threshold. So what refused the orders above is the product, not the tiny price.
-        placed = await _order(stack, path, audit(), action, 1)
-        assert placed.is_success(), placed.error
-        assert _sent(stack) == [('AUDIT', action, 1.0, 'MKT')]
-    finally:
-        stack.close()
-
-
-@BOTH_PATHS
-@pytest.mark.asyncio
-@pytest.mark.parametrize('held, action', [(100, 'SELL'), (-100, 'BUY'), (TINY, 'SELL'), (-TINY, 'BUY')],
-                         ids=['part-of-a-long', 'part-of-a-short', 'a-whole-long', 'a-whole-short'])
-async def test_an_exit_whose_value_underflows_goes_out_with_no_key(tmp_path, path, held, action):
-    """The same quantity at the same price as the open the tier refuses above, on the side
-    that reduces the position: sent as asked, nothing cancelled, no key asked for."""
-    stack = staged_stack(tmp_path, held=held, gate=True)
-    try:
-        _quote_at(stack, audit(), TINY)
-        _tier_on(stack)
-
-        result = await _order(stack, path, audit(), action, TINY)
-
-        assert result.is_success(), result.error
-        (sent,) = stack.broker.sent
-        assert (sent.con_id, sent.action, sent.quantity, sent.order_type, sent.account, sent.transmit) == (
-            100, action, TINY, 'MKT', ACCOUNT, True)
-        assert stack.broker.cancels == []
-        # ... and the audit row says what is true of it: an exit that could not be valued.
-        assert _submissions(stack) == [(action, TINY, True, 0.0, False)]
-    finally:
-        stack.close()
-
-
-@BOTH_PATHS
-@pytest.mark.asyncio
-async def test_the_reduction_of_a_flip_goes_out_when_its_opening_half_cannot_be_valued(tmp_path, path):
-    """Long 1e-200, SELL 3e-200: the close is placed; the short it would open is the open
-    the tier cannot value."""
-    stack = staged_stack(tmp_path, held=TINY, gate=True)
-    try:
-        _quote_at(stack, audit(), TINY)
-        _tier_on(stack)
-
-        result = await _order(stack, path, audit(), 'SELL', 3 * TINY)
-
-        assert _sent(stack) == [('AUDIT', 'SELL', TINY, 'MKT')]          # the reduction, and only it
-        outcome = _flip_outcome(result, path)
-        assert outcome['reduction']['status'] == 'SUBMITTED'
-        assert outcome['opening']['status'] == 'REJECTED' and NOT_VALUED in outcome['opening']['error']
-    finally:
-        stack.close()
+def test_the_sizes_and_quotes_used_here_multiply_out_to_exactly_zero():
+    """What every "worth nothing" row below rests on, stated once, so that a change of size
+    or quote in this file cannot quietly turn those rows into ordinary orders: 1e-200 shares
+    at 1e-200, and 45, 40, 30 or 15 contracts of the 0.01 future at the smallest double,
+    each multiply out to exactly 0.0 - in the order the valuation multiplies them. (What
+    ``order_notional`` SAYS about such a product is the defect itself. Its pins are the
+    strict xfails named in the module docstring; nothing here asserts it.) The controls are
+    ordinary: forty contracts at 1000.0 are worth 400 dollars, fifty shares at 10.00 the
+    approved amount."""
+    assert TINY * TINY * 1.0 == 0.0
+    assert [quantity * SMALLEST * 0.01 for quantity in (45, 40, 30, 15)] == [0.0] * 4
+    assert order_notional((1000.0,), 40, 0.01) == (400.0, True)
+    assert order_notional((10.0,), 50) == (AMOUNT, True)
 
 
 # ---------------------------------------------------------------------------
-# The audit record, and the day's turnover that is read from it
+# An exit the handler could not yet see as one
 # ---------------------------------------------------------------------------
 
-@BOTH_PATHS
 @pytest.mark.asyncio
-async def test_the_audit_record_says_an_underflowed_value_could_not_be_valued(tmp_path, path, caplog):
-    """With the tier off the open is placed (the concentration check does its own
-    arithmetic and reads a zero). Its record does not claim a valuation of $0."""
-    stack = staged_stack(tmp_path, gate=True)
-    try:
-        _quote_at(stack, audit(), TINY)
-        with caplog.at_level('WARNING'):
-            result = await _order(stack, path, audit(), 'BUY', TINY)
-        assert result.is_success(), result.error
-        assert _submissions(stack) == [('BUY', TINY, False, 0.0, False)]
-        assert 'could not value BUY' in caplog.text and 'recorded as not evaluable' in caplog.text
-    finally:
-        stack.close()
+@THE_POSITION_ARRIVES
+@HANDLER_CANNOT_SEE_AN_EXIT
+@pytest.mark.parametrize('quantity, quote', [(TINY, TINY), (50, None)], ids=['worth-nothing', 'worth-the-amount'])
+async def test_an_exit_the_handler_cannot_see_yet_is_placed_once_the_placement_can(
+        tmp_path, monkeypatch, before, arrives, quantity, quote):
+    """Long 100 AUDIT, approval required, an APPROVED proposal to SELL for 500 dollars. The
+    request arrives while the position cannot be read as a long - the read raises, or the
+    first position sync is still on its way - and the position is there by the time the
+    placement reads it. The amount covers the quantity, so the handler does not ask about
+    the position at all; the placement classifies the order as the exit it is and sends it.
 
-
-@BOTH_PATHS
-@pytest.mark.asyncio
-async def test_a_day_holding_an_open_that_could_not_be_valued_refuses_opens_and_never_an_exit(
-        tmp_path, monkeypatch, path):
-    """A turnover cap is a sum, and a day with a term nobody could value has no sum: no
-    further open that day. The exit is not an open, and is not asked."""
-    GateClock(dt.datetime(2026, 12, 8, 10, 30)).install(monkeypatch)     # one day, whatever the wall clock
-    stack = staged_stack(tmp_path, other_held=30, gate=True)
-    try:
-        stack.trader.risk_gate.limits = RiskLimits(max_daily_open_notional=1_000_000.0)
-        _quote_at(stack, audit(), TINY)
-        unvalued = await _order(stack, path, audit(), 'BUY', TINY)
-        assert unvalued.is_success(), unvalued.error
-        stack.broker.quote(audit(), bid=9.98, ask=10.02, last=10.0)       # an ordinary market again
-
-        refused = await _order(stack, path, audit(), 'BUY', 10)
-        closing = await _order(stack, path, other(), 'SELL', 30)
-
-        assert not refused.is_success()
-        assert "1 of today's opening submissions could not be valued by this build" in refused.error
-        assert closing.is_success(), closing.error
-        assert _sent(stack) == [('AUDIT', 'BUY', TINY, 'MKT'), ('OTHER', 'SELL', 30.0, 'MKT')]
-        assert _submissions(stack)[-1] == ('SELL', 30.0, True, 30 * 20.0, True)
-    finally:
-        stack.close()
-
-
-@BOTH_PATHS
-@pytest.mark.asyncio
-async def test_a_day_of_ordinary_opens_is_still_a_sum(tmp_path, monkeypatch, path):
-    """The control for the test above: the same cap, the same second order, after an open
-    that COULD be valued."""
-    GateClock(dt.datetime(2026, 12, 8, 10, 30)).install(monkeypatch)
-    stack = staged_stack(tmp_path, gate=True)
-    try:
-        stack.trader.risk_gate.limits = RiskLimits(max_daily_open_notional=1_000_000.0)
-        for quantity in (1, 10):
-            result = await _order(stack, path, audit(), 'BUY', quantity)
-            assert result.is_success(), result.error
-        assert [row[3:] for row in _submissions(stack)] == [(10.0, True), (100.0, True)]
-    finally:
-        stack.close()
-
-
-# ---------------------------------------------------------------------------
-# An approved amount
-# ---------------------------------------------------------------------------
-
-def _approved_amount(stack, action, amount):
-    """An APPROVED proposal for a MARKET order sized by an account-base AMOUNT, as the
-    store holds it once it has been reviewed. Returns (proposal id, the wire request)."""
-    stack.trader.require_proposal_approval = True
-    store = ProposalStore(stack.trader.duckdb_path)
-    proposal = TradeProposal(symbol='AUDIT', action=action, amount=amount, sec_type='STK',
-                             execution=ExecutionSpec(order_type='MARKET'), metadata={'con_id': 100})
-    pid = store.add(proposal)
-    assert store.try_transition(pid, 'PENDING', 'APPROVED')
-    request = dict(contract=audit(), action=action, execution_spec=proposal.execution.to_dict(),
-                   algo_name='proposal', client_intent_id=f'proposal:{pid}', proposal_id=pid)
-    return pid, request
-
-
-@pytest.mark.asyncio
-async def test_an_approved_amount_does_not_cover_a_quantity_whose_value_underflows(tmp_path):
-    """The budget match values the submitted quantity at the server's own price. A value
-    that rounds to zero is not "within 500 dollars": it is no value, and approves nothing."""
-    stack = staged_stack(tmp_path, gate=True)
-    try:
-        _quote_at(stack, audit(), TINY)
-        _pid, request = _approved_amount(stack, 'BUY', 500.0)
-
-        refused = await stack.api.place_expressive_order(quantity=TINY, **request)
-
-        assert not refused.is_success()
-        assert 'Opening authorization refused' in refused.error and 'does not match' in refused.error
-        assert stack.broker.sent == []
-    finally:
-        stack.close()
-
-
-@pytest.mark.asyncio
-async def test_the_same_approved_amount_covers_a_quantity_it_can_value(tmp_path):
-    """The control: 50 shares at 10.00 are 500 dollars."""
-    stack = staged_stack(tmp_path, gate=True)
-    try:
-        _pid, request = _approved_amount(stack, 'BUY', 500.0)
-        placed = await stack.api.place_expressive_order(quantity=50, **request)
-        assert placed.is_success(), placed.error
-        assert _sent(stack) == [('AUDIT', 'BUY', 50.0, 'MKT')]
-    finally:
-        stack.close()
-
-
-@pytest.mark.asyncio
-async def test_an_exit_under_an_amount_it_cannot_be_valued_against_still_goes_out(tmp_path):
-    """Approval is required to OPEN. The request that the budget cannot be matched for is
-    placed all the same when every share of it reduces the position."""
+    1e-200 shares at 1e-200 are covered because a zero fits every amount. With the repair
+    of BUG-61's first half applied that row was refused at the handler ("Opening
+    authorization refused") and nothing was sent; fifty shares at 10.00 went out either way."""
     stack = staged_stack(tmp_path, held=100, gate=True)
     try:
-        _quote_at(stack, audit(), TINY)
-        _pid, request = _approved_amount(stack, 'SELL', 500.0)
+        if quote is not None:
+            _quote_at(stack, audit(), quote)
+        request = _approved_amount(stack, audit(), 'SELL')
+        arrives(stack, monkeypatch, before(stack, audit(), 100))
 
-        result = await stack.api.place_expressive_order(quantity=TINY, **request)
+        result = await stack.api.place_expressive_order(quantity=quantity, **request)
 
         assert result.is_success(), result.error
-        assert _sent(stack) == [('AUDIT', 'SELL', TINY, 'MKT')]
+        assert _sent(stack) == [('AUDIT', 'SELL', quantity, 'MKT', ACCOUNT, True)]
         assert stack.broker.cancels == []
-        assert _submissions(stack) == [('SELL', TINY, True, 0.0, False)]
+        assert _submissions(stack) == [('SELL', quantity, True)]          # stamped as the exit it is
     finally:
         stack.close()
 
 
 # ---------------------------------------------------------------------------
-# propose: the leverage estimate
+# ... beside the caller's own working stop
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize('quantity, estimated', [(1, 0.3), (TINY, None)],
-                         ids=['a-value', 'a-value-that-underflows'])
-def test_propose_estimates_no_leverage_for_a_value_it_cannot_compute(quantity, estimated):
-    """An enrichment only: the proposal is stored either way. One share at 100 moves the
-    estimate from 0.2 to 0.3; 1e-200 shares at 1e-200 have no value to add, and the
-    estimate is left out rather than reported as "unchanged"."""
-    mmr = MMR.__new__(MMR)
-    store = MagicMock()
-    store.add.return_value = 1
-    mmr._proposal_store = lambda: store
-    price = 100 if estimated is not None else TINY
-    mmr.snapshot = MagicMock(return_value={'last': price, 'bid': price, 'ask': price})
-    mmr._client = MagicMock()
-    mmr._client.is_setup = True
-    mmr._client.rpc.return_value.get_account_values.return_value = {
-        'NetLiquidation': {'value': '1000'}, 'GrossPositionValue': {'value': '200'},
-        'BuyingPower': {'value': '1000'}}
-    mmr._fx_rates = lambda: {'USD': 1.0}
-    mmr._resolve_contract = MagicMock(return_value=SimpleNamespace(
-        conId=123, secType='STK', currency='USD', multiplier=''))
+async def _short_micro_with_the_operators_stop(stack, quote):
+    """Short 30 MICRO quoted at ``quote``, with the operator's own BUY STP 30 working above
+    the market. Returns the stop's order id."""
+    stack.broker.hold(micro(), -30, 1.0)
+    _quote_at(stack, micro(), quote)
+    stop = await stack.api.place_standalone_order(micro(), 'BUY', 30, 'STP', aux_price=1200.0)
+    assert stop.is_success(), stop.error
+    return stop.obj.order.orderId
 
-    proposal_id, leverage, _snapshot = mmr.propose('TEST', 'BUY', quantity=quantity, currency='USD')
 
-    assert proposal_id == 1 and store.add.call_count == 1
-    if estimated is None:
-        assert leverage is None
-    else:
-        assert (leverage['current_leverage'], leverage['estimated_leverage']) == (0.2, estimated)
+@pytest.mark.asyncio
+@THE_POSITION_ARRIVES
+@pytest.mark.parametrize('quote', [SMALLEST, 1000.0], ids=['worth-nothing', 'worth-300-dollars'])
+async def test_a_cover_the_handler_cannot_see_yet_is_placed_and_displaces_the_callers_own_stop(
+        tmp_path, monkeypatch, arrives, quote):
+    """Short 30 of the 0.01 future, the operator's own stop working, an APPROVED proposal to
+    BUY for 500 dollars, BUY 30 requested while the position read raises. Today: the cover
+    is placed as an exit, and making room for it cancels the caller's own stop - as for every
+    cover beside its own stop.
+
+    With the repair applied the request at the smallest double was refused at the handler:
+    nothing sent, nothing cancelled, the stop still working. (So no protective order was
+    lost to the repair in this state - the exit was.)"""
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        stop = await _short_micro_with_the_operators_stop(stack, quote)
+        request = _approved_amount(stack, micro(), 'BUY')
+        arrives(stack, monkeypatch, _the_read_raises(stack, micro(), -30))
+
+        result = await stack.api.place_expressive_order(quantity=30, **request)
+
+        assert result.is_success(), result.error
+        assert _sent(stack)[1:] == [('MICRO', 'BUY', 30.0, 'MKT', ACCOUNT, True)]
+        assert stack.broker.cancels == [stop] and stack.broker.status(stop) == 'Cancelled'
+        assert [(s.action, s.quantity, s.order_type) for s in stack.broker.working()] == [('BUY', 30.0, 'MKT')]
+        assert _submissions(stack)[1:] == [('BUY', 30.0, True)]
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@THE_POSITION_ARRIVES
+@pytest.mark.parametrize('quote', [SMALLEST, 1000.0], ids=['worth-nothing', 'worth-450-dollars'])
+async def test_the_cover_half_of_a_flip_the_handler_cannot_see_yet_is_placed(tmp_path, monkeypatch, arrives, quote):
+    """The same book, BUY 45: thirty contracts cover the short, fifteen would open a long.
+    Today the stop is displaced and the cover of thirty is placed first, as an exit.
+
+    What is asserted is the cover. The fifteen that open a long go out behind it today
+    as well, because the amount covers the whole request (at the smallest double: because a
+    zero fits every amount, which is the defect) - that half is an OPEN, it is what a
+    repair may refuse, and it is deliberately not pinned here. With the repair applied
+    the whole request was refused at the handler, the cover included."""
+    stack = staged_stack(tmp_path, gate=True)
+    try:
+        stop = await _short_micro_with_the_operators_stop(stack, quote)
+        request = _approved_amount(stack, micro(), 'BUY')
+        arrives(stack, monkeypatch, _the_read_raises(stack, micro(), -30))
+
+        await stack.api.place_expressive_order(quantity=45, **request)
+
+        sent = _sent(stack)[1:]
+        assert sent[:1] == [('MICRO', 'BUY', 30.0, 'MKT', ACCOUNT, True)]            # the cover, first
+        assert sent[1:] in ([], [('MICRO', 'BUY', 15.0, 'MKT', ACCOUNT, True)])      # nothing else but the opening half
+        assert stack.broker.cancels == [stop] and stack.broker.status(stop) == 'Cancelled'
+        assert _submissions(stack)[1] == ('BUY', 30.0, True)
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# A deferred exit, retried under its own intent id
+# ---------------------------------------------------------------------------
+
+async def _cover_of_forty(folder, quote, request=None, *, order_book_readable):
+    """One life of the service on ``folder`` (the durable intent journal and the proposal
+    store live there): short 40 MICRO quoted at ``quote``, the cover requested under an
+    approved amount. Returns (the request, the reply, what was sent, the intent's journal row)."""
+    stack = staged_stack(folder, gate=True)
+    try:
+        stack.broker.hold(micro(), -40, 1.0)
+        _quote_at(stack, micro(), quote)
+        stack.trader.require_proposal_approval = True
+        if request is None:
+            request = _approved_amount(stack, micro(), 'BUY')
+        if not order_book_readable:
+            def open_trades():
+                raise ConnectionError('socket closed')
+            stack.trader.client.ib.openTrades = open_trades
+        result = await stack.api.place_expressive_order(quantity=40, **request)
+        return request, result, _sent(stack), stack.journal(request['client_intent_id'])
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('at_the_deferral, at_the_retry', [
+    (SMALLEST, SMALLEST),     # worth nothing both times
+    (1000.0, SMALLEST),       # worth 400 dollars when it was deferred, nothing when it is retried
+    (SMALLEST, 1000.0),       # ... and the other way round
+    (1000.0, 1000.0),         # an ordinary cover, both times
+], ids=['worth-nothing-both-times', 'worth-400-then-nothing', 'worth-nothing-then-400', 'worth-400-both-times'])
+async def test_a_deferred_cover_is_placed_when_it_is_retried_under_its_intent_id(
+        tmp_path, at_the_deferral, at_the_retry):
+    """The cover of a short 40 under an approved amount is DEFERRED - the broker's working
+    orders cannot be read, so nothing is reserved or sent and the journal keeps the intent
+    RETRYABLE - and is retried after a restart of the service, same request, same intent id.
+    Today it is placed.
+
+    The verdict of the approved-amount match is part of what an intent is journaled under
+    (``allow_open`` is hashed into its fingerprint), so the retry is the same intent only
+    while that verdict is the same at both attempts. Today a value of zero and a value of
+    400 dollars are both covered. With the repair applied they were not the same: the two
+    mixed rows were refused "intent ID reused with a different account or payload" and
+    nothing was sent - and so was the first row whenever the build that deferred it and the
+    build that retried it stood on different sides of the repair (measured 2026-12-11 with
+    two processes on one journal)."""
+    request, deferred, sent, row = await _cover_of_forty(tmp_path, at_the_deferral, order_book_readable=False)
+    assert not deferred.is_success() and deferred.error.startswith('DEFERRED:'), deferred.error
+    assert sent == [] and row['status'] == 'RETRYABLE' and row['orders'] == []
+
+    _request, retried, sent, row = await _cover_of_forty(tmp_path, at_the_retry, request, order_book_readable=True)
+
+    assert retried.is_success(), retried.error
+    assert sent == [('MICRO', 'BUY', 40.0, 'MKT', ACCOUNT, True)]
+    assert row['status'] == 'SUBMITTED' and len(row['orders']) == 1

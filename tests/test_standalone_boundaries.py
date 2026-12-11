@@ -42,6 +42,24 @@ BUG_61 = ('decision needed: new, not yet numbered (review of fix unit U07, 2026-
           'has no price and is refused, and placing that order beside the caller\'s own working '
           'protective orders cancels them. Accept that, leave debug as it is, or retire it')
 
+# The first half is the owner's to decide as well. It too was repaired on 2026-12-11 (a
+# product that underflows reported as "could not be valued") and taken out again the same
+# day. One reader of this valuation runs BEFORE an order is classified as an exit or an open:
+# the approved-amount match of the expressive RPC handler, whose verdict is forwarded as
+# allow_open. A zero fits every amount; "could not be valued" fits none. With the verdict a
+# no, the handler refused an exit that it could not yet read as a reduction - today that
+# request is placed a moment later, when the placement reads the position - and an exit
+# deferred under one verdict could not be retried under the other. Those requests are pinned
+# as they go out today in tests/test_notional_underflow_paths.py. The question came out of
+# the second review of the repair and has no number in the decision list yet.
+BUG_61_UNDERFLOW = (
+    'decision needed: new, not yet numbered (second review of fix unit U07, 2026-12-11) - BUG-61, '
+    'first half: order_notional returns an evaluable zero by underflow. Reporting that product as '
+    '"could not be valued" also stops an approved amount from covering the order, for an exit as '
+    'well as for an open (as an amount already does not cover a value that overflows or exceeds '
+    'it): an exit the RPC handler cannot yet read as a reduction is then refused where today it '
+    'is placed. Accept that, change the handler together with the valuation, or leave it as it is')
+
 
 # ---------------------------------------------------------------------------
 # helper_create_order: the refusals
@@ -458,8 +476,9 @@ def test_debug_shades_a_buy_limit_down_by_ten_percent_once(stack):
     assert float(order.lmtPrice) == 90.0
 
 
+@pytest.mark.xfail(strict=True, reason=BUG_61_UNDERFLOW)
 def test_a_notional_that_underflows_is_not_an_evaluable_zero():
     """"An unvaluable order is distinguishable from a $0 one": price 1e-200 x quantity 1e-200
-    underflows to 0.0. Until 2026-12-11 that was reported as a VALID valuation of zero."""
+    underflows to 0.0 and is reported as a VALID valuation of zero."""
     notional, evaluable = order_notional((1e-200,), 1e-200)
     assert not (evaluable and notional == 0.0)

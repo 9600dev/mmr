@@ -2,24 +2,20 @@
 
 The invariant under test: result >= 1 and result * price * multiplier <= amount,
 or ValueError. Never a bump-to-1 — that's the bug class this function kills.
-
-The last section is order_notional at the two edges of the float range.
 """
 
 import math
 import os
 import sys
-from fractions import Fraction
 
-import deal
 import pytest
-from hypothesis import example, given, settings, strategies as st
+from hypothesis import given, strategies as st
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from trader.trading.order_math import order_notional, whole_shares_for_notional
+from trader.trading.order_math import whole_shares_for_notional
 
 
 class TestExactFloors:
@@ -177,111 +173,3 @@ def test_exact_integer_budget_cannot_round_up_to_one_share(price):
         whole_shares_for_notional(10**18 - 1, price)
 
     assert whole_shares_for_notional(10**18, price) == 1
-
-
-# ---------------------------------------------------------------------------
-# order_notional: a product that leaves the float range
-# ---------------------------------------------------------------------------
-#
-# quantity x price x multiplier of three finite, positive numbers can still
-# underflow to 0.0 or overflow to inf, and neither is a valuation. Until
-# 2026-12-11 only the overflow was refused: 1e-200 shares at a price of 1e-200
-# came back (0.0, True) - a zero that claimed to be a valuation (BUG-61). The
-# approver tier read it as "under every threshold", the audit record as a real
-# figure, and a day's turnover as free. The invariants of record are in
-# tests/invariants/test_order_notional.py; this is the arithmetic at the two
-# edges, checked against exact rational arithmetic.
-
-SMALLEST = 5e-324                                      # the smallest positive double, 2 ** -1074
-LARGEST_PRICE = math.nextafter(sys.float_info.max, 0.0)   # sys.float_info.max itself is "unset"
-# An exact product at or below half the smallest double rounds to zero (a tie
-# goes to the even neighbour, which is zero); one at or above the largest
-# double plus half its last place rounds to infinity.
-ROUNDS_TO_ZERO = Fraction(1, 2 ** 1075)
-ROUNDS_TO_INFINITY = Fraction(sys.float_info.max) + Fraction(2 ** 970)
-
-EVALUABLE_ZERO = 'an evaluable notional is strictly positive: zero is "could not value", never a valuation'
-GUESSED = 'a non-evaluable notional must be reported as 0.0, never guessed'
-NEGATIVE = 'a notional cannot be negative'
-
-_anywhere_positive = st.one_of(
-    st.floats(min_value=SMALLEST, max_value=LARGEST_PRICE),
-    st.floats(min_value=SMALLEST, max_value=1e-150),      # weighted toward both ends of the range:
-    st.floats(min_value=1e150, max_value=LARGEST_PRICE),  # that is where products leave it
-    st.floats(min_value=1e-6, max_value=1e6),
-)
-
-
-class TestANotionalThatLeavesTheFloatRange:
-    @pytest.mark.parametrize(('candidates', 'quantity', 'multiplier', 'expected'), [
-        # the smallest positive double is still a valuation ...
-        ((SMALLEST,), 1.0, 1.0, (SMALLEST, True)),
-        ((SMALLEST,), 0.75, 1.0, (SMALLEST, True)),            # rounds UP to it
-        ((1e-161,), 1e-162, 1.0, (1e-161 * 1e-162, True)),     # 1e-323: two steps above zero
-        ((1.0,), 1.0, SMALLEST, (SMALLEST, True)),
-        # ... and anything that rounds to zero is not one
-        ((SMALLEST,), 0.5, 1.0, (0.0, False)),                 # exactly half: the tie goes to zero
-        ((SMALLEST,), 0.25, 1.0, (0.0, False)),
-        ((1e-200,), 1e-200, 1.0, (0.0, False)),
-        ((1e-200,), -1e-200, 1.0, (0.0, False)),               # a size, not a direction
-        ((1e-100,), 1e-100, 1e-200, (0.0, False)),             # through the multiplier
-        ((0.5,), 1.0, SMALLEST, (0.0, False)),
-        # the first usable price decides: a later candidate is not tried ...
-        ((1e-200, 10.0), 1e-200, 1.0, (0.0, False)),           # not 1e-199 at the second
-        ((0, None, 1e-200, 10.0), 1e-200, 1.0, (0.0, False)),  # (what is no price is still skipped)
-        # ... which is the rule the overflow always had
-        ((1e200, 10.0), 1e200, 1.0, (0.0, False)),
-        ((1e200,), 1e200, 1.0, (0.0, False)),
-        ((1e154,), 1e154, 1.0, (1e154 * 1e154, True)),         # 1e308: still a double
-        # ordinary values on either side of one dollar
-        ((0.25,), 2.0, 1.0, (0.5, True)),
-        ((1.0,), 1.0, 1.0, (1.0, True)),
-        ((0.01,), 1.0, 100.0, (1.0, True)),
-    ])
-    def test_the_edges_of_the_float_range(self, candidates, quantity, multiplier, expected):
-        assert order_notional(candidates, quantity, multiplier) == expected
-
-    @settings(max_examples=3000, deadline=None)
-    @given(price=_anywhere_positive, quantity=_anywhere_positive, short=st.booleans())
-    @example(price=SMALLEST, quantity=0.5, short=False)                    # the tie: zero
-    @example(price=SMALLEST, quantity=0.5000000000000001, short=False)     # one step past it
-    @example(price=1e-200, quantity=1e-200, short=True)
-    @example(price=LARGEST_PRICE, quantity=1.0000000000000002, short=False)   # just past the top
-    @example(price=sys.float_info.max / 2, quantity=2.0, short=False)      # the largest double itself
-    def test_a_price_and_a_size_are_valued_exactly_when_their_exact_product_is_a_positive_double(
-            self, price, quantity, short):
-        """For every positive price below the unset sentinel and every size,
-        against exact rational arithmetic: the order has a value exactly when
-        the true product rounds to a positive, finite double - and the value
-        is that double. Otherwise it is (0.0, False), at both ends."""
-        exact = Fraction(price) * Fraction(quantity)
-        notional, evaluable = order_notional((price,), -quantity if short else quantity)
-        if ROUNDS_TO_ZERO < exact < ROUNDS_TO_INFINITY:
-            assert (notional, evaluable) == (float(exact), True)
-            assert 0.0 < notional < math.inf
-        else:
-            assert (notional, evaluable) == (0.0, False)
-
-    @pytest.mark.parametrize(('answer', 'refused_by'), [
-        ((0.0, False), []),
-        ((19.5, True), []),
-        ((SMALLEST, True), []),
-        ((0.0, True), [EVALUABLE_ZERO]),                       # BUG-61: what underflow used to return
-        ((-0.0, True), [EVALUABLE_ZERO]),
-        ((19.5, False), [GUESSED]),
-        ((-19.5, True), [NEGATIVE, EVALUABLE_ZERO]),
-        ((-19.5, False), [GUESSED, NEGATIVE]),
-        ((float('nan'), True), [NEGATIVE, EVALUABLE_ZERO]),
-    ])
-    def test_the_contract_refuses_a_zero_that_claims_to_be_a_valuation(self, answer, refused_by):
-        """The postconditions, each handed an answer: a clause that quietly
-        accepts everything looks exactly like one that is satisfied."""
-        refused = []
-        for contract in deal.introspection.get_contracts(order_notional):
-            if not isinstance(contract, deal.introspection.Ensure):
-                continue
-            try:
-                contract.validate((1e-200,), 1e-200, 1.0, result=answer)
-            except deal.PostContractError:
-                refused.append(contract.message)
-        assert sorted(refused) == sorted(refused_by)

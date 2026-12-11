@@ -1,12 +1,14 @@
-"""What an exit is when it reaches the broker: the differential check of BUG-61's fix, kept.
+"""What an exit is when it reaches the broker: the differential check of BUG-61's repair, kept.
 
-One repair was made on 2026-12-11: ``order_notional`` no longer reports a
-product that underflows as a valuation of zero. It sits on the order path, so
-before it was accepted one set of scenarios was run through the real stack on
-the tree before it (768b2d5) and on the tree after, and what the recording
-broker was sent was compared. This file is that set - 35 scenarios, 44 orders
-at the broker, one cancel - with the orders written down, so that the
-comparison can be repeated and goes on running.
+Both halves of BUG-61 were repaired on 2026-12-11 and both repairs were taken
+out again the same day: the code under ``trader/`` is as it was on 768b2d5.
+The first made ``order_notional`` report a product that underflows as "could
+not be valued", where it reports a valuation of zero. It sits on the order
+path, so one set of scenarios was run through the real stack on the tree
+before it (768b2d5) and on the tree with it, and what the recording broker was
+sent was compared. This file is that set - 35 scenarios, 44 orders at the
+broker, one cancel - with the orders written down, so that the comparison can
+be repeated and goes on running.
 
 Every row is one order as it crossed the IB adapter (``tests/staged_broker.py``;
 the RPC handler, the Trader, the gates, the chokepoint, reduction coordination
@@ -17,17 +19,23 @@ and the durable intent journal above it are the real ones):
 
 ``cancels`` are the order ids the placement cancelled on the way.
 
-THE RESULT OF THE COMPARISON. On 768b2d5 every scenario here produces exactly
-these orders and cancels: nothing that reaches the broker differs - in
-particular for none of the thirteen exits whose own value underflows, for
-which the only thing that changed is the ``notional_evaluable`` flag of their
-audit row. To repeat it: copy this file into a checkout of 768b2d5 and run
-it; every test passes there as it does here.
+THE RESULT OF THE COMPARISON. Every scenario here put exactly these orders and
+cancels at the broker on both trees: nothing that reached the broker differed
+- in particular for none of the thirteen exits whose own value underflows, for
+which the only thing the repair changed was the ``notional_evaluable`` flag of
+their audit row. To repeat it for a later repair: run this file before and
+after; every test passes on 768b2d5 as it does here.
 
-What the fix newly REFUSES is not here: these are exits, the flips that
-contain one (with the opening half the gates let through), and the bracket
-whose legs are exits by construction. For the refusals see
-``tests/test_notional_underflow_paths.py``.
+WHERE THE REPAIR DID CHANGE WHAT REACHED THE BROKER IS NOT IN THIS SET, and is
+why it was taken out. Every request here is made while the position can be
+read. An exit whose value rounds to zero, requested under an approved amount
+while the RPC handler cannot yet read the position as one, was refused with
+the repair and is placed without it; those requests were found by the second
+review of the repair and are in ``tests/test_notional_underflow_paths.py``,
+pinned as they go out today. The OPENING orders the repair refused are not
+here either: these are exits, the flips that contain one (with the opening
+half the gates let through), and the bracket whose legs are exits by
+construction.
 
 ``debug=True`` IS NOT IN THIS SET. The second half of BUG-61 - a BUY limit
 built with ``debug`` is shaded twice, 0.81 of its limit - was repaired the same
