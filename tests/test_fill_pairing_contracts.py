@@ -204,6 +204,42 @@ class TestClosedAgainstLot:
         assert fp._close_stays_within_the_lot(10.0, 100.0, 10.0, 110.0, (10.0, 100.0, 0.0)) is True
         assert fp._close_stays_within_the_lot(10.0, 100.0, 10.0, 110.0, (10.0, 100.0, 1e-12)) is False
 
+    @pytest.mark.parametrize('wrong', [
+        # the fill sold 4 of the 10 held: every one of them is closed ...
+        (2.0, 10.0, 8.0),                                   # half of what was sold closed, the rest still in the lot
+        (1.0, 5.0, 9.0),
+        (math.nextafter(4.0, 3.0), 20.0, 6.0),              # one bit short: the shares are exact
+        (math.nextafter(4.0, 5.0), 20.0, 6.0),
+        # ... and the lot is left with exactly the other 6
+        (4.0, 20.0, 10.0),                                  # the lot as it was
+        (4.0, 20.0, 5.0),                                   # a share gone that nobody sold
+        (4.0, 20.0, 7.0),                                   # a share nobody bought
+        (4.0, 20.0, math.nextafter(6.0, 7.0)),
+        (4.0, 20.0, math.nextafter(6.0, 5.0)),
+        (2.0, 10.0, 6.0),                                   # both
+    ])
+    def test_the_contract_holds_the_shares_closed_and_the_shares_left_exactly(self, wrong):
+        """Each wrong answer keeps its PnL in step with the shares it claims,
+        and none empties or overdraws the lot: only the share count is wrong.
+        To the books a partial sell that closes half of what it sold has lost
+        nothing - the other half looks like shares sold beyond the lot - so
+        this is the statement that sees it."""
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, 105.0, self.RIGHT) is True
+        assert fp._close_stays_within_the_lot(10.0, 100.0, 4.0, 105.0, wrong) is False
+
+    def test_the_shares_are_held_exactly_at_any_size_and_without_prices(self):
+        # Outside the book range and with no price the money statement is silent; the shares are not.
+        assert fp._close_stays_within_the_lot(1e300, None, 4.0, None, (4.0, None, 1e300)) is True
+        assert fp._close_stays_within_the_lot(1e300, None, 4.0, None, (2.0, None, 1e300)) is False
+        assert fp._close_stays_within_the_lot(1e300, None, 4.0, None, (4.0, None, 1e299)) is False
+        assert fp._close_stays_within_the_lot(1e-12, None, 4.0, None, (1e-12, None, 0.0)) is True
+        assert fp._close_stays_within_the_lot(1e-12, None, 4.0, None, (5e-13, None, 5e-13)) is False
+        assert fp._close_stays_within_the_lot(math.inf, 100.0, 4.0, 105.0, (4.0, 20.0, math.inf)) is True
+        assert fp._close_stays_within_the_lot(math.inf, 100.0, 4.0, 105.0, (4.0, 20.0, 0.0)) is False
+        # A share count that is not a number is nobody's.
+        assert fp._close_stays_within_the_lot(10.0, None, 4.0, None, (math.nan, None, 6.0)) is False
+        assert fp._close_stays_within_the_lot(10.0, None, 4.0, None, (4.0, None, math.nan)) is False
+
     def test_the_contract_refuses_a_pnl_when_a_price_is_unknown(self):
         assert fp._close_stays_within_the_lot(10.0, None, 4.0, 105.0, (4.0, None, 6.0)) is True
         assert fp._close_stays_within_the_lot(10.0, None, 4.0, 105.0, (4.0, 20.0, 6.0)) is False
@@ -390,7 +426,8 @@ class TestFillRows:
 
     @pytest.mark.parametrize('quantity', [0, 0.0, -0.0, -1, -1e-300, math.nan, math.inf, -math.inf,
                                           True, False, None, '', 'ten', 'nan', 'inf', 10 ** 400,
-                                          [], [1.0], {}, object()], ids=repr)
+                                          [], [1.0], {}, pytest.param(object(), id='an object')],
+                             ids=repr)
     def test_anything_else_is_not_a_fill(self, quantity):
         assert fill_quantity_or_none(quantity) is None
 
@@ -404,7 +441,7 @@ class TestFillRows:
 
     @pytest.mark.parametrize('price', [None, 0, 0.0, -0.0, -1.0, math.nan, math.inf, -math.inf,
                                        sys.float_info.max, True, False, 'missing', '', 10 ** 400,
-                                       [], object()], ids=repr)
+                                       [], pytest.param(object(), id='an object')], ids=repr)
     def test_anything_else_is_not_a_price(self, price):
         assert fill_price_or_none(price) is None
 
@@ -845,6 +882,42 @@ def test_the_books_take_the_row_readers_at_their_word(monkeypatch, reader, wrong
     assert fp._books_balance(BOOK, pair_fills_long_only(BOOK)) is True
 
 
+def _half_closed(held_qty, held_px, qty, px):
+    """A partial sell closes only half of what it sold; the PnL, the lot and a
+    sell that covers the lot are consistent with that."""
+    close_qty = held_qty if qty >= held_qty else qty / 2.0
+    return close_qty, (px - held_px) * close_qty, held_qty - close_qty
+
+
+def test_the_books_cannot_see_a_sell_that_closes_fewer_shares_than_it_sold(monkeypatch):
+    """The limit, written down. To the books, shares sold and not closed are
+    shares sold beyond the lot: capped, nobody's (the ledger does not count
+    them). So a step that closes half of every partial sell loses no share
+    and no dollar from the books, and the ledger answers - with half the
+    realized PnL. The statement the step itself carries is the one that
+    refuses it: the fill closes every share it sold, up to the lot."""
+    rows = [_row('BUY', 10.0, 100.0, 'e'), _row('SELL', 4.0, 105.0, 'x', seconds=1)]
+    closed, open_lots, _unmatched = pair_fills_long_only(rows)
+    assert [(trade['quantity'], trade['pnl']) for trade in closed] == [(4.0, pytest.approx(20.0))]
+    assert [lot['quantity'] for lot in open_lots] == [6.0]
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fp, 'closed_against_lot', _half_closed)
+        closed, open_lots, unmatched = pair_fills_long_only(rows)      # no PostContractError
+        assert fp._books_balance(rows, (closed, open_lots, unmatched)) is True
+    assert [(trade['quantity'], trade['pnl']) for trade in closed] == [(2.0, pytest.approx(10.0))]
+    assert [lot['quantity'] for lot in open_lots] == [8.0]
+
+    ensure, = [contract for contract in _attached('closed_against_lot')
+               if isinstance(contract, introspection.Ensure)
+               and contract.message.startswith('a close must stay within the lot')]
+    ensure.validate(10.0, 100.0, 4.0, 105.0, result=closed_against_lot(10.0, 100.0, 4.0, 105.0))
+    with pytest.raises(deal.PostContractError, match='a close must stay within the lot'):
+        ensure.validate(10.0, 100.0, 4.0, 105.0, result=_half_closed(10.0, 100.0, 4.0, 105.0))
+    # ... and where the half-closing step does what the real one does, it is not refused.
+    ensure.validate(10.0, 100.0, 15.0, 105.0, result=_half_closed(10.0, 100.0, 15.0, 105.0))
+
+
 @pytest.mark.parametrize('price, evaluable, refused', [
     (sys.float_info.max, True, 'below the unset sentinel'),
     (0.0, True, 'positive, finite'),
@@ -957,6 +1030,8 @@ def _doctored_book():
     ('extended_lot', (100.0, 10.0, 10.0, 20.0), (110.0, 15.0), 'a buy filled in two halves'),
     ('closed_against_lot', (10.0, 100.0, 4.0, 105.0), (4.0, -20.0, 6.0), 'a close must stay within the lot'),
     ('closed_against_lot', (10.0, 100.0, 15.0, 110.0), (15.0, 150.0, 0.0), 'a close must stay within the lot'),
+    ('closed_against_lot', (10.0, 100.0, 4.0, 105.0), (2.0, 10.0, 8.0), 'a close must stay within the lot'),
+    ('closed_against_lot', (10.0, 100.0, 4.0, 105.0), (4.0, 20.0, 10.0), 'a close must stay within the lot'),
     ('closed_against_lot', (10.0, 100.0, 4.0, 105.0), (4.0, 21.0, 6.0), 'a sell filled in two halves'),
     ('merged_exit', (30.0, 12.0, 50.0, 12.5), (80.0, 12.25), 'merging a partial fill must add exactly its shares'),
     ('summed_pnl', (20.0, -5.5), 25.5, 'merging a partial fill must add exactly its PnL'),
@@ -1071,6 +1146,34 @@ class TestThePairingAroundTheSteps:
         # Without an order key nothing says the second sell continues the first.
         keyless = [row[:6] + (None,) for row in rows]
         assert pair_fills_long_only(keyless)[2] == 2
+
+    def test_the_rest_of_an_order_that_flattened_the_lot_is_no_part_of_its_trade(self):
+        """SELL 15 of one order against a lot of 10, filled 10 then 5. The 5
+        closed nothing: the trade is what it is without them - its one fill,
+        its instant, its exit price and PnL - whatever the rest traded at,
+        whenever it arrived, in however many rows."""
+        entry, exit_fill = _row('BUY', 10, 100.0, 'e'), _row('SELL', 10, 110.0, 'x', seconds=1)
+        alone = pair_fills_long_only([entry, exit_fill])
+        assert alone == ([{'strategy': 'orb_a', 'conid': 1, 'quantity': 10.0, 'entry_price': 100.0,
+                           'exit_price': 110.0, 'pnl': pytest.approx(100.0),
+                           'closed_at': T0 + dt.timedelta(seconds=1), 'fills': 1}], [], 0)
+        for rest in ([_row('SELL', 5, 110.0, 'x', seconds=2)],
+                     [_row('SELL', 5, 120.0, 'x', seconds=86_400)],                 # the next day, another price
+                     [_row('SELL', 5, None, 'x', seconds=2)],                       # with no price evidence
+                     [_row('SELL', 3, 111.0, 'x', seconds=2), _row('SELL', 2, 112.0, 'x', seconds=3)]):
+            assert pair_fills_long_only([entry, exit_fill] + rest) == alone
+
+    def test_the_rest_of_an_order_after_a_merged_exit_leaves_it_with_the_fills_that_closed_shares(self):
+        rows = [_row('BUY', 10, 100.0, 'e'), _row('SELL', 4, 110.0, 'x', seconds=1),
+                _row('SELL', 6, 112.0, 'x', seconds=2)]
+        merged = pair_fills_long_only(rows)
+        assert [(t['quantity'], t['fills'], t['closed_at'], t['exit_price']) for t in merged[0]] == [
+            (10.0, 2, T0 + dt.timedelta(seconds=2), pytest.approx(111.2))]
+        assert pair_fills_long_only(rows + [_row('SELL', 5, 115.0, 'x', seconds=3)]) == merged
+        # A sell of the same order that is partly beyond the lot IS a fill of the trade,
+        # for the shares it closed: 6 of its 9.
+        capped = pair_fills_long_only(rows[:2] + [_row('SELL', 9, 112.0, 'x', seconds=2)])
+        assert capped == merged
 
     def test_an_unmatched_sell_does_not_become_the_order_a_later_sell_continues(self):
         closed, _lots, unmatched = pair_fills_long_only([
