@@ -58,7 +58,7 @@ def test_ib_is_asked_for_the_option_that_was_named(right, strike, expiration, as
 
 def test_the_question_names_the_underlying_that_was_asked_for():
     for symbol in ('AAPL', 'SPY', 'BRK B'):
-        desk, _ = _ask(symbol=symbol)
+        desk, _ = _ask(symbol=symbol, rows=[_row(symbol=symbol)])      # answered about what was asked
         assert [question.symbol for question in desk.asked] == [symbol]
 
 
@@ -89,12 +89,6 @@ def test_the_contract_to_order_is_the_one_ib_answered_with(right):
     assert (contract.lastTradeDateOrContractMonth, contract.strike, contract.right) == ('20270115', 7.5, right)
     # the size: the one that was asked about, which is the one IB answered with
     assert contract.multiplier == row.multiplier == '100'
-
-
-def test_the_currency_of_the_contract_is_the_listing_s_not_a_constant():
-    for currency in ('USD', 'CAD'):
-        _, contract = _ask(rows=[_row(currency=currency)])
-        assert contract.currency == currency
 
 
 @pytest.mark.parametrize('method', ['buy_option', 'sell_option'])

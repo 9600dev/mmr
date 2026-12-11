@@ -190,10 +190,16 @@ def test_a_typed_sale_of_the_same_option_is_reported_as_a_failure_that_names_wha
 @pytest.mark.parametrize('state', sorted(HALF_REFUSED))
 @pytest.mark.parametrize('crossing', sorted(CROSSINGS))
 def test_an_option_order_whose_opening_half_was_not_placed_is_not_a_success(state, crossing, tmp_path):
-    held, method, _action, quantity, _reduction = CROSSINGS[crossing]
+    """Not "the order failed": the reduction IS at the broker and only the
+    opening half is not - a failure for any other reason does not satisfy
+    this (an order refused outright places nothing and says nothing of
+    halves)."""
+    held, method, action, quantity, reduction = CROSSINGS[crossing]
     service = _service(tmp_path, state, held)
     told = getattr(sdk_over(service), method)('AUDIT', '2026-12-18', 200.0, 'C', quantity, limit_price=1.0)
+    assert placed_orders(service.trader) == [(action, reduction, 'LMT')]
     assert not told.is_success()
+    assert 'PARTIAL' in str(told.error) and HALF_REFUSED[state][1] in str(told.error)
 
 
 @pytest.mark.xfail(strict=True, reason='BUG-73: `mmr options sell` prints success for an order whose opening '
@@ -205,7 +211,9 @@ def test_the_operator_is_not_told_success_for_a_half_refused_option_sale(state, 
         ['--json', 'options', 'sell', 'AUDIT', '-e', '2026-12-18', '-s', '200', '-r', 'C', '-q', '5', '--limit', '1.0'])
     mmr_cli.dispatch(sdk_over(service), args)
     said = json.loads(capsys.readouterr().out.strip().splitlines()[-1])
+    assert placed_orders(service.trader) == [('SELL', 3.0, 'LMT')]         # the case: the reduction is at the broker
     assert said['success'] is False
+    assert 'PARTIAL' in said['error'] and HALF_REFUSED[state][1] in said['error']
 
 
 class _DeadLink:
