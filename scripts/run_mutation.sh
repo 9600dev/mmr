@@ -610,6 +610,37 @@
 #       Liquidation. Widening the spec's strategies therefore needs that
 #       behaviour decided FIRST, or the widened property goes red on day one.
 #
+#   gateway_recovery.py SURVIVOR CLASSIFICATION (2026-12-11, 97.7% -> 98.8%:
+#   566 killed / 7 survived, targeted pass, each verdict below re-checked in a
+#   single-mutant run). Decides whether a gateway is restarted for a lost IBKR
+#   session; the watchdog that acts on it is bash, and watchdog_step /
+#   watchdog_gate / effective_policy are its specification, so a mutant that
+#   survives here is also a rule nothing holds the script to.
+#   First measurement: 13 survivors. Six were real gaps, all at the edge of a
+#   domain the first tests never visited:
+#     * _assessment_is_sound 2 (`or` -> `and` in the opening sanity check) - the
+#       contract accepted a PARTIAL whose held_s was NaN or infinite. Only LOST
+#       results had been fed to it with a bad number.
+#     * _is_statement 31 (`since <= MAX_EPOCH` -> `<`) - a statement made at
+#       the last second the pattern can write, with held 0.
+#     * _stamp 5 (`rstrip('\n')` -> `rstrip('XX\nXX')`) - a stamp ending in X
+#       read as the number before it.
+#     * watchdog_gate 16 / 31 / 32 (`last = 0` -> 1; `last > 0` -> `>= 0`,
+#       `> 1`) - "no stamp" and a stamp of 0 mean NEVER RESTARTED at any clock,
+#       and a stamp of 1 is a stamp. Every test used a clock of 1.8e9, where
+#       0, 1 and absent cannot be told apart.
+#   Killed by cases added to tests/test_gateway_recovery_cases.py.
+#   Remaining 7, all TRUE EQUIVALENTS:
+#     * _age 8 - `value < 0` -> `value <= 0`. Zero is returned as 0.0 by either
+#       branch.
+#     * parse 1 / 8 / 10 / 11 / 12 / 13 - all six mutate the cheap guard
+#       `'\n' in text[:-1] or len(text) > 201` that runs before the pattern.
+#       It mirrors the shell's "one line, at most 200 characters" and is
+#       redundant with what follows: STATEMENT_PATTERN matches no newline, and
+#       the longest line it matches is 164 characters. A text the guard lets
+#       through wrongly is refused by fullmatch. (Re-derive if the pattern
+#       ever admits a newline or a field without a width.)
+#
 # RUN-INTEGRITY WARNING (2026-07-26, RESOLVED 2026-07-27): mutmut's
 # shared-process model can mis-score in BOTH directions, and the two errors
 # look different:

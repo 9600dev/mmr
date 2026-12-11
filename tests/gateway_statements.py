@@ -1,0 +1,107 @@
+"""Statement texts and tables shared by the tests of the gateway recovery.
+
+The rule "what is a statement, and what may the watchdog do" has two
+implementations: ``trader/trading/gateway_recovery.py`` (``parse``,
+``effective_policy``; contracted, mutation-tested) and
+``scripts/ib_gateway_watchdog.sh`` (bash: the gateway image is not ours and
+has no Python). ONE list for both: the tests of the module and the sandbox
+tests of the script read ``DAMAGED`` and ``POLICIES`` from here, so a text one
+of them refuses and the other accepts fails a test.
+
+Plain text only. Nothing here imports ``trader``: the script's tests must not
+depend on the Python implementation they are compared with.
+"""
+
+NOW = 1_800_000_000
+BOOT = 'a' * 32
+OTHER_BOOT = 'b' * 32
+
+
+def statement(state='lost', mode='paper', boot=BOOT, spell=1, seq=1, at=NOW, held=700, need=600, since=None):
+    """One ``upstream_state`` line as trader_service writes it. ``since`` is
+    derived unless given (to build a line whose fields contradict each other)."""
+    if since is None:
+        since = at - held if state in ('lost', 'partial') else 0
+    if state in ('ok', 'down'):
+        spell, held = 0, 0
+    return (f'mmr-upstream-v1 state={state} mode={mode} boot={boot} spell={spell} seq={seq} at={at} '
+            f'since={since} held={held} need={need}\n')
+
+
+def lost_run(count, *, start_seq=10, held=700, **kw):
+    """``count`` consecutive checks of one advancing, mature statement."""
+    return [statement(seq=start_seq + 10 * index, held=held + 300 * index, **kw) for index in range(count)]
+
+
+# Each is ONE defect away from a statement that is fresh and due to act.
+GOOD = statement(seq=30, held=1300)
+DAMAGED = {
+    'empty': '',
+    'newline only': '\n',
+    'no trailing newline': GOOD.rstrip('\n'),
+    'two lines': GOOD + GOOD,
+    'blank second line': GOOD + '\n',
+    'leading space': ' ' + GOOD,
+    'trailing space': GOOD.rstrip('\n') + ' \n',
+    'doubled space': GOOD.replace(' mode=', '  mode='),
+    'wrong version': GOOD.replace('v1', 'v2'),
+    'upper-case hex': GOOD.replace(BOOT, 'A' * 32),
+    '31 hex': GOOD.replace(BOOT, 'a' * 31),
+    'a sign': GOOD.replace('held=1300', 'held=-1300'),
+    'a plus': GOOD.replace('held=1300', 'held=+1300'),
+    'an exponent': GOOD.replace('held=1300', 'held=1e9'),
+    'hex number': GOOD.replace('held=1300', 'held=0x10'),
+    'leading zero': GOOD.replace('seq=30', 'seq=030'),
+    'missing field': GOOD.replace(' need=600', ''),
+    'extra field': GOOD.rstrip('\n') + ' extra=1\n',
+    'fields swapped': GOOD.replace('state=lost mode=paper', 'mode=paper state=lost'),
+    'command substitution': GOOD.replace('held=1300', 'held=$(id)'),
+    'arithmetic bait': GOOD.replace('held=1300', 'held=a[$(id)]'),
+    '11 digits': GOOD.replace(f'at={NOW}', 'at=18000000000'),
+    'unknown state': GOOD.replace('state=lost', 'state=gone'),
+    'lost with spell 0': statement(seq=30, held=1300, spell=0),
+    'since does not match': statement(seq=30, held=1300, since=NOW - 1299),
+    'since zero while lost': statement(seq=30, held=1300, since=0),
+    'ok with a spell': f'mmr-upstream-v1 state=ok mode=paper boot={BOOT} spell=1 seq=30 at={NOW} since=0 held=0 need=600\n',
+    'ok with held': f'mmr-upstream-v1 state=ok mode=paper boot={BOOT} spell=0 seq=30 at={NOW} since=0 held=5 need=600\n',
+    'need below 60': statement(seq=30, held=1300, need=59),
+    'need above a day': statement(seq=30, held=1300, need=86401),
+    'over 200 characters': GOOD.rstrip('\n') + ' ' * 200 + '\n',
+    'binary junk': '\x00\xff\x01mmr-upstream-v1\n',
+    'carriage return': GOOD.rstrip('\n') + '\r\n',
+    # bash's `read` drops a NUL byte (4+) or stops at it (3): without its own
+    # check the shell would read these two as GOOD itself.
+    'embedded NUL': GOOD.replace(' mode=', '\x00 mode='),
+    'NUL after the line': GOOD + '\x00',
+}
+
+# The policy table of the design, one row per line of it and per way of
+# getting it wrong:
+#   TRADING_MODE, MMR_GATEWAY_UPSTREAM_RECOVERY, ..._LIVE, DUAL_MODE -> policy, reason
+# None = the variable is not set.
+POLICIES = [
+    ('paper', None, None, 'no', 'restart', 'armed'),
+    ('paper', 'restart', None, 'no', 'restart', 'armed'),
+    ('paper', '', None, 'no', 'restart', 'armed'),
+    ('paper', 'report', None, 'no', 'report', 'set-report'),
+    ('paper', 'report', '1', 'no', 'report', 'set-report'),
+    ('paper', 'off', None, 'no', 'off', 'set-off'),
+    ('paper', 'Restart', None, 'no', 'report', 'invalid-setting'),
+    ('paper', 'on', None, 'no', 'report', 'invalid-setting'),
+    ('paper', ' restart', None, 'no', 'report', 'invalid-setting'),
+    ('live', None, None, 'no', 'report', 'live-not-armed'),
+    ('live', 'restart', None, 'no', 'report', 'live-not-armed'),      # a paper-era setting never arms live
+    ('live', 'restart', '0', 'no', 'report', 'live-not-armed'),
+    ('live', 'restart', 'yes', 'no', 'report', 'live-not-armed'),
+    ('live', 'restart', '1 ', 'no', 'report', 'live-not-armed'),
+    ('live', None, '1', 'no', 'restart', 'armed'),
+    ('live', 'restart', '1', 'no', 'restart', 'armed'),
+    ('live', 'report', '1', 'no', 'report', 'set-report'),
+    ('live', 'off', '1', 'no', 'off', 'set-off'),
+    ('live', 'bogus', '1', 'no', 'report', 'invalid-setting'),
+    ('both', None, '1', 'no', 'off', 'dual-mode'),
+    ('paper', None, None, 'yes', 'off', 'dual-mode'),
+    ('live', 'restart', '1', 'yes', 'off', 'dual-mode'),
+    ('', 'restart', '1', 'no', 'off', 'unknown-mode'),
+    ('demo', 'restart', '1', 'no', 'off', 'unknown-mode'),
+]

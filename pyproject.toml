@@ -409,6 +409,15 @@ only_mutate = [
     # cancelled, rejected, working) and at what average price. Pure; read by
     # `mmr proposals`, and by reconcile to downgrade a warning to info.
     "trader/trading/proposal_outcome.py",
+    # Decides whether a gateway is restarted for a lost IBKR session
+    # (2026-12-10: logged out for 1 h 45 min with its API port up and every
+    # flag healthy). A wrong "lost" restarts a session that would have healed -
+    # on a live account that is a login waiting for a phone; a wrong "ok"
+    # leaves the 2026-12-10 state in place. The watchdog that acts on it is
+    # bash: watchdog_step / watchdog_gate / effective_policy here are its
+    # specification, so a mutant that survives is a rule nothing checks the
+    # script against either.
+    "trader/trading/gateway_recovery.py",
 ]
 # The fast, deterministic oracle: the invariants spec + the focused kernel unit
 # tests + the deal-contract tests. mutmut maps each mutant to the covering
@@ -902,4 +911,9 @@ pytest_add_cli_args_test_selection = [
     # these two is about the order stack, which fills.py is not part of.
     "tests/test_rebalance_orders_working.py",
     "tests/invariants/test_rebalance_unfinished_orders.py",
+    # Gateway recovery (2026-12-11): the named cases and tables for
+    # gateway_recovery.py. NOT the sandbox files that execute the bash watchdog
+    # (a subprocess per mutant, and mutmut does not copy scripts/ into its
+    # sandbox), and not the Trader glue.
+    "tests/test_gateway_recovery_cases.py",
 ]

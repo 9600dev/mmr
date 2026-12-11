@@ -328,6 +328,23 @@ TARGETS = [
     "trader.data.fill_pairing.merged_exit",
     "trader.data.fill_pairing.summed_pnl",
     "trader.data.fill_pairing._paired",
+    # Gateway recovery (2026-12-11): is the gateway logged out of IBKR with its
+    # API port up, and may the watchdog restart it. Capped at 10 s a condition
+    # (about two minutes for the eight). CrossHair is deep on the record and
+    # integer decisions here - it found 20 of the 22 defects planted when the
+    # module was designed - and shallow on the two text functions,
+    # statement_of and parse: the two it missed (held rounded up; parse
+    # skipping the one-story rule) are pinned by the properties in
+    # tests/invariants/test_gateway_recovery.py and by the shared list of
+    # damaged statements in tests/gateway_statements.py.
+    ("trader.trading.gateway_recovery.assess", 10),
+    ("trader.trading.gateway_recovery.continues", 10),
+    ("trader.trading.gateway_recovery.statement_of", 10),
+    ("trader.trading.gateway_recovery.render", 10),
+    ("trader.trading.gateway_recovery.parse", 10),
+    ("trader.trading.gateway_recovery.effective_policy", 10),
+    ("trader.trading.gateway_recovery.watchdog_step", 10),
+    ("trader.trading.gateway_recovery.watchdog_gate", 10),
 ]
 
 
