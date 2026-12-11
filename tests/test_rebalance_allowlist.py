@@ -311,7 +311,7 @@ MODULE_MEMBERS = {
     'argparse': {'ArgumentParser', 'ArgumentTypeError', 'Namespace'},
     'dataclasses': {'asdict'},
     'datetime': {'date', 'datetime', 'timedelta', 'timezone'},
-    'deal': {'ensure', 'has'},
+    'deal': {'ensure'},      # not 'has': deal.has() replaces socket.socket and sys.stdout for the whole process (R-01)
     'duckdb': {'connect'},
     'exchange_calendars': {'get_calendar'},
     'json': {'JSONDecodeError', 'dumps', 'loads'},
@@ -519,7 +519,7 @@ ATTRIBUTES = {
     'sdk_gateway.py': {'_connected', '_container', '_duckdb_path', '_get_portfolio_state', '_group_store',
                        '_mmr', '_proposal_store', 'action', 'close', 'config', 'connect', 'create_group',
                        'created_at', 'cum_qty', 'datetime', 'empty', 'ensure', 'exec_id', 'execution_snapshot',
-                       'float_info', 'get_group', 'group', 'has', 'holdings', 'id', 'isfinite', 'iterrows',
+                       'float_info', 'get_group', 'group', 'holdings', 'id', 'isfinite', 'iterrows',
                        'metadata', 'net_liquidation', 'net_liquidation_evaluable', 'order_id', 'order_ids',
                        'positions', 'propose', 'quantity', 'query', 'record', 'result', 'snap', 'snapshot',
                        'snapshots_by_symbol', 'source', 'status', 'symbol', 'timezone', 'warning'},

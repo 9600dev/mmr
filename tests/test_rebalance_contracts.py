@@ -39,20 +39,21 @@ def _clauses() -> dict:
             if isinstance(contract, introspection.Ensure)}
 
 
-def test_the_function_carries_four_postconditions_and_is_marked_free_of_side_effects():
+def test_the_function_carries_four_postconditions_and_nothing_that_patches_the_process():
+    """No ``deal.has()``: at runtime that marker replaces standard output, standard error and the socket
+    class for the WHOLE process while the function runs, so a log line or a socket in another thread
+    raises (tests/invariants/test_contracts_leave_the_process_alone.py). That the function does no I/O
+    is read from its source instead."""
     contracts = list(introspection.get_contracts(price_from_snapshot))
     assert set(_clauses()) == {POSITIVE, NO_SNAPSHOT, LAST_WINS, NEVER_REFUSED}
-    assert sum(isinstance(contract, introspection.Has) for contract in contracts) == 1
-    assert len(contracts) == 5                       # no precondition and no `raises`: no input is refused
+    assert sum(isinstance(contract, introspection.Has) for contract in contracts) == 0
+    assert len(contracts) == 4                       # no precondition and no `raises`: no input is refused
 
 
-def test_the_no_side_effects_marker_is_enforced_while_the_function_runs():
-    """``deal.has()`` is not a comment: for the duration of a call it swaps standard output, standard
-    error and the socket class, and a write to one of them raises. The one input for which that makes
-    the decorated function differ from the undecorated one is a snapshot field whose own conversion to
-    a number writes to a stream - it raises where it used to be priced. ``MMR.snapshot`` and
-    ``snapshots_by_symbol`` hand the adapter floats and None, so nothing the rebalancer receives is
-    such a value; this pins the behaviour so that it is on record."""
+def test_a_snapshot_field_that_writes_while_it_is_converted_is_priced_like_any_other(capsys):
+    """With the marker, a field whose own conversion to a number wrote to a stream raised
+    ``deal.SilentContractError`` where the undecorated function priced it. The contract no longer
+    changes what the function answers for any input - and leaves the streams alone."""
 
     class Converts:
         def __init__(self, noisily: bool):
@@ -63,9 +64,14 @@ def test_the_no_side_effects_marker_is_enforced_while_the_function_runs():
                 print('converting')
             return 101.0
 
+    import socket
+    import sys
+
+    before = (socket.socket, sys.stdout, sys.stderr)
     assert price_from_snapshot({'last': Converts(noisily=False), 'close': 90.0}) == 101.0
-    with pytest.raises(deal.SilentContractError):
-        price_from_snapshot({'last': Converts(noisily=True), 'close': 90.0})
+    assert price_from_snapshot({'last': Converts(noisily=True), 'close': 90.0}) == 101.0
+    assert 'converting' in capsys.readouterr().out
+    assert (socket.socket, sys.stdout, sys.stderr) == before
 
 
 ALL_THREE = {'last': 101.0, 'bid': 99.0, 'ask': 100.0, 'close': 90.0}
