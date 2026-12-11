@@ -49,10 +49,56 @@ def test_the_proxy_opt_out_is_set_for_the_session():
 
 
 def test_installing_again_keeps_one_stub_directory_first_on_path():
-    before = guard.stub_directory()
+    before, record = guard.stub_directory(), os.environ[guard.CALLS_ENV]
     assert guard.install() == before
     entries = os.environ['PATH'].split(os.pathsep)
     assert entries[0] == before and entries.count(before) == 1
+    assert os.environ[guard.CALLS_ENV] == record
+
+
+def test_a_session_leaves_nothing_behind_unless_a_stub_was_called():
+    """One stub directory per user, shared and never removed; what is per session is
+    the record, and that file does not exist until a stub writes to it. (A directory
+    per session left 2,664 of them behind in five hours of agent runs.)"""
+    record = os.environ[guard.CALLS_ENV]
+    assert os.path.dirname(record) == guard.stub_directory()
+    assert not os.path.exists(record)
+    assert sorted(name for name in os.listdir(guard.stub_directory())
+                  if not name.startswith('calls')) == sorted(guard.RUNTIMES)
+
+
+def test_another_session_shares_the_directory_and_has_a_record_of_its_own():
+    """A pytest started from a shell (neither variable inherited) uses the same stubs
+    and records elsewhere."""
+    environment = {key: value for key, value in os.environ.items()
+                   if key not in (guard.STUB_DIR_ENV, guard.CALLS_ENV)}
+    other = subprocess.run(
+        [sys.executable, '-c',
+         'import os, container_runtime_guard as guard\n'
+         'print(guard.install()); print(os.environ[guard.CALLS_ENV])'],
+        capture_output=True, text=True, timeout=120, env=environment,
+        cwd=os.path.dirname(os.path.abspath(__file__)))
+    directory, record = other.stdout.split()
+    assert directory == guard.stub_directory()
+    assert record != os.environ[guard.CALLS_ENV] and os.path.dirname(record) == directory
+    assert not os.path.exists(record)
+
+
+@pytest.mark.parametrize('named', [True, False])
+def test_a_session_stub_records_where_the_variable_says_or_beside_itself(tmp_path, named):
+    """The variable names the session's record; a child that lost it still leaves one."""
+    stub = tmp_path / 'docker'
+    stub.write_text(guard.session_stub('docker', str(tmp_path)))
+    stub.chmod(0o755)
+    environment = {key: value for key, value in os.environ.items() if key != guard.CALLS_ENV}
+    if named:
+        environment[guard.CALLS_ENV] = str(tmp_path / 'session.log')
+    done = subprocess.run([str(stub), 'ps', '-q'], capture_output=True, text=True, timeout=120,
+                          env=environment)
+    assert done.returncode == guard.STUB_EXIT
+    written = tmp_path / ('session.log' if named else guard.CALLS_FILE)
+    assert written.read_text() == 'docker ps -q\n'
+    assert not (tmp_path / (guard.CALLS_FILE if named else 'session.log')).exists()
 
 
 # ── a stub ───────────────────────────────────────────────────────────────────
@@ -172,8 +218,7 @@ class _Reporter:
 
 def test_a_run_that_reached_a_runtime_is_failed_and_names_the_commands(request, tmp_path, monkeypatch):
     conftest = _root_conftest(request)
-    monkeypatch.setenv(guard.STUB_DIR_ENV, str(tmp_path))          # a record of its own
-    guard.write_stubs(str(tmp_path))
+    monkeypatch.setenv(guard.CALLS_ENV, guard.write_stubs(str(tmp_path)))      # a record of its own
 
     clean, reporter = SimpleNamespace(exitstatus=0), _Reporter()
     conftest.pytest_sessionfinish(clean, 0)
@@ -196,8 +241,7 @@ def test_a_run_that_reached_a_runtime_is_failed_and_names_the_commands(request, 
 
 def test_a_run_that_failed_anyway_keeps_its_own_status(request, tmp_path, monkeypatch):
     conftest = _root_conftest(request)
-    monkeypatch.setenv(guard.STUB_DIR_ENV, str(tmp_path))
-    guard.write_stubs(str(tmp_path))
+    monkeypatch.setenv(guard.CALLS_ENV, guard.write_stubs(str(tmp_path)))
     subprocess.run([str(tmp_path / 'podman'), 'ps'], capture_output=True, timeout=120)
     interrupted = SimpleNamespace(exitstatus=2)
     conftest.pytest_sessionfinish(interrupted, 2)
