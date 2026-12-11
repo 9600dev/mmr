@@ -36,6 +36,11 @@ THE HARMS
   can be answered with IB 326, "the client id is already in use. Retry with
   a unique client id" (the gateway still holds a connection of the same
   client). The trader asks again as itself.
+  Nor is the login's own list a guide to the account. It manages four here:
+  the master, a sibling sub-account, the trader's, another sibling - each
+  with a book of its own - so the trader's account is not the first the
+  login lists, nor the last, nor the first or the last that is not a
+  master. An account picked from that list is somebody else's.
 
 The system under test is the real driver on the real stack
 (``tests/reconnect_harness.py``): ``Trader.connected_event``,
@@ -714,6 +719,72 @@ def test_pinned_a_trader_told_that_its_client_id_is_in_use_asks_again_as_itself_
     assert [session.told for session in refused] == [[CLIENT_ID_IN_USE]] * 6
     assert [session.closed_by for session in sessions] == ['gateway'] * 4 + ['client'] + ['gateway'] * 3 + [None]
     assert state.gateway.connects == type(state.gateway.connects)()     # every refusal scripted was met
+
+
+def test_pinned_the_trader_is_one_of_four_accounts_of_its_login_and_comes_back_for_that_one():
+    """STRANGER, where the login itself would mislead. The trader of this
+    machine is pinned to DU_FAKE, and its login manages four accounts: the
+    master, listed first; a sibling sub-account; DU_FAKE; another sibling,
+    listed last. Each has a book of its own - the master 9,000 of the AAPL
+    the trader holds 100 of, the last sibling LONG 1,250 of the BHP the
+    trader is short 40 of.
+
+    So the sequence of the test above (trouble on a reconnect, an outage, a
+    1101, a silent link: seven connections) is run where "the account the
+    login lists last", "the first", "the first that is not a master", "the
+    last that is not one" and the alphabetically first and last of the
+    sub-accounts are each a different account from the trader's. The
+    property is checked after every step; at the end, what the trader holds
+    and what its wrapper was given is DU_FAKE's two positions.
+
+    The first half is a statement about the fixture, kept here on purpose:
+    with the master as the only other account - which is how this machine
+    ran before - a reconnect that named the last account of the list, or
+    the first sub-account, named the right one, and STRANGER held of it."""
+    def trouble(machine):
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(
+            connect_failures=['refuse', 'hangup'], setup_failures=[('positions', 'hangup', 2)])
+
+    seen = {}
+
+    def at_the_end_of_it(machine):
+        world = machine.world
+        seen['managed'] = world.ib.managedAccounts()
+        seen['the wrapper holds'] = sorted(
+            (item.account, item.contract.conId, float(item.position)) for item in world.ib.portfolio())
+        seen['the trader holds'] = sorted(
+            (position.account, position.contract.conId, float(position.position))
+            for position in world.trader.get_positions())
+        seen['every account holds'] = sorted(
+            (position.account, position.contract.conId, float(position.position)) for position in world.ib.positions())
+
+    state = _run(trouble,
+                 lambda machine: machine.the_gateway_goes_down(),
+                 lambda machine: machine.time_passes(seconds=125.0),
+                 lambda machine: machine.the_gateway_comes_back(),
+                 lambda machine: machine.ib_reports_its_own_connectivity(code=1101),
+                 lambda machine: machine.time_passes(seconds=61.0),
+                 lambda machine: machine.the_next_live_requests_get_no_answer(silent=4),
+                 lambda machine: machine.time_passes(seconds=125.0),
+                 at_the_end_of_it)
+    mine = 'DU_FAKE'
+    managed = seen['managed']
+    assert managed == ['DF_MASTER', 'DU_SIBLING', 'DU_FAKE', 'DU_ELDER']
+    sub_accounts = [account for account in managed if not account.startswith(('F', 'DF'))]
+    for picked_from_the_list in (managed[0], managed[-1], sub_accounts[0], sub_accounts[-1],
+                                 min(sub_accounts), max(sub_accounts)):
+        assert picked_from_the_list != mine
+    # and every one of them has something the trader must not take for its own
+    books = seen['every account holds']
+    assert {account for account, _con_id, _quantity in books} == set(managed)
+    assert ('DF_MASTER', AAPL.conId, 9000.0) in books and ('DU_ELDER', BHP.conId, 1250.0) in books
+    assert ('DU_SIBLING', NVDA.conId, 700.0) in books
+    # seven connections, six of them complete; each complete one asked for DU_FAKE's updates and no other
+    me = ('127.0.0.1', 4002, 7, [mine])
+    assert [made for made in state.world.connections() if made[2] is not None] == [me] * 6
+    assert len(state.gateway.sessions) == 7
+    mine_only = [(mine, AAPL.conId, 100.0), (mine, BHP.conId, -40.0)]
+    assert seen['the wrapper holds'] == mine_only and seen['the trader holds'] == mine_only
 
 
 # ------------------------------------------------------------------------- the model's own arithmetic
