@@ -30,6 +30,8 @@ from trader.sdk import MMR
 from trader.trading.risk_gate import RiskGate, RiskInputs, RiskLimits
 
 ACCOUNT_CURRENCY = 'USD'
+# What an account built here is worth when a test states nothing else.
+ACCOUNT_VALUE = 100_000
 # One GBP is 1.25 USD and one EUR is 1.10 USD in every account built here.
 FX_TO_BASE = {'GBP': 1.25, 'EUR': 1.10}
 
@@ -349,7 +351,7 @@ def _instrumented(trader, contract: Contract, held: float, portfolio_value: floa
 
 
 def started_trader(contract: Contract = None, held: float = 0, gate_enabled: bool = True,
-                   portfolio_value: float = 100_000, quote=None, beside=()):
+                   portfolio_value: float = ACCOUNT_VALUE, quote=None, beside=()):
     """The review harness's Trader (no durable journal), holding ``held`` of
     ``contract`` and quoting it at ``quote`` (bid, ask, last); ``beside`` is
     what else the account holds (see ``_instrumented``)."""
@@ -359,7 +361,7 @@ def started_trader(contract: Contract = None, held: float = 0, gate_enabled: boo
 
 
 def coordinated_trader(tmp_path, contract: Contract = None, held: float = 0, gate_enabled: bool = False,
-                       portfolio_value: float = 100_000, quote=None, beside=()):
+                       portfolio_value: float = ACCOUNT_VALUE, quote=None, beside=()):
     """The review harness's Trader WITH its durable intent journal and real
     reservation reader - the branch production takes, and the one an order
     that carries a client intent id needs."""
@@ -525,7 +527,8 @@ def run(coroutine):
 
 
 __all__ = [
-    'ACCOUNT_CURRENCY', 'FX_TO_BASE', 'GATE_STATES', 'INSTRUMENTS', 'QUOTES', 'ListingDesk', 'OptionDesk',
+    'ACCOUNT_CURRENCY', 'ACCOUNT_VALUE', 'FX_TO_BASE', 'GATE_STATES', 'INSTRUMENTS', 'QUOTES', 'ListingDesk',
+    'OptionDesk',
     'as_sent', 'base_per_unit', 'coordinated_trader', 'definition', 'floor_value', 'future', 'future_option',
     'limits_at_the_broker', 'multiplier_of', 'one_calendar_day', 'option', 'pair', 'placed_orders', 'retire',
     'retire_traders', 'run', 'same_name_as', 'sdk_over', 'send', 'started_trader', 'stock',
