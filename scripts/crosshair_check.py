@@ -253,6 +253,56 @@ TARGETS = [
     # and the four steps are scalar: nine seeded defects in them (swapped
     # weights, a plain mean, a flipped sign, no cap, the unset sentinel as a
     # price ...) are each found inside this budget.
+    # WP-17: the fill-pairing arithmetic of the PnL ledger. What an OK from
+    # this gate means differs from target to target, so it was measured: one
+    # defect at a time seeded into a copy of the module, this gate's command
+    # run on the function at this budget (20 s per condition, 2026-12-11).
+    # Each of the 37 defects makes the function's own contract fail at runtime
+    # on an ordinary call; found and clean are what CrossHair said. (No word
+    # in double quotes anywhere in this comment: the wiring test reads every
+    # double-quoted word inside this list as a target.)
+    #
+    #   fill_quantity_or_none, fill_price_or_none, summed_pnl
+    #     found   all 10: zero, a boolean, infinity read as a quantity; the
+    #             unset sentinel, an unproven price, zero, twice the price
+    #             given read as a price; the PnL of a merged partial ignored,
+    #             subtracted, or an unknown one passed over
+    #   extended_lot - its shares, its unknown prices, its cost
+    #     found   7 of 8: the shares bought missing from the lot; an unknown
+    #             fill price leaving the old basis; the basis a plain mean,
+    #             with swapped weights, unchanged, the new fill's price, one
+    #             part in a million too high
+    #     clean   the basis is the higher of the two prices (found at 60 s)
+    #   merged_exit - its shares, its unknown prices, its notional
+    #     found   6 of 7: the shares of the partial missing; an unpriced
+    #             partial leaving the exit price standing; the exit priced at
+    #             its latest partial, at its first, at their plain mean, one
+    #             part in a million too high
+    #     clean   the exit priced at its larger partial (clean at 60 s too)
+    #   closed_against_lot - its shares, its unknown prices, the sign and the
+    #   AMOUNT of its PnL
+    #     found   the shares, all 4: no cap; half of a partial sell closed;
+    #             the lot left as it was (whatever the fill, and for a
+    #             partial close only). The sign flipped. An unknown price
+    #             given a PnL of zero.
+    #     clean   the amount, all 5: one and a half times the PnL; half of
+    #             it; the PnL of the whole oversized fill; always zero; one
+    #             part in a million too high. Clean again at 60 s. (Before
+    #             the shares were stated exactly, half of every PnL was found
+    #             in one run at 60 s and in none at 20 s.)
+    #     found   a cent a share skimmed off the PnL - but through the SIGN
+    #             (a sale at the basis that loses), with both prices zero. Not
+    #             through the statement that the PnL is the proceeds less the
+    #             cost: no counterexample to that statement was produced.
+    #
+    # So an OK on closed_against_lot says its shares and the sign of realized
+    # PnL are right and says NOTHING about how much PnL is realised. The
+    # amount is carried by the contract when it runs, by the spec
+    # (tests/invariants/test_fill_pairing.py) and by the mutation score. An OK
+    # on extended_lot and merged_exit does reach their arithmetic, and can
+    # still miss a defect that hides behind a comparison of two prices or two
+    # sizes. The budget is wall-clock: a busy machine explores less, and
+    # these counts were taken on one.
     #
     # _paired is listed because it carries a contract and every contracted
     # function has to be a target (tests/test_verification_wiring.py) - NOT
