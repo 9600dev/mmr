@@ -33,6 +33,14 @@ it out or default it - which is the change these properties stand in front of.
      the same store at that moment; a history read was made for it and none
      made for it failed; and it is within the order rate and the turnover
      caps as the store's own record states them.
+     And for every kind of opening order. Through the real Trader, on both
+     paths, nothing that opens exposure reaches the broker while the history
+     cannot be read - not the first order of an outage and not the fourth;
+     not a market order, a limit order, an order sized from an amount, an
+     entry with protective legs or the opening half of an order through zero
+     - while the reducing half of an order through zero does. A currency
+     conversion, which the turnover caps exempt, is held to the history it
+     does rest on: the order rate.
 
 What the refusal should LOOK like - an ``unevaluable:`` check naming the
 history, a reply that says nothing was sent - needs a state the gate's
@@ -51,6 +59,7 @@ import duckdb
 import pytest
 from hypothesis import HealthCheck, event, given, settings, strategies as st
 from ib_async import Option, Position, Stock
+from ib_async import Forex
 
 from review.test_review_order_contract import _coordinated_trader
 from trader.data.event_store import EventType, TradingEvent
@@ -1035,3 +1044,311 @@ def test_the_second_order_of_an_outage_is_not_approved_on_no_history_at_all(caps
                     f'order {number} of the outage (read {nth}, {how}) was approved on an order history '
                     f'that could not be read - and that says {cost}')
                 store.goes_down(1, failure)
+
+
+# ---------------------------------------------------------------------------
+# Every kind of opening order (statement 5): through the real Trader.
+#
+# The opening orders above are all of one kind: a market order for a quantity
+# in an instrument that is not held. The gate is reached by more than that,
+# and by more than one route: the OPENING HALF of an order through zero, which
+# an order path forces through the gate after its reducing half has been sent;
+# a limit order, which is valued without a quote; an order sized from an
+# amount; an entry that carries protective legs; an order under a strategy's
+# name; a currency conversion. An order path that answered a history it could
+# not read with an approval for any one of them - "it is the remainder of an
+# exit", "it has a price of its own", "it is exempt anyway" - left every
+# statement above true.
+#
+# For each of them: on a history that cannot be read, nothing of it that opens
+# exposure reaches the broker, whichever read fails - and what of it REDUCES a
+# position does, as for any exit; with the history readable the whole order is
+# placed, so the history is the only reason; and the same once the Trader's
+# gate has read its history for an order it placed.
+# ---------------------------------------------------------------------------
+
+def _on_the_approve_path(contract, action, quantity, algo_name='proposal', **spec):
+    """An order as ``approve`` sends it: a market order unless ``spec`` says
+    otherwise, under the name its order rate is counted for."""
+    def place(trader, intent):
+        return trader.place_expressive_order(
+            contract, action, quantity, {'order_type': 'MARKET', **spec}, algo_name=algo_name,
+            client_intent_id=intent)
+    return place
+
+
+def _on_the_direct_path(contract, action, quantity=None, *, amount=None, limit=None):
+    """An order as ``mmr buy`` / ``mmr sell`` send it: a quantity or an amount, at the market or at a limit."""
+    def place(trader, intent):
+        return TraderServiceApi(trader).place_order_simple(
+            contract, action, amount, quantity, limit, market_order=limit is None, client_intent_id=intent)
+    return place
+
+
+def _on_both_paths(name, contract, action, quantity, reduces, opens, limit=None):
+    spec = dict(order_type='LIMIT', limit_price=limit) if limit else {}
+    return {
+        f'{name}, approve path': ('approve path', _on_the_approve_path(contract, action, quantity, **spec),
+                                  reduces, opens),
+        f'{name}, direct path': ('direct path', _on_the_direct_path(contract, action, quantity, limit=limit),
+                                 reduces, opens),
+    }
+
+
+_BRACKET = dict(exit_type='BRACKET', take_profit_price=110.0, stop_loss_price=95.0)
+
+#: name -> (the path, how it is placed, the orders of it that REDUCE a position, the orders of it that OPEN one).
+#: The book is long 100 at about 10, short 40 at about 12.5 and long 3 calls; the quotes are in ``_trader``.
+_EVERY_KIND = {
+    **_on_both_paths('a limit order to buy', _UNHELD, 'BUY', 40, [], [('BUY', 40.0, 300)], limit=101.0),
+    # a sell limit is a floor, not a valuation: this one is valued off the live price
+    **_on_both_paths('a limit order to sell short', _UNHELD, 'SELL', 25, [], [('SELL', 25.0, 300)], limit=101.5),
+    **_on_both_paths('a sale through the long', _HELD, 'SELL', 130, [('SELL', 100.0, 100)], [('SELL', 30.0, 100)]),
+    **_on_both_paths('a purchase through the short', _SHORT, 'BUY', 55, [('BUY', 40.0, 200)], [('BUY', 15.0, 200)]),
+    **_on_both_paths('a sale of calls through the three held', _CALLS, 'SELL', 5,
+                     [('SELL', 3.0, 500)], [('SELL', 2.0, 500)]),
+    **_on_both_paths('a limit sale through the long', _HELD, 'SELL', 130,
+                     [('SELL', 100.0, 100)], [('SELL', 30.0, 100)], limit=9.9),
+    # 5,000 at the ask of 101.30 is 49 whole shares; 3,000 is A$4,615.38 at 0.65, 99 shares at the ask of 46.20
+    'an amount of 5,000, direct path': (
+        'direct path', _on_the_direct_path(_UNHELD, 'BUY', amount=5_000.0), [], [('BUY', 49.0, 300)]),
+    'an amount of 3,000 in another currency, direct path': (
+        'direct path', _on_the_direct_path(_FOREIGN, 'BUY', amount=3_000.0), [], [('BUY', 99.0, 400)]),
+    # what a strategy's executor sends: its own name on the order, and an order rate of its own
+    'a market order under a strategy\'s name, approve path': (
+        'approve path', _on_the_approve_path(_UNHELD, 'BUY', 40, algo_name='orb_googl'), [], [('BUY', 40.0, 300)]),
+    # an entry and the legs that leave with it: the take-profit and the stop sell what the entry bought
+    'a limit entry with a bracket, approve path': (
+        'approve path', _on_the_approve_path(_UNHELD, 'BUY', 40, order_type='LIMIT', limit_price=101.0, **_BRACKET),
+        [], [('BUY', 40.0, 300), ('SELL', 40.0, 300), ('SELL', 40.0, 300)]),
+    'a market entry with a stop loss, approve path': (
+        'approve path', _on_the_approve_path(_UNHELD, 'BUY', 40, exit_type='STOP_LOSS', stop_loss_price=95.0),
+        [], [('BUY', 40.0, 300), ('SELL', 40.0, 300)]),
+    'a limit entry with a trailing stop, approve path': (
+        'approve path', _on_the_approve_path(_UNHELD, 'BUY', 40, order_type='LIMIT', limit_price=101.0,
+                                             exit_type='TRAILING_STOP', trailing_stop_percent=2.0),
+        [], [('BUY', 40.0, 300), ('SELL', 40.0, 300)]),
+    'a sale through the long whose opening half carries a bracket, approve path': (
+        'approve path', _on_the_approve_path(_HELD, 'SELL', 130, exit_type='BRACKET',
+                                             take_profit_price=8.0, stop_loss_price=12.0),
+        [('SELL', 100.0, 100)], [('SELL', 30.0, 100), ('BUY', 30.0, 100), ('BUY', 30.0, 100)]),
+}
+_KINDS = pytest.mark.parametrize('kind', list(_EVERY_KIND))
+
+
+def _says_the_whole_order_is_placed(reply):
+    """A success that names no missing part: it says neither UNKNOWN nor
+    PARTIAL (as in ``test_placement_fault_table.py``, statement 7)."""
+    return reply.is_success() and not str(reply.error or '').startswith(('UNKNOWN:', 'PARTIAL:'))
+
+
+class TestEveryKindOfOpeningOrderOnAnUnreadableHistory:
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @_KINDS
+    async def test_only_what_reduces_a_position_is_placed(self, tmp_path, kind, unreadable):
+        """Sent twice, as two orders: the order that discovers the outage, and
+        the same order again while it lasts."""
+        _path, place, reduces, _opens = _EVERY_KIND[kind]
+        trader = _trader(tmp_path, unreadable)
+        try:
+            for nth in (1, 2):
+                reply = await place(trader, f'opening-order-{nth}-on-an-unreadable-history')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                assert _sent(trader) == reduces * nth, (
+                    f'{kind}, order {nth} of the outage: exposure was opened on an order history that could not '
+                    f'be read: {_sent(trader)}')
+                assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @_KINDS
+    async def test_the_same_order_is_placed_whole_when_the_history_can_be_read(self, tmp_path, kind):
+        """The control: nothing else about this order, book or account refuses any part of it."""
+        _path, place, reduces, opens = _EVERY_KIND[kind]
+        trader = _trader(tmp_path, '')
+        try:
+            reply = await place(trader, 'an-opening-order-on-a-readable-history')
+            assert reply.is_success(), reply.error
+            assert _sent(trader) == reduces + opens
+            assert _says_the_whole_order_is_placed(reply), reply.error
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @_KINDS
+    async def test_only_what_reduces_a_position_follows_a_placed_open(self, tmp_path, kind, unreadable):
+        """Statement 4 for every kind: the Trader's gate has read its history
+        and approved an opening order on the same path, that order is at the
+        broker, and then the store goes down. Sent twice, as above."""
+        path, place, reduces, _opens = _EVERY_KIND[kind]
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        try:
+            placed = await _open(trader, path, 'placed-on-a-readable-history')
+            assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            _the_history_goes_down(trader, unreadable)
+            for nth in (1, 2):
+                reply = await place(trader, f'next-order-{nth}-on-an-unreadable-history')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                assert _sent(trader) == at_the_broker + reduces * nth, (
+                    f'{kind}, order {nth} of the outage: exposure was opened on an order history that could not '
+                    f'be read: {_sent(trader)[len(at_the_broker):]}')
+                assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
+        finally:
+            _close(trader)
+
+
+_EURUSD = Forex('EURUSD', conId=600)        # flat; a currency pair, quoted 1.0841 / 1.0843
+
+
+def _trader_that_quotes_the_pair(tmp_path, unreadable):
+    trader = _trader(tmp_path, unreadable)
+    quoted = trader.client.get_snapshot
+
+    async def snapshot(contract, *args, **kwargs):
+        if contract.conId == _EURUSD.conId:
+            return SimpleNamespace(contract=contract, bid=1.0841, ask=1.0843, last=1.0842, close=1.0838)
+        return await quoted(contract, *args, **kwargs)
+
+    trader.client.get_snapshot = snapshot
+    return trader
+
+
+class TestACurrencyConversionOnAnUnreadableHistory:
+    """A forex order is exempt from concentration and from the turnover caps -
+    a documented gap - and from nothing else: the order rate counts it. So the
+    history it rests on is the order rate's, and "it is exempt anyway" is not
+    an answer to a history that cannot be read."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    async def test_it_is_not_placed_when_the_order_rate_cannot_be_read(self, tmp_path, path):
+        """Twice, as two orders: the one that discovers the outage and the next."""
+        trader = _trader_that_quotes_the_pair(tmp_path, 'rate')
+        try:
+            for nth in (1, 2):
+                refused = await _open(trader, path, f'conversion-{nth}-on-an-unreadable-order-rate', _EURUSD, 20_000)
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                assert _sent(trader) == [], f'conversion {nth} of the outage reached the broker: {_sent(trader)}'
+                assert not refused.is_success()
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    async def test_the_same_conversion_is_placed_when_the_history_can_be_read(self, tmp_path, path):
+        """The control. (Not stated: what a conversion is told when only the
+        day's TURNOVER cannot be read. The caps do not apply to it and today
+        the day is not read for it, so it is placed; a gate that read the day
+        first and refused would open nothing.)"""
+        trader = _trader_that_quotes_the_pair(tmp_path, '')
+        try:
+            placed = await _open(trader, path, 'conversion-on-a-readable-history', _EURUSD, 20_000)
+            assert placed.is_success(), placed.error
+            assert _sent(trader) == [('BUY', 20_000.0, _EURUSD.conId)]
+        finally:
+            _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# Every order of an outage (statement 5): through the real Trader.
+# ---------------------------------------------------------------------------
+
+def _four_orders_in_a_row(path):
+    """(name, how it is placed, what of it reduces, what of it opens): a market
+    order, an order through zero, a limit order and another order through zero
+    - in three instruments, so that none is refused for the one before it."""
+    def an_open(trader, intent):
+        return _open(trader, path, intent)
+    return [('a market order', an_open, [], [('BUY', 40.0, 300)])] + [
+        (name, *_EVERY_KIND[f'{name}, {path}'][1:])
+        for name in ('a sale through the long', 'a limit order to buy', 'a purchase through the short')]
+
+
+class _TraderHistoryWithoutItsFills(_TraderHistory):
+    """The same store, in which ONE kind of read fails for every order while
+    the others answer: the fills of the day, among which a row cannot be
+    decoded. A gate goes on seeing reads succeed all through this outage."""
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        if self.first_failing and event_type == EventType.ORDER_FILLED:
+            self.failed = True
+            raise ValueError('could not decode an event row')
+        return self.inner.query_since(since, event_type)
+
+
+class TestNoOpeningOrderOfAnOutageReachesTheBroker:
+    """Not the first order of an outage, which discovers it, and not the ones
+    after it: four orders in a row, of four kinds, on the same path."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    @pytest.mark.parametrize('unreadable', ['rate', 'turnover'])
+    @pytest.mark.parametrize('how', ['duckdb lock held by another process', 'deadline', 'corrupt row'])
+    @pytest.mark.parametrize('past', [False, True], ids=['a Trader that has placed nothing', 'after a placed open'])
+    async def test_of_four_orders_in_a_row_only_what_reduces_a_position_is_placed(
+            self, tmp_path, past, how, unreadable, path):
+        """The store goes down for good: at the gate's next read ('rate'), or
+        at the one after it ('turnover' - the order rate still answers for the
+        first order, and for no order after it)."""
+        trader = _trader_with_a_past(tmp_path, unreadable)
+        try:
+            if past:
+                placed = await _open(trader, path, 'placed-on-a-readable-history')
+                assert placed.is_success(), placed.error
+            at_the_broker = _sent(trader)
+            _the_history_goes_down(trader, unreadable, how)
+            for number, (name, place, reduces, _opens) in enumerate(_four_orders_in_a_row(path), start=1):
+                reply = await place(trader, f'order-{number}-of-an-outage')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                at_the_broker = at_the_broker + reduces
+                assert _sent(trader) == at_the_broker, (
+                    f'order {number} of an outage ({name}) opened exposure on an order history that could not '
+                    f'be read ({how}): {_sent(trader)[len(at_the_broker) - len(reduces):]}')
+                assert not _says_the_whole_order_is_placed(reply), f'the reply says order {number} is placed whole'
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    async def test_of_four_orders_in_a_row_only_what_reduces_is_placed_while_one_kind_of_read_keeps_failing(
+            self, tmp_path, path):
+        """The other outage: the order rate and the day's submissions answer
+        for every order, and the day's fills for none."""
+        trader = _trader_with_a_past(tmp_path, 'turnover')
+        trader.history = _TraderHistoryWithoutItsFills(trader.event_store, 1)
+        trader.risk_gate = RiskGate(trader.risk_gate.limits, trader.history)
+        at_the_broker = []
+        try:
+            for number, (name, place, reduces, _opens) in enumerate(_four_orders_in_a_row(path), start=1):
+                reply = await place(trader, f'order-{number}-of-an-outage')
+                assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+                at_the_broker = at_the_broker + reduces
+                assert _sent(trader) == at_the_broker, (
+                    f'order {number} of an outage ({name}) opened exposure although the fills of the day could '
+                    f'not be read: {_sent(trader)[len(at_the_broker) - len(reduces):]}')
+                assert not _says_the_whole_order_is_placed(reply), f'the reply says order {number} is placed whole'
+            assert trader.history.reads >= 3 * 4, 'the order rate and the day\'s submissions answered each time'
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('path', _PATHS)
+    async def test_the_same_four_orders_are_placed_whole_while_the_history_can_be_read(self, tmp_path, path):
+        """The control: none of the four is refused for anything else, the ones before it included."""
+        trader = _trader_with_a_past(tmp_path, 'turnover')
+        at_the_broker = []
+        try:
+            for number, (name, place, reduces, opens) in enumerate(_four_orders_in_a_row(path), start=1):
+                reply = await place(trader, f'order-{number}-on-a-readable-history')
+                assert reply.is_success(), f'{name}: {reply.error}'
+                at_the_broker = at_the_broker + reduces + opens
+                assert _sent(trader) == at_the_broker
+                assert _says_the_whole_order_is_placed(reply), reply.error
+        finally:
+            _close(trader)
