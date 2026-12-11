@@ -893,4 +893,13 @@ pytest_add_cli_args_test_selection = [
     # forty-odd executor runs (ten seconds) would be paid again by every
     # surviving mutant of the executor functions an exit passes through.
     "tests/test_executor_unpriceable_stop.py",
+    # U14 (BUG-09, 2026-12-12): a sleeve is not planned while one of its orders
+    # has not finished at the broker. The refusal is fills.check_journal_current's;
+    # these are its property (P15 of the sleeve spec) and its examples, the text
+    # an operator reads included. NOT tests/test_rebalance_orders_working_real_stack.py:
+    # it runs the real Trader on a real ib_async IB (seconds per test) and loads
+    # scripts/sleeve_upkeep.py, which the sandbox does not copy; what it adds to
+    # these two is about the order stack, which fills.py is not part of.
+    "tests/test_rebalance_orders_working.py",
+    "tests/invariants/test_rebalance_unfinished_orders.py",
 ]

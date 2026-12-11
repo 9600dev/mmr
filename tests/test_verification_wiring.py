@@ -379,6 +379,9 @@ class TestPaperSleeveOrderPathIsMutationTested:
         'tests/test_lowfreq_live_targets.py',
         'tests/test_rebalance_mutation_kills.py',
         'tests/test_lowfreq_live_mutation_kills.py',
+        # U14 (BUG-09): what holds fills.check_journal_current's refusal on an
+        # order that has not finished, its text included.
+        'tests/test_rebalance_orders_working.py',
     }
 
     def test_modules_are_in_only_mutate(self):
