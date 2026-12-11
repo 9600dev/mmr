@@ -91,7 +91,7 @@ class Catalogue:
         return UniverseAccessor(self.path, LIBRARY)
 
     def close(self):
-        DuckDBConnection._instances.pop(self.path, None)
+        DuckDBConnection._instances.pop(os.path.realpath(self.path), None)     # the registry's own key
         shutil.rmtree(self._dir, ignore_errors=True)
 
     def __enter__(self):
