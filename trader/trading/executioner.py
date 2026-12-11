@@ -893,9 +893,11 @@ class TradeExecutioner():
         elif market_order:
             order_price = num(latest_tick.ask)
 
-        # if debug, move the buy/sell by 10%
+        # if debug, move the buy/sell by 10% - away from the market, and ONCE:
+        # a BUY limit down, a SELL limit up. (Until 2026-12-11 the BUY was
+        # multiplied by 0.9 twice and went out at 0.81 of its limit.) Only a
+        # LIMIT order carries the result; a MARKET order has no price to move.
         if debug and action == Action.BUY:
-            order_price = order_price * 0.9
             order_price = round(order_price * 0.9, ndigits=2)
         if debug and action == Action.SELL:
             order_price = round(order_price * 1.1, ndigits=2)

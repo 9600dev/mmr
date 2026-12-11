@@ -31,9 +31,6 @@ from staged_broker import ACCOUNT, audit, other, staged_stack
 from trader.objects import Action
 from trader.trading.order_math import order_notional
 
-BUG_61 = ('BUG-61: arithmetic nits - debug=True shades a BUY limit twice (x0.81 where the comment '
-          'says 10%)')
-
 
 # ---------------------------------------------------------------------------
 # helper_create_order: the refusals
@@ -442,10 +439,9 @@ def test_debug_shades_a_sell_limit_up_by_ten_percent(stack):
     assert float(order.lmtPrice) == 110.0
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_61)
 def test_debug_shades_a_buy_limit_down_by_ten_percent_once(stack):
-    """"if debug, move the buy/sell by 10%": a BUY limit of 100 becomes 90. Today the
-    shading is applied twice and the order goes out at 81."""
+    """"if debug, move the buy/sell by 10%": a BUY limit of 100 becomes 90. Until 2026-12-11
+    the shading was applied twice and the order went out at 81."""
     order = _build(stack, action=Action.BUY, market_order=False, limit_price=100.0, debug=True).order
     assert float(order.lmtPrice) == 90.0
 
