@@ -35,6 +35,7 @@ except where the real helper and the real CLI are what is being asked about.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import math
 from types import SimpleNamespace
@@ -124,7 +125,8 @@ def _own_move_pct(side: str, entry: float, price: float) -> float:
 def test_a_position_is_judged_on_its_own_side(side, entry, move, stop_pct, add_pct, quantity):
     """For every long and every short: a loss through the stop is a STOP-LOSS that says
     to consider closing, a gain through the target is a TARGET-HIT, anything between
-    is silence - and never the other way round."""
+    is silence - and never the other way round. The alert states the move as the
+    position's own, in percent of its entry."""
     price = entry * (1.0 + move)
     own = _own_move_pct(side, entry, price)
     assume(abs(own - stop_pct) > 1e-6 and abs(own - add_pct) > 1e-6)          # not on a threshold's edge
@@ -132,11 +134,11 @@ def test_a_position_is_judged_on_its_own_side(side, entry, move, stop_pct, add_p
                             [('BHP', side, entry, quantity, stop_pct, add_pct)])
     if own <= stop_pct:
         (alert,) = alerts
-        assert alert.startswith(f'STOP-LOSS BHP: {side} {quantity}@{entry:.2f}, now {price:.2f}')
+        assert alert.startswith(f'STOP-LOSS BHP: {side} {quantity}@{entry:.2f}, now {price:.2f} ({own:+.2f}%)')
         assert 'Consider closing' in alert and 'adding' not in alert
     elif own >= add_pct:
         (alert,) = alerts
-        assert alert.startswith(f'TARGET-HIT BHP: {side} {quantity}@{entry:.2f}, now {price:.2f}')
+        assert alert.startswith(f'TARGET-HIT BHP: {side} {quantity}@{entry:.2f}, now {price:.2f} ({own:+.2f}%)')
         assert 'Consider closing' not in alert
     else:
         assert alerts == []
@@ -152,6 +154,28 @@ def test_four_percent_either_way_from_fifty(side, price, expected):
     target +2.0%. (`long` / `Short` are the spellings upper-casing repairs.)"""
     alerts, _, _ = _monitor({'data': [{'symbol': 'BHP', 'last': price}]}, [('BHP', side, 50.00, 350, -1.5, 2.0)])
     assert [alert.split(' ')[0] for alert in alerts] == ([expected] if expected else [])
+
+
+@pytest.mark.parametrize('side,price,expected', [
+    ('SHORT', 101.51, 'STOP-LOSS BHP: SHORT 350@100.00, now 101.51 (-1.51%). Threshold: -1.5%. Consider closing.'),
+    ('SHORT', 101.49, None),
+    ('SHORT', 98.02, None),
+    ('SHORT', 97.99, 'TARGET-HIT BHP: SHORT 350@100.00, now 97.99 (+2.01%). Threshold: +2.0%. '
+                     'Consider taking profit or adding.'),
+    ('LONG', 98.49, 'STOP-LOSS BHP: LONG 350@100.00, now 98.49 (-1.51%). Threshold: -1.5%. Consider closing.'),
+    ('LONG', 98.51, None),
+    ('LONG', 101.98, None),
+    ('LONG', 102.01, 'TARGET-HIT BHP: LONG 350@100.00, now 102.01 (+2.01%). Threshold: +2.0%. '
+                     'Consider taking profit or adding.'),
+], ids=lambda value: None if value is None or len(str(value)) > 12 else str(value))
+def test_a_cent_either_side_of_a_threshold_measured_against_the_entry(side, price, expected):
+    """From an entry of 100.00, stop -1.5%, target +2.0%: one cent through a threshold
+    is an alert and one cent short of it is silence, for a short as for a long, and
+    the alert - word for word - prints the move in percent OF THE ENTRY. (Measured
+    against the current price instead, a short that is 1.51% under water reads
+    -1.49% and is not reported, and one 1.98% in profit reads +2.02% and is.)"""
+    alerts, _, _ = _monitor({'data': [{'symbol': 'BHP', 'last': price}]}, [('BHP', side, 100.00, 350, -1.5, 2.0)])
+    assert alerts == ([expected] if expected else [])
 
 
 def test_the_last_trade_is_the_price_when_there_is_one():
@@ -235,10 +259,21 @@ def test_these_are_the_helpers_own_answers():
     assert asyncio.run(module.MMRHelpers.snapshots_batch(['BHP'])) == UNPARSEABLE
 
 
+ONE_QUOTE = {'data': {'symbol': 'BHP', 'last': 48.0}}        # what `snapshot` answers; a batch is a list of these
+
+
+def _judged_on_the_one_quote(alerts, entry: float) -> bool:
+    """BHP judged on the single quote's 48.00 (a long from ``entry``): the one thing
+    a repair may do with that answer other than calling BHP degraded."""
+    own = _own_move_pct('LONG', entry, 48.0)
+    verdicts = [alert.split(' ')[0] for alert in alerts if alert.split(':')[0].endswith(' BHP')]
+    return verdicts == (['STOP-LOSS'] if own <= -1.5 else ['TARGET-HIT'] if own >= 2.0 else [])
+
+
 @pytest.mark.parametrize('batch', [
     pytest.param(TIMED_OUT, marks=BUG_100, id='the helper timed out'),
     pytest.param(UNPARSEABLE, marks=BUG_100, id='the output was not JSON'),
-    pytest.param({'data': {'symbol': 'BHP', 'last': 48.0}}, marks=BUG_100, id='one quote instead of a list'),
+    pytest.param(ONE_QUOTE, marks=BUG_100, id='one quote instead of a list'),
     pytest.param({'data': [None]}, marks=BUG_100_ENTRIES, id='a null entry'),
     pytest.param({'data': ['BHP 48.00']}, marks=BUG_100_ENTRIES, id='a text entry'),
     pytest.param({'data': [{'symbol': 'BHP', 'last': 'n/a'}]}, marks=BUG_100_ENTRIES,
@@ -247,9 +282,17 @@ def test_these_are_the_helpers_own_answers():
 def test_an_answer_that_is_not_a_list_of_quotes_degrades_instead_of_raising(batch):
     """Whatever the quote helper hands back, the check returns - and names every
     position it could not price. The first three are BUG-100 as registered (`data`
-    is not a list at all); the last three are a list the check cannot read."""
+    is not a list at all); the last three are a list the check cannot read.
+
+    One quote in place of a list is the one answer with a price in it: a repair may
+    name BHP degraded like the rest, or read the quote and judge BHP on it. Either
+    is accepted; raising, or silence about BHP, is not."""
     alerts, _, _ = _monitor(batch, [('BHP', 'LONG', 50.15, 350), ('PLS', 'SHORT', 4.58, 3800)])
-    assert _named_degraded(alerts) == {'BHP', 'PLS'}
+    named = _named_degraded(alerts)
+    if batch is ONE_QUOTE and 'BHP' not in named:
+        assert named == {'PLS'} and _judged_on_the_one_quote(alerts, 50.15)
+    else:
+        assert named == {'BHP', 'PLS'}
 
 
 _garbage_entry = st.one_of(st.none(), st.text(max_size=8), st.integers(), st.lists(st.integers(), max_size=2),
@@ -261,17 +304,21 @@ _SYMBOLS = ('BHP', 'PLS', 'RIO')
 
 @pytest.mark.parametrize('entries_are', [
     pytest.param('quotes', marks=BUG_100, id='the batch may be anything; a list holds quotes'),
-    pytest.param('anything', marks=BUG_100_ENTRIES, id='the batch may be anything; so may the entries of a list'),
+    pytest.param('anything', marks=BUG_100_ENTRIES, id='the batch is a list; its entries may be anything'),
 ])
 @_SETTINGS
 @given(data=st.data())
 def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raised(entries_are, data):
-    """ALL the shapes: nothing, prose, a number, a list, a dict without `data`, `data`
-    null / text / a single quote, and a list of quotes - against any set of tracked
-    positions. Each position with a last trade is judged on it; every other one is
-    named in the degraded alert; the check always returns. (Stated twice: for lists
-    that hold quotes - BUG-100 as registered - and for lists whose entries may also
-    be nulls, text or quotes with unusable prices.)"""
+    """ALL the shapes, against any set of tracked positions: each position with a last
+    trade is judged on it; every other one is named in the degraded alert; the
+    check always returns. Stated twice, so that each statement fails today for ONE
+    reason and expires with its own repair:
+
+    * the batch may be anything - nothing, prose, a number, a bare list, a dict
+      without `data`, `data` null / text / a single quote - or a list of quotes
+      (BUG-100 as registered: what is not a list is iterated);
+    * the batch IS a list, and its entries may also be nulls, text or quotes with
+      unusable prices (the neighbouring shape, under its own marker)."""
     tracked = data.draw(st.lists(st.sampled_from(_SYMBOLS), min_size=1, max_size=3, unique=True))
     priced = {symbol: data.draw(st.floats(min_value=1.0, max_value=200.0))
               for symbol in data.draw(st.lists(st.sampled_from(_SYMBOLS), max_size=3, unique=True))}
@@ -279,15 +326,20 @@ def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raise
     if entries_are == 'anything':
         entries += data.draw(st.lists(_garbage_entry, max_size=3))
     entries = data.draw(st.permutations(entries))
-    batch = data.draw(st.one_of(
-        st.just({'data': entries, 'title': 'Snapshots'}),
+    listed = {'data': entries, 'title': 'Snapshots'}
+    batch = listed if entries_are == 'anything' else data.draw(st.one_of(
+        st.just(listed),
         st.sampled_from([None, 'timed out', 42, [], {}, TIMED_OUT, UNPARSEABLE, {'error': True, 'message': 'x'},
-                         {'data': {'symbol': 'BHP', 'last': 48.0}}])))
-    usable = priced if isinstance(batch, dict) and batch.get('data') is entries else {}
+                         ONE_QUOTE])))
+    usable = priced if batch is listed else {}
 
     alerts, _, _ = _monitor(batch, [(symbol, 'LONG', 100.0, 10, -1.5, 2.0) for symbol in tracked])
 
-    assert _named_degraded(alerts) == {symbol for symbol in tracked if symbol not in usable}
+    named = _named_degraded(alerts)
+    if batch is ONE_QUOTE and 'BHP' in tracked and 'BHP' not in named:
+        assert _judged_on_the_one_quote(alerts, 100.0)                       # read and judged instead: accepted
+        named |= {'BHP'}
+    assert named == {symbol for symbol in tracked if symbol not in usable}
     for symbol in tracked:
         if symbol in usable:
             own = _own_move_pct('LONG', 100.0, usable[symbol])
@@ -377,6 +429,43 @@ def test_a_stop_and_a_blind_spot_reach_the_model_in_one_message():
     (message,) = result.inject
     assert message.startswith('[Position Monitor] 2 alert(s) detected:')
     assert 'STOP-LOSS BHP' in message and 'MONITORING DEGRADED: no current price for PLS' in message
+
+
+# One position for each kind of alert the check can return: a long through its
+# stop, a short through its target, and one there is no quote for.
+_EACH_KIND = {
+    'STOP-LOSS': (('BHP', 'LONG', 50.00, 350, -1.5, 2.0), {'symbol': 'BHP', 'last': 48.00}),
+    'TARGET-HIT': (('PLS', 'SHORT', 4.58, 3800, -3.0, 3.5), {'symbol': 'PLS', 'last': 4.40}),
+    'MONITORING DEGRADED': (('RIO', 'LONG', 120.0, 40), None),
+}
+
+
+@pytest.mark.parametrize('kinds', [kinds for size in (1, 2, 3) for kinds in itertools.combinations(_EACH_KIND, size)],
+                         ids=' + '.join)
+def test_every_kind_of_alert_alone_or_beside_the_others_is_put_before_the_model(kinds):
+    """All seven combinations of the three kinds - each alone, each pair, all three:
+    the hook injects ONE message that counts and carries exactly those alerts. No
+    kind is held back because it is the only one, or because of what stands beside
+    it: a target that is hit is told like a stop, and a blind spot like either."""
+    positions = [_EACH_KIND[kind][0] for kind in kinds]
+    quotes = [_EACH_KIND[kind][1] for kind in kinds if _EACH_KIND[kind][1] is not None]
+    (message,) = _hook({'data': quotes}, positions).inject
+    assert message.startswith(f'[Position Monitor] {len(kinds)} alert(s) detected:')
+    assert [kind for kind in _EACH_KIND if f'\n{kind}' in message] == list(kinds)
+
+
+@pytest.mark.parametrize('seconds_to_the_next_cycle', [1, 5, 29, 30, 31, 60, 119])
+def test_a_check_that_is_due_is_made_however_close_the_next_cycle_is(seconds_to_the_next_cycle):
+    """The monitor keeps its own interval. A check that is due is made on this pass -
+    one batch asked, the alert injected, no sleep - whether the next cycle is a
+    second away or two minutes. (A cycle that IS due goes first and restarts the
+    monitor's timer: tests/test_loop_engine_config.py.)"""
+    loop = _Loop({'data': [{'symbol': 'BHP', 'last': 48.00}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    interval = loop.engine.TradingLoop.config['scan_interval_seconds']
+    loop.state['last_cycle_time'] = loop.clock.now - (interval - seconds_to_the_next_cycle)
+    result = loop.pass_()
+    assert result.inject and 'STOP-LOSS BHP' in result.inject[0]
+    assert len(loop.quotes.asked) == 1 and loop.slept == []
 
 
 def test_today_the_monitors_message_is_the_alerts_and_one_instruction_to_propose():

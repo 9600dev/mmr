@@ -174,6 +174,18 @@ def test_the_documented_defaults_are_the_codes(engine):
     assert (engine.DEFAULT_CONFIG['monitor_stop_pct'], engine.DEFAULT_CONFIG['monitor_add_pct']) == (-1.5, 2.0)
 
 
+def test_by_default_nothing_is_approved_automatically_and_a_cycle_proposes_at_most_two(engine):
+    """The two defaults that matter, on the code alone. (The comparison with the
+    reference table above passes a change that is made in both places.) They are
+    what a loop that is started with no arguments runs with."""
+    assert engine.DEFAULT_CONFIG['auto_approve'] is False
+    assert engine.DEFAULT_CONFIG['max_proposals_per_cycle'] == 2
+    asyncio.run(engine.start_trading_loop())
+    assert engine.TradingLoop.config['auto_approve'] is False
+    assert engine.TradingLoop.config['max_proposals_per_cycle'] == 2
+    assert 'max 2 this cycle' in engine.TradingLoop._build_cycle_prompt(1, 'momentum')
+
+
 # --------------------------------------------------------------------------- what the loop tells the model to do
 
 def _helpers_named(text: str) -> set:

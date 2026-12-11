@@ -18,20 +18,27 @@ scripted terminal: the same five cases, at the level where they matter.
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import itertools
 import sys
+from unittest import mock
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 import trader.mmr_cli as cli
 from agent_surface_harness import (AccountRpc, Holding, RecordingSdk, ScriptedStdin, SentOrder,  # noqa: F401
                                    no_role_from_the_shell, nothing_leaves_the_process, run_mmr, sdk_over)
 
 # What a person can type at the prompt, and whether it is consent. Consent is `y`
-# (any case, blanks around it ignored); everything else is not.
+# (any case, blanks around it ignored); everything else is not - `yes` included:
+# the prompt offers [y/N], and a word that merely begins like consent is not it.
 TYPED = {
-    'y\n': True, 'Y\n': True, '  y \n': True,
+    'y\n': True, 'Y\n': True, '  y \n': True, '\ty\t\n': True,
     'n\n': False, 'N\n': False, '\n': False, 'no\n': False, 'x\n': False, 'yn\n': False,
+    'yes\n': False, 'YES\n': False, ' Yes \n': False, 'ye\n': False, 'yy\n': False, 'y y\n': False, 'y.\n': False,
     '': None,                                    # end of input: nobody answered
 }
 
@@ -54,6 +61,27 @@ def test_the_whole_domain(monkeypatch, capsys, assume_yes, json_mode, terminal, 
     else:
         assert answer is TYPED[typed] and source.reads == 1
         assert 'Close F (100 shares) at market? [y/N]' in capsys.readouterr().out     # the question was shown
+
+
+_a_line = st.one_of(
+    st.text(alphabet=st.characters(blacklist_characters='\n\r\x00', blacklist_categories=('Cs',)), max_size=6),
+    st.sampled_from(['y', 'Y', ' y', 'y ', '\ty ', 'yes', 'Yes', 'YES', 'ye', 'yy', 'y.', 'yn', 'ok', 'sure', '1',
+                     'true', 'n', 'N', 'no', '', ' ', 'да', 'ｙ', 'ý']))
+
+
+@settings(max_examples=300, deadline=None)
+@given(typed=_a_line)
+def test_on_a_terminal_consent_is_the_letter_y_and_nothing_else(typed):
+    """For EVERY line a person can type at the prompt: True exactly when the line,
+    blanks around it ignored, is the single letter y in either case - and False,
+    not "cannot ask", for anything else. `yes`, `yy` and a look-alike of the letter
+    are not consent to a liquidation."""
+    source = ScriptedStdin(typed + '\n', tty=True)
+    with mock.patch.object(sys, 'stdin', source), mock.patch.object(cli, '_json_mode', False), \
+            contextlib.redirect_stdout(io.StringIO()):
+        answer = cli._confirm('Close all 2 positions at market? [y/N] ', False)
+    assert answer is (typed.strip() in ('y', 'Y'))
+    assert source.reads == 1
 
 
 # --------------------------------------------------------------------------- the three commands that ask
@@ -98,7 +126,7 @@ class TestTheCommandsThatAsk:
         acted, result = COMMANDS[command](stdin='y\n', tty=True)
         assert acted and result.stdin_reads == 1 and result.returncode == 0
 
-    @pytest.mark.parametrize('typed', ['n\n', '\n', 'no\n'])
+    @pytest.mark.parametrize('typed', ['n\n', '\n', 'no\n', 'yes\n', 'YES\n', 'yy\n'])
     def test_anything_else_on_a_terminal_does_nothing(self, command, typed):
         acted, result = COMMANDS[command](stdin=typed, tty=True)
         assert not acted and 'Cancelled' in result.text and result.returncode == 0
