@@ -20,6 +20,14 @@ HOW
     ``mmr`` command and the running stack are never touched. Each distinct invocation is run
     once and read by every test about it.
 
+    Two shapes of trader.yaml are used. The small one has the mode on its FIRST line and four
+    other keys: enough for everything about which mode, port and file a service is given.
+    The lines that READ and REWRITE the mode - the launcher's sed, the wizard's grep and sed -
+    are run on the shipped config_defaults/trader.yaml as well, the file a deployment has:
+    the key on line 19 of two hundred, holding what a wizard or a hand can leave there
+    (``Live``, ``~``, no value, quotes, a trailing comment). On the small file a rewrite of
+    line 1 only, or of a line the launcher wrote itself only, cannot be told from the real one.
+
     Two statements fail today and are stated as xfail(strict): an invocation that starts no
     service must not edit the configuration file (BUG-88: ``--cli`` rewrites a live stack's
     trader.yaml to paper) and the file named with ``--config`` must be the file the services
@@ -27,13 +35,15 @@ HOW
     into the file, follows, with the route by which it writes a mode that resolves live
     (BUG-87). Last: what keeps the sandbox itself closed.
 """
+import shutil
+
 import pytest
+import yaml
 
 from launch_mode_sandbox import (
-    AVAILABLE, LONG_LIVED, REST_OF_THE_YAML, SERVICES, Sandbox, container_services_are_up, services_are_up,
+    AVAILABLE, LONG_LIVED, REST_OF_THE_YAML, SERVICES, Sandbox, container_services_are_up, identity_resolved_without_a_variable,
+    lines_that_do_not_state_the_mode, mode_lines, mode_resolved_without_a_variable, services_are_up, shipped_template,
 )
-from trader.config import MMRConfig
-from trader.container import Container
 
 pytestmark = pytest.mark.skipif(not AVAILABLE, reason='bash scripts')
 
@@ -42,6 +52,23 @@ HOST_PORT = {'paper': '7497', 'live': '7496'}       # TWS / the gateway's host-s
 
 def first_line(path) -> str:
     return path.read_text().splitlines()[0]
+
+
+def as_far_as_the_gateway(box, *args, env=None):
+    """The launcher, run until its first look for the gateway and torn down there. By then
+    it has chosen the mode, exported it, rewritten the file and printed its banner; what a
+    whole start spends its two seconds on - the handshake, the services - is not waited for.
+    (Everything read from such a run was settled before that first look: the file, the
+    banner, the environment of the first probe.)"""
+    run = box.run(box.launcher, *args, env=env, until=lambda so_far: bool(so_far.probes()))
+    assert run.probes(), run.output
+    return run
+
+
+def exported_mode(run) -> str:
+    """The TRADING_MODE the launcher's children are given at the moment it looks for the
+    gateway - what every service launched after that inherits."""
+    return run.commands('nc')[0]['env'].get('TRADING_MODE', '<not exported>')
 
 
 def start(box, *args, env=None):
@@ -157,6 +184,152 @@ class TestTheModeEveryServiceIsGiven:
         _, run = started(('--live',))
         assert run.commands('docker.sh') == []
         assert [call['argv'] for call in run.commands('docker')] == [['info']]      # runtime detection only
+
+
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# The rewrite, on a file a deployment has
+# ═════════════════════════════════════════════════════════════════════════════════════════════
+# Every trader.yaml above has `trading_mode:` as its FIRST line, and the line says `paper` or
+# `live`. No deployment has that file. Theirs is the shipped config_defaults/trader.yaml, which
+# start_mmr.sh and the entrypoint copy into place: the key on line 19, below a comment block and
+# six other keys. And the line holds whatever the setup wizard was given - it validates nothing:
+# `Live`, `papr`, `~`, `null`, all pinned further down - or what a hand left: no value, quotes,
+# a trailing comment, a second line at the end of the file.
+#
+# Four wrong launchers passed every test of the three shell files: a rewrite of line 1 only; a
+# rewrite of a line `trading_mode: <lower-case word>` only; a wizard that reads the current mode
+# from line 1; a wizard that rewrites line 1 only. Against the real file the first leaves
+# `trading_mode: live` beside services launched with TRADING_MODE=paper, and the second leaves
+# `Live` and `~` (a null: live, BUG-87) where the stack is paper. "No rewrite", for every file
+# there is.
+#
+# WHAT IS STATED, for the shipped template with any of those on its mode line: after the
+# launcher has chosen its mode, EVERY line that states the key states that mode; a service
+# started later by hand - no TRADING_MODE - resolves that mode from the file; and no other line
+# of the file has changed.
+
+FLAGS_FOR = {'paper': (), 'live': ('--live',)}
+GATEWAY_PORT = {'paper': 4004, 'live': 4003}        # inside the container
+# (what the mode line says when the launcher finds it, the mode the launcher is then started in)
+LEFT_BY_THE_WIZARD = [      # it writes its answer as typed
+    pytest.param('trading_mode: Live', 'paper', id='Live, started paper'),
+    pytest.param('trading_mode: Live', 'live', id='Live, started live'),        # the same word, not as the launcher spells it
+    pytest.param('trading_mode: papr', 'live', id='papr, started live'),
+    pytest.param('trading_mode: ~', 'live', id='a tilde, started live'),
+    pytest.param('trading_mode: null', 'paper', id='null, started paper'),
+    pytest.param('trading_mode: paper live', 'live', id='two words, started live'),
+]
+LEFT_BY_A_HAND = [
+    pytest.param('trading_mode:', 'live', id='no value, started live'),
+    pytest.param('trading_mode: "live"', 'paper', id='live in double quotes, started paper'),
+    pytest.param("trading_mode: 'paper'", 'live', id='paper in single quotes, started live'),
+    pytest.param('trading_mode:    live', 'paper', id='live after four spaces, started paper'),
+    pytest.param('trading_mode: live   # was paper until the 3rd', 'paper', id='live and a trailing comment, started paper'),
+    pytest.param('trading_mode: paper\t', 'live', id='paper and a trailing tab, started live'),
+]
+AS_SHIPPED_OR_PLAIN = [
+    pytest.param('trading_mode: paper', 'live', id='paper as shipped, started live'),
+    pytest.param('trading_mode: live', 'paper', id='live, started paper'),
+]
+
+
+def assert_only_the_mode_changed(box, was: str, mode: str, mode_lines_expected: int = 1) -> None:
+    """The file now, against the text it had: every line that states the key states ``mode``
+    (as a YAML reader takes it - the launcher writes the line whole, a trailing comment is not
+    part of the statement), a service started by hand resolves ``mode`` from it, and every
+    other line is where it was, byte for byte."""
+    now = box.trader_yaml.read_text()
+    assert [yaml.safe_load(line) for line in mode_lines(box.trader_yaml)] == [{'trading_mode': mode}] * mode_lines_expected
+    assert resolved_without_a_variable(box) == mode
+    assert lines_that_do_not_state_the_mode(now) == lines_that_do_not_state_the_mode(was)
+    assert len(now.split('\n')) == len(was.split('\n'))
+    assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+
+
+@pytest.fixture(scope='module')
+def started_on_the_template(tmp_path_factory):
+    """(flags, the shipped template's mode line) -> (sandbox, the file as it was, run): one
+    WHOLE start each, read by every test about it."""
+    starts = {}
+
+    def get(flags, before):
+        key = (tuple(flags), before)
+        if key not in starts:
+            sandbox = Sandbox(tmp_path_factory.mktemp('launcher_template'))
+            sandbox.write_template(before)
+            was = sandbox.trader_yaml.read_text()
+            starts[key] = (sandbox, was, start(sandbox, *flags))
+        return starts[key]
+    return get
+
+
+class TestTheRewriteOnAFileADeploymentHas:
+    def test_the_shipped_template_is_not_the_file_the_tests_above_use(self):
+        """What makes this section worth having, held to the repository's own file: the
+        key is far from the first line, and other lines mention it."""
+        lines = shipped_template().split('\n')
+        assert lines.index('trading_mode: paper') >= 10                 # line 19 today
+        assert lines[0].startswith('#') and len(lines) > 150
+        assert sum('trading_mode' in line for line in lines) > 1        # a comment names the key too
+        assert yaml.safe_load(shipped_template())['trading_mode'] == 'paper'
+
+    # On the host: everything the wizard - a host tool - can leave, and a line with no value.
+    # The whole list, a hand's quotes and comments included, is run in the container (the same
+    # sed, a third of the time: no container runtime is looked for there). `live` and `~`
+    # turned to paper and the line as shipped turned to live are the three WHOLE starts below.
+    @pytest.mark.parametrize('before, mode', LEFT_BY_THE_WIZARD + LEFT_BY_A_HAND[:1])
+    def test_whatever_the_mode_line_says_it_states_the_launchers_mode_afterwards_and_nothing_else_moves(
+            self, box, before, mode):
+        box.write_template(before)
+        was = box.trader_yaml.read_text()
+        run = as_far_as_the_gateway(box, *FLAGS_FOR[mode])
+        # the launcher's mode: what it exports to every child, shows, and waits for the gateway on
+        assert exported_mode(run) == mode and run.banner('Trading mode:') == mode
+        assert run.probes()[0] == ('127.0.0.1', HOST_PORT[mode])
+        assert_only_the_mode_changed(box, was, mode)
+
+    @pytest.mark.parametrize('mode', ['paper', 'live'])
+    def test_every_line_that_states_the_mode_is_rewritten_and_a_key_that_only_begins_like_it_is_not(self, box, mode):
+        """A hand set the mode by appending the key at the end of the file instead of editing
+        line 19. YAML reads the LAST one - so that is the line a service started by hand
+        believes - and the key above it only begins with the same letters."""
+        other = 'live' if mode == 'paper' else 'paper'
+        box.write_template(f'trading_mode: {mode}',             # line 19 already agrees with the launcher; the last line does not
+                           below=f'\n# set by hand on the 3rd\ntrading_mode_was: {mode}\ntrading_mode: {other}\n')
+        was = box.trader_yaml.read_text()
+        assert resolved_without_a_variable(box) == other
+        run = as_far_as_the_gateway(box, *FLAGS_FOR[mode])
+        assert exported_mode(run) == mode
+        assert_only_the_mode_changed(box, was, mode, mode_lines_expected=2)
+        assert f'trading_mode_was: {mode}' in box.trader_yaml.read_text().split('\n')
+
+    @pytest.mark.parametrize('flags, before, mode', [
+        pytest.param((), 'trading_mode: live', 'paper', id='no flag, a template that said live'),
+        pytest.param(('--live',), 'trading_mode: paper', 'live', id='--live, the template as shipped'),
+        pytest.param((), 'trading_mode: ~', 'paper', id='no flag, a template the wizard left a tilde in'),
+    ])
+    def test_every_service_is_launched_in_the_mode_the_file_states_when_they_are_up(
+            self, started_on_the_template, flags, before, mode):
+        """The whole start: what each service was launched with, beside what the file a later
+        process reads now says. A rewrite that does nothing to the real file leaves the two
+        apart - the file `live`, the stack paper."""
+        box, was, run = started_on_the_template(flags, before)
+        told = {module: run.launches()[module]['env'].get('TRADING_MODE', '<not exported>')
+                for module in SERVICES + ('web.app',)}
+        assert told == {module: mode for module in SERVICES + ('web.app',)}
+        assert run.banner('Trading mode:') == mode and run.banner('Config:') == str(box.trader_yaml)
+        assert mode_lines(box.trader_yaml) == [f'trading_mode: {mode}']
+        assert_only_the_mode_changed(box, was, mode)
+
+    def test_a_launcher_that_finds_no_file_installs_the_shipped_template_and_rewrites_its_mode_line(self, box):
+        """A checkout whose ~/.config/mmr has no trader.yaml yet: the template is copied into
+        place and it is THAT file - line 19 - the mode goes into."""
+        box.install_config_defaults()
+        assert not box.trader_yaml.exists()
+        run = as_far_as_the_gateway(box, '--live')
+        assert exported_mode(run) == 'live'
+        assert box.trader_yaml.read_text() == shipped_template('trading_mode: live')
+        assert resolved_without_a_variable(box) == 'live'
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
@@ -324,6 +497,21 @@ class TestInsideTheContainer:
         assert arguments[:2] == ['--config', str(box.config_dir / 'pycron.yaml')]
         assert '--no-health-check' in arguments and arguments.count('-s') == 7
 
+    @pytest.mark.parametrize('before, mode', AS_SHIPPED_OR_PLAIN + LEFT_BY_THE_WIZARD + LEFT_BY_A_HAND)
+    def test_the_mode_line_of_a_file_shaped_like_the_mounted_one_states_the_containers_mode(self, box, before, mode):
+        """The file a container has is the shipped template (the entrypoint installs it into
+        the mounted ~/.config/mmr): the key on line 19, holding what the wizard or a hand left
+        there. Whatever that is, once the launcher has read the entrypoint's environment file
+        the line states the container's mode and nothing else in the file has moved."""
+        box.write_template(before)
+        was = box.trader_yaml.read_text()
+        gateway_port = GATEWAY_PORT[mode]
+        write_mmr_env(box, mode, gateway_port)
+        run = as_far_as_the_gateway(box)
+        assert exported_mode(run) == mode and run.probes()[0] == ('ib-gateway', str(gateway_port))
+        assert run.banner('Trading mode:') == mode and run.banner('Environment:') == 'Docker container'
+        assert_only_the_mode_changed(box, was, mode)
+
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
 # The setup wizard: the other way a mode gets into the file
@@ -349,10 +537,7 @@ def resolved_without_a_variable(box) -> str:
     ``MMRConfig.from_yaml`` - with every variable that reader consults out of the way. Not of
     the pure rule underneath it: a fix of BUG-87 may land in any of the three layers, and
     the markers below have to expire wherever it does."""
-    with pytest.MonkeyPatch.context() as patch:
-        for name in ('TRADER_CONFIG', *(key.upper() for key in MMRConfig()._FLAT_KEY_MAP)):
-            patch.delenv(name, raising=False)
-        return Container(str(box.trader_yaml)).config()['trading_mode']
+    return mode_resolved_without_a_variable(box.trader_yaml, box.home)
 
 
 class TestTheSetupWizard:
@@ -386,6 +571,92 @@ class TestTheSetupWizard:
         except ValueError:
             return                      # refusing to start on it is fine
         assert mode == 'paper'
+
+
+def wizard_on_the_shipped_template(box, typed_mode, current) -> str:
+    """``wizard`` on the file a deployment has: the shipped template with ``current`` on its
+    mode line (line 19). Returns that line afterwards; every other line of the file is held
+    to what it was, byte for byte (Enter at every other prompt keeps what the file had)."""
+    box.write_template(current)
+    was = box.trader_yaml.read_text()
+    run = ended(box, '--setup', stdin=typed_mode + '\n' + '\n' * 12)
+    assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+    assert run.launches() == {} and run.probes() == []          # the wizard starts nothing
+    now = box.trader_yaml.read_text()
+    assert lines_that_do_not_state_the_mode(now) == lines_that_do_not_state_the_mode(was)
+    assert not box.trader_yaml.with_name('trader.yaml.bak').exists()
+    [line] = mode_lines(box.trader_yaml)
+    return line
+
+
+class TestTheSetupWizardOnTheFileADeploymentHas:
+    """The wizard tests above run on a file whose mode is its first line. On the shipped
+    template the same answers have to find line 19 - to READ the current mode (what Enter
+    keeps, and what the prompt offers) and to WRITE the new one."""
+
+    @pytest.mark.parametrize('typed, current, written', [
+        ('live', 'trading_mode: paper', 'trading_mode: live'),
+        ('paper', 'trading_mode: live', 'trading_mode: paper'),
+        # over what an earlier run of the wizard, or a hand, left on the line
+        ('paper', 'trading_mode: Live', 'trading_mode: paper'),
+        ('paper', 'trading_mode: ~', 'trading_mode: paper'),
+        ('live', 'trading_mode: papr', 'trading_mode: live'),
+        ('live', 'trading_mode:', 'trading_mode: live'),
+        ('paper', 'trading_mode: "live"', 'trading_mode: paper'),
+    ])
+    def test_the_mode_typed_is_written_on_the_templates_mode_line_whatever_it_said(self, box, typed, current, written):
+        assert wizard_on_the_shipped_template(box, typed, current) == written
+        assert resolved_without_a_variable(box) == typed
+
+    @pytest.mark.parametrize('current, mode', [
+        ('trading_mode: live', 'live'),
+        ('trading_mode: paper', 'paper'),
+        ('trading_mode: Live', 'live'),                 # as the wizard wrote it for a capital L: still offered, still kept
+    ])
+    def test_enter_keeps_the_mode_the_templates_mode_line_has(self, box, current, mode):
+        """The current mode is read from wherever the line is. A wizard that looked for it
+        on the first line would find none, offer `paper`, and an operator pressing Enter
+        through the prompts of a live installation would be handed a paper file."""
+        assert wizard_on_the_shipped_template(box, '', current) == current
+        assert resolved_without_a_variable(box) == mode
+
+    def test_enter_on_a_line_with_no_value_writes_paper(self, box):
+        """Nothing to keep: the wizard's own default, the safe one."""
+        assert wizard_on_the_shipped_template(box, '', 'trading_mode:') == 'trading_mode: paper'
+
+    def test_every_answer_lands_on_the_templates_own_line_and_a_service_then_resolves_them(self, box):
+        """All eight prompts answered, on the shipped template: each answer is on the line of
+        its own key - the mode's, the accounts' and the ports' among them, none of them near
+        the top of the file - and no other line has moved. What a service then resolves from
+        the file is what was typed."""
+        box.write_template()
+        was = box.trader_yaml.read_text().split('\n')
+        answers = {
+            'trading_mode: paper': ('live', 'trading_mode: live'),
+            'ib_server_address: 127.0.0.1': ('10.9.8.7', 'ib_server_address: 10.9.8.7'),
+            "ib_paper_account: ''": ('DU555', 'ib_paper_account: DU555'),
+            "ib_live_account: ''": ('U555', 'ib_live_account: U555'),
+            'ib_paper_port: 7497': ('14004', 'ib_paper_port: 14004'),
+            'ib_live_port: 7496': ('14003', 'ib_live_port: 14003'),
+            "massive_api_key: ''": ('pk_scratch_1234', "massive_api_key: 'pk_scratch_1234'"),
+            'duckdb_path: ~/.local/share/mmr/data/mmr.duckdb': ('/srv/mmr/mmr.duckdb', 'duckdb_path: /srv/mmr/mmr.duckdb'),
+        }
+        assert all(was.count(line) == 1 for line in answers), 'the shipped template no longer has these eight lines'
+        run = ended(box, '--setup', stdin=''.join(typed + '\n' for typed, _ in answers.values()))
+        assert run.returncode == 0 and 'Setup complete' in run.output, run.output
+        assert box.trader_yaml.read_text().split('\n') == [answers[line][1] if line in answers else line for line in was]
+        assert identity_resolved_without_a_variable(box.trader_yaml, box.home) == ('live', 'U555', 14003, False)
+
+    def test_on_a_first_run_the_wizard_edits_the_template_the_launcher_has_just_installed(self, box):
+        """No ~/.config/mmr at all: the launcher copies the shipped defaults there, runs the
+        wizard on them and asks whether to start. With `n` it ends, and the file is the
+        template with the typed mode on its mode line."""
+        shutil.rmtree(box.config_dir)
+        box.install_config_defaults()
+        run = ended(box, stdin='live\n' + '\n' * 7 + 'n\n')
+        assert run.returncode == 0 and 'First run detected' in run.output and 'Setup complete' in run.output, run.output
+        assert run.launches() == {} and run.probes() == []
+        assert box.trader_yaml.read_text() == shipped_template('trading_mode: live')
 
 
 # ═════════════════════════════════════════════════════════════════════════════════════════════
