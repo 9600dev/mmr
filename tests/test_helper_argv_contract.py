@@ -172,25 +172,33 @@ _proposed_sizes = st.one_of(st.integers(min_value=1, max_value=2_000_000),
                       st.fixed_dictionaries({'amount': _proposed_sizes})),
        limit_price=st.one_of(st.none(), st.floats(min_value=1e-4, max_value=1e6, allow_nan=False)),
        venue=st.sampled_from([('', ''), ('ASX', 'AUD'), ('SEHK', 'HKD'), ('', 'USD')]),
-       confidence=st.sampled_from([0.0, 0.25, 0.7, 1.0]), mode=st.sampled_from(['host', 'container']))
+       confidence=st.sampled_from([0.0, 0.25, 0.7, 1.0]),
+       said=st.fixed_dictionaries({}, optional={
+           'reasoning': st.sampled_from(['breakout above the range', 'RSI 71 - fading', '- RSI 65\n- above its 200-day']),
+           'thesis': st.sampled_from(['range-break', 'mean reversion']),
+           'source': st.sampled_from(['llm', 'scanner']),
+           'group': st.sampled_from(['mining', 'tech'])}),
+       mode=st.sampled_from(['host', 'container']))
 def test_whatever_is_proposed_is_what_the_sdk_is_asked_to_record(action, symbol, size, limit_price, venue,
-                                                                 confidence, mode):
+                                                                 confidence, said, mode):
     """For EVERY proposal an agent names through the helper - both sides, with a size
-    in either unit or none, at the market or at a limit, for a venue or none, from
-    the host and through the container: `MMR.propose` is asked once, for that side
-    of that instrument, that size in that unit and that price type, and the answer
-    the agent gets names the same side. (A SELL recorded as a BUY is approved, by
-    whoever reviews the list, as the opposite of what was decided.)"""
+    in either unit or none, at the market or at a limit, for a venue or none, with
+    or without its reasoning, thesis, source and group, from the host and through
+    the container: `MMR.propose` is asked once, for that side of that instrument,
+    that size in that unit and that price type, with what was said about it, and
+    the answer the agent gets names the same side. (A SELL recorded as a BUY is
+    approved, by whoever reviews the list, as the opposite of what was decided.)"""
     exchange, currency = venue
     sdk = _recording_sdk(propose=lambda **kw: (7, None, None), proposal_detail=lambda proposal_id: {})
     helpers, fake = _helpers(sdk, mode)
     answer = asyncio.run(helpers.propose(symbol, action, limit_price=limit_price, confidence=confidence,
-                                         exchange=exchange, currency=currency, **size))
+                                         exchange=exchange, currency=currency, **size, **said))
     (call,) = sdk.made('propose')
     sent = dict(call.kwargs)
     execution = sent.pop('execution')
-    assert sent == dict(symbol=symbol, action=action, reasoning='', confidence=confidence, thesis='', source='manual',
-                        sec_type='STK', exchange=exchange, currency=currency, group='',
+    assert sent == dict(symbol=symbol, action=action, confidence=confidence, sec_type='STK', exchange=exchange,
+                        currency=currency, reasoning=said.get('reasoning', ''), thesis=said.get('thesis', ''),
+                        source=said.get('source', 'manual'), group=said.get('group', ''),
                         quantity=float(size['quantity']) if 'quantity' in size else None,
                         amount=float(size['amount']) if 'amount' in size else None)
     assert (execution.order_type, execution.limit_price) == (
@@ -307,6 +315,50 @@ def test_the_helper_never_deploys_an_auto_executing_strategy():
     assert argv[:4] == ['--json', 'strategies', 'deploy', 'orb_gld']
     assert '--auto-execute' not in argv and '--paper-only' in argv
     assert PARSER.parse_args(argv).auto_execute is False
+
+
+_SPELLS_A_FLAG = ['--market', '--all', '--quantity', '-q', '--limit', '--yes', '-momentum', '--approver-key']
+
+
+@pytest.mark.parametrize('text', _SPELLS_A_FLAG)
+def test_a_text_that_spells_a_flag_is_never_read_as_one(text):
+    """What an agent says ABOUT an order - a reasoning, a thesis, the reason of a
+    rejection - is text, often taken from what it read. Text that spells a flag
+    must not become that flag: `reject(42, reason="--all")` rejects proposal 42 or
+    nothing, never every pending proposal; a reasoning of `--market` does not
+    change the price type of the proposal. (TODAY the parser refuses the whole
+    command for such a word - the usage text comes back and nothing is recorded -
+    which satisfies this; passing the text through would too.)"""
+    pending = [SimpleNamespace(id=3, status='PENDING'), SimpleNamespace(id=4, status='PENDING')]
+    proposals = SimpleNamespace(get=lambda proposal_id: None, query=lambda status=None: list(pending))
+    sdk = RecordingSdk(_proposal_store=lambda: proposals, propose=lambda **kw: (7, None, None),
+                       proposal_detail=lambda proposal_id: {})
+    helpers, _ = _helpers(sdk)
+    asyncio.run(helpers.reject(42, reason=text))
+    asyncio.run(helpers.propose('BHP', 'BUY', quantity=300, limit_price=41.5, reasoning=text))
+    asyncio.run(helpers.propose('BHP', 'SELL', amount=5000.0, thesis=text))
+    assert [(call.args, call.kwargs) for call in sdk.made('reject')] in ([], [((42,), {'reason': text})])
+    for call in sdk.made('propose'):
+        said = call.kwargs['reasoning'] if call.kwargs['action'] == 'BUY' else call.kwargs['thesis']
+        execution = call.kwargs['execution']
+        assert said == text
+        assert (call.kwargs['action'], call.kwargs['quantity'], call.kwargs['amount'], execution.order_type,
+                execution.limit_price) in (('BUY', 300.0, None, 'LIMIT', 41.5), ('SELL', None, 5000.0, 'MARKET', None))
+    assert {call.name for call in sdk.calls if call.name in CAPABILITIES} <= {'reject', 'propose'}
+
+
+def test_today_a_one_word_text_that_begins_with_a_dash_costs_the_whole_command():
+    """TODAY, and a finding rather than a defence: the helper hands the text to the
+    parser as a separate word, so `propose(..., reasoning="-momentum")` is answered
+    with the CLI's usage text and NOTHING is recorded - while "- RSI 65" (a blank
+    in it) and "-" are taken as text."""
+    sdk = _recording_sdk(propose=lambda **kw: (7, None, None), proposal_detail=lambda proposal_id: {})
+    helpers, _ = _helpers(sdk)
+    refused = asyncio.run(helpers.propose('BHP', 'BUY', quantity=300, reasoning='-momentum'))
+    assert sdk.made('propose') == [] and refused['error'] == 'Failed to parse JSON' and 'usage: mmr propose' in refused['data']
+    for text in ('- RSI 65', '-'):
+        asyncio.run(helpers.propose('BHP', 'BUY', quantity=300, reasoning=text))
+    assert [call.kwargs['reasoning'] for call in sdk.made('propose')] == ['- RSI 65', '-']
 
 
 def test_the_escape_hatch_splits_like_a_shell_and_keeps_a_quoted_argument_whole():

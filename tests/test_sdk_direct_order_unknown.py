@@ -150,7 +150,8 @@ def test_an_intent_the_caller_names_is_the_one_on_the_wire_every_time():
 def test_the_cli_prints_the_unknown_verdict_and_exits_non_zero(side):
     sdk, rpc = _sdk(_never_answers(TimeoutError('RPC place_order_simple timed out after 30s')))
     result = run_mmr([side, 'BHP', '--limit', '41.5', '--quantity', '300', '--exchange', 'ASX', '--currency', 'AUD'], sdk)
-    intent = rpc.made('place_order_simple')[0].kwargs['client_intent_id']
+    (sent,) = rpc.made('place_order_simple')                       # one attempt: the CLI does not try again either
+    intent = sent.kwargs['client_intent_id']
     assert f'{side.upper()} BHP: failed' in result.flat
     assert f'UNKNOWN: direct order intent {intent}' in result.flat and 'reconcile before retrying' in result.flat
     assert not _says_nothing_was_sent(result.flat)
@@ -161,8 +162,42 @@ def test_in_json_mode_the_verdict_is_in_the_error_field():
     sdk, rpc = _sdk(_never_answers(ConnectionError('trader_service closed the connection')))
     result = run_mmr(['--json', 'buy', 'BHP', '--market', '--amount', '5000'], sdk)
     document = json.loads(result.stdout)
-    intent = rpc.made('place_order_simple')[0].kwargs['client_intent_id']
+    (sent,) = rpc.made('place_order_simple')
+    intent = sent.kwargs['client_intent_id']
     assert document['success'] is False and document['action'] == 'BUY' and document['symbol'] == 'BHP'
     assert document['error'] == (f'UNKNOWN: direct order intent {intent}: trader_service closed the connection; '
                                  f'reconcile before retrying')
     assert result.returncode == 1
+
+
+def _partial():
+    """The server's answer to a position-crossing order whose opening half it refused."""
+    result = SuccessFail.fail(error='PARTIAL: reduction of 300 submitted (order 1090); the opening remainder of 200 '
+                                    'was refused: require_proposal_approval')
+    result.execution_outcome = {'reduction': {'status': 'SUBMITTED', 'order_ids': [1090], 'quantity': 300.0},
+                                'opening': {'status': 'REFUSED', 'quantity': 200.0}}
+    return result
+
+
+ANSWERS = {
+    'placed': lambda: SuccessFail.success(),
+    'refused, nothing sent': lambda: SuccessFail.never_sent(error='refused: position concentration 14.2% exceeds 10%'),
+    'the reduction placed, the opening refused': _partial,
+    'unknown: the server said so': lambda: SuccessFail.fail(error='UNKNOWN: the broker receipt was not recorded'),
+    'failed for no stated reason': lambda: SuccessFail.fail(),
+}
+
+
+@pytest.mark.parametrize('answer', ANSWERS)
+@pytest.mark.parametrize('json_mode', [False, True], ids=['text', 'json'])
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_whatever_the_answer_the_cli_sends_the_order_once(side, json_mode, answer):
+    """Every answer the server can give a direct order - and the one it cannot give
+    (the RPC raises): the CLI hands the order to the order entry ONCE. A command
+    that tries again after "failed" has sent a second order whenever the first
+    failure was an UNKNOWN or a PARTIAL."""
+    sdk, rpc = _sdk(lambda **order: ANSWERS[answer]())
+    argv = [side, 'BHP', '--limit', '41.5', '--quantity', '300', '--exchange', 'ASX', '--currency', 'AUD']
+    result = run_mmr((['--json'] if json_mode else []) + argv, sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert result.returncode == (0 if answer == 'placed' else 1)

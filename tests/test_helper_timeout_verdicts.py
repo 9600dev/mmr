@@ -52,6 +52,8 @@ import json
 import subprocess
 
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 from ib_async import Contract
 
 from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGING_HELPERS,  # noqa: F401 (fixtures)
@@ -159,6 +161,70 @@ def test_a_command_that_ended_without_a_verdict_is_not_started_a_second_time(nam
         assert name == 'close_all_positions'             # the one helper that does not answer an expiry
     started = _state_changing(fake.runs)
     assert len(started) == 1, f'{len(started)} state-changing commands for one call: {[r.cli_argv for r in started]}'
+
+
+# What a command can leave on its two streams, verdicts included: the helper reads
+# it as text, and none of it is a reason to send the command again.
+_PRINTED = st.one_of(
+    st.sampled_from([
+        '', 'BUY BHP: success', 'Cancelled order 12345', 'Proposal #42 approved and executed. Order IDs: [1082]',
+        'BUY BHP: failed\n  UNKNOWN: direct order intent direct:5f1c0e: RPC place_order_simple timed out after 30s; '
+        'reconcile before retrying',
+        'Approve #42 failed: Proposal #42: order submission timed out — status UNKNOWN. The order may be live on the '
+        'broker.',
+        'Approve #42 failed: UNKNOWN: proposal #42: trader_service closed the connection',
+        'SELL GOOGL: failed\n  DEFERRED: SELL 7.5 not placed: all held are reserved by working reductions',
+        'Refused by role policy\nMMR_ROLE=proposer may not run this command',
+        'IB Gateway is not connected to IBKR servers\nIB session lost (1100)',
+        'Enable failed: RPC enable_strategy timed out after 125.0s',
+        'close-all-positions: confirmation required - pass --yes for non-interactive use',
+        'Traceback (most recent call last):\n  ...\nTimeoutError: RPC place_order_simple timed out after 30s',
+        '{"success": false, "message": "Deploy failed: the runtime did not acknowledge (timed out)"}',
+        '{"data": null, "error": "timed out", "timed_out": true}', '{"data": {"proposal_id": 7}}',
+        'usage: mmr [-h] ...', 'please retry', 'ERROR: try again', 'not connected',
+    ]),
+    st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789 #:;,.(){}"\'-_/=\n', max_size=80))
+
+
+@settings(max_examples=300, deadline=None)
+@given(name=st.sampled_from(sorted(STARTED)), stdout=_PRINTED, stderr=st.one_of(st.just(''), _PRINTED),
+       status=st.sampled_from([0, 1, 2, -9, 137]))
+def test_whatever_its_command_printed_a_helper_does_not_send_it_again(name, stdout, stderr, status):
+    """For EVERY state-changing helper and ANYTHING its command can print, with any
+    exit status - success, a refusal, the SDK's own UNKNOWN ("reconcile before
+    retrying"), the words "timed out", "failed" or "retry", a traceback, a document,
+    nothing: one state-changing command was started. A helper cannot know more than
+    the command told it, and re-sending an order whose verdict is UNKNOWN is the
+    duplicate the verdict warns of."""
+    module, fake = load_helpers(
+        respond=lambda run: subprocess.CompletedProcess(run.argv, status, stdout=stdout, stderr=stderr))
+    asyncio.run(STARTED[name](module.MMRHelpers))
+    started = _state_changing(fake.runs)
+    assert len(started) == 1, f'{len(started)} state-changing commands for one call: {[r.cli_argv for r in started]}'
+
+
+# The same statement on answers a person can read, each carrying the words a
+# helper might take for "it did not go through": deterministic, where the property
+# above draws.
+_READS_LIKE_TRY_AGAIN = {
+    'the SDK says UNKNOWN': ('BUY BHP: failed\n  UNKNOWN: direct order intent direct:5f1c0e: RPC place_order_simple '
+                             'timed out after 30s; reconcile before retrying'),
+    'the approval may be live': ('Approve #42 failed: Proposal #42: order submission timed out — status UNKNOWN. '
+                                 'The order may be live on the broker.'),
+    'the runtime did not answer': 'Enable failed: RPC enable_strategy timed out after 125.0s',
+    'a document that says retry': '{"success": false, "message": "the runtime did not acknowledge (timed out); retry"}',
+    'a traceback': 'Traceback (most recent call last):\n  ...\nTimeoutError: RPC place_order_simple timed out after 30s',
+    'not connected': 'ERROR: not connected - please retry',
+}
+
+
+@pytest.mark.parametrize('printed', _READS_LIKE_TRY_AGAIN)
+@pytest.mark.parametrize('name', STARTED)
+def test_an_answer_that_reads_like_try_again_is_not_taken_as_an_instruction(name, printed):
+    module, fake = load_helpers(respond=lambda run: subprocess.CompletedProcess(
+        run.argv, 1, stdout=_READS_LIKE_TRY_AGAIN[printed] + '\n', stderr=''))
+    asyncio.run(STARTED[name](module.MMRHelpers))
+    assert len(_state_changing(fake.runs)) == 1
 
 
 def test_the_counter_counts_what_changes_state_and_not_what_reads():
