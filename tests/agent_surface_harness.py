@@ -51,8 +51,10 @@ was never run to confirm them.
 from __future__ import annotations
 
 import argparse
+import asyncio
 import contextlib
 import importlib.util
+import inspect
 import io
 import itertools
 import logging
@@ -436,13 +438,56 @@ def load_helpers(mode: str = 'host', respond: Optional[Callable[[Run], Any]] = N
     model "set before the skill was loaded"."""
     spec = importlib.util.spec_from_file_location(f'mmr_helpers_under_test_{next(_serial)}', HELPERS_PATH)
     module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    with sealed():                                       # the module's own top-level code runs here
+        spec.loader.exec_module(module)
     module._DB_MARKER = NO_SUCH_MARKER
     module._exec_mode_cache = mode
     module._exec_mode_host_fallback_at = None
     fake = FakeSubprocess(respond)
     module.subprocess = fake
     return module, fake
+
+
+# A value for every REQUIRED parameter name a public helper has, so that each can
+# be called once without knowing it: see :func:`call_every_helper`.
+PLAUSIBLE_ARGUMENTS = {
+    'symbol': 'BHP', 'symbols': ['BHP', 'RIO'], 'ticker': 'BHP', 'name': 'mining', 'order_id': 12,
+    'proposal_id': 42, 'run_id': 7, 'run_ids': [7, 8], 'sweep_id': 3, 'expiration': '2027-01-15',
+    'strike': 250.0, 'right': 'C', 'quantity': 5, 'action': 'BUY', 'option_ticker': 'O:AAPL270115C00250000',
+    'url': 'https://example.com/a', 'query': 'bhp earnings', 'universe': 'portfolio',
+    'csv_file': '/tmp/symbols.csv', 'pair': 'EURUSD', 'from_currency': 'EUR', 'to_currency': 'USD',
+    'amount': 1000.0, 'command': 'universe list', 'strategy_path': 'strategies/orb.py',
+    'class_name': 'OpeningRangeBreakout', 'conids': [265598], 'manifest_path': '/tmp/nightly.yaml',
+    'param_grid': {'RANGE_MINUTES': [15, 30]},
+    'jobs': [{'strategy_path': 'strategies/orb.py', 'class_name': 'OpeningRangeBreakout', 'conids': [265598],
+              'params': {'RANGE_MINUTES': 30}}],
+}
+
+
+def call_every_helper() -> dict:
+    """helper name -> the commands it started (as :class:`Run`), every public
+    ``MMRHelpers`` method called once with its required arguments
+    (:data:`PLAUSIBLE_ARGUMENTS`, by name) and its defaults.
+
+    Sealed in itself (:func:`sealed`): a test module calls this while it is being
+    IMPORTED, to parametrize over the helpers - before any fixture exists. A
+    helper that reached past its recorder there would start its real command
+    (`uv run ... mmr cancel-all`) on the developer's machine."""
+    with sealed():
+        module, fake = load_helpers()
+        names = sorted(name for name, member in vars(module.MMRHelpers).items()
+                       if isinstance(member, staticmethod) and not name.startswith('_'))
+        started = {}
+        for name in names:
+            function = getattr(module.MMRHelpers, name)
+            required = [parameter for parameter, spec in inspect.signature(function).parameters.items()
+                        if spec.default is inspect.Parameter.empty]
+            unknown = [parameter for parameter in required if parameter not in PLAUSIBLE_ARGUMENTS]
+            assert not unknown, f'MMRHelpers.{name} needs {unknown}: add a plausible value to PLAUSIBLE_ARGUMENTS'
+            already = len(fake.runs)
+            asyncio.run(function(**{parameter: PLAUSIBLE_ARGUMENTS[parameter] for parameter in required}))
+            started[name] = fake.runs[already:]
+    return started
 
 
 # Every MMRHelpers method that changes something at the broker, in the proposal

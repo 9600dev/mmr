@@ -23,6 +23,10 @@ What is stated here does not mention that variable, except to take it away:
   stand-in (the control: the same install then does hand the command over);
 * nothing a test runs can start a process by any route the standard library has;
   an attempt is refused before anything starts and is not swallowed;
+* that holds for the helpers as well - also where a helper reaches past the
+  recorder the harness puts under it, while its module is being loaded, and in
+  the one place where helpers are called before any fixture exists (a sweep over
+  all of them, run when a test module is imported);
 * a command that was given no configuration finds one in a temporary directory;
 * every test module that uses the harness is sealed for the whole of each test.
 
@@ -324,6 +328,61 @@ def test_the_refusal_reaches_the_test_through_a_helper_and_its_worker_thread():
     module, _ = load_helpers(respond=InProcessMmr(sdk))
     with pytest.raises(LeftTheProcess):
         asyncio.run(module.MMRHelpers.cancel_all())
+
+
+def _past_its_recorder(module):
+    """What a helper amounts to that starts its command some other way than through
+    the ``subprocess`` name the harness replaces - a local import, an asyncio
+    subprocess: it has the real module back. Its command prefix is aimed at a
+    binary that cannot exist and its docker probe answers without asking, so that
+    a seal that failed would end in FileNotFoundError - never in `uv run ... mmr`."""
+    module.subprocess = subprocess
+    module._py_prefix = lambda: [Docker.BINARY, 'run', '--project', '/nonexistent/wp29']
+    module._container_running = lambda: False
+    return module
+
+
+def test_a_helper_that_reaches_past_its_recorder_is_stopped_like_the_cli():
+    """The recorder under a helper holds only while the helper uses it. Whatever a
+    helper starts some other way is stopped by the seal: through the text runner
+    (in a worker thread), and where a helper starts its command itself."""
+    module, fake = load_helpers()
+    _past_its_recorder(module)
+    with sealed() as attempts:
+        with pytest.raises(LeftTheProcess):
+            asyncio.run(module.MMRHelpers.cancel_all())
+        with pytest.raises(LeftTheProcess):
+            asyncio.run(module.MMRHelpers.close_all_positions())
+    assert fake.runs == [] and len(attempts) == 2
+    assert 'cancel-all' in attempts[0] and 'close-all-positions' in attempts[1]
+
+
+def test_calling_every_helper_is_sealed_although_it_runs_before_any_fixture(monkeypatch):
+    """``call_every_helper`` is run while a test module is being IMPORTED (it
+    parametrizes over the helpers): no fixture has sealed anything yet. It seals
+    itself - the first helper that reaches past its recorder ends it."""
+    real_loader = harness.load_helpers
+
+    def loader(*args, **kwargs):
+        module, fake = real_loader(*args, **kwargs)
+        return _past_its_recorder(module), fake
+
+    monkeypatch.setattr(harness, 'load_helpers', loader)
+    with pytest.raises(LeftTheProcess) as refusal:
+        harness.call_every_helper()
+    assert Docker.BINARY in str(refusal.value) and harness._seals == []
+
+
+def test_a_helper_module_that_starts_a_process_while_it_is_loaded_is_stopped(tmp_path, monkeypatch):
+    """Loading the helper module runs its top-level code, and that is code under test
+    like the rest: ``load_helpers`` seals it."""
+    edited = tmp_path / 'mmr_helpers.py'
+    edited.write_text(harness.HELPERS_PATH.read_text()
+                      + f'\nsubprocess.run([{Docker.BINARY!r}, "inspect", "-f", "{{{{.State.Running}}}}", _CONTAINER])\n')
+    monkeypatch.setattr(harness, 'HELPERS_PATH', edited)
+    with pytest.raises(LeftTheProcess):
+        load_helpers()
+    assert harness._seals == []
 
 
 def test_an_attempt_ends_the_session_with_the_status_of_a_failed_run():

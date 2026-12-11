@@ -40,9 +40,9 @@ from hypothesis import strategies as st
 
 import trader.mmr_cli as cli
 from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGING_HELPERS,  # noqa: F401 (fixtures)
-                                   AccountRpc, Holding, InProcessMmr, RecordingRpc, RecordingSdk, SentOrder, cli_rows,
-                                   command_of, desk, load_helpers, no_role_from_the_shell,
-                                   nothing_leaves_the_process, run_mmr, sdk_over)
+                                   AccountRpc, Holding, InProcessMmr, RecordingRpc, RecordingSdk, SentOrder,
+                                   call_every_helper, cli_rows, command_of, desk, load_helpers,
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 BUG_65 = pytest.mark.xfail(strict=True, reason=(
@@ -223,40 +223,13 @@ def test_the_proposal_that_is_recorded_is_for_the_side_that_was_named(desk, acti
     assert not {'place_order_simple', 'place_expressive_order', 'cancel_order', 'cancel_all'} & set(desk.rpc.names)
 
 
-def _plausible_arguments():
-    return {
-        'symbol': 'BHP', 'symbols': ['BHP', 'RIO'], 'ticker': 'BHP', 'name': 'mining', 'order_id': 12,
-        'proposal_id': 42, 'run_id': 7, 'run_ids': [7, 8], 'sweep_id': 3, 'expiration': '2027-01-15',
-        'strike': 250.0, 'right': 'C', 'quantity': 5, 'action': 'BUY', 'option_ticker': 'O:AAPL270115C00250000',
-        'url': 'https://example.com/a', 'query': 'bhp earnings', 'universe': 'portfolio',
-        'csv_file': '/tmp/symbols.csv', 'pair': 'EURUSD', 'from_currency': 'EUR', 'to_currency': 'USD',
-        'amount': 1000.0, 'command': 'universe list', 'strategy_path': 'strategies/orb.py',
-        'class_name': 'OpeningRangeBreakout', 'conids': [265598], 'manifest_path': '/tmp/nightly.yaml',
-        'param_grid': {'RANGE_MINUTES': [15, 30]},
-        'jobs': [{'strategy_path': 'strategies/orb.py', 'class_name': 'OpeningRangeBreakout', 'conids': [265598],
-                  'params': {'RANGE_MINUTES': 30}}],
-    }
-
-
 @functools.lru_cache(maxsize=None)
 def _every_helper_called() -> dict:
     """helper name -> the commands it started (as harness Runs), each helper called
-    once with its required arguments and its defaults."""
-    module, fake = load_helpers()
-    names = sorted(name for name, member in vars(module.MMRHelpers).items()
-                   if isinstance(member, staticmethod) and not name.startswith('_'))
-    started = {}
-    for name in names:
-        function = getattr(module.MMRHelpers, name)
-        supplied = _plausible_arguments()
-        required = [parameter for parameter, spec in inspect.signature(function).parameters.items()
-                    if spec.default is inspect.Parameter.empty]
-        unknown = [parameter for parameter in required if parameter not in supplied]
-        assert not unknown, f'MMRHelpers.{name} needs {unknown}: add a plausible value to _plausible_arguments()'
-        already = len(fake.runs)
-        asyncio.run(function(**{parameter: supplied[parameter] for parameter in required}))
-        started[name] = fake.runs[already:]
-    return started
+    once with its required arguments and its defaults. This runs while the module
+    is IMPORTED - before any fixture - so it is the harness's, and sealed there:
+    see `call_every_helper`."""
+    return call_every_helper()
 
 
 def _parsed(run):
