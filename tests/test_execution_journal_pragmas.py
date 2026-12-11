@@ -534,6 +534,53 @@ def test_the_connection_is_closed_only_by_a_thread_that_has_the_journal_to_itsel
             pass
 
 
+# A finding made while writing the tests above, with no BUG id yet. The lock
+# is re-entrant, so the one thread it does not keep out is the thread that is
+# already inside: asked for a second transaction from inside its first, that
+# thread's BEGIN is refused as the second thread's would be, the rollback that
+# follows undoes what the OUTER transaction wrote - and the outer one, whose
+# commit has nothing left to commit, returns as if it had succeeded. No caller
+# in trader/ asks for a transaction from inside one today (scanned 2026-12-12:
+# no `with ...transaction()` body calls `transaction()`, or a method of its
+# own class that opens one), so this is a trap and not a loss that is
+# happening.
+
+_A_TRANSACTION_ASKED_FOR_FROM_INSIDE_ONE = (
+    'NEW-WP-25-1: a transaction asked for from inside one, on the same thread, is refused and its rollback undoes '
+    'what the outer transaction wrote; the outer one still returns as if committed '
+    '(trader/data/execution_journal.py, ExecutionJournal.transaction: the lock is re-entrant, and the except arm '
+    'rolls back a transaction this call did not begin)')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_TRANSACTION_ASKED_FOR_FROM_INSIDE_ONE)
+def test_a_transaction_that_returns_is_committed_also_when_another_was_asked_for_from_inside_it(tmp_path):
+    """Whatever the inner one is told. For the outer one two answers are
+    right: it is told that it did not happen, or what it wrote is in the
+    file. Told nothing, with nothing written, is what the journal does."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    committed = _other_connection(journal)
+    try:
+        inner_was_told = 'nothing'
+        try:
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, ('outer',))
+                try:
+                    with journal.transaction() as inner:
+                        inner.execute(_A_CLAIM, ('inner',))
+                except sqlite3.Error as ex:
+                    inner_was_told = ex        # refused: right, as long as the outer one is not harmed
+            returned = True
+        except sqlite3.Error:
+            returned = False                   # the outer caller is told: one of the two right answers
+        on_file = [row[0] for row in committed.execute('SELECT intent_id FROM execution_intents')]
+        assert not returned or 'outer' in on_file, (
+            f'a transaction returned without an error and the file holds {on_file}; the transaction asked for '
+            f'from inside it was told {inner_was_told!r}')
+    finally:
+        committed.close()
+        journal.close()
+
+
 def test_close_ends_the_connection_and_may_be_called_twice(tmp_path):
     journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
     journal.close()
