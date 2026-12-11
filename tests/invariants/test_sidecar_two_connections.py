@@ -154,6 +154,15 @@ class Sidecar:
           ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('reservations', 0, 'U222')])
 @example([('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('highest-order-id', 0, 7),
           ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('highest-order-id', 0, 7)])
+# The same three steps when what the connection was told FIRST is an intent
+# that had ENDED: handed back and then taken up through the other connection,
+# its fate unknown and then resolved through it. (More at the end of this
+# file: "asked again about an intent that had ended".)
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'),
+          ('read', 0, 'close-1'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('read', 0, 'close-1')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
+          ('reserve', 0, 'open-1', (7, 1900), (4391, 'BUY', 100.5, False)), ('finish', 0, 'open-1', 'UNKNOWN'),
+          ('read', 0, 'open-1'), ('finish', 1, 'open-1', 'SUBMITTED'), ('read', 0, 'open-1')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(operation, min_size=1, max_size=30))
 def test_two_connections_are_told_exactly_what_one_would_have_been(operations):
@@ -1393,3 +1402,194 @@ def test_a_question_asked_again_after_the_other_connection_changed_the_answer_is
     for index, op in enumerate(operations):
         assert two[index] == one[index], (
             f'operation {index} {op} of {operations}: one connection is told {one[index]!r}, two {two[index]!r}')
+
+
+# ── asked again about an intent that had ENDED when it was first asked about ─
+#
+# Everything under "a question asked again" starts from one state: an open
+# CLAIMED, an exit SUBMITTING with an order out, a third intent never claimed.
+# What a connection is told FIRST about an intent is then "absent" or "in
+# flight", and no intent has a stored outcome - nothing above stores one. So a
+# journal that remembers an intent once it has read it ENDED ("an intent that
+# has ended does not change") passed this file one run in two - the generated
+# sequences reach it by chance - and one that remembers an intent once it has
+# read it with a stored outcome passed every run.
+#
+# An intent that has ended does change. One handed back for a retry is taken
+# up again. One whose order's fate was unknown is resolved. A broker order id
+# is reserved for it, or discarded. Read from memory, an intent is handed
+# back, or unknown, to a connection after another has taken it up or resolved
+# it; and it is without the broker order id another connection has reserved
+# for it since - which is how "this intent reserved no broker order, so
+# nothing was sent" comes to be said of an order that is out.
+#
+# Here the three steps start where an intent has ended: a named state, and
+# the claim itself asked again; then every way an order intent ends against
+# every write that changes what is read of it.
+
+# How trader_service ends an order intent, and the outcome it stores with it.
+_ENDINGS = ['SUBMITTED', 'PARTIAL', 'REJECTED', 'RETRYABLE', 'UNKNOWN']
+_OUTCOMES = [None,
+             {'opening': {'status': 'UNKNOWN', 'order_ids': [1900]}},
+             {'opening': {'status': 'SUBMITTED', 'order_ids': [1900]}},
+             {'reduction': {'status': 'SUBMITTED', 'order_ids': [1901]}, 'opening': {'status': 'REJECTED'}}]
+
+
+def _an_exit_handed_back_and_an_open_whose_fate_is_unknown(journal: ServerOrderJournal) -> None:
+    """Two intents that have ended: an exit refused for now and handed back
+    for a retry, no order sent; an open whose reply was lost, its order out
+    and what is known of it stored. (The third was never claimed.)"""
+    assert journal.claim('close-1', 'sell-40-bhp', 'U222') is True
+    journal.finish('close-1', 'RETRYABLE', error='RETRYABLE: DEFERRED behind a working stop')
+    assert journal.claim('open-1', 'buy-100-amd', 'DU111') is True
+    journal.reserve_order('open-1', 1900, 7, conid=4391, action='BUY', quantity=100.5, is_exit=False)
+    journal.finish('open-1', 'UNKNOWN', error='UNKNOWN: reply lost', outcome=_OUTCOMES[1])
+
+
+def _every_read_of_the_server_journal(_=None) -> dict:
+    """`_server_questions`, and the one way of asking for reservations it
+    leaves out: those of every account that are not settled."""
+    asked = _server_questions()
+    asked['list_reservations', 'every account, not settled'] = lambda journal: sorted(
+        journal.list_reservations(None), key=lambda row: (row['intent_id'], row['client_id'], row['order_id']))
+    return asked
+
+
+_AFTER_IT_HAD_ENDED = {
+    'took up the exit that was handed back': lambda journal, _: journal.claim('close-1', 'sell-40-bhp', 'U222'),
+    'resolved the open whose fate was unknown': lambda journal, _: journal.finish(
+        'open-1', 'SUBMITTED', outcome=_OUTCOMES[2]),
+    'reserved one more broker order id for the open that had ended': lambda journal, _: journal.reserve_order(
+        'open-1', 1902, 8, conid=4391, action='BUY', quantity=40.0, is_exit=False),
+    'discarded the broker order id of the open that had ended': lambda journal, _: journal.discard_order(
+        'open-1', 1900, 7),
+}
+
+
+@pytest.mark.parametrize('write', sorted(_AFTER_IT_HAD_ENDED))
+def test_an_intent_that_had_ended_asked_about_again_after_another_connection_wrote_is_read_from_the_file(write):
+    """An answer from memory is, here: an exit read as handed back after
+    another connection has taken it up; an open read as unknown after it was
+    resolved; an intent read without the broker order id reserved for it
+    since, or with one that was discarded."""
+    _asked_again(ServerOrderJournal, _an_exit_handed_back_and_an_open_whose_fate_is_unknown,
+                 _every_read_of_the_server_journal, _AFTER_IT_HAD_ENDED[write], f'another connection {write}')
+
+
+def test_between_them_the_writes_above_change_what_is_read_of_each_intent_that_had_ended():
+    """What the test above rests on: `get` of the exit that was handed back,
+    and of the open whose fate was unknown, is among the answers they change."""
+    changed = set()
+    for change in _AFTER_IT_HAD_ENDED.values():
+        changed.update(_answers_it_changes(ServerOrderJournal, _an_exit_handed_back_and_an_open_whose_fate_is_unknown,
+                                           _every_read_of_the_server_journal, change))
+    assert {('get', 'close-1'), ('get', 'open-1'), ('list_reservations', 'every account, not settled')} <= changed
+
+
+def test_an_intent_refused_because_it_had_ended_can_be_taken_up_once_another_connection_has_handed_it_back(shared):
+    """The claim itself, asked again. One connection is refused an intent
+    that ended with its order's fate unknown; another finds that the order
+    never reached the broker, discards its id and hands the intent back.
+    Refused a second time from what the first connection remembers, the
+    retry is never sent. (Above, under "what one connection remembers is not
+    an answer", the first refusal is of an intent in flight.)"""
+    journals = [shared(ServerOrderJournal), shared(ServerOrderJournal)]
+    _an_exit_handed_back_and_an_open_whose_fate_is_unknown(journals[0])
+    assert journals[0].claim('open-1', 'buy-100-amd', 'DU111') is False
+
+    journals[1].discard_order('open-1', 1900, 7)
+    journals[1].finish('open-1', 'RETRYABLE', error='RETRYABLE: the order never reached the broker')
+
+    assert journals[0].claim('open-1', 'buy-100-amd', 'DU111') is True, 'an intent handed back was refused its retry'
+    assert journals[1].claim('open-1', 'buy-100-amd', 'DU111') is False
+    for journal in journals:
+        row = journal.get('open-1')
+        assert (row['status'], row['orders']) == ('CLAIMED', [])
+
+
+_SETTLED, _NOT_SETTLED = 'its reservations settled', 'its reservations not settled'
+
+
+@st.composite
+def an_intent_that_had_ended_and_a_write_to_it(draw):
+    """(the intent; how it ended: status, its broker order ids, whether the
+    broker has since accounted for them, its stored outcome; a write to it
+    that changes what is read of it)."""
+    intent_id = draw(st.sampled_from(INTENTS))
+    status, outcome = draw(st.sampled_from(_ENDINGS)), draw(st.sampled_from(_OUTCOMES))
+    orders = draw(st.lists(order_identity, max_size=2, unique=True))
+    settled = draw(st.sampled_from([_SETTLED, _NOT_SETTLED])) if orders else _NOT_SETTLED
+    writes = [st.tuples(st.just('ended again'), st.sampled_from(_ENDINGS), st.sampled_from(_OUTCOMES)),
+              st.tuples(st.just('one more broker order id'), st.sampled_from([7, 8]),
+                        st.integers(min_value=1904, max_value=1907))]
+    if orders:
+        writes.append(st.tuples(st.just('a broker order id discarded'), st.sampled_from(orders)))
+    if orders and settled == _NOT_SETTLED:
+        writes.append(st.tuples(st.sampled_from(['a reservation settled', 'a reservation settled by an operator']),
+                                st.sampled_from(orders)))
+    if status == 'RETRYABLE' and not orders:
+        writes.append(st.just(('taken up again',)))
+    return intent_id, (status, orders, settled, outcome), draw(st.one_of(writes))
+
+
+# Each way of ending, by name: the two of the state above; an order that went
+# out, working and then accounted for; one whose reduction went out and whose
+# opening was refused; a refusal.
+@example(('close-1', ('RETRYABLE', [], _NOT_SETTLED, None), ('taken up again',)))
+@example(('close-1', ('RETRYABLE', [], _NOT_SETTLED, None), ('one more broker order id', 7, 1904)))
+@example(('open-1', ('UNKNOWN', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[1]), ('ended again', 'SUBMITTED', _OUTCOMES[2])))
+@example(('open-1', ('UNKNOWN', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[1]), ('a broker order id discarded', (7, 1900))))
+@example(('open-1', ('UNKNOWN', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[1]),
+          ('a reservation settled by an operator', (7, 1900))))
+@example(('open-1', ('SUBMITTED', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[2]), ('a reservation settled', (7, 1900))))
+@example(('open-1', ('SUBMITTED', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[2]), ('ended again', 'UNKNOWN', _OUTCOMES[1])))
+@example(('open-1', ('SUBMITTED', [(7, 1900)], _SETTLED, _OUTCOMES[2]), ('one more broker order id', 8, 1905)))
+@example(('open-1', ('SUBMITTED', [(7, 1900), (8, 1901)], _SETTLED, None), ('a broker order id discarded', (8, 1901))))
+@example(('stop-1', ('PARTIAL', [(8, 1901)], _NOT_SETTLED, _OUTCOMES[3]), ('ended again', 'PARTIAL', None)))
+@example(('stop-1', ('PARTIAL', [(8, 1901)], _SETTLED, _OUTCOMES[3]), ('one more broker order id', 8, 1906)))
+@example(('stop-1', ('REJECTED', [], _NOT_SETTLED, None), ('ended again', 'RETRYABLE', None)))
+@example(('stop-1', ('REJECTED', [], _NOT_SETTLED, None), ('one more broker order id', 7, 1907)))
+@settings(max_examples=40, deadline=None, suppress_health_check=list(HealthCheck))
+@given(an_intent_that_had_ended_and_a_write_to_it())
+def test_any_intent_that_had_ended_asked_about_again_after_any_write_to_it_is_read_from_the_file(case):
+    """For ALL the ways an order intent ends - submitted, half submitted,
+    refused, handed back, unknown; with broker order ids or without, and
+    those accounted for by the broker since or not; with a stored outcome or
+    without - and ALL writes to it through another connection that change
+    what is read of it (it is ended again, otherwise; one more broker order
+    id is reserved for it; one is discarded; a reservation of it is settled,
+    by evidence or by an operator; handed back, it is taken up): every
+    question the server journal answers, asked again by the connection that
+    had ended the intent and had asked before, is answered as the journal
+    holds it."""
+    intent_id, (status, orders, settled, outcome), write = case
+    account, fingerprint = _ACCOUNT_OF[intent_id], FINGERPRINTS[INTENTS.index(intent_id) % 2]
+
+    def ended(journal):
+        assert journal.claim(intent_id, fingerprint, account) is True
+        for client_id, order_id in orders:
+            journal.reserve_order(intent_id, order_id, client_id, conid=4036812, action='SELL', quantity=60.5,
+                                  is_exit=True)
+        journal.finish(intent_id, status, error='' if status == 'SUBMITTED' else f'{status}: why', outcome=outcome)
+        if settled == _SETTLED:
+            journal.settle_reservations([(intent_id, client_id, order_id) for client_id, order_id in orders])
+
+    def change(journal, _):
+        if write[0] == 'taken up again':
+            assert journal.claim(intent_id, fingerprint, account) is True
+        elif write[0] == 'ended again':
+            journal.finish(intent_id, write[1], error=f'{write[1]}: on a second look', outcome=write[2])
+        elif write[0] == 'one more broker order id':
+            journal.reserve_order(intent_id, write[2], write[1], conid=4036812, action='SELL', quantity=20.25,
+                                  is_exit=True)
+        elif write[0] == 'a broker order id discarded':
+            journal.discard_order(intent_id, write[1][1], write[1][0])
+        elif write[0] == 'a reservation settled':
+            journal.settle_reservations([(intent_id, *write[1])])
+        else:
+            journal.record_settlement(intent_id, *write[1], account=account, reason='never reached the broker',
+                                      actor='operator')
+
+    _asked_again(ServerOrderJournal, ended, _every_read_of_the_server_journal, change,
+                 f'another connection wrote {write} to {intent_id}, which had ended {status} with the broker order '
+                 f'ids {orders} ({settled}) and the outcome {outcome}')
