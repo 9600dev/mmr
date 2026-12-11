@@ -550,6 +550,25 @@ class TestWrittenCorrectlyIsInForceInEitherMode:
             assert trader is not REFUSED and on_the_account_it_was_told(trader, how)
             assert dataclasses.asdict(RiskLimits.load(str(site[1]))) == limits
 
+    # (added in review) The variable of the approval gate was tried as `true` and as `false`. The
+    # Container reads eight words as a flag, in any casing and with whitespace around them, and a
+    # Container that did not read `1`, `yes` or `on` for the live account - the file's `false`
+    # then stands, and the gate is off - passed this file and every other test.
+    SPELT = {True: ('true', '1', 'yes', 'on', 'TRUE', 'Yes', ' on\n'),
+             False: ('false', '0', 'no', 'off', 'False', 'NO', '\toff ')}
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('expected', [True, False], ids=['on', 'off'])
+    def test_every_spelling_of_a_flag_in_the_gates_variable_beats_the_file(self, site, how, expected):
+        for spelt in self.SPELT[expected]:
+            with told(how) as mode, pytest.MonkeyPatch.context() as patch:
+                patch.setenv('REQUIRE_PROPOSAL_APPROVAL', spelt)
+                trader = start(site, {**mode, GATE: not expected})
+                assert trader is not REFUSED and on_the_account_it_was_told(trader, how), repr(spelt)
+                assert trader.require_proposal_approval is expected and in_force(trader, GATE, expected), (
+                    f'{how}: REQUIRE_PROPOSAL_APPROVAL={spelt!r} over a file that says {not expected}: '
+                    f'the gate is {"on" if gate_is_on(trader) else "off"}')
+
 
 # ── ... and on a service that is UP ──────────────────────────────────────────────────────────
 # (added in review - nothing above this line was edited)
