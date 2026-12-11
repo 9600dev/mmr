@@ -90,15 +90,50 @@ def test_the_cli_buys_the_pair_typed(db, capsys, monkeypatch, spelling, base, qu
         IDEALPRO_PAIRS[(base, quote)], base, quote, 'IDEALPRO'), out
 
 
-@pytest.mark.parametrize('text', ['EUR.USD', 'c:eurusd', 'USD', 'EURUSD ', 'EURUSDX', 'EU', 'XXXYYY'])
+@pytest.mark.parametrize('text', ['USD', 'EURUSDX', 'EU', 'XXXYYY', 'EURXXX'])
 def test_a_text_that_names_no_pair_ib_knows_sends_no_order(db, text):
-    """Texts the parser does not turn into a pair IB lists (a dot, a lower-case prefix, the
-    account currency alone, a trailing space, seven letters, an unknown pair): refused, and
-    nothing reaches the order RPC."""
+    """Texts that name no pair under any reading (the account currency alone, seven letters,
+    two letters, an unknown pair, a currency IB does not list): refused, and nothing reaches
+    the order RPC - in particular a text is never cut down to a pair it does not spell."""
     service = service_for(db)
     with pytest.raises(ValueError, match='Could not resolve symbol'):
         sdk_for(service).buy(text, quantity=20_000, market=True, sec_type='CASH')
     assert service.orders == []
+
+
+@pytest.mark.parametrize('text', ['EUR.USD', 'c:eurusd', 'EURUSD '])
+def test_today_three_spellings_of_a_pair_the_parser_does_not_read_are_refused(db, text):
+    """TODAY, pinned by name: IB's own notation for the pair (`EUR.USD`), a lower-case `c:`
+    prefix and a trailing space are not turned into EUR/USD - the order is refused and nothing
+    is sent. A parser that read any of them as the pair they spell would be no defect; it
+    would have to revise this pin. What must hold either way: the order is for EUR.USD or it
+    is refused - never for another pair."""
+    service = service_for(db)
+    with pytest.raises(ValueError, match='Could not resolve symbol'):
+        sdk_for(service).buy(text, quantity=20_000, market=True, sec_type='CASH')
+    assert service.orders == []
+
+
+@pytest.mark.parametrize('hint', ['SMART', 'NYSE', 'IDEALPRO', 'idealpro'])
+def test_the_pair_is_asked_of_ib_on_idealpro_whatever_exchange_the_caller_hints(db, hint):
+    """A currency pair exists on IDEALPRO and nowhere else, so the question put to IB names
+    IDEALPRO - an exchange typed beside the pair (`resolve EURUSD --sectype CASH --exchange
+    SMART`, a `universe add` with a stray `--exchange`) does not travel into it, and the pair
+    is found. An ORDER for the pair on another exchange is refused: nothing is sent."""
+    service = service_for(db)
+    sdk = sdk_for(service)
+    rows = sdk.resolve('EURUSD', sec_type='CASH', exchange=hint)
+    asked, = service.ib_requests
+    assert (asked.symbol, asked.currency, asked.exchange, asked.secType) == ('EUR', 'USD', 'IDEALPRO', 'CASH')
+    assert [(row.conId, row.symbol, row.currency, row.exchange) for row in rows] == [
+        (12087792, 'EUR', 'USD', 'IDEALPRO')]
+    if hint.upper() != 'IDEALPRO':
+        with pytest.raises(ValueError, match='No exact contract'):
+            sdk.buy('EURUSD', quantity=20_000, market=True, sec_type='CASH', exchange=hint)
+    else:
+        sdk.buy('EURUSD', quantity=20_000, market=True, sec_type='CASH', exchange=hint)
+    assert [(order['contract'].conId, order['contract'].exchange) for order in service.orders] == (
+        [(12087792, 'IDEALPRO')] if hint.upper() == 'IDEALPRO' else [])
 
 
 def test_today_a_currency_hint_on_a_bare_base_names_the_quote_of_the_order_not_of_the_lookup(db):
