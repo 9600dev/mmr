@@ -188,6 +188,47 @@ def test_delete_confirmed_removes_that_universe_and_only_that_one(db, capsys, mo
 
 
 # ---------------------------------------------------------------------------
+# the universe NAME is a whole name
+# ---------------------------------------------------------------------------
+
+def test_delete_of_a_universe_leaves_the_universes_whose_names_hold_its_name(db, capsys, monkeypatch):
+    """`watch`, `watchlist` and `my_watch` exist. `universe delete watch`, confirmed, deletes the
+    universe of exactly that name: the two whose names start or end with it are still there,
+    rows and all."""
+    seed(db, watch=[definition(**BHP_ASX)], watchlist=[definition(**BHP_ADR)], my_watch=[definition(**AMD)])
+    monkeypatch.setattr('builtins.input', lambda prompt='': 'y')
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'delete', 'watch') == 'Deleted universe: watch'
+    assert names(db) == ['my_watch', 'watchlist']
+    assert stored(db, 'watchlist') == [definition(**BHP_ADR)] and stored(db, 'my_watch') == [definition(**AMD)]
+
+
+@pytest.mark.parametrize('name', ['watc', 'atch', 'watchlis', 'watchX', 'wtach'])
+def test_no_universe_command_takes_a_name_near_a_universe_for_that_universe(db, capsys, monkeypatch, name):
+    """`watch` and `watchlist` exist; the name typed is part of one of them, holds one, or is a
+    keystroke away - and is neither. `universe remove NAME BHP` and `universe show NAME` answer
+    that NAME is empty, `universe delete NAME`, confirmed, deletes nothing, and `universe add
+    NAME AMD` makes a universe of exactly that name: `watch` and `watchlist` hold what they
+    held throughout."""
+    watch, watchlist = [definition(**BHP_ASX), definition(**STM_PARIS)], [definition(**BHP_ADR)]
+    seed(db, watch=watch, watchlist=watchlist)
+
+    def untouched():
+        return stored(db, 'watch') == watch and stored(db, 'watchlist') == watchlist
+
+    removed = run_cli(RecordingMMR(), capsys, 'universe', 'remove', name, 'BHP')
+    assert untouched(), f'`universe remove {name} BHP` removed BHP from a universe of another name'
+    assert removed == f'Universe "{name}" is empty'
+    assert run_cli(RecordingMMR(), capsys, 'universe', 'show', name) == f'Universe "{name}" is empty'
+    monkeypatch.setattr('builtins.input', lambda prompt='': 'y')
+    run_cli(RecordingMMR(), capsys, 'universe', 'delete', name)
+    assert names(db) == ['watch', 'watchlist'], f'`universe delete {name}` deleted a universe'
+    assert untouched()
+    run_cli(RecordingMMR({'AMD': [definition(**AMD)]}), capsys, 'universe', 'add', name, 'AMD')
+    assert stored(db, name) == [definition(**AMD)], f'`universe add {name} AMD` did not make the universe {name}'
+    assert untouched(), f'`universe add {name} AMD` wrote into a universe of another name'
+
+
+# ---------------------------------------------------------------------------
 # add: the handler's own decisions
 # ---------------------------------------------------------------------------
 

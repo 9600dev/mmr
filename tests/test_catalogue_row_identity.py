@@ -464,6 +464,31 @@ def test_a_security_type_hint_that_is_only_near_a_stored_type_finds_no_row(db):
     assert accessor.resolve_symbol('AAPL', sec_type='STK') == [stock]
 
 
+def test_a_universe_name_that_is_only_near_a_stored_one_is_no_universe(db):
+    """The fourth part of a question, and the key of every write. `watch` and `watchlist` are
+    two universes; `watc`, `atch`, `watchlis`, `watchX` and `wtach` are none. A name that is
+    part of a universe's name, holds one or is a keystroke away from one reads no rows - as a
+    hint, by ticker and by conId, and from ``get`` - and deleting it deletes nothing. Each whole
+    name reads its own rows; inserting into `watc` makes a universe of that name and leaves
+    `watch` as it was; deleting `watch` leaves `watchlist`."""
+    accessor = accessor_for(db)
+    sydney, amd, adr = definition(**BHP_ASX), definition(**AMD), definition(**BHP_ADR)
+    accessor.update(Universe('watch', [sydney, amd]))
+    accessor.update(Universe('watchlist', [adr]))
+    assert accessor.resolve_symbol('BHP', universe='watch') == [sydney]
+    assert accessor.resolve_symbol('BHP', universe='watchlist') == [adr]
+    for name in ('watc', 'atch', 'watchlis', 'watchX', 'wtach'):
+        assert accessor.resolve_symbol('BHP', universe=name) == [], f'the universe hint {name!r} read a universe'
+        assert accessor.resolve_symbol(4036812, universe=name) == [], f'the universe hint {name!r} read a universe'
+        assert accessor.get(name).security_definitions == [], f'get({name!r}) read another universe'
+        accessor.delete(name)
+        assert accessor_for(db).list_universes() == ['watch', 'watchlist'], f'deleting {name!r} deleted a universe'
+    accessor.insert('watc', amd)
+    assert stored(db, 'watc') == [amd] and stored(db, 'watch') == [sydney, amd] and stored(db, 'watchlist') == [adr]
+    accessor.delete('watch')
+    assert accessor_for(db).list_universes() == ['watc', 'watchlist'] and stored(db, 'watchlist') == [adr]
+
+
 def test_today_the_catalogue_compares_a_ticker_and_a_security_type_as_written_too(db):
     """TODAY, pinned by name beside the exchange pin above: a ticker and a security type are
     compared character for character as well. Another case, a space before or after, the
@@ -723,10 +748,12 @@ def test_today_a_universe_compares_a_ticker_as_written():
 # conId and a text is a ticker, and either names a row only when it is the WHOLE
 # of that row's conId or ticker. An exchange names the row's route or its
 # listing venue, whole, and nothing else about the row (not a venue it is merely
-# valid on). A security type is the row's, whole. A hint that is not stated is
-# no condition. (A text with a dot is `TICKER.EXCHANGE` and is pinned above;
-# none is drawn here. Case and surrounding space are today's pins above; the
-# texts drawn here are upper case and unpadded.)
+# valid on). A security type is the row's, whole. A universe hint names ONE
+# universe by its whole name: only its rows answer, and a name that is no
+# universe's has none. A hint that is not stated is no condition. (A text with a
+# dot is `TICKER.EXCHANGE` and is pinned above; none is drawn here. Case and
+# surrounding space are today's pins above; the texts drawn here are upper case
+# and unpadded.)
 #
 # "Near" is what a lookup that is merely close would confuse: a proper part (a
 # prefix, a suffix, an inner piece) and one keystroke (a character more, one
@@ -760,7 +787,8 @@ NAME_PART, NAME_CHANGED = 'a part of its name', 'its name one keystroke away'
 EXCHANGE_PART = 'a part of its exchange'
 EXCHANGE_CHANGED = 'its exchange one keystroke away, or one it is only valid on'
 TYPE_PART, TYPE_CHANGED = 'a part of its security type', 'its security type one keystroke away'
-NEAR_SHAPES = (NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED, TYPE_PART, TYPE_CHANGED)
+UNIVERSE_NEAR = 'the name of a universe that holds it, in part or one keystroke away'
+NEAR_SHAPES = (NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED, TYPE_PART, TYPE_CHANGED, UNIVERSE_NEAR)
 SHAPES = (RIGHT,) + NEAR_SHAPES + (ANYTHING,)
 
 
@@ -781,12 +809,17 @@ def near_questions(draw, specs, universes, shape, tickers_only=False):
                         dropped from inside - for the exchange also a venue the instrument is
                         only VALID on, for the name also the number a digit ticker spells, as an
                         int; the rest right
+      the name of a universe ...
+                        a universe hint that is part of the name of a universe holding the
+                        instrument, or that name one keystroke away, and no universe's name;
+                        the rest right
       anything          every field drawn freely: right, near or from the pools
 
-    so that a near miss in one filter is never hidden by a miss in another. The universe hint
-    is absent or names a universe that holds the instrument (any universe in the last shape).
-    With ``tickers_only`` the name is always a text. The properties below ask one question of
-    EVERY shape in every example: how often a near miss is asked does not depend on the draw."""
+    so that a near miss in one filter is never hidden by a miss in another. Otherwise the
+    universe hint is absent or names a universe that holds the instrument (any universe in the
+    last shape). With ``tickers_only`` the name is always a text. The properties below ask one
+    question of EVERY shape in every example: how often a near miss is asked does not depend on
+    the draw."""
     about = draw(st.sampled_from([spec for held in universes.values() for spec in held]))
     symbol, con_id, own_type = about['symbol'], about['con_id'], about['sec_type']
     own_venues = [venue for venue in (about['exchange'], about['primary']) if venue]
@@ -815,7 +848,10 @@ def near_questions(draw, specs, universes, shape, tickers_only=False):
                     else some(venue_changes, only_valid_on) if shape == EXCHANGE_CHANGED else some(right_exchange))
     sec_type = draw(some(near_parts(own_type)) if shape == TYPE_PART else some(near_changes(own_type))
                     if shape == TYPE_CHANGED else some(right_type))
-    universe = draw(st.sampled_from(['', '', ''] + sorted(name for name, held in universes.items() if about in held)))
+    holders = sorted(name for name, held in universes.items() if about in held)
+    near_holders = sorted({near for name in holders for near in near_parts(name) + near_changes(name)}
+                          - set(universes))
+    universe = draw(some(near_holders) if shape == UNIVERSE_NEAR else some(['', '', ''] + holders))
     return question, exchange, universe, sec_type
 
 
@@ -845,7 +881,7 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
         questions += [('whole', whole, '', '', '') for whole in dict.fromkeys(
             key for row in everything for key in (row.symbol, row.conId))]
         for shape, question, exchange, universe, sec_type in questions:
-            scope = held[universe] if universe else everything
+            scope = held.get(universe, []) if universe else everything     # a name that is no universe's holds nothing
             expected = {row for row in scope if asked_for(row, question, exchange, sec_type)}
             for attempt in ('from the store', 'remembered'):
                 answer = accessor.resolve_symbol(question, exchange=exchange, universe=universe, sec_type=sec_type)
