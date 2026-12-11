@@ -191,7 +191,16 @@ def test_a_cached_option_is_never_traded_when_the_stock_was_asked_for(side, acti
 
 
 @pytest.mark.parametrize('side, action', [('buy', 'BUY'), ('sell', 'SELL')])
-def test_a_cached_option_is_traded_when_the_option_is_asked_for(side, action):
+def test_today_a_typed_option_order_trades_whichever_option_is_cached_under_the_ticker(side, action):
+    """Pin of today's behaviour, by name - not a statement of what is right.
+    `buy AAPL --sectype OPT` has no words for an expiry, a strike or a right,
+    so "the option" is whichever option the cache holds under the
+    underlying's ticker: nothing is resolved and nothing is compared. Every
+    option on one underlying shares that key (the register's G54, read for
+    non-stocks in correction 20); the portfolio cache escapes the collision
+    only when IB reports a local symbol. What the test does protect: the
+    order goes out on the cached contract with all of its fields, on the
+    side that was typed."""
     service = _Catalogue()
     sdk = sdk_over(service)
     sdk._contract_map = {'AAPL': SHORT_CALL}
