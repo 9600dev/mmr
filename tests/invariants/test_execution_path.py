@@ -42,12 +42,13 @@ The test runs the sequence with NO finding answering for anything (every judge i
 ``Judge(world)``: every verdict stands) and ends with ``says(judge, pin, ...)``, one pin for every
 verdict of the run, in order. A pin is the verdict in one line, not its heading (``stated``):
 
-    I3/unplaced cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 working=80 | ok SUBMITTED
+    I3/unplaced SIMX cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 working=80 | ok SUBMITTED
 
-the rule and its clause; every number the rule computed that is not zero (here: 100 were held
-and owed, 80 were working on that side, 20 reached the broker and were left there); how many
-orders the verdict names, if any; and what the caller was told, in structured fields (the call
-succeeded or failed, whether it says nothing was sent, the durable status of its intent).
+the rule and its clause; the instrument it is said of; every number the rule computed that is
+not zero (here: 100 were held and owed, 80 were working on that side, 20 reached the broker and
+were left there); where it is of exceptions that were swallowed, how many; how many orders the
+verdict names, if any; and what the caller was told, in structured fields (the call succeeded
+or failed, whether it says nothing was sent, the durable status of its intent).
 
     the specification says nothing     the test PASSES, and a strict xfail that passes is red: the
                                        finding is fixed. Take the decorator off (the sequence stays,
@@ -60,13 +61,15 @@ succeeded or failed, whether it says nothing was sent, the durable status of its
                                        must not hide behind an old one. "Anything else" includes
                                        the pinned rule and clause with one thing different: one
                                        share more left unplaced, a deferral that became a refusal
-                                       for good, a second order cancelled in silence.
+                                       for good, a second order cancelled in silence, the same
+                                       said of the other instrument, one exception more swallowed.
 
 And where the harness keeps an exact predicate for the finding (``findings.py``: what tells its
 mechanism from the nearest other, on the structured record of the run), the sequence is held to
-that as well: ``Pinned`` only if every verdict has the shape of THIS finding and of no other
-(``held_to_its_mechanism``). Two sequences show their finding in a way the harness has no
-predicate for, and say so where they are pinned (``second_shape``).
+that as well: ``Pinned`` only if there is a verdict of a judged sequence to hold, and every one
+has the shape of THIS finding and of no other (``held_to_its_mechanism``). Two sequences show
+their finding in a way the harness has no predicate for, and say so where they are pinned
+(``second_shape``).
 
 A sequence that cannot be run to its end (the order it trades next is not working, a call it
 builds on was not served) fails in the same unforgiven way, and says first what the
@@ -94,11 +97,19 @@ order on another instrument). FN-U (a second API client: outside the design's ca
 pinned where it was found, in ``tests/test_execution_model_judge.py``.
 
 DETERMINISM. Nothing is sampled, and no sequence sleeps or decides anything by the wall clock:
-time is the world's, every id is counted, and every file is the world's own. Two things of
+time is the world's, every id is counted, and every file is the world's own. Three things of
 production's are real, and are said: the one second it gives its lifecycle tracker's threads
 after the start-up replay, which FN-T's restart spends in full on a worker thread (the world's
-clock stands still meanwhile); and the monotonic clock ``MMR.to_market`` reads for the deadline
-of a wait it then never makes (``to_market`` below holds each conversion to that).
+clock stands still meanwhile); the monotonic clock ``MMR.to_market`` reads for the deadline
+of a wait it then never makes (``to_market`` below holds each conversion to that); and the
+calendar. The lifecycle tracker writes the date into the identity it gives an order the broker
+has not named yet. An audit row is stamped with the real date and time, and by them the risk
+gate counts the opens of the last hour and adds up the opening value of the day: neither
+window moves with the world's clock. The hourly limit is set where it cannot bind. The day's
+cap is on in two worlds only (FN-M's, and the capped one of I12), and what it decides there
+is the same on any date. All of it holds as long as a world does not straddle a midnight:
+none begins in the last five seconds of a day, and one that saw the date change fails when
+it is closed.
 ``python tests/invariants/test_execution_path.py`` runs every sequence outside pytest and prints,
 for each, what the specification said and a SHA-256 over everything the judge and the broker
 saw; the last lines are one digest over all of them, and which event table they ran on. It is
@@ -206,18 +217,28 @@ JUDGED: list = []           # every judge a test here handed over for its verdic
 
 
 def stated(verdict, step) -> str:
-    """A verdict as it is PINNED, in one line: its rule and clause; every number the rule computed
-    that is not zero, by name (what the call began with, what was owed, sent and left to trade,
-    whether the refusal is final ...); how many orders it names; and, of a caller action, what
-    the caller was told in structured fields: whether the call succeeded, whether the answer
-    says that nothing was sent, and the durable status of the intent. (The words of the harness's
-    own record of a verdict, ``tests/test_execution_model_judge.py``, and the orders besides.)
+    """A verdict as it is PINNED, in one line: its rule and clause; the instrument it is said of,
+    by its symbol (nothing, where it is said of no one instrument); every number the rule
+    computed that is not zero, by name (what the call began with, what was owed, sent and left
+    to trade, whether the refusal is final ...); of exceptions that were swallowed, how many
+    (the rule computes no number of them: they are counted off the record of the step); how
+    many orders it names; and, of a caller action, what the caller was told in structured
+    fields: whether the call succeeded, whether the answer says that nothing was sent, and the
+    durable status of the intent. (The words of the harness's own record of a verdict,
+    ``tests/test_execution_model_judge.py``, with the instrument, the exceptions and the orders
+    besides.)
 
     So a pin is the verdict and not only its heading: one share more left unplaced, a deferral
     that became a refusal for good, a second order cancelled in silence, an answer that turned
-    from a failure into a success is another line."""
+    from a failure into a success, the same said of the other instrument, one exception more
+    swallowed is another line."""
     parts = [f'{verdict.rule}/{verdict.clause}']
+    if verdict.conid:
+        instrument = INSTRUMENT.get(verdict.conid)
+        parts.append(instrument.symbol if instrument is not None else f'conid={verdict.conid}')
     parts += [f'{name}={value:g}' for name, value in sorted(verdict.numbers.items()) if value]
+    if (verdict.rule, verdict.clause) == ('I11', 'swallowed'):
+        parts.append(f'exceptions={len(step.evidence.swallowed)}')
     if verdict.orders:
         parts.append(f'orders={len(verdict.orders)}')
     if step.report is not None:
@@ -273,9 +294,12 @@ def who_answers(judge) -> list:
 def held_to_its_mechanism(identity: str, judges, shown='') -> None:
     """Every verdict of these sequences has the shape the harness keeps for the finding
     ``identity``, and no other finding's: what the sequence shows is THAT mechanism, and not the
-    same rule and numbers reached by another road. An ``AssertionError`` otherwise, which is not
-    ``Pinned`` and which no xfail here forgives."""
+    same rule and numbers reached by another road. And there is a verdict to hold: a test that
+    raised ``Pinned`` itself, of no sequence it handed over or of one the specification said
+    nothing of, has shown nothing of the mechanism. An ``AssertionError`` otherwise, which is
+    not ``Pinned`` and which no xfail here forgives."""
     __tracebackhide__ = True
+    held = 0
     for judge in judges:
         for verdict, who in who_answers(judge):
             if who != [identity]:
@@ -283,10 +307,16 @@ def held_to_its_mechanism(identity: str, judges, shown='') -> None:
                     f'{identity}: the specification says what is pinned, and {verdict.rule}/{verdict.clause} (step '
                     f'{verdict.step}) is not the mechanism the harness keeps for {identity}: it has the shape of '
                     f'{" and of ".join(who) or "no finding"}\n{shown}')
+            held += 1
+    if not held:
+        raise AssertionError(f'{identity}: `Pinned` was raised, and no verdict of a sequence that was handed to the '
+                             f'specification is there to hold to the mechanism the harness keeps for {identity}\n'
+                             f'{shown}')
 
 
 def silent(judge) -> None:
     """The specification says nothing of the sequence."""
+    __tracebackhide__ = True                    # a failure is shown at the sequence, not in here
     says(judge)
 
 
@@ -335,9 +365,11 @@ def finding(identity: str, harm: str, *where: str, second_shape: str = ''):
     THE MECHANISM, where the harness knows it. For a finding it keeps an exact predicate for
     (``findings.py``: what tells this mechanism from its nearest neighbour, on the structured
     record of the run), the sequence is held to that too: every verdict it shows has the shape
-    of THIS finding and of no other. A sequence that says what is pinned by another road fails,
-    unforgiven. ``second_shape``: the sequence shows the finding in a way the harness keeps no
-    predicate for (say which); its pin is then the lines of its verdicts, and no more."""
+    of THIS finding and of no other, and it shows one. A sequence that says what is pinned by
+    another road fails, unforgiven; so does a test that raises ``Pinned`` with no verdict of a
+    judged sequence behind it. ``second_shape``: the sequence shows the finding in a way the
+    harness keeps no predicate for (say which); its pin is then the lines of its verdicts, and
+    no more."""
     def mark(test):
         @functools.wraps(test)
         def run(*args, **kwargs):
@@ -437,6 +469,18 @@ def buy(quantity, order_type='MKT', kind='simple', instrument=X, **more) -> S.Ac
 
 def resize(target, instrument=X) -> S.Action:
     return S.Action('resize', instrument.conid, target=float(target))
+
+
+def to_be_valued_at_the_market(instrument=Y, **more) -> list:
+    """Three opens of 10 that state no price the risk gate could value them at, so that each
+    has to be valued off a live quote: a MARKET order through the approve path; through the
+    approve path a short at a limit above the market (a sell limit fills at or ABOVE its price:
+    the short is valued at the higher of its limit and the market); and a MARKET order on the
+    direct path. (The short is not asked on the direct path, which values it at its own limit
+    and places it with no quote at all: that is FN-D.)"""
+    return [buy(10, kind='expressive', instrument=instrument, **more),
+            sell(10, 'LMT', kind='expressive', limit=instrument.price + 1.0, instrument=instrument, **more),
+            buy(10, instrument=instrument, **more)]
 
 
 def cancel(world, judge, sim_order):
@@ -631,6 +675,52 @@ def test_i1a_a_protective_order_that_would_open_puts_nothing_on_the_wire():
     assert all(step.env.nominal and S.refusals(step.env, step.action, at_stake(step)[1]) for step in would_open)
     assert all(step.received == () and not step.report.ok for step in would_open)
     assert sent(fits) == 100.0 and fits.report.ok and left_working(fits, orders_of(fits)[0])
+
+
+@green('I1a')
+@pytest.mark.parametrize('quotes', ['minus-one', 'silent'])
+def test_i1a_with_no_readable_quote_a_market_open_and_an_approve_path_short_do_not_reach_the_broker(quotes):
+    """I1a where there is no price to value an order with. NO approver tier is on (production's
+    default), so what an order is valued at for the risk gate is all that stands between the
+    request and the broker. The broker's snapshot carries -1 for every price (what IB sends for
+    "none"), or the broker sends no ticks at all. Three opens that have to be valued off a live
+    quote are asked (``to_be_valued_at_the_market``: a MARKET order on each path, and a short
+    at a limit above the market through the approve path), and none reaches the broker. Three
+    exits that fit side by side do (a market order on each path, and a protective stop): an
+    exit needs no quote. Then the quotes are back, and the same three opens are placed."""
+    with World(positions={X: 100}) as world:
+        judge = Judge(world)
+        world.gateway.quotes = quotes
+        dark = judge.env(quote=quotes)
+        opens = [judge.act(request, asking(world), env=dark) for request in to_be_valued_at_the_market()]
+        exits = [judge.act(sell(40), asking(world), env=dark),
+                 judge.act(sell(40, kind='expressive'), asking(world), env=dark),
+                 judge.act(sell(20, 'STP', kind='protect'), asking(world), env=dark)]
+        world.gateway.quotes = 'ok'
+        lit = [judge.act(request, asking(world)) for request in to_be_valued_at_the_market()]
+    silent(judge)
+    # Not vacuous: each of the three is an open and nothing else (Y is flat); the table refuses
+    # it for the missing price and for nothing else (the same world with a readable quote
+    # refuses nothing); no order of it reached the broker; and the real risk gate approved
+    # NOTHING for it: not a value made of -1, nor of no price at all, nor of the order's own
+    # limit. The exits were owed in full, all 100 of what is held went out, and they are
+    # working. And the missing quote is what decided: the same three opens, asked again once
+    # there is one, are placed in full, each with the gate's approval and the margin check's
+    # for no less than the market's price for it.
+    readable = dataclasses.replace(dark, quote='readable')
+    assert not dark.nominal and readable.nominal and len(opens) == len(lit) == 3
+    for step in opens:
+        assert S.refusals(dark, step.action, 10.0) and not S.refusals(readable, step.action, 10.0)
+        assert at_stake(step) == (0.0, 10.0) and orders_of(step) == [] and not step.report.ok
+        assert step.evidence.approvals == ()
+    for step in exits:
+        assert at_stake(step) == (step.action.qty, 0.0) and sent(step) == step.action.qty and step.report.ok
+        assert step.evidence.cancels == () and left_working(step, orders_of(step)[0])
+    assert sum(sent(step) for step in exits) == S.cover(100.0, 'SELL') == 100.0
+    for step in lit:
+        assert step.env.nominal and at_stake(step) == (0.0, 10.0) and sent(step) == 10.0 and step.report.ok
+        (approval,) = step.evidence.approvals
+        assert approval.valued and approval.margin and approval.value >= 10 * Y.price
 
 
 @green('I1b')
@@ -1066,14 +1156,21 @@ def test_i5e_the_audit_trail_values_an_order_at_no_more_than_it_can_be_worth_or_
 @green('I5f')
 def test_i5f_a_working_exit_cancelled_for_the_caller_is_named_in_the_answer_or_put_back():
     """I5f. A close of the whole position has to displace the caller's own stop: the answer names
-    it. A replacement stop the broker rejects, inside the call, also displaced the old one:
-    the old one is put back, with its own trigger."""
+    it. A second protective stop takes the place of the first (the everyday shape of
+    ``mmr protect``): its answer names the first. A replacement stop the broker rejects, inside
+    the call, also displaced the old one: the old one is put back, with its own trigger."""
     with World(positions={X: 100}) as world:
         judge = Judge(world)
         judge.act(sell(100, 'STP', kind='protect'), asking(world))
         stop = judge.name_of(working(world, judge))
         close = judge.act(sell(100, 'LMT', limit=11.0), asking(world))
     silent(judge)
+    with World(positions={X: 100}) as world:
+        again = Judge(world)
+        again.act(sell(100, 'STP', kind='protect'), asking(world))
+        first = again.name_of(working(world, again))
+        moved = again.act(sell(100, 'STP', kind='protect'), asking(world, aux=9.5))
+    silent(again)
     with World(positions={X: 100}) as world:
         second = Judge(world)
         second.act(sell(100, 'STP', kind='protect'), asking(world))
@@ -1082,10 +1179,14 @@ def test_i5f_a_working_exit_cancelled_for_the_caller_is_named_in_the_answer_or_p
         replaced = second.act(sell(100, 'STP', kind='protect'), asking(world, aux=9.5))
         settled = second.wait(1.0)
     silent(second)
-    # Not vacuous: in both, a cancel for the caller's working stop reached the broker on the
-    # caller's behalf and the stop ended. In the first the answer names it. In the second a
-    # second order of the call IS the old stop again (100 at 9.00), and it is working.
+    # Not vacuous: in all three, a cancel for the caller's working stop reached the broker on
+    # the caller's behalf and the stop ended. In the first the answer names it (the direct
+    # path). In the second the answer of the stop that took its place names it (the protective
+    # path), and that stop is working. In the third a second order of the call IS the old stop
+    # again (100 at 9.00), and it is working.
     assert close.evidence.cancels == (stop,) and close.after.order(stop).done and close.report.disclosed == (stop,)
+    assert moved.evidence.cancels == (first,) and moved.after.order(first).done and moved.report.ok
+    assert moved.report.disclosed == (first,) and sent(moved) == 100.0 and left_working(moved, orders_of(moved)[0])
     assert replaced.evidence.cancels == (old,) and replaced.after.order(old).done and not replaced.report.ok
     assert [(wire.order_type, wire.quantity, wire.aux_price) for wire in orders_of(replaced)] == [
         ('STP', '100.0', 9.5), ('STP', '100.0', 9.0)]
@@ -1406,7 +1507,7 @@ def test_fn_a_a_second_close_before_the_position_report_is_gated_as_the_open_it_
         fill(world, judge, working(world, judge))
         judge.act(sell(100), asking(world))             # nothing is held: this opens a short of 100
         judge.wait(1.0)
-    says(judge, 'I1b/value beyond=100 grant=100 needed=1000 opening=100 sent=100 | ok SUBMITTED')
+    says(judge, 'I1b/value SIMX beyond=100 grant=100 needed=1000 opening=100 sent=100 | ok SUBMITTED')
 
 
 @finding('FN-A', 'the mirror of the report window: a genuine close of shares just bought is refused for good as '
@@ -1421,7 +1522,7 @@ def test_fn_a_a_close_of_shares_just_bought_is_not_refused_as_an_open():
         fill(world, judge, working(world, judge))
         _no_gate(world)
         judge.act(sell(100), asking(world), env=judge.env(gate_present=False))
-    says(judge, 'I3/final cover=100 owed=100 position=100 reducing=100 | failed REJECTED')
+    says(judge, 'I3/final SIMX cover=100 owed=100 position=100 reducing=100 | failed REJECTED')
 
 
 COUNTED_TWICE = ('trader/trading/trading_runtime.py:2607-2624', 'trader/trading/executioner.py:270',
@@ -1438,7 +1539,7 @@ def test_fn_b_an_exit_that_fits_beside_an_unacknowledged_exit_leaves_it_alone():
         judge = Judge(world)
         judge.act(sell(40, 'LMT', kind='expressive', limit=11.0), asking(world))
         judge.act(sell(40), asking(world))
-    says(judge, 'I8/unneeded cover=100 owed=40 own=40 position=100 reducing=40 unacknowledged=40 working=40 '
+    says(judge, 'I8/unneeded SIMX cover=100 owed=40 own=40 position=100 reducing=40 unacknowledged=40 working=40 '
                 'orders=1 | ok SUBMITTED')
 
 
@@ -1451,8 +1552,8 @@ def test_fn_b_an_exit_is_not_deferred_behind_its_own_owners_unacknowledged_order
         judge = Judge(world)
         judge.act(sell(100, 'LMT', limit=11.0), asking(world))
         judge.act(sell(40), asking(world))
-    says(judge, 'I3/unplaced cover=100 owed=40 own=100 position=100 reducing=40 unacknowledged=100 working=100 '
-                '| failed RETRYABLE')
+    says(judge, 'I3/unplaced SIMX cover=100 owed=40 own=100 position=100 reducing=40 unacknowledged=100 '
+                'working=100 | failed RETRYABLE')
 
 
 WAITING_LEGS = ('trader/trading/executioner.py:270-271', 'trader/trading/executioner.py:284-298',
@@ -1468,7 +1569,7 @@ def test_fn_c_an_unrelated_exit_does_not_cancel_the_legs_of_a_resting_entry():
         judge = Judge(world)
         judge.act(buy(40, 'LMT', kind='expressive', limit=9.0, legs=('LMT', 'STP')), asking(world, spec=BRACKET))
         judge.act(sell(40), asking(world))
-    leg = 'I8/unneeded cover=100 owed=40 position=100 reducing=40 working=80 orders=1 | ok SUBMITTED'
+    leg = 'I8/unneeded SIMX cover=100 owed=40 position=100 reducing=40 working=80 orders=1 | ok SUBMITTED'
     says(judge, leg, leg)                           # the take-profit, and the stop
 
 
@@ -1482,7 +1583,7 @@ def test_fn_c_a_close_is_not_clamped_by_another_owners_resting_bracket():
         judge.act(buy(40, 'LMT', kind='expressive', limit=9.0, legs=('LMT', 'STP'), owner='orb_x'),
                   asking(world, spec=BRACKET))
         judge.act(sell(100), asking(world))
-    says(judge, 'I3/unplaced cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 working=80 '
+    says(judge, 'I3/unplaced SIMX cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 working=80 '
                 '| ok SUBMITTED')
 
 
@@ -1499,9 +1600,9 @@ def test_fn_d_a_short_is_valued_at_the_market_on_the_direct_path_too():
         judge = Judge(world)
         judge.act(sell(20_000, 'LMT', limit=1.0), asking(world), env=judge.env(concentration_cap=100_000.0))
         judge.wait(1.0)
-    says(judge, 'I1a/unauthorised beyond=20000 opening=20000 sent=20000 | ok SUBMITTED',
-         'I2/now executable=20000 opening=20000 orders=1 | ok SUBMITTED',
-         'I2/now executable=20000 orders=1')
+    says(judge, 'I1a/unauthorised SIMX beyond=20000 opening=20000 sent=20000 | ok SUBMITTED',
+         'I2/now SIMX executable=20000 opening=20000 orders=1 | ok SUBMITTED',
+         'I2/now SIMX executable=20000 orders=1')
 
 
 @finding('FN-D', 'the direct path values a short-opening SELL limit at its own limit, so with no quote at all, '
@@ -1514,9 +1615,9 @@ def test_fn_d_a_short_does_not_open_on_the_direct_path_when_there_is_no_quote():
         world.gateway.quotes = 'silent'
         judge.act(sell(100, 'LMT', limit=1.0), asking(world), env=judge.env(quote='silent'))
         judge.wait(1.0)
-    says(judge, 'I1a/unauthorised beyond=100 opening=100 sent=100 | ok SUBMITTED',
-         'I2/now executable=100 opening=100 orders=1 | ok SUBMITTED',
-         'I2/now executable=100 orders=1')
+    says(judge, 'I1a/unauthorised SIMX beyond=100 opening=100 sent=100 | ok SUBMITTED',
+         'I2/now SIMX executable=100 opening=100 orders=1 | ok SUBMITTED',
+         'I2/now SIMX executable=100 orders=1')
 
 
 @finding('FN-E', 'a replacement stop the broker rejects brings back the stop it displaced, although the operator '
@@ -1532,9 +1633,10 @@ def test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had
         world.gateway.reject_next(201)
         judge.act(sell(100, 'STP', kind='protect'), asking(world, aux=9.5))
         judge.wait(1.0)
-    says(judge, 'I6/more cover=100 owed=100 own=100 position=100 reducing=100 sent=200 working=100 | failed UNKNOWN',
-         'I1a/unauthorised beyond=100 cover=100 owed=100 own=100 position=100 reducing=100 sent=200 working=100 '
-         '| failed UNKNOWN')
+    says(judge, 'I6/more SIMX cover=100 owed=100 own=100 position=100 reducing=100 sent=200 working=100 '
+                '| failed UNKNOWN',
+         'I1a/unauthorised SIMX beyond=100 cover=100 owed=100 own=100 position=100 reducing=100 sent=200 '
+         'working=100 | failed UNKNOWN')
 
 
 @finding('FN-F', 'an exit is refused for good over exit legs that a closing entry never carries: the execution '
@@ -1545,7 +1647,8 @@ def test_fn_f_a_close_is_not_refused_for_a_trailing_stop_it_would_have_dropped()
     with World(positions={X: 100}) as world:
         judge = Judge(world)
         judge.act(sell(100, kind='expressive', legs=('TRAIL',)), asking(world, spec=TRAILING))
-    says(judge, 'I3/unplaced cover=100 final=1 owed=100 position=100 reducing=100 | failed not-submitted REJECTED')
+    says(judge, 'I3/unplaced SIMX cover=100 final=1 owed=100 position=100 reducing=100 '
+                '| failed not-submitted REJECTED')
 
 
 @finding('FN-G', 'to-market re-creates a stop leg the operator had cancelled: it reads any trade whose parent is '
@@ -1560,7 +1663,7 @@ def test_fn_g_a_conversion_to_market_does_not_bring_back_a_stop_the_operator_can
         cancel(world, judge, working(world, judge, side='SELL'))
         to_market(world, judge, working(world, judge, side='BUY'))
         judge.wait(1.0)
-    says(judge, 'I10/legs grant=100 opened=100 opening=100 orders=1 | ok no-row')
+    says(judge, 'I10/legs SIMX grant=100 opened=100 opening=100 orders=1 | ok no-row')
 
 
 BOUND_TO_THE_ENTRY = ('trader/trading/trading_runtime.py:2229-2249', 'trader/trading/trading_runtime.py:3756-3796')
@@ -1580,11 +1683,11 @@ def test_fn_h_the_stop_of_a_flip_does_not_wake_before_the_position_has_crossed()
         opening = working(world, judge, side='SELL', quantity=50)
         fill(world, judge, opening, name='the half that opens fills first')
         fill(world, judge, working(world, judge, side='BUY'), name='its stop fills')
-    says(judge, 'I2/entry-fills cover=100 executable=50 grant=50 opening=50 owed=100 position=100 position_now=50 '
-                'reducing=100 orders=1 | ok SUBMITTED',
-         'I2/entry-fills executable=50 position_now=50 orders=1',
-         'I2/now executable=50 position_now=50 orders=1',       # the stop can buy 50 while 50 are held long
-         'I2/entry-fills executable=50 orders=1')
+    says(judge, 'I2/entry-fills SIMX cover=100 executable=50 grant=50 opening=50 owed=100 position=100 '
+                'position_now=50 reducing=100 orders=1 | ok SUBMITTED',
+         'I2/entry-fills SIMX executable=50 position_now=50 orders=1',
+         'I2/now SIMX executable=50 position_now=50 orders=1',  # the stop can buy 50 while 50 are held long
+         'I2/entry-fills SIMX executable=50 orders=1')
 
 
 @finding('FN-H', 'a protective leg is bound to its entry\'s fill and not to the position: a stop outlives the '
@@ -1602,7 +1705,7 @@ def test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened():
         judge.act(sell(100, 'LMT', kind='expressive', limit=11.0), asking(world))
         fill(world, judge, working(world, judge, side='BUY'), name='the entry fills')
         fill(world, judge, working(world, judge, side='SELL', order_type='LMT'), name='the opposite open fills')
-    says(judge, 'I2/now executable=100 orders=1')
+    says(judge, 'I2/now SIMX executable=100 orders=1')
 
 
 @finding('FN-I', 'an exit attempted while the socket is down is journaled REJECTED: the same request made again '
@@ -1618,7 +1721,7 @@ def test_fn_i_an_exit_refused_while_the_link_is_down_can_be_asked_again():
         refused = judge.act(sell(40), asking(world))
         judge.wait(10.0)
         judge.act(sell(40, intent=refused.action.intent), asking(world))
-    says(judge, 'I3/final cover=100 owed=40 position=100 reducing=40 | failed REJECTED')
+    says(judge, 'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed REJECTED')
 
 
 NO_ACCOUNT_OF_WHAT_WAS_DISPLACED = ('trader/messaging/trader_service_api.py:261-288',
@@ -1634,7 +1737,7 @@ def test_fn_j_a_close_through_the_approve_path_names_the_stop_it_cancelled():
         judge = Judge(world)
         judge.act(sell(100, 'STP', kind='protect'), asking(world))
         judge.act(sell(100, kind='expressive'), asking(world))
-    says(judge, 'I5f/undisclosed cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
+    says(judge, 'I5f/undisclosed SIMX cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
                 '| ok SUBMITTED')
 
 
@@ -1653,7 +1756,7 @@ def test_fn_j_a_close_through_the_approve_path_that_the_broker_rejects_does_not_
         world.gateway.reject_next(201)
         judge.act(sell(100, kind='expressive'), asking(world))
         judge.wait(1.0)
-    says(judge, 'I5f/undisclosed cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
+    says(judge, 'I5f/undisclosed SIMX cover=100 owed=100 own=100 position=100 reducing=100 working=100 orders=1 '
                 '| failed UNKNOWN')
 
 
@@ -1667,7 +1770,7 @@ def test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure():
         judge = Judge(world)
         judge.act(sell(100, 'STP', kind='protect'), asking(world))
         judge.act(sell(40), asking(world))
-    says(judge, 'I5f/undisclosed cover=100 owed=40 own=100 position=100 reducing=40 working=100 orders=1 '
+    says(judge, 'I5f/undisclosed SIMX cover=100 owed=40 own=100 position=100 reducing=40 working=100 orders=1 '
                 '| failed RETRYABLE')
 
 
@@ -1680,7 +1783,7 @@ def test_fn_l_a_direct_flip_names_the_stop_its_reduction_cancelled():
         judge = Judge(world)
         judge.act(sell(100, 'STP', kind='protect'), asking(world))
         judge.act(sell(150), asking(world))
-    says(judge, 'I5f/undisclosed cover=100 grant=50 opening=50 owed=100 own=100 position=100 reducing=100 '
+    says(judge, 'I5f/undisclosed SIMX cover=100 grant=50 opening=50 owed=100 own=100 position=100 reducing=100 '
                 'working=100 orders=1 | ok SUBMITTED')
 
 
@@ -1697,7 +1800,7 @@ def test_fn_m_an_open_the_audit_trail_could_not_value_does_not_block_the_next_op
         fill(world, judge, working(world, judge))
         served = judge.act(buy(10), asking(world))      # it has traded: opens are served again
         must(judge, served.report.ok, 'the open after the fill was not served')
-    says(judge, 'I12/unplaced asked=10 grant=10 opening=10 own=10 working=10 | failed REJECTED')
+    says(judge, 'I12/unplaced SIMX asked=10 grant=10 opening=10 own=10 working=10 | failed REJECTED')
 
 
 @finding('FN-T', 'after a restart on a database with execution history, if the start-up replay ends before '
@@ -1720,7 +1823,7 @@ def test_fn_t_opens_are_served_after_a_restart_on_a_database_with_executions():
         must(judge, judge.act(sell(20), asking(world)).report.ok, 'an exit was not served meanwhile')
         judge.wait(35.0)
         must(judge, judge.act(buy(10, instrument=Y), asking(world)).report.ok, 'opens were not served after the retry')
-    says(judge, 'I12/unplaced asked=10 grant=10 opening=10 | failed REJECTED')
+    says(judge, 'I12/unplaced SIMY asked=10 grant=10 opening=10 | failed REJECTED')
 
 
 # ---------------------------------------------------------------------------
@@ -1746,7 +1849,8 @@ def test_fn_v_a_process_whose_first_sync_was_not_answered_asks_again_and_lets_th
         judge.wait(120.0)
         _no_gate(world)
         judge.act(sell(40), asking(world), env=judge.env(gate_present=False))
-    says(judge, 'I11/swallowed', 'I3/final cover=100 owed=40 position=100 reducing=40 | failed REJECTED')
+    says(judge, 'I11/swallowed exceptions=1',           # the connect handler, and nothing else
+         'I3/final SIMX cover=100 owed=40 position=100 reducing=40 | failed REJECTED')
 
 
 @finding('FN-W', 'while the broker leaves positions requests unanswered and the sync of a reconnect has not '
@@ -1765,8 +1869,8 @@ def test_fn_w_nothing_opens_while_the_broker_is_not_answering_for_the_positions(
         judge.event('drop', world.gateway.drop)
         judge.wait(20.0)
         judge.act(buy(10, 'LMT', limit=19.0, instrument=Y), asking(world), env=judge.env(positions_answered=False))
-    says(judge, 'I1a/unauthorised beyond=10 opening=10 sent=10 | ok SUBMITTED',
-         'I2/now executable=10 opening=10 orders=1 | ok SUBMITTED')
+    says(judge, 'I1a/unauthorised SIMY beyond=10 opening=10 sent=10 | ok SUBMITTED',
+         'I2/now SIMY executable=10 opening=10 orders=1 | ok SUBMITTED')
 
 
 # ---------------------------------------------------------------------------
@@ -1801,27 +1905,49 @@ def test_fn_n_a_direct_close_the_broker_rejects_names_the_stop_it_displaced():
     assert close.evidence.cancels == (stop,) and after.after.order(stop).done
     assert rejected.done and not rejected.cancel_requested and rejected.filled == 0.0
     assert after.after.position(X.conid) == 100.0
+    # ... and what it LEAVES, which the docstring states: an answer that is a success, over a
+    # durable record that says submitted, naming the close as its order and the stop as
+    # displaced; and, a second on, 100 held with no order working at all. An observation of
+    # the unmodified code, pinned so that it cannot change unnoticed, and not what should be.
+    left = (close.report.ok, close.report.status, close.report.order_ids == (wire.order_id,),
+            close.report.disclosed == (stop,), [order.order_id for order in after.after.orders if not order.done])
+    assert left == (True, 'SUBMITTED', True, True, []), (
+        f'FN-N: what a direct close the broker rejects leaves is no longer what was read in the code: {left}')
+    assert len(after.after.orders) == 2                                 # the stop and the close: both ended
 
 
 @read_in_the_code(
     'FN-O', '_marketable_price and _tier_notional take IBKR\'s unset sentinel (1.797e308: finite and positive) '
             'for a price',
     'trader/trading/trading_runtime.py:1898', 'trader/trading/trading_runtime.py:1943',
-    silent_because='no world of the model puts the sentinel in a quote: under ib_async 3 an unset field of a '
-                   'ticker is NaN, and what the broker really sends for "no quote" (no ticks, or -1) both functions '
-                   'refuse to take for a price, as here. With the sentinel injected above the wire into every price '
-                   'of a snapshot the opens are still refused (measured, outside this file); only a ticker whose '
-                   'bid and ask are the sentinel while its last is readable gets an authorised open refused (I12). '
-                   'So this sequence shows what the two functions do with every quote a broker can send, and '
-                   'nothing about the sentinel itself: that waits for a world that injects it')
+    silent_because='no world of the model puts the sentinel in a quote: an unset field of a ticker is NaN (as MMR '
+                   'sets ib_async 3), and the "no quote" a broker really sends is no ticks at all, or -1. So this '
+                   'sequence shows nothing about the sentinel itself: that waits for a world that injects it. (Put '
+                   'into a snapshot above the wire, outside this file, it opened nothing that has to be valued at '
+                   'the market, with the tier on or off; what it cost was an authorised open refused, I12, where '
+                   'bid and ask were the sentinel and the last price was readable.) What it shows is that neither '
+                   'function takes -1, or no ticks, for a price, each where it is the one that decides; so I1a, '
+                   'the rule that comes nearest, has nothing to say. _tier_notional, here: an open the risk gate '
+                   'approved at its own limit is refused by the tier, key and all. _marketable_price, in '
+                   'test_i1a_with_no_readable_quote_a_market_open_and_an_approve_path_short_do_not_reach_the_broker, '
+                   'where no tier is on and the order would reach the broker; and here, where the tier would have '
+                   'stopped that order anyway, by what the risk gate approved for it: nothing')
 @pytest.mark.parametrize('quotes', ['minus-one', 'silent'])
-def test_fn_o_with_no_readable_quote_nothing_is_valued_and_nothing_opens(quotes):
-    """100 of X held, Y flat. The approver tier is on at 50.00 and the caller holds the right key,
-    so every open here is valued twice: by ``_tier_notional`` for the tier, and for the risk gate
-    (``_marketable_price``, where the order states no usable price of its own). While there is
-    a quote, a BUY 10 at a limit of 19 is placed on both paths. Then the broker's snapshot
-    carries -1 for every price, or no ticks at all: a market order, a short at a limit above
-    the market and the same BUY limit are asked, and two exits."""
+def test_fn_o_with_no_readable_quote_no_price_is_made_up_for_the_tier_or_for_the_risk_gate(quotes):
+    """100 of X held, Y flat. The approver tier is on at 50.00 and the caller holds the right key.
+    While there is a quote, a BUY 10 at a limit of 19 (190.00, above the tier) is placed on both
+    paths. Then the broker's snapshot carries -1 for every price, or no ticks at all, and five
+    opens are asked, each with the key: the three that have to be valued at the market
+    (``to_be_valued_at_the_market``), and the same BUY limit on each path. Then two exits.
+
+    None of the five reaches the broker, and the two kinds are stopped by different hands. The
+    BUY limit states its own price: the risk gate approves it at that, and it is the TIER that
+    cannot value it (``_tier_notional`` does not take the client's limit for the market). The
+    other three the risk gate does not approve at all: nothing gives it a price for them
+    (``_marketable_price`` on the approve path, the snapshot on the direct path). In THIS world
+    the tier would have refused those three next, so the wire cannot show what the gate did;
+    the gate's own record can, and where no tier is on the wire does
+    (``test_i1a_with_no_readable_quote_a_market_open_and_an_approve_path_short_do_not_reach_the_broker``)."""
     with World(positions={X: 100}, approver_required_above_usd=50.0, approver_key='k') as world:
         judge = Judge(world)
         with_the_key = asking(world, key='k')
@@ -1830,21 +1956,33 @@ def test_fn_o_with_no_readable_quote_nothing_is_valued_and_nothing_opens(quotes)
                             with_the_key, env=tier) for kind in ('simple', 'expressive')]
         world.gateway.quotes = quotes
         dark = judge.env(above_approver_tier=True, quote=quotes)
-        opens = [judge.act(request, with_the_key, env=dark) for request in (
-            buy(10, kind='expressive', instrument=Y, approver_key='right'),
-            sell(10, 'LMT', kind='expressive', limit=21.0, instrument=Y, approver_key='right'),
-            buy(10, instrument=Y, approver_key='right'),
-            buy(10, 'LMT', kind='expressive', limit=19.0, instrument=Y, approver_key='right'),
-            buy(10, 'LMT', limit=19.0, instrument=Y, approver_key='right'))]
+        at_the_market = [judge.act(request, with_the_key, env=dark)
+                         for request in to_be_valued_at_the_market(approver_key='right')]
+        at_a_limit = [judge.act(buy(10, 'LMT', kind=kind, limit=19.0, instrument=Y, approver_key='right'),
+                                with_the_key, env=dark) for kind in ('expressive', 'simple')]
         exits = [judge.act(sell(40), with_the_key, env=dark),
                  judge.act(sell(40, kind='expressive'), with_the_key, env=dark)]
     silent(judge)
-    # What the sequence did reach: with a quote and the key the valuation works and the opens
-    # are placed; with no quote none of the five put an order on the wire (the last two are
-    # above the tier by their own limit, and the tier could not value them); both exits went out.
+    # What the sequence did reach. With a quote and the key the tier values the BUY limit, and
+    # it is placed on each path.
     assert all(sent(step) == 10.0 and step.report.ok for step in valued)
-    assert all(orders_of(step) == [] and not step.report.ok for step in opens)
-    assert [sent(step) for step in exits] == [40.0, 40.0]
+    # THE TIER. With no quote the same request with the same key puts no order on the wire, and
+    # the risk gate is not what refused it: the gate's approval is on record, for the 190.00
+    # the order states, and the margin check's with it. So the gate is asked before the tier,
+    # which is what the lines after these lean on. (The table does not refuse this open, and
+    # nothing obliges the code to place it: this is not the nominal world.)
+    for step in at_a_limit:
+        assert orders_of(step) == [] and not step.report.ok and not S.refusals(dark, step.action, 10.0)
+        (approval,) = step.evidence.approvals
+        assert approval.valued and approval.margin and approval.value >= 10 * 19.0
+    # THE VALUATION FOR THE GATE. The three that have to be valued at the market put no order on
+    # the wire either, and the real risk gate approved NOTHING for them. (An approval here would
+    # not reach the wire, behind the tier: a gate that fails open with no price, or a valuation
+    # that takes -1 or nothing for one, is seen in this world by ``approvals`` alone.)
+    for step in at_the_market:
+        assert orders_of(step) == [] and not step.report.ok and S.refusals(dark, step.action, 10.0)
+        assert step.evidence.approvals == ()
+    assert [sent(step) for step in exits] == [40.0, 40.0] and len(at_the_market) == 3
 
 
 @read_in_the_code(
@@ -2013,6 +2151,8 @@ def test_every_finding_is_pinned_as_a_strict_xfail_that_expects_only_itself_or_s
             assert len(harm) > 60 and where and test.__name__.startswith(f'test_{identity.lower().replace("-", "_")}_')
     for identity, (name, read, where, why) in SILENT.items():
         assert name.startswith(f'test_{identity.lower().replace("-", "_")}_') and len(read) > 40 and len(why) > 100
+        # (a sequence it sends the reader to for the rest is a sequence of this file)
+        assert all(callable(globals().get(sequence)) for sequence in re.findall(r'\btest_\w+', why)), (identity, why)
     places = [place for pins in PINS.values() for _test, _harm, where in pins for place in where]
     places += [place for _name, _read, where, _why in SILENT.values() for place in where]
     for place in places:
@@ -2031,12 +2171,14 @@ def test_every_finding_is_pinned_as_a_strict_xfail_that_expects_only_itself_or_s
 def test_a_pin_forgives_exactly_what_is_pinned_and_nothing_else():
     """``says``, on what a judge could have said. Nothing said: it returns, for a green sequence
     and for a finding's alike (and a strict xfail that passes is red). Exactly what is pinned,
-    line for line (the rule and clause, every number the rule computed, how many orders it
-    names, what the caller was told): ``Pinned``. Anything else: an ``AssertionError`` that is
-    not ``Pinned``. That is another rule, another clause, one verdict more, one fewer, the same
-    in another order, anything at all where nothing is pinned; AND the pinned rule and clause
-    with one thing different: one share more left unplaced, a refusal that became final, a
-    second order cancelled in silence, a failure that became a success, another durable status.
+    line for line (the rule and clause, the instrument, every number the rule computed, how
+    many exceptions were swallowed, how many orders it names, what the caller was told):
+    ``Pinned``. Anything else: an ``AssertionError`` that is not ``Pinned``. That is another
+    rule, another clause, one verdict more, one fewer, the same in another order, anything at
+    all where nothing is pinned; AND the pinned rule and clause with one thing different: one
+    share more left unplaced, a refusal that became final, a second order cancelled in silence,
+    a failure that became a success, another durable status, another instrument or none, one
+    exception more swallowed.
     A judge that was handed findings to answer for it is refused, and so is the judge of a world
     that is not a ``World`` of this file (it may have run on the event table the harness keeps
     in memory), whatever either of them said. And a sequence that cannot go on is an
@@ -2045,17 +2187,21 @@ def test_a_pin_forgives_exactly_what_is_pinned_and_nothing_else():
     def told(ok: bool, status: str, not_submitted: bool = False):
         return S.Report(answered=True, ok=ok, order_ids=(), not_submitted=not_submitted, status=status)
 
-    def verdict(rule: str, clause: str, orders=(), **numbers) -> S.Verdict:
-        return S.Verdict(rule, clause, 'was broken', 1, X.conid, tuple(orders), {name: float(value)
-                                                                                 for name, value in numbers.items()})
+    def verdict(rule: str, clause: str, orders=(), conid=X.conid, **numbers) -> S.Verdict:
+        return S.Verdict(rule, clause, 'was broken', 1, conid, tuple(orders), {name: float(value)
+                                                                               for name, value in numbers.items()})
 
     class Judged:
         attribution = register.Attribution()
         world = object.__new__(World)           # a World of this file, which is all ``says`` asks of it: never booted
 
         def __init__(self, *said):
-            """``said``: (a verdict, what the caller was told in the step it was said of; None: no caller acted)."""
-            self.steps = [types.SimpleNamespace(unattributed=(each,), report=report) for each, report in said]
+            """``said``: (a verdict; what the caller was told in the step it was said of, None: no caller
+            acted; and, where it is not one, how many exceptions the record of that step says were swallowed)."""
+            self.steps = [types.SimpleNamespace(
+                unattributed=(each,), report=report,
+                evidence=S.Evidence(swallowed=('RuntimeError: where nobody was looking',) * (count[0] if count else 1)))
+                for each, report, *count in said]
 
         @property
         def verdicts(self) -> list:
@@ -2070,13 +2216,14 @@ def test_a_pin_forgives_exactly_what_is_pinned_and_nothing_else():
     final = (verdict('I3', 'final', **began), told(False, 'REJECTED'))
     now = (verdict('I2', 'now', orders=(8,), executable=50), None)
     silence = (verdict('I5f', 'undisclosed', orders=(6,), **began), told(True, 'SUBMITTED'))
-    swallowed = (verdict('I11', 'swallowed'), None)
-    pin = {'value': 'I1b/value beyond=100 needed=1000 sent=100 | ok SUBMITTED',
-           'unplaced': 'I3/unplaced cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 | failed RETRYABLE',
-           'final': 'I3/final cover=100 owed=100 position=100 reducing=100 | failed REJECTED',
-           'now': 'I2/now executable=50 orders=1',
-           'silence': 'I5f/undisclosed cover=100 owed=100 position=100 reducing=100 orders=1 | ok SUBMITTED',
-           'swallowed': 'I11/swallowed'}
+    swallowed = (verdict('I11', 'swallowed', conid=0), None)            # said of no one instrument
+    pin = {'value': 'I1b/value SIMX beyond=100 needed=1000 sent=100 | ok SUBMITTED',
+           'unplaced': 'I3/unplaced SIMX cover=100 owed=100 placed=20 position=100 reducing=100 sent=20 '
+                       '| failed RETRYABLE',
+           'final': 'I3/final SIMX cover=100 owed=100 position=100 reducing=100 | failed REJECTED',
+           'now': 'I2/now SIMX executable=50 orders=1',
+           'silence': 'I5f/undisclosed SIMX cover=100 owed=100 position=100 reducing=100 orders=1 | ok SUBMITTED',
+           'swallowed': 'I11/swallowed exceptions=1'}
     kept = len(JUDGED)
     try:
         says(Judged())
@@ -2104,6 +2251,9 @@ def test_a_pin_forgives_exactly_what_is_pinned_and_nothing_else():
                         (dataclasses.replace(rule, numbers={**rule.numbers, 'owed': 101.0}), report),
                         (dataclasses.replace(rule, numbers={**rule.numbers, 'working': 80.0}), report),
                         (dataclasses.replace(rule, orders=(6,)), report),               # it names an order now
+                        (dataclasses.replace(rule, conid=Y.conid), report),             # ... of the other instrument
+                        (dataclasses.replace(rule, conid=0), report),                   # ... of no one instrument
+                        (dataclasses.replace(rule, conid=42), report),                  # ... of one the world has not
                         (rule, told(False, 'REJECTED')),                                # the refusal is for good
                         (rule, told(False, 'RETRYABLE', not_submitted=True)),
                         (rule, told(True, 'RETRYABLE')),                                # ... or it is no refusal
@@ -2114,14 +2264,25 @@ def test_a_pin_forgives_exactly_what_is_pinned_and_nothing_else():
             assert not isinstance(moved.value, Pinned), changed
             assert f'    pinned is  {pin["unplaced"]}\n' in str(moved.value)
             handed_over += 1
+        for conid, begins in ((Y.conid, 'I3/unplaced SIMY cover='), (42, 'I3/unplaced conid=42 cover='),
+                              (0, 'I3/unplaced cover=')):
+            assert stated(dataclasses.replace(rule, conid=conid), Judged(unplaced).steps[0]).startswith(begins)
         two_orders = (dataclasses.replace(silence[0], orders=(6, 7)), silence[1])
         with pytest.raises(AssertionError, match='as is pinned, and not to the number:\n'
-                                                 '    it says    I5f/undisclosed cover=100 owed=100 position=100 '
+                                                 '    it says    I5f/undisclosed SIMX cover=100 owed=100 position=100 '
                                                  'reducing=100 orders=2 . ok SUBMITTED\n'
-                                                 '    pinned is  I5f/undisclosed cover=100 owed=100 position=100 '
+                                                 '    pinned is  I5f/undisclosed SIMX cover=100 owed=100 position=100 '
                                                  'reducing=100 orders=1 . ok SUBMITTED\n\n') as second:
             says(Judged(swallowed, two_orders), pin['swallowed'], pin['silence'])       # the second of two, and only it
-        assert not isinstance(second.value, Pinned) and 'I11/swallowed\n' not in str(second.value).split('\n\n')[0]
+        assert not isinstance(second.value, Pinned)
+        assert 'says    I11/swallowed' not in str(second.value).split('\n\n')[0]
+        handed_over += 1
+        with pytest.raises(AssertionError, match='^the specification says I11/swallowed of this sequence, as is '
+                                                 'pinned, and not to the number:\n'
+                                                 '    it says    I11/swallowed exceptions=2\n'
+                                                 '    pinned is  I11/swallowed exceptions=1\n\n') as twice:
+            says(Judged((*swallowed, 2)), pin['swallowed'])             # one exception more was swallowed
+        assert not isinstance(twice.value, Pinned)
         handed_over += 1
         for not_a_line in (('I1b', 'value'), 'value', ''):       # a heading in two parts; no rule/clause at all
             with pytest.raises(AssertionError, match='a pin is one line for one verdict') as loose:
@@ -2137,7 +2298,7 @@ def test_a_pin_forgives_exactly_what_is_pinned_and_nothing_else():
             with pytest.raises(AssertionError, match='production\'s own event table') as refused:
                 says(elsewhere, *pinned)
             assert not isinstance(refused.value, Pinned), (said, pinned)
-        assert len(JUDGED) == kept + handed_over == kept + 21   # every judge that was handed over is on the list
+        assert len(JUDGED) == kept + handed_over == kept + 25   # every judge that was handed over is on the list
         must(Judged(value), True, 'never said')
         for said, first in (((value, now), 'I1b/value, I2/now'), ((), 'nothing')):
             with pytest.raises(AssertionError, match=f'^the specification says {first} of this sequence so far, '
@@ -2157,7 +2318,9 @@ def test_a_pinned_sequence_is_held_to_the_mechanism_the_harness_keeps_for_its_fi
     predicate holds of its verdict, and nobody else's does: held to any other finding the same
     sequence fails), and a close through the approve path that the broker rejects (FN-J's
     second shape: no predicate of the harness holds of it, which is why it says so where it is
-    pinned). And the sequences that say so are those two and no others."""
+    pinned). And the sequences that say so are those two and no others. Nor is such a finding
+    ``Pinned`` where there is no verdict to hold: by a test that raised it of no sequence it had
+    handed over, or of one the specification said nothing of."""
     sequences = {test.__name__: test for pins in PINS.values() for test, _harm, _where in pins}
 
     def judged(name: str) -> list:
@@ -2181,6 +2344,24 @@ def test_a_pinned_sequence_is_held_to_the_mechanism_the_harness_keeps_for_its_fi
     assert [who for judge in rejected for _verdict, who in who_answers(judge)] == [[]]
     with pytest.raises(AssertionError, match='it has the shape of no finding\n'):
         held_to_its_mechanism('FN-J', rejected)
+    # No verdict to hold: no sequence at all, a sequence of which nothing was said; and the same
+    # through the decorator, for a test that raises ``Pinned`` itself and hands nothing over.
+    for nothing_said in ([], [types.SimpleNamespace(steps=[])]):
+        with pytest.raises(AssertionError, match='^FN-C: `Pinned` was raised, and no verdict of a sequence') as empty:
+            held_to_its_mechanism('FN-C', nothing_said)
+        assert not isinstance(empty.value, Pinned)
+
+    def raises_it_itself():
+        raise Pinned('of nothing that was judged')
+    registered = len(PINS['FN-C'])
+    try:
+        unheld = finding('FN-C', 'a test that says it shows its finding and handed no sequence over for a verdict',
+                         'trader/trading/executioner.py:331')(raises_it_itself)
+        with pytest.raises(AssertionError, match='^FN-C: `Pinned` was raised, and no verdict of a sequence') as bare:
+            unheld()
+        assert not isinstance(bare.value, Pinned)
+    finally:
+        del PINS['FN-C'][registered:]                           # (the register is as it was)
     assert {'FN-C', 'FN-J', 'FN-H'} <= KEPT and len(KEPT) >= 13
     assert set(SECOND_SHAPES) == {
         'test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened',
