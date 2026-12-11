@@ -644,7 +644,9 @@ the paper gateway, several should be answered before a live gateway is armed.
 - **J4. A long IBKR-side outage that shows as 1100 with every farm broken while
   the login server still accepts TCP** - would the gateway have resumed by
   itself? This is the residual wrong firing. No sample; `restart_log` will hold
-  the first (as a `would-restart` line on an un-armed live gateway).
+  the first (as a `would-restart` line on an un-armed live gateway). Before
+  arming live, leave it report-only over a few of IBKR's weekend maintenance
+  windows and read that file: a `would-restart` line from one of them is this.
 - **J5. Everything about live.** Does the live gateway re-authenticate in
   mid-session, how long do its 1100s last, how does its weekly re-authentication
   go, which `EXISTING_SESSION_DETECTED_ACTION` is set? Every margin was measured
@@ -671,6 +673,29 @@ the paper gateway, several should be answered before a live gateway is armed.
   time** and patch `socket.socket` / `sys.stdout` process-wide around every
   call. `gateway_recovery` was written to avoid that; the existing modules were
   not changed.
+- **J12. The login server is probed only while a statement counts.** A missing
+  `Peer` in `jts.ini`, a probe that cannot run in the image, or a port that is
+  out of reach is first discovered at the third check of an incident. The
+  trader then says so within a pulse (`the watchdog is withholding the restart
+  and will go on doing so ...`, since 2026-12-11) - ten minutes into an outage,
+  and no drill ever runs on live. Probing once at the monitor's start and
+  publishing the answer (a field in `watchdog_state`, shown by `mmr verify`)
+  would show it beforehand; it changes the monitor's start sequence and the
+  state file's format, so it wants its own paper drill. Related: the probe
+  tests the `Peer` port (4001) while this gateway logs in with `UseSSL=true`
+  (port 4000). Both accept TCP from this network today.
+- **J13. A 1102 that says "All data farms are connected" does not clear the
+  farm tracker.** A farm whose own OK never arrives stays in `farms_down`, and
+  a later 1100 can meet a stale "every class broken". The statement still
+  needs the 1100 unanswered for 600 s with no tick and no farm OK, so what is
+  weakened is the corroboration, not the timing. Not measured: whether IB's
+  sentence is always true of every farm it does not name.
+- **J14. Two things a writer in the shared directory can leave behind.** The
+  watchdog reads a statement file of any size (4 MB cost 0.7 s per check in the
+  review, linearly), and a trader_service killed between `mkstemp` and the
+  rename leaves a `.upstream_state.*` temporary that nothing removes. Neither
+  can cause a restart, and the directory can already withhold everything (the
+  `hold` file, an invalid stamp).
 
 ## Recommended sequence
 
