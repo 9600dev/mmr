@@ -147,6 +147,41 @@ def test_a_net_liquidation_row_with_no_number_is_not_evaluable_and_the_log_quote
     assert any('NetLiquidation' in line and repr(text) in line for line in warnings), warnings
 
 
+def _the_account_feed_raises(trader) -> None:
+    def feed():
+        raise ConnectionError('account feed unavailable')
+
+    trader.client.ib.accountValues = feed
+
+
+def test_an_account_feed_that_raises_is_not_evaluable_and_the_log_says_why(caplog):
+    """The other way NetLiquidation cannot be read, as before: the feed itself
+    fails. (A row of text used to end in the same handler, by way of
+    ``float()`` raising; it is told apart now, and this is what is left.)"""
+    trader, _ = _trader()
+    _the_account_feed_raises(trader)
+    with caplog.at_level(logging.WARNING):
+        inputs = trader.gather_risk_inputs()
+    shut_down(trader)
+    assert inputs.portfolio_value_evaluable is False
+    assert inputs.portfolio_value == 0.0
+    warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
+    assert any('could not read NetLiquidation' in line and 'account feed unavailable' in line
+               for line in warnings), warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+async def test_an_open_is_refused_naming_net_liquidation_when_the_account_feed_raises(path):
+    trader, _ = _trader()
+    _the_account_feed_raises(trader)
+    result = await place(trader, path, audit(), 'BUY', 100, limit=10.0)
+    shut_down(trader)
+    assert not result.is_success()
+    assert _sent(trader) == [] and submissions(trader.event_store.events) == []
+    assert 'netliquidation' in (result.error or '').lower(), result.error
+
+
 @pytest.mark.parametrize('text', [
     '2147483646', '2147483648', '2147483647.00', '2147483647.0', ' 2147483647', '+2147483647',
     '9223372036854775806', '9223372036854775807.0', '250000', '250000.00', '2.5e5', '1020304.05', '9.99e299',
