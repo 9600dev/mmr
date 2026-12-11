@@ -504,6 +504,24 @@ class TestAStopThatComesBetweenAnAnswerAndItsRestart:
             stage, A_RESTART_IS_BUILT_WITHIN_TURNS - 1)
         assert len(generations.built) == 1 and generations.of(2) == []
 
+    def test_today_a_restart_that_comes_due_during_the_stop_builds_a_generation_nothing_stops(self, stage):
+        """Pinned by name, not endorsed. One turn after the answer the restart has not come due
+        and the generation that crashed is the only one there has been. The stop cancels what is
+        pending; then the timer fires, a second generation is built in a service that is
+        stopping, and the stop never reaches it: its run() is not cancelled, so nothing of its
+        own shutdown happens before the process is gone."""
+        generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(stage, 1)
+        assert len(generations.built) == 2
+        assert generations.of(2)[0] == 'built' and 'cancelled' not in generations.of(2)
+
+    @pytest.mark.xfail(strict=True, reason=(
+        'NEW-WP-21-1: a restart that is waiting when the stop arrives is neither cancelled by the stop nor '
+        'refused by _start_runtime: it comes due while the service is stopping, and a new runtime generation '
+        'is built that the stop never reaches'))
+    def test_once_a_stop_was_requested_no_new_generation_is_built(self, stage):
+        generations = self._stop_so_many_turns_after_a_crash_was_answered_with_a_restart(stage, 1)
+        assert len(generations.built) == 1, generations.events
+
 
 # --------------------------------------------------------------------------------------------
 # The stop budgets, read from their four sources
