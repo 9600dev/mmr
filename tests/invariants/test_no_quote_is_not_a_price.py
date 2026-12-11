@@ -247,6 +247,10 @@ SMALLEST_STAND_IN = 1e-22                        # a share, in the instrument's 
 # In base currency, for each instrument: two and a half shares (or contracts, or euros) at HIGH, twenty-five at LOW.
 SIZED_FROM = {name: 2.5 * HIGH / quantity
               for name, (_, quantity, _) in {**INSTRUMENTS, **BY_AMOUNT_ONLY}.items()}
+# The four sides are not the only prices a Ticker carries. In the properties and the tables of this section each
+# of the others holds IBKR's -1 as well - as prevBid and prevAsk do in the live Ticker, once a side has come in
+# after "no quote" - so a sizing that reaches past the quote for a value finds no price there either.
+OTHER_PRICES = ('prevBid', 'prevAsk', 'prevLast', 'open', 'high', 'low', 'vwap', 'markPrice')
 
 
 def _an_order_by_amount_is_within_its_amount(instrument: str, order_type: str, side: str, kinds: dict) -> None:
@@ -269,6 +273,9 @@ def _an_order_by_amount_is_within_its_amount(instrument: str, order_type: str, s
 
     async def main():
         trader, contract, _, unit, fields = _world(instrument, kinds, nav=BIG_NAV)
+        _, quote = trader.client.ib.tickers()
+        for other in OTHER_PRICES:
+            setattr(quote, other, -1.0)
         limit = round(LOW / unit, 2) if order_type == 'LIMIT' else None
         try:
             refusal = await _send(trader, contract, 'direct', side, None, amount=amount, limit=limit)
