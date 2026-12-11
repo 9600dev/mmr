@@ -297,6 +297,70 @@ def test_however_a_connection_ends_the_next_is_made_to_the_same_gateway_as_the_s
         world.close()
 
 
+MINE = 'DU5550001'
+WHERE_THE_LOGIN_LISTS_IT = [
+    pytest.param([MINE], id='the only account'),
+    pytest.param([MINE, 'DF_MASTER', 'DU_SIBLING', 'DU_ELDER'], id='first of four'),
+    pytest.param(['DF_MASTER', MINE, 'DU_SIBLING', 'DU_ELDER'], id='second of four: the first that is not a master'),
+    pytest.param(['DF_MASTER', 'DU_SIBLING', MINE, 'DU_ELDER'], id='third of four: a sibling on either side'),
+    pytest.param(['DF_MASTER', 'DU_SIBLING', 'DU_ELDER', MINE], id='last of four'),
+    pytest.param(['DU_SIBLING', MINE, 'DF_MASTER'], id='the middle of three, the master last'),
+    pytest.param(['DU_ELDER', 'DF_MASTER', 'DU_SIBLING', MINE, 'DU_COUSIN', 'DU_NEPHEW'], id='fourth of six'),
+]
+
+
+@pytest.mark.parametrize('managed', WHERE_THE_LOGIN_LISTS_IT)
+def test_wherever_the_login_lists_the_traders_account_every_connection_asks_for_that_account_and_holds_its_book(
+        tmp_path, monkeypatch, managed):
+    """The account a connection is made for is the one the trader is
+    CONFIGURED with. The login's own list is no guide to it: the account
+    can be anywhere in that list, and every other entry is an account with
+    a book of its own. A reconnect that takes "the account the login lists
+    last", or first, or "the first that is not a master", or the one at the
+    place the trader's own had last time, is connected, subscribed and
+    green - and from then on the trader's portfolio is somebody else's.
+
+    Seven logins, the trader's account at every place a list of up to six
+    has, with and without a master, and once alone. The same trader each
+    time, through three reconnects (the gateway closes the socket; IB says
+    1101; an attempt is told the client id is in use before the next is let
+    in)."""
+    world = LinkWorld(tmp_path, monkeypatch, account=MINE, client_id=23, host='ib-gateway', port=4004)
+    try:
+        gateway = world.gateway
+        gateway.managed = list(managed)
+        gateway.other_positions['DU_COUSIN'] = [(AAPL, 55.0, 149.8)]
+        gateway.other_positions['DU_NEPHEW'] = [(BHP, -1_800.0, 46.05), (NVDA, 12.0, 128.9)]
+        world.hold(AAPL, 100.0, 150.25)
+        world.hold(BHP, -40.0, 45.5)
+        world.start()
+        world.publish(NVDA)
+        world.drop()
+        world.reconnected()
+        gateway.error(1101, 'Connectivity between IB and TWS has been restored - data lost.')
+        world.reconnected()
+        gateway.connects.append('in_use')
+        world.drop()
+        world.reconnected()
+
+        me = ('ib-gateway', 4004, 23, [MINE])
+        told_in_use = ('ib-gateway', 4004, 23, [])
+        assert world.ib.managedAccounts() == managed
+        assert world.connections() == [me, me, me, told_in_use, me]
+        for session in gateway.sessions:
+            # every request of the trader's own that names an account, on every connection
+            assert set(session.accounts_named('accountUpdates', 'pnl', 'pnlSingle')) <= {MINE}, session.accounts
+        book = [(MINE, AAPL.conId, 100.0), (MINE, BHP.conId, -40.0)]
+        assert sorted((item.account, item.contract.conId, float(item.position))
+                      for item in world.ib.portfolio()) == book
+        assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == book
+        assert sorted(gateway.session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
+        assert world.set_up() and world.errors == []
+        assert gateway.session.streams() == {NVDA.conId: 1}
+    finally:
+        world.close()
+
+
 def test_a_tick_on_the_new_connection_is_published_once(world):
     world.start()
     world.publish(NVDA, delayed=False)

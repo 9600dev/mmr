@@ -19,7 +19,7 @@ from types import SimpleNamespace
 
 import backoff._sync
 import pytest
-from hypothesis import given, settings
+from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
@@ -221,6 +221,60 @@ def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_tha
             assert wire.connections() == [seen_as[outcome] for outcome in attempts + ['ok'] if outcome in seen_as]
             assert client.ib.isConnected()
             assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_SIBLING', account, 'DU_ELDER']
+        finally:
+            wire.close()
+
+
+# IB's account names: U... and F... (a master), with a D in front on paper.
+ACCOUNT_NAMES = st.from_regex(r'D?[UF][0-9]{5,7}', fullmatch=True)
+
+
+@settings(max_examples=60, deadline=None)
+@given(mine=ACCOUNT_NAMES,
+       others=st.lists(ACCOUNT_NAMES, max_size=5, unique=True),
+       place=st.integers(min_value=0, max_value=5),
+       first_connection=st.sampled_from(['connect', 'connect_async']),
+       reconnects=st.integers(min_value=1, max_value=3))
+def test_for_any_login_every_connection_asks_for_the_wrappers_own_account_wherever_the_login_lists_it(
+        mine, others, place, first_connection, reconnects):
+    """The same rule for the other thing a wrapper could go by: the login.
+    Whatever accounts the login manages beside the wrapper's own - none, or
+    up to five, masters and sub-accounts, live-looking and paper-looking -
+    and wherever in its list the wrapper's own stands, every connection asks
+    for the updates of the account the wrapper was CONFIGURED with, and what
+    it ends up holding is that account's portfolio. So no rule that reads
+    the account off the list - by its place, its prefix or its spelling -
+    can stand in for the configured name: for each such rule there is a
+    login here that it gets wrong.
+
+    Both ways in are drawn: the first connection is the synchronous one of
+    a starting service or the asynchronous one, and one to three
+    replacements follow."""
+    assume(mine not in others)
+    managed = others[:place] + [mine] + others[place:]
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        wire = Wire(monkeypatch, account=mine)
+        try:
+            wire.gateway.managed = list(managed)
+            # each of the others has a book of its own, in the instrument this account is short
+            wire.gateway.other_positions = {other: [(BHP, 250.0 * (index + 1), 44.9 + index)]
+                                            for index, other in enumerate(others)}
+            wire.gateway.positions.append((BHP, -40.0, 45.5))
+            client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+            if first_connection == 'connect':
+                with collector_off():
+                    client.connect()
+            else:
+                wire.run(client.connect_async())
+            for _ in range(reconnects):
+                wire.drop()
+                wire.settle()
+                wire.run(client.connect_async())
+
+            assert client.ib.managedAccounts() == managed
+            assert wire.connections() == [('ib-gateway', 4004, 23, [mine])] * (reconnects + 1)
+            assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+                (mine, BHP.conId, -40.0)]
         finally:
             wire.close()
 
