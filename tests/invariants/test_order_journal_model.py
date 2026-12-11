@@ -1371,9 +1371,6 @@ _STORAGE_FAILURES = st.sampled_from([OSError('database or disk is full'),
                                      TimeoutError('journal write timed out')])
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    'BUG-12: when the durable reservation write fails on the reduction half of a position-crossing order, '
-    'the journal in force stays the in-memory one and the opening half is reserved there and sent'))
 # No shrinking phase: today it fails on its first example, and shrinking that
 # costs ten seconds of every run. With the defect fixed all 25 examples run.
 @settings(max_examples=25, deadline=None, derandomize=True, database=None, suppress_health_check=_EVERY_CHECK_OFF,
