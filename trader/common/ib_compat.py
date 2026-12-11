@@ -13,8 +13,9 @@ object, and nowhere else:
     num_or_none(x)    float, or None when x is unset
     reported(x)       a broker-reported quantity: None -> 0.0, all else verbatim
     is_unset(x)       None, NaN, or one of IBKR's unset sentinels
-    account_money(x)  the TEXT of a NetLiquidation or FX-rate account row:
-                      float, or None when the row carries no number
+    account_money(x)  the TEXT of a monetary account row: float, or None
+                      when the row carries no number (NetLiquidation is
+                      read with it; the FX-rate rows are not, yet)
 
 Three rules these exist to keep:
 
@@ -149,6 +150,14 @@ def account_money(text: Any) -> Optional[float]:
     """The number a monetary account row carries, or ``None`` when it carries
     none. For ``AccountValue.value`` of the NetLiquidation row and of the
     ``ExchangeRate`` / ``$LEDGER-ExchangeRate`` rows, which IB sends as TEXT.
+
+    Read with it today: the NetLiquidation row (``Trader.gather_risk_inputs``).
+    NOT read with it: the exchange-rate rows. ``Trader.fx_rates_to_base``
+    still reads those with ``float()``, so an unset sentinel in one of them
+    is a rate. Dropping such a row refuses an exit that goes out today and
+    places orders that are refused today
+    (tests/test_account_rows_exchange_rate_today.py), and whether it may is
+    the owner's decision, not this reader's.
 
     ``None`` means "could not be read", and a caller must treat it as that: an
     account worth an unknown amount, a currency with no rate. It is answered

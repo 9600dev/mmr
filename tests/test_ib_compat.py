@@ -127,6 +127,11 @@ class TestPlain:
 # float() - the reader they had - believes every one: an account worth 2.1
 # billion, a currency converting at 1.8e308 (BUG-17). account_money asks
 # ib_async's own typed reader whether the text is a number at all.
+#
+# The NetLiquidation row is read with it. The FX-rate rows still have float()
+# (Trader.fx_rates_to_base): what dropping a sentinel there does to orders is
+# in tests/test_account_rows_exchange_rate_today.py, and is with the owner.
+# This file is about the reader, whoever calls it.
 
 # IBKR's unset sentinels as they are SPELLED in a monetary account row. Written
 # out, not imported: the list is ib_async's (ib_async/_proto/safe.py) and this
@@ -139,7 +144,7 @@ SENTINEL_SPELLINGS = [
     '1.7976931348623157e+308',      # ... as Python prints it
     '1.7976931348623157e308',
 ]
-# The tags of the rows MMR reads this way. account_money asks under the first.
+# The tags of the rows this reader is for. account_money asks under the first.
 MONEY_TAGS = ['NetLiquidation', 'ExchangeRate', '$LEDGER-ExchangeRate']
 # Text the library reads as a number and float() refuses: Decimal drops every
 # underscore and strips the control characters 0x1c-0x1f.
