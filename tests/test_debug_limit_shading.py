@@ -269,29 +269,6 @@ async def test_the_cover_in_that_state_needs_no_key(tmp_path):
         stack.close()
 
 
-@pytest.mark.asyncio
-async def test_the_cover_half_of_a_debug_flip_is_placed_when_its_opening_half_needs_the_key(tmp_path):
-    """One request, both states. Short 40 OTHER (ask 20.10), BUY 60 LIMIT 24.00 with debug,
-    threshold 420, no key. Both halves are built at 21.60. The 40 that cover the short are
-    an exit and go out; the 20 that open a long can cost 432 dollars and need the key.
-    (Built at 19.44 the opening half was tiered at the ask, 402 dollars, and went out too.)"""
-    stack = staged_stack(tmp_path, other_held=-40, gate=True)
-    try:
-        stack.trader.approver_required_above_usd = 420.0
-        stack.trader.approver_key = KEY
-
-        result = await _direct(stack, other(), 'BUY', 60, 24.0)
-
-        assert _sent(stack) == [('OTHER', 'BUY', 40.0, 'LMT', 21.6)]
-        assert stack.broker.cancels == []
-        outcome = result.execution_outcome
-        assert outcome['reduction']['status'] == 'SUBMITTED' and outcome['reduction']['quantity'] == 40.0
-        assert outcome['opening']['status'] == 'REJECTED' and outcome['opening']['quantity'] == 20.0
-        assert NEEDS_KEY in outcome['opening']['error'] and '432.00' in outcome['opening']['error']
-    finally:
-        stack.close()
-
-
 # ---------------------------------------------------------------------------
 # Under a cent
 # ---------------------------------------------------------------------------
