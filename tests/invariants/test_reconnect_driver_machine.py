@@ -32,6 +32,10 @@ THE HARMS
   beside the one the trader is pinned to (the gateway lists it first): a
   trader that comes back as somebody else is up, subscribed, green - and
   watching the wrong book, or none.
+  No failed attempt is a reason to, and one of them says it is: an attempt
+  can be answered with IB 326, "the client id is already in use. Retry with
+  a unique client id" (the gateway still holds a connection of the same
+  client). The trader asks again as itself.
 
 The system under test is the real driver on the real stack
 (``tests/reconnect_harness.py``): ``Trader.connected_event``,
@@ -66,6 +70,7 @@ from hypothesis import strategies as st
 from hypothesis.stateful import RuleBasedStateMachine, initialize, invariant, precondition, rule
 
 from reconnect_harness import LinkWorld, stock
+from reconnect_harness import CLIENT_ID_IN_USE
 
 AAPL = stock(265598, 'AAPL')
 BHP = stock(4036818, 'BHP', exchange='ASX', currency='AUD')
@@ -84,6 +89,14 @@ CONNECT_FAILURES = ['refuse', 'timeout', 'hangup', 'oserror']
 SETUP_FAILURES = [('allOpenOrders', 'silent', 1), ('positions', 'silent', 2),
                   ('allOpenOrders', 'hangup', 1), ('positions', 'hangup', 2),
                   ('executions', 'hangup', 2), ('completedOrders', 'hangup', 2)]
+# One more way an attempt can fail, and the only one whose message asks the
+# trader to be somebody else. The gateway accepts the connection, hears who
+# it is, and answers IB 326 - "Unable to connect as the client id is already
+# in use. Retry with a unique client id." - before it closes: it still holds a
+# connection of that client (live, 2026-12-09: one that had died on the
+# gateway's side). STRANGER is the property that says what to do about it:
+# nothing but ask again.
+CONNECT_FAILURES += ['in_use']
 
 
 def wait_before(attempt: int) -> int:
@@ -664,6 +677,43 @@ def test_pinned_however_its_connections_end_the_trader_comes_back_as_itself():
     assert state.gateway.attempt_addresses == [me[:2]] * 13
     assert [session.closed_by for session in state.gateway.sessions] == [
         'gateway', 'gateway', 'gateway', 'gateway', 'client', 'client', None]
+
+
+def test_pinned_a_trader_told_that_its_client_id_is_in_use_asks_again_as_itself_until_it_is_let_in():
+    """STRANGER, for the one failed attempt that asks for it in so many
+    words. The socket drops; the gateway, which has not yet let go of the
+    connection that dropped, answers the next three attempts with IB 326 -
+    "Unable to connect as the client id is already in use. Retry with a
+    unique client id." - and lets the fourth in. A minute later IB says 1101,
+    the trader closes the socket itself, and the same happens again. After
+    every step, every connection the gateway has seen was made as client 7:
+    nine in all, and each of the six it refused had said so.
+
+    A trader that answers 326 by taking another client id - in the wrapper's
+    error handler, in the trader's own watcher of IB's messages, or in the
+    reconnect loop when an attempt fails with that reason - fails here every
+    time, at the first attempt it makes as somebody else."""
+    def the_socket_drops_and_the_gateway_still_holds_the_id(machine):
+        machine.the_socket_drops_and_the_reconnect_meets_trouble(
+            connect_failures=['in_use', 'in_use', 'in_use'], setup_failures=[])
+
+    def ib_says_data_lost_and_the_gateway_still_holds_the_id(machine):
+        machine.gateway.connects.extend(['in_use', 'in_use', 'in_use'])
+        machine.ib_reports_its_own_connectivity(code=1101)
+
+    state = _run(the_socket_drops_and_the_gateway_still_holds_the_id,
+                 lambda machine: machine.time_passes(seconds=61.0),
+                 ib_says_data_lost_and_the_gateway_still_holds_the_id,
+                 lambda machine: machine.time_passes(seconds=61.0))
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    told_in_use = ('127.0.0.1', 4002, 7, [])                # it had said who it was, and got no further
+    assert state.world.connections() == [me] + [told_in_use] * 3 + [me] + [told_in_use] * 3 + [me]
+    sessions = state.gateway.sessions
+    refused = [session for session in sessions if session.outcomes_of('startApi') == ['refused']]
+    assert [session.index for session in refused] == [1, 2, 3, 5, 6, 7]
+    assert [session.told for session in refused] == [[CLIENT_ID_IN_USE]] * 6
+    assert [session.closed_by for session in sessions] == ['gateway'] * 4 + ['client'] + ['gateway'] * 3 + [None]
+    assert state.gateway.connects == type(state.gateway.connects)()     # every refusal scripted was met
 
 
 # ------------------------------------------------------------------------- the model's own arithmetic
