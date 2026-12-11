@@ -161,10 +161,11 @@ _ORACLE_EXCLUSIONS = {
     # only_mutate cheaply enough to run per mutant:
     # drives trader/sdk.py (buy_option / sell_option), which is not mutated.
     'tests/invariants/test_option_order_arguments.py',
-    # ~2,000 orders through the whole Trader / executioner / gate stack per run
-    # (15 s): the security-type switch it pins sits in trading_runtime.py and
+    # ~4,300 orders through the whole Trader / executioner / gate stack per run
+    # (18 s): the security-type switch it pins sits in trading_runtime.py and
     # executioner.py, outside only_mutate; the CASH exemption inside
-    # risk_gate.py is constrained in the oracle by tests/test_risk_gate.py.
+    # risk_gate.py is constrained in the oracle by tests/test_risk_gate.py
+    # (this file states nothing that needs the exemption: owner decision 18).
     'tests/invariants/test_gates_by_security_type.py',
     # Two state machines over the journaled Trader (a SQLite sidecar per
     # example), one of them a strict xfail: constrains no mutant today.
