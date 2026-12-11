@@ -35,6 +35,7 @@ from ib_async import Contract
 
 from agent_surface_harness import (InProcessMmr, OrderRequest, RecordingRpc, load_helpers,  # noqa: F401 (fixture)
                                    no_role_from_the_shell, order_requests, sdk_over)
+from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=120, deadline=None)

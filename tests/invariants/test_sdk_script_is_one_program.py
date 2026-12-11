@@ -36,6 +36,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agent_surface_harness import REPO, environment, load_helpers, no_role_from_the_shell  # noqa: F401 (fixture)
+from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 

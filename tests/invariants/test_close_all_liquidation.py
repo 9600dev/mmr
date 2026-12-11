@@ -43,6 +43,7 @@ from hypothesis import strategies as st
 
 from agent_surface_harness import (AccountRpc, Holding, SentOrder, no_role_from_the_shell,  # noqa: F401 (fixture)
                                    run_mmr, sdk_over)
+from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
