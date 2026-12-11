@@ -188,3 +188,42 @@ class TestEveryShareFilledIsReportedOnce:
             assert result['outcome'] == 'filled'
         else:
             assert result['outcome'] == 'partially_filled'
+
+
+class TestAReadWithRowsMissingStillReportsAPriceThatTraded:
+    """The two harms at once. When rows of an order are missing from the read,
+    the shares come from the cumulative figure the rows that are read carry -
+    and those extra shares have no price. They must not be spread over."""
+
+    @_SETTINGS
+    @given(entries=st.lists(_order_fills(), min_size=1, max_size=3),
+           legs=st.lists(_order_fills(), max_size=2), data=st.data())
+    def test_the_average_lies_between_the_prices_of_the_rows_read_whichever_rows_are_missing(
+            self, entries, legs, data):
+        """For every journal and every subset of its rows that the read holds:
+        the entry's average, and the exit legs', is None or lies between the
+        lowest and the highest price of the rows READ for that side - and is
+        None when no row of that side is read. Never a number below every
+        fill, which is what a notional divided by shares it does not cover is."""
+        events = _events(entries, action='BUY') + _events(legs, action='SELL', first_id=len(entries) + 1)
+        keep = data.draw(st.lists(st.booleans(), min_size=len(events), max_size=len(events)))
+        read = [event for event, kept in zip(events, keep) if kept]
+        result = fill_outcome(read, range(1, len(entries) + len(legs) + 1), action='BUY')
+        for side, figure in (('BUY', 'avg_fill_price'), ('SELL', 'exit_avg_fill_price')):
+            prices = [event.price for event in read if event.action == side]
+            if not prices:
+                assert result[figure] is None
+            else:
+                assert result[figure] is None or _between(result[figure], prices), (side, result[figure])
+
+    def test_three_shares_at_eleven_of_an_order_that_filled_five_are_not_five_at_six_sixty(self):
+        """Pinned. The first fill of the order, 2 @ 10.00, fell outside the
+        window; the row that is read says 3 more filled at 11.00 and 5 in all.
+        The proposal filled 5. What the 3 cost divided by all 5 is 6.60: a
+        price below every fill of the order, read or not."""
+        read = _events([[(2.0, 10.0), (3.0, 11.0)]])[1:]
+        assert [(event.quantity, event.price, event.metadata) for event in read] == [
+            (3.0, 11.0, {'cumulative_filled': 5.0})]
+        result = fill_outcome(read, [1], 5.0, action='BUY')
+        assert result['filled_quantity'] == 5.0
+        assert result['avg_fill_price'] in (None, 11.0), result['avg_fill_price']

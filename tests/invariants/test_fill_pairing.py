@@ -18,6 +18,10 @@ quantify over fill sequences and say nothing about how the answer is reached:
     reported is the one full evidence would give.
   * ATTRIBUTION - strategies and instruments never share inventory.
   * NOT A FILL - a row with no side or no positive finite quantity moves nothing.
+  * WHEN - a trade is dated by the last fill it is made of, so its PnL is
+    reported under the day the shares were actually sold.
+  * UNMATCHED - a sell that finds its book empty is counted, once, whatever
+    came before it; it is never a trade and never dropped.
 
 Before these, swapping the cost-basis weights, or replacing them with a plain
 mean, passed every test in the repository (every example added equal
@@ -410,3 +414,102 @@ class TestARowThatIsNotAFillMovesNothing:
         spelled = [(key, getattr(side, case)(), quantity, price, order)
                    for (key, side, quantity, price, order), case in zip(fills, cases)]
         assert pair_fills_long_only(_rows(spelled)) == pair_fills_long_only(_rows(fills))
+
+
+# Ledgers in which exits are usually filled in parts: two books, two order
+# keys, buys in the hundreds and sells in the tens, so that a lot outlives
+# several sells. Among the fills above an exit made of two rows is rare (some
+# runs of 400 draw one or two), and only such an exit can show a wrong instant.
+_BOOK = st.sampled_from([('orb_a', 1), ('vwap_b', 1)])
+_EXITS_IN_PARTS = st.lists(st.one_of(
+    st.tuples(_BOOK, st.just('BUY'), st.integers(100, 5_000).map(float), _PRICE,
+              st.sampled_from(['o1', 'o2'])),
+    st.tuples(_BOOK, st.just('SELL'), st.integers(1, 50).map(float), _PRICE,
+              st.sampled_from(['o1', 'o2', None]))), max_size=14)
+
+
+class TestATradeIsDatedByTheLastFillItIsMadeOf:
+
+    @_SETTINGS
+    @given(fills=st.one_of(_FILLS, _EXITS_IN_PARTS))
+    def test_a_closed_trade_carries_the_instant_of_its_last_fill(self, fills):
+        """`mmr strategies pnl` reports a trade under the day it was closed.
+        An exit filled in parts is closed when its last part fills: dated by
+        its first, a position sold across midnight is yesterday's trade and
+        today's column shows nothing.
+
+        With no excess sell every SELL row is part of exactly one trade, so
+        the trades of a book, in order, split its SELL rows into consecutive
+        runs - each trade as many rows as it says it has fills - and the
+        instant of a trade is the instant of the last row of its run."""
+        fills = _never_oversold(fills)
+        rows = _rows(fills)
+        closed, _open_lots, unmatched = pair_fills_long_only(rows)
+        assert unmatched == 0
+        for key in _keys(fills):
+            sold_at = [row[5] for row in rows if (row[0], row[1]) == key and row[2] == 'SELL']
+            trades = _of(key, closed)
+            assert sum(trade['fills'] for trade in trades) == len(sold_at)
+            last = 0
+            for trade in trades:
+                last += trade['fills']
+                assert trade['closed_at'] == sold_at[last - 1]
+
+    def test_an_exit_sold_in_two_parts_is_closed_at_the_second(self):
+        closed, _open_lots, _unmatched = pair_fills_long_only(_rows([
+            (('orb_a', 1), 'BUY', 80.0, 10.0, 'entry'),
+            (('orb_a', 1), 'SELL', 30.0, 12.0, 'exit'),
+            (('orb_a', 1), 'SELL', 50.0, 12.5, 'exit'),
+        ]))
+        assert [(trade['quantity'], trade['fills'], trade['closed_at']) for trade in closed] == [
+            (80.0, 2, T0 + dt.timedelta(seconds=2))]
+
+
+class TestASellWithNothingToSellIsCountedOnce:
+
+    @_SETTINGS
+    @given(fills=st.lists(st.tuples(_KEY, _SIDE, st.integers(1, 500).map(float),
+                                    st.one_of(_PRICE, _NO_PRICE), _ORDER), max_size=14))
+    def test_every_sell_row_that_finds_its_book_empty_is_counted_whatever_came_before(self, fills):
+        """Long-only: a SELL that arrives when its book holds nothing is not a
+        short and not a trade, and it must not vanish either. In any ledger -
+        not only one made of nothing but such sells - each of those rows is
+        counted, once. The one exception is the documented cap: the rest of
+        the order whose fill was the book's last exit is that order's excess,
+        not a sell of its own.
+
+        The count is the one figure the ledger's own books cannot check (they
+        only hold it between zero and the number of SELL rows), so it is
+        stated here in full."""
+        held, last_exit, expected = {}, {}, 0
+        for key, side, quantity, _price, order in fills:
+            if side == 'BUY':
+                held[key] = held.get(key, 0.0) + quantity
+                last_exit.pop(key, None)
+            elif held.get(key, 0.0) > 0:
+                held[key] = max(0.0, held[key] - quantity)
+                last_exit[key] = order
+            elif order is None or last_exit.get(key) != order:
+                expected += 1
+        assert pair_fills_long_only(_rows(fills))[2] == expected
+
+    def test_a_sell_after_the_book_went_flat_is_counted_and_the_rest_of_the_closing_order_is_not(self):
+        rows = [(('orb_a', 1), 'BUY', 10.0, 100.0, 'entry'),
+                (('orb_a', 1), 'SELL', 10.0, 110.0, 'exit'),            # flat
+                (('orb_a', 1), 'SELL', 5.0, 110.0, 'exit'),             # the same order: its excess
+                (('orb_a', 1), 'SELL', 5.0, 111.0, 'another'),          # nothing to sell: counted
+                (('orb_a', 1), 'SELL', 5.0, 111.0, None),               # no order named: counted
+                (('vwap_b', 1), 'SELL', 5.0, 110.0, 'exit')]            # another book never held any
+        closed, open_lots, unmatched = pair_fills_long_only(_rows(rows))
+        assert unmatched == 3
+        assert [trade['quantity'] for trade in closed] == [10.0] and open_lots == []
+
+
+class TestTheNumbersTheAllowancesAreWrittenWith:
+
+    def test_a_lot_is_flat_at_a_billionth_of_a_share(self):
+        """The share and money allowances above are written with the ledger's
+        own flat rule (`FLAT_SHARES`), because the allowance and the rule have
+        to be the same number. Its size is stated here, so that changing the
+        rule cannot quietly widen what this file accepts."""
+        assert FLAT_SHARES == 1e-9
