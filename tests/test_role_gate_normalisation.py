@@ -21,8 +21,8 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import trader.mmr_cli as cli
-from agent_surface_harness import (PARSER, RecordingSdk, cli_rows, environment,  # noqa: F401 (fixture)
-                                   no_role_from_the_shell, run_mmr)
+from agent_surface_harness import (PARSER, RecordingSdk, cli_rows, environment,  # noqa: F401 (fixtures)
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr)
 
 KNOWN = ('operator', 'proposer', 'approver')
 ROWS = [(row, PARSER.parse_args(list(row.argv))) for row in cli_rows()]

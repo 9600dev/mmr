@@ -14,9 +14,12 @@ approve 3`` approves.
 Everything goes through the real ``cli.main()``. The host is the one
 tests/test_cli_container_proxy.py builds (a trader.yaml that names a DuckDB file,
 the container-volume marker beside it, a docker binary that answers "running"),
-with one difference: the two calls that WOULD start docker (``subprocess.Popen``
-in ``_run_proxied``, ``os.execvp`` on a terminal) are recorders, so the argv the
-code really builds is what is judged. The docker path is one that cannot exist.
+with one difference: docker is the harness's stand-in (``Docker``), whose
+recorders take the place of the two calls that WOULD start docker
+(``subprocess.Popen`` in ``_run_proxied``, ``os.execvp`` on a terminal), so the
+argv the code really builds is what is judged. This is the one file in which the
+real container proxy runs at all - everywhere else the harness replaces it - and
+the docker path is one that cannot exist.
 Every ``_handle_*`` function and the SDK are recorders too: "reached a handler"
 is then something a test can see, and nothing a handler does can happen.
 """
@@ -24,20 +27,17 @@ from __future__ import annotations
 
 import ast
 import inspect
-import os
 import re
-import shutil
-import subprocess
 import textwrap
 from types import SimpleNamespace
 
 import pytest
 
 import trader.mmr_cli as cli
-from agent_surface_harness import (PARSER, RecordingSdk, Row, cli_rows, environment,  # noqa: F401 (fixture)
-                                   no_role_from_the_shell, run_mmr)
+from agent_surface_harness import (PARSER, Docker, RecordingSdk, Row, cli_rows, environment,  # noqa: F401 (fixtures)
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr)
 
-DOCKER = '/nonexistent/wp29/docker'            # never a real binary, whatever gets past the fakes
+DOCKER = Docker.BINARY                         # never a real binary, whatever gets past the recorders
 CONTAINER = 'mmr-mmr-1'
 
 # The roles a shell can be given besides the default. 'intern' stands for every
@@ -82,16 +82,26 @@ class _Host:
     """What one `mmr` invocation did on the host, and the knobs of the install."""
 
     def __init__(self):
-        self.execs: list = []            # every docker exec of the COMMAND: (argv, role in the client's environment)
-        self.docker_calls: list = []     # docker ps / the proxy's own cleanup
+        self.docker = Docker()           # installed, the container running; every call to it is recorded
         self.handlers: list = []         # names of the _handle_* functions that were entered
         self.sdk = RecordingSdk()
-        self.in_container_status = 0
+
+    @property
+    def execs(self) -> list:
+        """Every docker exec of the COMMAND: (argv, role in the client's environment)."""
+        return self.docker.execs
+
+    @property
+    def docker_calls(self) -> list:
+        """docker ps / the proxy's own cleanup."""
+        return self.docker.asked
 
     def run(self, argv, *, role=None, tty=False, **variables):
+        """The command with the real container proxy in place - which is only ever
+        the case with the stand-in handed over (see ``run_mmr``)."""
         variables = {'MMR_ROLE': role, 'MMR_NO_CONTAINER_PROXY': None, 'MMR_ALLOW_HOST_DB': None,
                      'MMR_CONTAINER': None, **variables}
-        return run_mmr(list(argv), self.sdk, tty=tty, environ=variables)
+        return run_mmr(list(argv), self.sdk, tty=tty, environ=variables, docker=self.docker)
 
 
 @pytest.fixture
@@ -108,29 +118,6 @@ def host(tmp_path, monkeypatch):
     from trader import container as container_module
     monkeypatch.setattr(container_module.Container, 'instance',
                         classmethod(lambda cls: SimpleNamespace(config=lambda: config)))
-    monkeypatch.setattr(os.path, 'exists',
-                        lambda path, _real=os.path.exists: False if path == '/.dockerenv' else _real(path))
-    monkeypatch.setattr(shutil, 'which', lambda name: DOCKER if name == 'docker' else None)
-
-    def docker_client(argv, *args, **kwargs):
-        box.docker_calls.append(list(argv))
-        return SimpleNamespace(stdout='abc123\n', returncode=0)
-
-    class _Exec:
-        def __init__(self, argv, *args, **kwargs):
-            environment_handed = kwargs.get('env') if kwargs.get('env') is not None else os.environ
-            box.execs.append((list(argv), environment_handed.get('MMR_ROLE')))
-
-        def wait(self, timeout=None):
-            return box.in_container_status
-
-    def replace_process(file, argv):
-        box.execs.append((list(argv), os.environ.get('MMR_ROLE')))
-        raise SystemExit(0)                      # execvp does not return: the process IS docker now
-
-    monkeypatch.setattr(subprocess, 'run', docker_client)
-    monkeypatch.setattr(subprocess, 'Popen', _Exec)
-    monkeypatch.setattr(os, 'execvp', replace_process)
     for name in dir(cli):
         if name.startswith('_handle_') and callable(getattr(cli, name)):
             monkeypatch.setattr(cli, name, lambda *a, _name=name, **k: box.handlers.append(_name))
@@ -400,7 +387,7 @@ def test_an_operators_db_backed_command_is_handed_to_the_container_unchanged(hos
     is, with exactly the argv that was typed, as the service user, and the host
     process does nothing with it itself."""
     host.marker.write_text('marker')
-    host.in_container_status = 3
+    host.docker.exit_status = 3
     result = host.run(argv, tty=terminal)
     (exec_argv, _), = host.execs
     assert exec_argv[:2] == [DOCKER, 'exec']
@@ -474,8 +461,19 @@ def test_either_opt_out_keeps_the_command_on_the_host(host, opt_out):
     assert host.execs == [] and host.handlers == ['_handle_proposals']
 
 
-def test_inside_the_container_nothing_is_proxied(host, monkeypatch):
+def test_inside_the_container_nothing_is_proxied(host):
     host.marker.write_text('marker')
-    monkeypatch.setattr(os.path, 'exists', lambda path, _real=os.path.exists: True if path == '/.dockerenv' else _real(path))
+    host.docker.inside_container = True
     host.run(['proposals'])
     assert host.execs == [] and host.handlers == ['_handle_proposals']
+    assert host.docker_calls == []                       # docker is not even asked whether the container runs
+
+
+def test_a_container_that_is_not_running_is_handed_nothing(host):
+    """docker installed, the marker present, the container down: the command stays on
+    the host (where the store then refuses the shadowed database by itself)."""
+    host.marker.write_text('marker')
+    host.docker.running = False
+    host.run(['proposals'])
+    assert host.execs == [] and host.handlers == ['_handle_proposals']
+    assert [call[1] for call in host.docker_calls] == ['ps']         # asked once, and answered "nothing runs"

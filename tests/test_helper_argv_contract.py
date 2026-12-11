@@ -39,7 +39,8 @@ import pytest
 import trader.mmr_cli as cli
 from agent_surface_harness import (PARSER, STATE_CHANGING_COMMANDS, STATE_CHANGING_HELPERS,  # noqa: F401 (fixtures)
                                    AccountRpc, Holding, InProcessMmr, RecordingRpc, RecordingSdk, SentOrder, cli_rows,
-                                   command_of, desk, load_helpers, no_role_from_the_shell, run_mmr, sdk_over)
+                                   command_of, desk, load_helpers, no_role_from_the_shell,
+                                   nothing_leaves_the_process, run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 BUG_65 = pytest.mark.xfail(strict=True, reason=(

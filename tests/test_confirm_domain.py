@@ -25,7 +25,7 @@ import pytest
 
 import trader.mmr_cli as cli
 from agent_surface_harness import (AccountRpc, Holding, RecordingSdk, ScriptedStdin, SentOrder,  # noqa: F401
-                                   no_role_from_the_shell, run_mmr, sdk_over)
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr, sdk_over)
 
 # What a person can type at the prompt, and whether it is consent. Consent is `y`
 # (any case, blanks around it ignored); everything else is not.

@@ -45,8 +45,8 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import trader.mmr_cli as cli
-from agent_surface_harness import (PARSER, REPO, load_helpers, load_loop_engine,  # noqa: F401 (fixture)
-                                   no_role_from_the_shell, outlives_its_budget)
+from agent_surface_harness import (PARSER, REPO, load_helpers, load_loop_engine,  # noqa: F401 (fixtures)
+                                   no_role_from_the_shell, nothing_leaves_the_process, outlives_its_budget)
 from trader.sdk import normalize_ib_quote
 
 BUG_100 = pytest.mark.xfail(strict=True, reason=(

@@ -41,8 +41,9 @@ import subprocess
 
 import pytest
 
-from agent_surface_harness import (PARSER, STATE_CHANGING_HELPERS, InProcessMmr, RecordingRpc, load_helpers,
-                                   no_role_from_the_shell, outlives_its_budget, sdk_over)  # noqa: F401 (fixture)
+from agent_surface_harness import (PARSER, STATE_CHANGING_HELPERS, InProcessMmr, RecordingRpc,  # noqa: F401 (fixtures)
+                                   load_helpers, no_role_from_the_shell, nothing_leaves_the_process,
+                                   outlives_its_budget, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 BUG_75 = pytest.mark.xfail(strict=True, reason=(

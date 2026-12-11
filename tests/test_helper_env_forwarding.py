@@ -26,7 +26,8 @@ from pathlib import Path
 import pytest
 
 from agent_surface_harness import (NO_SUCH_MARKER, InProcessMmr, RecordingSdk, child_environment,  # noqa: F401
-                                   environment, load_helpers, no_role_from_the_shell)
+                                   environment, load_helpers, no_role_from_the_shell,
+                                   nothing_leaves_the_process)
 
 BUG_101 = pytest.mark.xfail(strict=True, reason=(
     'BUG-101: the helper builds the -e names from the live environment but hands every child the '

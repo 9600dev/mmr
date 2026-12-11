@@ -19,6 +19,25 @@ Nothing here starts docker, a container, a service or a child process:
   deploy into - the :func:`desk` fixture gives it one under the test's temporary
   directory, and the CLI's configuration names nothing else for that test.
 
+That it starts nothing does not rest on any line of the code under test. On a
+Docker install ``main()`` hands every DB-backed command to ``docker exec ... mmr
+<argv>`` (the container proxy), and the stack is usually up on the machine these
+tests run on: on 2026-12-11 a wrong implementation of the proxy's opt-out, applied
+to a copy of the tree, made an earlier version of this harness run 220 of the
+tests' commands in the live paper container. So, by construction:
+
+* :func:`run_mmr` REPLACES the proxy by a function that does nothing. The real one
+  runs only for a test that hands in a :class:`Docker` - and then every call the
+  proxy could make to docker is that stand-in's recorder;
+* a command that is run in process and was given no configuration by a fixture
+  finds one that names a temporary directory, never the developer's own
+  (:func:`_a_configuration_of_its_own`);
+* nothing a test does can start a process at all (:func:`sealed`,
+  :func:`nothing_leaves_the_process`): the attempt is refused before anything
+  starts, whichever function was used for it, and it ends the session.
+
+tests/test_agent_surface_isolation.py holds the harness to all three.
+
 Nothing of the machine it runs on is used either: the helper module's
 container-volume marker is moved to a path that cannot exist
 (:data:`NO_SUCH_MARKER`), and a role or an approver key the shell happens to carry
@@ -39,8 +58,10 @@ import itertools
 import logging
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import types
 from dataclasses import dataclass, field
@@ -52,6 +73,7 @@ from unittest import mock
 import pytest
 
 import trader.mmr_cli as cli
+from trader import container as container_module
 from trader.common.reactivex import SuccessFail
 from trader.sdk import MMR
 
@@ -79,6 +101,168 @@ def no_role_from_the_shell():
     the whole session - every other test file included.)"""
     with environment(**dict.fromkeys(AMBIENT)):
         yield
+
+
+# --------------------------------------------------------------------------- nothing leaves the process
+
+class LeftTheProcess(BaseException):
+    """Something a test of this package ran tried to start a process, and was stopped
+    before anything started. A BaseException: an ``except Exception`` on the way
+    (the container proxy has one around its docker probe) must not swallow it."""
+
+
+# Every way the standard library starts a process raises one of these auditing
+# events (PEP 578) BEFORE it starts anything, whichever function was called and
+# however it was imported: subprocess.run / Popen / check_output and asyncio's
+# subprocesses ('subprocess.Popen'), os.execv* ('os.exec'), os.posix_spawn*,
+# os.spawn*, os.system, os.fork / forkpty, pty.spawn.
+_STARTS_A_PROCESS = frozenset({'subprocess.Popen', 'os.exec', 'os.posix_spawn', 'os.spawn', 'os.system', 'os.fork',
+                               'os.forkpty', 'pty.spawn', 'os.startfile'})
+
+
+class _Seal:
+    """One sealed stretch: whose it is, and what was tried inside it."""
+
+    def __init__(self):
+        mine = threading.get_ident()
+        # A thread that is already running is somebody else's - an earlier test of
+        # the session may have left a worker behind. It is not judged, and nothing
+        # is raised inside it: the seal is for what THIS stretch runs.
+        self._bystanders = [thread for thread in threading.enumerate() if thread.ident != mine]
+        self.attempts: list = []
+
+    def holds(self, thread: int) -> bool:
+        """The thread that sealed, and every thread started since."""
+        return not any(other.ident == thread and other.is_alive() for other in self._bystanders)
+
+
+_seals: list = []
+_hook_installed = False
+
+
+def _refuse_to_start(event: str, args: tuple) -> None:
+    """The auditing hook. It is installed once, the first time something is sealed,
+    and does nothing while nothing is."""
+    if not _seals or event not in _STARTS_A_PROCESS:
+        return
+    thread = threading.get_ident()
+    holding = [seal for seal in list(_seals) if seal.holds(thread)]
+    if not holding:
+        return
+    # What was to be started - never the environment it was to be started with.
+    what = ' '.join(repr(arg) for arg in args if isinstance(arg, (str, bytes, list, tuple, int)))
+    attempt = f'{event}: {what}'[:400]
+    for seal in holding:
+        seal.attempts.append(attempt)
+    raise LeftTheProcess(f'a test of the agent surface tried to start a process and was stopped - {attempt}')
+
+
+@contextlib.contextmanager
+def sealed() -> Iterator[list]:
+    """Nothing run inside the block - by this thread or by one started inside it -
+    can start a process: the attempt raises :class:`LeftTheProcess` where it is
+    made, before anything is started, and is kept in the list this yields (so that
+    an attempt somebody swallowed is still known when the block ends).
+
+    It is what makes "no test starts docker" a property of the harness and not of
+    the code under test: the container proxy, a helper that reaches past its fake
+    subprocess layer and a handler that opens a file in a viewer all end here."""
+    global _hook_installed
+    if not _hook_installed:
+        sys.addaudithook(_refuse_to_start)
+        _hook_installed = True
+    seal = _Seal()
+    _seals.append(seal)
+    try:
+        yield seal.attempts
+    finally:
+        _seals.remove(seal)
+
+
+def _end_the_session(session, attempts: list) -> None:
+    """A test tried to start a process: say so and stop the run, with the status of
+    a failed one. (Both ways pytest has: the flag is honoured before the next test
+    even where the exception is not let through.)"""
+    if not attempts:
+        return
+    reason = ('a test of the agent surface tried to start a process (it was stopped before anything started): '
+              + '; '.join(attempts))
+    session.shouldfail = reason
+    pytest.exit(reason, returncode=1)
+
+
+@pytest.fixture(autouse=True)
+def nothing_leaves_the_process(request):
+    """For the length of ONE test the process is sealed (:func:`sealed`): whatever
+    the test runs - the CLI, a helper, the loop engine - cannot start a process.
+
+    An attempt ends the SESSION, not only the test. A strict xfail would report
+    the refusal as the failure it expects (four hundred tests of this package carry
+    one), and a run that tried to start docker once is not one to carry on with.
+
+    Autouse, and visible where it is imported by name - which is in every test
+    module that uses this harness (tests/test_agent_surface_isolation.py checks
+    that). :func:`run_mmr` seals its own call as well, whoever calls it."""
+    with sealed() as attempts:
+        yield
+    _end_the_session(request.session, attempts)
+
+
+class Docker:
+    """docker as one ``mmr`` invocation on a host finds it, for the tests that are
+    ABOUT the container proxy: installed, the container running (unless ``running``
+    is False), the host not itself a container (unless ``inside_container``).
+
+    Handing one to :func:`run_mmr` is the only way a test lets the real proxy run,
+    and then everything the proxy can reach of docker is a recorder here: `docker
+    ps` and the proxy's own housekeeping are answered and kept in :attr:`asked`;
+    the two calls that WOULD start the command in the container
+    (``subprocess.Popen`` in ``_run_proxied``, ``os.execvp`` on a terminal) are
+    kept in :attr:`execs`, each with the MMR_ROLE the docker client would have had
+    in its environment. The binary is a path that cannot exist."""
+
+    BINARY = '/nonexistent/wp29/docker'            # never a real binary, whatever gets past the recorders
+
+    def __init__(self, *, running: bool = True, inside_container: bool = False):
+        self.running = running
+        self.inside_container = inside_container
+        self.exit_status = 0                       # what the command "returns" from inside the container
+        self.asked: list = []
+        self.execs: list = []
+
+    @contextlib.contextmanager
+    def installed(self) -> Iterator['Docker']:
+        box = self
+
+        def which(name, *args, **kwargs):
+            return box.BINARY if name == 'docker' else None
+
+        def client(argv, *args, **kwargs):
+            box.asked.append(list(argv))
+            return SimpleNamespace(stdout='abc123\n' if box.running else '', stderr='', returncode=0)
+
+        class Exec:
+            def __init__(self, argv, *args, **kwargs):
+                handed = kwargs.get('env') if kwargs.get('env') is not None else os.environ
+                box.execs.append((list(argv), handed.get('MMR_ROLE')))
+
+            def wait(self, timeout=None):
+                return box.exit_status
+
+        def replace_process(file, argv):
+            box.execs.append((list(argv), os.environ.get('MMR_ROLE')))
+            raise SystemExit(0)                    # execvp does not return: the process IS docker now
+
+        def exists(path, _real=os.path.exists):
+            return box.inside_container if path == '/.dockerenv' else _real(path)
+
+        with contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(shutil, 'which', which))
+            stack.enter_context(mock.patch.object(subprocess, 'run', client))
+            stack.enter_context(mock.patch.object(subprocess, 'Popen', Exec))
+            stack.enter_context(mock.patch.object(os, 'execvp', replace_process))
+            stack.enter_context(mock.patch.object(os.path, 'exists', exists))
+            yield self
 
 
 # --------------------------------------------------------------------------- the CLI's command table
@@ -343,23 +527,68 @@ class _SdkFactory:
         return getattr(MMR, name)
 
 
-def run_mmr(argv, sdk, *, stdin: str = '', tty: bool = False, environ: Optional[dict] = None) -> CliResult:
+def _stays_in_this_process(cmd=None) -> None:
+    """What :func:`run_mmr` puts in the place of ``_maybe_proxy_to_container``."""
+
+
+# `Container.instance` as the code under test defines it: the developer's own
+# ~/.config/mmr/trader.yaml. A fixture that gives a test a configuration (`desk`,
+# the `host` of tests/test_role_gate_before_proxy.py) replaces it.
+_THE_MACHINES_CONFIGURATION = container_module.Container.__dict__['instance']
+
+
+@contextlib.contextmanager
+def _a_configuration_of_its_own() -> Iterator[dict]:
+    """For a command that is run in process and was given no configuration: one that
+    names files in a temporary directory of its own - a database that does not
+    exist yet (and has no container-volume marker beside it), an empty roster -
+    and nothing of the developer's. The directory is gone when the command ends."""
+    with tempfile.TemporaryDirectory(prefix='agent-surface-') as scratch:
+        config = {'duckdb_path': os.path.join(scratch, 'mmr.duckdb'),
+                  'history_duckdb_path': os.path.join(scratch, 'mmr_history.duckdb'),
+                  'strategy_config_file': os.path.join(scratch, 'strategy_runtime.yaml')}
+        nowhere = SimpleNamespace(config=lambda: config)
+        with mock.patch.object(container_module.Container, 'instance', classmethod(lambda cls: nowhere)):
+            yield config
+
+
+def run_mmr(argv, sdk, *, stdin: str = '', tty: bool = False, environ: Optional[dict] = None,
+            docker: Optional[Docker] = None) -> CliResult:
     """``mmr <argv>`` without a process: the real ``main()`` with ``sdk`` where it
     would construct ``MMR()``.
 
     ``stdin`` is what is on standard input and ``tty`` whether that is a terminal.
-    ``environ`` sets (value) or removes (None) variables for the run. The container
-    proxy is switched off unless ``environ`` says otherwise: this stands for the
-    command where it finally runs (inside the container, or on a host whose database
-    is its own)."""
+    ``environ`` sets (value) or removes (None) variables for the run.
+
+    The command stays in this process, and that does not depend on the code under
+    test (see the module docstring):
+
+    * the container proxy is replaced by a function that does nothing - whatever
+      the environment says, and whatever the proxy's own code has become. Only
+      with ``docker`` (a :class:`Docker`) is the real proxy left in place, and then
+      what it reaches of docker is that stand-in;
+    * the opt-out variable is set as well unless ``environ`` says otherwise: this
+      stands for the command where it finally runs (inside the container, or on a
+      host whose database is its own);
+    * a configuration that names a temporary directory is in place unless a
+      fixture has given the test one;
+    * the call is sealed (:func:`sealed`): an attempt to start a process raises
+      :class:`LeftTheProcess` out of it, also when something on the way caught it."""
     out, err, source = _Stdout(tty), io.StringIO(), ScriptedStdin(stdin, tty)
     # COLUMNS: Rich wraps at the console width (80 off a terminal); a wide one keeps
     # every line the CLI prints on one line, so a test can look for a sentence.
     variables = {'MMR_NO_CONTAINER_PROXY': '1', 'COLUMNS': '400', **(environ or {})}
     with _MAIN, contextlib.ExitStack() as stack:
+        attempts = stack.enter_context(sealed())
         stack.enter_context(mock.patch.dict(os.environ, {k: v for k, v in variables.items() if v is not None}))
         for name in [k for k, v in variables.items() if v is None]:
             os.environ.pop(name, None)
+        if docker is None:
+            stack.enter_context(mock.patch.object(cli, '_maybe_proxy_to_container', _stays_in_this_process))
+        else:
+            stack.enter_context(docker.installed())
+        if container_module.Container.__dict__.get('instance') is _THE_MACHINES_CONFIGURATION:
+            stack.enter_context(_a_configuration_of_its_own())
         stack.enter_context(mock.patch.object(sys, 'argv', ['mmr', *argv]))
         stack.enter_context(mock.patch.object(sys, 'stdin', source))
         stack.enter_context(mock.patch.object(cli, 'MMR', _SdkFactory(sdk)))
@@ -376,6 +605,9 @@ def run_mmr(argv, sdk, *, stdin: str = '', tty: bool = False, environ: Optional[
             code = 0
         except SystemExit as ex:
             code = ex.code if isinstance(ex.code, int) else (0 if ex.code is None else 1)
+        if attempts:
+            raise LeftTheProcess(f'`mmr {" ".join(map(str, argv))}` tried to start a process and was stopped - '
+                                 f'{"; ".join(attempts)}')
     return CliResult(code, out.getvalue(), err.getvalue(), source.reads)
 
 
@@ -418,16 +650,18 @@ def child_environment(run: Run) -> dict:
 class InProcessMmr:
     """A ``respond`` for :class:`FakeSubprocess`: every `python -m trader.mmr_cli ...`
     a helper starts is run by :func:`run_mmr` with the stdin and the role the helper
-    really gave it, and comes back as the ``CompletedProcess`` the helper reads."""
+    really gave it, and comes back as the ``CompletedProcess`` the helper reads.
+    ``environ`` sets (value) or removes (None) further variables for each run."""
 
-    def __init__(self, sdk, *, tty: bool = False):
+    def __init__(self, sdk, *, tty: bool = False, environ: Optional[dict] = None):
         self.sdk = sdk
         self.tty = tty
+        self.environ = dict(environ or {})
         self.results: list = []
 
     def __call__(self, run: Run):
         result = run_mmr(run.cli_argv, self.sdk, stdin=run.input or '', tty=self.tty,
-                         environ=child_environment(run))
+                         environ={**child_environment(run), **self.environ})
         self.results.append(result)
         return subprocess.CompletedProcess(run.argv, result.returncode, stdout=result.stdout, stderr=result.stderr)
 

@@ -43,7 +43,7 @@ from typing import Callable
 import pytest
 
 from agent_surface_harness import (STATE_CHANGING_HELPERS, Desk, desk, load_helpers,  # noqa: F401 (fixtures)
-                                   no_role_from_the_shell, run_mmr)
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr)
 from trader.sdk import MMR
 
 BUG_75 = pytest.mark.xfail(strict=True, reason=(

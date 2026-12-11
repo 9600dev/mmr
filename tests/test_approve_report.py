@@ -33,7 +33,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 from agent_surface_harness import (InProcessMmr, RecordingSdk, load_helpers, no_role_from_the_shell,  # noqa: F401
-                                   outlives_its_budget, run_mmr)
+                                   nothing_leaves_the_process, outlives_its_budget, run_mmr)
 from trader.common.reactivex import SuccessFail
 
 # --------------------------------------------------------------------------- the outcomes MMR.approve produces

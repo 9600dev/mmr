@@ -37,7 +37,8 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agent_surface_harness import ENGINE_PATH, REPO, load_loop_engine, no_role_from_the_shell  # noqa: F401 (fixture)
+from agent_surface_harness import (ENGINE_PATH, REPO, load_loop_engine, no_role_from_the_shell,  # noqa: F401
+                                   nothing_leaves_the_process)
 
 DECISION_22 = pytest.mark.xfail(strict=True, reason=(
     'decision needed: 22 - auto_approve and the proposal cap, enforce or delete: the key is in DEFAULT_CONFIG '

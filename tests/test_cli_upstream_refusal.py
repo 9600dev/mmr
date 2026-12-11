@@ -28,8 +28,8 @@ import textwrap
 import pytest
 
 import trader.mmr_cli as cli
-from agent_surface_harness import (RecordingRpc, RecordingSdk, cli_rows, handlers_recorded,  # noqa: F401 (fixture)
-                                   no_role_from_the_shell, run_mmr, sdk_over)
+from agent_surface_harness import (RecordingRpc, RecordingSdk, cli_rows, handlers_recorded,  # noqa: F401 (fixtures)
+                                   no_role_from_the_shell, nothing_leaves_the_process, run_mmr, sdk_over)
 
 LOST = 'IB session lost (1100): connectivity between IB and Trader Workstation has been lost'
 REFUSAL = 'IB Gateway is not connected to IBKR servers'
