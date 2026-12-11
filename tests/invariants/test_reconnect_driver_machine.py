@@ -327,6 +327,46 @@ class ReconnectDriver(RuleBasedStateMachine):
         assert all(later - earlier <= 30 + 120 for earlier, later in zip(asked, asked[1:]))
         assert self.gateway.unanswered['allOpenOrders'] == 0                # none left behind for another rule
 
+    # -- the gateway still holds the trader's client id --------------------------------------------
+    # 'in_use' among CONNECT_FAILURES is the refusal as the reconnect rule above
+    # can script it: the next attempt is told IB 326 whatever id it says, and a
+    # generated sequence meets it only when it happens to be drawn (measured
+    # with the wrapper taking another client id when IB says 326: the machine
+    # alone failed in 9 runs of 12; with the rule below, in 12 of 12). The rule
+    # below is the same refusal by a gateway that knows WHOSE id it holds, which
+    # is what makes the message's advice worth taking: any other id is let in
+    # at once.
+
+    @precondition(lambda self: self.outage is None and not self.shut_down)
+    @rule(held_for=st.sampled_from([5.0, 20.0, 61.0, 130.0, 400.0]))
+    def the_socket_drops_and_the_gateway_goes_on_holding_the_traders_client_id(self, held_for) -> None:
+        """The connection that dropped is still there on the gateway's side
+        for ``held_for`` seconds, and the trader's client id with it: an
+        attempt that says client 7 before then is told IB 326 ("the client
+        id is already in use. Retry with a unique client id") and closed,
+        and one that says any other id would be accepted. The trader asks
+        as client 7 when the backoff says, is let in by the first attempt
+        made after the gateway has let go of the id, and by none before."""
+        world = self.world
+        world.settle()
+        before = len(self.gateway.sessions)
+        dropped = world.loop.time()
+        self.gateway.held_client_ids[7] = dropped + held_for
+        world.drop()
+        self._reach_quiescence()
+        # the model: an attempt after each of the table's waits, the last of them
+        # the first that is made when the id is free again
+        expected: list[float] = []
+        while not expected or expected[-1] < dropped + held_for:
+            expected.append((expected[-1] if expected else dropped) + wait_before(len(expected) + 1))
+        made = self.gateway.sessions[before:before + len(expected)]
+        assert [session.opened_at for session in made] == expected, (
+            f'attempts {[session.opened_at - dropped for session in made]} s after the drop; '
+            f'the backoff says {[at - dropped for at in expected]}')
+        assert [session.outcomes_of('startApi') for session in made] == (
+            [['refused']] * (len(expected) - 1) + [['answered']]), (
+            'the trader was let in while the gateway held its client id, or turned away after')
+
     # -- what IB says ------------------------------------------------------------------------------
     @precondition(lambda self: self.outage is None and not self.shut_down)
     @rule(silent=st.integers(min_value=1, max_value=5))
@@ -719,6 +759,34 @@ def test_pinned_a_trader_told_that_its_client_id_is_in_use_asks_again_as_itself_
     assert [session.told for session in refused] == [[CLIENT_ID_IN_USE]] * 6
     assert [session.closed_by for session in sessions] == ['gateway'] * 4 + ['client'] + ['gateway'] * 3 + [None]
     assert state.gateway.connects == type(state.gateway.connects)()     # every refusal scripted was met
+
+
+def test_pinned_while_the_gateway_holds_its_client_id_the_trader_is_let_in_as_nobody_else():
+    """The same, with a gateway that knows whose id it holds - the rule
+    ``the_socket_drops_and_the_gateway_goes_on_holding_the_traders_client_id``
+    as one sequence. The socket drops and the gateway holds client 7's id for
+    400 s: any other client would be let in at once, and the trader is
+    refused eight times, when the backoff says, before the ninth attempt
+    (486 s after the drop) is let in. A minute later the same again with the
+    id held for 61 s: four refusals, and the attempt at 62 s is let in.
+    Fifteen connections in all, every one of them client 7's.
+
+    A trader that takes the advice in the message is connected six seconds
+    after the first drop, as somebody else, and fails here at that step."""
+    def held(seconds):
+        return lambda machine: machine.the_socket_drops_and_the_gateway_goes_on_holding_the_traders_client_id(
+            held_for=seconds)
+
+    state = _run(held(400.0), lambda machine: machine.time_passes(seconds=61.0), held(61.0))
+    me = ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+    told_in_use = ('127.0.0.1', 4002, 7, [])
+    assert state.world.connections() == [me] + [told_in_use] * 8 + [me] + [told_in_use] * 4 + [me]
+    sessions = state.gateway.sessions
+    first_drop, second_drop = sessions[0].closed_at, sessions[9].closed_at
+    assert [session.opened_at - first_drop for session in sessions[1:10]] == [2, 6, 14, 30, 62, 126, 246, 366, 486]
+    assert [session.opened_at - second_drop for session in sessions[10:]] == [2, 6, 14, 30, 62]
+    assert [session.told for session in sessions if session.outcomes_of('startApi') == ['refused']] == (
+        [[CLIENT_ID_IN_USE]] * 12)
 
 
 def test_pinned_the_trader_is_one_of_four_accounts_of_its_login_and_comes_back_for_that_one():
