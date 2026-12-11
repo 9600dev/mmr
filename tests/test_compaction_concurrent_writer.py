@@ -1084,6 +1084,82 @@ def test_tables_that_differ_in_one_respect_have_different_fingerprints(first, se
     assert _fingerprint(first)[0] == len(first)
 
 
+# The sum is of each row hash modulo 2147483647, so two different rows whose
+# hashes leave the same remainder add the same amount to it: between a table
+# that holds the one and a table that holds the other, the XOR is all that
+# differs. No table above has such rows - there the sum tells every pair apart
+# by itself - and a fingerprint that returned the sum a second time in the
+# XOR's place passed this file and tests/test_db_compact.py (the mutation
+# ledger had it down as equivalent). So such a pair is looked for here, with
+# the engine's own hash: another engine version, another pair.
+#
+# What is NOT claimed: that no two tables share a fingerprint. Two tables that
+# each hold such a row TWICE do - the XOR cancels and the sums agree (measured
+# 2026-12 with the rows (210, 'x') and (102233, 'x')). For a rebuild to pass
+# on that, it would have to turn two copies of one row into two copies of
+# another whose hash leaves the same remainder.
+
+_SUM_MODULUS = 2147483647
+
+
+def _two_rows_that_add_the_same_to_the_sum():
+    """Two rows whose hashes leave the same remainder, and bystanders that are
+    neither of them: sixty-four rows, and the two whose hashes are the
+    smallest and the largest of all that were looked at."""
+    connection, _ = _memory()
+    connection.execute("CREATE OR REPLACE TABLE candidates AS "
+                       "SELECT i::INTEGER AS n, hash(i::INTEGER, 'x') AS h FROM range(400000) t(i)")
+    bystanders = list(dict.fromkeys(
+        [*range(1000, 1064), *connection.execute('SELECT arg_min(n, h), arg_max(n, h) FROM candidates').fetchone()]))
+    pair = connection.execute(
+        f'SELECT min(n), max(n) FROM candidates WHERE n NOT IN ({", ".join(map(str, bystanders))}) '
+        f'GROUP BY h % {_SUM_MODULUS} HAVING count(*) = 2 ORDER BY 1 LIMIT 1').fetchone()
+    assert pair is not None, 'no two of 400,000 rows leave the same remainder: look among more'
+    return (pair[0], 'x'), (pair[1], 'x'), [(n, 'x') for n in bystanders]
+
+
+def _fingerprint_and_what_forgets_which_row_is_which(table_rows):
+    """The fingerprint, and beside it the aggregates of the row hashes that
+    say the same as the XOR about a table of one row, and less about any
+    other: the sum the fingerprint has already, the smallest and the largest
+    hash, their OR and their AND."""
+    fingerprint = _fingerprint(table_rows)
+    connection, _ = _memory()
+    return fingerprint, connection.execute(
+        f'SELECT count(*), sum(h % {_SUM_MODULUS}), min(h), max(h), bit_or(h), bit_and(h) '
+        'FROM (SELECT hash(n, s) AS h FROM t)').fetchone()
+
+
+def test_a_row_and_another_that_adds_the_same_to_the_sum_are_told_apart():
+    one, other, _ = _two_rows_that_add_the_same_to_the_sum()
+    first, forgetful_first = _fingerprint_and_what_forgets_which_row_is_which([one])
+    second, forgetful_second = _fingerprint_and_what_forgets_which_row_is_which([other])
+
+    assert one != other and forgetful_first[:2] == forgetful_second[:2] and forgetful_first[0] == 1, (
+        'the search did not find two rows that add the same to the sum')
+    assert first != second, (
+        f'a table that holds the row {one} and a table that holds {other} have one fingerprint, {first}: '
+        f'a rebuild that had turned the one into the other would be verified and swapped in')
+
+
+def test_a_row_changed_among_others_into_one_that_adds_the_same_to_the_sum_is_noticed():
+    """The same two rows, each among the bystanders, which do not change. Row
+    count, sum, smallest hash, largest hash, OR and AND of the hashes are then
+    the same before and after: of what could stand where the XOR stands and
+    answer the one-row case above alike, only an aggregate that still knows
+    WHICH rows it saw tells the two tables apart."""
+    one, other, unchanged = _two_rows_that_add_the_same_to_the_sum()
+
+    before, forgetful_before = _fingerprint_and_what_forgets_which_row_is_which([one, *unchanged])
+    after, forgetful_after = _fingerprint_and_what_forgets_which_row_is_which([*unchanged, other])
+
+    assert len(unchanged) >= 64 and forgetful_before == forgetful_after and forgetful_before[0] == len(unchanged) + 1, (
+        'the two tables were built to agree in everything that forgets which row is which')
+    assert before != after, (
+        f'the row {one} became {other} among {len(unchanged)} rows that did not change, and the fingerprint is '
+        f'{before} both times')
+
+
 def test_a_table_without_columns_or_rows_has_a_fingerprint_too():
     con = duckdb.connect()
     try:
