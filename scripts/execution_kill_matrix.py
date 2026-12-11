@@ -1,0 +1,626 @@
+#!/usr/bin/env python3
+"""THE KILL MATRIX of the execution model: every seeded defect, put back into a COPY of the
+tree, and what the harness then says of it.
+
+    uv run python scripts/execution_kill_matrix.py                    the whole matrix
+    uv run python scripts/execution_kill_matrix.py D6 JS9 S5          some rows (the unmodified control always runs)
+    uv run python scripts/execution_kill_matrix.py --list             the rows, and nothing is run
+    uv run python scripts/execution_kill_matrix.py --from DIR         judge again what an earlier matrix recorded in DIR
+    uv run python scripts/execution_kill_matrix.py ID --probe TEST... run only these tests against a row, and say
+                                                                      what each says that is new (nothing is judged)
+
+A harness that has never been seen to fail has shown nothing. The seeds
+(``tests/execution_model/seeds.py``: the rows of the design's acceptance benchmark, and every
+seeded defect of the three spikes and the three judges it was chosen from) are defects that
+really happened in this code, or that somebody made to see whether a harness would see them.
+Each is DATA: a file under ``trader/``, the exact text that is there, the text the defect puts
+in its place, and how often. This script puts each one back, ONE AT A TIME, runs the harness
+against it, and holds what the harness then says to what the row is declared to be:
+
+    KILLED     every test the row names is red, and the FIRST thing each says that it does
+               not say of the unmodified tree is the verdict the row names. (``KILLED*``:
+               and what the row is held to is not what the design's table says of it: the
+               detail says what, and why.)
+    SURVIVES   a row that is DECLARED a gap of the harness, with its reason, and is one: no
+               test is red. It is run all the same, so that the day the harness sees it the
+               row has to say so
+    QUIET      a control: the unmodified tree, which is green; and a change that is no
+               defect, of which nothing new is said
+
+Anything else is a row that is NOT AS DECLARED, and fails the matrix: a kill that survives
+in a test it is held in, or is red there with no rule named, or is named there by another
+rule first; a gap that the harness sees after all; a control that is reported; a run that is
+evidence of nothing. What "red", "says", "new" and "first" are is defined where the seeds are.
+
+WHAT IS RUN. For every row, THE WHOLE OF TIER 1 as the default suite runs it: the pinned
+sequences, the single-step product, the chokepoint table, the exploration and the SDK bridge
+(``seeds.SUITE``: five files, 532 tests). And for a row that is held in tier 2, the scenarios
+of tier 2 it names, on production's own event table. (The whole of tier 2 is an hour of CPU
+for one seed. A row names the scenarios it is held in: a red scenario of a tier is a red
+tier.) The table says, of every row, how many tests of tier 1 are red and what each says
+first, so that what a row is NOT held to is in front of whoever reads it.
+
+NOTHING IS APPLIED TO THE WORKING TREE. Every run is in a copy of the tree of its own, made
+for it under the temporary directory and removed after it: every file git tracks, and every
+untracked one it does not ignore. The seed is applied to the copy (every anchor is there
+exactly as often as the seed says, and what the edits make compiles: else nothing is
+written), and the harness is run with the copy as its directory. Three things are HELD, and
+a run in which one of them fails is evidence of nothing:
+
+  * THE WORKING TREE is clean before the first copy is made (``--allow-dirty`` runs on one
+    that is not, as it is: for whoever is changing the harness), and it is the same tree, to
+    the byte of every file, when the last run has ended. A matrix that ended writes down
+    which tree that was (``run.json``, beside its records);
+  * ``trader`` AND THE HARNESS WERE IMPORTED FROM THE COPY. The interpreter is this
+    checkout's, and in it ``trader`` is an editable install: imported from anywhere but the
+    copy it is the working tree's, unseeded, and every seed would "survive". The recorder
+    writes down where both came from, and every module of the run that came from the working
+    tree;
+  * THE RUN ENDED, ran every test the control ran, and skipped none.
+
+WHAT THE HARNESS SAID is not read off what pytest printed. A recorder (``seeds.Recorder``,
+loaded into every run as a pytest plugin) writes down, test by test, every verdict of the
+specification that no finding answered for, in the order the judges said them. The records
+and the log of every run are kept (``--results``), and ``--from`` judges them again: against
+the rows as they are NOW, which is evidence only where a row's edits are the ones its run
+was made with and its tests are among the ones that were run (each record says both; a
+record that fails either is NO EVIDENCE). It is for whoever changes what a row is held to.
+It cannot know whether production or the harness changed since: it says which tree the
+records are of, and whether that is the tree as it stands, and that is for a person to read.
+
+FAIL CLOSED. The exit status is 0 only if every row is what it is declared to be. It is 1 if
+any row is not, or the matrix ran over its budget. And it is 2, with nothing judged, if the
+matrix could not be run as it is defined: an anchor that is not in the tree as often as its
+seed says (every row is checked before anything is run), a working tree that is not clean or
+that changed while the matrix ran, a harness that is not green on the unmodified tree.
+
+THE BUDGET. A row is the whole of tier 1 in a process of its own: two minutes of CPU, and
+two and a half to seven of wall clock on the machine this was measured on (sixteen cores,
+shared, at a load average of 30 to 90). The matrix is fifty-two rows and sixty-two runs,
+``--jobs`` at a time: with four (the default; the design sized it for eight) it took
+59 minutes there, and 72 the second time. ``--budget-minutes`` is what the whole of it may
+take (120 by default), and ``--timeout-minutes`` what one run may (45): over either, the
+matrix fails.
+
+ON A LOADED MACHINE one thing in the suite depends on the wall clock: two tests of the SDK
+bridge hold a conversion to REAL time (a tenth of a second, and a second; the best of twelve
+attempts). Four suites at once at a load average of 50 took them over it once in 104 runs
+of tier 1. Such a test is red and names no rule: it changes nothing for a row that is held
+to tests, it makes a declared gap look seen (status 1), and under the unmodified tree it
+stops the matrix (status 2: nothing can be said of any seed). The log of the run says which
+it was; run the row again.
+The design's estimate was six to eight minutes with eight workers ("about 45 seeds x tier
+1"), which is a tier 1 of a minute. Tier 1 is two minutes of CPU now, and the scenarios of
+tier 2 that nine rows are held in are another thirty-five minutes of runs between them, the
+unmodified tree's among them.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import dataclasses
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import threading
+import time
+from collections import Counter
+from pathlib import Path
+from typing import Optional, Sequence
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def _seeding(root: Path = ROOT):
+    """``tests/execution_model/seeds.py`` of a tree, as a module. (It imports the standard
+    library and nothing else: nothing of ``trader`` is imported into this process.)"""
+    tests = str(root / 'tests')
+    if tests not in sys.path:
+        sys.path.insert(0, tests)
+    from execution_model import seeds
+    return seeds
+
+
+seeding = _seeding()
+
+# What a run does not inherit: another environment's interpreter, another tier, another selection.
+SCRUBBED = ('VIRTUAL_ENV', 'UV_PROJECT_ENVIRONMENT', 'UV_RUN_RECURSION_DEPTH', 'CONDA_PREFIX', 'PYTHONPATH',
+            'PYTHONHOME', 'MMR_EXEC_MODEL_TIER', 'MMR_EXEC_MODEL_SHARD', 'PYTEST_ADDOPTS', 'PYTEST_CURRENT_TEST',
+            'PYTEST_PLUGINS', 'MMR_LOG_DIR', 'MMR_CACHE_DIR')
+BUDGET_MINUTES, TIMEOUT_MINUTES, JOBS = 120.0, 45.0, 4
+RUN = 'run.json'                    # in the results of a matrix that ended: the tree it ran on, left as it was
+HASH_SEED = '0'
+
+
+class Refused(Exception):
+    """The matrix cannot be run as it is defined. Nothing is judged, and the exit status is 2."""
+
+
+# ---------------------------------------------------------------------------
+# The working tree: what it is, that it is clean, and that it stays what it was
+# ---------------------------------------------------------------------------
+
+def git(root: Path, *arguments: str) -> str:
+    done = subprocess.run(['git', '-C', str(root), *arguments], capture_output=True, text=True)
+    if done.returncode:
+        raise Refused(f'git {" ".join(arguments)} failed in {root}: {done.stderr.strip()}')
+    return done.stdout
+
+
+def files_of(root: Path) -> list:
+    """Every file of the tree: what git tracks, and what is untracked and not ignored (a file
+    somebody is adding). Never what git ignores: the interpreter's environment, caches."""
+    listed = git(root, 'ls-files', '-z', '--cached', '--others', '--exclude-standard').split('\0')
+    return sorted({name for name in listed if name and (root / name).is_file()})
+
+
+def dirt(root: Path) -> str:
+    """What ``git status`` says is not committed: '' of a clean tree."""
+    return git(root, 'status', '--porcelain').strip('\n')
+
+
+def fingerprint(root: Path) -> str:
+    """A SHA-256 over what is not committed and over every file of the tree, by name and by
+    content: the same before and after, the tree is the same tree."""
+    digest = hashlib.sha256(dirt(root).encode())
+    for name in files_of(root):
+        digest.update(b'\0' + name.encode() + b'\0' + hashlib.sha256((root / name).read_bytes()).digest())
+    return digest.hexdigest()
+
+
+def copy_of(root: Path, to: Path, files: Sequence[str]) -> None:
+    """The files of the tree, copied under ``to`` (which is nowhere under the tree)."""
+    if root.resolve() in (to.resolve(), *to.resolve().parents):
+        raise Refused(f'{to} is inside the tree it is to be a copy of')
+    for name in files:
+        target = to / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(root / name, target)
+
+
+def seeded(seed, copy: Path) -> list:
+    """Apply a seed to a copy: every anchor is there exactly as often as the seed says, and what
+    the edits make of a Python file compiles. The files that were written. (``seeds.Mismatch``
+    and ``SyntaxError`` are raised before anything is written.)"""
+    made = seeding.patched(seed, lambda name: (copy / name).read_text())
+    for name, text in made.items():
+        if name.endswith('.py'):
+            compile(text, name, 'exec')
+    for name, text in made.items():
+        (copy / name).write_text(text)
+    return sorted(made)
+
+
+def anchors(seeds: Sequence, root: Path) -> list:
+    """What is wrong with the seeds as they stand against the tree: [] if every one applies."""
+    wrong = []
+    for seed in seeds:
+        try:
+            for name, text in seeding.patched(seed, lambda name: (root / name).read_text()).items():
+                if name.endswith('.py'):
+                    compile(text, name, 'exec')
+        except (seeding.Mismatch, SyntaxError, OSError) as error:
+            wrong.append(f'{seed.id}: {type(error).__name__}: {error}')
+    return wrong
+
+
+# ---------------------------------------------------------------------------
+# One run: a seed, a tier, a copy of the tree
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Leg:
+    """One run of the harness: against one seed, in one tier."""
+    seed: str
+    tier: int
+    selection: tuple                # what pytest is asked for: the files of tier 1, or tests of tier 2
+
+    @property
+    def label(self) -> str:
+        return f'{self.seed}.t{self.tier}'
+
+
+@dataclasses.dataclass(frozen=True)
+class Ran:
+    """What a run came to: what its recorder wrote, and what the runner itself has against it."""
+    leg: Leg
+    run: object                     # seeds.Run
+    seconds: float = 0.0
+    faults: tuple = ()              # why this run is no evidence of anything; () of a run that is
+
+
+def legs_of(chosen: Sequence) -> list:
+    """The runs the rows ask for: the whole of tier 1 for each, and for a row that names tests
+    of tier 2, those. The unmodified control runs everything any row runs."""
+    second = {seed.id: seeding.tests_of(seed, 2) for seed in chosen}
+    union = tuple(sorted({test for tests in second.values() for test in tests}))
+    legs = []
+    for seed in chosen:
+        legs.append(Leg(seed.id, 1, tuple(seeding.SUITE)))
+        tests = union if seed.id == seeding.UNMODIFIED else second[seed.id]
+        if tests:
+            legs.append(Leg(seed.id, 2, tuple(tests)))
+    return legs
+
+
+def command(leg: Leg) -> list:
+    return [sys.executable, '-m', 'pytest', *leg.selection, '-q', '-p', 'no:cacheprovider', '--timeout=900',
+            '-p', 'execution_model.seeds', '-W', 'ignore', '--tb=short', '-rfE']
+
+
+def environment(leg: Leg, copy: Path, record: Path, root: Path, hash_seed: str) -> dict:
+    kept = {name: value for name, value in os.environ.items() if name not in SCRUBBED}
+    return {**kept, 'PYTHONPATH': os.pathsep.join([str(copy / 'tests'), str(copy)]), 'PYTHONHASHSEED': hash_seed,
+            'MMR_EXEC_MODEL_TIER': str(leg.tier), seeding.RECORD: str(record), seeding.ORIGIN: str(root),
+            'MMR_LOG_DIR': str(copy / '.kill-matrix-logs'), 'PYTHONDONTWRITEBYTECODE': '1'}
+
+
+def faults_of(run, copy: Path, root: Path, timed_out: bool) -> list:
+    """Why a run is no evidence of anything: it did not end, it skipped a test, or ``trader`` or
+    the harness (or anything else) was imported from the working tree and not from the copy."""
+    faults = []
+    if timed_out:
+        faults.append('it was still running at its time limit, and was killed')
+    if run.exitstatus is None:
+        faults.append('it did not end: its record has no last line')
+    elif run.exitstatus not in (0, 1):
+        faults.append(f'pytest ended with status {run.exitstatus}: it did not run its tests to their end')
+    inside = str(copy.resolve()) + os.sep
+    for what, where in (('trader', run.trader), ('the harness', run.harness)):
+        if not where.startswith(inside):
+            faults.append(f'{what} was imported from {where or "nowhere"}, and not from the copy')
+    if run.foreign:
+        faults.append(f'imported from the working tree: {", ".join(run.foreign[:6])}')
+    if run.faults:
+        faults.append(f'the recorder failed {len(run.faults)} times: {run.faults[0]}')
+    skipped = [name for name, test in run.tests.items() if test.outcome == 'skipped']
+    if skipped:
+        faults.append(f'{len(skipped)} tests were skipped: {skipped[:3]}')
+    return faults
+
+
+def run(leg: Leg, seed, root: Path, files: Sequence[str], results: Path, work: Path, hash_seed: str,
+        timeout: float, keep: bool = False) -> Ran:
+    """One run, in a copy of its own. Whatever goes wrong with it is a fault of the run."""
+    began = time.perf_counter()
+    copy = Path(tempfile.mkdtemp(prefix='tree-', dir=work))
+    record, timed_out = results / f'{leg.label}.jsonl', False
+    try:
+        copy_of(root, copy, files)
+        written = seeded(seed, copy)
+        with open(results / f'{leg.label}.log', 'w') as log:
+            log.write(f'# {leg.label}: {seed.what}\n# seeded: {written}\n# {" ".join(command(leg))}\n\n')
+            log.flush()
+            try:
+                subprocess.run(command(leg), cwd=copy, env=environment(leg, copy, record, root, hash_seed),
+                               stdout=log, stderr=subprocess.STDOUT, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                timed_out = True
+        found = seeding.load(record.read_text() if record.exists() else '')
+        faults = faults_of(found, copy, root, timed_out)
+    except Exception as error:      # noqa: BLE001 - whatever it is, this run is no evidence, and says why
+        found, faults = seeding.load(''), [f'{type(error).__name__}: {error}']
+    finally:
+        if not keep:
+            shutil.rmtree(copy, ignore_errors=True)
+    ran = Ran(leg, found, round(time.perf_counter() - began, 1), tuple(faults))
+    (results / f'{leg.label}.meta.json').write_text(json.dumps(
+        {'seed': leg.seed, 'tier': leg.tier, 'selection': list(leg.selection), 'edits': seeding.identity(seed),
+         'seconds': ran.seconds, 'faults': list(ran.faults)}, indent=1))
+    return ran
+
+
+def recorded(leg: Leg, seed, results: Path) -> Ran:
+    """A run as an earlier matrix left it in ``results``: its record, and the faults it had. A
+    record is evidence of a row only if it was made with the EDITS the row has now, for the
+    tests the row asks for now."""
+    record, meta = results / f'{leg.label}.jsonl', results / f'{leg.label}.meta.json'
+    if not (record.exists() and meta.exists()):
+        return Ran(leg, seeding.load(''), 0.0, (f'{results} has no record of {leg.label}',))
+    kept = json.loads(meta.read_text())
+    faults = list(kept['faults'])
+    if kept.get('edits') != seeding.identity(seed):
+        faults.append('it was made with other edits than this row has now')
+    if not set(leg.selection) <= set(kept['selection']):
+        faults.append('it was not run for every test this row asks for now')
+    return Ran(leg, seeding.load(record.read_text()), kept['seconds'], tuple(faults))
+
+
+# ---------------------------------------------------------------------------
+# The matrix
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Row:
+    seed: object                    # seeds.Seed
+    outcome: object                 # seeds.Outcome
+    red: int                        # tests of tier 1 that are red on the seeded tree and are not on the unmodified one
+    first: tuple                    # ((rule/clause or '', how many of them say it first), ...)
+    seconds: float
+
+
+def judged(chosen: Sequence, ran: dict) -> list:
+    """Every row, held to what it is declared to be. ``ran``: (seed id, tier) -> Ran."""
+    control = {tier: each.run for (name, tier), each in ran.items() if name == seeding.UNMODIFIED}
+    rows = []
+    for seed in chosen:
+        mine = {tier: each for (name, tier), each in ran.items() if name == seed.id}
+        faults = [f'tier {tier}: {fault}' for tier, each in sorted(mine.items()) for fault in each.faults]
+        missing = [f'tier {tier}: {len(set(control[tier].tests) - set(each.run.tests))} tests of the control did '
+                   f'not run' for tier, each in sorted(mine.items())
+                   if tier in control and seed.id != seeding.UNMODIFIED
+                   and set(seeding.selected(control[tier], each.leg.selection)) - set(each.run.tests)]
+        if faults or missing:
+            outcome = seeding.Outcome('NO EVIDENCE', False, tuple(faults + missing))
+        else:
+            outcome = seeding.verdict(seed, control, {tier: each.run for tier, each in mine.items()})
+        found = seeding.reds(control[1], mine[1].run) if 1 in mine and 1 in control else []
+        first = Counter(each.first.kind if each.first is not None else '' for each in found)
+        rows.append(Row(seed, outcome, len(found), tuple(sorted(first.items(), key=lambda item: (-item[1], item[0]))),
+                        sum(each.seconds for each in mine.values())))
+    return rows
+
+
+def clip(text: str, width: int) -> str:
+    return text if len(text) <= width else text[:width - 1] + '~'
+
+
+def tiers_of(seed) -> str:
+    """The tiers the design's row names, in short: '1', '2', '1+2'; 'exec' (the executor's); '-' (it names
+    none). What a tier is asked in is said in brackets ("1 (pinned, two instruments), 2"), and is no tier."""
+    named = [each.strip() for each in re.sub(r'\([^)]*\)', '', seed.tier).split(',') if each.strip()]
+    if named and all(each in ('1', '2') for each in named):
+        return '+'.join(named)
+    return 'exec' if 'executor' in seed.tier else '-'
+
+
+def held_in(seed) -> str:
+    """The tiers a row is held in, in short: '1', '2', '1+2'; '-' of a row that is held to no test."""
+    return '+'.join(str(tier) for tier in sorted({expect.tier for expect in seed.expect})) or '-'
+
+
+def status_of(row: Row) -> str:
+    """What the matrix says of a row, with its mark: ``*`` of a row that is as declared, and declared to be held
+    to something else than the design's table says."""
+    return row.outcome.status + ('*' if row.seed.differs and row.outcome.ok else '')
+
+
+def table(rows: Sequence[Row]) -> str:
+    """One line a row: the seed; the design's row (the tier and the rule it names); the tiers the
+    row is held in and the verdicts it is held to hearing first there; how many tests of tier 1
+    are red on the seeded tree, and what they say first; and what the matrix says of the row.
+    A row that is not what it is declared to be is marked, and so is one that is held to
+    something else than the design's table says (``*``: the detail says what, and why)."""
+    lines = [f'{"seed":<10} {"tier":<4} {"the design names":<30} {"in":<3} {"held to, first":<34} {"red":>4}  '
+             f'{"what the red tests of tier 1 say first":<50} status',
+             f'{"-" * 10} {"-" * 4} {"-" * 30} {"-" * 3} {"-" * 34} {"-" * 4}  {"-" * 50} {"-" * 10}']
+    for row in rows:
+        seed = row.seed
+        held = ', '.join(dict.fromkeys(expect.first for expect in seed.expect)) or '-'
+        first = ', '.join(f'{kind or "no rule"} x{count}' for kind, count in row.first) or '-'
+        mark = '' if row.outcome.ok else '   <== NOT AS DECLARED'
+        named = seed.rule or f'(as {seed.of})'
+        lines.append(f'{seed.id:<10} {tiers_of(seed):<4} {clip(named, 30):<30} {held_in(seed):<3} '
+                     f'{clip(held, 34):<34} {row.red:>4}  {clip(first, 50):<50} {status_of(row)}{mark}')
+    return '\n'.join(lines)
+
+
+def wrapped(label: str, text: str) -> str:
+    """A note of a row, for a person: within 118 columns, under its label."""
+    return textwrap.fill(f'{label}: {text}', 118, initial_indent='    ', subsequent_indent='      ')
+
+
+def detail(rows: Sequence[Row], every_row: bool = False) -> str:
+    """What is said of each row that is not as it is declared, or that is held to something else
+    than the design's table says, or that is a gap (or, with ``every_row``, of every row)."""
+    blocks = []
+    for row in rows:
+        seed = row.seed
+        if row.outcome.ok and not (every_row or seed.differs or seed.gap):
+            continue
+        tier = f'tier {seed.tier}' if seed.tier[:1].isdigit() else seed.tier or 'no tier'
+        lines = [f'{seed.id}: {seed.what}',
+                 wrapped('the design', f'{tier}; {seed.rule}' if seed.rule else
+                         f'no row of its own: another seed of {seed.of}')]
+        lines += [wrapped(label, text) for label, text in (('* held to something else', seed.differs),
+                                                           ('a gap of the harness', seed.gap)) if text]
+        lines.append(f'    {status_of(row)}{"" if row.outcome.ok else "   <== NOT AS DECLARED"}')
+        lines += [f'      {line}' for line in row.outcome.said]
+        blocks.append('\n'.join(lines))
+    return '\n\n'.join(blocks)
+
+
+def probed(chosen: Sequence, ran: dict, tier: int) -> str:
+    """What a probe found, for a person: of each row, the tests that are red on the seeded tree
+    and what each says first that it does not say of the unmodified one. Nothing is judged."""
+    control = ran[(seeding.UNMODIFIED, tier)]
+    lines = []
+    for seed in chosen:
+        if seed.id == seeding.UNMODIFIED:
+            continue
+        each = ran[(seed.id, tier)]
+        found = seeding.reds(control.run, each.run)
+        lines.append(f'{seed.id}: {len(found)} of {len(each.run.tests)} tests are red'
+                     + (f'  (NO EVIDENCE: {"; ".join(each.faults)})' if each.faults else ''))
+        for red in found:
+            then = sorted({said.kind for said in red.new[1:]} - {red.first.kind}) if red.new else []
+            first = (f'{red.first.kind} (of {red.first.step}'
+                     + (f'; the shape of {red.first.shape}, which has no room left' if red.first.shape else '') + ')'
+                     + (f', then {", ".join(then)}' if then else '')) if red.new else 'nothing new: no rule names it'
+            lines.append(f'    {red.test}\n        {first}')
+    return '\n'.join(lines)
+
+
+def main(arguments: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description='The kill matrix of the execution model: every seeded defect, in '
+                                                 'a copy of the tree, against the harness.')
+    parser.add_argument('seeds', nargs='*', help='the rows to run (all of them by default); the unmodified control '
+                                                 'always runs')
+    parser.add_argument('--list', action='store_true', help='print the rows and run nothing')
+    parser.add_argument('--jobs', type=int, default=JOBS, help=f'runs at a time (default {JOBS})')
+    parser.add_argument('--results', help='where the records and the logs of the runs are kept (default: a new '
+                                          'directory under the temporary one)')
+    parser.add_argument('--from', dest='again', metavar='DIR', help='run nothing: judge what an earlier matrix '
+                                                                    'recorded in DIR')
+    parser.add_argument('--probe', nargs='+', metavar='TEST', help='run only these tests (files or node ids) against '
+                        'the rows named, and print what each says that is new. For finding where a seed shows: '
+                        'nothing is judged')
+    parser.add_argument('--tier', type=int, default=1, choices=(1, 2, 3), help='the tier a probe is run in (default 1)')
+    parser.add_argument('--budget-minutes', type=float, default=BUDGET_MINUTES,
+                        help=f'what the whole matrix may take (default {BUDGET_MINUTES:g}): over it, the matrix fails')
+    parser.add_argument('--timeout-minutes', type=float, default=TIMEOUT_MINUTES,
+                        help=f'what one run may take (default {TIMEOUT_MINUTES:g}): over it, the run is no evidence')
+    parser.add_argument('--hash-seed', default=HASH_SEED, help=f'PYTHONHASHSEED of every run (default {HASH_SEED})')
+    parser.add_argument('--allow-dirty', action='store_true', help='run on a working tree that is not clean, as it '
+                                                                   'is (it still has to be the same tree afterwards)')
+    parser.add_argument('--keep', action='store_true', help='keep the copies of the tree')
+    parser.add_argument('--detail', action='store_true', help='say of every row what it was held to, not only of a '
+                                                              'row that is not as declared')
+    asked = parser.parse_args(arguments)
+    try:
+        return matrix(asked)
+    except Refused as refused:
+        print(f'THE MATRIX WAS NOT RUN: {refused}', file=sys.stderr)
+        return 2
+
+
+def everything(legs: Sequence[Leg], chosen: Sequence, asked, results: Optional[Path]) -> tuple:
+    """Run the legs, ``asked.jobs`` at a time, each in a copy of its own: ((seed id, tier) -> Ran,
+    and where the records are: ``results``, or a new directory under the temporary one). The
+    working tree is clean before (or ``--allow-dirty``), and is the same tree after."""
+    wrong = anchors(chosen, ROOT)
+    if wrong:
+        raise Refused('a seed does not apply to the tree as it is (the code it re-breaks has changed: look at the '
+                      'seed again, do not loosen its anchor):\n  ' + '\n  '.join(wrong))
+    dirty = dirt(ROOT)
+    if dirty and not asked.allow_dirty:
+        raise Refused(f'the working tree is not clean (commit, or say --allow-dirty):\n{dirty}')
+    before, files = fingerprint(ROOT), files_of(ROOT)
+    # Nothing has been made up to here: a matrix that is refused leaves nothing behind it.
+    results = Path(tempfile.mkdtemp(prefix='mmr-kill-matrix-results-')) if results is None else results
+    results.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix='mmr-kill-matrix-'))
+    print(f'{len(chosen)} rows, {len(legs)} runs, {asked.jobs} at a time; records and logs in {results}',
+          file=sys.stderr, flush=True)
+    began, ran, broken = time.perf_counter(), {}, threading.Event()
+    by_id = {seed.id: seed for seed in chosen}
+
+    def one(leg: Leg) -> Ran:
+        if broken.is_set():
+            return Ran(leg, seeding.load(''), 0.0, ('not run: the harness is not green on the unmodified tree',))
+        each = run(leg, by_id[leg.seed], ROOT, files, results, work, asked.hash_seed, asked.timeout_minutes * 60.0,
+                   asked.keep)
+        if leg.seed == seeding.UNMODIFIED and (each.faults or any(test.red for test in each.run.tests.values())):
+            broken.set()                                # nothing can be said of any seed: what is queued is not run
+        return each
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max(1, asked.jobs)) as pool:
+            for each in pool.map(one, legs):
+                ran[(each.leg.seed, each.leg.tier)] = each
+                red = sum(test.red for test in each.run.tests.values())
+                print(f'  {each.leg.label:<14} {each.seconds:>7.1f}s  {len(each.run.tests):>4} tests, {red:>3} red'
+                      f'{"  NO EVIDENCE: " + "; ".join(each.faults) if each.faults else ""}'
+                      f'  [{(time.perf_counter() - began) / 60.0:5.1f} min]', file=sys.stderr, flush=True)
+    finally:
+        if not asked.keep:
+            shutil.rmtree(work, ignore_errors=True)
+    if fingerprint(ROOT) != before or dirt(ROOT) != dirty:
+        raise Refused(f'THE WORKING TREE CHANGED while the matrix ran: nothing it found is evidence.\n{dirt(ROOT)}')
+    print('the working tree is clean, and is the tree it was' if not dirty else
+          'the working tree is the tree it was (it was not clean: --allow-dirty)', file=sys.stderr, flush=True)
+    (results / RUN).write_text(json.dumps(
+        {'tree': before, 'clean': not dirty, 'jobs': asked.jobs, 'hash_seed': asked.hash_seed,
+         'minutes': round((time.perf_counter() - began) / 60.0, 1), 'python': sys.version.split()[0]}, indent=1))
+    return ran, results
+
+
+def taken(results: Path) -> str:
+    """What is on record of the run the records were taken in: the tree it ran on (clean or not),
+    and whether that is the tree as it stands."""
+    if not (results / RUN).exists():
+        return f'{results} has no record of a run that ended: its tree is not known to have been left as it was'
+    kept = json.loads((results / RUN).read_text())
+    try:
+        same = 'the tree as it stands' if fingerprint(ROOT) == kept['tree'] else 'ANOTHER tree than the one that stands'
+    except Refused:
+        same = 'a tree that cannot be compared with this one'
+    return (f'the records are of a run of {kept["minutes"]} minutes with {kept["jobs"]} jobs, on a working tree that '
+            f'was {"clean" if kept["clean"] else "NOT clean"} and was left as it was: {same} ({kept["tree"][:16]})')
+
+
+def green(ran: dict, results: Path) -> None:
+    """The harness is green on the unmodified tree, in every tier that was run, or nothing can be
+    said of any seed."""
+    for (name, tier), each in sorted(ran.items(), key=lambda item: item[0][1]):
+        if name != seeding.UNMODIFIED:
+            continue
+        red = [test for test, found in each.run.tests.items() if found.red]
+        if each.faults or red or not each.run.tests:
+            raise Refused(f'the harness is not green on the unmodified tree in tier {tier}, so nothing can be said '
+                          f'of any seed: {"; ".join(each.faults) or f"{len(red)} tests are red: {red[:5]}"} '
+                          f'(see {results}/{each.leg.label}.log)')
+
+
+def matrix(asked) -> int:
+    unknown = [name for name in asked.seeds if name not in seeding.SEEDS]
+    if unknown:
+        raise Refused(f'no seed is called {unknown}: {" ".join(seeding.SEEDS)}')
+    names = [name for name in seeding.SEEDS if not asked.seeds or name in asked.seeds or name == seeding.UNMODIFIED]
+    chosen = [seeding.SEEDS[name] for name in names]
+    if asked.list:
+        for seed in chosen:             # the seed, its kind, the design's row, the tiers it is held in, what it is
+            named = clip(seed.rule or f'(as {seed.of})', 46)
+            print(f'{seed.id:<10} {seed.kind:<8} {tiers_of(seed):<4} {named:<46} {held_in(seed):<3} {seed.what}')
+        return 0
+    began = time.perf_counter()
+    # Where the records are: where the caller says, or (of a matrix that is run) a new directory under the
+    # temporary one, which is made when the first run is about to be, and not before.
+    results = Path(asked.again or asked.results) if asked.again or asked.results else None
+    if asked.probe:
+        if asked.again:
+            raise Refused('a probe is run, and is not read back: --probe and --from are not asked for together')
+        legs = [Leg(seed.id, asked.tier, tuple(asked.probe)) for seed in chosen]
+        ran, results = everything(legs, chosen, asked, results)
+        green(ran, results)
+        print(probed(chosen, ran, asked.tier))
+        return 0
+    legs = legs_of(chosen)
+    if asked.again:
+        by_id = {seed.id: seed for seed in chosen}
+        ran = {(leg.seed, leg.tier): recorded(leg, by_id[leg.seed], results) for leg in legs}
+        print(taken(results), file=sys.stderr)
+    else:
+        ran, results = everything(legs, chosen, asked, results)
+    green(ran, results)
+    rows = judged(chosen, ran)
+    minutes = (time.perf_counter() - began) / 60.0
+    over = not asked.again and minutes > asked.budget_minutes
+    wrong = [row for row in rows if not row.outcome.ok]
+    tally = Counter(row.outcome.status for row in rows)
+    starred = [row.seed.id for row in rows if row.outcome.ok and row.seed.differs]
+    print(table(rows))
+    said = detail(rows, asked.detail)
+    if said:
+        print('\n' + said)
+    print(f'\n{len(rows)} rows: ' + ', '.join(f'{count} {status}' for status, count in sorted(tally.items()))
+          + (f' ({len(starred)} of them held to something else than the design\'s table says, *: '
+             f'{" ".join(starred)})' if starred else '')
+          + ('' if asked.again else f'; {minutes:.1f} minutes with {asked.jobs} jobs (the budget is '
+                                    f'{asked.budget_minutes:g})') + f'; records and logs in {results}')
+    if over:
+        print(f'OVER BUDGET: {minutes:.1f} minutes, where {asked.budget_minutes:g} is what the matrix may take')
+    if wrong:
+        print(f'{len(wrong)} ROWS ARE NOT AS DECLARED: {" ".join(row.seed.id for row in wrong)}')
+    if not asked.again:                                 # what is only read back is left as it was found
+        (results / 'matrix.txt').write_text(table(rows) + '\n\n' + detail(rows, True) + '\n')
+    return 1 if wrong or over else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

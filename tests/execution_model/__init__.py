@@ -114,6 +114,25 @@ each world that refuses it, on production's own event table; tier 3
 (``MMR_EXEC_MODEL_TIER=3``, the nightly run) is tier 2 and the exit families one symbol
 deeper under each world that refuses.
 
+WHAT SHOWS THAT ANY OF IT HAS TEETH:
+
+    seeds.py       the seeded defects of the design's acceptance benchmark, as data: a defect
+                   that happened, or that somebody made to see whether a harness would see it,
+                   is an edit to production's source (a file, the exact text that is there,
+                   the text the defect puts in its place); and for each, the tests in which
+                   the harness has to go red and the verdict it has to say FIRST there. And
+                   the recorder that writes down, inside a run, what the judges said
+
+``scripts/execution_kill_matrix.py`` runs it: every seed, one at a time, in a COPY of the
+tree (nothing is ever applied to the working tree, which is clean before and the same tree
+after), and fails if a defect that is declared killed survives or is named by another rule
+first, or if an anchor is no longer in the tree. It is in no suite: it is an hour, and is
+run when the harness, the specification or the order path changes.
+``tests/test_execution_kill_matrix_wiring.py`` holds, in the default suite, what can go
+wrong with it without anybody running it: every anchor is in the tree, every row of the
+benchmark has its seed, every test a row names is one, and one seed is put back into a
+copy and seen to be named.
+
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
 """

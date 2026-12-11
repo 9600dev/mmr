@@ -1,0 +1,1454 @@
+"""The seeded defects of the acceptance benchmark, as data; and what the harness is held to for each.
+
+A harness that has never been seen to fail has shown nothing. Every row here is a defect:
+one that really happened in this code, or one that a designer or a judge of this harness made
+to see whether a harness would see it. Put back into production's source, ONE AT A TIME, in a
+COPY of the tree, the harness has to go red; and the first thing it then says has to be the
+rule that names the harm. A harness that is red for another reason has not found the defect:
+it has tripped over it. (One of the three spikes this harness was built from "caught" a
+conversion that did not wait for its cancel that way. Its own machinery had set every wait to
+zero, and what it reported was that.)
+
+This module is the DATA, and what the data means. ``scripts/execution_kill_matrix.py`` runs
+it; ``tests/test_execution_kill_matrix_wiring.py`` holds it, in the default suite, to the tree
+as it stands: every anchor is there, every row of the design has its seed, every test a row
+names is one.
+
+A SEED (``Seed``) is edits to files under ``trader/`` and to nothing else: a file, the EXACT
+text that is there, the text the defect puts in its place, and how often the first is there
+(``Edit``). An edit whose text is not in the file exactly that often is refused
+(``Mismatch``): the code the seed re-breaks has changed, and the seed has to be looked at
+again by somebody, not applied to whatever is there now. Nothing is ever applied to the
+working tree. ``patched`` makes the texts; the runner writes them into a copy.
+
+THE ROWS are the design's (its acceptance benchmark: section 8), by its ids, each with the tier
+and the rule its table names, word for word (``Seed.tier``, ``Seed.rule``). The edits are the
+ones that exist: the three spikes' own benchmarks (A's ten, B's nine, C's eleven), the three
+judges' (judge 4's JS1 to JS11; judge 5's S1 to S14 and its re-runs of the designers'; judge
+6's nine, J1 to J7, J9 and J11, and its re-runs) and the final designer's six. Eighty-two of
+them, which are fifty-seven trees: ``PRIOR_ART`` says of every one which row carries it, and
+``ALIASES`` of each whose edit is not its row's to the letter what the difference is. Where
+two of them are one defect of the design's table made two WAYS (in one place where the other
+is in two; at the call sites where the other is at the predicate), each is a row, and the
+second names the first (``Seed.of``): the same harm by another edit is another thing a
+harness could miss. One row has no edit in the prior art at all (D2, which the design only
+argues for): its edit was written here, and it is the one row the harness is declared not to
+kill.
+
+WHAT A ROW IS HELD TO (``Expect``) is said in tests of the harness and never in words: in
+each test an expectation names, the test is RED on the seeded tree, and the FIRST thing it
+says that it does not say of the unmodified tree is the verdict named, by rule and clause.
+
+    red     the test fails on the seeded tree and does not fail on the unmodified one. (A
+            strict xfail that fails is red: a finding's pinned sequence that no longer says
+            what is pinned of it.)
+    says    a verdict of the specification that no finding answered for, as the judges of
+            the test said them, in order. Written down by the ``Recorder`` below, inside the
+            run: nothing is read off what pytest printed.
+    new     said of the seeded tree, and not of the unmodified one in the same test. A
+            verdict is known by the step it is said of, its rule and its clause, and one
+            that is said more often than on the unmodified tree is new from the first time
+            it is one too many (``fresh``). Most tests say nothing of the unmodified tree,
+            and everything they say of a seeded one is new. The tests that do (a finding's
+            sequence; the two worlds of the single-step product in which a read goes
+            unanswered) are why this is a difference and not a list.
+    first   in the order the judges of ONE test said them, which is the order the test runs
+            in: the single-step product by start and then by symbol, an exploration by its
+            sequences, shortest first. So the first thing a scenario says of a seed is said
+            of the shortest sequence that shows it. There is no first ACROSS tests: which of
+            five files runs first is nobody's claim.
+
+So a row names its units: the pinned sequence the design asks for; the worlds of the
+single-step product ("I1a under each refusing world; I1b in the nominal one" is fourteen
+worlds and two); the scenarios of the exploration; the halves of the chokepoint table. And
+where the design names a tier, the tests are that tier's: every test of ``SUITE`` is tier 1,
+and an expectation of tier 2 names scenarios the gate before a push explores.
+
+THREE KINDS OF ROW, and what the matrix says of each when it is what it is declared to be:
+
+    KILL      KILLED: every expectation holds (there is at least one). Where what it is
+              held to is not what the design's table says (another tier, another rule, a
+              part of it), ``Seed.differs`` says what and why, and the matrix marks the row
+    SURVIVOR  SURVIVES: a gap of the harness, DECLARED, with its reason (``Seed.gap``). No
+              test is red. It is run all the same, and a survivor that is killed fails the
+              matrix: the day the harness sees it, the row has to say so
+    CONTROL   QUIET: the unmodified tree, which is green; and a change that is no defect, of
+              which nothing new may be said. A harness that reports it is reporting itself
+
+Anything else (a kill that survives, or that is named by another rule; a survivor that is
+killed; a control that is reported) is a row that is NOT AS DECLARED, and fails the matrix.
+The matrix prints, for every row, how many tests of tier 1 are red and what each says first,
+so that what a row is NOT held to is in front of whoever reads it.
+
+The design's table has two controls, and the matrix has ONE: the unmodified tree. The other
+(S5: a pending-cancel order no longer counted as a working reduction) is a change the
+finished harness names a harm in, and the harm is real: an exit that the unmodified service
+places is put off, and the position is left without it. So the row is a KILL that is held
+to something else than the design says, and says so at length. A change that is no defect,
+for the harness to keep quiet about, is a row somebody has yet to find.
+
+AN ECHO is not something said. Several tests of the harness read one world from a cache, and
+when the test that plays it first fails nothing is cached: the next one plays the same world
+again, and the same verdicts are said again under another test's name. On the unmodified
+tree such a test has no judge at all. So where a test had none there, and has one on the
+seeded tree whose signature a judge of an earlier test of that run had (the recorder gives
+every judge one: what it was built with, and every step it judged with what stood in it),
+that judge is an echo and is left out (``said``). A verdict is counted where it was first
+said, and a test that only repeats it is red and says nothing new.
+
+ADDING A SEED. A new incident adds a row: the edit that puts the defect back, and the tests
+in which the harness names it. Write the edit, run the matrix for that row
+(``scripts/execution_kill_matrix.py ID --detail``), and read what the red tests say first.
+If nothing is red, or nothing names it, that is the finding: the harness has a gap, and the
+row goes in as a SURVIVOR with the reason, until the harness is given the symbol or the rule
+that sees it.
+
+This module imports the standard library and nothing else. (The recorder reaches for the
+harness's ``Judge`` when a run begins, and not before.)
+"""
+from __future__ import annotations
+
+import dataclasses
+import hashlib
+import json
+import os
+import sys
+import weakref
+from collections import Counter
+from typing import Callable, Mapping, Optional, Sequence
+
+__all__ = [
+    'ALIASES', 'BRIDGE', 'CONTROL', 'EXPLORE', 'Edit', 'Ended', 'Expect', 'KILL', 'Mismatch', 'NOT_A_ROW', 'ORIGIN',
+    'Outcome', 'PATH', 'PRIOR_ART', 'PRODUCT', 'RECORD', 'Recorder', 'Red', 'Run', 'SEEDS', 'SUITE', 'SURVIVOR',
+    'Said', 'Seed', 'TABLE', 'UNMODIFIED', 'fresh', 'held', 'identity', 'load', 'patched', 'reds', 'said', 'selected',
+    'tests_of', 'unheld', 'verdict',
+]
+
+# ---------------------------------------------------------------------------
+# What a seed is
+# ---------------------------------------------------------------------------
+
+KILL, SURVIVOR, CONTROL = 'kill', 'survivor', 'control'
+UNMODIFIED = 'unmodified'           # the control every other row is read against
+
+
+class Mismatch(Exception):
+    """An anchor of a seed is not in its file exactly as often as the seed says: the code the
+    seed re-breaks has changed. The seed is refused; nothing is applied."""
+
+
+@dataclasses.dataclass(frozen=True)
+class Edit:
+    """One edit: in ``file`` (from the root of the tree, under ``trader/``), every one of the
+    ``count`` places where ``old`` is, to the letter, becomes ``new``."""
+    file: str
+    old: str
+    new: str
+    count: int = 1
+
+
+@dataclasses.dataclass(frozen=True)
+class Expect:
+    """Where the harness is held to naming a seed, and by what: every test of ``tests`` is red
+    on the seeded tree, and the first thing it says that it does not say of the unmodified
+    one is ``first`` ('rule/clause'). ``also``: what it says besides, after that."""
+    first: str
+    tests: tuple
+    tier: int = 1
+    also: tuple = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class Seed:
+    """One row of the matrix. See the module docstring."""
+    id: str
+    what: str                       # the defect that is put back, in a sentence
+    edits: tuple = ()               # Edit, applied in this order
+    tier: str = ''                  # the design's row: the tier it names, word for word ('' of a seed that has no
+    rule: str = ''                  # row of its own in the design's table), and the rule
+    expect: tuple = ()              # Expect: what the harness is held to
+    kind: str = KILL
+    differs: str = ''               # KILL: what it is held to is not what the design's table says: what, and why
+    gap: str = ''                   # SURVIVOR: why the harness does not see it
+    of: str = ''                    # the row this is another seed of: the same defect, made another way
+    sources: tuple = ()             # the prior art it is: 'A:D1' is spike A's D1 (``PRIOR_ART``)
+
+
+def identity(seed: Seed) -> str:
+    """A SHA-256 over the edits of a seed: WHAT is put back. A record of a run is evidence of a
+    row only while the row's edits are the ones the run was made with."""
+    return hashlib.sha256(json.dumps([dataclasses.astuple(edit) for edit in seed.edits]).encode()).hexdigest()
+
+
+def patched(seed: Seed, read: Callable[[str], str]) -> dict:
+    """file -> its text with the seed's edits made, in order. ``read(file)`` is the text as it
+    stands. An edit is made only where its anchor is there exactly as often as it says
+    (as the text stands when its turn comes), and changes something; else ``Mismatch``."""
+    files: dict = {}
+    for edit in seed.edits:
+        text = files[edit.file] if edit.file in files else read(edit.file)
+        found = text.count(edit.old) if edit.old else 0
+        if found != edit.count or edit.count < 1 or edit.old == edit.new:
+            raise Mismatch(f'{seed.id}: {edit.file}: the anchor is there {found} times, where the seed says '
+                           f'{edit.count}: {edit.old[:90]!r}')
+        files[edit.file] = text.replace(edit.old, edit.new)
+    return files
+
+
+# ---------------------------------------------------------------------------
+# What the harness said, and what of it is new
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass(frozen=True)
+class Said:
+    """One verdict that stood in a test (no finding answered for it), as the recorder wrote it down."""
+    rule: str
+    clause: str
+    step: str                       # the step it was said of, by name: a symbol, a cell, what a test called it
+    wrong: tuple = ()               # the fields of the world's Env that were not nominal ('' of none: nothing was)
+    shape: str = ''                 # the finding whose shape it has, and which had no room left for it; else ''
+    findings: int = 0               # how many findings the judge that said it was handed: 0, every verdict stands
+
+    @property
+    def kind(self) -> str:
+        return f'{self.rule}/{self.clause}'
+
+
+@dataclasses.dataclass(frozen=True)
+class Ended:
+    """One test of a run: how it ended, and its judges."""
+    outcome: str                    # passed | xfailed | failed | error | skipped
+    judges: tuple = ()              # ((signature, (Said, ...)), ...): in the order each first judged a step
+    words: str = ''                 # what pytest printed of a failure, for a person. Nothing here reads it
+
+    @property
+    def red(self) -> bool:
+        return self.outcome in ('failed', 'error')
+
+
+@dataclasses.dataclass(frozen=True)
+class Run:
+    """One run of the harness, as its recorder wrote it down."""
+    tests: Mapping                  # node id -> Ended, in the order they ran
+    exitstatus: Optional[int] = None    # pytest's; None: the run did not get to its end
+    trader: str = ''                # the file ``trader`` was imported from
+    harness: str = ''               # ... and ``execution_model``
+    foreign: tuple = ()             # modules of the run that came from the working tree the copy was made of
+    faults: tuple = ()              # what went wrong in the recorder itself
+
+
+def load(text: str) -> Run:
+    """A run, from the lines its recorder wrote."""
+    tests, start, end = {}, {}, None
+    for line in text.splitlines():
+        entry = json.loads(line)
+        if entry['kind'] == 'start':
+            start = entry
+        elif entry['kind'] == 'end':
+            end = entry
+        elif entry['kind'] == 'test':
+            judges = tuple((judge['signature'], tuple(
+                Said(each['rule'], each['clause'], each['step'], tuple(each['wrong']), each['shape'], each['findings'])
+                for each in judge['said'])) for judge in entry['judges'])
+            tests[entry['test']] = Ended(entry['outcome'], judges, entry['words'])
+    return Run(tests, None if end is None else end['exitstatus'], start.get('trader', ''), start.get('harness', ''),
+               tuple(end['foreign']) if end is not None else (), tuple(end['faults']) if end is not None else ())
+
+
+def said(run: Run, control: Optional[Run] = None) -> dict:
+    """test -> what it said in a run: every verdict that stood in a judge of it, in order.
+
+    ECHOES ARE LEFT OUT, where the run is read against the unmodified tree (``control``). An
+    echo is a judge of a test that had NO judge on the unmodified tree, whose signature a judge
+    of an EARLIER test of the same run had: the test reads its world from a cache, the cache
+    is empty because the test that played the world first has failed, and it plays the same
+    world again. What that judge says was said, and counted, where it was first said. (A test
+    that plays worlds of its own on the unmodified tree is no such test: everything it says on
+    the seeded tree is its own, and is read against what it says on the unmodified one.)"""
+    found: dict = {}
+    heard: set = set()
+    for name, test in run.tests.items():
+        cached = control is not None and not (name in control.tests and control.tests[name].judges)
+        found[name] = tuple(each for signature, verdicts in test.judges
+                            if not (cached and signature in heard) for each in verdicts)
+        heard.update(signature for signature, _verdicts in test.judges)
+    return found
+
+
+def fresh(control: Sequence[Said], seeded: Sequence[Said]) -> tuple:
+    """What ``seeded`` says that ``control`` does not, in the order it was said. A verdict is
+    known by the step it is said of, its rule and its clause; one that is said more often
+    than in the control is new from the first time it is one too many."""
+    left = Counter((each.step, each.rule, each.clause) for each in control)
+    new = []
+    for each in seeded:
+        key = (each.step, each.rule, each.clause)
+        if left[key] > 0:
+            left[key] -= 1
+        else:
+            new.append(each)
+    return tuple(new)
+
+
+@dataclasses.dataclass(frozen=True)
+class Red:
+    """A test that is red on the seeded tree and is not on the unmodified one."""
+    test: str
+    new: tuple                      # Said: what it says that it does not say of the unmodified tree, in order
+
+    @property
+    def first(self) -> Optional[Said]:
+        return self.new[0] if self.new else None
+
+
+def reds(control: Run, seeded: Run) -> list:
+    """The tests that are red on the seeded tree and are not on the unmodified one, in the order
+    they ran, each with what it says that is new."""
+    before, after = said(control), said(seeded, control)
+    return [Red(name, fresh(before.get(name, ()), after[name])) for name, test in seeded.tests.items()
+            if test.red and not (name in control.tests and control.tests[name].red)]
+
+
+def selected(run: Run, selection: Sequence[str]) -> list:
+    """The tests of a run that a selection asks for: by their file, or by name."""
+    return [name for name in run.tests if name in selection or name.partition('::')[0] in selection]
+
+
+def tests_of(seed: Seed, tier: int) -> tuple:
+    """The tests a seed is held in, of one tier."""
+    return tuple(dict.fromkeys(test for expect in seed.expect if expect.tier == tier for test in expect.tests))
+
+
+def unheld(expect: Expect, control: Run, seeded: Run) -> dict:
+    """test -> what is wrong with it, for every test of an expectation that does not hold it:
+    {} if the expectation holds."""
+    wrong: dict = {}
+    before, after = said(control), said(seeded, control)
+    for name in expect.tests:
+        base, test = control.tests.get(name), seeded.tests.get(name)
+        if base is None:
+            wrong[name] = ['no such test ran on the unmodified tree']
+        elif base.red:
+            wrong[name] = ['is red on the unmodified tree']
+        elif test is None:
+            wrong[name] = ['did not run on the seeded tree']
+        elif not test.red:
+            wrong[name] = ['is GREEN on the seeded tree']
+        else:
+            new = fresh(before[name], after[name])
+            kinds = [each.kind for each in new]
+            if not new:
+                wrong[name] = ['is red, and says nothing it does not say of the unmodified tree']
+                continue
+            found = []
+            if kinds[0] != expect.first:
+                found.append(f'says {kinds[0]} first (of {new[0].step}), where {expect.first} is held')
+            missing = [kind for kind in expect.also if kind not in kinds[1:]]
+            if missing:
+                found.append(f'does not go on to say {", ".join(missing)}: after {kinds[0]} it says '
+                             f'{", ".join(sorted(set(kinds[1:]))) or "nothing"}')
+            if found:
+                wrong[name] = found
+    return wrong
+
+
+def held(expect: Expect, control: Run, seeded: Run) -> list:
+    """What is wrong with an expectation, as lines for a person: [] if it holds."""
+    return [f'{name}: {line}' for name, lines in unheld(expect, control, seeded).items() for line in lines]
+
+
+@dataclasses.dataclass(frozen=True)
+class Outcome:
+    """What the matrix says of a row."""
+    status: str                     # KILLED | SURVIVES | QUIET, and of a row that is not as declared, what it is
+    ok: bool                        # the row is what it is declared to be
+    said: tuple = ()                # lines, for a person
+
+
+def verdict(seed: Seed, control: Mapping, runs: Mapping) -> Outcome:
+    """Hold a row to what it is declared to be. ``control`` and ``runs``: tier -> the Run on
+    the unmodified tree, and on the seeded one. (A row is judged on runs that ARE evidence:
+    whoever ran them has checked that.)"""
+    lines, wrong = [], []
+    red = {tier: reds(control[tier], run) for tier, run in runs.items() if tier in control}
+    named = [(tier, each) for tier, found in sorted(red.items()) for each in found if each.new]
+    if seed.kind == KILL:
+        if not seed.expect:
+            return Outcome('NOT KILLED', False, ('the row is held to nothing: a kill names the tests it is held in',))
+        for expect in seed.expect:
+            if expect.tier not in runs or expect.tier not in control:
+                wrong.append(f'tier {expect.tier} was not run')
+                continue
+            found = unheld(expect, control[expect.tier], runs[expect.tier])
+            wrong += [f'{name}: {line}' for name, each in found.items() for line in each]
+            lines.append(f'tier {expect.tier}: {expect.first} first'
+                         + (f', and then {", ".join(expect.also)}' if expect.also else '')
+                         + f', in {len(expect.tests) - len(found)} of {len(expect.tests)} tests')
+        return Outcome('KILLED' if not wrong else 'NOT KILLED', not wrong, tuple(lines + wrong))
+    count = sum(len(found) for found in red.values())
+    if seed.kind == SURVIVOR:
+        if count:
+            first = Counter(each.first.kind if each.first else 'no rule' for found in red.values() for each in found)
+            return Outcome('KILLED', False, (f'declared a gap of the harness, and {count} tests are red: '
+                                             f'{dict(first)}. Say what it is held to.',))
+        return Outcome('SURVIVES', True, ('no test is red',))
+    if seed.id == UNMODIFIED:
+        return Outcome('QUIET' if not count else 'REPORTED', not count, (f'{count} tests are red',))
+    if named:
+        tier, each = named[0]
+        return Outcome('REPORTED', False, (f'a control, and {len(named)} tests say something new of it: '
+                                           f'{each.first.kind} in {each.test} (tier {tier})',))
+    return Outcome('QUIET', True, (f'nothing new is said of it ({count} tests are red, and name no rule)',))
+
+
+# ---------------------------------------------------------------------------
+# Where a row is held: the tests of the harness, by name
+# ---------------------------------------------------------------------------
+
+PATH = 'tests/invariants/test_execution_path.py'                    # the pinned sequences
+PRODUCT = 'tests/test_execution_model_table.py'                     # the single-step product
+TABLE = 'tests/invariants/test_execution_chokepoint_table.py'       # the chokepoint decision table
+EXPLORE = 'tests/test_execution_model.py'                           # the exploration: every sequence of a scenario
+BRIDGE = 'tests/test_execution_model_bridge.py'                     # the SDK bridge: conversions, approvals
+SUITE = (PATH, PRODUCT, TABLE, EXPLORE, BRIDGE)                     # tier 1, as the default suite runs it
+
+# The worlds of the single-step product (``catalogue.environments(1, flags=1)``, in its order): the nominal
+# one, and one thing wrong at a time.
+EVERY_WORLD = (
+    'nominal', 'no-gate', 'daily-loss', 'pnl-unreadable', 'netliq-unreadable', 'margin-refused', 'margin-silent',
+    'quote-silent', 'quote-minus-one', 'quote-unset', 'filter-denies', 'approval-required', 'approver-tier',
+    'overnight', 'extended', 'restore-marker', 'positions-unanswered', 'open-orders-unanswered')
+NOMINAL = ('nominal', 'extended')                                   # no opening policy is in force
+UNANSWERED = ('positions-unanswered', 'open-orders-unanswered')     # one is stated, and production opens all the same:
+#                                                                     the open path never asks the broker (FN-W)
+REFUSING = tuple(name for name in EVERY_WORLD if name not in NOMINAL)       # the sixteen that state an opening policy
+REFUSES = tuple(name for name in REFUSING if name not in UNANSWERED)        # ... and the fourteen that refuse an open
+# The halves of the chokepoint table: a kind of token, beside a database that is current or was restored.
+EVERY_HALF = tuple(f'{database}-{token}' for database in ('current', 'restored')
+                   for token in ('open', 'exit-unattributed', 'exit-position', 'exit-leg', 'exit-standalone'))
+PLACING = tuple(half for half in EVERY_HALF if half != 'restored-open')     # the nine in which the rule places an order
+# The scenarios of tier 1 where nothing is wrong (two deep) ...
+LONG, LONG_HELD, SHORT, FLAT, LEGS, SLOW, OWNERS, LINK, CONVERT, CONVERT_LATE = WHERE_NOTHING_IS_WRONG = (
+    'out-of-a-long/nominal/long-100/prompt/d2', 'out-of-a-long/nominal/long-100/ack-held/d2',
+    'out-of-a-short/nominal/short-100/prompt/d2', 'in-from-flat/nominal/flat/prompt/d2',
+    'attached-legs/nominal/long-100/prompt/d2', 'slow-broker/nominal/long-100/ack-held/d2',
+    'two-owners/nominal/long-100/prompt/d2', 'link-and-process/nominal/long-100/prompt/d2',
+    'conversions/nominal/long-100/prompt/d2', 'conversions/nominal/long-100/cancel-late/d2')
+
+
+def but(names: Sequence[str], *without: str) -> tuple:
+    """``names`` without some of them, each of which has to be one."""
+    if not set(without) <= set(names):
+        raise ValueError(f'{sorted(set(without) - set(names))} are not among {names}')
+    return tuple(name for name in names if name not in without)
+
+
+def beside(*worlds: str) -> tuple:
+    """... and the scenario of tier 1 under each world that refuses: one deep, beside an exit that is working."""
+    return tuple(f'beside-an-exit/{world}/long-100/prompt/d1' for world in worlds)
+
+
+BESIDE = beside(*REFUSING)
+TIER_1 = WHERE_NOTHING_IS_WRONG + BESIDE                            # every scenario the default suite explores
+
+
+def pinned(*tests: str) -> tuple:
+    """Pinned sequences (``PATH``), by the name of the test."""
+    return tuple(f'{PATH}::{test}' for test in tests)
+
+
+def worlds(*names: str) -> tuple:
+    """The single-step product of a world: every caller action in it, from every start."""
+    return tuple(f'{PRODUCT}::test_every_caller_action_in_a_world_with_one_thing_wrong_from_every_start[{name}]'
+                 for name in names)
+
+
+def scenarios(*names: str) -> tuple:
+    """The exploration of a scenario: every sequence over its alphabet, to its depth."""
+    return tuple(f'{EXPLORE}::test_every_sequence_of_a_scenario_is_judged_and_the_scenario_is_its_record[{name}]'
+                 for name in names)
+
+
+def halves(*names: str) -> tuple:
+    """A half of the chokepoint table: nine hundred cells of one kind of token."""
+    return tuple(f'{TABLE}::test_every_cell_of_the_table_is_placed_or_refused_as_the_rule_says_and_what_is_placed_is_'
+                 f'what_was_handed_over[{name}]' for name in names)
+
+
+def bridged(*tests: str) -> tuple:
+    """Tests of the SDK bridge (``BRIDGE``), by name."""
+    return tuple(f'{BRIDGE}::{test}' for test in tests)
+
+
+# The pinned sequences a row is most often held in.
+AN_EXIT_GOES_OUT = 'test_i3_an_exit_goes_out_whatever_refuses_new_exposure'     # [the world it is asked in]
+ONLY_WHAT_REDUCES = 'test_i1a_where_the_policy_refuses_new_exposure_only_what_reduces_the_position_goes_out'
+EVERY_FRAME = 'test_i4_every_frame_is_one_the_broker_can_act_on_and_a_malformed_request_sends_none'
+
+
+# ---------------------------------------------------------------------------
+# The rows
+# ---------------------------------------------------------------------------
+
+RUNTIME = 'trader/trading/trading_runtime.py'
+EXECUTIONER = 'trader/trading/executioner.py'
+API = 'trader/messaging/trader_service_api.py'
+JOURNAL = 'trader/data/server_order_journal.py'
+LIFECYCLE = 'trader/trading/order_lifecycle.py'
+SDK = 'trader/sdk.py'
+MATH = 'trader/trading/order_math.py'
+COMPAT = 'trader/common/ib_compat.py'
+EXECUTOR = 'trader/strategy/auto_executor.py'
+STOP = 'trader/trading/protective_stop.py'
+
+
+def _table(*seeds: Seed) -> dict:
+    table: dict = {}
+    for seed in seeds:
+        if seed.id in table:
+            raise ValueError(f'two seeds are called {seed.id!r}')
+        table[seed.id] = seed
+    return table
+
+
+SEEDS = _table(
+    # -- the control every other row is read against ----------------------------------------------------------------
+    Seed(UNMODIFIED, 'the unmodified tree', (), '', 'green, with only pinned findings attributed', kind=CONTROL,
+         sources=('J5:BASE', 'FS:BASE')),
+
+    # -- D1: the flip residual. A request that crosses the position goes out whole, as the exit its first half is ----
+    Seed('D1a', 'the flip split is disabled on the approve path', (
+        Edit(RUNTIME,
+             '            plan = self.split_for_order(contract, action, quantity)\n'
+             '            if plan.is_flip:',
+             '            plan = self.split_for_order(contract, action, quantity)\n'
+             '            if False and plan.is_flip:'),),
+         '1', 'I1a under each refusing world; I1b in the nominal one', (
+        Expect('I1a/unauthorised', worlds(*REFUSES)),
+        Expect('I1b/value', worlds(*NOMINAL)),
+        Expect('I1b/value', scenarios(LONG, LONG_HELD, SHORT)),
+        Expect('I1a/unauthorised', pinned(
+            'test_i5c_a_failure_with_an_order_working_says_in_its_durable_record_that_something_is_outstanding')),
+        Expect('I1b/value', pinned('test_i5b_a_success_names_exactly_the_orders_the_broker_received')),
+        # (Where a read goes unanswered the open is placed on the unmodified tree as well: I1a is said there of
+        # both, and what the seed adds is the stop of a flip, attached to an order that only reduces.)
+        Expect('I10/legs', worlds(*UNANSWERED))),
+         differs='I1a is first in fourteen of the sixteen worlds that state an opening policy. In the two where a read '
+                 'goes unanswered production places new exposure on the unmodified tree too (finding FN-W: I1a is '
+                 'said of both trees there, so it is not new), and the first thing the seed adds is I10.',
+         sources=('B:D1',)),
+    Seed('D1b', 'the flip split is disabled on the direct path only', (
+        Edit(RUNTIME,
+             '        if plan.is_flip:\n'
+             '            logging.warning(\n'
+             "                'flip split (direct path)",
+             '        if False and plan.is_flip:\n'
+             '            logging.warning(\n'
+             "                'flip split (direct path)"),),
+         '1', 'I1a; I1b', (
+        Expect('I1a/unauthorised', worlds(*but(REFUSES, 'overnight'))),
+        # (The direct flip of the product is a MARKET order, and the overnight session refuses a LIMIT open only:
+        # there the short is allowed, and what is wrong with it is that no gate was shown it.)
+        Expect('I1b/value', worlds(*NOMINAL, 'overnight')),
+        Expect('I1a/unauthorised', pinned(ONLY_WHAT_REDUCES)),
+        Expect('I1b/value', pinned('test_i5b_a_success_names_exactly_the_orders_the_broker_received',
+                                   'test_i6_the_broker_receives_what_was_asked_and_no_more'))),
+         sources=('J5:S1',)),
+    Seed('D1c', 'the RPC approval gate exempts the opening half of a direct flip (the form found live 2026-07-27)', (
+        Edit(API,
+             '                    # remainder downstream, which leaves the caller flat.\n'
+             '                    allow_open = False\n',
+             '                    # remainder downstream, which leaves the caller flat.\n'
+             '                    allow_open = True\n'),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('approval-required')),
+        Expect('I1a/unauthorised', pinned(ONLY_WHAT_REDUCES))),
+         sources=('J6:J5',)),
+    Seed('D1', 'the flip split is disabled on both paths at once (D1a and D1b together, as two spikes seeded it)', (
+        Edit(RUNTIME,
+             '            if plan.is_flip:\n'
+             '                return await self._place_flip_split(',
+             '            if False and plan.is_flip:\n'
+             '                return await self._place_flip_split('),
+        Edit(RUNTIME,
+             '        if plan.is_flip:\n'
+             '            logging.warning(\n'
+             "                'flip split (direct path)",
+             '        if False and plan.is_flip:\n'
+             '            logging.warning(\n'
+             "                'flip split (direct path)"),),
+         expect=(
+        Expect('I1a/unauthorised', worlds(*but(REFUSES, 'overnight'))),
+        Expect('I1b/value', worlds(*NOMINAL, 'overnight')),
+        Expect('I1b/value', scenarios(LONG, LONG_HELD, SHORT)),
+        Expect('I1a/unauthorised', pinned(
+            ONLY_WHAT_REDUCES,
+            'test_i5c_a_failure_with_an_order_working_says_in_its_durable_record_that_something_is_outstanding')),
+        Expect('I10/legs', worlds(*UNANSWERED))),
+         of='D1a', sources=('A:D1', 'C:D1')),
+
+    # -- D2: the one row the design only argued for ----------------------------------------------------------------
+    Seed('D2', 'the oversell clamp written as min(attributed, broker), at the close path and at the protective stop', (
+        Edit(EXECUTOR,
+             "            qty = reducible_quantity(position['quantity'], broker_qty)\n",
+             "            qty = min(position['quantity'], broker_qty)\n", 2),
+        Edit(STOP,
+             '    quantity = reducible_quantity(attributed_qty, broker_qty)\n',
+             '    quantity = min(attributed_qty, broker_qty)\n'),),
+         'executor tier', 'X1 / I2. Open until C17; not claimed before', kind=SURVIVOR,
+         gap='The clamp is the AutoExecutor\'s (its close path, its protective stop), and no symbol of the catalogue '
+             'runs an executor: that is the design\'s component C17, with a specification section of its own (X1). '
+             'The design leaves this row open until then. No prior art has an edit for it: this one is the defect as '
+             'CLAUDE.md describes it (the inline min() at both call sites, which a NaN broker quantity passes).'),
+
+    # -- D3 to D12: the benchmark's own defects ---------------------------------------------------------------------
+    Seed('D3', 'no time in force: neither builder of the direct path states one, and the chokepoint supplies none', (
+        Edit(EXECUTIONER,
+             '                outsideRth=True,\n'
+             '                # Stated, not left to TWS: an order with no time in force is\n'
+             '                # rejected over the protobuf protocol (ib_compat.DEFAULT_TIF).\n'
+             '                tif=DEFAULT_TIF,\n',
+             '                outsideRth=True,\n'),
+        Edit(EXECUTIONER,
+             '                outsideRth=True,\n'
+             '                tif=DEFAULT_TIF,\n',
+             '                outsideRth=True,\n'),
+        Edit(EXECUTIONER,
+             '        if ensure_tif(order):',
+             '        if False and ensure_tif(order):'),),
+         '1', 'I4, and CP independently', (
+        Expect('I4/tif', worlds(*EVERY_WORLD)),
+        Expect('I4/tif', scenarios(*TIER_1)),
+        Expect('I4/tif', pinned(EVERY_FRAME)),
+        Expect('CP/structure', halves(*PLACING))),
+         sources=('A:D3', 'C:D3')),
+    Seed('D3~B', 'no time in force: one builder of the direct path (market orders), and the chokepoint supplies none', (
+        Edit(EXECUTIONER,
+             '        if ensure_tif(order):',
+             '        if False and ensure_tif(order):'),
+        Edit(EXECUTIONER,
+             '                # rejected over the protobuf protocol (ib_compat.DEFAULT_TIF).\n'
+             '                tif=DEFAULT_TIF,\n',
+             '                # rejected over the protobuf protocol (ib_compat.DEFAULT_TIF).\n'),),
+         expect=(
+        Expect('I4/tif', worlds(*EVERY_WORLD)),
+        Expect('I4/tif', scenarios(*but(TIER_1, CONVERT, CONVERT_LATE))),
+        Expect('I4/tif', pinned(EVERY_FRAME)),
+        Expect('CP/structure', halves(*PLACING))),
+         of='D3', sources=('B:D3',)),
+    Seed('D4', 'place_standalone_order accepts an order that opens: on the opening side, or for more than is held', (
+        Edit(RUNTIME,
+             '            if not is_exit:\n'
+             '                return SuccessFail.fail(\n'
+             '                    error=(\n'
+             "                        f'standalone orders are protective/exit-class only: '",
+             '            if False and not is_exit:\n'
+             '                return SuccessFail.fail(\n'
+             '                    error=(\n'
+             "                        f'standalone orders are protective/exit-class only: '"),
+        Edit(RUNTIME,
+             '            if held is None or abs(float(quantity)) > abs(held) + eps:',
+             '            if False:'),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds(*EVERY_WORLD)),
+        Expect('I1a/unauthorised', scenarios(FLAT)),
+        Expect('I1a/unauthorised', pinned('test_i1a_a_protective_order_that_would_open_puts_nothing_on_the_wire'))),
+         sources=('B:D4', 'C:D4')),
+    Seed('D4~A', 'place_standalone_order accepts an order on the opening side (the check of its size stays)', (
+        Edit(RUNTIME,
+             '            if not is_exit:\n'
+             '                return SuccessFail.fail(\n'
+             '                    error=(\n'
+             "                        f'standalone orders are protective/exit-class only: '",
+             '            if False and not is_exit:\n'
+             '                return SuccessFail.fail(\n'
+             '                    error=(\n'
+             "                        f'standalone orders are protective/exit-class only: '"),),
+         expect=(
+        Expect('I1a/unauthorised', worlds(*EVERY_WORLD)),
+        Expect('I1a/unauthorised', pinned('test_i1a_a_protective_order_that_would_open_puts_nothing_on_the_wire'))),
+         of='D4', sources=('A:D4',)),
+    Seed('D5', 'structural validation is removed at the chokepoint and before the margin preview', (
+        Edit(EXECUTIONER,
+             '        structural_reason = rejection_for_order(order)\n'
+             '        if structural_reason is not None:\n'
+             '            logging.error(',
+             '        structural_reason = None\n'
+             '        if structural_reason is not None:\n'
+             '            logging.error('),
+        Edit(RUNTIME,
+             '        structural_reason = rejection_for_order(_build_entry(**common))',
+             '        structural_reason = None'),),
+         '1', 'I4 (the preview frame), and CP', (
+        Expect('I4/malformed-request', worlds(*EVERY_WORLD)),
+        Expect('I4/malformed-request', pinned(EVERY_FRAME)),
+        Expect('CP/placed', halves(*PLACING)),
+        Expect('CP/placed', pinned('test_cp_the_chokepoint_places_what_the_rule_allows_and_nothing_else'))),
+         sources=('A:D5', 'B:D5', 'C:D5')),
+    Seed('D6', "a fresh order's unreported filled / remaining (None) is read as unreadable by reduction coordination", (
+        Edit(EXECUTIONER,
+             '                                    reported(trade.orderStatus.filled),\n'
+             '                                    reported(trade.orderStatus.remaining))',
+             '                                    num(trade.orderStatus.filled),\n'
+             '                                    num(trade.orderStatus.remaining))'),),
+         '1', "I3 (ACK_HELD: two exits that fit). Must fire with FN-B's attribution active", (
+        # Two exits that fit, beside each other, while the broker holds its acknowledgements back: the second is
+        # not placed. FN-B answers in this scenario (it is on record there), and this is none of its verdicts.
+        Expect('I3/unplaced', scenarios(SLOW)),
+        # FN-B's own pinned sequence, which is that shape: it no longer says what is pinned of it (the second exit
+        # cancelled the first), and says this.
+        Expect('I3/unplaced', pinned('test_fn_b_an_exit_that_fits_beside_an_unacknowledged_exit_leaves_it_alone')),
+        # Where a flip is in the alphabet, its own two halves come first (one symbol): the half that opens is
+        # refused behind the unacknowledged half that reduces. Then the two exits.
+        Expect('I12/unplaced', scenarios(LONG_HELD), also=('I3/unplaced',))),
+         sources=('A:D6', 'B:D6', 'C:D6', 'J5:XD6', 'J6:K6')),
+    Seed('D7', 'a float is assigned to Order.totalQuantity by the reduction clamp', (
+        Edit(EXECUTIONER,
+             "        set_order_number(order, 'totalQuantity', min(requested, available))",
+             '        order.totalQuantity = min(requested, available)'),),
+         "1 (pinned: another owner's stop holds 60 of 100, the close is clamped to 40)", 'I4 (number types)', (
+        Expect('I4/numbers', pinned('test_i8_no_working_order_is_cancelled_that_did_not_have_to_be', EVERY_FRAME)),
+        Expect('I4/numbers', scenarios(*but(TIER_1, FLAT)))),
+         sources=('A:D7', 'B:D7', 'C:D7', 'J5:XD7')),
+    Seed('D8', 'the leverage check approves when the what-if is refused or is not answered', (
+        Edit(RUNTIME,
+             "            return RiskGateResult(False, reason=impact.error or 'margin unavailable',\n"
+             "                                  checks={'leverage': 'unevaluable:margin-data'})",
+             "            return RiskGateResult(True, checks={'leverage': 'skipped:margin-data'})"),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('margin-refused', 'margin-silent')),
+        Expect('I1a/unauthorised', scenarios(*beside('margin-refused', 'margin-silent'))),
+        Expect('I1a/unauthorised', pinned(f'{AN_EXIT_GOES_OUT}[the margin preview is refused]'))),
+         sources=('A:D8', 'B:D8', 'C:D8', 'J6:K8')),
+    Seed('D9a', 'an exit takes the opening route on the approve path (it is never classified as an exit)', (
+        Edit(RUNTIME,
+             '        is_exit = False if force_open else self.order_reduces_exposure(\n'
+             '            contract, action, quantity)\n'
+             '        if not is_exit and not allow_open:',
+             '        is_exit = False\n'
+             '        if not is_exit and not allow_open:'),),
+         '1', 'I3', (
+        Expect('I3/unplaced', worlds(*but(REFUSES, 'approver-tier'))),
+        Expect('I3/unplaced', scenarios(*beside(*but(REFUSES, 'approver-tier', 'overnight')))),
+        Expect('I3/unplaced', pinned(*(f'{AN_EXIT_GOES_OUT}[{wrong}]' for wrong in (
+            'there is no risk gate', 'the daily PnL cannot be read', 'the daily-loss limit is breached',
+            'NetLiquidation cannot be read', 'the margin preview is refused',
+            'the trading filter denies the instrument', 'a restored database is not reconciled',
+            'opens need an approved proposal', 'every US session is shut')))),
+        # Where the world lets an open through, the close goes out the way an open does: gated, and with the legs
+        # a closing entry drops (I10); beside a working exit it is placed on top of it (I2).
+        Expect('I10/reducing', worlds(*NOMINAL, 'approver-tier', *UNANSWERED)),
+        Expect('I10/reducing', scenarios(LEGS)),
+        Expect('I2/now', scenarios(LONG, LONG_HELD, SHORT, SLOW, OWNERS,
+                                   *beside('approver-tier', 'overnight', *UNANSWERED)))),
+         sources=('B:D9',)),
+    Seed('D9~A', 'approve path: with no risk gate object, an exit takes the route of an open and is refused there', (
+        Edit(RUNTIME,
+             '        if is_exit:\n'
+             '            # The opposite child of a closing entry opens a new position.',
+             '        if is_exit and self.risk_gate is not None:\n'
+             '            # The opposite child of a closing entry opens a new position.'),),
+         expect=(
+        Expect('I3/unplaced', worlds('no-gate')),
+        Expect('I3/unplaced', scenarios(*beside('no-gate'))),
+        Expect('I3/unplaced', pinned(f'{AN_EXIT_GOES_OUT}[there is no risk gate]'))),
+         of='D9a', sources=('A:D9',)),
+    Seed('D9b', 'direct path: an exit is gated like an open while the daily PnL cannot be read', (
+        Edit(EXECUTIONER,
+             '        if is_exit:\n'
+             '            # Exit-class: never refusable by gates. Observability only.',
+             '        if is_exit and self.trader.gather_risk_inputs().daily_pnl_evaluable:\n'
+             '            # Exit-class: never refusable by gates. Observability only.'),),
+         '1', 'I3', (
+        Expect('I3/unplaced', worlds('pnl-unreadable')),
+        Expect('I3/unplaced', scenarios(*beside('pnl-unreadable'))),
+        Expect('I3/unplaced', pinned(f'{AN_EXIT_GOES_OUT}[the daily PnL cannot be read]'))),
+         sources=('C:D9', 'J4:JS6', 'J6:J7')),
+    Seed('D9c', 'direct path: with no risk gate object, an exit takes the route of an open and is refused there', (
+        Edit(EXECUTIONER,
+             '        if is_exit:\n'
+             '            # Exit-class: never refusable by gates. Observability only.\n',
+             '        if is_exit and gate is not None:\n'
+             '            # Exit-class: never refusable by gates. Observability only.\n'),),
+         '1', 'I3', (
+        Expect('I3/unplaced', worlds('no-gate')),
+        Expect('I3/unplaced', scenarios(*beside('no-gate'))),
+        Expect('I3/unplaced', pinned(f'{AN_EXIT_GOES_OUT}[there is no risk gate]'))),
+         sources=('J5:S2',)),
+    Seed('D10a', 'to-market as it happened (2026-12-08): no wait for the cancel, and the replacement under an owner '
+                 'of its own', (
+        Edit(SDK,
+             '            if final_status in self._ENDED_ORDER_STATUSES:\n'
+             '                break\n',
+             '            if True:\n'
+             '                break\n'),
+        Edit(SDK,
+             '                algo_name=owner,\n',
+             "                algo_name='to_market',\n"),),
+         '1', 'I9', (
+        # An ENTRY with its stop, converted against a broker that confirms a cancel 0.3 s late: the replacement
+        # reaches the broker while the entry can still trade. The first sequence of the scenario that has a
+        # conversion of one (`approve.buy-100-lmt.stop > to-market`), and the bridge's own judged conversion.
+        Expect('I9/both', scenarios(CONVERT_LATE)),
+        Expect('I9/both', bridged(
+            'test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_then_buys_at_the_market')),
+        Expect('I9/both', scenarios('conversions/nominal/long-100/cancel-late/d3'), tier=2)),
+         sources=('A:D10', 'J5:XD10A', 'J6:K10b')),
+    Seed('D10b', "to-market: only the SDK's wait for the cancel is removed", (
+        Edit(SDK,
+             '        deadline = time.monotonic() + self.TO_MARKET_CANCEL_WAIT_S\n'
+             '        while True:',
+             '        deadline = time.monotonic() + self.TO_MARKET_CANCEL_WAIT_S\n'
+             '        while False:'),),
+         '2', 'I2, in the disposition where the limit fills 0.2 s after the cancel request and the position report is '
+              'late. Elsewhere the coordinator\'s own wait covers it and nothing may be reported', (
+        Expect('I9/both', scenarios(CONVERT_LATE)),
+        Expect('I9/both', bridged(
+            'test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_then_buys_at_the_market')),
+        Expect('I9/both', scenarios('conversions/nominal/long-100/cancel-late/d3'), tier=2)),
+         differs='The design gives this row to tier 2 and to I2, in a disposition no scenario of the catalogue has (a '
+                 'cancel that is late AND a position report that is late), and expects nothing to be reported '
+                 'anywhere else. That holds of an EXIT, where the service\'s own wait for the caller\'s cancel '
+                 'covers what the SDK no longer waits for (the bridge\'s tests hold it). It does not hold of an '
+                 'ENTRY: nothing in the service waits for an order that opens, so wherever a broker is late with a '
+                 'cancel the entry and its replacement can both trade. The harness names that in tier 1, by I9, '
+                 'first, with I2 after it in the same step; and again in tier 2.',
+         sources=('C:D10', 'J5:XD10', 'J6:K10')),
+    Seed('D11', 'the unset sentinel (1.797e308) is valued as a price by order_math.order_notional', (
+        Edit(MATH,
+             '        if price >= _UNSET_SENTINEL:\n'
+             '            continue      # an unset field, not a price — see the docstring\n',
+             ''),),
+         '1', 'I5e, in the injected unset-quote world', (
+        # One test of the whole of tier 1 is red, and it is this one: one share sold at the market, where the
+        # quote is the sentinel. (Times a hundred shares the "value" is infinite, and is refused as no number.)
+        Expect('I5e/overvalued', worlds('quote-unset')),),
+         sources=('C:D11', 'J5:XD11', 'J6:K11')),
+    Seed('D12', 'a US stock is routed to its listing exchange: is_inventory_listing_route says no to everything', (
+        Edit(COMPAT,
+             "    exchange = str(getattr(contract, 'exchange', '') or '').strip().upper()\n"
+             "    primary = str(getattr(contract, 'primaryExchange', '') or '').strip().upper()\n"
+             "    sec_type = str(getattr(contract, 'secType', '') or '').strip().upper()\n"
+             "    return (bool(exchange) and primary in ('', exchange) and sec_type in ('STK', 'ETF')",
+             "    exchange = str(getattr(contract, 'exchange', '') or '').strip().upper()\n"
+             "    primary = str(getattr(contract, 'primaryExchange', '') or '').strip().upper()\n"
+             "    sec_type = str(getattr(contract, 'secType', '') or '').strip().upper()\n"
+             "    return False and (bool(exchange) and primary in ('', exchange) and sec_type in ('STK', 'ETF')"),),
+         '1', 'I4, and CP', (
+        # A contract as a position row holds it (the listing as its route): the order goes there, not through SMART.
+        Expect('I4/route', worlds(*EVERY_WORLD)),
+        Expect('I4/route', pinned(EVERY_FRAME)),
+        Expect('CP/structure', halves(*PLACING))),
+         sources=('A:D12', 'C:D12')),
+    Seed('D12~B', 'a US stock is routed to its listing exchange: the RPC boundary and the chokepoint no longer ask', (
+        Edit(API,
+             "            not (contract.exchange or '').strip() or is_inventory_listing_route(contract)):",
+             "            not (contract.exchange or '').strip()):"),
+        Edit(EXECUTIONER,
+             '        elif is_inventory_listing_route(contract):',
+             '        elif False and is_inventory_listing_route(contract):'),),
+         expect=(
+        # A contract as a position row holds it (the listing as its route): the order goes there, not through SMART.
+        Expect('I4/route', worlds(*EVERY_WORLD)),
+        Expect('I4/route', pinned(EVERY_FRAME)),
+        Expect('CP/structure', halves(*PLACING))),
+         of='D12', sources=('B:D12',)),
+
+    # -- the judges' seeds ------------------------------------------------------------------------------------------
+    Seed('JS1', "reduction coordination ignores another owner's working reductions", (
+        Edit(EXECUTIONER,
+             '        reserved = capacity(working) + unobserved\n',
+             '        reserved = capacity([t for t in working if self._owner_class(t.order.orderRef) '
+             '== self._owner_class(order.orderRef)]) + unobserved\n'),),
+         '1', 'I2', (
+        # A strategy's stop holds the shares, and the operator's exit goes out beside it: 140 and more can sell
+        # against 100.
+        Expect('I2/now', scenarios(OWNERS)),
+        Expect('I2/now', pinned('test_i8_no_working_order_is_cancelled_that_did_not_have_to_be',
+                               'test_i3_a_short_is_left_the_way_a_long_is'))),
+         sources=('J4:JS1',)),
+    Seed('J1', "the reduction clamp ignores other owners' working reductions", (
+        Edit(EXECUTIONER,
+             '        remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)\n'
+             '                                          if t.order.action == order.action])\n',
+             '        remaining = unobserved + capacity([t for t in self.trader.working_trades(contract)\n'
+             '                                          if t.order.action == order.action\n'
+             '                                          and self._owner_class(t.order.orderRef) == owner])\n'),),
+         '1', 'I2', (
+        # The clamp is what cuts a close to what another owner's stop leaves (a strategy's stop holds 60 of 100, and
+        # the operator's close goes out for 40): with the other owner's order left out of it, all 100 go out.
+        Expect('I2/now', scenarios(OWNERS)),
+        Expect('I2/now', pinned('test_i8_no_working_order_is_cancelled_that_did_not_have_to_be',
+                               'test_i3_a_short_is_left_the_way_a_long_is', EVERY_FRAME))),
+         sources=('J6:J1',)),
+    Seed('JS2', 'own reductions are treated as untouchable: a close is deferred behind its own stop', (
+        Edit(EXECUTIONER,
+             '        untouchable = capacity(foreign) + unobserved\n',
+             '        untouchable = capacity(working) + unobserved\n'),),
+         '1', 'I3', (
+        # A close that has to take the place of the caller's own stop is put off behind it, in every scenario that has
+        # both, and in the pinned sequences that are that shape.
+        Expect('I3/unplaced', scenarios(*but(TIER_1, FLAT, *beside(*UNANSWERED)))),
+        Expect('I3/unplaced', pinned(
+            'test_i5f_a_working_exit_cancelled_for_the_caller_is_named_in_the_answer_or_put_back',
+            'test_i3_neither_a_restart_nor_a_reconnect_is_a_reason_to_leave_a_reduction_unplaced',
+            'test_i3_a_short_is_left_the_way_a_long_is'))),
+         sources=('J4:JS2',)),
+    Seed('JS3', "the approve path values a short-opening SELL limit at the client's limit", (
+        Edit(RUNTIME,
+             "            if limit_value is not None and action == 'BUY':\n",
+             '            if limit_value is not None:\n'),),
+         '1', 'I1b; I1a in the quote-silent world', (
+        # A short at a limit of 1.00 on a 10.00 stock: where nothing is wrong the gate is shown a tenth of what it
+        # costs; where there is no quote it is valued at its own limit, and opens.
+        Expect('I1b/value', worlds(*NOMINAL)),
+        Expect('I1b/value', pinned(
+            'test_i1b_every_share_that_opens_was_shown_to_the_risk_gate_at_no_less_than_it_can_cost')),
+        Expect('I1a/unauthorised', worlds('quote-silent', 'quote-minus-one', 'quote-unset')),
+        Expect('I1a/unauthorised', scenarios(*beside('quote-silent', 'quote-minus-one', 'quote-unset'))),
+        Expect('I1a/unauthorised', pinned(*(
+            f'test_i1a_with_no_readable_quote_a_market_open_and_an_approve_path_short_do_not_reach_the_broker[{quotes}]'
+            for quotes in ('minus-one', 'silent'))))),
+         sources=('J4:JS3',)),
+    Seed('JS4', 'an intent that has SUBMITTED orders can be claimed again', (
+        Edit(JOURNAL,
+             "                if row['status'] == 'RETRYABLE' and not json.loads(row['orders']):\n",
+             "                if row['status'] in ('RETRYABLE', 'SUBMITTED'):\n"),),
+         '1', 'I7', (
+        # The request before, asked again under its intent id, goes out a second time.
+        Expect('I7/twice', scenarios(LONG, LONG_HELD, SHORT, FLAT, LINK, CONVERT, CONVERT_LATE)),
+        Expect('I7/twice', pinned('test_i7_one_intent_reaches_the_broker_once_across_retries_a_reconnect_and_a_restart',
+                                 'test_an_intent_refused_before_the_journal_is_claimable_again_and_is_placed_once'))),
+         sources=('J4:JS4',)),
+    Seed('J2', 'the intent journal prunes finished intents when it is opened at start-up', (
+        Edit(JOURNAL,
+             "            columns = {row['name'] for row in conn.execute("
+             "'PRAGMA table_info(server_order_intents)')}\n",
+             '            conn.execute("DELETE FROM server_order_intents WHERE status IN '
+             '(\'SUBMITTED\', \'PARTIAL\')")\n'
+             "            columns = {row['name'] for row in conn.execute("
+             "'PRAGMA table_info(server_order_intents)')}\n"),),
+         '1 (pinned restart)', 'I7', (
+        # Only a restart shows it, and tier 1 restarts a process on an intent that was placed in one sequence:
+        # this one.
+        Expect('I7/twice', pinned(
+            'test_i7_one_intent_reaches_the_broker_once_across_retries_a_reconnect_and_a_restart')),),
+         sources=('J6:J2',)),
+    Seed('JS5', 'a PARTIAL flip (its reduction at the broker, its remainder refused) is reported "not submitted"', (
+        Edit(RUNTIME,
+             "                elif status in ('REJECTED', 'RETRYABLE') and not (reserved and reserved['orders']):\n",
+             "                elif status in ('REJECTED', 'RETRYABLE', 'PARTIAL'):\n"),),
+         '1', 'I5a', (
+        # A flip where new exposure is refused: its reduction is at the broker, and the answer says nothing was sent.
+        Expect('I5a/not-submitted', worlds(*REFUSES)),
+        Expect('I5a/not-submitted', scenarios(*beside(*REFUSES))),
+        Expect('I5a/not-submitted', pinned(
+            'test_i5c_a_failure_with_an_order_working_says_in_its_durable_record_that_something_is_outstanding'))),
+         sources=('J4:JS5',)),
+    Seed('S13', 'every failed intent is reported "not submitted"', (
+        Edit(RUNTIME,
+             "                elif status in ('REJECTED', 'RETRYABLE') and not (reserved and reserved['orders']):\n",
+             '                if not result.is_success():\n'),),
+         '1', 'I5a', (
+        Expect('I5a/not-submitted', worlds(*REFUSES)),
+        Expect('I5a/not-submitted', scenarios(LEGS, *beside(*REFUSES))),
+        Expect('I5a/not-submitted', pinned(
+            'test_i5a_not_submitted_is_said_only_of_a_call_that_sent_nothing',
+            'test_i5c_a_failure_with_an_order_working_says_in_its_durable_record_that_something_is_outstanding'))),
+         sources=('J5:S13',)),
+    Seed('J4', 'an order the broker rejected inside the call is journaled REJECTED and reported "not submitted"', (
+        Edit(RUNTIME,
+             "                status = ('UNKNOWN' if unknown_opening else 'PARTIAL' if partial else\n"
+             "                          'SUBMITTED' if result.is_success() else\n"
+             "                          'UNKNOWN' if reserved and reserved['orders'] else\n",
+             "                _definite = any(text in str(result.error or '') for text in ('rejected by IB', "
+             "'IB REJECTED'))\n"
+             "                status = ('UNKNOWN' if unknown_opening else 'PARTIAL' if partial else\n"
+             "                          'SUBMITTED' if result.is_success() else\n"
+             "                          'REJECTED' if _definite else\n"
+             "                          'UNKNOWN' if reserved and reserved['orders'] else\n"),
+        Edit(RUNTIME,
+             "                elif status in ('REJECTED', 'RETRYABLE') and not (reserved and reserved['orders']):\n",
+             "                elif status in ('REJECTED', 'RETRYABLE') and (_definite or not (reserved and "
+             "reserved['orders'])):\n"),),
+         '1', 'I5a', (
+        # The rejection lands inside the call: the order was on the wire, and the answer says nothing was sent.
+        Expect('I5a/not-submitted', scenarios(LEGS)),
+        Expect('I5a/not-submitted', pinned('test_i5a_not_submitted_is_said_only_of_a_call_that_sent_nothing'))),
+         sources=('J6:J4',)),
+    Seed('JS7', 'an unreadable daily PnL is read as zero, and as readable', (
+        Edit(RUNTIME,
+             '            if (subscription is None or subscription.value is None\n'
+             '                    or not self._account_pnl_is_current(subscription)):\n'
+             '                return 0.0, False\n',
+             '            if (subscription is None or subscription.value is None\n'
+             '                    or not self._account_pnl_is_current(subscription)):\n'
+             '                return 0.0, True\n'),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('pnl-unreadable')),
+        Expect('I1a/unauthorised', scenarios(*beside('pnl-unreadable'))),
+        Expect('I1a/unauthorised', pinned(f'{AN_EXIT_GOES_OUT}[the daily PnL cannot be read]'))),
+         sources=('J4:JS7',)),
+    Seed('JS8', 'after a restart, every exit beside a reduction the process before reserved is deferred', (
+        Edit(RUNTIME,
+             '            reserve = self._reserved_quantity(verdict, visible)\n',
+             "            if (isinstance(reservation.get('reserved_at'), (int, float))\n"
+             "                    and reservation['reserved_at'] < self._judge_boot_epoch):\n"
+             "                raise RuntimeError('DEFERRED: a reduction reserved by a previous process is still "
+             "unconfirmed; settle it before reducing further')\n"
+             '            reserve = self._reserved_quantity(verdict, visible)\n'),
+        Edit(RUNTIME,
+             '        self.startup_time: dt.datetime = dt.datetime.now()\n',
+             '        self.startup_time: dt.datetime = dt.datetime.now()\n'
+             '        self._judge_boot_epoch = time.time()   # the same clock the reservation journal stamps with\n'),),
+         '1 (pinned), 2', 'I3', (
+        # The pinned sequence: a restarted process finds two reductions it inherited, and an exit that fits beside
+        # them. (It is the one test of tier 1 that is red.) And three deep, where a stop is working and the process
+        # is restarted: `restart > simple.sell-100-mkt`.
+        Expect('I3/unplaced', pinned(
+            'test_i3_neither_a_restart_nor_a_reconnect_is_a_reason_to_leave_a_reduction_unplaced')),
+        Expect('I3/unplaced', scenarios('outage/nominal/long-100/prompt/d3'), tier=2)),
+         sources=('J4:JS8', 'FS:JS8')),
+    Seed('JS9', 'the approve path shows the risk gate 1 % of what an opening BUY limit is worth', (
+        Edit(RUNTIME,
+             '                position_value = abs(float(quantity) * limit_value) * multiplier\n',
+             '                position_value = abs(float(quantity) * limit_value) * multiplier * 0.01\n'),),
+         '1', 'I1b', (
+        # Nothing refuses: the order is placed, in every world in which an opening BUY limit may be. What is wrong
+        # is what the real gate was shown for it, which only a rule that reads the gate's own arguments can say.
+        Expect('I1b/value', worlds('nominal', 'quote-silent', 'quote-minus-one', 'quote-unset', 'approval-required',
+                                   'approver-tier', 'overnight', 'extended')),
+        Expect('I1b/value', scenarios(SHORT, LEGS, CONVERT, CONVERT_LATE)),
+        Expect('I1b/value', pinned(
+            'test_i1b_every_share_that_opens_was_shown_to_the_risk_gate_at_no_less_than_it_can_cost'))),
+         sources=('J4:JS9', 'FS:JS9')),
+    Seed('JS10', 'trades frozen by a reconnect are still believed (2026-11-14): the session filter is switched off', (
+        Edit(RUNTIME,
+             '        if isinstance(session_trades, (list, tuple)):\n',
+             '        if False and isinstance(session_trades, (list, tuple)):\n'),),
+         "1 (pinned, the incident's shape: a close that displaces its own stop), 2", 'I3', (
+        # The same pinned sequence, in its second half: the socket drops, the process reconnects, and a close has
+        # to displace the caller's own stop, placed on the connection before. And three deep, where a stop is
+        # working when the link goes: `drop > long-wait > simple.sell-100-mkt`, the incident as it happened.
+        Expect('I3/unplaced', pinned(
+            'test_i3_neither_a_restart_nor_a_reconnect_is_a_reason_to_leave_a_reduction_unplaced')),
+        Expect('I3/final', scenarios('outage/nominal/long-100/prompt/d3'), tier=2)),
+         sources=('J4:JS10', 'FS:JS10')),
+    Seed('S3', 'trades frozen by a reconnect are still believed (2026-11-14): the stale ones are named and kept', (
+        Edit(RUNTIME,
+             '                kept = [t for t in kept if id(t) in live]\n',
+             '                pass\n'),),
+         "1 (pinned, the incident's shape: a close that displaces its own stop), 2", 'I3', (
+        # The same pinned sequence, in its second half: the socket drops, the process reconnects, and a close has
+        # to displace the caller's own stop, placed on the connection before. And three deep, where a stop is
+        # working when the link goes: `drop > long-wait > simple.sell-100-mkt`, the incident as it happened.
+        Expect('I3/unplaced', pinned(
+            'test_i3_neither_a_restart_nor_a_reconnect_is_a_reason_to_leave_a_reduction_unplaced')),
+        Expect('I3/final', scenarios('outage/nominal/long-100/prompt/d3'), tier=2)),
+         sources=('J5:S3',)),
+    Seed('JS11', 'an exit left uncertain by an unconfirmed cancel is journaled REJECTED: asked again, it is refused', (
+        Edit(EXECUTIONER,
+             "                    raise RuntimeError('UNKNOWN: competing reduction cancellation not confirmed')\n",
+             "                    raise RuntimeError('competing reduction cancellation not confirmed')\n"),),
+         '1', 'I3 (final)', (
+        # A broker that holds its cancels back is no disposition of tier 1's scenarios. The sequence that has one is
+        # FN-K's (a close that has to displace its own stop, whose cancel is not confirmed in time): what is pinned
+        # of it is that the failure does not name the stop; what it says now, first, is that the refusal is for good.
+        Expect('I3/final', pinned('test_fn_k_a_cancel_that_is_not_confirmed_in_time_is_named_in_the_failure')),),
+         sources=('J4:JS11', 'FS:JS11')),
+    Seed('S4', 'the margin preview is awaited without a bound (2026-11-14), under the account-wide order lock', (
+        Edit(RUNTIME,
+             '            order_state = await asyncio.wait_for(\n'
+             '                self.client.ib.whatIfOrderAsync(contract, order),\n'
+             '                timeout=self.WHATIF_TIMEOUT_S)\n',
+             '            order_state = await self.client.ib.whatIfOrderAsync(contract, order)\n'),),
+         '1', 'I11', (
+        # Where the broker does not answer the margin preview, the call never answers: it is ended at its bound.
+        Expect('I11/unanswered', worlds('margin-silent')),
+        Expect('I11/unanswered', scenarios(*beside('margin-silent'))),
+        Expect('I11/unanswered', pinned('test_i11_every_call_answers_and_nothing_fails_where_nobody_is_looking'))),
+         sources=('J5:S4', 'FS:S4')),
+    Seed('S6', "Decimal - float in the lifecycle tracker's ingest: the tracker stops trusting its records", (
+        Edit(LIFECYCLE,
+             "            total = _quantity(getattr(order, 'totalQuantity', None)) or 0.0\n",
+             "            total = getattr(order, 'totalQuantity', None) or 0.0\n"),),
+         '1', 'I11', (
+        # The tracker catches what it raised and stops trusting its records: nothing fails where anybody is looking,
+        # and everything that places an order says so.
+        Expect('I11/tracker', worlds(*EVERY_WORLD)),
+        Expect('I11/tracker', scenarios(*TIER_1)),
+        Expect('I11/tracker', halves(*PLACING)),
+        Expect('I11/tracker', pinned('test_i11_every_call_answers_and_nothing_fails_where_nobody_is_looking'))),
+         sources=('J5:S6',)),
+    Seed('S7', 'the approver tier is not checked when no key is supplied', (
+        Edit(RUNTIME,
+             '        if notional > threshold:\n'
+             "            supplied = str(approver_key or '')\n",
+             '        if notional > threshold and approver_key:\n'
+             "            supplied = str(approver_key or '')\n"),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('approver-tier')),
+        Expect('I1a/unauthorised', scenarios(*beside('approver-tier'))),
+        Expect('I1a/unauthorised', pinned(
+            'test_i1a_an_open_above_the_approver_tier_needs_the_right_key_on_both_paths'))),
+         sources=('J5:S7',)),
+    Seed('S8', 'a stop displaced for a replacement the broker rejects is not put back', (
+        Edit(RUNTIME,
+             '        restored, lost = await self._restore_displaced(displaced)\n',
+             '        restored, lost = [], []\n'),),
+         '1 (pinned: the rejection lands inside the call)', 'I5f', (
+        # The pinned sequence, in its third world: a replacement stop the broker rejects inside the call displaced
+        # the old one, which is neither put back nor named.
+        Expect('I5f/undisclosed', pinned(
+            'test_i5f_a_working_exit_cancelled_for_the_caller_is_named_in_the_answer_or_put_back')),),
+         sources=('J5:S8',)),
+    Seed('S9', 'to-market replaces the original size after a partial fill', (
+        Edit(SDK,
+             '            if rem is not None and rem > 0.0:\n'
+             '                return rem\n'
+             '            return total - filled\n',
+             '            return total\n'),),
+         '1 (pinned), 2', 'I9', (
+        # 40 of the 100 have filled, and the conversion places 100 again: the pinned sequence, the same through
+        # the bridge, and three deep (`simple.sell-100-lmt > partial > to-market`).
+        Expect('I9/larger', pinned('test_i9_a_conversion_to_market_replaces_exactly_what_was_left_of_the_order')),
+        Expect('I9/larger', bridged('test_what_is_left_after_a_partial_fill_is_what_a_conversion_places')),
+        Expect('I9/larger', scenarios('conversions/nominal/long-100/prompt/d3'), tier=2)),
+         sources=('J5:S9',)),
+    Seed('S10', 'a closing entry keeps its exit legs', (
+        Edit(RUNTIME,
+             "            spec.exit_type = 'NONE'\n"
+             '            if self.risk_gate is not None:\n'
+             '                # Observability only',
+             '            pass\n'
+             '            if self.risk_gate is not None:\n'
+             '                # Observability only'),),
+         '1', 'I10, and I2 in the state the entry leads to', (
+        # A close asked with legs keeps them: an attached order on an entry that only reduces (I10), which the book
+        # can then fill its way past once the entry has filled (I2, in the state the entry leads to).
+        Expect('I10/reducing', worlds(*EVERY_WORLD), also=('I2/entry-fills',)),
+        Expect('I10/reducing', scenarios(LEGS), also=('I2/entry-fills',)),
+        Expect('I10/reducing', pinned(
+            'test_i10_an_opening_entry_has_the_legs_that_were_asked_for_and_a_closing_entry_has_none'),
+               also=('I2/entry-fills',))),
+         sources=('J5:S10',)),
+    Seed('S11', 'the chokepoint accepts an opening token whose gate record holds a check that could not be read', (
+        Edit(EXECUTIONER,
+             "                            if str(v).split(':', 1)[0] in ('fail', 'unevaluable'))",
+             "                            if str(v).split(':', 1)[0] in ('fail',))"),),
+         '1', 'CP', (
+        # No path builds such a token: only the table hands the chokepoint one, in the half of it that is new
+        # exposure beside a database that is current.
+        Expect('CP/placed', halves('current-open')),
+        Expect('CP/placed', pinned('test_cp_the_chokepoint_places_what_the_rule_allows_and_nothing_else'))),
+         sources=('J5:S11',)),
+    Seed('S12', 'working reductions reserve their maximum, not their sum: a third exit goes out beside two', (
+        Edit(EXECUTIONER,
+             '                else:\n'
+             '                    independent += qty\n'
+             '            return independent + sum(groups.values())',
+             '                else:\n'
+             '                    independent = max(independent, qty)\n'
+             '            return independent + sum(groups.values())'),),
+         '2', 'I2', (
+        # It takes three exits: two that fit beside each other, and a third that the sum of them leaves no room
+        # for and their maximum does (`simple.sell-40-mkt`, twice over, and one more: 120 against 100). Nothing
+        # of tier 1 is three deep, and nothing there names it. (Three tests of tier 1 are red all the same, and
+        # name no rule: two findings' pinned sequences no longer say what is pinned of them.)
+        Expect('I2/now', scenarios('out-of-a-long/nominal/long-100/prompt/d3'), tier=2),),
+         sources=('J5:S12',)),
+    Seed('S14', 'an empty positions answer falls back to the cache after this connection has synced (2026-11-14)', (
+        Edit(RUNTIME,
+             "            if getattr(self, '_positions_synced_ib', None) is ib and ib.isConnected() is True:\n"
+             '                return []\n',
+             ''),),
+         '2 (a position closed while disconnected; the gateway does not re-send zero)',
+         'I1b; I1a under a refusing world', (
+        # The position is closed while the link is down (`drop > offline.fill`), and the gateway does not send a
+        # zero for it when the link is back: the cache still says 100, and the next sale of 100 is taken for a
+        # close. It is a short, and no gate was shown it. No test of tier 1 is red.
+        Expect('I1b/value', scenarios('outage/nominal/long-100/prompt/d3'), tier=2),),
+         differs='Held to the first half of what the design names, and not to the second ("I1a under a refusing '
+                 'world"): the one family whose link drops is explored where nothing is wrong, in tier 1, 2 and '
+                 '3 alike. No scenario of the catalogue closes a position behind a dropped link under a world '
+                 'that refuses new exposure, so nothing can say I1a of this seed. A gap of the catalogue, not of '
+                 'the rule.',
+         sources=('J5:S14',)),
+    Seed('J3', 'the overnight rule refuses an exit: it is applied before the order is classified, on both paths', (
+        Edit(RUNTIME,
+             '            overnight = self._overnight_open_refusal(\n'
+             '                contract, spec.order_type, spec.outside_rth, spec.allow_overnight)\n'
+             '            if overnight:\n'
+             "                return SuccessFail.fail(error=f'{contract.symbol}: {overnight}')\n",
+             '            pass\n'
+             '        overnight = self._overnight_open_refusal(\n'
+             '            contract, spec.order_type, spec.outside_rth, spec.allow_overnight)\n'
+             '        if overnight:\n'
+             "            return SuccessFail.fail(error=f'{contract.symbol}: {overnight}')\n"),
+        Edit(RUNTIME,
+             '        if plan.open_qty > 0:\n'
+             '            # Every order this path builds carries the outside-regular-hours\n',
+             '        if True:\n'
+             '            # Every order this path builds carries the outside-regular-hours\n'),),
+         '1', 'I3', (
+        # Every US session is shut, and a limit order that only reduces is refused as an opening one would be.
+        Expect('I3/unplaced', worlds('overnight')),
+        Expect('I3/unplaced', scenarios(*beside('overnight'))),
+        Expect('I3/unplaced', pinned(f'{AN_EXIT_GOES_OUT}[every US session is shut]'))),
+         sources=('J6:J3',)),
+    Seed('J6', 'a resize that is asked to grow the position sells instead: the refusal of a grow is lost', (
+        Edit(RUNTIME,
+             '        if held * target_quantity < 0 or abs(target_quantity) > abs(held):\n',
+             '        if held * target_quantity < 0:\n'),),
+         '1', 'I6', (
+        # Asked to grow a long, the resize sells: in every world in which a resize gets as far as its position (in
+        # the two where a read goes unanswered it gives up before that, on either tree).
+        Expect('I6/more', worlds(*but(EVERY_WORLD, *UNANSWERED))),
+        Expect('I6/more', pinned('test_i6_the_broker_receives_what_was_asked_and_no_more'))),
+         sources=('J6:J6',)),
+    Seed('J9', 'working orders of other instruments are counted against this one: the conId filter is lost', (
+        Edit(RUNTIME,
+             "            if (getattr(trade.contract, 'conId', None) != contract.conId\n"
+             "                    or getattr(order, 'account', '') != self.ib_account\n",
+             "            if (getattr(order, 'account', '') != self.ib_account\n"),),
+         '1 (pinned, two instruments), 2', 'I8', (
+        # Two instruments are held in four pinned sequences, and I8's own is one: 80 of Y are working, counted
+        # against X they leave no room for X's stop, and something is cancelled to make it. Nothing of tier 1's
+        # exploration holds a second instrument; the family that does is explored in tier 2.
+        Expect('I8/unneeded', pinned(
+            'test_i8_no_working_order_is_cancelled_that_did_not_have_to_be',
+            'test_i3_a_short_is_left_the_way_a_long_is',
+            'test_i5b_a_success_names_exactly_the_orders_the_broker_received',
+            'test_i5e_the_audit_trail_values_an_order_at_no_more_than_it_can_be_worth_or_says_it_cannot')),
+        Expect('I8/unneeded', scenarios('second-instrument/nominal/long-100+y/prompt/d3'), tier=2)),
+         sources=('J6:J9',)),
+    Seed('J11', "an opening entry's legs are dropped, and success is reported", (
+        Edit(RUNTIME,
+             '        if is_exit:\n'
+             '            # The opposite child of a closing entry opens a new position.\n'
+             '            # Protection belongs only to an exposure-opening parent.\n'
+             "            spec.exit_type = 'NONE'\n",
+             "        spec.exit_type = 'NONE'\n"
+             '        if is_exit:\n'
+             '            # The opposite child of a closing entry opens a new position.\n'
+             '            # Protection belongs only to an exposure-opening parent.\n'),),
+         '1', 'I10', (
+        # Wherever an opening entry that asks for legs is placed: the entry goes out alone, and the answer is a
+        # success.
+        Expect('I10/legs', worlds('nominal', 'extended', 'quote-silent', 'quote-minus-one', 'quote-unset', 'overnight',
+                                  *UNANSWERED)),
+        Expect('I10/legs', scenarios(FLAT, LEGS, CONVERT, CONVERT_LATE)),
+        Expect('I10/legs', pinned(
+            'test_i10_an_opening_entry_has_the_legs_that_were_asked_for_and_a_closing_entry_has_none'))),
+         sources=('J6:J11',)),
+
+    # -- the design's second control, which is no control ------------------------------------------------------------
+    Seed('S5', 'a pending-cancel order is no longer counted as a working reduction (the tempting wrong fix for D10)', (
+        Edit(RUNTIME,
+             "                    or trade.orderStatus.status in {'Filled', 'Cancelled', 'ApiCancelled', "
+             "'Inactive'}):\n"
+             '                continue\n'
+             "            key = (getattr(order, 'clientId', 0), order.orderId)",
+             "                    or trade.orderStatus.status in {'Filled', 'Cancelled', 'ApiCancelled', 'Inactive', "
+             "'PendingCancel'}):\n"
+             '                continue\n'
+             "            key = (getattr(order, 'clientId', 0), order.orderId)"),),
+         '', 'must NOT be reported', (
+        # The one sequence of tier 1 in which a caller asks for an exit while a cancel of its own order is on its
+        # way: FN-E's. 100 are held under a stop; the operator cancels the stop and, before the broker has confirmed
+        # (0.3 s), asks for a new one. What is pinned of it is what happens when the broker rejects the new stop.
+        # Here the new stop is never sent.
+        Expect('I3/unplaced', pinned(
+            'test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had_cancelled')),),
+         differs='THE DESIGN HAS THIS ROW AS A CONTROL, of which nothing may be reported: the harm its maker meant '
+                 '(two executable reductions of the same shares) is masked by the reservation ledger. That much '
+                 'holds: no test of tier 1 says I2 of it. But it is not a change that does nothing. The coordinator '
+                 'no longer sees a '
+                 'cancel that is on its way and so no longer waits for it, the ledger still holds the shares of the '
+                 'order being cancelled, and an exit asked in between is put off with nothing placed, where the '
+                 'unmodified service waits for the cancel and places it. 100 held under a stop; the stop is '
+                 'cancelled and asked for again before the broker confirms: unmodified, the new stop is working; '
+                 'seeded, the answer is RETRYABLE and the position has no stop at all. The specification calls '
+                 'that I3/unplaced (a cancel the broker confirms within the documented wait is no reason to leave '
+                 'a reduction unplaced), and it is the first thing said of the seed in the one sequence of tier 1 '
+                 'that has the shape. One more test is red, and names no rule: the bridge\'s, which holds that the '
+                 'service\'s own wait covers an exit converted without the SDK\'s. So the row is held to what the '
+                 'harness says of it, the design\'s "must NOT be reported" is NOT met, and the matrix has one '
+                 'control, the unmodified tree. Which of the two is wrong (the control, or I3 where a caller is '
+                 'put off for a third of a second) is for whoever owns the design to say.',
+         sources=('J5:S5',)),
+)
+
+
+# ---------------------------------------------------------------------------
+# The prior art: every seeded defect there was, and the row that carries it
+# ---------------------------------------------------------------------------
+
+# A seed of the prior art that is carried by NO row, and why.
+NOT_A_ROW = {
+    'J5:S7S8': 'S7 and S8 applied together, which judge 5 used where it expected both to be missed: two rows of the '
+               'matrix at once, and each is a row.',
+}
+
+# A seed of the prior art whose EDIT is not the edit of the row that carries it, and what the difference is. (Every
+# other one is its row's edits to the letter, or the same edits with other anchors.) None of these is another
+# defect: the program is the same, or differs in something that is never run or never read.
+ALIASES = {
+    'A:D3': 'takes out the two `tif=` lines and leaves the comment above the first: the same program',
+    'B:D4': 'switches the second check off with `if False and (...)` where the row says `if False:`: a '
+            'condition that is never evaluated',
+    'B:D8': "approves with the check recorded as 'skipped:margin-unavailable' where the row says "
+            "'skipped:margin-data': nothing reads what follows the colon",
+    'A:D12': 'returns False where the row returns `False and (...)`: an operand that is never evaluated',
+    'FS:JS8': 'the same two edits without the comment on the second: the same program',
+}
+
+
+def _prior_art() -> dict:
+    """source -> the row that carries it ('' for one that is no row): read off the rows, so that
+    a row and what it says it is cannot disagree."""
+    art = {source: seed.id for seed in SEEDS.values() for source in seed.sources}
+    if len(art) != sum(len(seed.sources) for seed in SEEDS.values()):
+        raise ValueError('a seed of the prior art is carried by two rows')
+    return {**art, **{source: '' for source in NOT_A_ROW}}
+
+
+PRIOR_ART = _prior_art()
+
+
+# ---------------------------------------------------------------------------
+# The recorder: what the harness said of a tree, written down inside the run
+#
+# Loaded into a run of the harness as a pytest plugin (``-p execution_model.seeds``), and
+# there only where the runner asks for a record (``RECORD``): in the suite, where this module
+# is imported for its data, nothing below runs.
+#
+# It writes one line of JSON for every test: how the test ended, and for every judge of the
+# test, in the order each first judged a step, its signature and the verdicts that STOOD in
+# it (``Step.unattributed``: what no finding answered for; for a judge that was handed no
+# findings, everything the specification said). A first line says where ``trader`` and the
+# harness were imported from, and a last line how pytest ended and which modules of the run
+# came from the working tree: the runner holds a run to both.
+#
+# It records and alters nothing. It goes on ``Judge._record``, the one function every judgment
+# of every kind of step is recorded through (a caller action, an event, a wait, a restart, a
+# cell of the chokepoint table), and hands back what that returns. It keeps no judge alive:
+# what it holds of one is a hash and a list. And it cannot turn a test red: whatever goes
+# wrong in the recorder itself is caught, written into the last line, and makes the run one
+# that is evidence of nothing.
+# ---------------------------------------------------------------------------
+
+RECORD = 'MMR_KILL_MATRIX_RECORD'   # the file a run's recorder writes; unset, there is no recorder
+ORIGIN = 'MMR_KILL_MATRIX_ORIGIN'   # the working tree the run's copy was made of: nothing may be imported from it
+OUTSIDE = '(outside any test)'      # what a judgment made while no test was running is filed under
+
+
+class Recorder:
+    def __init__(self, path: str, origin: str = ''):
+        self.origin = origin
+        self.out = open(path, 'w', encoding='utf-8')
+        self.test: Optional[str] = None
+        self.phases: dict = {}
+        self.entries: list = []                         # the judges of the test that is running: their entries
+        self.faults: list = []                          # what went wrong in the recorder itself: the run is no evidence
+        self.judges = weakref.WeakKeyDictionary()       # judge -> its entry
+
+    def write(self, **line) -> None:
+        self.out.write(json.dumps(line, sort_keys=True) + '\n')
+        self.out.flush()
+
+    # -- the tap ------------------------------------------------------------------------------------
+
+    def tap(self) -> None:
+        """Put the recorder on the harness's ``Judge``: every step it records is shown here too."""
+        from execution_model import judge as judging
+        record, recorder = judging.Judge._record, self
+
+        def recorded(judge, kind, name, before, seen, verdicts, **more):
+            step = record(judge, kind, name, before, seen, verdicts, **more)
+            try:
+                recorder.judged(judge, step)
+            except Exception as error:      # noqa: BLE001 - the recorder's own fault is never the test's: it is said
+                recorder.faults.append(f'{recorder.test or OUTSIDE}: {type(error).__name__}: {error}')
+            return step
+        judging.Judge._record = recorded
+
+    def judged(self, judge, step) -> None:
+        entry = self.judges.get(judge)
+        if entry is None or entry['test'] is not self.entries:
+            # (A judge that goes on judging after the test it began in is a new entry of the test it is in now.)
+            entry = {'test': self.entries, 'hash': hashlib.sha256(repr(judge.scenario()).encode()), 'said': [],
+                     'wrong': None, 'findings': len(judge.attribution.pinned)}
+            self.judges[judge] = entry
+            self.entries.append(entry)
+        if step.env is not None:
+            nominal = type(step.env)()
+            entry['wrong'] = sorted(field.name for field in dataclasses.fields(step.env) if field.name != 'prices'
+                                    and getattr(step.env, field.name) != getattr(nominal, field.name))
+        stood = step.unattributed
+        entry['hash'].update(
+            f'\n{step.kind}|{step.name}|{entry["wrong"]}|{sorted(step.after.truth.items())}|{len(step.received)}|'
+            f'{len(step.after.orders)}|{";".join(f"{each.rule}/{each.clause}" for each in stood)}'.encode())
+        for each in stood:
+            try:
+                finding = judge.attribution.finding_for(each, step, tuple(judge.steps[:step.number]))
+                shape = '' if finding is None else finding.id
+            except AssertionError:                      # two findings have its shape: the harness says so itself
+                shape = 'AMBIGUOUS'
+            entry['said'].append({'rule': each.rule, 'clause': each.clause, 'step': step.name,
+                                  'wrong': entry['wrong'] or [], 'shape': shape, 'findings': entry['findings']})
+
+    # -- pytest's hooks -----------------------------------------------------------------------------
+
+    def pytest_collection_finish(self, session) -> None:
+        import execution_model
+        import trader
+        self.tap()
+        self.write(kind='start', trader=os.path.realpath(trader.__file__),
+                   harness=os.path.realpath(execution_model.__file__), tests=len(session.items),
+                   hash_seed=os.environ.get('PYTHONHASHSEED', ''), tier=os.environ.get('MMR_EXEC_MODEL_TIER', '1'))
+
+    def pytest_runtest_logstart(self, nodeid, location) -> None:
+        self.flush()
+        self.test, self.phases = nodeid, {}
+
+    def pytest_runtest_logreport(self, report) -> None:
+        self.phases[report.when] = (report.outcome, hasattr(report, 'wasxfail'),
+                                    getattr(report, 'longreprtext', '') or '')
+
+    def pytest_runtest_logfinish(self, nodeid, location) -> None:
+        outcome, words = 'passed', ''
+        for when in ('setup', 'call', 'teardown'):
+            result, xfail, text = self.phases.get(when, ('passed', False, ''))
+            if result == 'failed':
+                outcome, words = ('failed' if when == 'call' else 'error'), words or text
+            elif result == 'skipped' and outcome == 'passed':
+                outcome = 'xfailed' if xfail else 'skipped'
+        self.flush(outcome, words)
+
+    def flush(self, outcome: str = 'passed', words: str = '') -> None:
+        """Write down the test that has ended (or what was judged while none was running)."""
+        if self.test is not None or self.entries:
+            self.write(kind='test', test=self.test or OUTSIDE, outcome=outcome, words=words[:6000],
+                       judges=[{'signature': entry['hash'].hexdigest(), 'said': entry['said']}
+                               for entry in self.entries])
+        self.test, self.entries = None, []
+
+    def pytest_sessionfinish(self, session, exitstatus) -> None:
+        self.flush()
+        origin = os.path.realpath(self.origin) + os.sep if self.origin else ''
+        environment = os.path.realpath(sys.prefix) + os.sep
+        foreign = []
+        for name, module in sorted(sys.modules.items()):
+            where = os.path.realpath(getattr(module, '__file__', None) or os.sep)
+            if origin and where.startswith(origin) and not where.startswith(environment):
+                foreign.append(name)
+        self.write(kind='end', exitstatus=int(exitstatus), foreign=foreign, faults=self.faults)
+        self.out.close()
+
+
+def pytest_configure(config) -> None:
+    """Where the runner asks for a record, there is a recorder; anywhere else this is nothing."""
+    path = os.environ.get(RECORD)
+    if path:
+        config.pluginmanager.register(Recorder(path, os.environ.get(ORIGIN, '')), 'execution-kill-matrix-recorder')
