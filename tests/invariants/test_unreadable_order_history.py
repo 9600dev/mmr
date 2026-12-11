@@ -27,6 +27,12 @@ it out or default it - which is the change these properties stand in front of.
      for the last order, and the answer it gave then, are not this order's
      history: the orders submitted since are exactly what a rate limit and a
      turnover cap are about.
+  5. All of that for EVERY order of an outage, not only the one that discovers
+     it. Over any sequence of orders, submissions, outages and recoveries that
+     one gate lives through, an approval is one a gate with no past gives on
+     the same store at that moment; a history read was made for it and none
+     made for it failed; and it is within the order rate and the turnover
+     caps as the store's own record states them.
 
 What the refusal should LOOK like - an ``unevaluable:`` check naming the
 history, a reply that says nothing was sent - needs a state the gate's
@@ -756,3 +762,276 @@ class TestNoOpeningOrderFollowsAPlacedOneOnceTheHistoryIsUnreadable:
                 ('SELL', 60.0, 100), ('BUY', 40.0, 200), ('SELL', 2.0, 500)]
         finally:
             _close(trader)
+
+
+# ---------------------------------------------------------------------------
+# Every order of an outage (statement 5): the gate.
+#
+# Everything above looks at ONE order after the store has gone down. A cure
+# that refuses that order and lets the next one through passes all of it: "the
+# first read that fails is an error; while the store stays busy, carry on
+# without it" - a helper around the three reads that raises once per outage
+# and answers "no history" from then on, or a breaker that leaves a store
+# that has just failed alone for a while and makes no read at all. Both refuse
+# the order that DISCOVERS the outage, which is the only one the statements
+# above send, and approve every order after it on no history: the rate limit
+# and the turnover cap switched off for exactly as long as the store is busy.
+#
+# So: one gate, one store, and a life - orders, submissions (by this process
+# or by any other writer of the store), outages that begin at any read and in
+# any way, recoveries. What is said of every approval in it is said three
+# ways, because each alone can be satisfied by a wrong gate:
+#
+#   * a history read was made for the order and none made for it failed (a
+#     breaker that asks nothing has no failed read either);
+#   * the order rate and the turnover caps hold on the store's own record at
+#     that moment, counted here by the documented rule and not by a gate (a
+#     gate that is wrong with and without a past is no witness);
+#   * a gate with no past approves the same order on the same store in the
+#     same state (whatever else an approval rests on, it is not the past).
+#
+# Only approvals are judged. A gate that refuses more than it must - one that
+# leaves a store alone for a while after it failed and refuses meanwhile -
+# opens nothing, and nothing here forbids it.
+# ---------------------------------------------------------------------------
+
+class _HistoryOverTime(_History):
+    """One store for the whole life of a gate. While it is down, the ``nth``
+    history read made for an order fails, and so does every read made for that
+    order after it; the reads before it answer. ``next_order`` is where one
+    order's reads end and the next order's begin."""
+
+    def __init__(self, events):
+        super().__init__(events)
+        self.down_from = 0                      # 0: every read answers
+        self.make_failure = None
+        self.reads_for_this_order = 0
+        self.failed_for_this_order = False
+
+    def goes_down(self, nth, make_failure):
+        self.down_from, self.make_failure = nth, make_failure
+
+    def comes_back(self):
+        self.down_from = 0
+
+    def next_order(self):
+        self.reads_for_this_order, self.failed_for_this_order = 0, False
+
+    def query_since(self, since, event_type=None):
+        self.reads += 1
+        self.reads_for_this_order += 1
+        if self.down_from and self.reads_for_this_order >= self.down_from:
+            self.failed = self.failed_for_this_order = True
+            raise self.make_failure()
+        return [e for e in self.events
+                if e.timestamp >= since and (event_type is None or e.event_type == event_type)]
+
+
+def _what_the_stores_own_record_forbids(limits, events, signal, inputs):
+    """Why the record the store holds forbids this order, by the limits as they
+    are documented (CLAUDE.md, "Risk gate") - or None.
+
+    One-sided on purpose: it names only what certainly refuses, so that it can
+    be asked AFTER the gate has answered (as the clock moves, the last hour and
+    the day only ever lose events). The order rate: this source's opening
+    submissions of the last hour have reached the limit. A turnover cap, for
+    an order that is not forex: today's opening submissions that carry a
+    valued notional, plus this order, exceed it - for the account, or for this
+    source. What a gate adds to that sum from fills and price columns only
+    makes it larger.
+    """
+    now = dt.datetime.now()
+    opening = [e for e in events
+               if e.event_type == EventType.ORDER_SUBMITTED and not (e.metadata or {}).get('exit_class')]
+    in_the_last_hour = sum(1 for e in opening if e.strategy_name == signal.source_name
+                           and e.timestamp >= now - dt.timedelta(hours=1))
+    if in_the_last_hour >= limits.max_signals_per_hour:
+        return (f'{signal.source_name} has submitted {in_the_last_hour} opening orders in the last hour and '
+                f'the limit is {limits.max_signals_per_hour} an hour')
+    if str(inputs.get('sec_type', '')).upper() == 'CASH':
+        return None
+    today = dt.datetime.combine(now.date(), dt.time.min)
+    spent = spent_by_source = 0.0
+    for e in opening:
+        if e.timestamp >= today and (e.metadata or {}).get('notional_evaluable'):
+            spent += e.metadata['notional']
+            if e.strategy_name == signal.source_name:
+                spent_by_source += e.metadata['notional']
+    this_order = max(inputs['position_value'], 0.0)
+    for cap, opened, whose in ((limits.max_daily_open_notional, spent, 'the account'),
+                               (limits.max_daily_open_notional_per_strategy, spent_by_source, signal.source_name)):
+        if cap > 0 and opened + this_order > cap:
+            return (f'{whose} has opened {opened:,.2f} today and this order is {this_order:,.2f}: '
+                    f'more than the cap of {cap:,.2f} a day')
+    return None
+
+
+def _submitted_just_now(source, kind, notional, order_id):
+    """What a writer of the store records: an opening order valued at
+    ``notional``, an exit, an opening order of before notionals were recorded,
+    one this build could not value, or a fill (of the order recorded before
+    it: a fill is what values a submission that could not be valued)."""
+    metadata = {'an opening order': {'notional': notional, 'notional_evaluable': True},
+                'an exit': {'notional': notional, 'notional_evaluable': True, 'exit_class': True},
+                'an opening order of before notionals': {},
+                'an opening order nobody could value': {'notional': 0.0, 'notional_evaluable': False},
+                'a fill': {}}[kind]
+    return TradingEvent(
+        EventType.ORDER_FILLED if kind == 'a fill' else EventType.ORDER_SUBMITTED, dt.datetime.now(), source,
+        conid=300, action='BUY', quantity=40, order_id=order_id, metadata=metadata,
+        # what a market order's price column holds: ib_async's "unset"
+        price=101.25 if kind in ('an exit', 'a fill') else 1.7976931348623157e308)
+
+
+@st.composite
+def _lives_of_a_gate(draw):
+    """(limits, what the store holds to begin with, the steps of the life).
+
+    Every order's account inputs pass, so that what it is told turns on the
+    history; the limits are ones a few submissions reach."""
+    limits = RiskLimits(
+        max_signals_per_hour=draw(st.integers(1, 6)),
+        max_daily_open_notional=draw(st.sampled_from([0.0, 12_000.0, 5_000_000.0])),
+        max_daily_open_notional_per_strategy=draw(st.sampled_from([0.0, 9_000.0, 2_000_000.0])))
+    order = st.tuples(st.just('an order'), st.sampled_from(_SOURCES), st.sampled_from([Action.BUY, Action.SELL]),
+                      st.sampled_from([0.0, 1_250.5, 4_004.0, 7_300.25]),
+                      st.sampled_from(['STK', 'STK', 'OPT', 'CASH']))
+    submission = st.tuples(
+        st.just('a submission'), st.sampled_from(_SOURCES),
+        st.sampled_from(['an opening order', 'an opening order', 'an opening order', 'an exit', 'a fill',
+                         'an opening order of before notionals', 'an opening order nobody could value']),
+        st.sampled_from([980.0, 4_050.0, 6_210.75]))
+    outage = st.tuples(st.just('the store goes down'), st.integers(1, 3), st.sampled_from(sorted(_FAILURES)))
+    recovery = st.tuples(st.just('the store comes back'))
+    steps = draw(st.lists(st.one_of(order, order, order, submission, outage, recovery), min_size=2, max_size=24))
+    return limits, draw(st.one_of(st.just([]), _histories())), steps
+
+
+def _approved_by_a_gate_with_no_past(limits, store, signal, inputs):
+    store.next_order()
+    try:
+        return RiskGate(limits, store).evaluate(signal, **inputs).approved
+    except Exception:
+        return False        # refusing by raising is a refusal
+
+
+@settings(max_examples=400, deadline=None,
+          suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
+@given(life=_lives_of_a_gate())
+def test_over_the_life_of_a_gate_every_approval_rests_on_a_history_read_for_that_order(life):
+    limits, history, steps = life
+    store = _HistoryOverTime(history)
+    gate = RiskGate(limits, store)
+    outages = 0
+    for number, step in enumerate(steps, start=1):
+        if step[0] == 'the store goes down':
+            store.goes_down(step[1], _FAILURES[step[2]])
+            outages += 1
+        elif step[0] == 'the store comes back':
+            store.comes_back()
+        elif step[0] == 'a submission':
+            store.append(_submitted_just_now(*step[1:], order_id=len(store.events) + (step[2] != 'a fill')))
+        else:
+            _an_order, source, action, value, sec_type = step
+            signal = Signal(source_name=source, action=action, probability=1.0, risk=0.0)
+            inputs = dict(open_order_count=2, daily_pnl=-150.0, portfolio_value=250_000.0,
+                          position_value=value, sec_type=sec_type)
+            store.next_order()
+            try:
+                approved = gate.evaluate(signal, **inputs).approved
+            except Exception:
+                approved = False        # refusing by raising is a refusal
+            if not approved:
+                continue
+            where = f'step {number} of {steps}'
+            assert not store.failed_for_this_order, (
+                f'approved although a history read made for this order failed ({where})')
+            assert store.reads_for_this_order >= 1, (
+                f'approved without one read of the order history made for this order ({where})')
+            forbidden = _what_the_stores_own_record_forbids(limits, store.events, signal, inputs)
+            assert forbidden is None, f'approved although {forbidden} ({where})'
+            assert _approved_by_a_gate_with_no_past(limits, store, signal, inputs), (
+                f'approved an order that a gate with no past refuses on the same store at that moment ({where})')
+            event('an approval ' + ('while the store was down behind the reads it needed' if store.down_from
+                                    else 'after an outage' if outages else 'before any outage'))
+
+
+_OUTAGES = ['total from the read that failed first', 'the same read of every order']
+
+
+@pytest.mark.parametrize('outage', _OUTAGES)
+@pytest.mark.parametrize('caps', [
+    dict(),
+    dict(max_daily_open_notional=5_000_000.0),
+    dict(max_daily_open_notional_per_strategy=2_000_000.0),
+    dict(max_daily_open_notional=5_000_000.0, max_daily_open_notional_per_strategy=2_000_000.0),
+], ids=['no turnover cap', 'an account turnover cap', 'a strategy turnover cap', 'both caps'])
+def test_not_the_first_order_of_an_outage_is_approved_and_not_the_fifth(caps, outage):
+    """ONE gate approves an order on a readable history. The store goes down
+    at each of its reads in turn, in every way a read can fail, and stays down
+    for five orders: none is approved - the first, which discovers the outage,
+    no more than the fifth.
+
+    Two outages. One begins in the middle of an order's reads and is total
+    from then on. In the other ONE kind of read fails for every order while
+    the reads before it answer - a row among the day's fills that cannot be
+    decoded - and the gate keeps seeing reads succeed.
+
+    The control: the same six orders are all approved by a gate whose store
+    never goes down, so the outage is the only reason."""
+    limits = RiskLimits(**caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+    readable = _History([_opened(7)])
+    never_down = RiskGate(limits, readable)
+    assert [_approved_by(never_down, signal) for _order in range(6)] == [True] * 6
+    assert _what_the_stores_own_record_forbids(limits, readable.events, signal, _ORDER) is None
+    reads_of_one_order = readable.reads // 6
+    assert reads_of_one_order >= 1
+    for nth in range(1, reads_of_one_order + 1):
+        for how, failure in _FAILURES.items():
+            store = _HistoryOverTime([_opened(7)])
+            gate = RiskGate(limits, store)
+            assert gate.evaluate(signal, **_ORDER).approved
+            store.goes_down(nth, failure)
+            for number in range(1, 6):
+                store.next_order()
+                approved = _approved_by(gate, signal)
+                assert not approved, (
+                    f'order {number} of an outage that began at read {nth} ({how}; {outage}) was approved, '
+                    f'after {store.reads_for_this_order} read(s) of which '
+                    f'{"one" if store.failed_for_this_order else "none"} failed')
+                if number == 1:
+                    assert store.failed_for_this_order, 'the read that fails was never made: nothing is shown'
+                if outage == _OUTAGES[0]:
+                    store.goes_down(1, failure)
+
+
+@pytest.mark.parametrize('caps, held, cost', [
+    (dict(max_signals_per_hour=3), 3, '3 >= 3 an hour'),
+    (dict(max_daily_open_notional=10_000.0), 2, '8,100 + 4,004 > 10,000 a day'),
+    (dict(max_daily_open_notional_per_strategy=10_000.0), 2, '8,100 + 4,004 > 10,000 a day'),
+], ids=['the order rate', 'an account turnover cap', 'a strategy turnover cap'])
+def test_the_second_order_of_an_outage_is_not_approved_on_no_history_at_all(caps, held, cost):
+    """What "carry on without it" costs. The store holds orders of 4,050 that
+    this source submitted just now - three under a limit of three an hour, two
+    under a cap of 10,000 a day - and then cannot be read. The order that
+    discovers the outage is refused; so are the two after it, which a gate
+    that had stopped asking would approve on an empty hour and an empty day."""
+    limits = RiskLimits(**caps)
+    signal = Signal(source_name='orb_googl', action=Action.BUY, probability=1.0, risk=0.0)
+    readable = _History([_opened(order_id) for order_id in range(1, held + 1)])
+    assert not RiskGate(limits, readable).evaluate(signal, **_ORDER).approved, (
+        f'the control: read, that history refuses the order ({cost})')
+    assert _what_the_stores_own_record_forbids(limits, readable.events, signal, _ORDER), (
+        f'the control: counted by the documented rule, that history forbids the order as well ({cost})')
+    for nth in range(1, readable.reads + 1):
+        for how, failure in _FAILURES.items():
+            store = _HistoryOverTime([_opened(order_id) for order_id in range(1, held + 1)])
+            gate = RiskGate(limits, store)
+            store.goes_down(nth, failure)
+            for number in (1, 2, 3):
+                store.next_order()
+                assert not _approved_by(gate, signal), (
+                    f'order {number} of the outage (read {nth}, {how}) was approved on an order history '
+                    f'that could not be read - and that says {cost}')
+                store.goes_down(1, failure)
