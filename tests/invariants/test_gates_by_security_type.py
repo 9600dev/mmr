@@ -29,6 +29,12 @@ risk gate and placement chokepoint, on BOTH order paths (the direct
      requested: no gate state refuses an exit, whatever the instrument.
   3. The same two statements for any size, any same-side holding and any
      limit price (Hypothesis), so they do not rest on the table's quantities.
+  4. Neither statement depends on what is held in OTHER contracts that carry
+     the same symbol - the underlying beside its option, another strike,
+     another contract month, a second listing, another pair with the same
+     base currency. An order is an exit only against the position in its own
+     contract: a SELL beside longs held under the same name still opens, and
+     a reduction beside larger opposite holdings is still a reduction.
 
 Statements that need an owner decision (decision 18) are written as strict
 xfails with that reason: what a WRITTEN option is valued at (today the premium
@@ -37,7 +43,8 @@ shipped default limits (one order, and a sequence of them under a daily cap).
 
 Fixtures are not unit: multipliers 100 and 50, a pair whose two currencies are
 both foreign to the account (EUR.GBP at 1.25 USD per GBP), bid != ask != last,
-no last trade for the pair.
+no last trade for the pair, and up to three other instruments of the same
+name held beside the one being ordered.
 """
 import logging
 
@@ -49,6 +56,7 @@ from non_stock_harness import (
     started_trader,
 )
 from non_stock_harness import retire_traders  # noqa: F401  (autouse: stops every Trader a test built)
+from non_stock_harness import same_name_as
 
 SEC_TYPES = ('STK', 'OPT', 'FUT', 'FOP', 'CASH')
 PATHS = ('direct', 'expressive')
@@ -214,6 +222,106 @@ def test_a_reduction_of_any_size_is_placed_whatever_the_gates_say(
     result, placed = _outcome(sec_type, state, path, action, quantity, limit, held=held)
     assert result.is_success(), result.error
     assert placed == [(action, float(quantity), _order_type(limit))]
+
+
+# --------------------------------------------------------------------------
+# 4. A holding in another contract is not a position in this one
+# --------------------------------------------------------------------------
+
+def _outcome_beside(sec_type, state, path, action, quantity, limit, held, elsewhere):
+    """As ``_outcome``, in a book that also holds ``elsewhere`` (signed) of
+    every OTHER instrument that carries the contract's symbol: the underlying
+    stock beside its option, another strike, another contract month, a second
+    listing of the ticker, another pair with the same base currency."""
+    contract = INSTRUMENTS[sec_type]()
+    others = same_name_as(contract)
+    assert others and all(other.symbol == contract.symbol and other.conId != contract.conId for other in others)
+    trader = started_trader(contract, held=held, beside=[(other, elsewhere) for other in others])
+    if state != 'every check passes':
+        GATE_STATES[state](trader, contract, floor_value(contract, quantity, limit))
+    try:
+        result = run(send(trader, path, contract, action, quantity, limit))
+        # whatever is at the broker is an order in the contract that was ordered
+        assert {int(trade.contract.conId) for trade in trader.placed} <= {int(contract.conId)}
+        return result, placed_orders(trader)
+    finally:
+        retire(trader)
+
+
+# One at market and one at a limit per path, each side on each path.
+_BESIDE_CASES = [('direct', 'SELL', False), ('direct', 'BUY', True), ('expressive', 'SELL', True),
+                 ('expressive', 'BUY', False)]
+
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_what_is_held_under_the_same_name_in_another_contract_does_not_make_an_order_an_exit(sec_type, state):
+    """A SELL beside LONG holdings in every other contract of that name, a
+    BUY beside short ones, and nothing held in the contract ordered. Summed
+    by name the order would reduce a position; in fact it opens one, and it
+    meets what an opening order of its type meets from an empty book."""
+    wrong = []
+    quantity = QUANTITY[sec_type]
+    for path, action, at_a_limit in _BESIDE_CASES:
+        limit = _limit(sec_type, action) if at_a_limit else None
+        if state == 'no quote' and limit is not None:
+            continue        # a limit order carries its own price
+        elsewhere = quantity * 3 if action == 'SELL' else -quantity * 3
+        result, placed = _outcome_beside(sec_type, state, path, action, quantity, limit, 0, elsewhere)
+        case = (f'{path} {action} {quantity} {sec_type} {_order_type(limit)} with nothing held in it and '
+                f'{elsewhere} of each other contract of its name')
+        this_order = [(action, float(quantity), _order_type(limit))]
+        if sec_type in REFUSES[state]:
+            if placed or result.is_success():
+                wrong.append(f'{case}: PLACED {placed} although "{state}" applies to an opening {sec_type} order')
+        elif state != 'every check passes':
+            if (placed, result.is_success()) not in ((this_order, True), ([], False)):     # an exemption
+                wrong.append(f'{case}: answered success={result.is_success()} with {placed} at the broker')
+        elif not result.is_success() or placed != this_order:
+            wrong.append(f'{case}: expected exactly this order at the broker, got {placed} ({result.error})')
+    assert not wrong, '\n'.join(wrong)
+
+
+@pytest.mark.parametrize('state', sorted(REFUSES))
+@pytest.mark.parametrize('sec_type', SEC_TYPES)
+def test_a_reduction_is_placed_whatever_is_held_under_the_same_name_in_other_contracts(sec_type, state):
+    """The other direction: the contract ordered IS held, and every other
+    contract of that name is held five times over on the opposite side. Summed
+    by name the account is net the other way; the order still only reduces
+    what is held in its own contract, and no gate state refuses it."""
+    wrong = []
+    quantity = QUANTITY[sec_type]
+    for path, action, at_a_limit in _BESIDE_CASES:
+        limit = _limit(sec_type, action) if at_a_limit else None
+        held = quantity * 3 if action == 'SELL' else -quantity * 3
+        result, placed = _outcome_beside(sec_type, state, path, action, quantity, limit, held, -5 * held)
+        if not result.is_success() or placed != [(action, float(quantity), _order_type(limit))]:
+            wrong.append(f'{path} {action} {quantity} {sec_type} {_order_type(limit)} against {held} held in it '
+                         f'and {-5 * held} of each other contract of its name: expected exactly this '
+                         f'reduction at the broker, got {placed} ({result.error})')
+    assert not wrong, '\n'.join(wrong)
+
+
+@_SETTINGS
+@given(sec_type=st.sampled_from(SEC_TYPES), state=st.sampled_from(sorted(REFUSES)), path=st.sampled_from(PATHS),
+       action=st.sampled_from(['BUY', 'SELL']), size=st.integers(min_value=1, max_value=8),
+       elsewhere=st.integers(min_value=-40, max_value=40).filter(bool), offset=_limit_offsets)
+def test_an_order_is_judged_against_the_position_in_its_own_contract_only(
+        sec_type, state, path, action, size, elsewhere, offset):
+    """Nothing held in the contract ordered; anything - long or short, less
+    or more than the order - held in the other contracts of its name."""
+    unit = 5_000 if sec_type == 'CASH' else 1
+    quantity = size * unit
+    limit = None if state == 'no quote' else _limit_at(sec_type, offset)
+    result, placed = _outcome_beside(sec_type, state, path, action, quantity, limit, 0, elsewhere * unit)
+    this_order = [(action, float(quantity), _order_type(limit))]
+    if sec_type in REFUSES[state]:
+        assert not result.is_success() and placed == []
+    elif state != 'every check passes':
+        assert (placed, result.is_success()) in ((this_order, True), ([], False)), result.error     # an exemption
+    else:
+        assert result.is_success(), result.error
+        assert placed == this_order
 
 
 # --------------------------------------------------------------------------
