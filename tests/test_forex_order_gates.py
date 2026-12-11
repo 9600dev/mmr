@@ -9,6 +9,8 @@ refusal gives:
     MMR - pinned by name, and stated the other way as a decision-needed
     xfail in the invariants file);
   * which gates a flat pair does meet, and what each one says;
+  * that an order which ADDS to a pair position already held meets the same
+    gates, and says the same;
   * which it does not meet today - the documented exemption, pinned by name
     as today's answer to the owner's decision 18;
   * that a position in ANOTHER pair with the same base currency (EUR.USD
@@ -136,6 +138,41 @@ def test_a_reduction_of_a_pair_position_is_placed_with_no_gate_object_and_approv
     result = run(send(trader, path, contract, action, 20_000))
     assert result.is_success(), result.error
     assert placed_orders(trader) == [(action, 20_000.0, 'MKT')]
+
+
+# --------------------------------------------------------------------------
+# An order that ADDS to a pair position meets the same gates
+# --------------------------------------------------------------------------
+
+ADDING = [(20_000, 'BUY'), (-20_000, 'SELL')]            # held, the side of an order for 20,000 MORE
+
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', ADDING)
+@pytest.mark.parametrize('state', sorted(SAYS))
+def test_an_order_that_adds_to_a_pair_position_is_refused_by_each_gate_a_flat_pair_meets(
+        state, held, action, path):
+    """20,000 EUR.GBP are held and 20,000 more are ordered on the same side.
+    Nothing is reduced: it is an opening order, as the first one was, and a
+    position already held is no authorization to enlarge it."""
+    contract = pair()
+    trader = started_trader(contract, held=held)
+    GATE_STATES[state](trader, contract, floor_value(contract, 20_000))
+    result = run(send(trader, path, contract, action, 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert SAYS[state] in str(result.error)
+
+
+@pytest.mark.parametrize('path, says', [('direct', 'require_proposal_approval is true'),
+                                        ('expressive', 'an approved proposal ID is required')])
+@pytest.mark.parametrize('held, action', ADDING)
+def test_with_approval_required_an_order_that_adds_to_a_pair_position_needs_a_proposal(path, says, held, action):
+    contract = pair()
+    trader = started_trader(contract, held=held)
+    trader.require_proposal_approval = True
+    result = run(send(trader, path, contract, action, 20_000))
+    assert not result.is_success() and placed_orders(trader) == []
+    assert says in str(result.error)
 
 
 # --------------------------------------------------------------------------
