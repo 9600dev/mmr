@@ -20,7 +20,9 @@ Its configuration carries keys that read like limits. Of those,
 Whether to enforce or to delete them is the owner's (decision 22); until then the
 statement "a key is something the code acts on" is xfail(strict), and what the
 loop does today - in particular that it never tells the model to approve, place or
-cancel anything - is pinned.
+cancel anything - is pinned. That is stated on what REACHES the model: the message
+the runtime's hook injects when a cycle is due, not only the function that builds
+it (an instruction appended between the two would otherwise be nobody's).
 """
 from __future__ import annotations
 
@@ -29,12 +31,13 @@ import asyncio
 import datetime as dt
 import json
 import re
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from agent_surface_harness import ENGINE_PATH, REPO, load_loop_engine
+from agent_surface_harness import ENGINE_PATH, REPO, load_loop_engine, no_role_from_the_shell  # noqa: F401 (fixture)
 
 DECISION_22 = pytest.mark.xfail(strict=True, reason=(
     'decision needed: 22 - auto_approve and the proposal cap, enforce or delete: the key is in DEFAULT_CONFIG '
@@ -60,11 +63,31 @@ class _FrozenClock(dt.datetime):
         return instant.astimezone(tz) if tz is not None else instant.replace(tzinfo=None)
 
 
+class _WallClock:
+    """`time.time()` for the hook: a fixed instant, long after the epoch the loop
+    starts its timers at."""
+
+    def __init__(self, now: float = 1_000_000.0):
+        self.now = now
+
+    def time(self) -> float:
+        return self.now
+
+
+def _frozen(module):
+    module.datetime = _FrozenClock
+    module.time = _WallClock()
+    return module
+
+
 @pytest.fixture
 def engine():
-    module = load_loop_engine()
-    module.datetime = _FrozenClock
-    return module
+    return _frozen(load_loop_engine())
+
+
+def _hook_pass(engine):
+    """One call of the hook the runtime makes before every model turn."""
+    return asyncio.run(engine.TradingLoop._loop_hook(SimpleNamespace(messages=[])))
 
 
 def _source_tree() -> ast.Module:
@@ -165,7 +188,59 @@ def test_the_cycle_prompt_names_reads_and_propose_and_nothing_else(engine):
     assert 'max 2 this cycle' in prompt                      # the cap, as the model is told it
 
 
-_text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-', max_size=12)
+def test_a_due_cycle_puts_the_cycle_prompt_and_nothing_else_before_the_model(engine):
+    """What the model is told to do in a cycle is what the hook injects. A loop that
+    was just started has a cycle due at once: exactly one message, word for word the
+    prompt of cycle 1 for the first preset - nothing is appended on the way - and the
+    loop continues. An instruction to approve, added after the prompt is built, would
+    be this message and no other."""
+    asyncio.run(engine.start_trading_loop())
+    result = _hook_pass(engine)
+    (message,) = result.inject
+    assert message == engine.TradingLoop._build_cycle_prompt(1, engine.DEFAULT_CONFIG['scan_presets'][0])
+    assert message.startswith('[Trading Loop] Cycle 1 ')
+    assert _helpers_named(message) == PROMPT_MAY_CALL and 'approve' not in message.lower()
+    assert result.continue_loop is True
+    assert engine.TradingLoop._state['cycle'] == 1 and engine.TradingLoop._state['proposals_this_cycle'] == 0
+
+
+def test_each_due_cycle_takes_the_next_preset_and_a_cycle_that_is_not_due_injects_nothing(engine):
+    """Cycle n is injected once, when it is due, with the n-th preset of the rotation
+    (wrapping); between two cycles the hook injects nothing."""
+    asyncio.run(engine.start_trading_loop(scan_presets=['momentum', 'gap-down', 'breakout']))
+    engine.asyncio = SimpleNamespace(sleep=lambda seconds: asyncio.sleep(0))    # between cycles the hook sleeps
+    interval = engine.TradingLoop.config['scan_interval_seconds']
+    seen = []
+    for cycle in range(1, 6):
+        (message,) = _hook_pass(engine).inject
+        preset = ['momentum', 'gap-down', 'breakout'][(cycle - 1) % 3]
+        assert message == engine.TradingLoop._build_cycle_prompt(cycle, preset)
+        assert f'MMRHelpers.ideas("{preset}"' in message
+        seen.append(preset)
+        assert _hook_pass(engine).inject is None                    # the same instant: this cycle was already injected
+        engine.time.now += interval
+    assert seen == ['momentum', 'gap-down', 'breakout', 'momentum', 'gap-down']
+
+
+def test_a_due_cycle_wins_over_a_due_position_check(engine):
+    """Both due at once: the cycle's prompt alone - one message - and the monitor's
+    timer restarts with the cycle's (the cycle's own MONITOR phase covers it)."""
+    asked = []
+
+    class _NeverAsked:
+        async def snapshots_batch(self, symbols, exchange='', currency=''):
+            asked.append(symbols)
+            return {'data': []}
+
+    engine.MMRHelpers = _NeverAsked()
+    asyncio.run(engine.track_position('BHP', 'LONG', 50.0, 350))
+    asyncio.run(engine.start_trading_loop())
+    (message,) = _hook_pass(engine).inject
+    assert message.startswith('[Trading Loop] Cycle 1 ') and '[Position Monitor]' not in message
+    assert asked == [] and engine.TradingLoop._state['last_monitor_time'] == engine.time.now
+
+
+_text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-', max_size=10)
 
 
 @settings(max_examples=100, deadline=None)
@@ -176,14 +251,20 @@ _text = st.text(alphabet='abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ01
        move=st.floats(min_value=0.001, max_value=0.2))
 def test_whatever_the_configuration_the_prompt_never_names_an_order_helper(
         preset, cycle, location, exchange, currency, tickers, scan_num, cap, auto_approve, move):
-    engine = load_loop_engine()
-    engine.datetime = _FrozenClock
+    """For every configuration, every cycle number and every preset: the message a due
+    cycle puts before the model (through the hook) is the prompt as built, and it
+    names no helper outside the reads and `propose`. (The free text is at most ten
+    characters: shorter than `MMRHelpers.` plus a name, so no configuration value
+    can itself spell a helper call.)"""
+    engine = _frozen(load_loop_engine())
     engine.TradingLoop.config.update(location=location, exchange=exchange, currency=currency, tickers=tickers,
                                      scan_num=scan_num, max_proposals_per_cycle=cap, auto_approve=auto_approve,
-                                     position_move_pct=move)
-    prompt = engine.TradingLoop._build_cycle_prompt(cycle, preset)
-    assert _helpers_named(prompt) <= PROMPT_MAY_CALL
-    assert f'max {cap} this cycle' in prompt
+                                     position_move_pct=move, scan_presets=[preset])
+    engine.TradingLoop._state.update(running=True, cycle=cycle - 1, last_cycle_time=0)
+    (message,) = _hook_pass(engine).inject
+    assert message == engine.TradingLoop._build_cycle_prompt(cycle, preset)
+    assert _helpers_named(message) <= PROMPT_MAY_CALL
+    assert f'max {cap} this cycle' in message
 
 
 def test_setting_auto_approve_changes_nothing_the_loop_says_or_does(engine):

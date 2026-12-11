@@ -16,6 +16,16 @@ Three ways it goes wrong today (BUG-100), each xfail(strict) below:
 * any side but the exact string LONG is a short: `track_position("BHP", "buy", ...)`
   reports a 4% rise as STOP-LOSS and a 4% fall as "TARGET-HIT ... adding".
 
+(A batch that IS a list, but of entries the check cannot read - nulls, text, a
+price that is not a number - raises the same way. That is not the trigger BUG-100
+registers; it is xfail(strict) under a marker of its own, so that repairing the
+registered crash expires exactly the registered xfails.)
+
+What the model is told, it is told through the hook the runtime calls. Which alert
+a position gets is judged on the check; that the alerts REACH the model - one
+message per pass, the degraded alert included, and nothing when nothing is due -
+is judged on the hook itself.
+
 Until this file the module could not be imported by a test at all; the arithmetic,
 the degraded alert and the choice of price could all be changed unnoticed.
 
@@ -35,12 +45,18 @@ from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
 import trader.mmr_cli as cli
-from agent_surface_harness import PARSER, REPO, load_helpers, load_loop_engine, outlives_its_budget
+from agent_surface_harness import (PARSER, REPO, load_helpers, load_loop_engine,  # noqa: F401 (fixture)
+                                   no_role_from_the_shell, outlives_its_budget)
 from trader.sdk import normalize_ib_quote
 
 BUG_100 = pytest.mark.xfail(strict=True, reason=(
     'BUG-100: the loop skill\'s position monitor crashes on a snapshot timeout, reads the previous close as '
     'the price and inverts its advice for any side but the exact string LONG'))
+
+BUG_100_ENTRIES = pytest.mark.xfail(strict=True, reason=(
+    'BUG-100, through another shape (WP-29 finding): the registered crash is a batch whose `data` is null or '
+    'text; a LIST whose entries are null, text, or quotes with a price that is not a number raises out of the '
+    'check the same way'))
 
 _SETTINGS = settings(max_examples=200, deadline=None)
 
@@ -219,14 +235,19 @@ def test_these_are_the_helpers_own_answers():
     assert asyncio.run(module.MMRHelpers.snapshots_batch(['BHP'])) == UNPARSEABLE
 
 
-@BUG_100
-@pytest.mark.parametrize('batch', [TIMED_OUT, UNPARSEABLE, {'data': {'symbol': 'BHP', 'last': 48.0}},
-                                   {'data': [None]}, {'data': ['BHP 48.00']}, {'data': [{'symbol': 'BHP', 'last': 'n/a'}]}],
-                         ids=['the helper timed out', 'the output was not JSON', 'one quote instead of a list',
-                              'a null entry', 'a text entry', 'a price that is not a number'])
+@pytest.mark.parametrize('batch', [
+    pytest.param(TIMED_OUT, marks=BUG_100, id='the helper timed out'),
+    pytest.param(UNPARSEABLE, marks=BUG_100, id='the output was not JSON'),
+    pytest.param({'data': {'symbol': 'BHP', 'last': 48.0}}, marks=BUG_100, id='one quote instead of a list'),
+    pytest.param({'data': [None]}, marks=BUG_100_ENTRIES, id='a null entry'),
+    pytest.param({'data': ['BHP 48.00']}, marks=BUG_100_ENTRIES, id='a text entry'),
+    pytest.param({'data': [{'symbol': 'BHP', 'last': 'n/a'}]}, marks=BUG_100_ENTRIES,
+                 id='a price that is not a number'),
+])
 def test_an_answer_that_is_not_a_list_of_quotes_degrades_instead_of_raising(batch):
     """Whatever the quote helper hands back, the check returns - and names every
-    position it could not price."""
+    position it could not price. The first three are BUG-100 as registered (`data`
+    is not a list at all); the last three are a list the check cannot read."""
     alerts, _, _ = _monitor(batch, [('BHP', 'LONG', 50.15, 350), ('PLS', 'SHORT', 4.58, 3800)])
     assert _named_degraded(alerts) == {'BHP', 'PLS'}
 
@@ -238,20 +259,25 @@ _garbage_entry = st.one_of(st.none(), st.text(max_size=8), st.integers(), st.lis
 _SYMBOLS = ('BHP', 'PLS', 'RIO')
 
 
-@BUG_100
+@pytest.mark.parametrize('entries_are', [
+    pytest.param('quotes', marks=BUG_100, id='the batch may be anything; a list holds quotes'),
+    pytest.param('anything', marks=BUG_100_ENTRIES, id='the batch may be anything; so may the entries of a list'),
+])
 @_SETTINGS
 @given(data=st.data())
-def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raised(data):
+def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raised(entries_are, data):
     """ALL the shapes: nothing, prose, a number, a list, a dict without `data`, `data`
-    null / text / a single quote, and a list whose entries are quotes, nulls, text or
-    quotes with unusable prices - against any set of tracked positions. Each position
-    with a last trade is judged on it; every other one is named in the degraded
-    alert; the check always returns."""
+    null / text / a single quote, and a list of quotes - against any set of tracked
+    positions. Each position with a last trade is judged on it; every other one is
+    named in the degraded alert; the check always returns. (Stated twice: for lists
+    that hold quotes - BUG-100 as registered - and for lists whose entries may also
+    be nulls, text or quotes with unusable prices.)"""
     tracked = data.draw(st.lists(st.sampled_from(_SYMBOLS), min_size=1, max_size=3, unique=True))
     priced = {symbol: data.draw(st.floats(min_value=1.0, max_value=200.0))
               for symbol in data.draw(st.lists(st.sampled_from(_SYMBOLS), max_size=3, unique=True))}
     entries = [{'symbol': symbol, 'last': price} for symbol, price in priced.items()]
-    entries += data.draw(st.lists(_garbage_entry, max_size=3))
+    if entries_are == 'anything':
+        entries += data.draw(st.lists(_garbage_entry, max_size=3))
     entries = data.draw(st.permutations(entries))
     batch = data.draw(st.one_of(
         st.just({'data': entries, 'title': 'Snapshots'}),
@@ -270,8 +296,8 @@ def test_for_every_answer_every_position_is_judged_or_named_and_nothing_is_raise
 
 
 class _Clock:
-    """The hook reads the wall clock to decide what is due; this one says the cycle
-    ran a moment ago and the monitor never."""
+    """The hook reads the wall clock to decide what is due; this one stands still
+    unless a test moves it."""
 
     def __init__(self, now: float = 1_000_000.0):
         self.now = now
@@ -280,15 +306,32 @@ class _Clock:
         return self.now
 
 
+class _Loop:
+    """A running loop between two cycles: the last cycle ran a second ago, the
+    monitor never. ``pass_()`` is one call of the hook the runtime makes; what the
+    hook slept, and what the quote helper was asked, are kept."""
+
+    def __init__(self, batch, positions, **state):
+        self.quotes = _Quotes(batch)
+        self.engine = load_loop_engine(helpers=self.quotes)
+        self.clock = self.engine.time = _Clock()
+        self.slept: list = []
+        self.engine.asyncio = SimpleNamespace(sleep=self._sleep)                 # between events the hook sleeps
+        for position in positions:
+            asyncio.run(self.engine.track_position(*position))
+        self.state = self.engine.TradingLoop._state
+        self.state.update(running=True, last_cycle_time=self.clock.now - 1, last_monitor_time=0)
+        self.state.update(state)
+
+    async def _sleep(self, seconds):
+        self.slept.append(seconds)
+
+    def pass_(self, messages=()):
+        return asyncio.run(self.engine.TradingLoop._loop_hook(SimpleNamespace(messages=list(messages))))
+
+
 def _hook(batch, positions):
-    quotes = _Quotes(batch)
-    engine = load_loop_engine(helpers=quotes)
-    engine.time = _Clock()
-    engine.asyncio = SimpleNamespace(sleep=lambda seconds: asyncio.sleep(0))        # between events the hook sleeps
-    for position in positions:
-        asyncio.run(engine.track_position(*position))
-    engine.TradingLoop._state.update(running=True, last_cycle_time=engine.time.now - 1, last_monitor_time=0)
-    return asyncio.run(engine.TradingLoop._loop_hook(SimpleNamespace(messages=[])))
+    return _Loop(batch, positions).pass_()
 
 
 def test_the_hook_injects_the_alerts_and_points_the_model_at_propose_only():
@@ -304,6 +347,87 @@ def test_the_hook_injects_the_alerts_and_points_the_model_at_propose_only():
 def test_the_hook_says_nothing_when_nothing_crossed_a_threshold():
     result = _hook({'data': [{'symbol': 'BHP', 'last': 50.10}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
     assert result.inject is None and result.continue_loop is True
+
+
+@pytest.mark.parametrize('batch', [
+    {'data': []},
+    {'error': True, 'message': 'IB Gateway is not connected to IBKR servers'},
+    {'data': [{'symbol': 'RIO', 'last': 121.0}]},
+    None,
+], ids=['an empty batch', 'an error with no data', 'a quote for another symbol', 'nothing'])
+def test_a_blind_monitor_reaches_the_model_through_the_hook(batch):
+    """MONITORING DEGRADED is an alert like any other: when it is the ONLY one - no
+    stop and no target could be judged because there was no price - the model is
+    still told, in exactly one message, which positions are not being watched.
+    (These are the answers the check itself handles today; the two it does not are
+    the BUG-100 cases below.)"""
+    result = _hook(batch, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    (message,) = result.inject
+    assert message.startswith('[Position Monitor] 1 alert(s) detected:')
+    assert 'MONITORING DEGRADED' in message and 'BHP' in message and 'SKIPPED' in message
+    assert message.count('MMRHelpers.') == 1 and 'MMRHelpers.propose' in message
+    assert result.continue_loop is True
+
+
+def test_a_stop_and_a_blind_spot_reach_the_model_in_one_message():
+    """Two positions, one through its stop and one without a quote: one message, two
+    alerts, both symbols - neither alert displaces the other."""
+    result = _hook({'data': [{'symbol': 'BHP', 'last': 48.00}]},
+                   [('BHP', 'LONG', 50.00, 350, -1.5, 2.0), ('PLS', 'SHORT', 4.58, 3800)])
+    (message,) = result.inject
+    assert message.startswith('[Position Monitor] 2 alert(s) detected:')
+    assert 'STOP-LOSS BHP' in message and 'MONITORING DEGRADED: no current price for PLS' in message
+
+
+def test_between_two_checks_the_monitor_asks_for_nothing_and_the_hook_sleeps():
+    """One check per monitor interval. A pass of the hook before the interval is up
+    asks for no quote and injects nothing; it sleeps instead - 30 s at most, and not
+    past the next thing that is due - and hands the turn back."""
+    loop = _Loop({'data': [{'symbol': 'BHP', 'last': 48.00}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)])
+    config = loop.engine.TradingLoop.config
+    first = loop.pass_()
+    assert first.inject and len(loop.quotes.asked) == 1 and loop.slept == []
+    loop.clock.now += 10                                              # 10 s later: neither a cycle nor a check is due
+    second = loop.pass_()
+    assert second.inject is None and second.continue_loop is True
+    assert len(loop.quotes.asked) == 1 and loop.slept == [30]         # not asked again; the longest sleep
+    loop.state['last_cycle_time'] = loop.clock.now - (config['scan_interval_seconds'] - 5)
+    third = loop.pass_()                                              # a cycle is due in 5 s
+    assert third.inject is None and len(loop.quotes.asked) == 1 and loop.slept == [30, 5]
+    loop.clock.now += config['monitor_interval_seconds']
+    loop.state['last_cycle_time'] = loop.clock.now - 1                # still between cycles
+    fourth = loop.pass_()
+    assert fourth.inject and len(loop.quotes.asked) == 2              # the interval is up: checked again
+
+
+def test_a_stopped_loop_says_nothing_and_asks_for_nothing():
+    loop = _Loop({'data': [{'symbol': 'BHP', 'last': 48.00}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)], running=False)
+    result = loop.pass_()
+    assert result.inject is None and not result.continue_loop
+    assert loop.quotes.asked == [] and loop.slept == []
+
+
+def test_with_nothing_tracked_the_hook_never_asks_for_a_quote():
+    loop = _Loop({'data': []}, [])
+    result = loop.pass_()
+    assert result.inject is None and result.continue_loop is True and loop.quotes.asked == []
+
+
+def test_what_a_person_typed_gets_the_turn_and_nothing_is_put_in_front_of_it():
+    """A cycle and a check are both due, and the last message is the user's: the hook
+    injects nothing, asks for nothing and starts no cycle - the instruction is
+    answered first. The same message seen again is not a new instruction, and a
+    message the loop itself injected never is."""
+    loop = _Loop({'data': [{'symbol': 'BHP', 'last': 48.00}]}, [('BHP', 'LONG', 50.00, 350, -1.5, 2.0)],
+                 last_cycle_time=0)
+    said = loop.engine.User('stop opening positions and close BHP')
+    result = loop.pass_([said])
+    assert result.inject is None and result.continue_loop is True
+    assert loop.quotes.asked == [] and loop.slept == [] and loop.state['cycle'] == 0
+    assert loop.pass_([said]).inject and loop.state['cycle'] == 1               # seen before: the loop goes on
+    loop.state['last_cycle_time'] = 0
+    own = loop.engine.User('[Trading Loop] Cycle 1 - 20:00:00')
+    assert loop.pass_([own]).inject and loop.state['cycle'] == 2                # the loop's own words are not an order
 
 
 @BUG_100
