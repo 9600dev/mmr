@@ -15,11 +15,12 @@ The matrix below is exhaustive over the three entry points (load, reload,
 enable) and seven states of the gauntlet evidence. Real ``StrategyRuntime``, real
 ``GauntletStore`` over a temporary DuckDB, real hashing of a real source file.
 
-``xfail(strict)`` regressions name BUG-48: a PASS recorded after a disarmed load
-never re-arms without a restart, and every spelling of the switch other than the
-exact string ``1`` leaves enforcement off. Both are policy and are the owner's
-to decide. The third part of BUG-48 - that the log then called a switch that
-was set 'unset' - is fixed: the line names the value the switch holds
+Two ``xfail(strict)`` regressions are what is left of BUG-48: a PASS recorded
+after a disarmed load never re-arms without a restart (decision N13), and every
+spelling of the switch other than the exact string ``1`` leaves enforcement off
+(decision 13c). Both are policy and are the owner's to decide; their markers
+say so. The third part of BUG-48 - that the log then called a switch that was
+set 'unset' - is fixed: the line names the value the switch holds
 (tests/test_runtime_gauntlet_switch_text.py).
 """
 import asyncio
@@ -346,9 +347,9 @@ class TestAWorkerThatCannotStartAtEnable:
 
 class TestBug48:
     @pytest.mark.xfail(strict=True, reason=(
-        'BUG-48: under enforcement a PASS recorded after a disarmed load never re-arms - the '
-        'unchanged-fingerprint early return precedes the gauntlet check and enable consults it '
-        'only when auto_execute is already True'))
+        'decision needed: N13 (re-arming after a late gauntlet PASS; the rest of BUG-48) - under enforcement '
+        'a PASS recorded after a disarmed load never re-arms: the unchanged-fingerprint early return precedes '
+        'the gauntlet check and enable consults it only when auto_execute is already True'))
     def test_a_pass_recorded_after_a_disarmed_load_arms_the_strategy(self, deployment):
         deployment.enforce()
         deployment.load()
@@ -364,8 +365,8 @@ class TestBug48:
     OTHER_SPELLINGS = ['true', 'TRUE', 'yes', 'on', '1 ', ' 1', 'enforce']
 
     @pytest.mark.xfail(strict=True, reason=(
-        "BUG-48: MMR_GAUNTLET_ENFORCE enforces only for the exact string '1'; any other spelling "
-        'arms a strategy that has no PASS'))
+        'decision needed: 13c (the spellings of MMR_GAUNTLET_ENFORCE; the rest of BUG-48) - the switch '
+        "enforces only for the exact string '1'; any other spelling arms a strategy that has no PASS"))
     @pytest.mark.parametrize('value', OTHER_SPELLINGS)
     def test_a_switch_that_is_set_is_never_read_as_off(self, deployment, value):
         """Enforce, or refuse to load: a set switch must not arm a strategy with no PASS."""
