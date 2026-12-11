@@ -110,24 +110,44 @@ class TestTheTable:
         assert is_live_order_notice(code, text) is False
 
 
+class _SomethingElse:
+    """A value that is neither a number nor text. Its repr is fixed: a bare
+    ``object()`` prints its address, and a test id that changes from run to
+    run cannot be selected again by name."""
+
+    def __repr__(self):
+        return '<something else>'
+
+
 class TestACodeThatIsNotANumber:
     @pytest.mark.parametrize('code', [
-        None, '', 'abc', 'Warning', '21o9', ' ', (), [], {}, [2109], (2109,), {2109}, object(),
+        None, '', 'abc', 'Warning', '21o9', ' ', (), [], {}, [2109], (2109,), {2109}, _SomethingElse(),
         float('nan'), float('inf'), float('-inf'), 2109j, b'abc'], ids=repr)
     @pytest.mark.parametrize('text', ['', HELD])
     def test_it_is_not_a_notice_and_nothing_is_raised(self, code, text):
         assert is_live_order_notice(code, text) is False
 
+    # Named by hand. An ids= callable whose result holds a backslash (repr of
+    # the multi-line hold text) is escaped once more at every later collection
+    # in the same process, so such a case could not be selected again by id.
     @pytest.mark.parametrize('code, text, notice', [
-        ('2109', '', True), (' 10349 ', '', True), ('399', HELD, True), ('399', 'x', False), ('2200', HELD, False),
-        (2109.0, '', True), (Decimal('10349'), '', True), (399.0, HELD, True), (Decimal('2099'), HELD, False),
-        (True, HELD, False), (False, HELD, False)], ids=repr)
+        pytest.param('2109', '', True, id='text 2109'),
+        pytest.param(' 10349 ', '', True, id='text 10349 in spaces'),
+        pytest.param('399', HELD, True, id='text 399, hold text'),
+        pytest.param('399', 'x', False, id='text 399, another text'),
+        pytest.param('2200', HELD, False, id='text 2200, hold text'),
+        pytest.param(2109.0, '', True, id='float 2109.0'),
+        pytest.param(Decimal('10349'), '', True, id='Decimal 10349'),
+        pytest.param(399.0, HELD, True, id='float 399.0, hold text'),
+        pytest.param(Decimal('2099'), HELD, False, id='Decimal 2099, hold text'),
+        pytest.param(True, HELD, False, id='True, hold text'),
+        pytest.param(False, HELD, False, id='False, hold text')])
     def test_a_number_written_another_way_is_read_as_the_number(self, code, text, notice):
         # ib_async carries an int. The reader this replaced (order_acceptance._is_informational)
         # read the code with int() as well, so nothing it called a notice stops being one.
         assert is_live_order_notice(code, text) is notice
 
-    @pytest.mark.parametrize('message', [None, 0, 12345, 3.5, object(), (), [NEEDLE], b''], ids=repr)
+    @pytest.mark.parametrize('message', [None, 0, 12345, 3.5, _SomethingElse(), (), [NEEDLE], b''], ids=repr)
     def test_a_message_that_is_not_text_is_read_without_raising(self, message):
         assert is_live_order_notice(2109, message) is True
         assert is_live_order_notice(10349, message) is True
