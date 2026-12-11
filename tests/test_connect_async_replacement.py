@@ -151,6 +151,42 @@ def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_tha
             wire.close()
 
 
+def test_the_synchronous_connect_of_a_starting_service_is_made_as_the_same_wrapper_and_so_is_its_replacement(
+        monkeypatch):
+    """There are two ways in, and each names the gateway, the client id and
+    the account in an argument list of its own, twenty lines apart. A
+    starting service makes its FIRST connection with the synchronous
+    ``connect`` (``Trader.connect()``); ``connect_async`` makes every one
+    after it. Everything else here connects the asynchronous way, and the
+    tests of ``Trader.connect()`` put a fake where ib_async's connect is - so
+    a synchronous connect that named no account (no portfolio from the first
+    minute of a start, with two managed accounts) or no address passed them
+    all. The same statement, then, for the connection a real start makes -
+    and for the one that replaces it."""
+    wire = Wire(monkeypatch, account='DU5550001')
+    try:
+        wire.gateway.positions.append((BHP, -40.0, 45.5))
+        client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+
+        assert client.connect() is client                   # synchronous: it drives the loop itself
+
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        assert client.ib.isConnected() is True
+        assert wire.connections() == [me] and wire.gateway.attempt_addresses == [me[:2]]
+        assert 'openOrders' in wire.gateway.session.names(), 'the first connection was made read-only'
+        assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+            ('DU5550001', BHP.conId, -40.0)]
+        assert client.history_worker is not None and client.history_worker.ib_client_id == 24
+
+        wire.drop()
+        wire.settle()
+        wire.run(client.connect_async())                    # ... and the asynchronous one replaces it
+        assert wire.connections() == [me, me]
+        assert handler_count(client.ib.errorEvent, client._IBAIORx__handle_error) == 1
+    finally:
+        wire.close()
+
+
 def test_a_wrapper_that_is_connected_is_left_exactly_as_it_is(wire):
     """The reconnect loop calls connect_async again after a setup that failed
     on a live socket. That call must be a no-op: replacing a working IB object
