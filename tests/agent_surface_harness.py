@@ -81,12 +81,6 @@ def no_role_from_the_shell():
         yield
 
 
-# Kept for now: not every test module of the package imports the fixture above yet.
-# (This removes the variables for the whole session; it goes when the last one does.)
-for _ambient in AMBIENT:
-    os.environ.pop(_ambient, None)
-
-
 # --------------------------------------------------------------------------- the CLI's command table
 
 @dataclass(frozen=True)
