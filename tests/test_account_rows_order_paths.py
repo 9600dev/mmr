@@ -191,20 +191,53 @@ def test_zero_and_a_negative_net_liquidation_stay_numbers(text, value):
     ('1.7976931348623157E308', '250000', False),
     ('2147483647', '250000', False),
     ('250000', '2147483647', True),
+    # two rows that are both numbers: the first is the value, be it the
+    # smaller or the larger
+    ('250000', '900000', True),
+    ('900000', '250000', True),
 ])
-def test_the_first_net_liquidation_row_of_the_account_decides(first, second, evaluable):
+def test_the_first_net_liquidation_row_of_the_account_decides(first, second, evaluable, caplog):
     """The reader stops at the first row of the pinned account, as it always
-    did: a row with no number is not skipped in favour of a later one."""
+    did: a row with no number is not skipped in favour of a later one, and a
+    row with a number is not replaced by a later one. The second row is never
+    looked at."""
     from types import SimpleNamespace
     trader, _ = _trader()
     account = trader.ib_account
     trader.client.ib.accountValues = lambda: [
         SimpleNamespace(account=account, tag='NetLiquidation', currency='CAD', value=first),
         SimpleNamespace(account=account, tag='NetLiquidation', currency='CAD', value=second)]
-    inputs = trader.gather_risk_inputs()
+    with caplog.at_level(logging.WARNING):
+        inputs = trader.gather_risk_inputs()
     shut_down(trader)
     assert inputs.portfolio_value_evaluable is evaluable
     assert inputs.portfolio_value == (float(first) if evaluable else 0.0)
+    unreadable = [record.getMessage() for record in caplog.records
+                  if record.levelno == logging.WARNING and 'could not read NetLiquidation' in record.getMessage()]
+    if evaluable:
+        assert unreadable == [], 'the row after the first was read'
+    else:
+        assert len(unreadable) == 1 and repr(first) in unreadable[0], unreadable
+
+
+def test_three_rows_of_the_account_and_the_first_is_the_value():
+    """... also when rows of another account, a BASE row and another tag
+    stand before it and between them."""
+    from types import SimpleNamespace
+    trader, _ = _trader()
+    account = trader.ib_account
+
+    def row(owner, value, tag='NetLiquidation', currency='CAD'):
+        return SimpleNamespace(account=owner, tag=tag, currency=currency, value=value)
+
+    trader.client.ib.accountValues = lambda: [
+        row('U_ANOTHER', '111111'), row(account, '700000', currency='BASE'), row(account, '5', tag='BuyingPower'),
+        row(account, '250000'), row('U_ANOTHER', '222222'), row(account, '900000'), row(account, '400000')]
+    inputs = trader.gather_risk_inputs()
+    shut_down(trader)
+    assert account != 'U_ANOTHER'
+    assert inputs.portfolio_value_evaluable is True
+    assert inputs.portfolio_value == 250000.0
 
 
 # --------------------------------------------------------------------------
