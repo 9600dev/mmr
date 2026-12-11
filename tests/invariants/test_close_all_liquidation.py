@@ -12,8 +12,13 @@ every book it can meet -
    here doubles the book instead of flattening it.
 3. *One failure never strands the rest.* Whatever happens to one close - refused,
    or never answered - every other position is still closed, and the caller is
-   told (a non-zero exit status). The stops were cancelled in step 2: a position
-   that is skipped after that is open AND unprotected.
+   told (a non-zero exit status, and for a refusal the server's own reason). The
+   stops were cancelled in step 2: a position that is skipped after that is open
+   AND unprotected.
+
+HOW the command words its report is not part of this: the lines it prints today
+are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
+revision of the spec.
 
 Everything below the command line is real: the parser, ``main()``, the handler,
 ``MMR.portfolio()``, ``MMR.cancel_all()`` and ``MMR.close_position()``. The fake is
@@ -36,7 +41,8 @@ import pytest
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
 
-from agent_surface_harness import AccountRpc, Holding, SentOrder, run_mmr, sdk_over
+from agent_surface_harness import (AccountRpc, Holding, SentOrder, no_role_from_the_shell,  # noqa: F401 (fixture)
+                                   run_mmr, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
@@ -137,7 +143,8 @@ class TestOneFailureNeverStrandsTheRest:
     @given(book=_books(min_open=1), data=st.data(), cancel_refused=st.booleans())
     def test_a_refused_close_or_a_refused_cancel_stops_nothing_and_is_reported(self, book, data, cancel_refused):
         """Any subset of the closes answered with a refusal, and the cancel-all itself
-        refused or not: every position is still attempted, each refusal is named and
+        refused or not: every position is still attempted, the server's reason for
+        each refusal reaches the caller (and for no close that was not refused), and
         the exit status says the liquidation is incomplete."""
         open_rows = [h for h in book if h.position != 0]
         refused = set(data.draw(st.lists(st.sampled_from([h.con_id for h in open_rows]), unique=True)))
@@ -146,11 +153,8 @@ class TestOneFailureNeverStrandsTheRest:
         result = _liquidate(rpc, '--yes')
         assert Counter(rpc.orders) == _closes(book)
         assert _cancelled_before_any_close(rpc)
-        failures = Counter(h.symbol for h in open_rows if h.con_id in refused)
-        for symbol in {h.symbol for h in open_rows}:
-            assert result.flat.count(f'Close {symbol}: failed') == failures[symbol]
-            assert result.flat.count(f'Close {symbol}: submitted') == sum(
-                1 for h in open_rows if h.symbol == symbol and h.con_id not in refused)
+        told = {con_id for con_id, reason in rpc.refusals.items() if reason in result.flat}
+        assert set(rpc.refusals) == refused == told       # refused exactly those, and the caller was told why
         assert result.returncode == (1 if refused else 0)
 
     @BUG_76
@@ -206,4 +210,4 @@ class TestPinnedRegressions:
         result = _liquidate(rpc, '--yes')
         assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None),
                               SentOrder(37018770, 'T', 'BUY', 34.0, True, None)]
-        assert 'Close F: failed' in result.flat and 'Close T: submitted' in result.flat and result.returncode == 1
+        assert rpc.refusals[9599491] in result.flat and result.returncode == 1

@@ -14,9 +14,10 @@ a market order.
 
 The path is the real one end to end: the helper's own argv, the real CLI parser,
 ``main()`` and dispatch, the real ``MMR.buy`` / ``MMR.sell``, down to the arguments
-of the ``place_order_simple`` RPC. The only fakes are the two ends - the process
-boundary between helper and CLI, and the RPC client (contract resolution answers
-with the instrument it was asked for).
+of the order-entry RPC, read back as one ``OrderRequest`` in the caller's words
+(the harness knows the wire's names; this file does not). The only fakes are the
+two ends - the process boundary between helper and CLI, and the RPC client
+(contract resolution answers with the instrument it was asked for).
 
 BUG-77: the contradictory request - ``market=True`` together with a limit price -
 is sent, with both flags, and the server builds a market order from it. That
@@ -32,7 +33,8 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
-from agent_surface_harness import InProcessMmr, RecordingRpc, load_helpers, sdk_over
+from agent_surface_harness import (InProcessMmr, OrderRequest, RecordingRpc, load_helpers,  # noqa: F401 (fixture)
+                                   no_role_from_the_shell, order_requests, sdk_over)
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=120, deadline=None)
@@ -49,8 +51,8 @@ class _OrderEntry:
         self.module, self.fake = load_helpers(mode)
 
     def ask(self, side: str, symbol: str, **request):
-        """Call the helper; return the orders that reached the order-entry RPC, each
-        as (the instrument the SDK was asked to resolve, the RPC's arguments)."""
+        """Call the helper; return the orders that reached the order entry, each as
+        (the instrument the SDK was asked to resolve, the request that was received)."""
         resolved: list = []
         rpc = RecordingRpc(place_order_simple=lambda **order: SuccessFail.success())
         sdk = sdk_over(rpc)
@@ -66,20 +68,19 @@ class _OrderEntry:
             asyncio.run(getattr(self.module.MMRHelpers, side)(symbol, **request))
         except (ValueError, TypeError):
             pass                                         # a helper that refuses the request sends nothing
-        sent = rpc.made('place_order_simple')
+        sent = order_requests(rpc)
         assert len(resolved) >= len(sent)
-        return [(resolved[-1], call.kwargs) for call in sent]
+        return [(resolved[-1], request) for request in sent]
 
 
 def _is_the_order_named(order, side, symbol, *, quantity=None, amount=None, limit_price=None, market=False,
                         sectype='STK', exchange='', currency='') -> bool:
-    instrument, wire = order
+    """That instrument, that side, that size in that unit, that price type - and
+    nothing riding along that was not asked for (`also` is empty)."""
+    instrument, request = order
     return (instrument == (symbol, sectype, exchange, currency)
-            and (wire['contract'].symbol, wire['contract'].secType) == (symbol, sectype)
-            and wire['action'] == side.upper()
-            and wire['quantity'] == quantity and wire['equity_amount'] == amount
-            and wire['limit_price'] == limit_price and wire['market_order'] is market
-            and wire['stop_loss_percentage'] == 0.0 and wire['debug'] is False)
+            and request == OrderRequest(symbol=symbol, sec_type=sectype, side=side.upper(), quantity=quantity,
+                                        amount=amount, limit_price=limit_price, market=market))
 
 
 _sides = st.sampled_from(['buy', 'sell'])
