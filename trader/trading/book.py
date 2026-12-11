@@ -39,11 +39,25 @@ class BookSubject(EventSubject[Union[Trade, Order]]):
     # Everything else — Filled, Cancelled, ApiCancelled, Inactive — is terminal
     # and must NOT count against the open-order risk limit.
     #
+    # The set is exactly ib_async's `OrderStatus.ActiveStates |
+    # OrderStatus.UncertainStates`, written out (tests/test_order_status_tables.py
+    # holds it to the installed library): a status a later ib_async adds fails
+    # that test instead of being classified here silently.
+    #
+    # `ValidationError` is ib_async's MARKER on an order that drew a warning
+    # and is still live — the 2109 every MARKET / STOP order draws, the 399
+    # "held until the venue opens" notice — and stays on the Trade until IB's
+    # next status, which for a held order can be hours. `ApiUpdate` is the
+    # other status ib_async lists as active. Until 2026-12 neither was listed
+    # here, so a working order carrying the marker did not count toward
+    # max_open_orders (nor in the pulse's open_orders).
+    #
     # `Disconnected` is ib_async 3's status for an order that was live when
     # the socket dropped: it may still be working at the broker, so it counts
     # as open (ib_async 2.1 left such an order `Submitted`, which counted).
     _ACTIVE_STATUSES = frozenset({
         'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel',
+        'ValidationError', 'ApiUpdate',
         'Disconnected',
     })
 

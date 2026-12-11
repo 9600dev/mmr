@@ -27,9 +27,13 @@ This file is the comparison:
 
 BUG-46 is pinned as strict xfails: ``ValidationError`` and ``ApiUpdate`` -
 live orders, in ib_async's ``ActiveStates`` - are missing from the "working"
-lists of the book, the reconciler and the executor; an order that ended while
-the socket was down is counted open for ever; and the book keys orders by
-order id alone.
+lists of the reconciler and the executor; an order that ended while the socket
+was down is counted open for ever; and the book keys orders by order id alone.
+The book's own list was missing the same two statuses until 2026-12 (BUG-46,
+part b): it now names exactly what ib_async calls active or uncertain.
+``tests/test_open_order_count_and_exits.py`` follows that count through the
+real gate on both order paths - fifteen such orders refuse an opening order
+and never an exit.
 """
 import ast
 import asyncio
@@ -67,7 +71,9 @@ ACTIVE = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 
 DONE = frozenset({'Filled', 'Cancelled', 'ApiCancelled', 'Inactive'})
 UNCERTAIN = frozenset({'Disconnected'})
 EVERY_STATUS = ACTIVE | DONE | UNCERTAIN
-# What MMR's "working" lists name today (BUG-46: not ValidationError, not ApiUpdate).
+# What the reconciler's and the executor's "working" lists name today (BUG-46:
+# not ValidationError, not ApiUpdate). The book's list named the same, with
+# Disconnected, until BUG-46 (b) was fixed; it is ACTIVE | UNCERTAIN now.
 WORKING_TODAY = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel'})
 
 BUG_46_MARKER = ('BUG-46: ValidationError and ApiUpdate - a live order carrying a warning, such as the 2109 '
@@ -131,10 +137,12 @@ MEANINGS = {
     'confirmed or filled': frozenset({'PreSubmitted', 'Submitted', 'Filled'}),
     # display only: the two ways an order shows as gone in `mmr orders`
     'shown as gone': frozenset({'Cancelled', 'Inactive'}),
-    # it can still execute (the lists BUG-46 is about)
+    # it can still execute - as the reconciler and the executor list it today
+    # (the lists BUG-46 is still about: no ValidationError, no ApiUpdate)
     'working': WORKING_TODAY,
-    # ... or might: the socket dropped and nobody knows
-    'working or uncertain': WORKING_TODAY | UNCERTAIN,
+    # it can still execute, or might (the socket dropped and nobody knows):
+    # every status ib_async calls active or uncertain. The book's list.
+    'working or uncertain': ACTIVE | UNCERTAIN,
     # not a broker observation at all: this process lost its socket
     'uncertain': UNCERTAIN,
 }
@@ -228,6 +236,16 @@ def _catalogued_working_lists():
             for index, meaning in enumerate(meanings) if meaning in WORKING_MEANINGS]
 
 
+def _working_lists_marking_the_incomplete_ones():
+    """Every catalogued "working" list, for the test that each names all of
+    ib_async's active statuses. The book's does (BUG-46 b, fixed). The
+    reconciler's and the executor's - the lists catalogued as plain 'working' -
+    still do not: those rows stay strict xfails."""
+    return [pytest.param(key, index, marks=pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_MARKER))
+            if CATALOGUE[key][index] == 'working' else (key, index)
+            for key, index in _catalogued_working_lists()]
+
+
 @reads_source
 class TestEveryHandWrittenList:
     def test_what_the_scan_takes_for_a_list_of_statuses(self):
@@ -274,11 +292,19 @@ class TestEveryHandWrittenList:
                 elif meaning in ('finished', 'finished or unknown', 'dead', 'filled', 'shown as gone'):
                     assert not members & (ACTIVE | UNCERTAIN), f'{key}: a status that may still execute is listed as finished'
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_MARKER)
-    @pytest.mark.parametrize('key, index', _catalogued_working_lists(), ids=lambda value: str(value))
+    @pytest.mark.parametrize('key, index', _working_lists_marking_the_incomplete_ones(), ids=lambda value: str(value))
     def test_a_list_of_working_statuses_names_every_status_ib_async_calls_active(self, key, index):
         members = _literals_in_the_tree()[key][index]
         assert ACTIVE <= members, f'{key}: missing {sorted(ACTIVE - members)}'
+
+    def test_the_book_is_the_one_working_list_that_is_complete_today(self):
+        # The split of the marker above, said once in the open: exactly the
+        # book's row runs unmarked. A second list that is completed has to be
+        # moved to the complete meaning in CATALOGUE, which unmarks it here.
+        rows = _working_lists_marking_the_incomplete_ones()
+        unmarked = [row for row in rows if type(row) is tuple]           # a marked row is a pytest.param
+        assert unmarked == [(('trader/trading/book.py', 'BookSubject'), 0)]
+        assert len(rows) == len(_catalogued_working_lists()) == 4
 
     def test_the_named_constants_are_the_literals_the_scan_found(self):
         # The scan reads text; these are the same lists as the running code holds them.
@@ -313,8 +339,7 @@ def _marked(status):
 
 
 class TestTheOpenOrderCount:
-    @pytest.mark.parametrize('status', [
-        _marked(status) if status in ACTIVE - WORKING_TODAY else status for status in sorted(ACTIVE | UNCERTAIN)])
+    @pytest.mark.parametrize('status', sorted(ACTIVE | UNCERTAIN))
     def test_an_order_that_may_still_execute_is_counted(self, status):
         book = BookSubject()
         book.add_update_trade(_trade(1, status))
@@ -374,7 +399,6 @@ class TestTheOpenOrderCount:
         assert book.get_open_order_count() == 0
         assert sorted(book.get_orders()) == [first.order.orderId, second.order.orderId]    # the book keeps them
 
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_46_MARKER)
     def test_a_live_order_that_draws_a_warning_is_still_counted(self):
         ib, gateway = real_ib()
         book = BookSubject()
@@ -447,6 +471,99 @@ class TestTheOpenOrderCount:
         executioner.trader = trader
         assert executioner.cancel_order_id(12) == 'cancelled'
         trader.client.ib.cancelOrder.assert_called_once_with(ours.order)
+
+
+# The book's list as it stood before BUG-46 (b) was fixed.
+_COUNTED_BEFORE = frozenset({'PendingSubmit', 'ApiPending', 'PreSubmitted', 'Submitted', 'PendingCancel', 'Disconnected'})
+# One observation of an order: its number and the status on the Trade (None: never reported).
+_OBSERVATION = st.tuples(st.integers(min_value=1, max_value=8), st.sampled_from(sorted(EVERY_STATUS) + [None]))
+
+
+def _book_of(observations):
+    """``(book, {order id: the status of its newest observation})``."""
+    book, newest = BookSubject(), {}
+    for order_id, status in observations:
+        trade = _trade(order_id, status or 'Submitted')
+        trade.orderStatus.status = status
+        book.add_update_trade(trade)
+        newest[order_id] = status
+    return book, newest
+
+
+class TestTheBooksListIsIbAsyncs:
+    def test_it_is_exactly_what_the_installed_library_calls_active_or_uncertain(self):
+        # Read from the running class and the installed library, not from source
+        # text: a status ib_async adds, moves or drops fails here by name.
+        assert BookSubject._ACTIVE_STATUSES == OrderStatus.ActiveStates | OrderStatus.UncertainStates
+        assert not BookSubject._ACTIVE_STATUSES & OrderStatus.DoneStates
+        assert type(BookSubject._ACTIVE_STATUSES) is frozenset          # an explicit, closed set
+
+    def test_the_two_statuses_it_used_to_miss_are_the_two_it_gained(self):
+        assert BookSubject._ACTIVE_STATUSES - _COUNTED_BEFORE == {'ValidationError', 'ApiUpdate'}
+        assert _COUNTED_BEFORE <= BookSubject._ACTIVE_STATUSES
+
+    @settings(max_examples=300, deadline=None)
+    @given(observations=st.lists(_OBSERVATION, max_size=24))
+    def test_the_count_rose_by_exactly_the_live_orders_it_used_to_miss(self, observations):
+        # Against the count as it was: no order that was counted stopped
+        # counting, no finished order started, and the difference is the
+        # orders whose newest status is the warning marker or ApiUpdate.
+        book, newest = _book_of(observations)
+        before = sum(1 for status in newest.values() if status is None or status in _COUNTED_BEFORE)
+        missed = sum(1 for status in newest.values() if status in ('ValidationError', 'ApiUpdate'))
+        assert book.get_open_order_count() == before + missed
+        assert book.get_open_order_count() == sum(
+            1 for status in newest.values() if status is None or status in ACTIVE | UNCERTAIN)
+
+    def test_one_order_of_every_status(self):
+        book, newest = _book_of(enumerate(sorted(EVERY_STATUS), start=1))
+        assert len(newest) == 12
+        assert book.get_open_order_count() == len(ACTIVE | UNCERTAIN) == 8
+
+
+def _sdk_status_over(trades):
+    """``MMR.status()`` against a trader_service whose ``get_trades()`` answers
+    ``trades`` - the book's own dict, which is what that RPC returns. The other
+    reads the status makes get a healthy, empty account: only its order count
+    is under test."""
+    from trader.sdk import MMR
+
+    service = SimpleNamespace(
+        get_ib_account=lambda: ACCOUNT,
+        get_status=lambda: {'ib_upstream_connected': True},
+        get_account_values=lambda: {'NetLiquidation': {'value': '100000', 'currency': 'USD'}},
+        get_portfolio_summary=lambda: [],
+        get_trades=lambda: trades,
+        get_published_contracts=lambda: [])
+    mmr = MMR.__new__(MMR)
+    mmr._client = SimpleNamespace(is_setup=True, rpc=lambda **kwargs: service)
+    mmr._prop_store = SimpleNamespace(query=lambda **kwargs: [])
+    return mmr.status()
+
+
+class TestTheSdkCountsWhatTheBookCounts:
+    """``mmr status`` reports ``open_orders`` from the trades the book holds,
+    by a list of its own (the four finished statuses). Its comment says it
+    must not contradict the pulse, which reads the book's count; for a live
+    order carrying the warning marker the two did (BUG-46 b)."""
+
+    def test_on_a_book_holding_one_order_of_every_status(self):
+        book, _ = _book_of(enumerate(sorted(EVERY_STATUS), start=1))
+        status = _sdk_status_over(book.get_trades())
+        assert status['connected'] is True
+        assert status['open_orders'] == book.get_open_order_count() == 8
+
+    @pytest.mark.parametrize('marker', sorted(ACTIVE - WORKING_TODAY))
+    def test_on_one_live_order_carrying_a_marker(self, marker):
+        book, _ = _book_of([(1, 'Filled'), (2, marker), (3, 'Cancelled')])
+        assert _sdk_status_over(book.get_trades())['open_orders'] == book.get_open_order_count() == 1
+
+    @settings(max_examples=200, deadline=None)
+    @given(observations=st.lists(st.tuples(st.integers(min_value=1, max_value=8), st.sampled_from(sorted(EVERY_STATUS))),
+                                 max_size=24))
+    def test_on_any_book_of_orders_ib_async_has_a_status_for(self, observations):
+        book, _ = _book_of(observations)
+        assert _sdk_status_over(book.get_trades())['open_orders'] == book.get_open_order_count()
 
 
 class TestTheRestOfTheBook:
