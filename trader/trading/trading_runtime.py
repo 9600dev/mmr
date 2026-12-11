@@ -326,6 +326,9 @@ class Trader():
         # Farms the gateway reports broken (trader/trading/ib_farms.py): the
         # only signal there is while the gateway itself cannot reach IBKR.
         self._ib_farms = FarmStatus()
+        # The IB object the farm tracker's contents came from: a connection's
+        # farm report belongs to that connection (see _farm_epoch).
+        self._ib_farms_ib: Any = None
         self._ib_ping_completed: tuple[Any, float] | None = None
         # Read once, here, so a malformed value refuses to start the service
         # instead of surfacing in a pulse hours later.
@@ -779,7 +782,7 @@ class Trader():
 
     def _on_farm_ok(self, code: int, message: str) -> None:
         """A farm's broken spell is over (2104 / 2106 / 2107 / 2158)."""
-        self._farms().note(int(code), str(message or ''), time.monotonic())
+        self._farm_epoch().note(int(code), str(message or ''), time.monotonic())
 
     def _on_ib_error(self, error: IBAIORxError):
         """Track IB upstream connectivity from error codes.
@@ -805,6 +808,8 @@ class Trader():
         disconnect."""
         code = error.errorCode
         msg = error.errorString
+        # First: what an older connection was told is not this one's.
+        farms = self._farm_epoch()
 
         if code == 1100:
             # Real disconnect — account inputs are invalid until a new receipt
@@ -835,7 +840,7 @@ class Trader():
                     'IB restored upstream connectivity with DATA LOST (1101) — forcing a '
                     'reconnect so market data, positions and PnL are resubscribed')
                 self._schedule_reconnect()
-        elif self._farms().note(code, msg, time.monotonic()):
+        elif farms.note(code, msg, time.monotonic()):
             # A farm's state, by name. Informational: one farm hiccuping is
             # routine and ``_ib_upstream_connected`` is left alone. The names
             # are in status() and the pulse, and every class of farm broken at
@@ -856,8 +861,16 @@ class Trader():
             self._ib_upstream_ib = ib
             self._ib_upstream_connected = True
             self._ib_upstream_error = ''
-            # A new connection is told its farms' states again.
-            self._farms().reset()
+            # A new connection is told its farms' states again - during its
+            # handshake, before this runs (the farm messages preceded
+            # connectedEvent on all 49 connections in three weeks of logs).
+            # What THIS connection has already said is kept; only an older
+            # connection's list is dropped. Until 2026-12-11 the reset here was
+            # unconditional and wiped the report it had just been given.
+            if getattr(self, '_ib_farms_ib', None) is not ib:
+                self._farms().reset()
+        if ib.isConnected() is True:
+            self._ib_farms_ib = ib
         # Replacement IB objects can arrive while a prior setup is unwinding.
         # Bind the account feed before coalescing or awaiting other setup work.
         self._ensure_account_pnl_subscription()
@@ -4483,6 +4496,23 @@ class Trader():
                 asyncio.get_event_loop().run_in_executor(None, self.sweep_stale_proposals)
             except RuntimeError:
                 pass
+
+    def _farm_epoch(self) -> FarmStatus:
+        """The farm tracker for the CURRENT IB object: what an older connection
+        was told is dropped at the first message from a new one.
+
+        Every message the gateway sends goes through here before anything
+        reads the tracker, so a list can never mix two connections - and a
+        reconnect whose handshake carries a 1100 no longer keeps the old
+        connection's entries with their old times (``connected_event`` skips
+        its own reset in exactly that case)."""
+        farms = self._farms()
+        ib = getattr(getattr(self, 'client', None), 'ib', None)
+        told = getattr(self, '_ib_farms_ib', None)
+        if told is not None and told is not ib:
+            farms.reset()
+        self._ib_farms_ib = ib
+        return farms
 
     def _farms(self) -> FarmStatus:
         """The farm tracker (created on first use for a Trader built without

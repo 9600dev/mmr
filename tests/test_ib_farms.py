@@ -391,3 +391,96 @@ class TestTheTraderShowsThem:
         trader = object.__new__(Trader)
         assert trader._farms().down() == []
         assert trader._farms() is trader._farms()
+
+
+def _ib(connected=True):
+    ib = SimpleNamespace(connected=connected)
+    ib.isConnected = lambda: ib.connected
+    return ib
+
+
+def _connected_trader():
+    """A Trader whose ``connected_event`` stops after the connection-status
+    part (the subscription rebuild is coalesced away, as the reconnect tests
+    do it)."""
+    trader = _trader()
+    trader.client = SimpleNamespace(ib=_ib())
+    trader._ib_upstream_ib = trader.client.ib
+    trader._in_connected_event = True
+    return trader
+
+
+class TestAFarmReportBelongsToTheConnectionThatMadeIt:
+    """A gateway states its farms during the handshake - before
+    ``connectedEvent`` - on every connection in three weeks of logs.
+    ``connected_event`` used to reset the tracker after that, so a trader
+    that reconnected to a gateway with broken farms showed none; and when the
+    handshake carried a 1100 it skipped the reset, so the PREVIOUS
+    connection's entries stayed, with their old times."""
+
+    def test_a_connection_s_handshake_report_is_kept_and_an_older_one_s_is_dropped(self):
+        import asyncio
+        trader = _connected_trader()
+        trader._on_ib_error(_error(2103, 'Market data farm connection is broken:usfarm'))    # the OLD connection's
+        assert trader._farms().down() == ['usfarm']
+        trader.client.ib = _ib()                                    # reconnect: a new IB object ...
+        trader._on_ib_error(_error(2105, 'HMDS data farm connection is broken:ushmds'))      # ... states its farms
+        assert trader._farms().down() == ['ushmds']                 # the old list went at its first message
+        asyncio.run(trader.connected_event())
+        assert trader._farms().down() == ['ushmds']                 # and connected_event keeps the new one
+
+    def test_a_new_connection_that_said_nothing_is_reset_as_before(self):
+        import asyncio
+        trader = _connected_trader()
+        for _, code, message in CUT:
+            trader._on_ib_error(_error(code, message))
+        assert len(trader._farms().down()) == 5
+        trader.client.ib = _ib()
+        asyncio.run(trader.connected_event())
+        assert trader._farms().down() == []
+
+    def test_old_entries_do_not_survive_a_reconnect_whose_handshake_carries_a_1100(self, monkeypatch):
+        import asyncio
+        from trader.trading import trading_runtime
+        clock = [1000.0]
+        monkeypatch.setattr(trading_runtime.time, 'monotonic', lambda: clock[0])
+        trader = _connected_trader()
+        for _, code, message in CUT:
+            trader._on_ib_error(_error(code, message))               # every class broken since 1000
+        clock[0] = 5000.0
+        trader.client.ib = _ib()
+        # connected_event skips its own reset when the new connection has
+        # already said 1100: the old entries used to stay, 4000 s old.
+        trader._on_ib_error(_error(1100, 'Connectivity between IBKR and Trader Workstation has been lost.'))
+        assert trader._farms().down() == []
+        trader._on_ib_error(_error(2103, 'Market data farm connection is broken:usfarm'))
+        asyncio.run(trader.connected_event())
+        assert trader._farms().down() == ['usfarm']
+        assert trader._farms().every_class_down_for(5000.0) is None
+
+    def test_a_farm_ok_from_the_new_connection_drops_the_old_list_too(self):
+        trader = _connected_trader()
+        for _, code, message in CUT:
+            trader._on_ib_error(_error(code, message))
+        trader.client.ib = _ib()
+        trader._on_farm_ok(2104, 'Market data farm connection is OK:usfarm')
+        assert trader._farms().down() == []
+
+    def test_messages_from_one_connection_never_reset_its_own_list(self):
+        import asyncio
+        trader = _connected_trader()
+        for _, code, message in CUT:
+            trader._on_ib_error(_error(code, message))
+        trader._on_ib_error(_error(200, 'No security definition has been found for the request'))
+        trader._on_farm_ok(2106, 'HMDS data farm connection is OK:apachmds')
+        asyncio.run(trader.connected_event())                         # the eventkit double-fire on one connection
+        assert trader._farms().down() == ['afarm', 'secdefil', 'usfarm', 'ushmds']
+
+    def test_a_disconnected_ib_object_is_not_taken_for_the_one_that_spoke(self):
+        import asyncio
+        trader = _connected_trader()
+        trader._on_ib_error(_error(2103, 'Market data farm connection is broken:usfarm'))
+        old = trader.client.ib
+        trader.client.ib = _ib(connected=False)                       # a failed reconnection attempt
+        asyncio.run(trader.connected_event())
+        assert trader._ib_farms_ib is old                             # nothing was stamped for it
