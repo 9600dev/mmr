@@ -1648,6 +1648,14 @@ class Trader():
         Matching the plain tag alone returned ``{base: 1.0}`` on a ledger
         account, which made every non-base position value non-evaluable and
         refused every non-base open fail-closed.
+
+        A rate row that carries no number is no rate, and is dropped like a
+        zero or a negative one: text, NaN, an infinity, 1e300 and beyond, and
+        IBKR's unset sentinels as ``ib_compat.account_money`` reads them
+        (``float()`` read ``2147483647`` here as a rate of 2.1 billion). The
+        currency then has the rate of its other tag form if the account
+        carries one, and otherwise none: ``convert_notional`` answers None,
+        "could not be valued".
         """
         ledger: dict[str, float] = {}
         plain: dict[str, float] = {}
@@ -1662,11 +1670,8 @@ class Trader():
                 continue
             if value.tag not in ('$LEDGER-ExchangeRate', 'ExchangeRate'):
                 continue
-            try:
-                rate = float(value.value)
-            except (ValueError, TypeError):
-                continue
-            if math.isfinite(rate) and rate > 0:
+            rate = account_money(value.value)
+            if rate is not None and rate > 0:
                 (ledger if value.tag.startswith('$LEDGER-') else plain)[value.currency] = rate
         rates = {**plain, **ledger}
         if base_currency:

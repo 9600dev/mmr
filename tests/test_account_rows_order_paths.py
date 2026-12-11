@@ -1,29 +1,37 @@
 """An account row that carries no number is unreadable — on both order paths.
 
-IB sends the account's NetLiquidation as TEXT, and IBKR has shipped its unset
-sentinels in that row (ib_async's own ``AccountValue.decimalValue`` exists
-because of "a fake 1.8e308 / 2.1B NetLiquidation"). ``float()`` reads every one
-of them as a balance, and against an account worth 1.8e308 or 2.1 billion the
-concentration and leverage checks pass for an order of any size (BUG-17).
+IB sends the account's NetLiquidation and its exchange rates as TEXT, and IBKR
+has shipped its unset sentinels in account rows (ib_async's own
+``AccountValue.decimalValue`` exists because of "a fake 1.8e308 / 2.1B
+NetLiquidation"). ``float()`` reads every one of them as a number. Against an
+account worth 1.8e308 or 2.1 billion the concentration and leverage checks
+pass for an order of any size; divided by a USD rate of 2.1 billion, an
+order's notional is next to nothing to the approver tier; multiplied by it, a
+book is worth so much that a resize plan sells all of it (BUG-17).
 
 The reader is ``trader.common.ib_compat.account_money`` (its own tests:
-tests/test_ib_compat.py). These tests follow a row through the real
-``Trader.gather_risk_inputs`` to the broker, entered at the RPC handler, once
-per order path, on the review harness (real Trader, real RiskGate, real
-splitter, real chokepoint and audit writer; the broker acknowledges and never
-fills). The account is CAD, the instrument USD at 1.42, and a second account's
-rows are always present.
+tests/test_ib_compat.py; the rate reader's: tests/test_fx_rates_ledger_tags.py).
+These tests follow a row through the real ``Trader.gather_risk_inputs`` and
+``Trader.fx_rates_to_base`` to the broker, entered at the RPC handler, once per
+order path, on the review harness (real Trader, real RiskGate, real splitter,
+real chokepoint and audit writer; the broker acknowledges and never fills).
+The account is CAD, the instrument USD at 1.42, and a second account's rows
+are always present.
 
 What is asserted:
 
-  * an order that OPENS exposure is refused, and the refusal names
-    NetLiquidation — also with ``min_margin_cushion: 0``, where nothing
-    refused it before;
+  * an order that OPENS exposure is refused, and the refusal says what could
+    not be read — NetLiquidation, also with ``min_margin_cushion: 0`` where
+    nothing refused it before; the order's value, when its currency has no
+    rate; the tier's notional, when the USD rate is no number;
   * an order that only REDUCES a position is placed whole, in the very states
     that refuse the open: a close, a partial close, a cover, an option, a
     protective stop, a close beside its own working stop, the reduction half of
     a flip, an emergency close, a resize trim, an executor's close, with market
-    data dark. An exit never reads the row at all;
+    data dark. An exit never reads NetLiquidation at all, and an exchange rate
+    only for the note on its audit row;
+  * an order sized from a base-currency AMOUNT has no size without a rate and
+    is refused, whichever way it trades; a resize plan stops;
   * a currency conversion (CASH) is unaffected;
   * a row that IS a number stays one: the sentinels' neighbours, and the
     sentinels written any other way.
@@ -37,15 +45,18 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
+import pandas as pd
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
 from ib_async import Forex
 
-from gate_harness import (PATHS, audit, audit_call, gate_trader, place, shut_down, submissions,
+from gate_harness import (PATHS, audit, audit_call, bhp, gate_trader, place, shut_down, submissions,
                           use_real_account_reader)
 from trader.messaging.trader_service_api import TraderServiceApi
+from trader.sdk import MMR
 from trader.trading.risk_gate import RiskLimits
 
 NET_LIQUIDATION = 250_000.0
@@ -68,6 +79,16 @@ NO_NUMBER = {
 }
 # The three the heavier tests run under: one sentinel of each kind and the bound.
 KEY_TEXTS = [NO_NUMBER['unset-double'], NO_NUMBER['unset-integer'], NO_NUMBER['1e300']]
+
+# Exchange-rate rows that carry no number, each of which float() reads as a
+# positive rate. (The negative sentinels were never rates: a rate must be > 0.)
+NO_RATE = {
+    'unset-integer': '2147483647',
+    'unset-long': '9223372036854775807',
+    'unset-double': '1.7976931348623157E308',
+    'unset-double-with-a-plus': '1.7976931348623157E+308',
+    '1e300': '1e300',
+}
 
 
 def _no_number(pool=None):
@@ -160,7 +181,6 @@ def test_zero_and_a_negative_net_liquidation_stay_numbers(text, value):
 def test_the_first_net_liquidation_row_of_the_account_decides(first, second, evaluable):
     """The reader stops at the first row of the pinned account, as it always
     did: a row with no number is not skipped in favour of a later one."""
-    from types import SimpleNamespace
     trader, _ = _trader()
     account = trader.ib_account
     trader.client.ib.accountValues = lambda: [
@@ -385,9 +405,20 @@ async def _a_close_with_market_data_dark(trader, books, api):
     return [(100, 'SELL', 100.0, 'MKT', None, None, 'Submitted')]
 
 
+async def _a_close_with_the_approver_tier_on(trader, books, api):
+    """The tier values an OPENING order in USD; a close is not its business,
+    whatever the rows it would have read."""
+    books.hold(audit(), 100)
+    trader.approver_required_above_usd = 1.0
+    trader.approver_key = 'the-approver-key'
+    result = await place(trader, 'expressive', audit(), 'SELL', 100)
+    assert result.is_success(), result.error
+    return [(100, 'SELL', 100.0, 'MKT', None, None, 'Submitted')]
+
+
 OTHER_EXITS = [_a_protective_stop, _a_stop_for_a_short, _a_close_beside_its_own_working_stop, _an_emergency_close,
                _a_resize_trim, _an_executors_close_with_approval_required, _a_direct_close_with_approval_required,
-               _a_close_with_market_data_dark]
+               _a_close_with_market_data_dark, _a_close_with_the_approver_tier_on]
 
 
 def _net_liquidation(text):
@@ -396,9 +427,33 @@ def _net_liquidation(text):
     return apply
 
 
+def _usd_rate(text, tag='ExchangeRate'):
+    """The pinned account's USD rate row holds ``text``. With the ledger tag
+    the account has no plain row for USD at all, as a ledger account has."""
+    def apply(trader, books):
+        if tag == 'ExchangeRate':
+            books.fx['USD'] = text
+            return
+        del books.fx['USD']
+        trader.client.ib.accountValues = lambda: books.account_values() + [
+            SimpleNamespace(account=trader.ib_account, tag=tag, currency='USD', value=text)]
+    return apply
+
+
+def _both(*changes):
+    def apply(trader, books):
+        for change in changes:
+            change(trader, books)
+    return apply
+
+
 # The account-row states the exits below are run under: name -> what is done to the books.
 ACCOUNT_ROW_STATES = {f'NetLiquidation={label}': _net_liquidation(NO_NUMBER[label])
                       for label in ('unset-double', 'unset-integer', 'unset-long', '1e300')}
+ACCOUNT_ROW_STATES.update({f'USD-rate={label}': _usd_rate(text) for label, text in NO_RATE.items()})
+ACCOUNT_ROW_STATES['USD-ledger-rate=unset-integer'] = _usd_rate('2147483647', tag='$LEDGER-ExchangeRate')
+ACCOUNT_ROW_STATES['NetLiquidation=unset-double,USD-rate=unset-integer'] = _both(
+    _net_liquidation(NO_NUMBER['unset-double']), _usd_rate(NO_RATE['unset-integer']))
 
 
 @pytest.mark.asyncio
@@ -437,3 +492,288 @@ async def test_a_forex_open_is_placed_whatever_the_net_liquidation_row_carries(p
     shut_down(trader)
     assert result.is_success(), result.error
     assert _sent(trader) == [(12087792, 'BUY', 20_000.0, 'MKT', None, None, 'Submitted')]
+
+
+# ==========================================================================
+# The exchange-rate rows
+# ==========================================================================
+#
+# The same reader, the other row. ``Trader.fx_rates_to_base`` gives every
+# currency its rate to the account's base; a row that carries no number is
+# dropped, and a conversion through that currency has no answer.
+
+RATE_TAGS = ['ExchangeRate', '$LEDGER-ExchangeRate']
+
+
+def _no_rate():
+    return pytest.mark.parametrize('text', list(NO_RATE.values()), ids=list(NO_RATE))
+
+
+# --------------------------------------------------------------------------
+# An opening order that cannot be valued is refused
+# --------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('tag', RATE_TAGS)
+@pytest.mark.parametrize('limit', [10.0, None], ids=['limit', 'market'])
+@_no_rate()
+async def test_an_open_in_a_currency_whose_rate_row_carries_no_number_is_refused(path, tag, limit, text):
+    """BUY 100 AUDIT is about 1,000 USD, and nobody can say what that is in
+    CAD: the concentration check has no position value and refuses. (Read as
+    a rate of 2.1 billion the row refused the order too, by accident, as a
+    position many times the size of the account.)"""
+    trader, books = _trader()
+    _usd_rate(text, tag)(trader, books)
+    result = await place(trader, path, audit(), 'BUY', 100, limit=limit)
+    shut_down(trader)
+    assert not result.is_success()
+    assert _sent(trader) == [] and submissions(trader.event_store.events) == []
+    assert 'no price available to value the position' in result.error, result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@_no_rate()
+async def test_the_approver_tier_does_not_divide_by_a_usd_rate_that_is_no_number(path, text):
+    """An AUD stock on the CAD account, the tier at 1,000 USD, no key. BUY 100
+    BHP at 41.00 is 3,731 CAD, about 2,627 USD: above the threshold, refused.
+    The tier converts INTO USD, so with the USD row read as 2.1 billion the
+    same order was worth a fraction of a cent to it and went out without a
+    key. With no USD rate the notional cannot be valued, and the tier refuses."""
+    trader, books = _trader()
+    books.quote(bhp(), bid=39.0, ask=41.0)
+    trader.approver_required_above_usd = 1_000.0
+    trader.approver_key = 'the-approver-key'
+    over_the_threshold = await place(trader, path, bhp(), 'BUY', 100, limit=41.0)
+    assert not over_the_threshold.is_success()
+    assert 'exceeds the approver threshold' in over_the_threshold.error, over_the_threshold.error
+
+    _usd_rate(text)(trader, books)
+    result = await place(trader, path, bhp(), 'BUY', 100, limit=41.0)
+    shut_down(trader)
+    assert not result.is_success()
+    assert 'could not be valued' in result.error, result.error
+    assert _sent(trader) == []
+
+
+# --------------------------------------------------------------------------
+# An exit is placed whole; only the note on its audit row changes
+# --------------------------------------------------------------------------
+
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('name', list(EXITS))
+@pytest.mark.parametrize('tag', RATE_TAGS)
+@_no_rate()
+def test_an_exit_is_placed_whole_whatever_the_rate_row_carries(path, name, tag, text):
+    trader, books = _trader()
+    _usd_rate(text, tag)(trader, books)
+    try:
+        _an_exit_is_placed_whole(trader, books, path, name)
+    finally:
+        shut_down(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('instrument, held, action', [
+    (audit, 500, 'SELL'), (audit, -300, 'BUY'), (lambda: Forex('EURUSD', conId=12087792), 20_000, 'SELL'),
+], ids=['close', 'cover', 'forex-close'])
+@_no_rate()
+async def test_the_audit_row_of_an_exit_says_its_value_could_not_be_read(path, instrument, held, action, text):
+    """The one place an exit meets an exchange rate: the audit writer values
+    the order for the trail. With no rate it records that the order could not
+    be valued, rather than a number (it used to record the order at 2.1
+    billion times its size). Nothing reads that note for an exit: the
+    turnover cap sums opening rows only."""
+    trader, books = _trader()
+    if instrument().secType == 'CASH':
+        books.quote(instrument(), bid=1.08, ask=1.10)
+    books.hold(instrument(), held)
+    _usd_rate(text)(trader, books)
+    result = await place(trader, path, instrument(), action, abs(held))
+    shut_down(trader)
+    assert result.is_success(), result.error
+    row, = submissions(trader.event_store.events)
+    assert row.metadata['exit_class'] is True
+    assert (row.metadata['notional'], row.metadata['notional_evaluable']) == (0.0, False)
+
+
+@settings(max_examples=80, deadline=None, suppress_health_check=list(HealthCheck))
+@given(path=st.sampled_from(PATHS), name=st.sampled_from(sorted(EXITS)), tag=st.sampled_from(RATE_TAGS),
+       text=st.one_of(_any_row_text, st.sampled_from(list(NO_RATE.values()))))
+def test_an_exit_is_placed_whole_whatever_text_the_rate_row_holds(path, name, tag, text):
+    """For ALL texts the row can hold: an order that only reduces a position
+    reaches the broker whole, on either path."""
+    trader, books = _trader()
+    _usd_rate(text, tag)(trader, books)
+    try:
+        _an_exit_is_placed_whole(trader, books, path, name)
+    finally:
+        shut_down(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@_no_rate()
+async def test_the_reduction_of_a_flip_is_placed_when_its_remainder_cannot_be_valued(path, text):
+    trader, books = _trader()
+    books.hold(audit(), 100)
+    _usd_rate(text)(trader, books)
+    result = await place(trader, path, audit(), 'SELL', 150)
+    shut_down(trader)
+    assert _sent(trader) == [(100, 'SELL', 100.0, 'MKT', None, None, 'Submitted')]
+    assert 'PARTIAL' in result.error and 'no price available to value the position' in result.error, result.error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('held, action', [(0, 'BUY'), (20_000, 'SELL')], ids=['open', 'close'])
+@_no_rate()
+async def test_a_forex_order_is_placed_whatever_its_rate_row_carries(path, held, action, text):
+    """EUR.USD is priced in USD. A currency conversion is exempt from the
+    concentration check, the one check that needs its value in CAD, so it is
+    placed as it always was, opening or closing."""
+    eurusd = Forex('EURUSD', conId=12087792)
+    trader, books = _trader()
+    books.quote(eurusd, bid=1.08, ask=1.10)
+    if held:
+        books.hold(eurusd, held)
+    _usd_rate(text)(trader, books)
+    result = await place(trader, path, eurusd, action, 20_000)
+    shut_down(trader)
+    assert result.is_success(), result.error
+    assert _sent(trader) == [(12087792, action, 20_000.0, 'MKT', None, None, 'Submitted')]
+
+
+# --------------------------------------------------------------------------
+# An order sized from an amount has no size without a rate
+# --------------------------------------------------------------------------
+
+async def _by_amount(trader, action, amount):
+    """`mmr buy / sell --amount`: an amount in the account's base currency."""
+    return await TraderServiceApi(trader).place_order_simple(
+        audit(), action, equity_amount=amount, quantity=None, limit_price=None, market_order=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held, action, sent', [
+    (500, 'SELL', 35.0),        # 500 CAD is 352.11 USD: 35 shares at the bid of 9.98
+    (-500, 'BUY', 35.0),        # ... 35 at the ask of 10.02
+    (0, 'BUY', 35.0),
+], ids=['sell-of-a-long', 'cover-of-a-short', 'open'])
+async def test_with_a_rate_an_amount_is_sized_and_sent(tmp_path, held, action, sent):
+    """The control for the test below."""
+    trader, books = _trader(durable_dir=tmp_path)
+    if held:
+        books.hold(audit(), held)
+    result = await _by_amount(trader, action, 500.0)
+    shut_down(trader)
+    assert result.is_success(), result.error
+    assert _sent(trader) == [(100, action, sent, 'MKT', None, None, 'Submitted')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('approval_required', [False, True], ids=['', 'approval-required'])
+@pytest.mark.parametrize('held, action', [(500, 'SELL'), (-500, 'BUY'), (0, 'BUY')],
+                         ids=['sell-of-a-long', 'cover-of-a-short', 'open'])
+@pytest.mark.parametrize('tag', RATE_TAGS)
+@_no_rate()
+async def test_an_order_sized_from_an_amount_has_no_size_without_a_rate(
+        tmp_path, approval_required, held, action, tag, text):
+    """500 CAD of a USD stock is no number of shares when the USD rate cannot
+    be read, whichever way the order trades: it is refused, and says why.
+
+    That includes an order that would reduce a position. It was refused
+    before as well, for any amount an account can hold: divided by a rate of
+    2,147,483,647 the amount "does not cover one whole share". (Only an
+    amount of more than two billion times the share price got through, as a
+    sell of a two-billionth of what was asked.) A reduction stated as a
+    QUANTITY needs no rate and is placed: every test above."""
+    trader, books = _trader(durable_dir=tmp_path)
+    trader.require_proposal_approval = approval_required
+    if held:
+        books.hold(audit(), held)
+    _usd_rate(text, tag)(trader, books)
+    result = await _by_amount(trader, action, 500.0)
+    shut_down(trader)
+    assert not result.is_success()
+    assert 'Cannot size base-currency amount: FX rate unavailable' in result.error, result.error
+    assert _sent(trader) == [] and submissions(trader.event_store.events) == []
+
+
+# --------------------------------------------------------------------------
+# The SDK is handed no rate, and a resize plan stops
+# --------------------------------------------------------------------------
+
+def _sdk_over(trader) -> MMR:
+    """A real ``MMR`` whose RPC calls land on this trader's real handlers."""
+    api = TraderServiceApi(trader)
+    rpc = SimpleNamespace(
+        get_fx_rates=lambda: api.get_fx_rates(),
+        get_trades=lambda: {},
+        resize_position=lambda **arguments: asyncio.run(api.resize_position(**arguments)))
+    sdk = MMR.__new__(MMR)
+    sdk._client = SimpleNamespace(is_setup=True, rpc=lambda **options: rpc)
+    return sdk
+
+
+@_no_rate()
+def test_the_sdk_is_handed_no_rate_and_refuses_to_value_in_that_currency(text):
+    trader, books = _trader()
+    _usd_rate(text)(trader, books)
+    rates = _sdk_over(trader)._fx_rates()
+    shut_down(trader)
+    assert rates == {'CAD': 1.0, 'JPY': 0.0094, 'AUD': 0.91}
+    with pytest.raises(ValueError, match="FX rate unavailable for 'USD'"):
+        MMR._to_base(1_000.0, 'USD', rates)
+
+
+def _resize_the_book(trader, books, max_bound):
+    """`mmr resize-positions --max-bound N` over 100 AUDIT (1,000 USD) and 50
+    BHP (2,000 AUD): the SDK's plan, executed through the server's resize.
+    At 1.42 and 0.91 the book is worth 3,240 CAD."""
+    books.quote(bhp(), bid=39.0, ask=41.0)
+    books.hold(audit(), 100)
+    books.hold(bhp(), 50)
+    sdk = _sdk_over(trader)
+    sdk._contract_map = {'AUDIT': audit(), 'BHP': bhp()}
+    sdk.portfolio = lambda: pd.DataFrame([
+        dict(account=trader.ib_account, conId=100, symbol='AUDIT', position=100.0, mktPrice=10.0, avgCost=10.0,
+             marketValue=1_000.0, currency='USD', unrealizedPNL=0.0, realizedPNL=0.0, dailyPNL=0.0),
+        dict(account=trader.ib_account, conId=102, symbol='BHP', position=50.0, mktPrice=40.0, avgCost=40.0,
+             marketValue=2_000.0, currency='AUD', unrealizedPNL=0.0, realizedPNL=0.0, dailyPNL=0.0)])
+    plan = sdk.compute_resize_plan(max_bound=max_bound)
+    return plan, sdk.execute_resize_plan(plan)
+
+
+def test_with_readable_rates_a_resize_plan_trims_in_proportion_or_not_at_all(tmp_path):
+    """The control for the test below."""
+    for name in ('trim', 'inside'):
+        (tmp_path / name).mkdir()
+    trader, books = _trader(durable_dir=tmp_path / 'trim')
+    plan, executed = _resize_the_book(trader, books, max_bound=2_000.0)
+    shut_down(trader)
+    assert plan['current_total'] == pytest.approx(3_240.0)
+    assert executed['failures'] == []
+    assert [row[:4] for row in _sent(trader)] == [(100, 'SELL', 39.0, 'MKT'), (102, 'SELL', 20.0, 'MKT')]
+
+    trader, books = _trader(durable_dir=tmp_path / 'inside')
+    plan, _ = _resize_the_book(trader, books, max_bound=5_000.0)
+    shut_down(trader)
+    assert plan['adjustments'] == [] and _sent(trader) == []
+
+
+@pytest.mark.parametrize('max_bound', [2_000.0, 5_000.0], ids=['a-real-trim', 'a-bound-the-book-is-inside'])
+@_no_rate()
+def test_a_resize_plan_stops_when_a_rate_row_carries_no_number(tmp_path, max_bound, text):
+    """With the USD row read as a rate of 2.1 billion the book was worth two
+    trillion, the plan scaled every position to zero, and executing it SOLD
+    ALL of both holdings - under a bound the book was already inside. Now the
+    plan refuses to value the USD position, and nothing is sent."""
+    trader, books = _trader(durable_dir=tmp_path)
+    _usd_rate(text)(trader, books)
+    with pytest.raises(ValueError, match="FX rate unavailable for 'USD'"):
+        _resize_the_book(trader, books, max_bound)
+    shut_down(trader)
+    assert _sent(trader) == []

@@ -184,8 +184,10 @@ def account_money(text: Any) -> Optional[float]:
     ``Decimal`` as the number it prints, ``None`` and a bool as no number
     (``'None'`` and ``'True'`` spell none). Never raises, whatever it is
     handed: the readers of account rows sit on the order path, where an
-    exception out of this would be an exception out of them, so an object
-    whose ``__str__`` raises is "no number" too.
+    exception out of this would be an exception out of them
+    (``Trader.fx_rates_to_base`` is read for the audit record of every order,
+    an exit's included), so an object whose ``__str__`` raises is "no number"
+    too.
     """
     try:
         spelling = str(text)
