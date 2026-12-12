@@ -11,7 +11,8 @@ it never declared. Today it is also what ASKS THE TRADER FOR THAT LISTING'S
 FEED - in the service's startup, and again in every reconcile pass after the
 trader restarted - and what BACKFILLS ITS HISTORY. A holding's time exit is
 evaluated on the bars of its instrument: it goes out only while that feed
-ticks, and ``max_hold_bars`` counts only the bars that are in its frame.
+ticks, and ``max_hold_bars`` counts the bars that are reported from its frame
+- each once, and none that is older than the newest bar already counted.
 
 Three shapes of a repair were tried in the 2026-12 remediation (unit U11): the
 first two were committed and reverted, the third was measured and never
@@ -35,14 +36,27 @@ did not name:
    feed from the first reconcile pass - 30 s after the startup backfill
    returns - instead of from the startup, and the bars that formed while the
    service was down were not backfilled for it. Its SELL went out later by
-   120 s / 300 s (max_hold_bars, a backfill of 90 s / 300 s), by 60 s / 240 s
-   (close_by_time), by 590 or 600 s, and by 900 s, when fifteen bars had
-   formed while the service was down (590 or 600: without the comparison that
-   exit goes out on the listing's first tick after the start or on its
-   second, and the runtime does not decide which - 'The history read and the
-   tick' below), and not at all when an entry the loader refuses was added to
-   the file ten seconds after the start (every reload then returns before the
-   feed of a managed holding is asked for). ``TestAfterAStartOfTheService``.
+   120 s / 300 s (max_hold_bars, a backfill of 90 s / 300 s) and by 60 s /
+   240 s (close_by_time), and not at all when an entry the loader refuses was
+   added to the file ten seconds after the start (every reload then returns
+   before the feed of a managed holding is asked for) - where the trader had
+   restarted as well; a trader that is still publishing the listing does not
+   have to be asked, and there these three are nil (measured).
+
+   When fifteen bars had formed while the service was down the SELL went out
+   later by 590 or 600 s (ten bars to hold) and by 900 s (twenty) - IN A
+   START IN WHICH THE STORED BARS OF THE DOWNTIME ARE IN A FRAME OF THE
+   LISTING BEFORE A LIVE BAR OF IT IS REPORTED, which the harness arranges by
+   not ticking until the startup backfill has returned (590 or 600: without
+   the comparison the exit then goes out on the listing's first tick after
+   the start or on its second, by the order of a thread race). That is one
+   schedule of a start, not what a start is. Once a live bar of the listing
+   has been reported first, the bars of the downtime are never counted, with
+   the comparison or without it: measured with the listing ticking through a
+   minute boundary while the service started and the trader still publishing
+   it, second 480 either way. 'The bars of a downtime, and when they count'
+   below has the rule, and the tests of the other schedules.
+   ``TestAfterAStartOfTheService``.
 
 3. THE SAME COMPARISON IN THE RECONCILE PASS ONLY. After a restart of the
    TRADER the strategy's wrong subscription is what asks for the listing's
@@ -52,10 +66,12 @@ did not name:
    listing ticks: SELL RIO 5 without the comparison, no order and 5 still held
    with it. ``TestAfterARestartOfTheTrader``.
 
-Every test below PASSES on the code as it is: each states an exit that goes
-out today, and when. None of them endorses the subscription that serves it.
-They are what a repair of BUG-22 has to leave alone, or what the owner has to
-be asked about before it lands. Each test that is not a control fails on the
+Every test below that carries no xfail marker PASSES on the code as it is:
+each states an exit that goes out today, and when - ON THE SCHEDULE ITS
+HARNESS MAKES, which is stated wherever the second depends on it. None of
+them endorses the subscription that serves it. They are what a repair of
+BUG-22 has to leave alone, or what the owner has to be asked about before it
+lands. Each test, or case of one, that is not labelled a control fails on the
 shape of the repair its part is named for.
 
 Real ``StrategyRuntime`` and real ``AutoExecutor`` throughout; the trader
@@ -74,10 +90,14 @@ TO PUBLISH IT. Two harnesses:
   ``get_historical_data`` over the real history store with an IB link that
   answers the bars that formed while the service was down. A harness that
   runs a reconcile pass before the first tick cannot see shape 2 at all.
-  One thing in such a start the runtime leaves to a thread race - whether the
-  stored bars of an instrument are in the frame of its first tick or only of
-  its second - and there the harness decides, and each test that depends on
-  it names the order it pins ('The history read and the tick' below).
+  Two things in such a start the runtime does not decide; there the harness
+  does, and says so. One is a thread race - whether the stored bars of an
+  instrument are in the frame of the tick that asks for them or only of a
+  later one: each test that depends on it names the order it pins ('The
+  history read and the tick' below). The other is whether an instrument
+  ticks while the service is still starting: with a real backfill nothing
+  ticks until it has returned, unless a test says when ('The bars of a
+  downtime, and when they count').
 """
 import asyncio
 import concurrent.futures
@@ -376,31 +396,111 @@ def _no_history_left_over():
 # bars to a two-thread pool (``_history_pool.submit(self._prime_hist_bars, ...)``)
 # and, some twenty lines further down IN THE SAME CALL, builds the frame from
 # whatever history is there by then. Nothing in the runtime orders the two.
-# Usually the tick goes on before the read has finished: the first tick of an
-# instrument after a start sees no stored bar, and the bars that formed while
-# the service was down are in the frame from its SECOND tick. When the pool
-# thread finishes first - a busy machine is enough - the first tick already
-# holds them.
-#
-# So for a time exit which those bars make due, what the runtime decides is
-# that it goes out on one of the instrument's first two ticks after the start;
-# it does not decide on which. On the schedule of ``_a_start``, where a
-# published instrument ticks every ten seconds, that is second 0 or second 10
-# (in a running service: the distance between two ticks of the listing). The
-# code is the same on 768b2d5, the tree unit U11 started from, and so is the
-# race.
+# Usually the tick goes on before the read has finished: the tick that asks
+# for the read sees no stored bar, and the stored bars are in the frame of the
+# instrument's first tick after the read has finished. When the pool thread
+# finishes first - a busy machine is enough - the tick that asked already
+# holds them. The code is the same on 768b2d5, the tree unit U11 started
+# from, and so is the race.
 #
 # A test that states a second therefore has to say which order it is stated
 # for, and the harness has to make that order happen: ``_a_start`` takes it as
 # ``history_read`` and serves the reads itself (``_HistoryReads``), in the
-# usual order unless a test says otherwise. As first committed, three tests of
+# usual order unless a test says otherwise - a read is then finished once the
+# ticks of its step have been handled, so that the stored bars are in the
+# frame of the instrument's NEXT tick. As first committed, three tests of
 # part 2 asserted 'second 10' over the runtime's own pool: true in the usual
 # order only, and they failed with 'second 0' in 5 of about 144 executions on
 # a machine at load 30 to 50 (third review of U11).
+#
+# What the race decides for a time exit depends on the tick it falls on - the
+# next section. Where the tick that asks for the read completes no live bar
+# of the instrument, and none is complete before the read is in, it is which
+# tick carries an exit the stored bars make due: that tick, or the first one
+# after the read has finished (in this harness: its neighbour). Where that
+# tick completes the instrument's first live bar, it is whether the bars of
+# a downtime are counted at all.
 
 THE_TICK_GOES_ON_FIRST = 'the tick goes on before the history read has finished'
 THE_READ_FINISHES_FIRST = 'the history read finishes before the tick goes on'
 ON_THE_RUNTIMES_OWN_POOL = 'on the pool of the runtime, where nothing orders the two'
+
+
+# The bars of a downtime, and when they count.
+#
+# The runtime reports the bars of a holding's instrument to the executor from
+# the frame of a tick, whenever that frame ends on a newer bar than the last
+# frame it reported (``_dispatch_management_bar``). The executor counts a
+# reported bar once, and only if it is NEWER than the newest bar it has
+# counted for the holding (``IntentStore._advance_bars``: 'late older bars
+# cannot move the watermark backwards'; docs/STRATEGY_EXECUTION_CONTRACT.md:
+# 'Only forward observations count'). No bar that formed while the service
+# was down is newer than a live bar of the new process. So those bars count
+# towards ``max_hold_bars`` only if they are in a frame of the instrument NO
+# LATER THAN THE FIRST FRAME FROM WHICH A LIVE BAR OF IT IS REPORTED. Once a
+# live bar has been reported without them they are never counted, and the
+# count goes on by the live bars alone.
+#
+# The runtime does not decide which of the two a start is. Its tick
+# subscription is attached before the configuration is loaded; today's
+# startup asks the trader for the feed of every instrument it subscribes
+# BEFORE its history backfill begins; the bars of a holding are reported
+# whatever the state of that backfill; and it is that backfill which fetches
+# the bars of the downtime. A live one-minute bar is complete as soon as the
+# instrument has ticked in two different minutes of the new process.
+#
+# ``_a_start`` with ``down_bars`` makes, unless a test says otherwise, a start
+# in which the bars of the downtime DO count: nothing ticks until the startup
+# backfill has returned; the first tick of anything comes at second 0, which
+# opens a minute, so that no live bar is complete before second 60; and a
+# read is finished before the instrument's next tick, one step later. Every
+# figure of this file about the bars of a downtime that is not in one of the
+# three tests named below is a figure FOR THAT SCHEDULE: the exit those bars
+# make due goes out on the listing's first tick whose frame holds them -
+# second 0 or second 10, by the order of the history read - against second
+# 600 under shape 2 (ten bars to hold; 300 against 1200 for twenty).
+#
+# ``ticks_during_the_start`` makes the other starts: every instrument the
+# trader publishes ticks at the stated seconds before second 0, after the
+# startup's subscriptions and before its backfill has fetched anything.
+# Measured that way (the fourth review of U11, with ticks delivered while the
+# backfill's first request was in flight, and this revision; 768b2d5 and
+# U11's tree alike; down for fifteen bars, ten to hold, the policy recorded
+# with the holding):
+#
+#   THROUGH_A_MINUTE_BOUNDARY   Ticks 70 s and 5 s before second 0. The
+#                               listing's first live bar is complete, and
+#                               reported, before the backfill has fetched
+#                               anything: the stored bars older than it never
+#                               count, and the exit goes out after ten live
+#                               bars, second 480, in each order of the history
+#                               read. Under shape 2, with the trader still
+#                               publishing the listing: second 480 as well -
+#                               there the comparison costs that exit nothing.
+#   INSIDE_ONE_MINUTE           Ticks 40 s and 5 s before second 0. The
+#                               listing's first live bar completes on its
+#                               first tick after the backfill - the tick that
+#                               asks for the read. The read finishes first:
+#                               that frame holds the bars of the downtime, and
+#                               the exit goes out at second 0. The tick goes
+#                               on first: the live bar is reported alone, the
+#                               stored bars older than it never count, and the
+#                               exit goes out at second 540. Under shape 2,
+#                               with the trader still publishing the listing:
+#                               second 540 in each order.
+#
+# With the trader restarted as well, today's code gives the same seconds (its
+# startup asks for the listing's feed before the backfill) and shape 2 gives
+# second 600 on each of the three schedules: the listing does not tick until
+# the first reconcile pass has asked for its feed, at second 30. The tests are
+# ``test_control_a_live_bar_was_reported_first_and_the_bars_of_the_downtime_never_count``,
+# ``test_both_services_restarted_and_a_live_bar_was_reported_first`` and
+# ``test_the_race_decides_whether_the_downtime_counts_when_the_first_live_bar_completes_on_that_tick``.
+# After second 0 they tick every thirty seconds instead of every ten; their
+# seconds (480, 540, 0, and the 600 of shape 2) were measured with both.
+
+THROUGH_A_MINUTE_BOUNDARY = (70, 5)
+INSIDE_ONE_MINUTE = (40, 5)
 
 
 class _HistoryRead(concurrent.futures.Future):
@@ -497,7 +597,7 @@ def _the_previous_process(service, tmp_path, monkeypatch, clock, *, held, adopte
 def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False, numeric_ticker=True,
              max_hold_bars=None, close_by_time=None, stop_pct=None, backfill_seconds=0, down_bars=None,
              seconds=190, step=10, trader_still_publishing=False, refused_entry_at=None,
-             history_read=THE_TICK_GOES_ON_FIRST):
+             history_read=THE_TICK_GOES_ON_FIRST, ticks_during_the_start=()):
     """The strategy service starts on an entry whose conids are ``conids``,
     over the holding a previous process left behind, and runs for ``seconds``.
 
@@ -511,10 +611,23 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
         every step                  one tick of every instrument THE TRADER WAS ASKED TO PUBLISH
 
     ``backfill_seconds``: how long the startup backfill takes (nothing is
-    fetched). ``down_bars``: instead, the service was down for that many
-    one-minute bars after the entry, and the backfill is the real
+    fetched; the steps begin when it begins, so what the trader publishes
+    ticks while it runs). ``down_bars``: instead, the service was down for
+    that many one-minute bars after the entry, and the backfill is the real
     ``get_historical_data`` over the real history store, the IB link answering
-    a request for a contract with those bars; it takes no time.
+    a request for a contract with those bars; it takes no time, and the steps
+    begin when it has returned.
+
+    ``ticks_during_the_start``: with ``down_bars``, seconds BEFORE second 0 at
+    which the same happens while the service is still starting - after its
+    startup has made its subscriptions and before its history backfill has
+    fetched anything: a management pass, and one tick of every instrument the
+    trader publishes by then (no reconcile pass: that loop begins when the
+    backfill has returned). Without it a start with ``down_bars`` is one in
+    which NOTHING TICKS UNTIL THE STARTUP BACKFILL HAS RETURNED, and the first
+    tick of anything, at second 0, opens a minute: the schedule on which the
+    bars of a downtime count ('The bars of a downtime, and when they count'
+    above).
 
     ``history_read``: when the stored bars a tick asks for are read ('The
     history read and the tick' above). ``THE_TICK_GOES_ON_FIRST``, the usual
@@ -526,8 +639,10 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
     only where the store holds bars, that is with ``down_bars``.
 
     Returns what reached the broker after the start - ``sent``: (second,
-    action, symbol, quantity) - and what the start looked like."""
+    action, symbol, quantity), the second negative for a tick during the
+    start - and what the start looked like."""
     assert history_read in (THE_TICK_GOES_ON_FIRST, THE_READ_FINISHES_FIRST, ON_THE_RUNTIMES_OWN_POOL)
+    assert not ticks_during_the_start or down_bars is not None, 'a start that ticks is one with a real backfill'
     clock = [BAR + pd.Timedelta(seconds=70)]
     sdk, module = _the_previous_process(service, tmp_path, monkeypatch, clock, held=held, adopted=adopted,
                                         max_hold_bars=max_hold_bars, close_by_time=close_by_time, stop_pct=stop_pct)
@@ -570,33 +685,13 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
     async def run_the_service():
         backfilling = asyncio.Event()
         failure = []
-
-        async def backfill(retry_failed=False):
-            if real_backfill:
-                try:
-                    await the_real_backfill(retry_failed)
-                    runtime._abandon_pending_backfills('')    # what _run_services does when it returns
-                    runtime._backfill_startup_done = True
-                except Exception as ex:                   # pragma: no cover - reported below, not swallowed
-                    failure.append(repr(ex))
-            backfilling.set()                             # every startup subscription is behind us
-            await asyncio.Event().wait()                  # the thirty-second loop is driven below, on schedule
-        runtime.get_historical_data = backfill
-        trader.second = 0
-        service_task = asyncio.ensure_future(runtime.run())
-        reached = asyncio.ensure_future(backfilling.wait())
-        await asyncio.wait({service_task, reached}, return_when=asyncio.FIRST_COMPLETED)
-        assert not service_task.done(), f'the service did not start: {service_task.exception()!r}'
-        assert not failure, failure
-        loaded = runtime.get_strategy('watcher')
-        at_start = SimpleNamespace(
-            state=getattr(loaded, 'state', None),
-            routed=sorted(repr(conid) for conid, subscribers in runtime.strategies.items() if loaded in subscribers),
-            asked=sorted(conid for _, conid in trader.asked),
-            history_requested=sorted(set(HistoryLink.requested)))
         seen = orders_before
         first_reconcile = backfill_seconds + 30
-        for second in range(0, seconds + 1, step):
+
+        async def at(second):
+            """What the service does at one second of the start's timeline, the
+            tick of every published instrument, and the executor's work."""
+            nonlocal seen
             trader.second = second
             market = started_at + pd.Timedelta(seconds=second)
             clock[0] = market + pd.Timedelta(seconds=1)
@@ -624,6 +719,34 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
             sent.extend((second, call['action'], call['symbol'], call['quantity'])
                         for call in sdk.propose_calls[seen:])
             seen = len(sdk.propose_calls)
+
+        async def backfill(retry_failed=False):
+            try:
+                for before in ticks_during_the_start:     # the venue does not wait for a service that is starting
+                    await at(-before)
+                if real_backfill:
+                    await the_real_backfill(retry_failed)
+                    runtime._abandon_pending_backfills('')    # what _run_services does when it returns
+                    runtime._backfill_startup_done = True
+            except Exception as ex:                       # pragma: no cover - reported below, not swallowed
+                failure.append(repr(ex))
+            backfilling.set()                             # every startup subscription is behind us
+            await asyncio.Event().wait()                  # the thirty-second loop is driven below, on schedule
+        runtime.get_historical_data = backfill
+        trader.second = 0
+        service_task = asyncio.ensure_future(runtime.run())
+        reached = asyncio.ensure_future(backfilling.wait())
+        await asyncio.wait({service_task, reached}, return_when=asyncio.FIRST_COMPLETED)
+        assert not service_task.done(), f'the service did not start: {service_task.exception()!r}'
+        assert not failure, failure
+        loaded = runtime.get_strategy('watcher')
+        at_start = SimpleNamespace(
+            state=getattr(loaded, 'state', None),
+            routed=sorted(repr(conid) for conid, subscribers in runtime.strategies.items() if loaded in subscribers),
+            asked=sorted(conid for _, conid in trader.asked),
+            history_requested=sorted(set(HistoryLink.requested)))
+        for second in range(0, seconds + 1, step):
+            await at(second)
         for task in (service_task, reached):
             task.cancel()
         await asyncio.gather(service_task, reached, return_exceptions=True)
@@ -747,6 +870,14 @@ def test_a_bare_string_entry_that_is_then_repaired_does_not_stop_the_ticks(runni
 # is a managed holding nobody subscribes: its feed is asked for by the first
 # reconcile pass and its history is not backfilled. What each test then
 # measured is in its docstring.
+#
+# Two things about these starts are the harness's and are said where a second
+# depends on them. Unless a test says that the trader is still publishing the
+# listing, the trader has restarted as well: it publishes an instrument only
+# once this service has asked for it. And unless a test says when the listing
+# ticks while the service is starting, a start with the bars of a downtime
+# does not tick until its startup backfill has returned ('The bars of a
+# downtime, and when they count').
 
 HELD_ON_THE_LISTING = {'policy recorded with it': False, 'adopted, no recorded policy': True}
 RECORDED = HELD_ON_THE_LISTING['policy recorded with it']
@@ -792,15 +923,20 @@ class TestAfterAStartOfTheService:
     def test_the_bars_that_formed_while_the_service_was_down_count(self, service, tmp_path, monkeypatch, holding):
         """The service was down for fifteen one-minute bars and the holding was
         to be held for ten. The startup backfill fetches the history of the
-        strategy's instruments - today that includes the listing - and a
-        max_hold_bars exit counts the bars it finds in the frame: it is due on
-        the first tick of the listing whose frame holds the bars of the
-        downtime. That is its first tick after the start or its second, and
-        the runtime does not decide which ('The history read and the tick').
-        Stated here for the usual order, the tick going on first: the second
-        tick, which is second 10 on this schedule. The other order and the
-        runtime's own pool are stated by
-        ``test_the_runtime_does_not_decide_which_of_the_first_two_ticks_carries_that_exit``.
+        strategy's instruments - today that includes the listing - and the
+        bars of the downtime count towards max_hold_bars WHEN THEY ARE IN A
+        FRAME OF THE LISTING BEFORE A LIVE BAR OF IT IS REPORTED ('The bars of
+        a downtime, and when they count'). This start is one in which they
+        are: nothing ticks until the startup backfill has returned. The exit
+        is then due on the listing's first tick whose frame holds them - its
+        first tick after the start or its second, by the order of the history
+        read ('The history read and the tick'). Stated here for the usual
+        order, the tick going on first: the second tick, which is second 10
+        on this schedule. The other order and the runtime's own pool are
+        stated by
+        ``test_the_runtime_does_not_decide_which_of_the_first_two_ticks_carries_that_exit``;
+        a start in which a live bar of the listing is reported first, by
+        ``test_control_a_live_bar_was_reported_first_and_the_bars_of_the_downtime_never_count``.
         Shape 2: history requested for 1111, 2222, 3333 only, and the exit at
         second 600 in either order."""
         seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
@@ -811,20 +947,30 @@ class TestAfterAStartOfTheService:
 
     def test_the_bars_that_formed_while_the_service_was_down_count_towards_a_longer_hold(
             self, service, tmp_path, monkeypatch):
-        """Down for fifteen bars, twenty to hold: five more bars after the
-        start. Shape 2: second 1200."""
+        """Down for fifteen bars, twenty to hold, on the same schedule: nothing
+        ticks until the startup backfill has returned, so the fifteen count,
+        and five more bars after the start make twenty. Shape 2: second 1200."""
         seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
                         adopted=RECORDED, max_hold_bars=20, down_bars=15, seconds=310)
         assert seen.sent == [(300, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
 
     def test_only_the_strategy_service_restarted_and_the_trader_still_publishes_the_listing(
             self, service, tmp_path, monkeypatch):
-        """The feed never stopped, so only the count is in play: fifteen bars
-        formed while the strategy service was down and ten were to be held.
-        As above, the exit is due on the listing's first tick after the start
-        whose frame holds those bars, and it is stated for the usual order,
-        the tick going on first: the second tick, second 10 on this schedule
-        (second 0 in the other order). Shape 2: second 600 in either order."""
+        """The trader still publishes the listing, so nobody has to ask for
+        its feed again and only the count is in play: fifteen bars formed
+        while the strategy service was down and ten were to be held. In THIS
+        start the listing's first tick in the new process nevertheless comes
+        after the startup backfill has returned - nothing ticks while the
+        service starts - so the bars of the downtime count, as above, and the
+        exit is due on the listing's first tick whose frame holds them.
+        Stated for the usual order, the tick going on first: the second tick,
+        second 10 on this schedule (second 0 in the other order). Shape 2:
+        second 600 in either order.
+
+        A trader that goes on publishing also ticks WHILE the service starts.
+        That start is
+        ``test_control_a_live_bar_was_reported_first_and_the_bars_of_the_downtime_never_count``:
+        second 480, today and under shape 2 alike."""
         seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
                         adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=20, trader_still_publishing=True,
                         history_read=THE_TICK_GOES_ON_FIRST)
@@ -835,18 +981,22 @@ class TestAfterAStartOfTheService:
         ids=[THE_TICK_GOES_ON_FIRST, THE_READ_FINISHES_FIRST, ON_THE_RUNTIMES_OWN_POOL])
     def test_the_runtime_does_not_decide_which_of_the_first_two_ticks_carries_that_exit(
             self, service, tmp_path, monkeypatch, history_read, one_of):
-        """Which tick it is, in the state of the first of the three tests
-        above: down for fifteen bars, ten to hold, the policy recorded with
-        the holding. The three cases differ only in when the stored bars a
-        tick asks for are read ('The history read and the tick').
+        """Which tick it is, in the state and on the schedule of the first of
+        the three tests above: down for fifteen bars, ten to hold, the policy
+        recorded with the holding, and nothing ticking until the startup
+        backfill has returned. The three cases differ only in when the stored
+        bars a tick asks for are read ('The history read and the tick').
 
         With the tick going on first the exit is on the listing's second tick
         after the start, second 10 on this schedule; with the read finishing
         first, on its first tick, second 0. The third case leaves the read to
         the runtime's own pool threads, as the service does, and what can be
-        stated for it is what the runtime decides and no more: one of the
-        two. The 10 of the tests above is therefore the usual order of a race
-        and not a property of the runtime, and no more is the 0.
+        stated for it is what the runtime decides ON THIS SCHEDULE and no
+        more: one of the two. The 10 of the tests above is therefore the
+        usual order of a race and not a property of the runtime, and no more
+        is the 0. On another schedule the same race decides more than which
+        of two neighbouring ticks:
+        ``test_the_race_decides_whether_the_downtime_counts_when_the_first_live_bar_completes_on_that_tick``.
 
         The two decided cases fail when a change moves the exit to another
         tick in their order. The third cannot tell the two ticks apart; it
@@ -864,6 +1014,98 @@ class TestAfterAStartOfTheService:
         seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
                         adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=20, history_read=history_read)
         assert seen.at_start.history_requested == [1111, 2222, 3333, NUMERIC]
+        assert _exited(seen, 'RIO', 5.0), seen                # one SELL RIO 5, and the holding is gone
+        (second, *_), = seen.sent
+        assert second in one_of, seen
+
+    @pytest.mark.parametrize('history_read', [
+        THE_TICK_GOES_ON_FIRST, THE_READ_FINISHES_FIRST, ON_THE_RUNTIMES_OWN_POOL])
+    def test_control_a_live_bar_was_reported_first_and_the_bars_of_the_downtime_never_count(
+            self, service, tmp_path, monkeypatch, history_read):
+        """The other schedule of a start, and a CONTROL for shape 2 (the same
+        with the comparison as without it). The state is that of
+        ``test_only_the_strategy_service_restarted_and_the_trader_still_publishes_the_listing``:
+        fifteen bars formed while the strategy service was down, ten were to
+        be held, and the trader goes on publishing the listing. Here the
+        listing also ticks WHILE THE SERVICE STARTS - 70 s and 5 s before
+        second 0, through a minute boundary, after the startup's subscriptions
+        and before its backfill has fetched anything. Its first live bar is
+        then complete, and reported, before the bars of the downtime are in
+        any frame. The bars older than it are fetched and stored all the
+        same, and are in the listing's frames from its first or its second
+        tick after the backfill - and they are never counted ('The bars of a
+        downtime, and when they count'): the exit goes out after ten bars of
+        the new process's own, at second 480, whenever the history is read -
+        where the start that does not tick until the backfill has returned
+        gives second 10 or second 0.
+
+        Shape 2: second 480 in each order (measured): the history it does not
+        backfill for the listing is history that does not count here.
+        768b2d5, the tree unit U11 started from (measured, this file in a
+        worktree of it): second 480 in each of the three orders, as on U11's
+        own tree. The fourth review of U11 measured the same on both trees
+        and on shape 2 with the two ticks delivered while the backfill's
+        first request was in flight."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=490, step=30,
+                        trader_still_publishing=True, ticks_during_the_start=THROUGH_A_MINUTE_BOUNDARY,
+                        history_read=history_read)
+        assert seen.sent == [(480, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+
+    def test_both_services_restarted_and_a_live_bar_was_reported_first(self, service, tmp_path, monkeypatch):
+        """The same ticks with the trader restarted as well. Today the
+        startup's subscription is what asks the trader for the listing's
+        feed, before the backfill, so the listing ticks through the same
+        minute boundary while the service starts and the exit goes out at
+        the same second 480: the bars of the downtime do not count here
+        either. Stated for the usual order of the history read; the second
+        does not depend on it (measured in each).
+
+        Shape 2: second 600 (measured). The listing does not tick until the
+        first reconcile pass has asked for its feed, at second 30, so the
+        ten bars it holds for begin later - the feed, as in the first tests
+        of this class, and no longer the count: 120 s here, where the start
+        that does not tick until the backfill has returned gives 590 or 600.
+        768b2d5 (measured): second 480."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=490, step=30,
+                        ticks_during_the_start=THROUGH_A_MINUTE_BOUNDARY)
+        assert seen.trader.first_asked(NUMERIC) == 0, 'its feed is asked for by the startup'
+        assert seen.sent == [(480, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+
+    @pytest.mark.parametrize('history_read, one_of', [
+        (THE_TICK_GOES_ON_FIRST, {540}), (THE_READ_FINISHES_FIRST, {0}), (ON_THE_RUNTIMES_OWN_POOL, {0, 540})],
+        ids=[f'{THE_TICK_GOES_ON_FIRST} (a control: the same under shape 2)', THE_READ_FINISHES_FIRST,
+             f'{ON_THE_RUNTIMES_OWN_POOL} (a control as well: second 540 under shape 2)'])
+    def test_the_race_decides_whether_the_downtime_counts_when_the_first_live_bar_completes_on_that_tick(
+            self, service, tmp_path, monkeypatch, history_read, one_of):
+        """The state of the control above (only the strategy service
+        restarted, the trader still publishing the listing), the listing
+        ticking 40 s and 5 s before second 0: inside one minute, so that its
+        first live bar completes on its first tick after the startup backfill
+        - the very tick that asks for the read of the stored bars. The three
+        cases differ only in when that read is done ('The history read and
+        the tick').
+
+        With the read finishing first, that tick's frame holds the bars of
+        the downtime - the live bar is the last of the fifteen - and all are
+        counted: the exit goes out at once, second 0. With the tick going on
+        first its frame holds the live bar alone: that bar is reported, the
+        fourteen before it are older and are never counted, and the exit
+        goes out after ten bars of the new process's own, second 540. Over
+        the runtime's own pool it is one of the two. So here the race is not
+        between two neighbouring ticks of the listing: it decides whether
+        the downtime counts at all, which is nine minutes on this schedule.
+
+        Shape 2: second 540 in each order (measured), so only the case in
+        which the read finishes first tells it from today's code. 768b2d5
+        (measured, this file in a worktree of it): second 540 and second 0
+        in the two decided orders, as on U11's own tree; over its own pool,
+        second 540 in 60 starts of 60 (machine load about 55)."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=550, step=30,
+                        trader_still_publishing=True, ticks_during_the_start=INSIDE_ONE_MINUTE,
+                        history_read=history_read)
         assert _exited(seen, 'RIO', 5.0), seen                # one SELL RIO 5, and the holding is gone
         (second, *_), = seen.sent
         assert second in one_of, seen
