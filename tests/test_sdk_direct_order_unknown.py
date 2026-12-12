@@ -248,7 +248,7 @@ def test_whatever_the_answer_the_cli_sends_the_order_once(side, json_mode, answe
     argv = [side, 'BHP', '--limit', '41.5', '--quantity', '300', '--exchange', 'ASX', '--currency', 'AUD']
     result = run_mmr((['--json'] if json_mode else []) + argv, sdk)
     assert len(rpc.made('place_order_simple')) == 1
-    assert result.returncode == (0 if answer == 'placed' else 1)
+    assert result.returncode == (0 if ANSWERS[answer]().is_success() else 1)
 
 
 # --------------------------------------------------------------------------- a close is a direct order too
@@ -299,7 +299,7 @@ def test_whatever_the_answer_a_close_is_sent_once(named, answer):
     result = run_mmr(argv, sdk_over(rpc))
     assert rpc.orders == [closing_order]
     assert rpc.more_than_reads == ['place_order_simple']
-    assert result.returncode == (0 if answer == 'placed' else 1)
+    assert result.returncode == (0 if ANSWERS[answer]().is_success() else 1)
 
 
 # What a failure is answered WITH is the server's to choose, and a second attempt
@@ -383,7 +383,7 @@ def test_whatever_the_answer_closing_everything_sends_each_close_once(answer):
     result = run_mmr(['close-all-positions', '--yes'], sdk_over(rpc))
     assert sorted(rpc.orders, key=lambda order: order.con_id) == sorted(EVERY_CLOSE, key=lambda order: order.con_id)
     assert rpc.more_than_reads == ['cancel_all'] + ['place_order_simple'] * len(BOOK)
-    assert result.returncode == (0 if answer == 'placed' else 1)
+    assert result.returncode == (0 if ANSWERS[answer]().is_success() else 1)
 
 
 # Found while writing the tests above that draw the words of a failure: the CLI

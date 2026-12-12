@@ -1273,17 +1273,41 @@ def _the_reduction_placed_the_opening_refused() -> SuccessFail:
     return result
 
 
+def _the_trade() -> SimpleNamespace:
+    """As much of the Trade a placement answers with as the CLI reads: its order id
+    and the broker's status."""
+    return SimpleNamespace(order=SimpleNamespace(orderId=1090), orderStatus=SimpleNamespace(status='Submitted'), log=[])
+
+
+def _replaced_a_working_exit() -> SuccessFail:
+    placed = SuccessFail.success(obj=_the_trade())
+    placed.warnings = ['cancelled working exit 1088 (STP SELL 100 @ 10.46) to stay within the position']
+    return placed
+
+
 # The KINDS of answer trader_service has for an order it was handed, each made
 # anew when it is asked for. "The order is sent once, whatever came back" is
 # stated over these for every command that sends one - `buy` / `sell`, `close`,
 # and every close of `close-all-positions`: a second attempt after "failed" has
 # sent a second order whenever the first failure was an UNKNOWN or a PARTIAL.
+#
+# The first five are the kinds. The other four are the same verdicts carrying
+# what an answer can carry BESIDES a verdict and its words - the trade, the
+# working exits the placement replaced, the exception the server had - and a
+# refusal in words that are none of the first five's: a second attempt keyed on
+# any of those is the same duplicate. (Whether a kind is a success is asked of
+# the answer, ``ANSWERS[kind]().is_success()``, not read off its name.)
 ANSWERS = {
     'placed': lambda: SuccessFail.success(),
     'refused, nothing sent': lambda: SuccessFail.never_sent(error='refused: position concentration 14.2% exceeds 10%'),
     'the reduction placed, the opening refused': _the_reduction_placed_the_opening_refused,
     'unknown: the server said so': lambda: SuccessFail.fail(error='UNKNOWN: the broker receipt was not recorded'),
     'failed for no stated reason': lambda: SuccessFail.fail(),
+    'placed, and the trade came back': lambda: SuccessFail.success(obj=_the_trade()),
+    'placed, and it replaced a working exit': _replaced_a_working_exit,
+    'rejected, in the words of the broker': lambda: SuccessFail.fail(error='REJECTED: broker error 201 - Order rejected'),
+    'failed, and the exception came back': lambda: SuccessFail.fail(
+        error='the order journal could not be written', exception=RuntimeError('the order journal could not be written')),
 }
 
 
