@@ -37,7 +37,8 @@ sequences of requests. This file holds what the repair itself could get wrong:
   3. the sentence - it adds no word a reader files a reply by, checked on the
      classifiers themselves and through the real ``MMR.approve`` and
      ``AutoExecutor``;
-  4. the restore - two exits, and three, that cannot all go back;
+  4. the restore - two exits, and three, that cannot all go back; an order it
+     cancels that it had not placed; a read of its own that fails;
   5. the position-crossing order - two passes through the chokepoint, one
      placement, through both doors and whatever becomes of its opening half;
   6. two requests at once - a close that ARRIVES while another task owns the
@@ -1023,6 +1024,146 @@ async def test_three_alternatives_put_back_one_after_the_other_leave_one_and_the
         assert [(s.order_type, broker.status(s.order_id)) for s in put_back] == [
             ('STP', 'Cancelled'), ('LMT', 'Cancelled'), ('TRAIL', 'Submitted')]
         assert not any(names_order(result.error, s.order_id) for s in put_back[:2])
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+def _refused_and_still_counted(broker):
+    """A replacement that is REJECTED for `protect` and still live for everything else: its
+    status is ``ValidationError`` with a hard validation message (321 "Missing order
+    exchange", the shape of tests/test_protect_acceptance.py). The verdict `protect` waits for
+    reads that as a rejection of an order that never worked (``order_acceptance.classify``);
+    it is not one of the statuses that end an order, so until something cancels it the order
+    still counts as a working reduction of its 100 shares for reduction coordination. (Which
+    notices leave an order alive is the owner's decision N3; this is the code as it stands.)"""
+    return broker.reject(status='ValidationError', code=321,
+                         message="Error validating request.-'PlaceOrder(3)' : cause - Missing order exchange")
+
+
+@pytest.mark.asyncio
+async def test_a_restore_that_cancels_an_order_it_had_not_placed_says_so_and_leaves_nothing_behind(tmp_path, caplog):
+    """The operator's stop for 100 is working; a trailing stop for 100 replaces it and is
+    refused with a validation error. The stop is put back - and to make room for it,
+    coordination cancels the one order of the caller's that is in its way: the refused
+    trailing stop itself, which still counted as working. That cancel is the restore's own
+    doing, though not of an order it had placed, so no id moves from "re-placed" to "lost";
+    it is said, at WARNING, and it is read by the restore, not left on record.
+
+    Left there, a later request refused before the chokepoint - for another instrument -
+    put the REJECTED trailing stop back, and that re-placement cancelled the stop which had
+    just been restored: four orders and three cancels for two requests, and the position
+    behind an order the broker had already refused once. Here: three orders, two cancels,
+    and the stop is what is working."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id = await _protect(stack)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', _refused_and_still_counted(broker))
+        caplog.set_level(logging.WARNING)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        (trail,) = [s for s in broker.sent if s.order_type == 'TRAIL']
+        (back,) = broker.working(audit())
+        assert not result.is_success()
+        assert f'IB REJECTED protective TRAIL SELL 100 AUDIT (order {trail.order_id})' in result.error
+        assert 'Missing order exchange' in result.error
+        assert f'Previous protective order(s) re-placed as [{back.order_id}].' in result.error
+        assert 'COULD NOT BE RESTORED' not in result.error
+        assert (back.order_type, back.quantity, back.aux_price) == ('STP', 100.0, 8.25)
+        assert back.order_id not in (stop_id, trail.order_id)
+        # the cancel the restore caused: of the refused replacement, and nothing else
+        assert broker.cancels == [stop_id, trail.order_id] and broker.status(trail.order_id) == 'Cancelled'
+        (line,) = _logged(caplog, logging.WARNING, 'which this restore had not placed')
+        assert f'cancelled working order {trail.order_id} (TRAIL SELL)' in line
+        assert _logged(caplog, logging.ERROR, 'CANCELLED again') == []          # nothing it re-placed was lost
+        assert _record(stack) == [] and _lock_is_free(stack)
+
+        # a later request, refused before the chokepoint: nothing is sent for the record of
+        # that cancel, and the restored stop stays where it is
+        caplog.clear()
+        later = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP')        # no stop price
+        assert not later.is_success() and 'structurally malformed' in later.error
+        assert not names_order(later, trail.order_id) and 're-placed' not in later.error
+        assert [(s.order_type, s.action, s.quantity) for s in broker.sent] == [
+            ('STP', 'SELL', 100.0), ('TRAIL', 'SELL', 100.0), ('STP', 'SELL', 100.0)]
+        assert broker.cancels == [stop_id, trail.order_id]
+        assert [s.order_id for s in broker.working(audit())] == [back.order_id] and broker.working(other()) == []
+        assert _never_accounted_for(caplog) == []
+    finally:
+        stack.close()
+
+
+# the replacement the broker refuses -> does the restore's own re-placement cancel it
+REFUSED_REPLACEMENTS = {
+    'ended-by-the-broker': (lambda broker: broker.reject(), False),
+    'refused-and-still-counted': (_refused_and_still_counted, True),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('replacement', list(REFUSED_REPLACEMENTS))
+async def test_a_restore_that_cannot_read_what_it_cancelled_still_says_what_it_put_back(
+        tmp_path, caplog, replacement):
+    """The restore's last step reads the record of what its own re-placements cancelled. It
+    is extra information on a reply that is already known - the stop IS back - so when that
+    read fails the reply still says so: "re-placed as [n]", with n working. An exception out
+    of the restore would have replaced that reply with one that tells the operator the stop
+    is gone.
+
+    What could not be read is not acted on afterwards either. When the re-placement had
+    cancelled the refused replacement, that cancel is still on record: the next workflow
+    throws it away with one ERROR line and re-places nothing for it."""
+    verdict, cancels_the_replacement = REFUSED_REPLACEMENTS[replacement]
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    trader, broker = stack.trader, stack.broker
+    try:
+        stop_id = await _protect(stack)
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', verdict(broker))
+        read, restore, restoring = trader.executioner.pop_displaced, trader._restore_displaced, []
+
+        def unreadable_inside_the_restore():
+            if restoring:
+                raise RuntimeError('the record cannot be read')
+            return read()
+
+        async def watched_restore(displaced):
+            restoring.append(len(displaced))
+            try:
+                return await restore(displaced)
+            finally:
+                restoring.clear()
+
+        trader.executioner.pop_displaced = unreadable_inside_the_restore
+        trader._restore_displaced = watched_restore
+        caplog.set_level(logging.ERROR)
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        (trail,) = [s for s in broker.sent if s.order_type == 'TRAIL']
+        (back,) = broker.working(audit())
+        assert not result.is_success()
+        assert f'IB REJECTED protective TRAIL SELL 100 AUDIT (order {trail.order_id})' in result.error
+        assert result.error.endswith(f' Previous protective order(s) re-placed as [{back.order_id}].')
+        assert (back.order_type, back.quantity, back.aux_price) == ('STP', 100.0, 8.25)
+        assert 'the record cannot be read' not in result.error and 'NOT re-placed' not in result.error
+        assert _logged(caplog, logging.ERROR, 'could not read what restoring the displaced protective orders cancelled')
+        assert broker.cancels == [stop_id] + ([trail.order_id] if cancels_the_replacement else [])
+        assert _record(stack) == ([('AUDIT', trail.order_id)] if cancels_the_replacement else [])
+        assert _lock_is_free(stack)
+
+        # the next request is served; what the restore could not read is thrown away, not re-placed
+        del trader.executioner.pop_displaced, trader._restore_displaced
+        caplog.clear()
+        sent = len(broker.sent)
+        later = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP')        # no stop price
+        assert not later.is_success() and 'structurally malformed' in later.error
+        assert _sent(stack, sent) == [] and not names_order(later, trail.order_id)
+        assert [s.order_id for s in broker.working(audit())] == [back.order_id]
+        thrown_away = _never_accounted_for(caplog)
+        assert len(thrown_away) == (1 if cancels_the_replacement else 0)
+        assert all(f'(order {trail.order_id})' in line.getMessage() for line in thrown_away)
         assert _record(stack) == [] and _lock_is_free(stack)
     finally:
         stack.close()

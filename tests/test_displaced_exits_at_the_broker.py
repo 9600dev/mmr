@@ -21,8 +21,8 @@ and the durable intent journal above it are the real ones):
 what is left at the exchange for the two instruments when the scenario ends;
 ``replies`` is the success of each request in turn.
 
-THE RESULT OF THE COMPARISON. 67 scenarios, 146 requests; 131 orders at the
-broker and 56 cancels on the tree with the repairs, 135 and 57 on the tree
+THE RESULT OF THE COMPARISON. 68 scenarios, 149 requests; 134 orders at the
+broker and 58 cancels on the tree with the repairs, 139 and 60 on the tree
 before them. In 63 of the scenarios everything the broker saw is identical on
 both trees - every order in every field, the cancels and their order, the
 status each order ends in, the book that is left working, the positions - and
@@ -38,10 +38,11 @@ nothing - with the same orders, cancels, intent and proposal status and
 journal row on both; that stack is kept in
 tests/test_displaced_record_one_placement.py.)
 
-THE FOUR THAT DIFFER are the ones the repairs exist for, and they differ in
+THE FIVE THAT DIFFER are the ones the repairs exist for, and they differ in
 one direction only: an order the base tree SENT, which no request had asked
 for, is not sent. They are marked ``replayed_before`` with the order the base
-tree put at the broker:
+tree put at the broker (G13 is the review's: the one scenario of its own
+thirty-one that differed, added here afterwards):
 
   * G01: a refused `protect` of another instrument re-placed the stop an
     earlier approve had cancelled - on a position that had gone flat;
@@ -56,18 +57,25 @@ tree put at the broker:
     back what it cancelled is the owner's decision N1;
   * G04: a restore whose second re-placement cancelled its first left THAT
     cancel on record; a later refused request re-placed the leg a third time,
-    and its coordination cancelled the take-profit that was working.
+    and its coordination cancelled the take-profit that was working;
+  * G13: the same for a cancel of an order the restore had NOT placed. A
+    trailing stop that replaces the stop is refused with a validation error
+    which leaves its status at ``ValidationError``: rejected for `protect`,
+    still a working reduction for coordination, so putting the stop back
+    cancels it. That cancel stayed on record; a later refused request
+    re-placed the REJECTED trailing stop, and its coordination cancelled the
+    stop that had just been put back. Here the stop is what stays working.
 
 Nothing is sent on the tree with the repairs that the base tree did not send,
 no working order is cancelled there that stays working on the base tree (in
-G04 it is the base tree that cancels one more), and no exit the base tree
-sends is missing: in each of the four, the orders the requests themselves
+G04 and G13 it is the base tree that cancels one more), and no exit the base
+tree sends is missing: in each of the five, the orders the requests themselves
 asked for are the same on both trees.
 
 To repeat it for a later change to these paths: run this file before and
 after. Every scenario without ``replayed_before`` passes on d0959c5 as it does
-here; the four with it fail there on exactly the replayed order (and, G04, the
-cancel it caused).
+here; the five with it fail there on exactly the replayed order (and, G04 and
+G13, the cancel it caused).
 """
 import asyncio
 import datetime as dt
@@ -745,6 +753,21 @@ async def _(run):
     await run.emergency(other(), 40, 'orb_audit')
 
 
+@scenario('G13 after a restore cancelled the refused replacement: a refused protect elsewhere sends nothing',
+          held=100, other_held=50, cancels=[1, 2], replies=[True, False, False], sent=[
+              stp('AUDIT', 'SELL', 100, 8.25), trail('AUDIT', 'SELL', 100, 5.5), stp('AUDIT', 'SELL', 100, 8.25)],
+          working=[('AUDIT', 'SELL', 100.0, 'STP')], replayed_before=trail('AUDIT', 'SELL', 100, 5.5))
+async def _(run):
+    # The replacement is refused with a validation error that leaves its status at
+    # ValidationError: rejected for `protect`, still a working reduction for coordination.
+    # Putting the stop back cancels it - a cancel of an order the restore had not placed.
+    await run.protect(audit(), 'SELL', 100)
+    run.broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', run.broker.reject(
+        status='ValidationError', code=321, message='Error validating request: Missing order exchange'))
+    await run.protect(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+    await run.do(run.api.place_standalone_order(other(), 'SELL', 50, 'STP'))          # no stop price
+
+
 @scenario('G09 a refused approve close, then an emergency close of the same position', held=100, cancels=[1],
           replies=[True, False, True], sent=[stp('AUDIT', 'SELL', 100, 8.25, owner='orb_audit'),
                                              mkt('AUDIT', 'SELL', 100, owner='orb_audit')],
@@ -794,11 +817,11 @@ def test_what_reaches_the_broker(name, tmp_path, monkeypatch):
 def test_the_set_is_the_one_that_was_compared():
     """The size of the comparison the module docstring reports. A scenario dropped from it,
     or one more marked as differing, would otherwise go unnoticed."""
-    assert len(SCENARIOS) == 67
-    assert sum(len(sent) for _f, _k, sent, *_rest in SCENARIOS.values()) == 131
-    assert sum(len(cancels) for _f, _k, _s, cancels, *_rest in SCENARIOS.values()) == 56
+    assert len(SCENARIOS) == 68
+    assert sum(len(sent) for _f, _k, sent, *_rest in SCENARIOS.values()) == 134
+    assert sum(len(cancels) for _f, _k, _s, cancels, *_rest in SCENARIOS.values()) == 58
     differing = sorted(name for name, row in SCENARIOS.items() if row[6] is not None)
-    assert [name[:3] for name in differing] == ['G01', 'G02', 'G03', 'G04']
+    assert [name[:3] for name in differing] == ['G01', 'G02', 'G03', 'G04', 'G13']
     # what the base tree replayed was a copy of an order the scenario itself had placed
     # earlier and a later request of it had cancelled
     for name in differing:
