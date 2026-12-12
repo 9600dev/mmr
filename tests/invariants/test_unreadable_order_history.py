@@ -51,6 +51,11 @@ it out or default it - which is the change these properties stand in front of.
      that will rest, one for a single share, an option, a listing in another
      currency. That crossing is
      ``tests/invariants/test_unreadable_order_history_at_the_broker.py``.
+     (Since the third review it also holds: an order that a human has
+     approved, with the proposal gate on; a future and an option on it; an
+     instrument of every security type; a Trader that is on the paper
+     account; every kind as a first order in each of the nine ways; and the
+     same order asked for again while a read of its history is still slow.)
   6. And however LONG the outage lasts - in orders and in time. An order is
      "of the outage" for as long as the history cannot be read: the twentieth
      as much as the second, an hour after the store went down as much as

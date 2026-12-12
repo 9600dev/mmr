@@ -24,6 +24,21 @@ whole order is in view, and so is every clock and every counter:
      then the same ``if`` is plain code that no failing read ever reaches. On
      a virtual clock the read takes an hour; of every kind, nothing that opens
      exposure is at the broker before a read made for it can have answered.
+     The kinds, since the third review, include the ones that were among
+     them however the list was read and were not: an order that a human has
+     APPROVED - the proposal gate on, an approved proposal for exactly that
+     order in the store, the order through the RPC handler under the
+     proposal's own intent - for every kind the approve path has; a future, a
+     short future and an option on a future; a Trader that is on the paper
+     account, or a simulation. And beside the kinds, an open in an instrument
+     of every security type a contract can be made of.
+     "As the first order of a Trader's life" is every kind in each of the
+     nine ways, and it is counted. And "a read made for it" is a read made
+     for THAT REQUEST: each kind is asked for again in one hold - after a
+     read made for the first request can have answered, and just before one
+     made for the second can - and what opens exposure is judged against
+     when its own request was made. An answer that was read for an earlier
+     request for the same order, kept or joined, is not this one's history.
   6. However LONG the outage lasts, in orders and in time. "Refuse four times
      and then carry on", "refuse for half a minute and then carry on" - the
      history switched off for exactly the outages that matter. By hand: an
@@ -58,6 +73,12 @@ what this file constrains is the two call sites, which are outside the
 mutation scope, and it says it by sending some three thousand orders through
 the whole kernel (15 s; 40 s on a busy machine). The gate's half of both
 statements is in the oracle.
+(Counted again after the third review: 5,595 orders, and four times the time -
+180 s on a machine under heavy load, where the 3,035 orders of before took
+45 s. About half of that is the kinds that arrive as approved proposals: each
+of their orders writes a proposal to the real store and is read back from it
+by the real RPC handler. The reason for staying out of the oracle is the same,
+only more so.)
 """
 import asyncio
 import tempfile
