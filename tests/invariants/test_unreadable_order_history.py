@@ -82,6 +82,18 @@ it out or default it - which is the change these properties stand in front of.
        ``Signal``, a ``Signal`` carries the instant it was built, and a cure
        that compares those dates needs no clock of its own. So the orders of
        an outage are signals built when they arrive, on the clocks that moved.
+       And a clock that an object of the order path KEEPS is moved (since
+       the fourth review). A clock need not be looked up when it is read:
+       an object can be handed one when it is built and keep it
+       (``self._clock = time.monotonic``), and a cure that asks its
+       executioner how long the gate has been failing asks no global. So
+       the Trader of every such statement - its gate, its executioner, its
+       journal - is built while the clocks are installed, as the gate of
+       the statements at the gate always was. Moved since then as well: the
+       wall clock that a module bound to a name of its own when it was
+       imported (``_now = dt.datetime.now``), and the functions of ``time``
+       that read the wall clock in C when they are not told a time
+       (``time.localtime()``, ``time.strftime(format)``).
      What is NOT examined, so that nobody reads more into this than it holds:
      patience longer than that. A cure that carries on without the history
      after the 301st refused order or the eighth day at the gate - the 101st
@@ -96,16 +108,21 @@ it out or default it - which is the change these properties stand in front of.
        from a wall clock that is not read through a module's own global -
        ``datetime`` imported inside the function that asks, the class
        reached through an object (``type(since).now()``), a ``now`` that
-       was bound when its module was imported in any way but as a
-       dataclass's default (a default argument, an attribute of a class);
+       was bound when its module was imported in any way but to a name of
+       the module's own or as a dataclass's default (a default argument, an
+       attribute of a class, the argument of a call);
+       from a clock that an object keeps which was built when its module
+       was imported, or otherwise before the clocks were installed;
        or from a clock that is not Python's - ``pandas.Timestamp.now()``,
        the database's own ``now()``, a file's modification time.
      The first and the second were each shown to pass, with one real wait of
      31 seconds. ``tests/test_outage_clock_census.py`` lists the places
      where the order path lives that reach such a clock in a way that can
      be seen in the source - a timer thread; the wall clock imported where
-     it is used, reached through an object or bound at import; the clock
-     of ``pandas`` - and fails when one is added. A ``sleep`` or a timeout
+     it is used or reached through an object; a clock bound at import in
+     any way the clocks do not move; a clock that an object keeps from when
+     it was built, whenever that is; the clock of ``pandas`` - and fails
+     when one is added. A ``sleep`` or a timeout
      in a thread, the database's ``now()`` and the time of a file are not
      on it. It is a list for a reader, not a statement about an outage.
 
@@ -118,7 +135,9 @@ Not stated here: a TRUNCATED history (fewer rows than exist) - the gate cannot
 tell it from a quieter day, so no property of the gate can forbid it.
 """
 import asyncio
+import contextlib
 import datetime as dt
+import functools
 import sqlite3
 import sys
 from types import SimpleNamespace
@@ -1467,6 +1486,9 @@ def _the_clocks():
     order paths, the RPC handler and the event store read it. And as THIS file
     reads it, so that a submission made "just now", and the hour and the day
     the store's own record is counted over, are on the gate's clock."""
+    if _INSTALLED_BEFORE_THE_TRADER_WAS_BUILT:
+        # (the fourth review) the statement installed them before it built its Trader: these are the ones
+        return contextlib.nullcontext(_INSTALLED_BEFORE_THE_TRADER_WAS_BUILT[-1])
     return LaterClocks(gate_module, runtime_module, executioner_module, api_module, event_store_module,
                        sys.modules[__name__], packages=(trader_package,))
 
@@ -1520,6 +1542,45 @@ def test_the_clocks_that_are_moved_are_the_wall_clock_of_every_module_of_the_pac
         'orders of a long outage would all carry the instant it began')
     assert (the_real_wall_clock() - began).total_seconds() < 600.0, 'the real wall clock was moved'
     assert all(getattr(module, name) in (dt, dt.datetime) for module, name in holders), 'the clocks were left behind'
+
+
+# ... and, since the fourth review, the clocks an OBJECT of the order path keeps
+# from the moment it was built. A clock need not be looked up when it is read:
+# an object can be handed one when it is built and keep it (``self._clock =
+# clock or time.monotonic`` - trader/trading/portfolio_risk.py does), and no
+# global is asked again. Every statement about a long outage through the real
+# Trader built its Trader FIRST and installed the clocks afterwards. The
+# executioner of such a Trader, keeping ``time.monotonic`` from its constructor
+# on, held the real one: both order paths asked it how long the gate had been
+# failing, re-raised for half a minute and approved after that - and passed
+# every statement, because the day that went by on every clock went by on
+# every clock but that one.
+#
+# So the Trader of such a statement - and with it its gate, its executioner,
+# its journal and its tracker - is built while the clocks are installed
+# (``_built_under_the_clocks``), and
+# tests/invariants/test_unreadable_order_history_at_the_broker.py holds each of
+# those statements to it. (At the gate, above and below, the gate always was:
+# ``RiskGate(limits, store)`` stands inside the ``with``.)
+
+#: The clocks that are installed right now by a statement that installed them before it built its Trader.
+_INSTALLED_BEFORE_THE_TRADER_WAS_BUILT = []
+
+
+def _built_under_the_clocks(statement):
+    """``statement`` (a coroutine function: a test, or what a drawn test
+    runs), with the clocks installed BEFORE its first line - and so before it
+    builds its Trader. The ``with _the_clocks() as clocks:`` inside it is
+    handed these same clocks, and they are taken out when it has ended."""
+    @functools.wraps(statement)
+    async def under_the_clocks(*args, **kwargs):
+        with _the_clocks() as clocks:
+            _INSTALLED_BEFORE_THE_TRADER_WAS_BUILT.append(clocks)
+            try:
+                return await statement(*args, **kwargs)
+            finally:
+                _INSTALLED_BEFORE_THE_TRADER_WAS_BUILT.pop()
+    return under_the_clocks
 
 
 _WITH_AND_WITHOUT_THE_CAPS = pytest.mark.parametrize('caps', [
