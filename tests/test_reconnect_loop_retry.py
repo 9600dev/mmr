@@ -26,9 +26,14 @@ minutes takes milliseconds and its instants are exact.
 import asyncio
 import datetime
 import logging
+import pathlib
+import tempfile
 from types import SimpleNamespace
 
+import backoff._sync
 import pytest
+from hypothesis import Phase, example, given, settings
+from hypothesis import strategies as st
 
 from reconnect_harness import CLIENT_ID, CLIENT_ID_IN_USE, LinkWorld, stock
 
@@ -1201,3 +1206,241 @@ def test_a_trader_that_was_let_in_and_lost_the_connection_during_setup_is_told_3
     assert world.set_up() and not world.reconnecting() and world.errors == []
     assert gateway.session.streams() == {NVDA.conId: 1}
 
+
+# ... and the rule. The examples above hold one state at a time (and one of
+# them three), and a reconnect can go by two together - "we slept AND the
+# gateway had lost IBKR". What can be true of a trader when an attempt of its
+# is told 326 is drawn, each thing independently of the others:
+#
+#   who it is            a paper trader, another paper trader, the live one
+#   its start            let in at once, or turned away with 326 first (the documented restart)
+#   how long it was up   seconds, or three hours
+#   what IB had said     any run of: 1100, 1102, a farm broken, every farm broken, 10197
+#   how the link ends    the socket drops; the trader closes a link that fell silent; IB says 1101
+#   the outage           any run of failed attempts with at least one 326 in it - refused, unreachable,
+#                        hung up on, never answered, let in and lost during setup (and, on that
+#                        connection, told by IB that IBKR is lost and every farm broken - or nothing)
+#   asleep               the process does not run for a while, once or twice, at any point of it
+
+A_PAPER_TRADER = SOMEBODY
+ANOTHER_PAPER_TRADER = {'account': 'DU5550002', 'client_id': 4111, 'host': '10.0.4.17', 'port': 7497}
+THE_LIVE_TRADER = {'account': 'U5550001', 'client_id': 11, 'host': 'ib-gateway', 'port': 4003, 'paper_trading': False}
+LET_IN_AND_LOST = 'let in, and the socket drops during setup'
+LET_IN_TOLD_AND_LOST = 'let in, told that IBKR is lost and every farm broken, and the socket drops during setup'
+FARMS_SAID_BROKEN = {'a farm is broken': {'usfarm'}, 'every farm is broken': {'usfarm', 'ushmds', 'secdefil'}}
+THE_SOCKET_DROPS = 'the socket drops'
+FALLS_SILENT = 'the link falls silent and the trader closes it'
+DATA_LOST_1101 = 'IB says 1101: data lost'
+
+
+def _when_the_backoff_says(died_at: float, outcomes: list, asleep: dict) -> list:
+    """The instant of every attempt of one outage - the model, in the rule's
+    own arithmetic and not the loop's code.
+
+    The loop waits 2, 4, 8, 16, 32, 64 and then 120 s before its attempts. A
+    wait that took MORE than three times its length (and is one of 8 s or
+    more) means the process slept: the attempt is made at once and the
+    waits start again. An attempt nothing answers costs its ten seconds;
+    every other failure is immediate. ``asleep[n]`` is how long the process
+    did not run from the instant its nth attempt of the outage had been
+    made (0: from the instant the link died) - inside the wait that follows
+    it, or, when nothing was answering that attempt, inside its ten
+    seconds."""
+    made, wait_began, unanswered, count = [], died_at, False, 0
+    for n, outcome in enumerate(outcomes + ['ok']):
+        count += 1
+        wait = [2, 4, 8, 16, 32, 64][count - 1] if count <= 6 else 120
+        slept = asleep.get(n, 0.0)
+        if unanswered:                                      # the sleep fell inside the attempt before this wait
+            wait_began += max(10.0, slept)
+            took = wait
+        else:
+            took = max(wait, slept)
+        if took > 3 * wait and wait > 4:
+            count = 1
+        made.append(wait_began + took)
+        wait_began, unanswered = made[-1], outcome == 'timeout'
+    return made
+
+
+@pytest.mark.parametrize('outcomes, asleep, expected', [
+    (['in_use'] * 6, {3: 600.0}, [2, 6, 14, 614, 618, 626, 642]),               # detected: the waits start again
+    (['in_use'] * 4, {2: 24.0}, [2, 6, 30, 46, 78]),                            # exactly three times: late, no more
+    (['refuse'] * 3, {1: 600.0}, [2, 602, 610, 626]),                           # the 4 s wait never restarts anything
+    (['timeout', 'in_use'], {}, [2, 16, 24]),                                   # an unanswered attempt costs 10 s
+    (['timeout', 'in_use', 'in_use'], {1: 600.0}, [2, 606, 614, 630]),          # asleep inside those 10 s: no restart
+    (['in_use'] * 8, {}, [2, 6, 14, 30, 62, 126, 246, 366, 486]),
+])
+def test_the_model_of_an_outage_with_a_sleep_in_it(outcomes, asleep, expected):
+    assert _when_the_backoff_says(0.0, outcomes, asleep) == expected
+
+
+def _a_trader(directory, monkeypatch, who: dict) -> LinkWorld:
+    """Long 100 AAPL and short 40 BHP in its own account, whoever it is; the
+    live one on a login of live accounts, each with a book of its own."""
+    world = LinkWorld(directory, monkeypatch, **who)
+    if not who.get('paper_trading', True):
+        world.gateway.managed = list(LIVE_LOGIN)
+        world.gateway.other_positions = {'F5550001': [(AAPL, 9_000.0, 171.4)], 'U5550002': [(BHP, 1_250.0, 44.9)],
+                                         'U5550003': [(NVDA, 700.0, 131.2)]}
+    world.hold(AAPL, 100.0, 150.25)
+    world.hold(BHP, -40.0, 45.5)
+    return world
+
+
+# No shrinking: every example boots a trader, and a failing one is short enough to read as it is.
+#
+# What is drawn is shaped by what it is for. The loop can see a sleep only in a wait of 8 s or more -
+# after two attempts - and what matters is the attempt it then makes at once being told 326. So a
+# generated outage has at least three failed attempts; there is always a sleep, and it falls after so
+# many attempts COUNTED ROUND the outage's length (every sleep drawn is inside it); and each list begins
+# with the values an example should have most often (what is drawn leans a little toward the head of a
+# list). Counted over ten runs of forty draws of what the link said, how it ended, the outage and the
+# sleeps: 5 to 14 a run had a sleep the loop detects followed by a 326, and 1 to 5 had that on a link
+# with IB's 1100 standing. (Drawn the plain way - outages of any length, a sleep at any attempt up to
+# the seventh or none - 0 to 2, and none of both in nine runs of ten.) The short outages, and no sleep at
+# all, are the examples'.
+@settings(max_examples=40, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+@given(who=st.sampled_from([A_PAPER_TRADER, THE_LIVE_TRADER, ANOTHER_PAPER_TRADER]),
+       turned_away_at_its_start=st.sampled_from([0, 1, 0, 2]),
+       up_for=st.sampled_from([0.0, 3 * 3600.0, 0.0]),
+       said=st.lists(st.sampled_from(['1100', 'every farm is broken', '10197', 'a farm is broken', '1102']),
+                     max_size=4),
+       ends=st.sampled_from([THE_SOCKET_DROPS, FALLS_SILENT, DATA_LOST_1101]),
+       outcomes=st.lists(st.sampled_from(['in_use', 'in_use', 'refuse', 'oserror', 'hangup', 'timeout',
+                                          LET_IN_AND_LOST, LET_IN_TOLD_AND_LOST]), min_size=3, max_size=7).filter(
+                                              lambda outcomes: 'in_use' in outcomes),
+       asleep=st.lists(st.tuples(st.sampled_from([2, 3, 4, 5, 6, 0, 1]), st.sampled_from([600.0, 3600.0, 30.0, 9.0])),
+                       min_size=1, max_size=2))
+# not left to a draw - each state of the examples above by itself, as the rule sees it ...
+@example(who=A_PAPER_TRADER, turned_away_at_its_start=0, up_for=0.0, said=[], ends=THE_SOCKET_DROPS,
+         outcomes=['in_use'] * 6, asleep=[(3, 600.0)])
+@example(who=A_PAPER_TRADER, turned_away_at_its_start=0, up_for=0.0, said=['1100'], ends=THE_SOCKET_DROPS,
+         outcomes=['in_use', 'in_use'], asleep=[])
+@example(who=A_PAPER_TRADER, turned_away_at_its_start=0, up_for=0.0, said=['1100'], ends=FALLS_SILENT,
+         outcomes=['in_use'] * 3, asleep=[])
+@example(who=A_PAPER_TRADER, turned_away_at_its_start=0, up_for=0.0, said=['every farm is broken', '10197'],
+         ends=THE_SOCKET_DROPS, outcomes=['in_use', 'in_use'], asleep=[])
+@example(who=A_PAPER_TRADER, turned_away_at_its_start=0, up_for=0.0, said=[], ends=DATA_LOST_1101,
+         outcomes=['timeout', 'in_use', LET_IN_AND_LOST, 'in_use'], asleep=[])
+@example(who=ANOTHER_PAPER_TRADER, turned_away_at_its_start=0, up_for=0.0, said=[], ends=THE_SOCKET_DROPS,
+         outcomes=['in_use', LET_IN_TOLD_AND_LOST, 'in_use', 'in_use'], asleep=[])
+# ... and all of them together, for the trader whose identity matters most: the live one, restarted while
+# the gateway held its id, up for three hours; every farm broken, its market data gone to a competing
+# session, IBKR lost; the link falls silent; let in once and thrown out; asleep through the 16 s wait
+@example(who=THE_LIVE_TRADER, turned_away_at_its_start=1, up_for=3 * 3600.0,
+         said=['every farm is broken', '10197', '1100'], ends=FALLS_SILENT,
+         outcomes=['in_use', LET_IN_AND_LOST, 'in_use', 'in_use', 'refuse', 'in_use'],
+         asleep=[(3, 600.0), (5, 100.0)])
+def test_whatever_is_true_of_a_trader_when_it_is_told_326_every_attempt_is_made_when_the_backoff_says_and_as_itself(
+        who, turned_away_at_its_start, up_for, said, ends, outcomes, asleep):
+    """No failed attempt is a reason to come back as somebody else - in any
+    state the trader can be in when one fails, and with any of them
+    together. However it was started and however long it had been up;
+    whatever IB had said on the link; however the link ended; whatever each
+    attempt of the outage met (at least one of them IB 326); and wherever in
+    the outage the process slept:
+
+    * the attempts are made when the backoff says, started again by a sleep
+      it detects - the one thing the loop does differently in mid-outage -
+      and each failure is followed by the next attempt until one is let in;
+    * every one of them goes to the trader's gateway, every connection that
+      gets as far as saying who it is says the trader's client id, and the
+      ones that are let in ask for the trader's account and no other;
+    * and what the trader holds at the end is its own two positions.
+
+    What the trader knows is read off it in mid-outage, so that the states
+    this is about are known to have been there."""
+    # after how many attempts of the outage the process stops running (round its length), and for how long
+    asleep = {after % (len(outcomes) + 1): seconds for after, seconds in asleep}
+    with tempfile.TemporaryDirectory(prefix='told-326-') as directory, pytest.MonkeyPatch.context() as monkeypatch:
+        # a start that is turned away is retried by the synchronous connect itself, after a wait that is not slept here
+        monkeypatch.setattr(backoff._sync, 'time', SimpleNamespace(sleep=lambda seconds: None))
+        world = _a_trader(pathlib.Path(directory), monkeypatch, who)
+        try:
+            gateway, account = world.gateway, who['account']
+            me = (who['host'], who['port'], who['client_id'], [account])
+            told_in_use = me[:3] + ([],)                    # it had said who it was, and got no further
+            said_nothing = me[:2] + (None, [])              # hung up on before it had said who it was
+
+            gateway.connects.extend(['in_use'] * turned_away_at_its_start)
+            world.start()
+            world.publish(NVDA)
+            if up_for:
+                world.up_for(up_for)
+            for what in said:
+                _ib_says(world, what)
+            first, before = gateway.session, len(gateway.attempts)
+
+            # ---- the link dies, with the outage scripted
+            seen_as = {'in_use': told_in_use, 'hangup': said_nothing, LET_IN_AND_LOST: me, LET_IN_TOLD_AND_LOST: me}
+            thrown_out = (LET_IN_AND_LOST, LET_IN_TOLD_AND_LOST)
+            spoken_to, connection = [], len(gateway.sessions)       # the connections IB speaks to during setup
+            for outcome in outcomes:
+                if outcome in thrown_out:
+                    gateway.fail('allOpenOrders', 'hangup', 1)
+                if outcome == LET_IN_TOLD_AND_LOST:
+                    spoken_to.append(connection)
+                connection += outcome in seen_as
+            to_be_spoken_to = list(spoken_to)
+
+            def ib_speaks_while_those_are_being_set_up() -> None:
+                for index in [index for index in to_be_spoken_to
+                              if len(gateway.sessions) > index and 'pnl' in gateway.sessions[index].names()]:
+                    to_be_spoken_to.remove(index)
+                    for code, text in [(1100, IBKR_LOST)] + BROKEN_FARMS:
+                        gateway.error(code, text, session=gateway.sessions[index])
+
+            gateway.observers.append(ib_speaks_while_those_are_being_set_up)
+            scripted = ['ok' if outcome in thrown_out else outcome for outcome in outcomes]
+            gateway.connects.extend(scripted)
+            ibkr_lost = [what for what in said if what in ('1100', '1102')][-1:] == ['1100']
+            world.settle()
+            if ends == THE_SOCKET_DROPS:
+                world.drop()
+            elif ends == DATA_LOST_1101:
+                gateway.error(1101, DATA_LOST)              # the trader closes the socket itself; IBKR is back
+                ibkr_lost = False
+            else:
+                # four unanswered requests close a link - twenty while IB's 1100 stands
+                gateway.unanswered['currentTime'] = 20 if ibkr_lost else 4
+            world.until(lambda: not first.open, within=900.0)
+            world.settle()
+            died_at = first.closed_at
+            assert first.closed_by == ('gateway' if ends == THE_SOCKET_DROPS else 'client')
+            assert gateway.unanswered['currentTime'] == 0 and world.reconnecting()
+
+            # ---- what the trader knows of the link that died, read while it is down
+            farms = sorted(set().union(*(FARMS_SAID_BROKEN.get(what, set()) for what in said)))
+            assert _what_the_trader_knows(world) == (IBKR_LOST if ibkr_lost else SOCKET_GONE, farms, '10197' in said)
+
+            # ---- the outage: the process sleeps where it is told to
+            for n in sorted(asleep):
+                world.until(lambda: len(gateway.attempts) == before + n)
+                world.settle()
+                world.loop.suspend(asleep[n])
+            world.reconnected()
+
+            # each failure was followed by the next attempt, until one was let in - and each when the backoff says
+            assert gateway.attempt_outcomes[before:] == scripted + ['ok'] and gateway.failures_pending() == []
+            assert gateway.attempts[before:] == _when_the_backoff_says(died_at, outcomes, asleep)
+            assert [[code for code, _text in gateway.sessions[index].told] for index in spoken_to] == (
+                [[1100, 2103, 2105, 2157]] * len(spoken_to)), 'IB did not speak on a connection that was let in'
+            # every one of them as this trader
+            assert world.connections() == ([told_in_use] * turned_away_at_its_start + [me]
+                                           + [seen_as[outcome] for outcome in outcomes if outcome in seen_as] + [me])
+            assert set(gateway.attempt_addresses) == {me[:2]}
+            assert gateway.attempt_ways == (['connect'] * (turned_away_at_its_start + 1)
+                                            + ['connect_async'] * (len(outcomes) + 1))
+            for session in gateway.sessions:
+                assert set(session.accounts_named('accountUpdates', 'pnl', 'pnlSingle')) <= {account}, session.accounts
+            session = gateway.session
+            assert set(session.accounts_named('pnl', 'pnlSingle')) == {account}
+            mine = [(account, AAPL.conId, 100.0), (account, BHP.conId, -40.0)]
+            assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == mine
+            assert sorted((item.account, item.contract.conId, float(item.position))
+                          for item in world.ib.portfolio()) == mine
+            assert world.set_up() and not world.reconnecting() and world.errors == []
+            assert session.streams() == {NVDA.conId: 1}
+        finally:
+            world.close()
