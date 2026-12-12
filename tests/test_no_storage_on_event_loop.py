@@ -53,7 +53,9 @@ once a deadline exists, which is when it matters: a deadline that refuses
 while the database has been slow for under a minute and carries on without
 the history once it has been slow for longer refuses all three. So further
 orders are asked for a minute and a half, ten minutes, an hour and a day
-later, with every clock the hold could be timed on following the loop's.
+later, with every clock the hold could be timed on following the loop's - the
+clocks its Trader, gate and executioner keep from when they were built among
+them: the Trader of each such statement is built under the clocks.
 
 And asks for the SAME order again in one hold. A deadline cure that keeps the
 evaluation it gave up on, or lets a second request for the same order join it,
@@ -64,6 +66,8 @@ an hour.
 """
 import asyncio
 import datetime as dt
+import inspect
+import sys
 import threading
 
 import duckdb
@@ -71,8 +75,8 @@ import pytest
 
 import trader as trader_package
 from order_lock_harness import (LONG, SHORT, UNHELD, LaterClocks, SidecarRecorder, SleepRecorder, StorageRecorder,
-                                book_trader, close_trader, named, placements_over, run_on_virtual_clock,
-                                storage_trader)
+                                book_trader, clocks_are_installed, close_trader, named, placements_over,
+                                run_on_virtual_clock, storage_trader)
 from trader.data import event_store as event_store_module
 from trader.data.position_groups import PositionGroupStore
 from trader.data.proposal_store import ProposalStore
@@ -902,10 +906,17 @@ async def test_of_three_orders_in_a_row_only_the_reduction_is_placed_once_the_ev
 # timer thread, ``time.sleep``, a lock's or an event's timeout), and a wall
 # clock that is not read through a module's own global (``datetime`` imported
 # inside a function, ``type(a_datetime).now()``, a ``now`` bound when its
-# module was imported). tests/test_outage_clock_census.py lists what of that
-# can be seen in the source where trader_service's order path lives - a timer
-# thread and the wall clock in those three ways, not a ``sleep`` or a timeout
-# - so that a new one is looked at.
+# module was imported in any way but to a name of the module's own or as a
+# dataclass's default: a default argument, an attribute of a class, the
+# argument of a call). And a clock that an OBJECT keeps from the moment it was
+# built moves only for an object that is built while the clocks are installed
+# - as the Trader of every statement below is, with its gate, its executioner
+# and its event store - and never for one that is built when its module is
+# imported. tests/test_outage_clock_census.py lists what of that can be seen
+# in the source where trader_service's order path lives - a timer thread, the
+# wall clock in those ways, a clock that is bound at import where the clocks
+# do not move it, a clock an object keeps - not a ``sleep`` or a timeout - so
+# that a new one is looked at.
 
 #: (seconds after the order before it was answered, contract, action, quantity,
 #: limit, the order of it that OPENS exposure)
@@ -939,9 +950,10 @@ def test_no_open_asked_for_later_in_the_hold_is_at_the_broker_before_a_history_r
     an hour after it was asked for was sent without its history - the seventh
     as the first. The reducing halves are at the broker when they are asked for."""
     async def main(loop):
-        trader = book_trader(BOOK, journal_dir=tmp_path)
-        try:
-            with _the_clocks_of_the_code_under_test(following=loop.time):
+        # The clocks first, the Trader under them: what it keeps from when it was built moves too.
+        with _the_clocks_of_the_code_under_test(following=loop.time):
+            trader = book_trader(BOOK, journal_dir=tmp_path)
+            try:
                 trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
                 if past:
                     placed = await named('placed open', _order(trader, path, UNHELD, 'BUY', 40))
@@ -965,8 +977,8 @@ def test_no_open_asked_for_later_in_the_hold_is_at_the_broker_before_a_history_r
                     sent_at, = [when for action, quantity, conid, when in trader.sent
                                 if (action, quantity, conid) == reduction]
                     assert sent_at == asked[opening], f'the reducing half {reduction} waited for the order history'
-        finally:
-            close_trader(trader)
+            finally:
+                close_trader(trader)
 
     run_on_virtual_clock(main)
 
@@ -978,10 +990,10 @@ def test_no_open_asked_for_later_in_the_hold_is_sent_before_a_read_of_the_event_
     """The same, one layer down: the event store's own query takes an hour,
     for every order of the hold - and a store could time the hold itself."""
     async def main(loop):
-        trader = _trader(tmp_path)
-        trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
-        try:
-            with _the_clocks_of_the_code_under_test(following=loop.time):
+        with _the_clocks_of_the_code_under_test(following=loop.time):
+            trader = _trader(tmp_path)          # ... and its EventStore, its gate and its executioner
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
+            try:
                 placed = await named('placed open', _order(trader, path, UNHELD, 'BUY', 40))
                 assert placed.is_success(), placed.error
                 at_the_broker = len(trader.sent)
@@ -998,8 +1010,8 @@ def test_no_open_asked_for_later_in_the_hold_is_sent_before_a_read_of_the_event_
                     f'{early[0][0]} reached the broker {early[0][1]:g} s after it was asked for, '
                     f'{into_the_hold[early[0][0]]:g} s into a hold in which every read of {kind} by the event '
                     f'store took {READ_TAKES_S:g} s: it was sent without the order history')
-        finally:
-            close_trader(trader)
+            finally:
+                close_trader(trader)
 
     run_on_virtual_clock(main)
 
@@ -1033,9 +1045,9 @@ def test_no_open_of_a_long_row_is_at_the_broker_before_a_history_read_made_for_i
     thirty times in one hold; a store that gives up on its file likewise,
     twelve times."""
     async def main(loop):
-        trader = _trader_for_a_row(tmp_path, layer)
-        try:
-            with _the_clocks_of_the_code_under_test(following=loop.time):
+        with _the_clocks_of_the_code_under_test(following=loop.time):
+            trader = _trader_for_a_row(tmp_path, layer)
+            try:
                 placed = await named('placed open', _order(trader, path, UNHELD, 'BUY', 40))
                 assert placed.is_success(), placed.error
                 at_the_broker = len(trader.sent)
@@ -1056,8 +1068,8 @@ def test_no_open_of_a_long_row_is_at_the_broker_before_a_history_read_made_for_i
                     f'{early[0][0]}, order {int(early[0][0][1])} of {in_a_row} in one hold, reached the broker '
                     f'{early[0][1]:g} s after it was asked for, while every read of {kind} took '
                     f'{READ_TAKES_S:g} s: it was sent without the order history')
-        finally:
-            close_trader(trader)
+            finally:
+                close_trader(trader)
 
     run_on_virtual_clock(main)
 
@@ -1091,8 +1103,6 @@ async def test_of_seven_orders_over_a_day_only_the_reductions_are_placed_while_t
     and a half, ten minutes, an hour and a day later, on every clock the
     store, the gate or an order path could time the hold on. Nothing opens
     exposure; the two reducing halves are placed."""
-    trader = _trader(tmp_path)
-    trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
     failed = []
 
     def read(since, event_type, answer):
@@ -1104,8 +1114,12 @@ async def test_of_seven_orders_over_a_day_only_the_reductions_are_placed_while_t
 
     orders = [(0.0, *order) for order in _THREE_IN_A_ROW] + _LATER_IN_THE_HOLD
     reductions = {LONG: ('SELL', 100.0, LONG.conId), SHORT: ('BUY', 40.0, SHORT.conId)}
-    try:
-        with _the_clocks_of_the_code_under_test() as clocks:
+    # The clocks first, the Trader under them: what its store, its gate or its executioner
+    # keeps from when it was built is a clock that moves on as well.
+    with _the_clocks_of_the_code_under_test() as clocks:
+        trader = _trader(tmp_path)
+        trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # all three kinds of read are made
+        try:
             placed = await _order(trader, path, UNHELD, 'BUY', 40)
             assert placed.is_success(), placed.error
             at_the_broker = [order[:3] for order in trader.sent]
@@ -1122,8 +1136,8 @@ async def test_of_seven_orders_over_a_day_only_the_reductions_are_placed_while_t
                 assert [order[:3] for order in trader.sent] == at_the_broker, (
                     f'order {number}, {clocks.ahead:g} s since the event store could not read its file, opened '
                     f'exposure: {opening}')
-    finally:
-        close_trader(trader)
+        finally:
+            close_trader(trader)
 
 
 @pytest.mark.asyncio
@@ -1167,12 +1181,12 @@ async def test_not_one_of_twelve_in_a_row_is_placed_while_the_event_store_cannot
 async def test_the_same_seven_orders_are_placed_whole_over_a_day_while_the_event_store_can_read_its_file(
         tmp_path, path):
     """The control: on the same clocks moving on, nothing else refuses any of the seven."""
-    trader = _trader(tmp_path)
-    trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0
     orders = [(0.0, *order) for order in _THREE_IN_A_ROW] + _LATER_IN_THE_HOLD
     reductions = {LONG: ('SELL', 100.0, LONG.conId), SHORT: ('BUY', 40.0, SHORT.conId)}
-    try:
-        with _the_clocks_of_the_code_under_test() as clocks:
+    with _the_clocks_of_the_code_under_test() as clocks:
+        trader = _trader(tmp_path)              # built under the clocks, as in the statement it is the control of
+        trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0
+        try:
             placed = await _order(trader, path, UNHELD, 'BUY', 40)
             assert placed.is_success(), placed.error
             at_the_broker = [order[:3] for order in trader.sent]
@@ -1182,8 +1196,83 @@ async def test_the_same_seven_orders_are_placed_whole_over_a_day_while_the_event
                 assert placed.is_success(), f'order {number}, {clocks.ahead:g} s on: {placed.error}'
                 at_the_broker = at_the_broker + ([reductions[contract]] if contract in reductions else []) + [opening]
                 assert [order[:3] for order in trader.sent] == at_the_broker
-    finally:
-        close_trader(trader)
+        finally:
+            close_trader(trader)
+
+
+# The Trader of each of those statements is built UNDER the clocks (the fourth
+# review). A clock need not be looked up when it is read: an object can be
+# handed one when it is built and keep it - ``self._clock = time.monotonic`` in
+# an ``__init__`` - and then moving ``time.monotonic`` moves nothing for an
+# object that exists already. Each statement above used to build its Trader
+# first and install the clocks afterwards; an executioner that kept its clock
+# from its constructor on, and both order paths asking it how long the gate
+# had been failing - half a minute of refusals, then "carry on" - passed them
+# all, and approved an open after 31 real seconds. What follows holds the
+# statements to it: every gate, executioner and event store that is built
+# while one of them runs is built while its clocks are installed.
+
+def _what_is_built_from_here_on(monkeypatch):
+    """(the name of every gate, executioner and event store built from here on,
+    the ones among them that were built while NO clocks were installed)."""
+    built, before_the_clocks = [], []
+    for owner in (gate_module.RiskGate, executioner_module.TradeExecutioner, event_store_module.EventStore):
+        def building(self, *args, _build=owner.__init__, _name=owner.__name__, **kwargs):
+            built.append(_name)
+            if not clocks_are_installed():
+                before_the_clocks.append(_name)
+            return _build(self, *args, **kwargs)
+
+        monkeypatch.setattr(owner, '__init__', building)
+    return built, before_the_clocks
+
+
+#: The statements of this file that move the clocks -> each of them, made once.
+_ABOUT_A_HOLD_THAT_LASTS = {
+    statement.__name__: once for statement, once in (
+        (test_no_open_asked_for_later_in_the_hold_is_at_the_broker_before_a_history_read_made_for_it_can_have_answered,
+         lambda tmp_path, monkeypatch:
+         test_no_open_asked_for_later_in_the_hold_is_at_the_broker_before_a_history_read_made_for_it_can_have_answered(
+             tmp_path, 'the order rate', True, 'approve path')),
+        (test_no_open_asked_for_later_in_the_hold_is_sent_before_a_read_of_the_event_stores_own_can_have_answered,
+         lambda tmp_path, monkeypatch:
+         test_no_open_asked_for_later_in_the_hold_is_sent_before_a_read_of_the_event_stores_own_can_have_answered(
+             tmp_path, monkeypatch, 'the submissions of the day', 'direct path')),
+        (test_no_open_of_a_long_row_is_at_the_broker_before_a_history_read_made_for_it_can_have_answered,
+         lambda tmp_path, monkeypatch:
+         test_no_open_of_a_long_row_is_at_the_broker_before_a_history_read_made_for_it_can_have_answered(
+             tmp_path, monkeypatch, 'the order rate', 'the event store reads a held file', 3, 'approve path')),
+        (test_of_seven_orders_over_a_day_only_the_reductions_are_placed_while_the_event_store_cannot_read_its_file,
+         lambda tmp_path, monkeypatch:
+         test_of_seven_orders_over_a_day_only_the_reductions_are_placed_while_the_event_store_cannot_read_its_file(
+             tmp_path, monkeypatch, 'the fills of the day', 'direct path')),
+        (test_the_same_seven_orders_are_placed_whole_over_a_day_while_the_event_store_can_read_its_file,
+         lambda tmp_path, monkeypatch:
+         test_the_same_seven_orders_are_placed_whole_over_a_day_while_the_event_store_can_read_its_file(
+             tmp_path, 'approve path')))}
+
+
+@pytest.mark.parametrize('statement', list(_ABOUT_A_HOLD_THAT_LASTS),
+                         ids=[name[len('test_'):][:90] for name in _ABOUT_A_HOLD_THAT_LASTS])
+def test_every_statement_about_a_hold_that_lasts_builds_its_trader_while_the_clocks_are_installed(
+        tmp_path, monkeypatch, statement):
+    built, before_the_clocks = _what_is_built_from_here_on(monkeypatch)
+    made = _ABOUT_A_HOLD_THAT_LASTS[statement](tmp_path, monkeypatch)
+    if asyncio.iscoroutine(made):
+        asyncio.run(made)
+    assert {'RiskGate', 'TradeExecutioner'} <= set(built), f'no Trader was seen being built: {built}'
+    assert not before_the_clocks, (
+        f'{statement} built {sorted(set(before_the_clocks))} BEFORE it installed the clocks. A clock such an '
+        'object keeps from when it was built is then the real one: however far the statement moves time, an '
+        'outage that is timed on that clock never lasts')
+
+
+def test_no_statement_of_this_file_that_moves_the_clocks_is_missing_from_that_list():
+    asks_for_the_clocks = _the_clocks_of_the_code_under_test.__name__ + '('
+    moves_the_clocks = {name for name, statement in vars(sys.modules[__name__]).items()
+                        if name.startswith('test_') and inspect.isfunction(statement)
+                        and asks_for_the_clocks in inspect.getsource(statement)}
+    assert moves_the_clocks == set(_ABOUT_A_HOLD_THAT_LASTS)
 
 
 # --------------------------------------------------------------------------- the same order, asked for again
