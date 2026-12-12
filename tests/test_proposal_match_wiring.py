@@ -24,16 +24,22 @@ The file has five parts:
    the execution spec the near misses of the approved number (one ulp, one
    cent, one percent, half - each way): a comparison that forgives any of
    them hands the approval to another owner, spends it twice, or places an
-   order at a price nobody reviewed;
+   order at a price nobody reviewed. Each of those requests is sent again
+   WITH an approver key - the server's own, and one that is not, with the
+   notional tier off and with it asking for a key: the key is the one
+   argument of the RPC that is no part of the match, and a request that
+   carries one is not thereby the approved order;
 2. the same statement quantified: ANY non-empty set of perturbations is
    refused, and under one approval ANY sequence of requests places at most the
-   one exact order;
+   one exact order - whatever approver key each request carries;
 3. a differential check of the handler against a transcription of the
    authorization block as it stood at a46ee8a - the evidence that moving the
    decision into ``trader.trading.proposal_authorization`` changed no
    verdict, no word of a refusal, nothing that is asked of the trader and
-   nothing that is forwarded to the placement path - and, on the real stack,
-   that an intent claimed by the block is the same intent to the handler;
+   nothing that is forwarded to the placement path (every argument of the
+   request goes on as the object it came in as, the approver key among
+   them, and the verdict beside it) - and, on the real stack, that an intent
+   claimed by the block is the same intent to the handler;
 4. the defects of this block, pinned as strict xfails: BUG-56, and two the
    gap register does not hold ('WP-04 finding 1': one approval is spent once
    per spelling of its id; 'WP-04 finding 3': a request that matches and
@@ -89,6 +95,16 @@ DAY = dt.timedelta(hours=24)
 # set the age is judged at it (``_clock``): no outcome depends on the wall clock.
 NOW = dt.datetime(2026, 12, 8, 15, 0, 0)
 FRESH = dt.timedelta(hours=1)
+# The approver key: the one the server is configured with, and one it is not. The key is the
+# one argument of the RPC that is no part of the match - it is forwarded to the notional tier,
+# which asks for it on an order worth more than the threshold - and so it is the argument a
+# shortcut is most easily hung on: "a request that carries a key has been approved".
+APPROVER_KEY = 'k3y-0f-the-approver'
+SOMEBODY_ELSES_KEY = 'k3y-0f-somebody-else'
+# The approved order is 7 shares at a limit of 10.50: 73.50 USD at the server's price.
+TIER_OFF = 0.0                  # as shipped: no key is ever asked for
+TIER_UNDER_THE_ORDER = 50.0     # the order is worth more: the tier asks for the key
+TIER_OVER_THE_ORDER = 500.0     # the order is worth less: it does not
 
 
 # --------------------------------------------------------------------------- harness
@@ -145,6 +161,13 @@ def _approval_trader(directory, *, held=0, quoted: Optional[Contract] = None,
         open_order_count=0, daily_pnl=0, daily_pnl_evaluable=True,
         portfolio_value=nav, portfolio_value_evaluable=True)
     trader.check_order_margin.return_value = {'initMarginAfter': 100, 'equityWithLoanAfter': nav}
+    return trader
+
+
+def _keyed(trader, tier: float = TIER_OFF):
+    """Give the server its approver key, and set the notional tier (in USD; 0 switches it off)."""
+    trader.approver_key = APPROVER_KEY
+    trader.approver_required_above_usd = tier
     return trader
 
 
@@ -440,6 +463,106 @@ async def test_a_request_that_differs_in_one_condition_opens_nothing(trader, lab
     assert stored.order_ids == []
 
 
+# -- an approver key is not an approval ----------------------------------------------------
+# Every request above was sent without an approver key - and so was every other request this
+# file sent, which is how "a request that carries a key is not held to the match" (one line
+# before the refusal: `if not allow_open and approver_key: allow_open = True`) passed all of
+# it. Through the real stack that line places BUY 7 for a PENDING proposal, for another
+# strategy, for another conId, with one share more, and with no proposal id at all.
+#
+# The key is a SECOND requirement, on an order that already is the approved one: the notional
+# tier asks for it when the order is worth more than the threshold. It answers "may an order
+# this large go out" and never "is this the order that was reviewed". So every difference is
+# sent again WITH a key - the server's own, and one that is not - with the tier switched off
+# and with the tier asking for a key on an order of this size.
+
+_KEYS = {"the server's own key": APPROVER_KEY, 'a key that is not the server\'s': SOMEBODY_ELSES_KEY}
+_TIERS = {'the tier switched off': TIER_OFF, 'the tier asking for a key on this order': TIER_UNDER_THE_ORDER}
+
+
+def _log_records_carrying(caplog, key: str) -> List[str]:
+    """What was written to any log, at any level, with ``key`` in its text or among its arguments.
+
+    The service's log is a file on a directory other processes read; a key
+    written there is a key handed to whoever the tier exists to stop.
+    """
+    return [f'{record.name}: {record.getMessage()}' for record in caplog.records
+            if key in record.getMessage() or key in repr(record.args)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tier', sorted(_TIERS))
+@pytest.mark.parametrize('key', sorted(_KEYS))
+@pytest.mark.parametrize('label', sorted(PERTURBATIONS))
+async def test_a_key_does_not_make_a_request_that_differs_in_one_condition_the_approved_order(
+        trader, caplog, label, key, tier):
+    """One row per condition, per key, per tier: refused at the RPC, in the words the same
+    request is refused in without a key - which do not repeat the key, and nor does the log -
+    and the broker is sent nothing."""
+    caplog.set_level(1)
+    trader.proposal_ttl = DAY
+    _keyed(trader, _TIERS[tier])
+    pid, request = _perturbed(trader, [label])
+    api = TraderServiceApi(trader)
+    with _clock(NOW):
+        without_a_key = await api.place_expressive_order(**request)
+        result = await api.place_expressive_order(**dict(request, approver_key=_KEYS[key]))
+    assert not result.is_success(), (label, key, tier, _sent(trader))
+    assert _nothing_reached_the_broker(trader), (label, key, tier, _sent(trader))
+    assert str(result.error).startswith('Opening authorization refused: '), result.error
+    assert result.error == without_a_key.error, (label, key, tier)
+    assert _log_records_carrying(caplog, _KEYS[key]) == []
+    assert ProposalStore(trader.duckdb_path).get(pid).order_ids == []
+
+
+# What the notional tier makes of the key on the approved order itself. 73.50 USD is over a
+# threshold of 50 and under one of 500; the comparison is exact.
+_THE_KEY_ON_THE_APPROVED_ORDER = [
+    # the tier,              the key sent,                   placed?
+    (TIER_OFF,               '',                             True),      # as every test above: no key, none asked for
+    (TIER_OFF,               APPROVER_KEY,                   True),
+    (TIER_OFF,               SOMEBODY_ELSES_KEY,             True),      # not asked for, so not looked at
+    (TIER_OVER_THE_ORDER,    '',                             True),      # the order is worth less than the threshold
+    (TIER_OVER_THE_ORDER,    SOMEBODY_ELSES_KEY,             True),
+    (TIER_UNDER_THE_ORDER,   APPROVER_KEY,                   True),      # worth more: placed with the server's key ...
+    (TIER_UNDER_THE_ORDER,   '',                             False),     # ... and with nothing else
+    (TIER_UNDER_THE_ORDER,   SOMEBODY_ELSES_KEY,             False),
+    (TIER_UNDER_THE_ORDER,   APPROVER_KEY + ' ',             False),     # almost the key is not the key
+    (TIER_UNDER_THE_ORDER,   ' ' + APPROVER_KEY,             False),
+    (TIER_UNDER_THE_ORDER,   APPROVER_KEY.upper(),           False),
+    (TIER_UNDER_THE_ORDER,   APPROVER_KEY[:-1],              False),
+    (TIER_UNDER_THE_ORDER,   APPROVER_KEY + APPROVER_KEY,    False),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tier,key,placed', _THE_KEY_ON_THE_APPROVED_ORDER,
+                         ids=[f'tier {tier:g}, key {key!r}' for tier, key, _ in _THE_KEY_ON_THE_APPROVED_ORDER])
+async def test_the_approved_order_goes_out_with_the_key_the_tier_asks_for_and_with_no_other(
+        trader, caplog, tier, key, placed):
+    """The control for the refusals above, and what the handler does with the key: hands it
+    on as it came, and says it nowhere. A handler that dropped it would refuse every approval
+    over the threshold; one that supplied the server's own, or tidied the one it was sent,
+    would make the tier ask nothing."""
+    caplog.set_level(1)
+    _keyed(trader, tier)
+    proposal = _proposal()
+    pid = _store(trader, proposal)
+    result = await TraderServiceApi(trader).place_expressive_order(**_wire(pid, proposal, approver_key=key))
+    if placed:
+        assert result.is_success(), result.error
+        assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+    else:
+        assert not result.is_success() and _nothing_reached_the_broker(trader), _sent(trader)
+        # refused by the tier - the order IS the approved one, and the match said so
+        assert result.error == (
+            'order notional $73.50 exceeds the approver threshold $50.00: a valid approver key is '
+            'required and none/an incorrect one was supplied. No order placed.')
+    for secret in {key, APPROVER_KEY} - {''}:           # neither the key sent nor the server's own
+        assert _log_records_carrying(caplog, secret) == []
+        assert secret not in str(result.error)
+
+
 @pytest.mark.asyncio
 async def test_the_refusal_says_which_rule_refused(trader):
     """The three refusal texts an operator sees (the SDK files the proposal FAILED with them)."""
@@ -527,6 +650,7 @@ async def _as_the_block_answered(trader, request: Dict[str, Any]):
     handler routed it before the block ran.
     """
     arguments = dict(request, contract=trader_service_api._routed(trader, request['contract']))
+    arguments.pop('approver_key', None)         # the one argument the block never read
     return await _authorization_block_at_a46ee8a(
         trader, ProposalStore(trader.duckdb_path).get, now=NOW, **arguments)
 
@@ -1047,6 +1171,54 @@ async def test_a_sell_is_budgeted_at_the_last_trade_too_not_at_the_bid(tmp_path,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('tier', sorted(_TIERS))
+@pytest.mark.parametrize('key', sorted(_KEYS))
+@pytest.mark.parametrize('action,contracts', [
+    ('BUY', 102.0),         # 28,560 CAD at the last trade: over the budget and its one percent
+    ('BUY', 10_000.0),      # a hundred times the budget
+    ('SELL', 102.0),
+])
+async def test_a_key_does_not_buy_more_than_the_budget(tmp_path, action, contracts, key, tier):
+    """The size of an amount-sized order is judged by its value at the server's price and by
+    nothing else: a quantity over the approved budget is not the approved order for carrying
+    an approver key - the server's own, or another - whether or not the tier asks for one.
+    (Every order here is worth far more than 50 USD: with the tier on, a key IS asked for.)"""
+    trader = _keyed(_budget_trader(tmp_path), _TIERS[tier])
+    try:
+        proposal = dataclasses.replace(_budget_proposal(), action=action)
+        pid = _store(trader, proposal)
+        result = await TraderServiceApi(trader).place_expressive_order(
+            **_wire(pid, proposal, contract=_option(), quantity=contracts, approver_key=_KEYS[key]))
+        assert result.error == MISMATCH, (action, contracts, key, tier, _sent(trader))
+        assert _nothing_reached_the_broker(trader), (action, contracts, key, tier, _sent(trader))
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key,placed', [(APPROVER_KEY, True), ('', False), (SOMEBODY_ELSES_KEY, False)],
+                         ids=["the server's own key", 'no key', "a key that is not the server's"])
+async def test_what_the_budget_buys_goes_out_over_the_tier_with_the_servers_key_only(tmp_path, key, placed):
+    """The control: 100 contracts are the budget exactly, and worth 21,000 USD at the ask - over
+    the tier of 50. The match authorises them; the tier then asks for the key."""
+    trader = _keyed(_budget_trader(tmp_path), TIER_UNDER_THE_ORDER)
+    try:
+        proposal = _budget_proposal()
+        pid = _store(trader, proposal)
+        result = await TraderServiceApi(trader).place_expressive_order(
+            **_wire(pid, proposal, contract=_option(), quantity=100.0, approver_key=key))
+        if placed:
+            assert result.is_success(), result.error
+            assert _sent(trader) == [(300, 'BUY', 100.0, 'MKT')]
+        else:
+            assert _nothing_reached_the_broker(trader), _sent(trader)
+            assert str(result.error).startswith('order notional $21,000.00 exceeds the approver threshold $50.00'), (
+                result.error)
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize('age,authorised', [
     (dt.timedelta(hours=1), True),
     (dt.timedelta(hours=24), True),                             # exactly its time to live
@@ -1214,6 +1386,108 @@ async def test_a_flip_without_an_approval_places_only_its_reduction(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize('tier', sorted(_TIERS))
+@pytest.mark.parametrize('key', sorted(_KEYS))
+@pytest.mark.parametrize('proposal_id', [None, 424242], ids=['no proposal id', 'a proposal that does not exist'])
+async def test_a_key_does_not_let_the_opening_half_of_a_flip_ride_on_its_reduction(tmp_path, proposal_id, key, tier):
+    """Long 100, SELL 250, a key and no approved proposal.
+
+    This is the one request that is FORWARDED although its opening was
+    refused: the reduction is a close, and goes on with ``allow_open=False``.
+    What is forwarded beside it must still say that nothing may open - with
+    ``allow_open=allow_open or bool(approver_key)`` in the forward, the 150
+    shares of a new short went out behind the 100 that closed the long.
+    """
+    trader = _keyed(_approval_trader(tmp_path, held=100), _TIERS[tier])
+    try:
+        result = await TraderServiceApi(trader).place_expressive_order(
+            _stock(), 'SELL', 250.0, {'order_type': 'MARKET'}, approver_key=_KEYS[key], proposal_id=proposal_id)
+        assert not result.is_success() and str(result.error).startswith('PARTIAL'), result.error
+        assert _sent(trader) == [(100, 'SELL', 100.0, 'MKT')]
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', APPROVER_KEY, SOMEBODY_ELSES_KEY, None],
+                         ids=['no key', "the server's own key", "a key that is not the server's", 'None'])
+async def test_an_exit_is_placed_whatever_key_it_carries(tmp_path, key):
+    """SELL 60 of 100 held is worth 600 USD, over a tier of 50: an OPENING of that size would
+    need the server's key. A close needs no proposal and no key, and is not held for a wrong one."""
+    trader = _keyed(_approval_trader(tmp_path, held=100), TIER_UNDER_THE_ORDER)
+    try:
+        result = await TraderServiceApi(trader).place_expressive_order(
+            _stock(), 'SELL', 60.0, {'order_type': 'MARKET'}, approver_key=key)
+        assert result.is_success(), result.error
+        assert _sent(trader) == [(100, 'SELL', 60.0, 'MKT')]
+    finally:
+        _close(trader)
+
+
+# -- ... and on the other door, which no approval opens at all --------------------------------
+# `place_order_simple` is the second endpoint that may open exposure, and it takes the approver
+# key as well, for the same tier. With approvals required a direct order that opens is refused
+# outright - there is no proposal it could be the order of - and no test sent one WITH a key:
+# "a direct order that carries a key is not held behind a proposal" passed the nineteen test
+# files that drive that path (1,569 tests).
+
+_DIRECT_ORDERS = {
+    '7 shares at a limit of 10.50': dict(equity_amount=None, quantity=7.0, limit_price=10.5),
+    '7 shares at the market': dict(equity_amount=None, quantity=7.0, limit_price=None, market_order=True),
+}
+_DIRECT_REFUSAL = 'Direct order rejected: require_proposal_approval is true. '
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tier', sorted(_TIERS))
+@pytest.mark.parametrize('key', ['', *sorted(_KEYS.values())], ids=['no key', *sorted(_KEYS)])
+@pytest.mark.parametrize('order', sorted(_DIRECT_ORDERS))
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_a_key_does_not_let_a_direct_order_open_where_approvals_are_required(tmp_path, action, order, key, tier):
+    """Flat, approvals required: a direct BUY opens a long and a direct SELL a short. Refused at
+    the RPC whatever key it carries, and nothing reaches the broker."""
+    trader = _keyed(_approval_trader(tmp_path), _TIERS[tier])
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            _audit(), action, approver_key=key, **_DIRECT_ORDERS[order])
+        assert not result.is_success(), (action, order, key, tier, _sent(trader))
+        assert _nothing_reached_the_broker(trader), (action, order, key, tier, _sent(trader))
+        assert str(result.error).startswith(_DIRECT_REFUSAL), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tier', sorted(_TIERS))
+@pytest.mark.parametrize('key', ['', *sorted(_KEYS.values())], ids=['no key', *sorted(_KEYS)])
+async def test_a_key_does_not_let_the_opening_half_of_a_direct_flip_ride_on_its_reduction(tmp_path, key, tier):
+    """Long 100, a direct SELL of 250 at the market: the 100 that close the long go out, the 150
+    that would open a short do not - with a key as without one."""
+    trader = _keyed(_approval_trader(tmp_path, held=100), _TIERS[tier])
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            _stock(), 'SELL', None, 250.0, None, market_order=True, approver_key=key)
+        assert _sent(trader) == [(100, 'SELL', 100.0, 'MKT')], (key, tier, result.error)
+        assert str(result.error).startswith('PARTIAL: reduction SUBMITTED; opening REJECTED'), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('key', ['', APPROVER_KEY], ids=['no key', "the server's own key"])
+async def test_a_direct_exit_is_placed_where_approvals_are_required_with_a_key_or_without(tmp_path, key):
+    """The control for the two tests above: the same door, the same harness, a close."""
+    trader = _keyed(_approval_trader(tmp_path, held=100), TIER_UNDER_THE_ORDER)
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(
+            _stock(), 'SELL', None, 60.0, None, market_order=True, approver_key=key)
+        assert result.is_success(), result.error
+        assert _sent(trader) == [(100, 'SELL', 60.0, 'MKT')]
+    finally:
+        _close(trader)
+
+
+@pytest.mark.asyncio
 async def test_without_the_requirement_no_proposal_is_read(tmp_path, monkeypatch):
     """require_proposal_approval off: the default configuration is untouched by all of this."""
     trader = _approval_trader(tmp_path)
@@ -1230,7 +1504,9 @@ async def test_without_the_requirement_no_proposal_is_read(tmp_path, monkeypatch
 
 # --------------------------------------------------------------------------- 2. properties
 
-_HARNESS = settings(max_examples=40, deadline=None,
+# 120 examples each: three times what these two properties ran before each request also drew an
+# approver key, so that the requests WITHOUT one are as many as they were.
+_HARNESS = settings(max_examples=120, deadline=None,
                     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 
 _REQUEST_SIDE = sorted(label for label, item in PERTURBATIONS.items()
@@ -1238,30 +1514,67 @@ _REQUEST_SIDE = sorted(label for label, item in PERTURBATIONS.items()
                        and item.age is None)
 
 
+# What a request carries where the approver key goes: nothing at all (the argument left out),
+# the empty text sdk.approve sends for a keyless approval, the server's key, somebody else's.
+_NO_KEY_ARGUMENT: Any = object()
+_ANY_KEY = st.sampled_from([_NO_KEY_ARGUMENT, '', APPROVER_KEY, APPROVER_KEY, SOMEBODY_ELSES_KEY])
+_ANY_TIER = st.sampled_from([TIER_OFF, TIER_UNDER_THE_ORDER, TIER_OVER_THE_ORDER])
+
+
+def _carrying(request: Dict[str, Any], key: Any) -> Dict[str, Any]:
+    return dict(request) if key is _NO_KEY_ARGUMENT else dict(request, approver_key=key)
+
+
+def _differing(pid, proposal: TradeProposal, labels, key: Any = _NO_KEY_ARGUMENT) -> Dict[str, Any]:
+    """The approved request with the request-side differences ``labels`` (none of them: the
+    approved order itself), carrying ``key``."""
+    request = _carrying(_wire(pid, proposal), key)
+    chosen = [PERTURBATIONS[label] for label in sorted(labels)]
+    contract_fields: Dict[str, Any] = {}
+    spec = dict(request['execution_spec'])
+    for item in chosen:
+        contract_fields.update(item.contract)
+        spec.update(item.spec)
+        for entry in item.drop_spec:
+            spec.pop(entry, None)
+        request.update(item.request)
+        if item.flip_side:
+            request['action'] = 'SELL' if proposal.action == 'BUY' else 'BUY'
+    _respell(request, chosen)
+    request['contract'] = _audit(**contract_fields)
+    request['execution_spec'] = spec
+    return request
+
+
 @given(labels=st.sets(st.sampled_from(sorted(PERTURBATIONS)), min_size=1, max_size=6),
-       action=st.sampled_from(['BUY', 'SELL']))
+       action=st.sampled_from(['BUY', 'SELL']), key=_ANY_KEY, tier=_ANY_TIER)
 @_HARNESS
-def test_any_set_of_perturbations_opens_nothing(labels, action):
-    """For ALL non-empty sets of differences from the approved order: nothing reaches the broker."""
+def test_any_set_of_perturbations_opens_nothing(labels, action, key, tier):
+    """For ALL non-empty sets of differences from the approved order: nothing reaches the broker
+    - whatever approver key the request carries, and whether or not the notional tier asks for one."""
     with tempfile.TemporaryDirectory(prefix='wp04-match-') as directory:
-        trader = _approval_trader(directory, rates={'AUD': 0.65})
+        trader = _keyed(_approval_trader(directory, rates={'AUD': 0.65}), tier)
         trader.proposal_ttl = DAY
         try:
             pid, request = _perturbed(trader, sorted(labels), action)
             with _clock(NOW):
-                result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**request))
-            assert not result.is_success(), (sorted(labels), _sent(trader))
-            assert _nothing_reached_the_broker(trader), (sorted(labels), _sent(trader))
+                result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**_carrying(request, key)))
+            assert not result.is_success(), (sorted(labels), key, tier, _sent(trader))
+            assert _nothing_reached_the_broker(trader), (sorted(labels), key, tier, _sent(trader))
+            event('the request carries ' + ('no key' if key in (_NO_KEY_ARGUMENT, '') else
+                                          "the server's key" if key == APPROVER_KEY else 'another key'))
         finally:
             _close(trader)
 
 
-@given(sequence=st.lists(st.sets(st.sampled_from(_REQUEST_SIDE), max_size=2), min_size=1, max_size=6),
+@given(sequence=st.lists(st.tuples(st.sets(st.sampled_from(_REQUEST_SIDE), max_size=2), _ANY_KEY),
+                         min_size=1, max_size=6),
        action=st.sampled_from(['BUY', 'SELL']))
 @_HARNESS
 def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_order(sequence, action):
     """For ALL sequences of submissions under ONE approved proposal, each of them the
-    approved order or the approved order with any of the request-side differences above.
+    approved order or the approved order with any of the request-side differences above,
+    and each carrying no approver key, the server's key or somebody else's.
 
     The broker is sent the approved order if and only if some submission is
     exactly it - and then once, however often it is repeated and whatever is
@@ -1269,9 +1582,15 @@ def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_or
     claim: the proposal id spelled another way. See
     ``test_an_approval_is_spent_once_however_its_id_is_spelled``, a strict
     xfail.)
+
+    The server has a key and the notional tier is off, as shipped: no key is
+    asked for, so the key a submission carries decides nothing - it does not
+    make a differing request the approved order, it is not needed by the
+    approved one, and the approved order sent again with another key is the
+    same intent, not a second order.
     """
     with tempfile.TemporaryDirectory(prefix='wp04-sequence-') as directory:
-        trader = _approval_trader(directory, rates={'AUD': 0.65})
+        trader = _keyed(_approval_trader(directory, rates={'AUD': 0.65}), TIER_OFF)
         try:
             proposal = _proposal(action)
             pid = _store(trader, proposal)
@@ -1279,27 +1598,13 @@ def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_or
 
             async def submit_all():
                 outcomes = []
-                for labels in sequence:
-                    request = _wire(pid, proposal)
-                    contract_fields: Dict[str, Any] = {}
-                    spec = dict(request['execution_spec'])
-                    for label in sorted(labels):
-                        item = PERTURBATIONS[label]
-                        contract_fields.update(item.contract)
-                        spec.update(item.spec)
-                        for key in item.drop_spec:
-                            spec.pop(key, None)
-                        request.update(item.request)
-                        if item.flip_side:
-                            request['action'] = 'SELL' if action == 'BUY' else 'BUY'
-                    _respell(request, [PERTURBATIONS[label] for label in sorted(labels)])
-                    request['contract'] = _audit(**contract_fields)
-                    request['execution_spec'] = spec
+                for labels, approver_key in sequence:
+                    request = _differing(pid, proposal, labels, approver_key)
                     outcomes.append((await api.place_expressive_order(**request)).is_success())
                 return outcomes
 
             outcomes = asyncio.run(submit_all())
-            exact = [not labels for labels in sequence]
+            exact = [not labels for labels, _ in sequence]        # whatever key it carries
             expected = [(100, action, 7.0, 'LMT')] if any(exact) else []
             assert _sent(trader) == expected, (sequence, outcomes)
             # only the FIRST exact submission succeeds; nothing else does
@@ -1307,6 +1612,40 @@ def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_or
             assert outcomes == [index == first for index in range(len(sequence))], (sequence, outcomes)
         finally:
             _close(trader)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('action', ['BUY', 'SELL'])
+async def test_with_the_tier_asking_for_the_key_one_approval_is_still_one_order_and_only_its_own(trader, action):
+    """The sequence of record with the notional tier ON and the server's own key on everything.
+
+    Every request-side difference with the key: refused by the match, never
+    reaching the tier that would have accepted the key. The approved order
+    with the key: placed. Every difference again, and the approved order
+    again with each key: nothing more.
+    """
+    _keyed(trader, TIER_UNDER_THE_ORDER)
+    proposal = _proposal(action)
+    pid = _store(trader, proposal)
+    api = TraderServiceApi(trader)
+    around = [_differing(pid, proposal, [label], APPROVER_KEY) for label in _REQUEST_SIDE]
+    assert len(around) >= 40 and all(request['approver_key'] == APPROVER_KEY for request in around)
+
+    for label, request in zip(_REQUEST_SIDE, around):
+        refused = await api.place_expressive_order(**request)
+        assert str(refused.error).startswith('Opening authorization refused: '), (label, refused.error)
+    assert _nothing_reached_the_broker(trader)
+
+    placed = await api.place_expressive_order(**_differing(pid, proposal, [], APPROVER_KEY))
+    assert placed.is_success(), placed.error
+
+    for label, request in zip(_REQUEST_SIDE, around):
+        again = await api.place_expressive_order(**request)
+        assert str(again.error).startswith('Opening authorization refused: '), (label, again.error)
+    for key in (APPROVER_KEY, SOMEBODY_ELSES_KEY, ''):
+        again = await api.place_expressive_order(**_differing(pid, proposal, [], key))
+        assert not again.is_success() and 'already claimed' in str(again.error), (key, again.error)
+    assert _sent(trader) == [(100, action, 7.0, 'LMT')]
 
 
 # --------------------------------------------------------------------------- 3. differential
@@ -1396,10 +1735,15 @@ class _GateOnlyTrader:
     full harness is used by every other test in this file.
     """
 
-    def __init__(self, required, ttl, valuation, reducible):
+    def __init__(self, required, ttl, valuation, reducible, tier=TIER_UNDER_THE_ORDER):
         self.require_proposal_approval = required
         self.duckdb_path = ':unused:'
         self.proposal_ttl = ttl
+        # The server HAS an approver key, and a notional tier that is on or off. Neither is the
+        # authorization block's business - it read neither - but a handler that consulted them
+        # ("the server's own key stands in for the proposal") must find what a server holds.
+        self.approver_key = APPROVER_KEY
+        self.approver_required_above_usd = tier
         self._valuation = valuation
         self._reducible = reducible
         self.asked: list = []           # every valuation asked for: of which order, and how
@@ -1544,6 +1888,13 @@ _NUMPY_NUMBERS = [lambda: np.int64(7), lambda: np.float32(7.0), lambda: np.float
                   lambda: np.array([7.0]), lambda: np.int64(8), lambda: np.float64('nan')]
 
 
+# What a peer can put where the approver key goes: the server's own key and others, the empty
+# text of a keyless approval, and things that are not text at all - one of them unreadable.
+_KEYS_ON_THE_WIRE = [lambda: APPROVER_KEY, lambda: APPROVER_KEY, lambda: SOMEBODY_ELSES_KEY, lambda: '',
+                     lambda: APPROVER_KEY + ' ', lambda: None, lambda: 0, lambda: 1, lambda: True,
+                     lambda: [APPROVER_KEY], lambda: _Unreadable(RuntimeError)]
+
+
 def _spec_of(row: TradeProposal) -> Dict[str, Any]:
     return (row.execution if row.execution is not None else ExecutionSpec()).to_dict()
 
@@ -1624,6 +1975,10 @@ def _requests(draw, row):
     if isinstance(request['quantity'], float) and draw(st.integers(0, 5)) == 0:
         # the same size as numpy spells it: equal to what it was, and the size verdict on it is numpy's
         request['quantity'] = draw(st.sampled_from([np.float64, np.float32, np.array]))(request['quantity'])
+    if draw(st.integers(0, 2)):
+        # The approver key: two requests in three carry one. It is no part of the match - the block
+        # never read it - so it may be anything, the server's own included, and decides nothing.
+        request['approver_key'] = draw(st.sampled_from(_KEYS_ON_THE_WIRE))()
     return request
 
 
@@ -1683,13 +2038,16 @@ _LIMIT = ExecutionSpec(order_type='LIMIT', limit_price=10.5, tif='GTC')
 _AS_REVIEWED: Dict[str, Any] = dict(required=True, ttl=DAY, valuation=(0.0, False), reducible=0.0)
 _WITH_A_REDUCTION: Dict[str, Any] = dict(_AS_REVIEWED, reducible=5.0)
 _NUMPY_BOOL = _described(np.True_)[0]       # numpy's bool, whatever this numpy calls it - never 'builtins.bool'
+# The arguments of the RPC that go on to the placement path as the objects they came in as. With
+# the approver key (also as it came) and the verdict, they are everything that is forwarded.
+_FORWARDED_AS_SENT = ('contract', 'action', 'quantity', 'execution_spec', 'algo_name', 'client_intent_id')
 
 
 def _budgeted(valuation, **setting) -> Dict[str, Any]:
     return dict(_AS_REVIEWED, valuation=valuation, **setting)
 
 
-def _answers_as_the_block_did(case, required, ttl, valuation, reducible) -> List[str]:
+def _answers_as_the_block_did(case, required, ttl, valuation, reducible, tier=TIER_UNDER_THE_ORDER) -> List[str]:
     """Run one (row, request) through the transcribed block and through the handler, and compare.
 
     Wherever the block gave an answer the handler gives the same one:
@@ -1707,7 +2065,17 @@ def _answers_as_the_block_did(case, required, ttl, valuation, reducible) -> List
     * the same OBJECT forwarded as ``allow_open``. The block forwarded its
       size verdict unconverted, which for a numpy quantity or a numpy
       valuation is a numpy bool, and the placement path hashes it into the
-      durable intent fingerprint.
+      durable intent fingerprint;
+    * the REQUEST forwarded with it, argument by argument: the handler hands
+      on the very objects it was called with - the contract (routed), the
+      side, the quantity, the execution spec, the owner, the idempotency key
+      and the approver key - and nothing else.
+
+    The approver key is the one argument the block never read. Its verdict
+    for a request is therefore its verdict for that request WITHOUT the key,
+    whatever the key is - the server's own, somebody else's, not even text -
+    and the handler's must be the same: a request does not open, and does not
+    stop opening, because of a key.
 
     The one case set apart is an exception swallowed after ``allow_open``
     was assigned - the BUG-59a shape. There the handler must authorise no
@@ -1721,19 +2089,39 @@ def _answers_as_the_block_did(case, required, ttl, valuation, reducible) -> List
     Returns what happened, as labels (the property reports them as events).
     """
     row, request = case
-    reference_trader = _GateOnlyTrader(required, ttl, valuation, reducible)
+    without_the_key = {name: value for name, value in request.items() if name != 'approver_key'}
+    reference_trader = _GateOnlyTrader(required, ttl, valuation, reducible, tier)
     allow_open, reason, swallowed = asyncio.run(_authorization_block_at_a46ee8a(
         reference_trader, lambda proposal_id: copy.deepcopy(row), now=NOW,
-        **copy.deepcopy(request)))
+        **copy.deepcopy(without_the_key)))
 
-    trader = _GateOnlyTrader(required, ttl, valuation, reducible)
+    trader = _GateOnlyTrader(required, ttl, valuation, reducible, tier)
+    sent = copy.deepcopy(request)
     with mock.patch.object(ProposalStore, '__init__', lambda self, path: None), \
             mock.patch.object(ProposalStore, 'get', lambda self, proposal_id: copy.deepcopy(row)), \
-            mock.patch.object(trader_service_api.logging, 'warning') as warning, \
+            mock.patch.object(trader_service_api, 'logging') as log, \
             _clock(NOW):
-        result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**copy.deepcopy(request)))
-    logged = [call.args[1] for call in warning.call_args_list
+        result = asyncio.run(TraderServiceApi(trader).place_expressive_order(**sent))
+    logged = [call.args[1] for call in log.warning.call_args_list
               if call.args[0] == 'proposal authorization refused opening remainder: %s']
+
+    # The key is a secret, and the handler's log is a file other processes read: whatever the
+    # handler says - to the caller, or to its log at any level - does not carry the key.
+    key = request.get('approver_key')
+    if isinstance(key, str) and key.strip():
+        assert key not in repr(log.mock_calls), log.mock_calls
+        assert key not in str(result.error), result.error
+
+    # What goes on to the placement path is what came in, and the verdict: nothing added, nothing
+    # left out, nothing replaced by a copy or by a tidier spelling of itself.
+    for forwarded in trader.forwarded:
+        assert sorted(forwarded) == sorted(_FORWARDED_AS_SENT + ('approver_key', 'allow_open')), sorted(forwarded)
+        for name in _FORWARDED_AS_SENT:
+            assert forwarded[name] is sent[name], (name, _described(forwarded[name]), _described(sent[name]))
+        if 'approver_key' in sent:
+            assert forwarded['approver_key'] is sent['approver_key'], _described(forwarded['approver_key'])
+        else:                       # a request that carried none: the empty key, as it is for sdk.approve
+            assert _described(forwarded['approver_key']) == _described(''), _described(forwarded['approver_key'])
 
     handler_allows = bool(trader.forwarded) and bool(trader.forwarded[0]['allow_open'])
     if swallowed == AFTER_THE_MATCH_WAS_ASSIGNED:
@@ -1763,6 +2151,11 @@ def _answers_as_the_block_did(case, required, ttl, valuation, reducible) -> List
         labels.append('reference: the order was valued by the server')
     if trader.forwarded:
         labels.append(f'forwarded: allow_open is a {_described(trader.forwarded[0]["allow_open"])[0]}')
+        labels.append('forwarded: with the approver key the request carried' if 'approver_key' in request
+                      else 'forwarded: with the empty key of a request that carried none')
+    if 'approver_key' in request:
+        labels.append('the request carried an approver key: '
+                      + ('authorised' if allow_open else 'refused') + ' as it is without one')
     return labels
 
 
@@ -1781,6 +2174,51 @@ _OF_RECORD: Dict[str, tuple] = {
         f'reference: authorised, exception swallowed {AFTER_THE_MATCH_WAS_ASSIGNED}'),
     'a proposal five weeks old, beside a reduction': (
         _exact_case(created_at=NOW - dt.timedelta(days=35)), _WITH_A_REDUCTION, 'reference: refused'),
+    # The approver key, which the block never read. A request that is not the approved order is
+    # refused with the server's own key as it is without one - "a request that carries a key is
+    # not held to the match" passed every test this file had ...
+    "a PENDING row, sent with the server's own key": (
+        _with(_exact_case(status='PENDING'), approver_key=APPROVER_KEY), _AS_REVIEWED,
+        'the request carried an approver key: refused as it is without one'),
+    "one share more, sent with the server's own key": (
+        _with(_exact_case(), quantity=8.0, approver_key=APPROVER_KEY), _AS_REVIEWED,
+        'the request carried an approver key: refused as it is without one'),
+    'another owner, sent with a key that is not the server\'s': (
+        _with(_exact_case(), algo_name='orb_other', approver_key=SOMEBODY_ELSES_KEY), _AS_REVIEWED,
+        'the request carried an approver key: refused as it is without one'),
+    "no proposal id, sent with the server's own key": (
+        _with(_exact_case(), proposal_id=None, approver_key=APPROVER_KEY), _AS_REVIEWED,
+        'the request carried an approver key: refused as it is without one'),
+    "a proposal five weeks old, sent with the server's own key": (
+        _with(_exact_case(created_at=NOW - dt.timedelta(days=35)), approver_key=APPROVER_KEY), _AS_REVIEWED,
+        'the request carried an approver key: refused as it is without one'),
+    "an amount proposal valued at twice its budget, sent with the server's own key": (
+        _with(_exact_case(quantity=None, amount=1000.0), approver_key=APPROVER_KEY), _budgeted((2000.0, True)),
+        'the request carried an approver key: refused as it is without one'),
+    "one share more, sent with the server's own key, the notional tier switched off": (
+        _with(_exact_case(), quantity=8.0, approver_key=APPROVER_KEY), dict(_AS_REVIEWED, tier=TIER_OFF),
+        'the request carried an approver key: refused as it is without one'),
+    # ... and beside a reduction, where the request IS forwarded: with the key it came with and
+    # with nothing allowed to open (`allow_open or bool(approver_key)` in the forward let it open)
+    "one share more, sent with the server's own key, beside a reduction": (
+        _with(_exact_case(), quantity=8.0, approver_key=APPROVER_KEY), _WITH_A_REDUCTION,
+        'forwarded: with the approver key the request carried'),
+    'a PENDING row, sent with a key that is a number, beside a reduction': (
+        _with(_exact_case(status='PENDING'), approver_key=1), _WITH_A_REDUCTION,
+        'forwarded: with the approver key the request carried'),
+    # The approved order goes on with the key it came with, or with the empty one.
+    "the exact order, sent with the server's own key": (
+        _with(_exact_case(), approver_key=APPROVER_KEY), _AS_REVIEWED,
+        'the request carried an approver key: authorised as it is without one'),
+    'the exact order, sent without the argument': (
+        _exact_case(), _AS_REVIEWED, 'forwarded: with the empty key of a request that carried none'),
+    # ... and with every other argument as the object it came in as: a quantity sent as the integer
+    # 7 goes on as the integer 7 (as a float it would be another payload to the intent journal)
+    'the approved quantity as a Python integer': (
+        _with(_exact_case(), quantity=7), _AS_REVIEWED, 'reference: authorised'),
+    'the exact order where no approval is required, sent with a key that cannot be read': (
+        _with(_exact_case(), approver_key=_Unreadable(RuntimeError)), dict(_AS_REVIEWED, required=False),
+        'forwarded: with the approver key the request carried'),
     # What the FIRST form of the extraction answered differently. A signalling NaN where a number
     # belongs - beside an earlier difference (the block never reached it: "does not match") ...
     'a PENDING row and a signalling NaN conId': (
@@ -1913,10 +2351,11 @@ _FAMILIES: Dict[str, Dict[str, Any]] = {
 
 @pytest.mark.parametrize('family', list(_FAMILIES))
 @given(data=st.data(), required=st.sampled_from([True, True, True, False]), ttl=_TTLS,
-       valuation=_VALUATIONS, reducible=st.sampled_from([0.0, 0.0, 5.0]))
+       valuation=_VALUATIONS, reducible=st.sampled_from([0.0, 0.0, 5.0]),
+       tier=st.sampled_from([TIER_OFF, TIER_UNDER_THE_ORDER]))
 @settings(max_examples=750, deadline=None,
           suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
-def test_the_handler_answers_as_the_block_did_at_a46ee8a(family, data, required, ttl, valuation, reducible):
+def test_the_handler_answers_as_the_block_did_at_a46ee8a(family, data, required, ttl, valuation, reducible, tier):
     """For ALL stored rows and ALL requests, well-formed or not, readable or not.
 
     Evidence for one change - moving the decision out of the handler - and
@@ -1927,7 +2366,7 @@ def test_the_handler_answers_as_the_block_did_at_a46ee8a(family, data, required,
     """
     row = data.draw(_rows(**_FAMILIES[family]), label='the stored row')
     request = data.draw(_requests(row), label='the request')
-    for label in _answers_as_the_block_did((row, request), required, ttl, valuation, reducible):
+    for label in _answers_as_the_block_did((row, request), required, ttl, valuation, reducible, tier):
         event(label)
 
 
@@ -2003,7 +2442,8 @@ async def _handled_as_at_a46ee8a(trader, request: Dict[str, Any]):
             return SuccessFail.fail(error=f'Opening authorization refused: {reason}')
     return await trader.place_expressive_order(
         contract=contract, action=request['action'], quantity=request['quantity'],
-        execution_spec=request['execution_spec'], algo_name=request['algo_name'], approver_key='',
+        execution_spec=request['execution_spec'], algo_name=request['algo_name'],
+        approver_key=request.get('approver_key', ''),       # handed on as it came; '' when the request has none
         client_intent_id=request['client_intent_id'], allow_open=allow_open)
 
 
@@ -2047,6 +2487,39 @@ async def test_an_intent_claimed_on_one_side_of_the_extraction_is_the_same_inten
     assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
 
     again = await retry()
+    assert str(again.error).startswith('UNKNOWN') and 'already claimed' in str(again.error), again.error
+    assert 'different account or payload' not in str(again.error)
+    assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('claimed_by', ['the block', 'the handler'])
+@pytest.mark.parametrize('claimed_with,retried_with', [
+    (APPROVER_KEY, ''), ('', APPROVER_KEY), (APPROVER_KEY, SOMEBODY_ELSES_KEY),
+], ids=["claimed with the server's key, retried with none", "claimed with none, retried with the server's key",
+        "claimed with the server's key, retried with another"])
+async def test_an_intent_is_the_same_intent_whatever_key_it_is_retried_with_on_either_side(
+        trader, claimed_by, claimed_with, retried_with):
+    """Both forms of the handler hand the key on, and the key is no part of what an intent IS:
+    the approved order placed by one form and retried through the other with another key - or
+    with none - is the intent already claimed, not a second payload and not a second order."""
+    _keyed(trader, TIER_OFF)
+    proposal = _proposal()
+    pid = _store(trader, proposal)
+    first = _over_the_wire(_wire(pid, proposal, approver_key=claimed_with))
+    second = _over_the_wire(_wire(pid, proposal, approver_key=retried_with))
+
+    async def as_the_block_did(request):
+        return await _handled_as_at_a46ee8a(trader, request)
+
+    async def as_the_handler_does(request):
+        return await TraderServiceApi(trader).place_expressive_order(**request)
+
+    claim, retry = ((as_the_block_did, as_the_handler_does) if claimed_by == 'the block'
+                    else (as_the_handler_does, as_the_block_did))
+    placed = await claim(first)
+    assert placed.is_success(), placed.error
+    again = await retry(second)
     assert str(again.error).startswith('UNKNOWN') and 'already claimed' in str(again.error), again.error
     assert 'different account or payload' not in str(again.error)
     assert _sent(trader) == [(100, 'BUY', 7.0, 'LMT')]
