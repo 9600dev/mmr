@@ -1846,3 +1846,480 @@ def test_intents_that_had_ended_asked_about_again_after_another_process_wrote_ar
             f'{store}: {question}({what!r}), asked again after another PROCESS wrote to an intent that had ended: '
             f'the connection that had asked before is told {told_again[store, question, what]!r}, and one opened '
             f'afterwards {answer!r}')
+
+
+# ── a connection opened on a journal that already holds what it is asked about ──
+#
+# Every connection that is asked AGAIN above was opened on an EMPTY journal
+# and wrote the state it is asked about itself (`Sidecar`, `_asked_again`,
+# both process tests). A service is in that position once in its life. At
+# every later start it is opened on a journal that holds its history - what
+# the process it replaces left there, and what the other service has written
+# since - and what it found when it was OPENED is one more thing it can
+# answer from in place of the file (`IntentStore` loads its bar progress
+# there). A `ServerOrderJournal` that loaded, when it was opened, the intents
+# that had ended, and answered `get` from that until it wrote to one itself,
+# passed this file six runs in six and its package with it: opened on an exit
+# that had been handed back and an open whose fate was unknown, it read
+# RETRYABLE and UNKNOWN before and AFTER another connection had taken the
+# first up and resolved the second. The same on `IntentStore.get` passed
+# three runs in three, and the executor's own tests.
+#
+# Here the connection that is asked was opened AFTER the state was written,
+# through another one that is gone by then, and it is put in both positions a
+# start can leave it in. It is told everything once and asked again after
+# another connection wrote - the three steps of the sections above. And it is
+# asked NOTHING between being opened and the other's write, so that what it
+# is told afterwards is its first answer: a journal that answers the first
+# question about an intent from what it loaded and reads the file from the
+# second on (a warm start) is right in the three steps, and wrong here - it
+# passed them, and this file as it was. Both positions, from the states the
+# sections above start from - intents that had ended, intents in flight - for
+# both stores, against the writes listed there.
+
+_TOLD_EVERYTHING, _ASKED_NOTHING = 'it had been told everything once', 'it had been asked nothing'
+_BEFORE_THE_WRITE = [_TOLD_EVERYTHING, _ASKED_NOTHING]
+
+
+def _asked_by_a_connection_opened_on_it(kind, prepare, questions_about, change, described: str, before: str) -> None:
+    """`_asked_again`, where the connection that is asked did not write the
+    starting state: another one did, and this one was opened on the journal
+    as that left it. Before the write it is told everything once and, last,
+    the answer the write changes (`_TOLD_EVERYTHING`); or it is asked nothing
+    at all, and what the journal held is asked of yet another connection
+    (`_ASKED_NOTHING`)."""
+    changed = _answers_it_changes(kind, prepare, questions_about, change)
+    assert changed, f'{described}, and every answer is what it was: these steps would show nothing'
+    for question, what in changed:
+        with _a_journal_of_its_own() as connect:
+            earlier_life = connect(kind)
+            about = prepare(earlier_life)
+            earlier_life.journal.close()                      # the process that wrote it is gone,
+            asking, other = connect(kind), connect(kind)      # and these are opened on the journal as it left it
+            questions = questions_about(about)
+            if before == _TOLD_EVERYTHING:
+                for ask in questions.values():
+                    ask(asking)
+                held_then = questions[question, what](asking)
+            else:
+                held_then = questions[question, what](connect(kind))
+            change(other, about)
+            told = questions[question, what](asking)
+            on_file = questions[question, what](connect(kind))
+            assert questions[question, what](other) == on_file, 'the connection that wrote does not read what it wrote'
+            assert on_file != held_then, f'{described} did not change {question}({what!r}) on this journal'
+            assert told == on_file, (
+                f'{question}({what!r}), asked after {described}: the connection that was opened on a journal which '
+                f'already held it ({before} since) is told {told!r}, and the journal holds {on_file!r}')
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@pytest.mark.parametrize('write', sorted(_AFTER_IT_HAD_ENDED))
+def test_a_server_journal_opened_on_intents_that_had_ended_reads_them_from_the_file_after_another_connection_wrote(
+        write, before):
+    """An answer from what the connection found when it was opened is, here:
+    after a restart, an exit read as handed back when another connection has
+    taken it up, and an open read as unknown when it has been resolved - for
+    as long as the service runs."""
+    _asked_by_a_connection_opened_on_it(
+        ServerOrderJournal, _an_exit_handed_back_and_an_open_whose_fate_is_unknown, _every_read_of_the_server_journal,
+        _AFTER_IT_HAD_ENDED[write], f'another connection {write}', before)
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@pytest.mark.parametrize('write', sorted(_ANOTHER_CONNECTION))
+def test_a_server_journal_opened_on_orders_in_flight_answers_from_the_file_after_another_connection_wrote(
+        write, before):
+    """The other half of what a start finds: an open claimed, an exit with
+    its order out, a client's highest order id, an intent that is not there
+    yet. Kept from then, an order whose sender is gone is read as in flight
+    after another connection has finished it, and new broker order ids are
+    floored below one that has been reserved since."""
+    _asked_by_a_connection_opened_on_it(
+        ServerOrderJournal, _an_open_claimed_and_an_exit_with_an_order_out, _every_read_of_the_server_journal,
+        _ANOTHER_CONNECTION[write], f'another connection {write}', before)
+
+
+def _written_to_an_exit_that_had_ended(write: str, ended: str):
+    """The two writes of the test of an executor intent that had ended, further up."""
+    def change(store, intents):
+        if write == 'added a field to it, and no status':
+            store.update({'intent_id': intents['the exit']}, proposal_id=78)
+        else:
+            store.update({'intent_id': intents['the exit']}, status='CANCELLED' if ended == 'RESOLVED' else 'RESOLVED',
+                         resolution='operator')
+    return change
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@pytest.mark.parametrize('ended', _AN_EXECUTOR_INTENT_ENDS)
+@pytest.mark.parametrize('write', ['added a field to it, and no status', 'recorded it in another final status'])
+def test_an_intent_store_opened_on_an_exit_that_had_ended_reads_it_from_the_file_after_another_connection_wrote(
+        write, ended, before):
+    """Kept from when the executor was started, an exit that had ended is
+    read without what another connection has recorded of it since - the
+    proposal it belongs to, that an operator resolved it."""
+    _asked_by_a_connection_opened_on_it(
+        IntentStore, _an_exit_that_has_ended(ended), _every_read_of_the_executors_intents,
+        _written_to_an_exit_that_had_ended(write, ended),
+        f'another connection {write} (an exit that had ended {ended})', before)
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@pytest.mark.parametrize('write', sorted(_ANOTHER_EXECUTOR))
+def test_an_intent_store_opened_on_intents_outstanding_reads_them_from_the_file_after_another_connection_wrote(
+        write, before):
+    """Kept from when the executor was started, an exit that has since
+    filled is handed out as outstanding, or one that is working is read as
+    not yet sent."""
+    _asked_by_a_connection_opened_on_it(
+        IntentStore, _an_exit_and_an_open_outstanding, _every_read_of_the_executors_intents,
+        _ANOTHER_EXECUTOR[write], f'another connection {write}', before)
+
+
+def _recovered_from_its_broker_order(store: IntentStore, intents: dict) -> None:
+    store.restore_exit(intents['the exit known only to the broker'], 'orb_bhp', 4036812,
+                       {'reason': 'recovered from the broker order', 'order_ids': [1907], 'quantity': 60.5})
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+def test_an_intent_store_opened_before_an_exit_was_recovered_reads_it_once_another_connection_has_recovered_it(before):
+    """What was NOT there when the store was opened: "no such intent", kept
+    from then, for an exit that is working at the broker and that the
+    journal now holds."""
+    assert ('get', 'the exit known only to the broker') in _answers_it_changes(
+        IntentStore, _an_exit_ended_and_one_known_only_to_the_broker, _every_read_of_the_executors_intents,
+        _recovered_from_its_broker_order)
+    _asked_by_a_connection_opened_on_it(
+        IntentStore, _an_exit_ended_and_one_known_only_to_the_broker, _every_read_of_the_executors_intents,
+        _recovered_from_its_broker_order,
+        'another connection recovered an exit from the reference its broker order carries', before)
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@pytest.mark.parametrize('case', sorted(_THE_COOLDOWN))
+def test_the_cooldown_of_a_store_opened_on_a_holdings_opens_is_answered_from_the_file_after_another_connection_wrote(
+        case, before):
+    """The cooldown's history, loaded when the executor was started: no
+    cooldown for a holding whose open another connection has recorded sent
+    since - it is opened a second time; or one still held for an open that
+    was proven never to have been sent."""
+    prepare, change, _ = _THE_COOLDOWN[case]
+    assert ('submitted_recently', ('orb_bhp', 4036812)) in _answers_it_changes(
+        IntentStore, prepare, _every_read_of_the_executors_intents, change)
+    _asked_by_a_connection_opened_on_it(IntentStore, prepare, _every_read_of_the_executors_intents, change,
+                                        f'another connection: {case}', before)
+
+
+# And from ALL the ways an intent ends, as in the two properties further up
+# (their strategies; the state and the write of a case are built here as they
+# are there): what the named state above does not hold - an order that went
+# out, one half submitted, a refusal - is a memory of its own ("an order that
+# went out does not change").
+
+def _an_order_intent_that_had_ended_and_the_write_to_it(case):
+    """(how the state is written, the write, what it is called) for a case of
+    `an_intent_that_had_ended_and_a_write_to_it`."""
+    intent_id, (status, orders, settled, outcome), write = case
+    account, fingerprint = _ACCOUNT_OF[intent_id], FINGERPRINTS[INTENTS.index(intent_id) % 2]
+
+    def ended(journal):
+        assert journal.claim(intent_id, fingerprint, account) is True
+        for client_id, order_id in orders:
+            journal.reserve_order(intent_id, order_id, client_id, conid=4036812, action='SELL', quantity=60.5,
+                                  is_exit=True)
+        journal.finish(intent_id, status, error='' if status == 'SUBMITTED' else f'{status}: why', outcome=outcome)
+        if settled == _SETTLED:
+            journal.settle_reservations([(intent_id, client_id, order_id) for client_id, order_id in orders])
+
+    def change(journal, _):
+        if write[0] == 'taken up again':
+            assert journal.claim(intent_id, fingerprint, account) is True
+        elif write[0] == 'ended again':
+            journal.finish(intent_id, write[1], error=f'{write[1]}: on a second look', outcome=write[2])
+        elif write[0] == 'one more broker order id':
+            journal.reserve_order(intent_id, write[2], write[1], conid=4036812, action='SELL', quantity=20.25,
+                                  is_exit=True)
+        elif write[0] == 'a broker order id discarded':
+            journal.discard_order(intent_id, write[1][1], write[1][0])
+        elif write[0] == 'a reservation settled':
+            journal.settle_reservations([(intent_id, *write[1])])
+        else:
+            journal.record_settlement(intent_id, *write[1], account=account, reason='never reached the broker',
+                                      actor='operator')
+
+    return ended, change, (f'another connection wrote {write} to {intent_id}, which had ended {status} with the '
+                           f'broker order ids {orders} ({settled}) and the outcome {outcome}')
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@example(('close-1', ('RETRYABLE', [], _NOT_SETTLED, None), ('taken up again',)))
+@example(('open-1', ('UNKNOWN', [(7, 1900)], _NOT_SETTLED, _OUTCOMES[1]), ('ended again', 'SUBMITTED', _OUTCOMES[2])))
+@example(('open-1', ('SUBMITTED', [(7, 1900)], _SETTLED, _OUTCOMES[2]), ('one more broker order id', 8, 1905)))
+@example(('stop-1', ('PARTIAL', [(8, 1901)], _NOT_SETTLED, _OUTCOMES[3]), ('ended again', 'PARTIAL', None)))
+@example(('stop-1', ('REJECTED', [], _NOT_SETTLED, None), ('ended again', 'RETRYABLE', None)))
+@settings(max_examples=25, deadline=None, suppress_health_check=list(HealthCheck))
+@given(an_intent_that_had_ended_and_a_write_to_it())
+def test_a_server_journal_opened_on_any_intent_that_had_ended_reads_it_from_the_file_after_any_write_to_it(
+        before, case):
+    """For ALL the ways an order intent ends and ALL writes to it through
+    another connection that change what is read of it (as in the property of
+    this strategy further up): every question the server journal answers,
+    asked of a connection that was opened when the intent had ended - asked
+    again, or asked for the first time - is answered as the journal holds it."""
+    ended, change, described = _an_order_intent_that_had_ended_and_the_write_to_it(case)
+    _asked_by_a_connection_opened_on_it(ServerOrderJournal, ended, _every_read_of_the_server_journal, change,
+                                        described, before)
+
+
+def _an_executor_intent_that_had_ended_and_the_write_to_it(case):
+    """The same for a case of `an_executor_intent_that_had_ended_and_a_write_to_it`."""
+    (strategy, conid), kind, (status, fields), write = case
+
+    def ended(store):
+        intent = store.create(strategy, conid, kind, {'reason': 'signal'})
+        store.update(intent, status=status, **dict(fields))
+        return {'the one that ended': intent['intent_id']}
+
+    def change(store, intents):
+        handle = {'intent_id': intents['the one that ended']}
+        if write[0] == 'a field and no status':
+            store.update(handle, **dict([write[1]]))
+        elif write[0] == 'another final status':
+            store.update(handle, status=write[1])
+        else:
+            store.update(handle, status=write[1], **dict([write[2]]))
+
+    return ended, change, (f'another connection wrote {write} to a {kind} intent of {strategy} that had ended '
+                           f'{status} with {fields}')
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+@example((('orb_amd', 4391), 'CLOSE', ('FILLED', [('cumulative_filled', 40.5)]),
+          ('a field and no status', ('proposal_id', 79))))
+@example((('orb_bhp', 4036812), 'OPEN', ('RESOLVED', [('never_submitted', True)]),
+          ('a field and no status', ('operator_resolved', True))))
+@example((('orb_amd', 4391), 'PROTECTIVE', ('CANCELLED', []), ('another final status', 'RESOLVED')))
+@example((('orb_bhp', 4036812), 'OPEN', ('REJECTED', [('proposal_id', 77), ('order_ids', [1901])]),
+          ('another final status and a field', 'RESOLVED', ('reconciled_at', '2026-12-08T16:10:00+00:00'))))
+@settings(max_examples=25, deadline=None, suppress_health_check=list(HealthCheck))
+@given(an_executor_intent_that_had_ended_and_a_write_to_it())
+def test_an_intent_store_opened_on_any_intent_that_had_ended_reads_it_from_the_file_after_any_write_to_it(
+        before, case):
+    """For ALL holdings and kinds, ALL four final statuses, whatever was
+    recorded with the ending, and ALL writes through another connection that
+    change what is read of the intent: every read the store has, asked of a
+    connection that was opened when the intent had ended - again, or for the
+    first time - is answered as the journal holds it."""
+    ended, change, described = _an_executor_intent_that_had_ended_and_the_write_to_it(case)
+    _asked_by_a_connection_opened_on_it(IntentStore, ended, _every_read_of_the_executors_intents, change,
+                                        described, before)
+
+
+# The same where a start is what it is in production: a NEW PROCESS. The
+# history is left by a process that has gone, the services under test are
+# opened on it in this one, and the write between is made by a third. As in
+# the process tests further up, a memory shared by the connections of one
+# process and dropped by every write made in that process answers all of the
+# above - also when each connection adds what it finds as it is opened: it
+# passed every other test of this file. What the journal holds is, for the
+# three intents written to, what the WRITING process read back.
+
+_LEAVE_A_HISTORY_AND_GO = r"""
+import sys
+sys.path.insert(0, sys.argv[1])
+from trader.data.server_order_journal import ServerOrderJournal
+from trader.strategy.execution_intents import IntentStore
+journal, intents = ServerOrderJournal(sys.argv[2]), IntentStore(sys.argv[2])
+assert journal.claim('close-1', 'sell-40-bhp', 'U222') is True
+journal.finish('close-1', 'RETRYABLE', error='RETRYABLE: DEFERRED behind a working stop')
+assert journal.claim('open-1', 'buy-100-amd', 'DU111') is True
+journal.reserve_order('open-1', 1900, 7, conid=4391, action='BUY', quantity=100.5, is_exit=False)
+journal.finish('open-1', 'UNKNOWN', error='UNKNOWN: reply lost',
+               outcome={'opening': {'status': 'UNKNOWN', 'order_ids': [1900]}})
+exit_id = intents.create('orb_amd', 4391, 'CLOSE', {'reason': 'time exit'})['intent_id']
+open_id = intents.create('orb_bhp', 4036812, 'OPEN', {'reason': 'signal'})['intent_id']
+intents.update({'intent_id': exit_id}, status='FILLED', cumulative_filled=40.5)
+print(exit_id, open_id, journal.get('close-1')['status'], journal.get('open-1')['status'],
+      journal.get('open-1')['outcome']['opening']['status'], intents.get(exit_id)['payload'].get('proposal_id'))
+"""
+
+
+@pytest.mark.parametrize('before', _BEFORE_THE_WRITE)
+def test_services_started_on_what_an_earlier_process_left_read_it_from_the_file_after_another_process_wrote(
+        shared, tmp_path, before):
+    """The services at every start but their first: opened on an exit handed
+    back, an open whose fate is unknown and an exit that has filled, all left
+    by a process that is gone. Another process takes the first up, resolves
+    the second and adds the proposal it belongs to to the third. Asked again,
+    or asked for the first time, the services are told what that process
+    read back."""
+    database, root = str(tmp_path / 'mmr.duckdb'), str(Path(trader.__file__).resolve().parents[1])
+    earlier = subprocess.run([sys.executable, '-c', _LEAVE_A_HISTORY_AND_GO, root, database],
+                             capture_output=True, text=True, timeout=45)
+    assert earlier.returncode == 0, f'the earlier process failed: {earlier.stderr[-2000:]}'
+    left = earlier.stdout.split()
+    assert left[2:] == ['RETRYABLE', 'UNKNOWN', 'UNKNOWN', 'None'], f'the earlier process left {left[2:]}'
+    intents = {'the exit': left[0], 'the open': left[1]}
+    journal, executor = shared(ServerOrderJournal), shared(IntentStore)       # started on what it left
+
+    def everything(server, store) -> dict:
+        return {**{('server journal', *key): ask(server) for key, ask in _every_read_of_the_server_journal().items()},
+                **{('intent store', *key): ask(store)
+                   for key, ask in _every_read_of_the_executors_intents(intents).items()}}
+
+    def of_the_three(told: dict) -> list:
+        opened = told['server journal', 'get', 'open-1']
+        return [told['server journal', 'get', 'close-1']['status'], opened['status'],
+                (opened['outcome'] or {}).get('opening', {}).get('status'),
+                told['intent store', 'get', 'the exit']['payload'].get('proposal_id')]
+
+    if before == _TOLD_EVERYTHING:
+        assert of_the_three(everything(journal, executor)) == ['RETRYABLE', 'UNKNOWN', 'UNKNOWN', None]
+    writer = subprocess.run(
+        [sys.executable, '-c', _WRITE_TO_WHAT_HAD_ENDED_AND_LEAVE, root, database, intents['the exit']],
+        capture_output=True, text=True, timeout=45)
+    assert writer.returncode == 0, f'the writing process failed: {writer.stderr[-2000:]}'
+    assert writer.stdout.split() == ['CLAIMED', 'SUBMITTED', 'SUBMITTED', '78'], (
+        'the writing process does not read what it wrote')
+
+    told = everything(journal, executor)
+    assert of_the_three(told) == ['CLAIMED', 'SUBMITTED', 'SUBMITTED', 78], (
+        f'services that were started on a journal an earlier process had left ({before} since), asked after another '
+        f'PROCESS took up the exit that was handed back, resolved the open whose fate was unknown and added a '
+        f'proposal to the exit that had filled, are told {of_the_three(told)}; the process that wrote reads '
+        f'{writer.stdout.split()}')
+    on_file = everything(shared(ServerOrderJournal), shared(IntentStore))
+    for (store, question, what), answer in on_file.items():
+        assert told[store, question, what] == answer, (
+            f'{store}: {question}({what!r}), asked after another PROCESS wrote to an intent that had ended before '
+            f'this service was started: it is told {told[store, question, what]!r}, and a connection opened '
+            f'afterwards {answer!r}')
+
+
+# And for ALL sequences, with a service that restarts anywhere in them. The
+# first property of this file, where either connection may be closed and
+# opened again on the journal as it is then; what it is compared with is one
+# connection that never was. The sequences pinned are the states above - an
+# intent that had ended, the first answer after the start, an order in
+# flight, the order-id floor - and a WRITE made on what a connection found
+# when it was opened: a broker order id reserved, and one discarded, by a
+# connection that was opened before the other reserved an id for the intent.
+
+restart = st.tuples(st.just('restart'), side)
+
+
+class _Restarting(Sidecar):
+    """`Sidecar` whose connections can be closed and opened again on the
+    journal as it is then: a service restarts. With ONE connection - the
+    reference - a restart is nothing: it is the connection that never was
+    closed."""
+
+    def __init__(self, directory: str, connections: int):
+        super().__init__(directory, connections)
+        self._database = os.path.join(directory, 'mmr.duckdb')
+
+    def apply(self, op) -> object:
+        if op[0] != 'restart':
+            return super().apply(op)
+        if len(self.server) > 1:
+            for store in (self.server[op[1]], self.intents[op[1]]):
+                store.journal.close()
+            self.server[op[1]], self.intents[op[1]] = ServerOrderJournal(self._database), IntentStore(self._database)
+        return 'restarted'
+
+
+def _told_with_restarts(operations, connections: int) -> list:
+    with tempfile.TemporaryDirectory() as directory:
+        journal = _Restarting(directory, connections)
+        try:
+            return [journal.apply(op) for op in operations]
+        finally:
+            journal.close()
+
+
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'), ('restart', 0),
+          ('read', 0, 'close-1'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('read', 0, 'close-1')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
+          ('reserve', 0, 'open-1', (7, 1900), (4391, 'BUY', 100.5, False)), ('finish', 0, 'open-1', 'UNKNOWN'),
+          ('restart', 0), ('finish', 1, 'open-1', 'SUBMITTED'), ('read', 0, 'open-1')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'), ('restart', 1), ('read', 1, 'open-1'),
+          ('finish', 0, 'open-1', 'UNKNOWN'), ('read', 1, 'open-1')])
+@example([('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('restart', 0),
+          ('highest-order-id', 0, 7), ('reserve', 1, 'close-1', (7, 1902), (4036812, 'SELL', 60.5, True)),
+          ('highest-order-id', 0, 7)])
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('restart', 1),
+          ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)),
+          ('reserve', 1, 'close-1', (8, 1902), (4036812, 'SELL', 60.5, True)), ('read', 0, 'close-1')])
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'),
+          ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('restart', 1),
+          ('reserve', 0, 'close-1', (8, 1902), (4036812, 'SELL', 60.5, True)), ('discard', 1, 'close-1', (7, 1901)),
+          ('read', 0, 'close-1')])
+@settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
+@given(st.lists(st.one_of(operation, restart, restart), min_size=1, max_size=30))
+def test_connections_that_are_closed_and_opened_again_are_told_what_one_that_never_was_would_have_been(operations):
+    """For ALL sequences of journal operations, ALL assignments of each to
+    one of two connections, and ALL moments at which either of them is closed
+    and opened again: every answer equals the answer a single connection,
+    never closed, gives to the same sequence."""
+    one, two = _told_with_restarts(operations, 1), _told_with_restarts(operations, 2)
+    for index, op in enumerate(operations):
+        assert two[index] == one[index], (
+            f'operation {index} {op} of {operations}: one connection that was never closed is told {one[index]!r}, '
+            f'two that restart {two[index]!r}')
+
+
+class _HandedAndRestarting(_Handed):
+    """`_Handed` whose executors can restart: the store is closed and opened
+    again, and what that connection had in hand is gone with its process."""
+
+    def __init__(self, directory: str, connections: int):
+        super().__init__(directory, connections)
+        self._database = os.path.join(directory, 'mmr.duckdb')
+
+    def apply(self, op) -> object:
+        if op[0] != 'restart':
+            return super().apply(op)
+        if len(self.intents) > 1:
+            self.intents[op[1]].journal.close()
+            self.intents[op[1]], self.handed[op[1]] = IntentStore(self._database), {}
+        return 'restarted'
+
+
+# An exit that had filled when the executor was started, read, and a field
+# added to it through the other connection; the same with nothing read in
+# between; an exit outstanding at the start that is recorded working through
+# the other connection before the restarted one adds its field.
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('status', 0, 0, 'FILLED'), ('restart', 0), ('get', 0, 0),
+          ('field', 1, 0, ('proposal_id', 78)), ('get', 0, 0)])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('status', 0, 0, 'FILLED'), ('restart', 0),
+          ('field', 1, 0, ('proposal_id', 78)), ('get', 0, 0)])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('restart', 0),
+          ('status and field', 1, 0, 'WORKING', ('order_ids', [1901, 1902])), ('field', 0, 0, ('proposal_id', 77)),
+          ('get', 1, 0)])
+@settings(max_examples=100, deadline=None, suppress_health_check=list(HealthCheck))
+@given(st.tuples(creation, st.lists(st.one_of(intent_operation, restart, restart), min_size=3, max_size=24)).map(
+    lambda drawn: [drawn[0], *drawn[1]]))
+def test_executors_that_restart_are_told_what_one_that_never_did_would_have_been(operations):
+    """For ALL sequences of executor-intent calls - a status, a field and no
+    status, both, exit authority, a newer exit request, reads - ALL
+    assignments of each to one of two connections, and ALL moments at which
+    either executor restarts and has nothing in hand: every answer, the
+    intent's fields included, equals the answer one connection that never
+    restarted gives; and when it is over, each reads every intent as that
+    one does."""
+    with tempfile.TemporaryDirectory() as single, tempfile.TemporaryDirectory() as both:
+        reference, subject = _HandedAndRestarting(single, 1), _HandedAndRestarting(both, 2)
+        try:
+            for index, op in enumerate(operations):
+                expected, told = reference.apply(op), subject.apply(op)
+                assert told == expected, (
+                    f'operation {index} {op} of {operations}: one executor that never restarted is told '
+                    f'{expected!r}, two that restart {told!r}')
+            for which in (0, 1):
+                assert subject.read_through(which) == reference.read_through(0), (
+                    f'after {operations}: connection {which} does not read what was written')
+        finally:
+            reference.close()
+            subject.close()
