@@ -218,6 +218,52 @@ async def test_the_opening_half_of_a_flip_is_valued_at_its_own_size(desk):
     assert TOO_CONCENTRATED in refused.error
 
 
+# That flip is a MARKET order. A flip sent with a LIMIT values its opening
+# half by the other branch of the rule, and until a follow-up to the review of
+# 2026-12-10 no example on this path reached it: with the opening half of a
+# limit flip valued at zero, every example passed. (On the direct path the
+# same hole was the review's finding; tests/test_direct_path_valuation.py has
+# the same five orders.)
+#
+# The answers are the direct path's, and that is the point: a BUY limit
+# bounds what the order can cost on either path, and a SELL limit ABOVE the
+# market is where the short can fill on either path.
+#
+# (instrument, position, action, limit, the largest opening half inside the 10,000 CAD cap)
+LIMIT_FLIPS = [
+    pytest.param(stock, -10, 'BUY', 9.00, 793, id='buy-limit-below-the-market-through-a-short'),    # 793 x  9.00 x 1.4 = 9,991.80
+    pytest.param(stock, -10, 'BUY', 12.00, 595, id='buy-limit-above-the-market-through-a-short'),   # 595 x 12.00 x 1.4 = 9,996.00
+    pytest.param(stock, 10, 'SELL', 12.00, 595, id='sell-limit-above-the-market-through-a-long'),   # max(9.90, 12.00)
+    pytest.param(option, -3, 'BUY', 5.00, 14, id='option-buy-limit-x100-through-a-short'),          # 14 x 5.00 x 100 x 1.4 = 9,800
+    pytest.param(stock, -250, 'BUY', 9.00, 793, id='buy-limit-through-a-short-of-250'),             # the close is a quarter of the order
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'held', 'action', 'limit', 'fits'), LIMIT_FLIPS)
+async def test_the_opening_half_of_a_limit_flip_is_valued_at_its_own_size_and_its_limit(
+        desk, instrument, held, action, limit, fits):
+    closes = float(abs(held))
+    trader = desk(positions=[(instrument(), held)])
+    result = await proposal_path_order(trader, instrument(), action, abs(held) + fits, limit)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, closes, 'LMT', limit), (action, float(fits), 'LMT', limit)]
+    assert [r.metadata.get('exit_class') for r in submissions(trader)] == [True, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'held', 'action', 'limit', 'fits'), LIMIT_FLIPS)
+async def test_the_opening_half_of_a_limit_flip_one_share_over_the_cap_is_refused_and_the_close_stands(
+        desk, instrument, held, action, limit, fits):
+    closes = float(abs(held))
+    trader = desk(positions=[(instrument(), held)])
+    refused = await proposal_path_order(trader, instrument(), action, abs(held) + fits + 1, limit)
+    assert placed(trader) == [(action, closes, 'LMT', limit)]          # only the close reached the broker
+    assert not refused.is_success() and refused.error.startswith('PARTIAL')
+    assert TOO_CONCENTRATED in refused.error
+    assert [r.metadata.get('exit_class') for r in submissions(trader)] == [True]
+
+
 # ---------------------------------------------------------------------------
 # What is already held or working counts toward the cap
 # ---------------------------------------------------------------------------
