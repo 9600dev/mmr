@@ -361,6 +361,58 @@ def test_whatever_the_answer_closing_everything_sends_each_close_once(answer):
     assert result.returncode == (0 if answer == 'placed' else 1)
 
 
+# Found while writing the tests above that draw the words of a failure: the CLI
+# prints the far side's words between console tags and does not escape them
+# (`print_status`, the report of a failed buy / sell; elsewhere - the gauntlet's
+# warnings - it does). What the liquidation loses by it is pinned in
+# tests/invariants/test_close_all_liquidation.py; here, a single order.
+NEW_WP_29_1 = pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-29-1: the CLI prints the far side's words between console tags without escaping them (print_status, "
+    "_print_trade_result), so words that contain a closing tag ('[/stop 1090]', a path in brackets) raise "
+    "MarkupError out of the command - a traceback where the reason should be - and words in [lower-case brackets] "
+    "are dropped from what the caller reads"))
+
+IN_BRACKETS = {
+    'a closing tag: the stop that holds the shares': (
+        'DEFERRED: SELL 100 of conId 9599491 not placed: all held are reserved by working reductions [/stop 1090]'),
+    'a closing tag: a path': (
+        'REJECTED: the order journal is not writable - see [/home/trader/.local/share/mmr/logs/trader_service.log]'),
+    'a style: the orders that hold the shares': (
+        'DEFERRED: SELL 100 of conId 9599491 not placed: all held are reserved by working reductions '
+        '[stop 1090, trail 1091]'),
+}
+
+
+@NEW_WP_29_1
+@pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
+def test_a_refused_close_tells_its_caller_why_whatever_is_in_brackets_in_the_reason(words):
+    rpc = AccountRpc(BOOK, place_order_simple=lambda **order: SuccessFail.fail(error=words))
+    result = run_mmr(['close', 'F', '--yes'], sdk_over(rpc))
+    assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None)]
+    assert result.returncode == 1 and words in result.flat
+
+
+@NEW_WP_29_1
+@pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
+def test_a_refused_buy_tells_its_caller_why_whatever_is_in_brackets_in_the_reason(words):
+    sdk, rpc = _sdk(lambda **order: SuccessFail.fail(error=words))
+    result = run_mmr(['buy', 'BHP', '--limit', '41.5', '--quantity', '300'], sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert result.returncode == 1 and words in result.flat
+
+
+@NEW_WP_29_1
+@pytest.mark.parametrize('words', IN_BRACKETS.values(), ids=list(IN_BRACKETS))
+def test_an_unanswered_close_tells_its_caller_what_the_client_said_whatever_is_in_brackets_in_it(words):
+    """The words arrive in an exception here - a failure on the far side whose message
+    has them - and are printed by the same function."""
+    error = far_side('IOException', words).of('place_order_simple')
+    rpc = AccountRpc(BOOK, place_order_simple=_never_answers(error))
+    result = run_mmr(['close', 'F', '--yes'], sdk_over(rpc))
+    assert rpc.orders == [SentOrder(9599491, 'F', 'SELL', 100.0, True, None)]
+    assert result.returncode == 1 and str(error) in result.flat
+
+
 @pytest.mark.parametrize('ending', CLOSE_NOT_ANSWERED)
 @pytest.mark.parametrize('named', CLOSES)
 def test_a_close_that_is_not_answered_is_sent_once_and_the_caller_hears_what_the_transport_said(named, ending):
