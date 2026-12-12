@@ -131,8 +131,8 @@ class LeftTheProcess(BaseException):
 
 # ANNOUNCED. Most of the ways the standard library starts a process raise one of
 # these auditing events (PEP 578) BEFORE anything is started, whichever function
-# was called and however it was imported: subprocess.run / Popen / check_output,
-# os.popen and asyncio's subprocesses ('subprocess.Popen'), os.execv* ('os.exec'),
+# was called and however it was imported: subprocess.run / Popen / check_output
+# and asyncio's subprocesses ('subprocess.Popen'), os.execv* ('os.exec'),
 # os.posix_spawn*, os.spawn*, os.system, os.fork / forkpty, pty.spawn.
 _STARTS_A_PROCESS = frozenset({'subprocess.Popen', 'os.exec', 'os.posix_spawn', 'os.spawn', 'os.system', 'os.fork',
                                'os.forkpty', 'pty.spawn', 'os.startfile'})
