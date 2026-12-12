@@ -808,12 +808,26 @@ async def test_an_opening_half_of_a_buy_through_a_short_under_the_threshold_need
 # (none beside 500: no add would) - and beside a position larger than the
 # order and one smaller than it, because "an order no larger than the
 # position is an exit" is one more way to get this wrong.
+#
+# ... and beside a position of exactly the order's OWN SIZE. Larger and smaller
+# left the third case to chance: with
+#
+#     an order of exactly the position's size is "a close"   (the direction forgotten)
+#
+# every example in this file passed - a close is the usual order of that size,
+# and so is a fixed-size pyramid add, on the other side: long 500, BUY 500,
+# over the threshold, out with no key - and the property passed under 4 of 12
+# Hypothesis seeds (found by the verifier of the first follow-up, 2026-12-12).
+# In the last two rows the order over the threshold is the position's size:
+# ten onto a long of ten, eleven onto a short of eleven.
 
 ADDS = pytest.mark.parametrize(('held', 'action', 'under', 'over', 'figure'), [
     pytest.param(500, 'BUY', 9, 10, '101.00', id='buy-onto-a-larger-long'),
     pytest.param(3, 'BUY', 9, 10, '101.00', id='buy-onto-a-smaller-long'),
     pytest.param(-500, 'SELL', 10, 11, '108.90', id='sell-onto-a-larger-short'),
     pytest.param(-4, 'SELL', 10, 11, '108.90', id='sell-onto-a-smaller-short'),
+    pytest.param(10, 'BUY', 9, 10, '101.00', id='buy-onto-a-long-of-the-orders-own-size'),
+    pytest.param(-11, 'SELL', 10, 11, '108.90', id='sell-onto-a-short-of-the-orders-own-size'),
 ])
 
 
@@ -892,7 +906,13 @@ async def test_an_add_to_an_option_position_is_tiered_at_a_hundred_shares_a_cont
 
 @BOTH_PATHS
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('held', 'add', 'reduce'), [(500, 'BUY', 'SELL'), (-500, 'SELL', 'BUY')])
+@pytest.mark.parametrize(('held', 'add', 'reduce'), [
+    (500, 'BUY', 'SELL'), (-500, 'SELL', 'BUY'),
+    # a position of exactly eleven: eleven against it is its close, and eleven
+    # on its side is not ("an order of the position's own size is a close"
+    # would treat the two alike as well)
+    (11, 'BUY', 'SELL'), (-11, 'SELL', 'BUY'),
+])
 async def test_which_side_of_the_position_the_order_is_on_decides_and_nothing_else_does(
         desk, path, held, add, reduce):
     """The same desk, the same position, the same eleven shares, no key: the
@@ -939,7 +959,11 @@ async def test_a_position_in_the_stock_makes_no_order_in_its_option_an_exit(
 
 @BOTH_PATHS
 @pytest.mark.asyncio
-@pytest.mark.parametrize(('held', 'add', 'reduce'), [(500, 'BUY', 'SELL'), (-500, 'SELL', 'BUY')])
+@pytest.mark.parametrize(('held', 'add', 'reduce'), [
+    (500, 'BUY', 'SELL'), (-500, 'SELL', 'BUY'),
+    # twenty onto a position of exactly twenty, and twenty against it
+    (20, 'BUY', 'SELL'), (-20, 'SELL', 'BUY'),
+])
 async def test_with_no_quote_an_add_is_refused_whatever_key_came_with_it_and_a_reduction_is_not(
         desk, path, held, add, reduce):
     """Market data dark, twenty shares at a limit of 12.00, the RIGHT key. A
