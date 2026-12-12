@@ -8,9 +8,12 @@ halves and ``error`` starts with ``PARTIAL:``.
 
 ``MMR.buy`` / ``MMR.sell`` turn that reply into a failure, and answer a lost
 reply with ``UNKNOWN: ... reconcile before retrying`` under a client intent
-id. ``MMR.buy_option`` / ``sell_option`` do neither (BUG-73): the operator who
-asked to sell 5 contracts against 3 held is told `success`, and a timed-out
-option order surfaces as a raw exception.
+id. ``MMR.buy_option`` / ``sell_option`` did neither (BUG-73): the operator who
+asked to sell 5 contracts against 3 held was told `success`, and a timed-out
+option order surfaced as a raw exception. They now read the reply the same
+way and answer a lost one with ``UNKNOWN: option order ...`` - naming no
+intent id: the client sends none with an option order. Closing a position
+(``MMR.close_position``) still raises on a lost reply; its strict xfail stays.
 
 Replies here come from the real ``TraderServiceApi`` over the review
 harness's real ``Trader`` and cross the real msgpack / restricted-unpickler
@@ -230,8 +233,6 @@ def test_a_typed_sale_of_the_same_option_is_reported_as_a_failure_that_names_wha
 # What the option commands make of it (BUG-73)
 # --------------------------------------------------------------------------
 
-@pytest.mark.xfail(strict=True, reason='BUG-73: an option order whose opening half was refused (or is unknown) '
-                                       'is returned to the caller as a success')
 @pytest.mark.parametrize('state', sorted(HALF_REFUSED))
 @pytest.mark.parametrize('crossing', sorted(CROSSINGS))
 def test_an_option_order_whose_opening_half_was_not_placed_is_not_a_success(state, crossing, tmp_path):
@@ -247,8 +248,6 @@ def test_an_option_order_whose_opening_half_was_not_placed_is_not_a_success(stat
     assert 'PARTIAL' in str(told.error) and HALF_REFUSED[state][1] in str(told.error)
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-73: `mmr options sell` prints success for an order whose opening '
-                                       'half was refused')
 @pytest.mark.parametrize('state', sorted(HALF_REFUSED))
 def test_the_operator_is_not_told_success_for_a_half_refused_option_sale(state, capsys, tmp_path):
     service = _service(tmp_path, state, 3)
@@ -283,8 +282,6 @@ class _DeadLink:
 LOST = [TimeoutError('RPC place_order_simple timed out after 30s'), ConnectionError('connection reset')]
 
 
-@pytest.mark.xfail(strict=True, reason='BUG-73: option orders have no UNKNOWN answer - a lost reply leaves '
-                                       'buy_option / sell_option as a raw exception')
 @pytest.mark.parametrize('method', ['buy_option', 'sell_option'])
 @pytest.mark.parametrize('error', LOST, ids=['timeout', 'connection'])
 def test_a_lost_reply_to_an_option_order_is_answered_unknown(method, error):

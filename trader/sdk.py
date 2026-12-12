@@ -1334,6 +1334,27 @@ class MMR:
         result.client_intent_id = intent_id
         if market and result.is_success():
             result.notes = self._market_order_notes(contract)
+        return self._direct_order_outcome(result, intent_id)
+
+    @staticmethod
+    def _direct_order_outcome(result: SuccessFail, intent_id: Optional[str] = None) -> SuccessFail:
+        """What a ``place_order_simple`` reply MEANS, for every caller of that RPC.
+
+        A position-crossing order is placed as two halves. When the opening
+        half was refused, or its fate is unknown, the server still answers
+        with a SUCCESS object - the reduction half WAS placed - and says what
+        became of the other half only in ``execution_outcome`` and in an
+        ``error`` that starts with ``PARTIAL:``. Read as it stands, that reply
+        tells the caller the whole order went out. It is a failure that names
+        the reduction's order ids (``obj``) and what the reduction displaced
+        (``warnings``); any other reply is returned as it came.
+
+        ``intent_id`` is the order's intent id as its caller knows it.
+
+        ``buy_option`` / ``sell_option`` returned the reply unread, so selling
+        5 contracts against 3 held was reported as success while only 3 were
+        sold (BUG-73).
+        """
         outcome = getattr(result, 'execution_outcome', None)
         if isinstance(outcome, dict) and outcome['opening']['status'] != 'SUBMITTED':
             partial = SuccessFail.fail(error=result.error)
@@ -4803,6 +4824,45 @@ class MMR:
     # Options — Trading (IB via trader_service)
     # ------------------------------------------------------------------
 
+    def _place_option_order(self, contract: Contract, action: str, quantity: float,
+                            limit_price: Optional[float], market: bool) -> SuccessFail:
+        """Send an option order and say what its reply means.
+
+        The request is the one ``buy_option`` / ``sell_option`` always made:
+        the same RPC with the same eight keyword arguments and nothing else -
+        no client intent id, no approver key, no overnight permission. What
+        changed is the reading of the answer (BUG-73): it is read as a stock
+        order's is (``_direct_order_outcome``), and a call that RAISES is a
+        failed result that says UNKNOWN. The request may be with the server by
+        then, and the server places what it received whether or not this
+        client is still listening - so "failed" would be the sentence that
+        makes a caller send the order a second time. There is no intent id to
+        name: the client has none for this call.
+        """
+        try:
+            result = consume(
+                self._rpc.rpc(return_type=SuccessFail[Trade]).place_order_simple(
+                    contract=contract,
+                    action=action,
+                    equity_amount=None,
+                    quantity=quantity,
+                    limit_price=limit_price,
+                    market_order=market,
+                    stop_loss_percentage=0.0,
+                    debug=False,
+                )
+            )
+        except Exception as ex:
+            return SuccessFail.fail(
+                error=(f'UNKNOWN: option order {action} {quantity} {contract.symbol} '
+                       f'{contract.lastTradeDateOrContractMonth} {contract.strike}{contract.right} '
+                       f'(conId {contract.conId}): {ex}; it MAY have been placed - '
+                       f'check `mmr orders` before retrying'),
+                exception=ex)
+        # The intent id is the server's own (the client sent none): a PARTIAL
+        # answer keeps the handle the server journaled both halves under.
+        return self._direct_order_outcome(result, getattr(result, 'client_intent_id', None))
+
     def buy_option(
         self,
         symbol: str,
@@ -4831,24 +4891,23 @@ class MMR:
             Limit price per contract. Required if market=False.
         market : bool
             True for market order.
+
+        Returns
+        -------
+        SuccessFail
+            A success only when the whole order was placed. A purchase that
+            crosses a written position and whose opening half was refused, or
+            is unknown, is a failure: ``error`` starts with ``PARTIAL:``,
+            ``obj`` names the reduction that WAS placed and ``warnings`` the
+            exits it displaced. A reply that never arrives is a failure whose
+            ``error`` starts with ``UNKNOWN:`` - the order may be working.
         """
         if not market and limit_price is None:
             raise ValueError("Specify market=True or provide a limit_price")
 
         contract = self._resolve_option_contract(symbol, expiration, strike, right)
 
-        return consume(
-            self._rpc.rpc(return_type=SuccessFail[Trade]).place_order_simple(
-                contract=contract,
-                action='BUY',
-                equity_amount=None,
-                quantity=quantity,
-                limit_price=limit_price,
-                market_order=market,
-                stop_loss_percentage=0.0,
-                debug=False,
-            )
-        )
+        return self._place_option_order(contract, 'BUY', quantity, limit_price, market)
 
     def sell_option(
         self,
@@ -4878,24 +4937,23 @@ class MMR:
             Limit price per contract. Required if market=False.
         market : bool
             True for market order.
+
+        Returns
+        -------
+        SuccessFail
+            A success only when the whole order was placed. A sale that
+            crosses a long position and whose opening half was refused, or is
+            unknown, is a failure: ``error`` starts with ``PARTIAL:``, ``obj``
+            names the reduction that WAS placed and ``warnings`` the exits it
+            displaced. A reply that never arrives is a failure whose ``error``
+            starts with ``UNKNOWN:`` - the order may be working.
         """
         if not market and limit_price is None:
             raise ValueError("Specify market=True or provide a limit_price")
 
         contract = self._resolve_option_contract(symbol, expiration, strike, right)
 
-        return consume(
-            self._rpc.rpc(return_type=SuccessFail[Trade]).place_order_simple(
-                contract=contract,
-                action='SELL',
-                equity_amount=None,
-                quantity=quantity,
-                limit_price=limit_price,
-                market_order=market,
-                stop_loss_percentage=0.0,
-                debug=False,
-            )
-        )
+        return self._place_option_order(contract, 'SELL', quantity, limit_price, market)
 
     # ------------------------------------------------------------------
     # Forex
