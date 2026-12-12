@@ -499,18 +499,17 @@ class TestWhatTheRefusalSays:
         assert not result.approved
         assert any(str(state).startswith('unevaluable:') for state in result.checks.values()), result.checks
 
-    # The two cases below will not flip together. Once the gate answers an
-    # unreadable history itself, the approve path's refusal can say that
-    # nothing was sent. The direct path's cannot yet, whatever the gate does:
-    # Trader.place_order_simple turns a failed result into rx.throw and the RPC
-    # handler builds a new SuccessFail from the exception, without the flag
-    # (correction 9 of the wave-2 gap register; the mechanism behind the
-    # register's BUG-30). Measured with the exception arm made to set
-    # not_submitted: the approve-path case passed, the direct-path case did not.
-    @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-        'decision needed: 20 - the refusal of an open on an unreadable history reaches the caller through '
-        'the exception arm of the intent wrapper, which never states that nothing was sent: '
-        'not_submitted is False although no order was reserved'))
+    # Both cases hold since the intent wrapper's exception arm states what it
+    # knows (the register's BUG-30, repaired with BUG-05 and BUG-55): a refusal
+    # that raised before any broker order was reserved carries not_submitted,
+    # and on the direct path - where Trader.place_order_simple turns a failed
+    # result into rx.throw and the RPC handler builds a new SuccessFail from
+    # the exception - the reply keeps the flag (correction 9 of the wave-2 gap
+    # register described the two halves; they were repaired together).
+    # What decision 20 still decides is the test above: the gate answering an
+    # unreadable history itself, with a check state that names it. This one
+    # does not wait for that. However the refusal is produced, the reply says
+    # that nothing was sent.
     @pytest.mark.asyncio
     @pytest.mark.parametrize('path', _PATHS)
     async def test_the_reply_says_that_nothing_was_sent(self, tmp_path, path):
