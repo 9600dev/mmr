@@ -66,6 +66,18 @@ hold the position exactly between them. Half the generated books therefore
 size the exit (and half of those the claim) at those edges, and the pinned
 examples include each of them.
 
+One of those sums is over one-cancels-all GROUPS. A blocking group holds its
+largest leg. Two SEPARATE groups -- two brackets of one strategy on one
+position, a bracket of each of two owners, a pair that cancels beside a pair
+that reduces -- hold the sum of their largest legs, whatever their types and
+whoever owns them. Told apart by their type instead of their name, or by
+their owner, or taken for one group because they block at all, the two
+would hold the larger only, and an exit would go out beside both. So a
+second group of each blocking type is drawn, and the pinned examples include
+the books that only this sum decides: where the exit is cut, where the
+owner's orders give way, where nothing is free, and what is counted again
+once they have given way.
+
 Two parts of the statement do not hold today and are stated as strict
 xfails, each with its pinned counterexamples:
 
@@ -230,6 +242,16 @@ def _capacity(orders):
 
 
 _OCA = st.sampled_from([None, None, None, None, ('g1', 1), ('g1', 1), ('g2', 2), ('g3', 3)])
+# One name per type draws at most one group of each type, and so never the
+# book in which two SEPARATE groups of one blocking type hold shares: two
+# brackets on one position. Each holds its larger leg and the two ADD UP. A
+# coordinator that told groups apart by their type, or took every blocking leg
+# for one group, would count the larger of the two and let an exit out beside
+# both. Half the draws therefore come from a second list, which has a second
+# group of each blocking type ('g4', 'g5') and evens the five groups out: each
+# is drawn for one order in eight, and three orders in eight are in no group.
+_OCA = st.one_of(_OCA, st.sampled_from([
+    None, None, ('g4', 1), ('g4', 1), ('g5', 2), ('g5', 2), ('g2', 2), ('g3', 3)]))
 # Half the resting orders are stops, the rest are spread over the other kinds.
 _KIND = st.sampled_from(('STP', 'STP') + KINDS)
 
@@ -712,6 +734,73 @@ _XFAIL_SETTINGS = dict(derandomize=True, phases=(Phase.explicit, Phase.reuse, Ph
 @example(case=_case(10, 5, 'global', _stop('orb_googl', 6, oca=('g', 1)),
                     _stop('orb_pltr', 2, client_id=OTHER_CLIENT, oca=('g', 1), status='Submitted')))
 #
+# -- SEPARATE one-cancels-all groups add up --
+# A blocking group holds its largest leg; two groups hold the SUM of those,
+# whatever their types and whoever owns them. Each of these is decided by that
+# sum. Taken for one group -- because they are of one type, or of one owner,
+# or because they block at all -- the two would hold the larger only.
+#
+# Two brackets of ONE strategy on one position, each a stop | take-profit pair
+# that cancels (their names differ by one trailing character). They hold
+# 3 + 3, so 4 of 10 are free and an exit of 6 is cut to them. As one group
+# they would hold 3 and the exit would go out whole: 12 against 10.
+@example(case=_case(10, 6, 'global',
+                    _stop('orb_googl', 2, oca=('exit-1', 1)), _resting('LMT', 'orb_googl', 3, oca=('exit-1', 1)),
+                    _stop('orb_googl', 3, oca=('exit-12', 1)), _resting('LMT', 'orb_googl', 1, oca=('exit-12', 1))))
+# Two pairs that REDUCE (type 2), of two other owners, on a short in eighths:
+# 4 + 3 are held and 5 of 12 are free. A cover of 5 fits beside both exactly
+# and goes out whole ...
+@example(case=_case(-12, 5, 'orb_pltr',
+                    _stop('orb_googl', 4, oca=('a', 2)), _resting('LMT', 'orb_googl', 2, oca=('a', 2)),
+                    _stop('', 1, client_id=TWS, oca=('b', 2), status='Submitted'),
+                    _resting('TRAIL', '', 3, client_id=TWS, oca=('b', 2)), door='direct', unit=0.125, instrument=1))
+# ... and a cover of 6 is one too many: it is cut to the 5.
+@example(case=_case(-12, 6, 'orb_pltr',
+                    _stop('orb_googl', 4, oca=('a', 2)), _resting('LMT', 'orb_googl', 2, oca=('a', 2)),
+                    _stop('', 1, client_id=TWS, oca=('b', 2), status='Submitted'),
+                    _resting('TRAIL', '', 3, client_id=TWS, oca=('b', 2)), door='direct', unit=0.125, instrument=1))
+# A pair that cancels (type 1) beside a pair that reduces (type 2) beside an
+# order in no group, all of other owners and placed by three different
+# clients: 4 + 3 + 2 are held, 3 of 12 are free, and a take-profit for 4 is
+# cut to them (an option, multiplier 100).
+@example(case=_protecting('LMT', 12, 4, 'orb_googl', _stop('orb_pltr', 2),
+                          _stop('', 4, client_id=OTHER_CLIENT, oca=('a', 1), status='Submitted'),
+                          _resting('LMT', '', 3, client_id=OTHER_CLIENT, oca=('a', 1)),
+                          _stop('global', 3, client_id=TWS, oca=('b', 2)),
+                          _resting('TRAIL', 'global', 3, client_id=TWS, oca=('b', 2)), instrument=2))
+# The exit's OWN owner has two brackets working, 4 + 4 of the 10: an exit of 5
+# does not fit beside both (beside either, it would), so all four legs make
+# room and the exit goes out whole.
+@example(case=_case(10, 5, 'global',
+                    _stop('global', 4, oca=('a', 1)), _resting('LMT', 'global', 4, oca=('a', 1)),
+                    _stop('global', 4, oca=('b', 1)), _resting('LMT', 'global', 3, oca=('b', 1)),
+                    door='direct', instrument=1))
+# Once the owner's stop has made room, what is counted again is the SUM of two
+# other owners' pairs, 3 + 3: the cover is the 4 that are left, not 7.
+@example(case=_case(-10, 10, 'orb_googl', _stop('orb_googl', 4),
+                    _stop('orb_pltr', 3, client_id=OTHER_CLIENT, oca=('a', 1), status='Submitted'),
+                    _resting('LMT', 'orb_pltr', 2, client_id=OTHER_CLIENT, oca=('a', 1)),
+                    _stop('', 1, oca=('b', 1)), _resting('TRAIL', '', 3, oca=('b', 1)), door='direct', unit=0.125))
+# Two other owners' pairs hold everything between them, 6 + 4, and neither
+# does alone: nothing is free, the exit waits, and the owner's own stop is not
+# cancelled for an exit that cannot go out.
+@example(case=_case(10, 5, 'global', _stop('', 5),
+                    _stop('orb_googl', 6, oca=('a', 1)), _resting('LMT', 'orb_googl', 5, oca=('a', 1)),
+                    _stop('orb_pltr', 2, client_id=TWS, oca=('b', 1), status='Submitted'),
+                    _resting('TRAIL', 'orb_pltr', 4, client_id=TWS, oca=('b', 1)), instrument=2))
+# The owner's bracket (3 | 2) and another owner's (3 | 3), both reducing: a
+# stop for 4 fits beside the two exactly and nothing is cancelled for it ...
+@example(case=_protecting('STP', 10, 4, 'orb_pltr',
+                          _stop('orb_pltr', 3, oca=('a', 2)), _resting('LMT', 'orb_pltr', 2, oca=('a', 2)),
+                          _stop('', 3, client_id=OTHER_CLIENT, oca=('b', 2), status='Submitted'),
+                          _resting('LMT', '', 3, client_id=OTHER_CLIENT, oca=('b', 2))))
+# ... and for a stop of 5 the owner's bracket gives way, both legs of it, and
+# the other bracket goes on holding its 3.
+@example(case=_protecting('STP', 10, 5, 'orb_pltr',
+                          _stop('orb_pltr', 3, oca=('a', 2)), _resting('LMT', 'orb_pltr', 2, oca=('a', 2)),
+                          _stop('', 3, client_id=OTHER_CLIENT, oca=('b', 2), status='Submitted'),
+                          _resting('LMT', '', 3, client_id=OTHER_CLIENT, oca=('b', 2))))
+#
 # -- A large position --
 # 10,000 shares held, all of them under another owner's stop: an eighth of a
 # share on top is too many. No tolerance grows with the position.
@@ -786,6 +875,11 @@ def test_an_exit_never_oversells_never_cancels_anothers_order_and_is_never_lost_
         event('a claim and other owners\' orders hold everything between them')
     if case.door == 'protect':
         event(f'through protect the exit is: {case.protect_as}')
+    groups = {order.oca for order in competing if order.oca and order.oca[1] in (1, 2)}
+    event('separate blocking groups among the competing orders: '
+          + ('none' if not groups else 'one' if len(groups) == 1 else 'two or more'))
+    if len({kind for _name, kind in groups}) < len(groups):
+        event('two separate blocking groups of ONE type compete')
 
     # (v)
     side = 'SELL' if case.held > 0 else 'BUY'
