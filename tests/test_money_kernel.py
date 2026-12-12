@@ -1775,6 +1775,29 @@ _NOT_A_REAL_SCALAR_COMES_BACK = [
                  id='an-order-value-that-is-an-array-of-two-dimensions'),
     pytest.param((np.array(100.0), 'buy', np.array([NAN]), np.array(7.0), 1414.0), np.array([NAN]),
                  id='a-position-and-working-orders-that-are-arrays-of-no-dimension'),
+    # ... and a result of SEVERAL elements, or of NONE. Every result above is
+    # a complex number or an array of exactly one element, and those are the
+    # two kinds for which the nearest wrong repair of the clause is silent as
+    # well: `result != result` in place of math.isnan(result). It answers for
+    # a complex number and for one element. An array of several elements has
+    # no truth value, and neither has an empty one: there that clause raises
+    # ValueError where the inline code returned - the same defect, one step
+    # on. With the five rows above it could not be told from the right repair
+    # (found by the verifier of the first follow-up, 2026-12-12).
+    pytest.param((100.0, 'BUY', NAN, 0.0, np.array([579.74, 1.0])), np.array([NAN, NAN]),
+                 id='an-order-value-that-is-an-array-of-several-elements'),
+    pytest.param((100.0, 'SELL', NAN, np.array([7.0, 8.0]), 1414.0), np.array([NAN, NAN]),
+                 id='working-orders-that-are-an-array-of-several-elements'),
+    pytest.param((100.0, 'BUY', NAN, 0.0, np.array([], dtype=float)), np.array([], dtype=float),
+                 id='an-order-value-that-is-an-array-of-none'),
+    # ... of several elements in two dimensions, and of several elements
+    # through a quantity that is itself an array of one (a NaN there is
+    # spread over every element of the others)
+    pytest.param((-37.5, 'SELL', NAN, 0.0, np.array([[579.74, 1.0], [2.5, 44.0]])),
+                 np.array([[NAN, NAN], [NAN, NAN]]),
+                 id='an-order-value-that-is-an-array-of-several-elements-in-two-dimensions'),
+    pytest.param((100.0, 'BUY', np.array([NAN]), np.array([7.0, 8.0, 9.0]), 1414.0), np.array([NAN, NAN, NAN]),
+                 id='a-quantity-of-one-element-beside-working-orders-of-several'),
 ]
 
 
@@ -1801,6 +1824,11 @@ def test_aggregate_exposure_returns_what_the_inline_code_returned_when_the_resul
 @pytest.mark.parametrize(('quantity', 'order_value', 'returned'), [
     pytest.param(NAN, complex(60, 0), complex(NAN, NAN), id='a-complex-order-value'),
     pytest.param(np.array([NAN]), 1414.0, np.array([NAN]), id='a-quantity-that-is-an-array'),
+    # a result of several elements, and of none (see the rows above)
+    pytest.param(NAN, np.array([579.74, 1.0]), np.array([NAN, NAN]),
+                 id='an-order-value-that-is-an-array-of-several-elements'),
+    pytest.param(NAN, np.array([], dtype=float), np.array([], dtype=float),
+                 id='an-order-value-that-is-an-array-of-none'),
 ])
 def test_the_real_method_returns_what_it_returned_before_the_extraction_when_the_result_is_not_a_real_scalar(
         tmp_path, quantity, order_value, returned):
@@ -1823,6 +1851,11 @@ def test_the_real_method_returns_what_it_returned_before_the_extraction_when_the
 @example(action='BUY', numbers=(100.0, NAN, 0.0, complex(60, 0)))
 @example(action='BUY', numbers=(100.0, np.array([NAN]), 0.0, 1414.0))
 @example(action='SELL', numbers=(100.0, NAN, np.array([7.0]), 1414.0))
+# a result of several elements, and of none: where `result != result` raises
+# as math.isnan(result) does, with another exception
+@example(action='BUY', numbers=(100.0, NAN, 0.0, np.array([579.74, 1.0])))
+@example(action='SELL', numbers=(100.0, NAN, np.array([7.0, 8.0]), 1414.0))
+@example(action='BUY', numbers=(100.0, NAN, 0.0, np.array([], dtype=float)))
 def test_aggregate_exposure_is_the_inline_code_for_a_number_that_is_not_a_real_scalar(action, numbers):
     """The statement the four properties above make, for the fifth function.
     False today for one class of input (the pinned examples); when the clause
@@ -1885,6 +1918,13 @@ def test_the_exposure_contract_refuses_a_number_for_a_position_or_a_size_that_ca
 @example(action='BUY', numbers=(100.0, np.array([-5.0]), 0.0, complex(60, 0)))
 @example(action='BUY', numbers=(100.0, NAN, 0.0, complex(60, 0)))
 @example(action='BUY', numbers=(100.0, np.array([NAN]), 0.0, 1414.0))
+# a result of several elements, and of none: today TypeError, as for one
+# element - and with `result != result` in the clause, ValueError
+@example(action='BUY', numbers=(100.0, NAN, 0.0, np.array([579.74, 1.0])))
+@example(action='SELL', numbers=(100.0, NAN, np.array([7.0, 8.0]), 1414.0))
+@example(action='BUY', numbers=(100.0, NAN, 0.0, np.array([], dtype=float)))
+@example(action='SELL', numbers=(-37.5, NAN, 0.0, np.array([[579.74, 1.0], [2.5, 44.0]])))
+@example(action='BUY', numbers=(100.0, np.array([NAN]), np.array([7.0, 8.0, 9.0]), 1414.0))
 def test_that_one_clause_is_the_only_way_aggregate_exposure_differs_for_such_a_number(action, numbers):
     """NEW-WP-03-1 is ONE class of input and no more: for a complex number or
     an array the function still never ends in a contract error, and whenever
