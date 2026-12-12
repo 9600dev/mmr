@@ -32,6 +32,7 @@ The cases named BETWEEN have their trigger between the mark and one of those
 other prices, so each reading gives another answer than the mark does; one
 property says the same for any trigger, and the boundary - a trigger exactly
 AT the mark - is named.
+A position that has no mark at all is refused; its cost is not taken instead.
 
 The register's WP-06 covers the handler for stocks; the one stock row here is
 the control that shows the harness can place a stop at all.
@@ -110,17 +111,23 @@ class _Service:
     """trader_service: the book above, a catalogue that knows only the stock
     as a stock, and an IB that knows every contract as what it is."""
 
-    def __init__(self):
+    def __init__(self, marks=None):
         self.stops: list = []
         self.asked: list = []
+        # position -> what the book reports as its mark INSTEAD of the one in POSITIONS
+        # (IB has none to give: NaN, zero, its -1, nothing at all)
+        self.marks = dict(marks or {})
 
     def get_portfolio_summary(self):
         # contract, position, mark, market value, average cost, unrealized PnL, realized PnL, account, daily PnL
-        return unpack(pack([
-            PortfolioSummary(contract, position, mark, position * mark * multiplier(which),
-                             average_cost(which), position * (mark - ENTRY[which]) * multiplier(which),
-                             0.0, 'DU_BOOK', 0.0)
-            for which, (_name, contract, position, mark, _stop, _side) in POSITIONS.items()]))
+        rows = []
+        for which, (_name, contract, position, mark, _stop, _side) in POSITIONS.items():
+            mark = self.marks.get(which, mark)
+            priced = mark or 0.0                        # no mark, no value
+            rows.append(PortfolioSummary(contract, position, mark, position * priced * multiplier(which),
+                                         average_cost(which), position * (priced - ENTRY[which]) * multiplier(which),
+                                         0.0, 'DU_BOOK', 0.0))
+        return unpack(pack(rows))
 
     def resolve_symbol(self, symbol, exchange='', universe='', sec_type=''):
         self.asked.append(('local', symbol, sec_type))
@@ -356,6 +363,25 @@ def test_for_any_trigger_the_mark_alone_says_which_side_it_is_on(which, flag, ne
     assert judged == (REFUSED if _fires_at_once(side, flag, trigger, mark) else PASSED_ON), (
         f'{which} marked {mark:g} (entered at {ENTRY[which]:g}, average cost {average_cost(which):g}): '
         f'{side} {flag[2:]} {trigger!r} was {judged} - {said["message"]}')
+
+
+@pytest.mark.parametrize('no_mark', [float('nan'), 0.0, -1.0, None], ids=['nan', 'zero', 'minus one', 'nothing'])
+@pytest.mark.parametrize('flag', ['--stop', '--take-profit'])
+@pytest.mark.parametrize('which', NON_STOCK)
+def test_a_position_that_has_no_mark_is_not_judged_against_what_it_cost_instead(which, flag, no_mark):
+    """With no mark to judge against, the handler refuses and says so - "the
+    side cannot be judged, and guessing either way is how the position is
+    lost or left believing it is protected". The average cost is in the same
+    row, and it is not a stand-in: against the 342 the call cost, a SELL stop
+    at 2.00 looks like protection wherever the call trades now."""
+    name, _contract, _position, _mark, stop, side = POSITIONS[which]
+    service = _Service(marks={which: no_mark})
+
+    said = _protect_and_read(service, name, flag, repr(stop), '--action', side)
+
+    assert said['success'] is False and 'no current market price' in said['message']
+    assert service.stops == [] and service.asked == []
+    assert mmr_cli._exit_code == 1
 
 
 def test_a_name_that_is_no_position_places_nothing(capsys):
