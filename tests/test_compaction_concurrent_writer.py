@@ -1028,6 +1028,99 @@ def test_a_stream_of_writes_through_rebuild_after_rebuild_loses_none(database):
     assert [row[0] for row in _rows(database, 'acknowledged')] == sorted(acknowledged)
 
 
+# ── a writer that had the file OPEN when it was swapped ──────────────────────
+#
+# A finding of the third follow-up to this package (NEW-WP-25-2), with no BUG
+# id yet. Every writer above ARRIVES: it opens the file and asks for its lock
+# in one breath, before or after a step of the rebuild. The engine makes two
+# calls of that - open(2) of the path, then fcntl(F_SETLK) for the write
+# lock, without waiting (read off DuckDB 2.0.1 call by call) - and a rebuild
+# can come to its end between them. The open then names the OLD file, and the
+# lock is asked for when the rebuild has renamed the new file over it and let
+# go of its source. Nothing holds the old file any more, so the writer is
+# given the write lock on a file that is no longer at the path; what it
+# writes there it is told was written. Its write-ahead log is `<path>.wal`,
+# which is where the NEW file's log goes.
+#
+# The stream of writes above fails on it: 2 runs in 60 of that test alone, on
+# a machine at load 60 on 16 cores - once with an acknowledged row that was
+# in no file, once with the rebuilding process aborted inside `_checkpoint`,
+# which takes the pytest session with it - and, in a run of the whole
+# package, once with `Serialization Error: Failed to deserialize: field id
+# mismatch` handed to the writer. The lost row is this finding for certain: a
+# writer made to say which file its connection was on said, of the one row
+# lost in 150 such streams, "the connection is on inode N1 and the path is
+# now inode N2". (The abort and the serialization error were not caught in
+# the act; a log written beside the new file for the old one is what they
+# look like.) And the store's own writer, held between its two calls by a
+# shim loaded into its process (not part of this suite: it has to be
+# compiled), was let in: its insert acknowledged, and not in the file at the
+# path - in the kept file, when the old one was kept.
+#
+# Here the two calls are made as the engine makes them, by a process of
+# their own, around a whole rebuild - which is what the module's own sentence
+# is about: "there is no moment at which a write can land in the file that is
+# about to be replaced". A writer that is given that file's write lock is
+# about to make one.
+
+_OPENS_THEN_ASKS_FOR_THE_WRITE_LOCK = r'''
+import fcntl, os, sys
+descriptor = os.open(sys.argv[1], os.O_RDWR | os.O_CLOEXEC)       # the engine's open(2) of the database file
+print('opened', os.fstat(descriptor).st_ino, flush=True)
+sys.stdin.readline()
+try:
+    fcntl.lockf(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)        # its fcntl(F_SETLK) for the write lock: no waiting
+except OSError:
+    print('refused', flush=True)
+else:
+    print('let in', flush=True)
+'''
+
+_A_WRITER_IS_GIVEN_THE_LOCK_ON_THE_FILE_THAT_WAS_REPLACED = (
+    'NEW-WP-25-2: a writer whose open(2) of the database came before the swap and whose lock request comes after '
+    'the rebuild has let go of its source is given the write lock on the REPLACED file (trader/data/db_compact.py: '
+    'the source is detached, and its lock with it, right after the rename); what it writes there is acknowledged '
+    'and is in no file at the database path')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=_A_WRITER_IS_GIVEN_THE_LOCK_ON_THE_FILE_THAT_WAS_REPLACED)
+@pytest.mark.parametrize('keep_old', [True, False])
+def test_a_writer_that_opened_the_database_before_the_swap_is_not_given_the_lock_on_the_file_that_was_replaced(
+        database, keep_old):
+    """A process opens the database - no lock yet, so the rebuild is not kept
+    out - and asks for the write lock when the rebuild is over. The file it
+    has open is no longer the database: it must not be let in to it. (Kept or
+    not: let in to the kept file, its write changes what is there to go back
+    to; let in to one that was discarded, it writes into nothing.)"""
+    writer = subprocess.Popen([sys.executable, '-c', _OPENS_THEN_ASKS_FOR_THE_WRITE_LOCK, str(database)],
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    try:
+        opened = writer.stdout.readline().split()
+        if opened[:1] != ['opened'] or int(opened[1]) != os.stat(database).st_ino:
+            pytest.fail(f'the writer did not open the database: {opened}')      # not the finding: a failure
+
+        summary = compact_database(database, keep_old=keep_old)
+
+        if os.stat(database).st_ino == int(opened[1]):
+            pytest.fail('the rebuild did not replace the file the writer has open')
+        writer.stdin.write('now\n')
+        writer.stdin.flush()
+        answer = writer.stdout.readline().strip()
+    finally:
+        if writer.poll() is None:
+            writer.kill()
+        writer.wait()
+        writer.stdout.close()
+        writer.stdin.close()
+    if answer not in ('refused', 'let in'):
+        pytest.fail(f'the writer was not heard from: {answer!r}')
+    assert answer == 'refused', (
+        f'a writer that had opened the database before a rebuild, and asked for its write lock after it, was '
+        f'{answer}: the file it holds is inode {opened[1]}, the database is now inode '
+        f'{os.stat(database).st_ino}'
+        f'{", and what it writes goes into the file kept as " + Path(summary["old_file"]).name if keep_old else ""}')
+
+
 # ── what the verification of a rebuild compares ──────────────────────────────
 
 rows = st.lists(st.tuples(st.one_of(st.none(), st.integers(min_value=-5, max_value=5)),
