@@ -26,6 +26,9 @@ WHAT IS PINNED
   C. Where the rule is ENFORCED: at ``propose`` (nothing is stored) and again
      server-side in ``place_expressive_order`` (nothing is sent) for an
      OPENING entry; never for a closing one, at either place.
+     An entry opens unless it reduces the position of its OWN instrument: one
+     that adds to it (a BUY while long, a SELL while short) opens, at the server
+     as at propose.
 
 Until 2026-12-10 section A had eight examples (every ``>=`` could be made
 strict, and the SELL inverted-bracket and trailing-amount rules deleted),
@@ -46,6 +49,7 @@ from pathlib import Path
 
 import pytest
 from hypothesis import HealthCheck, given, settings, strategies as st
+from hypothesis import Phase
 
 from staged_broker import audit, staged_stack
 from trader.sdk import MMR
@@ -830,6 +834,163 @@ async def test_the_server_sends_nothing_and_cancels_nothing_for_a_spec_that_is_n
         assert row['status'] == 'REJECTED' and row['orders'] == [] and result.not_submitted is True
     finally:
         stack.close()
+
+
+# ---- an entry that ADDS to a held position, at the server ------------------------------
+#
+# A BUY while long and a SELL while short open exposure like any other BUY or SELL: they
+# are OPENING entries, and their legs fire on arrival exactly as they would from flat. Every
+# server test above starts from a flat instrument, closes a position or crosses it - so the
+# server could skip the judgement whenever the instrument was already held on the entry's
+# own side (`[] if held * sign > 0 else spec.validate(action=...)`) with the suite green
+# (review of 2026-12-12). The same hole was closed at propose in round 2
+# ('buy-that-adds-to-a-long' ...); a raw RPC caller reaches the server without propose.
+
+# kind of leg -> side -> (a spec with a leg that fires on arrival, the same entry with its
+# legs the right way round). AUDIT is quoted 9.98 / 10.02, last 10.00.
+_FIRES_AND_PROTECTS = {
+    'limit-stop': {
+        'BUY': ({**_LIMIT_AT_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 50.0},
+                {**_LIMIT_AT_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 8.25}),
+        'SELL': ({**_LIMIT_AT_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 5.0},
+                 {**_LIMIT_AT_10, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 11.75})},
+    'limit-bracket-target': {
+        'BUY': ({**_LIMIT_AT_10, 'exit_type': 'BRACKET', 'take_profit_price': 9.5, 'stop_loss_price': 8.25},
+                {**_LIMIT_AT_10, 'exit_type': 'BRACKET', 'take_profit_price': 12.5, 'stop_loss_price': 8.25}),
+        'SELL': ({**_LIMIT_AT_10, 'exit_type': 'BRACKET', 'take_profit_price': 10.5, 'stop_loss_price': 11.75},
+                 {**_LIMIT_AT_10, 'exit_type': 'BRACKET', 'take_profit_price': 7.5, 'stop_loss_price': 11.75})},
+    'market-bracket-inverted': {
+        'BUY': ({**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 8.0, 'stop_loss_price': 12.0},
+                {**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 12.5, 'stop_loss_price': 8.25}),
+        'SELL': ({**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 12.0, 'stop_loss_price': 8.0},
+                 {**_BRACKET_ON_A_MARKET_ENTRY, 'take_profit_price': 7.5, 'stop_loss_price': 11.75})},
+    'trailing-percent': {
+        'BUY': ({**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 100.0},
+                {**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5}),
+        'SELL': ({**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 250.0},
+                 {**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5})},
+    'trailing-amount': {                                   # the amount rule is the long's
+        'BUY': ({**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_amount': 10.0},
+                {**_LIMIT_AT_10, 'exit_type': 'TRAILING_STOP', 'trailing_stop_amount': 0.75})},
+}
+
+# (id, AUDIT held, OTHER held, the size of the order) as a BUY meets them; a SELL meets the
+# mirror image. OTHER holds what gives the wrong answer when its position is read for AUDIT's
+# or added to it: the other side (and more of it) beside a position that is added to - there
+# the BUY would pass for a cover - and the entry's own side beside a flat AUDIT.
+_HELD_ON_THE_ENTRYS_OWN_SIDE = [
+    ('adds-37-to-100', 100, -500, 37),                      # less than is held
+    ('adds-100-to-100', 100, -500, 100),                    # exactly what is held
+    ('adds-37-to-one-share', 1, -500, 37),                  # more than is held
+    ('adds-37-to-half-a-share', 0.5, -500, 37),
+    ('adds-half-a-share-to-half-a-share', 0.5, -500, 0.5),
+    ('opens-37-while-another-instrument-is-held-on-that-side', 0, 500, 37),
+]
+
+
+def _adds_at_the_server():
+    for side in ('BUY', 'SELL'):
+        sign = 1 if side == 'BUY' else -1
+        for kind, by_side in _FIRES_AND_PROTECTS.items():
+            if side not in by_side:
+                continue
+            for label, held, other_held, quantity in _HELD_ON_THE_ENTRYS_OWN_SIDE:
+                yield pytest.param(sign * held, sign * other_held, side, quantity, *by_side[side],
+                                   id=f'{side.lower()}-{label}-{kind}')
+
+
+async def _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out(
+        stack, side, quantity, fires, protects):
+    """Both halves of the statement on ONE book. Nothing is sent, cancelled or reserved for the
+    entry whose leg fires on arrival - and it is the LEG that was refused, not the entry: the
+    same order with its legs the right way round is placed, as the entry and every leg of it."""
+    broker = stack.broker
+    wrong = await stack.api.place_expressive_order(
+        audit(), side, quantity, dict(fires), algo_name=OWNER, client_intent_id='fires')
+    assert not wrong.is_success()
+    assert broker.sent == [] and broker.cancels == []
+    row = stack.journal('fires')
+    assert row['status'] == 'REJECTED' and row['orders'] == [] and wrong.not_submitted is True
+
+    right = await stack.api.place_expressive_order(
+        audit(), side, quantity, dict(protects), algo_name=OWNER, client_intent_id='protects')
+    assert right.is_success(), right.error
+    entry, legs = broker.sent[0], broker.sent[1:]
+    assert (entry.action, entry.quantity, entry.parent_id) == (side, float(quantity), 0)
+    assert len(legs) == (2 if protects['exit_type'] == 'BRACKET' else 1)
+    other_side = 'SELL' if side == 'BUY' else 'BUY'
+    for leg in legs:
+        assert (leg.action, leg.quantity, leg.parent_id) == (other_side, float(quantity), entry.order_id)
+    assert [s.order_id for s in broker.working()] == [s.order_id for s in broker.sent] and broker.staged() == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('held, other_held, side, quantity, fires, protects', list(_adds_at_the_server()))
+async def test_the_server_judges_the_legs_of_an_entry_that_adds_to_a_held_position(
+        tmp_path, held, other_held, side, quantity, fires, protects):
+    """Held on the entry's own side - by a hundred shares, by one, by half a share; added to
+    by less than is held, by exactly that, by more - the entry opens, and a leg on the wrong
+    side of it is refused as it is from flat: for every kind of leg, on LIMIT and on MARKET
+    entries, long and short. What another instrument holds on that side says nothing."""
+    stack = staged_stack(tmp_path, held=held, other_held=other_held, gate=True)
+    try:
+        await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out(
+            stack, side, quantity, fires, protects)
+    finally:
+        stack.close()
+
+
+def _the_same_entry_protected(side, spec):
+    """``spec``'s entry with legs of the same exit type on the right side of it: of its limit,
+    or - for a MARKET entry - of every price AUDIT is quoted at (9.98 / 10.00 / 10.02)."""
+    long_entry = side == 'BUY'
+    entry = {key: spec[key] for key in ('order_type', 'limit_price') if key in spec}
+    if spec['exit_type'] == 'TRAILING_STOP':
+        return {**entry, 'exit_type': 'TRAILING_STOP', 'trailing_stop_percent': 5.5}
+    low, high = (spec['limit_price'], spec['limit_price']) if spec['order_type'] == 'LIMIT' else (9.98, 10.02)
+    below, above = round(low - 1.75, 2), round(high + 2.5, 2)
+    protected = {**entry, 'exit_type': spec['exit_type'], 'stop_loss_price': below if long_entry else above}
+    if spec['exit_type'] == 'BRACKET':
+        protected['take_profit_price'] = above if long_entry else below
+    return protected
+
+
+@pytest.mark.parametrize('side', ['BUY', 'SELL'])
+def test_for_all_positions_on_the_entrys_own_side_the_server_sends_nothing_whose_leg_fires_on_arrival(side):
+    """The two properties that draw their entries on a FLAT instrument (a LIMIT entry whose
+    leg fires on arrival, a MARKET entry whose bracket is inverted), with the position DRAWN
+    on the entry's own side: whole shares and fractions of one, smaller than the order, equal
+    to it and larger, whatever another instrument holds. Position and order together stay
+    under the gate's 10% cap (at most 450 shares at no more than 20.00, against 100,000), so
+    that the control - the same entry, protected - is placed in every example and a refusal
+    can only be about the legs."""
+    sign = 1 if side == 'BUY' else -1
+
+    # No shrinking: an example is a whole order stack, twice, and the first one that fails says
+    # all there is to say (side, position, size and spec are printed as drawn).
+    @settings(max_examples=25, deadline=None, suppress_health_check=[HealthCheck.too_slow],
+              phases=[Phase.explicit, Phase.reuse, Phase.generate])
+    @given(request=st.one_of(_wrong_side_limit_spec(), _inverted_market_bracket()).filter(lambda r: r[0] == side),
+           held=st.one_of(st.integers(min_value=1, max_value=250), st.sampled_from([0.25, 0.5, 12.75])),
+           other_held=st.integers(min_value=-300, max_value=300),
+           quantity=st.integers(min_value=1, max_value=200), exactly_the_position=st.booleans())
+    def check(request, held, other_held, quantity, exactly_the_position):
+        _side, fires = request
+        if exactly_the_position and held <= 200:
+            quantity = held
+
+        async def place(directory):
+            stack = staged_stack(directory, held=sign * held, other_held=other_held, gate=True)
+            try:
+                await _nothing_for_the_leg_that_fires_and_the_same_entry_protected_goes_out(
+                    stack, side, quantity, fires, _the_same_entry_protected(side, fires))
+            finally:
+                stack.close()
+
+        with tempfile.TemporaryDirectory() as directory:
+            asyncio.run(place(Path(directory)))
+
+    check()
 
 
 # ---- propose ---------------------------------------------------------------------
