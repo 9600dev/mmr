@@ -93,3 +93,26 @@ repos:
         language: system
         pass_filenames: false
         stages: [manual]
+
+      # The execution model, tier 2: every sequence of the order-placement path
+      # to depth 3 (2 where a world refuses new exposure), the full single-step
+      # product and the chokepoint table, on production's own event table, in
+      # four processes, with the tally of the run (docs/EXECUTION_MODEL.md).
+      # MANUAL stage only, for two reasons. It is 108 minutes of CPU (half an
+      # hour in four processes), so it is no hook of a commit. And it is
+      # deliberately NOT a `pre-push` stage hook: the push hook this repository
+      # installs is its own (scripts/install_git_hooks.py writes the credential
+      # guard; see default_install_hook_types above), so pre-commit's push
+      # dispatcher never runs, and a hook of that stage would be wired to
+      # nothing while looking as if it gated a push. Run it before pushing a
+      # change to the order path, the harness or the specification, and nightly:
+      #     uv run pre-commit run execution-model-tier2 --hook-stage manual --verbose
+      # or directly:  scripts/run_execution_model.sh
+      # (The kill matrix is the same script's second command and is no hook:
+      #  scripts/run_execution_model.sh kill   — an hour and a half.)
+      - id: execution-model-tier2
+        name: execution model, tier 2 in shards (the order path against its specification)
+        entry: scripts/run_execution_model.sh tier2
+        language: system
+        pass_filenames: false
+        stages: [manual]

@@ -134,6 +134,20 @@ wrong with it without anybody running it: every anchor is in the tree, every row
 benchmark has its seed, every test a row names is one, and one seed is put back into a
 copy and seen to be named.
 
+A RUN OF A TIER, as one command and as evidence:
+
+    tally.py       what a tier is (which test files, given to which process of a run), the
+                   recorder that writes down inside each process what its tests judged, and
+                   the one function that puts the processes' parts together and says what
+                   the run is: green, red, or evidence of nothing
+
+``scripts/run_execution_model.sh`` is the command (tier 2 in four processes, with the tally of
+the run; its second command is the kill matrix), and ``.pre-commit-config.yaml`` has it as a
+manual-stage hook. Its tests are ``tests/test_execution_model_tally.py``. What all of this
+claims, what it cannot show, how a verdict is read, what to do when one stands and the list
+of pinned findings are in ``docs/EXECUTION_MODEL.md``, which
+``tests/test_execution_model_docs.py`` holds to the tree.
+
 Tests import the modules as ``execution_model.<module>``: ``tests/`` is on
 ``sys.path`` under pytest, as it is for ``ib3_harness``.
 """
