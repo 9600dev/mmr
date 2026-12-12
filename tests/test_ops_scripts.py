@@ -404,7 +404,10 @@ SUPERVISE_HARNESS = r'''
 set -e
 SRC="$1"; SCENARIO="$2"; export HOME="$3"
 mkdir -p "$HOME/.local/share/mmr/logs"
-fail() { printf 'FAIL: %s\n' "$1"; }
+# What the loop says is also kept where the watcher below can read it: it has
+# to know that the loop has reacted, and cannot see this script's output.
+FAIL_LOG="$HOME/fail.log"
+fail() { printf 'FAIL: %s\n' "$1"; printf '%s\n' "$1" >> "$FAIL_LOG"; }
 RUN_DIR="$HOME/.local/share/mmr/run"
 SHUTDOWN_FLAG="$RUN_DIR/start_mmr.shutdown"
 CLEANUP_EXIT_CODE=0
@@ -451,27 +454,59 @@ supervise strategy_service $STRATEGY &  STRATEGY_SUP_PID=$!
 supervise web_dashboard $WEB &          WEB_SUP_PID=$!
 supervise pycron $CRON &                PYCRON_SUP_PID=$!
 
-# The real loop never returns. Once the expected breaker(s) have tripped and
-# the loop has had time to react, report which supervisors are still there and
-# end the run.
+# The real loop never returns, so a watcher ends the run - but only once the
+# thing under test has HAPPENED, never after a fixed time. Each wait below is
+# for an event, and all of them share ONE deadline (20 s from here) that only
+# a broken stack reaches: such a stack then fails its test on what it printed,
+# well inside the 60 s this harness is given, not on a timeout.
+#
+#   A side service's breaker: the loop is to report it and carry on. The
+#   watcher waits for the breaker file(s), then for the loop's last act about
+#   each (its "stays down" line; for pycron the line it writes to pycron's own
+#   log, which comes after), and then ends the run: "STACK STILL UP", exit 0.
+#
+#   A trading service's breaker: the stack is to tear ITSELF down (exit 42),
+#   so the watcher must not be what ends the run. It used to send TERM half a
+#   second after starting, whatever had happened by then, and on a busy
+#   machine that came first: "STACK STILL UP" and exit 0 for a stack that had
+#   not yet counted its five deaths, or was on its way down (two or three of
+#   these cases failed in most full-suite runs at a load of 40 and more, and
+#   never alone). It now waits for the script to end by itself and says
+#   nothing when it has; only a stack still up at the deadline is ended from
+#   here, which is the failure the test exists to report.
 (
-    expect=""
-    case "$SCENARIO" in
-        pycron) expect="pycron" ;;
-        web)    expect="web_dashboard" ;;
-        both)   expect="pycron web_dashboard" ;;
-    esac
-    tries=0
-    while [ "$tries" -lt 400 ]; do
-        missing=0
-        for name in $expect; do
-            if [ ! -f "$RUN_DIR/$name.breaker" ]; then missing=1; fi
+    deadline=$((SECONDS + 20))
+    waited() {       # waited <test words...>: true once the test holds, false at the deadline
+        until "$@"; do
+            [ "$SECONDS" -lt "$deadline" ] || return 1
+            command sleep 0.05
         done
-        if [ "$missing" = 0 ]; then break; fi
-        command sleep 0.05
-        tries=$((tries + 1))
-    done
-    command sleep 0.5
+    }
+    script_ended() { ! kill -0 $$ 2>/dev/null; }
+    reacted() { grep -qs -- "$1" "$2"; }
+    case "$SCENARIO" in
+        trader|data|strategy)
+            waited script_ended || true
+            if script_ended; then exit 0; fi
+            ;;
+        *)
+            expect=""
+            case "$SCENARIO" in
+                pycron) expect="pycron" ;;
+                web)    expect="web_dashboard" ;;
+                both)   expect="pycron web_dashboard" ;;
+            esac
+            for name in $expect; do
+                waited test -f "$RUN_DIR/$name.breaker" || true
+                waited reacted "^$name is DOWN and stays down" "$FAIL_LOG" || true
+                if [ "$name" = "pycron" ]; then
+                    waited reacted "pycron stopped by the restart circuit-breaker" \
+                        "$HOME/.local/share/mmr/logs/pycron_cron.log" || true
+                fi
+            done
+            command sleep 0.2
+            ;;
+    esac
     for pair in "data_service:$DATA_SUP_PID" "trader_service:$TRADER_SUP_PID" \
                 "strategy_service:$STRATEGY_SUP_PID" "web_dashboard:$WEB_SUP_PID" "pycron:$PYCRON_SUP_PID"; do
         if kill -0 "${pair##*:}" 2>/dev/null; then echo "ALIVE ${pair%%:*}"; else echo "GONE ${pair%%:*}"; fi
