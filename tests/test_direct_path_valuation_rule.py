@@ -36,6 +36,20 @@ is fake - with numbers that are not units (CAD account, USD instrument at
   * a position-crossing order whose opening half is now refused: the close
     stands, the reply names the stop the close cancelled, nothing is re-placed.
 
+Added by the review of the repair (2026-12-13), each a part of it that could
+be undone with every test above still passing, or a sentence of its record
+that was not true:
+
+  * the multiplier is read INSIDE the block that values the order: when it
+    cannot be read the valuation fails, not the order - an exit goes out (it
+    did not before the repair), an open is not placed;
+  * an order sized from an amount is valued at the quantity that was BUILT;
+  * a close the server classifies BEFORE its position read lists the holding
+    is an open - and for it the repair is not a no-op: six rows the direct
+    path placed are refused now, as the expressive path always refused them.
+    That is the state in which this repair refuses an order that may be
+    reducing a real STOCK holding.
+
 HARM: an opening order goes out although the position it leaves is larger
 than the cap, because of the limit that was typed with it.
 """
@@ -50,14 +64,16 @@ import deal
 import pytest
 import reactivex.operators as ops
 from hypothesis import HealthCheck, event, example, given, settings, strategies as st
+from ib_async import Position
 
 from gate_money_fixtures import (
     NAN, close_trader, dark, direct_order, money_trader, option, placed, proposal_path_order, quote,
     sent, stock, submissions,
 )
-from staged_broker import audit, staged_stack
+from staged_broker import audit, other, staged_stack
 from trader.objects import Action, ContractOrderPair, ExecutorCondition
 from trader.trading import trading_runtime as runtime_module
+from trader.trading.executioner import TradeExecutioner
 from trader.trading.gate_valuation import opening_valuation
 
 TOO_CONCENTRATED = 'position concentration too high'
@@ -356,6 +372,118 @@ async def test_a_valuation_that_fails_refuses_an_open_and_never_raises_out_of_th
 
 
 # ---------------------------------------------------------------------------
+# The multiplier is read INSIDE the block
+# ---------------------------------------------------------------------------
+#
+# TradeExecutioner._multiplier answers NaN for a multiplier that is not a
+# number - but float() of an integer too large for a double raises
+# OverflowError, which it does not catch. Until the repair this path read the
+# multiplier before it valued the order, outside any guard, so that exception
+# failed EVERY direct order on such a contract: a close as much as an open.
+# It is one of the arguments of the valuation now and is read inside the
+# block, which is the one part of "the block is total" that changes what an
+# EXIT does - in its favour: it goes out. An open is still not placed.
+
+def _the_reader_raises(contract):
+    raise OverflowError('int too large to convert to float')
+
+
+def _with_a_multiplier_that_cannot_be_read(monkeypatch, how):
+    """The harness's stock, with a multiplier no reader can turn into a number."""
+    contract = stock()
+    if how == 'the-reader-raises':
+        monkeypatch.setattr(TradeExecutioner, '_multiplier', staticmethod(_the_reader_raises))
+    else:
+        assert how == 'too-large-for-a-float'
+        contract.multiplier = 10 ** 400
+        with pytest.raises(OverflowError):
+            TradeExecutioner._multiplier(contract)
+    return contract
+
+
+_NO_MULTIPLIER = ['the-reader-raises', 'too-large-for-a-float']
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', _NO_MULTIPLIER)
+@pytest.mark.parametrize(('held', 'action', 'limit'), [
+    pytest.param(100, 'SELL', 0.01, id='close-at-a-lowball-limit'),
+    pytest.param(100, 'SELL', None, id='close-at-the-market'),
+    pytest.param(-100, 'BUY', None, id='cover-at-the-market'),
+    pytest.param(-100, 'BUY', 99.0, id='cover-at-a-high-limit'),
+])
+async def test_an_exit_goes_out_when_the_multiplier_cannot_be_read(desk, monkeypatch, caplog, held, action, limit, how):
+    """The whole holding, in an account worth 1 CAD. The valuation fails on
+    the multiplier, says so at ERROR, and the exit - which never reads the
+    value - is placed as sent."""
+    contract = _with_a_multiplier_that_cannot_be_read(monkeypatch, how)
+    trader = desk(positions=[(contract, held)], net_liquidation=1.0)
+    result = await direct_order(trader, contract, action, 100, limit)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, 100.0, 'MKT' if limit is None else 'LMT', limit)]
+    assert any('could not value' in record.getMessage() and 'OverflowError' in record.getMessage()
+               and record.levelname == 'ERROR' for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', _NO_MULTIPLIER)
+async def test_the_reduction_of_a_flip_goes_out_when_the_multiplier_cannot_be_read(desk, monkeypatch, how):
+    """Long 10, SELL 15: the 10 that close are placed; the 5 that would open
+    a short have no value and are not."""
+    contract = _with_a_multiplier_that_cannot_be_read(monkeypatch, how)
+    trader = desk(positions=[(contract, 10)])
+    result = await direct_order(trader, contract, 'SELL', 15, 9.00)
+    assert placed(trader) == [('SELL', 10.0, 'LMT', 9.00)]
+    outcome = result.execution_outcome
+    assert outcome['reduction']['status'] == 'SUBMITTED' and outcome['reduction']['quantity'] == 10.0
+    assert outcome['opening']['status'] == 'REJECTED' and outcome['opening']['quantity'] == 5.0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('how', _NO_MULTIPLIER)
+@pytest.mark.parametrize(('action', 'limit'), [
+    pytest.param('BUY', 9.00, id='buy-limit'),
+    pytest.param('BUY', None, id='buy-market'),
+    pytest.param('SELL', 12.00, id='sell-limit'),
+    pytest.param('SELL', None, id='sell-market'),
+])
+async def test_an_open_is_not_placed_when_the_multiplier_cannot_be_read(desk, monkeypatch, action, limit, how):
+    """Five shares, flat, a 10,000 CAD cap they would fit many times over:
+    with no multiplier there is no value, and an open without one is refused
+    (a BUY limit by the executioner's own reading of the same multiplier)."""
+    contract = _with_a_multiplier_that_cannot_be_read(monkeypatch, how)
+    trader = desk()
+    result = await direct_order(trader, contract, action, 5, limit)
+    assert not result.is_success()
+    assert trader.placed == [] and submissions(trader) == []
+
+
+# ---------------------------------------------------------------------------
+# An order sized from an amount is valued at the quantity that was BUILT
+# ---------------------------------------------------------------------------
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('action', 'fits', 'shares', 'over'), [
+    # 1 USD = 1.40 CAD; a BUY is sized at the ask (10.10), a SELL at the bid (9.90)
+    pytest.param('BUY', 9_997.0, 707, 10_012.0, id='buy'),      # 707 x 10.10 x 1.4 = 9,996.98; 708 -> 10,011.12
+    pytest.param('SELL', 9_994.0, 721, 10_008.0, id='sell'),    # 721 x  9.90 x 1.4 = 9,993.06; 722 -> 10,006.92
+])
+async def test_an_order_sized_from_an_amount_is_valued_at_the_quantity_that_was_built(
+        desk, action, fits, shares, over):
+    """`mmr buy X --market --amount A` names no quantity: the order is built
+    with the whole shares A buys, and those are the shares that are valued.
+    One share either side of the 10,000 CAD cap."""
+    trader = desk()
+    result = await direct_order(trader, stock(), action, None, amount=fits)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, float(shares), 'MKT', None)]
+    refused = desk()
+    result = await direct_order(refused, stock(), action, None, amount=over)
+    assert not result.is_success() and TOO_CONCENTRATED in result.error
+    assert refused.placed == []
+
+
+# ---------------------------------------------------------------------------
 # debug=True: the rule is asked about the order that was BUILT
 # ---------------------------------------------------------------------------
 
@@ -632,5 +760,149 @@ async def test_a_refused_opening_half_leaves_the_close_placed_and_names_the_stop
         assert [(s.order_type, s.quantity) for s in broker.working(audit())] == [('LMT', 10.0)]
         assert stack.trader.executioner.__dict__.get('_displaced', []) == []
         assert stack.journal('crossing')['status'] == 'PARTIAL'
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# A close the server classifies before its position read lists the holding
+# ---------------------------------------------------------------------------
+#
+# "An exit" is what the server classifies against the position the broker
+# reports AT THE MOMENT IT CLASSIFIES THE ORDER (Trader.split_for_order, then
+# order_reduces_exposure). The concentration check reads the position again
+# one step later, after the margin preview. On a connection that is still
+# receiving its positions - the other holding is listed, this one not yet; a
+# read that raises behaves the same - the first reads can miss a holding the
+# later one sees. The order is then an OPEN, by design: it is gated, nothing
+# is cancelled to make room for it, and the position it is judged to leave is
+# |held - sold - what is already working on that side| at the order's value.
+#
+# For such an order the repair is not a no-op, and its own record said it
+# was: "for a stock that ends at the concentration check on both trees", and
+# "the same order sent MARKET or with a near-market limit was refused before".
+# Both are true when NO read lists the holding. They are false in this state.
+# Held 1,500 AUDIT, bid 9.98, NetLiquidation 100,000 USD, cap 10%:
+#
+#   SELL 1500 on the direct path          before the repair          now
+#   LIMIT 9.97 / 0.01, no price           PLACED (valued at its      refused (no price)
+#                                         limit; leaves nothing)
+#   LIMIT 0.01, the own stop working      PLACED beside the stop:    refused (14.97% > 10%)
+#                                         3,000 on offer, 1,500 held
+#   MARKET + limit 0.01, stop / no price  PLACED / PLACED            refused / refused
+#   LIMIT, a price, no stop               placed                     placed
+#   MARKET, a price / no price            placed / refused           placed / refused
+#
+# Each order the repair stops here went to the chokepoint as an OPEN before
+# it, so these are opens it newly refuses - but they are opens that may be
+# reducing a real holding, which is what its record denied for a stock. The
+# expressive path has answered every row this way since 2026-11-14; the direct
+# path now gives the same answer in each.
+
+_LISTED_LATE_ROWS = [
+    # (id, limit, MARKET, the book, the operator's stop working, placed)
+    ('limit-near-the-market/no-price', 9.97, False, 'dark', False, False),            # was PLACED
+    ('limit-lowball/no-price', 0.01, False, 'dark', False, False),                    # was PLACED
+    ('limit-lowball/no-snapshot', 0.01, False, 'no-snapshot', False, False),          # was PLACED
+    ('limit-lowball/own-stop-working', 0.01, False, 'quoted', True, False),           # was PLACED beside the stop
+    ('market+low-limit/own-stop-working', 0.01, True, 'quoted', True, False),         # was PLACED beside the stop
+    ('market+low-limit/no-price', 0.01, True, 'dark', False, False),                  # was PLACED
+    # the same before and after
+    ('limit-lowball/a-price', 0.01, False, 'quoted', False, True),
+    ('limit-near-the-market/a-price', 9.97, False, 'quoted', False, True),
+    ('limit-above-the-market/a-price', 12.00, False, 'quoted', False, True),
+    ('limit-near-the-market/own-stop-working', 9.97, False, 'quoted', True, False),
+    ('market/a-price', None, True, 'quoted', False, True),
+    ('market/no-price', None, True, 'dark', False, False),
+    ('market/own-stop-working', None, True, 'quoted', True, False),
+    ('market+low-limit/a-price', 0.01, True, 'quoted', False, True),
+]
+HELD = 1500
+
+
+def _positions_read(stack, when):
+    """``listed``: every read lists the holding. Otherwise the first two reads
+    - the server's classification of one order - do not: ``not-yet-listed``
+    answers with the other holding only, ``unreadable`` raises. The read after
+    them (the concentration check's) is the broker's."""
+    if when == 'listed':
+        return
+    listed = stack.trader.get_positions
+    reads = []
+
+    def get_positions():
+        reads.append(1)
+        if len(reads) <= 2:
+            if when == 'unreadable':
+                raise ConnectionError('positions feed down')
+            return [Position(stack.trader.ib_account, other(), 50, 20.0)]
+        return listed()
+
+    stack.trader.get_positions = get_positions
+
+
+async def _close_all(stack, path, limit, market):
+    if path == 'direct':
+        return await stack.api.place_order_simple(
+            audit(), 'SELL', equity_amount=None, quantity=HELD, limit_price=limit, market_order=market,
+            client_intent_id='the-close')
+    spec = {'order_type': 'MARKET'} if market else {'order_type': 'LIMIT'}
+    if limit is not None:
+        spec['limit_price'] = limit
+    return await stack.api.place_expressive_order(
+        audit(), 'SELL', HELD, spec, algo_name='proposal', client_intent_id='the-close')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('when', ['listed', 'not-yet-listed', 'unreadable'])
+@pytest.mark.parametrize('path', ['direct', 'expressive'])
+@pytest.mark.parametrize(('name', 'limit', 'market', 'book', 'stop', 'goes_out'), _LISTED_LATE_ROWS,
+                         ids=_ids(_LISTED_LATE_ROWS))
+async def test_a_close_of_a_holding_the_server_has_not_listed_yet_is_an_open_on_both_paths(
+        tmp_path, name, limit, market, book, stop, goes_out, path, when):
+    """SELL 1500 of 1,500 held, every row of the table, on both paths.
+
+    ``listed``: the order is an exit. It goes out whole in EVERY row - with no
+    price, with a lowball limit, in an account it would be 15% of - and a stop
+    that was working is cancelled to make room for it.
+
+    ``not-yet-listed`` / ``unreadable``: the same order is an open. It gets the
+    verdict of the table, the same on both paths, nothing is cancelled for it,
+    and a stop that was working still is."""
+    stack = staged_stack(tmp_path, held=HELD, other_held=50, gate=True)
+    try:
+        stop_id = None
+        if stop:
+            protected = await stack.api.place_standalone_order(audit(), 'SELL', HELD, 'STP', aux_price=8.25)
+            assert protected.is_success(), protected.error
+            stop_id = protected.obj.order.orderId
+        if book == 'dark':
+            stack.broker.quotes[audit().conId] = dark(audit())
+        elif book == 'no-snapshot':
+            del stack.broker.quotes[audit().conId]
+        before = len(stack.broker.sent)
+        _positions_read(stack, when)
+
+        reply = await _close_all(stack, path, limit, market)
+
+        sent = [(s.action, s.quantity, s.order_type, s.limit_price) for s in stack.broker.sent[before:]]
+        the_order = ('SELL', float(HELD), 'MKT' if market else 'LMT', None if market else limit)
+        if when == 'listed':
+            assert reply.is_success(), reply.error
+            assert sent == [the_order]
+            assert stack.broker.cancels == ([stop_id] if stop else [])
+            assert [s.order_type for s in stack.broker.working(audit())] == [the_order[2]]
+            return
+        if goes_out:
+            assert reply.is_success(), reply.error
+            assert sent == [the_order]
+        else:
+            assert not reply.is_success()
+            assert (TOO_CONCENTRATED if book == 'quoted' else NO_PRICE) in reply.error
+            assert sent == []
+        # an open: nothing was cancelled to make room for it
+        assert stack.broker.cancels == []
+        assert [s.order_type for s in stack.broker.working(audit())] == (
+            ['STP'] if stop else [the_order[2]] if goes_out else [])
     finally:
         stack.close()

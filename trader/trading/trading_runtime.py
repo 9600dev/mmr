@@ -4591,6 +4591,12 @@ class Trader():
         # it is total: whatever goes wrong in here is logged and leaves the
         # hint None. A valuation may refuse an open; it must never fail an
         # exit, which does not read the hint at all.
+        #
+        # The multiplier is read in here for that reason, not above the block
+        # where it stood until 2026-12: TradeExecutioner._multiplier raises
+        # OverflowError for an integer too large for a float, and out there
+        # that failed every direct order on such a contract - a close as much
+        # as an open.
         position_value_hint: Optional[float] = None
         try:
             side = 'BUY' if action == Action.BUY else 'SELL'
