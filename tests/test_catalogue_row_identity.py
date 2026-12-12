@@ -29,6 +29,12 @@ name a generated catalogue stores, asked in every example; and sweeps over the
 whole pool the catalogues are drawn from, which draw nothing (the NEAR MISSES
 FOR THE WHOLE POOL section).
 
+A STORED ticker with a dot is a whole value like any other: `BA.` is BAE
+Systems, and `BA` - the text before its dot - is Boeing, as `BRK` is not
+`BRK B`. The dotted tickers have examples of their own, which ask them with
+their exchange stated and their dot-free parts bare (the generated catalogues
+ask every name bare and hold none).
+
 Stack: the real SDK, the real service methods and a real UniverseAccessor on a
 temp DuckDB file; IB is scripted (``catalogue_harness``). The writers exercised
 are production's: the trader's portfolio writer and its wipe at start-up,
@@ -51,11 +57,12 @@ from ib_async import Contract, PortfolioItem
 
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
-    AAPL_PUT, AMD, BHP_ADR, BHP_ASX, ES_DEC, EURGBP, EURUSD, EVERY_PART, FIRST_WORD, LIBRARY, LONG_PREFIX,
-    NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391,
-    MemoryStore, Service, as_numbers, catalogue_config, definition, details, every_part, first_word, idealpro,
+    AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, BT_GROUP, DOTTED, ES_DEC, EURGBP, EURUSD, EVERY_PART,
+    FIRST_WORD, LIBRARY, LONG_PREFIX, NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE,
+    STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391, MemoryStore, Service, after_the_dot, as_numbers,
+    before_the_dot, catalogue_config, definition, details, dotted_tickers, every_part, first_word, idealpro,
     kinds_of_part, listed_exactly, listings, near_changes, near_instruments, near_parts, near_pool, near_texts,
-    proper_prefixes, quiet_logs, run_cli, sdk_for, stored, stored_ids,
+    proper_prefixes, quiet_logs, run_cli, sdk_for, stored, stored_ids, venues_of,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
@@ -93,10 +100,8 @@ JPM = dict(con_id=1520593, symbol='JPM', exchange='SMART', primary='NYSE', curre
 JPM_PRC = dict(con_id=344809106, symbol='JPM PRC', exchange='SMART', primary='NYSE', currency='USD',
                valid='SMART,NYSE')
 # London tickers of fewer than three letters end in a dot at IB: `BA.` is BAE Systems, `BA` is Boeing;
-# `BT.A` is BT Group.
-BOEING = dict(con_id=4762, symbol='BA', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
-BAE_SYSTEMS = dict(con_id=29609134, symbol='BA.', exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART')
-BT_GROUP = dict(con_id=46681391, symbol='BT.A', exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART')
+# `BT.A` is BT Group; `RCI.B` is the class B share of Rogers in Toronto and `RCI` its New York listing.
+# (BOEING, BAE_SYSTEMS, BT_GROUP, ROGERS_B and ROGERS_NYSE are the harness's: two test files ask them.)
 
 # One row per security type the order path trades, each with what makes it NOT a unit fixture:
 # a non-US listing in another currency, an option and a future with multipliers, a currency
@@ -556,6 +561,234 @@ def test_a_part_of_a_ticker_finds_no_row_whatever_is_stated_with_it(db):
         assert accessor.resolve_symbol(row.symbol, **hints) == [row]
 
 
+# The first word over again, with a DOT where the space is: `BA.`, `BT.A`, `RCI.B`.
+
+def test_the_text_before_the_dot_of_a_stored_ticker_finds_no_row(db):
+    """IB writes a London ticker of fewer than three letters with a dot after it and a class share
+    with the class after one: `BA.` is BAE Systems, `BT.A` BT Group, `RCI.B` the class B share of
+    Rogers in Toronto. The text BEFORE the dot is another instrument or none - `BA` is Boeing,
+    `RCI` is Rogers' New York listing, `BT` nothing - and with the three dotted tickers stored it
+    finds no row. Nor does the text after the dot (`A`, `B`).
+
+    Each ticker is first answered whole on its exchange, and so remembered. Then the text before
+    its dot and the text after it are asked two ways:
+      - bare, as a stock, within the universe and for the first row only;
+      - with the row's route or its listing venue stated - alone, and with the security type and
+        the universe for the first row only. A stated exchange switches the `TICKER.EXCHANGE`
+        reading off, so there the parts that keep the dot are asked as tickers too: `BT.`, `.A`,
+        `T.A`, `RCI.`, `A.`.
+    The whole ticker on its exchange still finds its own row, and only that. (EVERY proper part
+    of each ticker, under every hint, is the sweep below.)"""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AMD)] + [definition(**spec) for spec in DOTTED]))
+    for spec, with_the_dot in zip(DOTTED, (['A.'], ['BT.', '.A', 'T.A'], ['RCI.', '.B', 'CI.B'])):
+        row, ticker, venues = definition(**spec), spec['symbol'], venues_of(spec)
+        for venue in venues:
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [row]          # answered, and remembered
+        with_its_exchange = [{'exchange': venue} for venue in venues] + [
+            {'exchange': venues[-1], 'sec_type': 'STK', 'universe': 'watch', 'first_only': True}]
+        bare = [{}, {'sec_type': 'STK'}, {'universe': 'watch'}, {'first_only': True}]
+        dot_free = [part for part in (before_the_dot(ticker), after_the_dot(ticker)) if part]
+        assert set(dot_free + with_the_dot) <= set(near_parts(ticker))
+        for part, every_hint in [(part, bare + with_its_exchange) for part in dot_free] + [
+                (part, with_its_exchange) for part in with_the_dot]:
+            for hints in every_hint:
+                answer = accessor.resolve_symbol(part, **hints)
+                assert answer == [], (f'{part!r} {hints}, a part of the stored {ticker!r}, was answered with '
+                                      f'{[(found.conId, found.symbol) for found in answer]}')
+        for venue in venues:
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+            assert accessor.resolve_symbol(ticker, exchange=venue, first_only=True) == [row]
+
+
+def test_the_dotted_pool_holds_a_dot_at_the_end_and_a_dot_inside():
+    """What the dot examples and sweeps can ask is decided by their pool, so its shape is pinned:
+    a ticker with the dot at its end and tickers with a dot inside, one routed directly and one
+    through SMART; for each the text before the dot is a part that is asked; and for two of
+    them that text is the WHOLE ticker of another instrument the harness has."""
+    assert [spec['symbol'] for spec in DOTTED] == ['BA.', 'BT.A', 'RCI.B']
+    assert [before_the_dot(spec['symbol']) for spec in DOTTED] == ['BA', 'BT', 'RCI']
+    assert [after_the_dot(spec['symbol']) for spec in DOTTED] == [None, 'A', 'B']
+    assert (before_the_dot('BHP'), after_the_dot('BHP')) == (None, None)
+    assert (BOEING['symbol'], ROGERS_NYSE['symbol']) == ('BA', 'RCI')
+    for spec in DOTTED:
+        assert before_the_dot(spec['symbol']) in near_parts(spec['symbol'])
+    assert [venues_of(spec) for spec in DOTTED] == [['LSE'], ['LSE'], ['SMART', 'TSE']]
+    assert venues_of(dict(exchange='SEHK', primary='')) == ['SEHK']
+    assert len({spec['con_id'] for spec in (*DOTTED, BOEING, ROGERS_NYSE)}) == 5
+
+
+@pytest.mark.parametrize('layout', ['each alone', 'all three'])
+def test_no_part_of_a_ticker_with_a_dot_names_its_row(db, layout):
+    """The sweep: EVERY proper part of `BA.`, `BT.A` and `RCI.B` - each stored alone beside a
+    bystander, and all three together - under every hint, and nothing drawn.
+      - With the row's route or its listing venue stated (alone; with the security type and the
+        universe; for the first row only) every part is asked as a ticker, the dot and all, and
+        finds no row.
+      - Bare, as a stock, within the universe and for the first row only, every part that has
+        no dot in it finds no row. (A bare text WITH a dot is `TICKER.EXCHANGE`, which other
+        tests pin.)
+      - ``Universe.find_symbol``, which compares the whole text and has no `TICKER.EXCHANGE`
+        reading, finds nothing for any part.
+    The whole ticker is asked on its exchange first, so it is remembered when its parts come,
+    and last. The store is in memory (``MemoryStore``); the accessor is production's."""
+    accessor = accessor_for(db)
+    amd = definition(**AMD)
+    asked = collections.Counter()
+    for specs in ([[spec] for spec in DOTTED] if layout == 'each alone' else [list(DOTTED)]):
+        rows = [amd] + [definition(**spec) for spec in specs]
+        accessor.library = MemoryStore({'watch': rows})
+        accessor.invalidate_resolver_cache()
+        universe = Universe('watch', rows)
+        for spec in specs:
+            row, ticker, venues = definition(**spec), spec['symbol'], venues_of(spec)
+            for venue in venues:
+                assert accessor.resolve_symbol(ticker, exchange=venue) == [row]      # answered, and remembered
+            assert universe.find_symbol(ticker) == row
+            for part in near_parts(ticker):
+                with_its_exchange = [{'exchange': venue} for venue in venues] + [
+                    {'exchange': venues[-1], 'sec_type': 'STK', 'universe': 'watch'},
+                    {'exchange': venues[0], 'first_only': True}]
+                bare = [{}, {'sec_type': 'STK'}, {'universe': 'watch'}, {'first_only': True}] if '.' not in part else []
+                for hints in with_its_exchange + bare:
+                    answer = accessor.resolve_symbol(part, **hints)
+                    assert answer == [], (f'{part!r} {hints}, a part of the stored {ticker!r}, was answered with '
+                                          f'{[(found.conId, found.symbol) for found in answer]}')
+                found = universe.find_symbol(part)
+                assert found is None, f'{part!r}, a part of the held {ticker!r}, found {(found.conId, found.symbol)}'
+                asked['with its exchange'] += 1
+                asked['bare'] += bool(bare)
+                asked['before the dot'] += part == before_the_dot(ticker)
+                asked['after the dot'] += part == after_the_dot(ticker)
+            for venue in venues:
+                assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+                assert accessor.resolve_symbol(ticker, exchange=venue, first_only=True) == [row]
+    # `BA`, `BT` and `RCI`; `A` and `B` (nothing follows the dot of `BA.`); 5 + 9 + 14 parts, 14 of them dot-free
+    assert (asked['before the dot'], asked['after the dot']) == (3, 2), asked
+    assert (asked['with its exchange'], asked['bare']) == (28, 14), asked
+
+
+def test_a_ticker_and_the_same_text_with_a_dot_are_two_tickers_whichever_is_stored(db):
+    """`BA` is Boeing and `BA.` BAE Systems; `RCI` is Rogers in New York and `RCI.B` its class B
+    share in Toronto.
+      - Only the dot-free ticker stored: the text WITH the dot finds no row on any exchange either
+        of the two answers on - `BA.` on NYSE or on SMART, where Boeing is; `BA.` on LSE; `RCI.B`
+        on NYSE, on SMART or on TSE. A stored ticker that is the text before the dot is not the
+        text. (Asked bare, `BA.` is the defect NEW-WP-27-1 names and `RCI.B` reads as RCI on an
+        exchange called B; both are pinned elsewhere.)
+      - Both stored, in either order: each text finds its own row and only that - the dot-free one
+        bare, for the first row only and on each of its exchanges; the dotted one on each of its
+        own - and neither is found on an exchange only the other answers on: `BA` is not on LSE,
+        `BA.` not on NYSE; `RCI` is not on TSE, `RCI.B` not on NYSE."""
+    accessor = accessor_for(db)
+    amd = definition(**AMD)
+    for plain_spec, dotted_spec in ((BOEING, BAE_SYSTEMS), (ROGERS_NYSE, ROGERS_B)):
+        plain, dotted = definition(**plain_spec), definition(**dotted_spec)
+        text, with_dot = plain.symbol, dotted.symbol
+        assert text == before_the_dot(with_dot)
+        of_the_plain, of_the_dotted = venues_of(plain_spec), venues_of(dotted_spec)
+        accessor.update(Universe('watch', [plain, amd]))
+        assert accessor.resolve_symbol(text) == [plain]
+        for venue in dict.fromkeys(of_the_plain + of_the_dotted):
+            answer = accessor.resolve_symbol(with_dot, exchange=venue)
+            assert answer == [], (f'{with_dot!r} on {venue} was answered with the row of {text!r}: '
+                                  f'{[(found.conId, found.symbol) for found in answer]}')
+            assert accessor.resolve_symbol(with_dot, exchange=venue, sec_type='STK', universe='watch') == []
+        for rows in ([plain, dotted, amd], [dotted, plain, amd]):
+            accessor.update(Universe('watch', rows))
+            questions = [(text, {}, [plain]), (text, {'first_only': True}, [plain])]
+            questions += [(text, {'exchange': venue}, [plain]) for venue in of_the_plain]
+            questions += [(with_dot, {'exchange': venue}, [dotted]) for venue in of_the_dotted]
+            questions += [(with_dot, {'exchange': venue, 'first_only': True}, [dotted]) for venue in of_the_dotted]
+            questions += [(text, {'exchange': venue}, [])                    # `BA` on LSE; `RCI` on TSE
+                          for venue in of_the_dotted if venue not in of_the_plain]
+            questions += [(with_dot, {'exchange': venue}, [])                # `BA.` on SMART and NYSE; `RCI.B` on NYSE
+                          for venue in of_the_plain if venue not in of_the_dotted]
+            for question, hints, expected in questions:
+                answer = accessor.resolve_symbol(question, **hints)
+                assert answer == expected, (
+                    f'{question!r} {hints}, with {[row.symbol for row in rows]} stored, was answered with '
+                    f'{[(found.conId, found.symbol) for found in answer]}')
+
+
+def test_today_a_ticker_with_a_dot_is_compared_as_written_too(db):
+    """TODAY, pinned by name beside the pin of `BRKB` below: the spellings other sources use for
+    the class share IB writes `RCI.B` - with a hyphen, a space or a slash where the dot is, with
+    nothing there, in another case - find nothing where `RCI.B` on its exchange finds the share,
+    and so for `BT.A`. Reading one of them as the stored spelling is a convenience the owner may
+    add; this pin is then the one to revise. One respelling is NOT in this pin, because it names
+    another instrument: the ticker with its dot left off is the text before the dot when the dot
+    comes last, and `BA` for `BA.` is Boeing. That one is the rule, above."""
+    accessor = accessor_for(db)
+    rogers_b, bt = definition(**ROGERS_B), definition(**BT_GROUP)
+    accessor.update(Universe('watch', [rogers_b, bt, definition(**AMD)]))
+    assert accessor.resolve_symbol('RCI.B', exchange='TSE') == [rogers_b]
+    assert accessor.resolve_symbol('BT.A', exchange='LSE') == [bt]
+    for text in ('RCI-B', 'RCI B', 'RCI/B', 'RCIB', 'rci.b', 'Rci.B'):
+        for hints in ({}, {'exchange': 'TSE'}, {'exchange': 'SMART'}):
+            if '.' not in text or hints:                           # bare, a text with a dot is TICKER.EXCHANGE
+                assert accessor.resolve_symbol(text, **hints) == [], (text, hints)
+    for text in ('BT-A', 'BT A', 'BTA', 'bt.a'):
+        for hints in ({}, {'exchange': 'LSE'}):
+            if '.' not in text or hints:
+                assert accessor.resolve_symbol(text, **hints) == [], (text, hints)
+
+
+DOTTED_LISTINGS = (dict(exchange='LSE', primary='LSE', currency='GBP', valid='LSE,SMART'),      # routed directly
+                   dict(exchange='SMART', primary='TSE', currency='CAD', valid='SMART,TSE'),    # through SMART
+                   dict(exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE'),
+                   dict(exchange='SEHK', primary='', currency='HKD', valid='SEHK'))             # no listing venue
+
+
+def test_for_all_tickers_with_a_dot_no_proper_part_names_the_row(db):
+    """The same for ALL tickers of the two shapes, each stored alone beside a bystander on a
+    drawn listing (directly routed, routed through SMART, with no listing venue): a root of one
+    to four letters with a dot after it (`BP.`), and the same root with a class after the dot
+    (`TECK.B`). Both shapes in every example - which of them is asked is not a draw.
+
+    With the row's route or its listing venue stated, every proper part of the ticker finds no
+    row in the catalogue; bare, every part that has no dot in it finds none; and
+    ``Universe.find_symbol``, which has no `TICKER.EXCHANGE` reading, finds nothing for any
+    part. (A part that happens to be the bystander's whole ticker finds the bystander, and only
+    it.) The whole ticker, asked first and last, finds its row on its exchange and in the
+    universe. The store is in memory here, as in the properties below; the accessor is
+    production's. The test counts the parts it asked and how many were the text before a dot."""
+    accessor = accessor_for(db)
+    bystander = definition(**AMD)
+    examples, asked = 60, collections.Counter()
+
+    @settings(max_examples=examples, deadline=None)
+    @given(tickers=dotted_tickers(), listing=st.sampled_from(DOTTED_LISTINGS))
+    def check(tickers, listing):
+        for index, ticker in enumerate(tickers):
+            spec = dict(listing, con_id=46681391 + index, symbol=ticker)
+            row, venues = definition(**spec), venues_of(spec)
+            accessor.library = MemoryStore({'watch': [bystander, row]})
+            accessor.invalidate_resolver_cache()
+            universe = Universe('watch', [bystander, row])
+            for venue in venues:
+                assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+            assert universe.find_symbol(ticker) == row
+            for part in near_parts(ticker):
+                named = [bystander] if part == bystander.symbol else []
+                for hints in [{'exchange': venue} for venue in venues] + (
+                        [{}, {'universe': 'watch'}] if '.' not in part else []):
+                    answer = accessor.resolve_symbol(part, **hints)
+                    assert answer == [found for found in named if asked_for(found, part, hints.get('exchange', ''))], (
+                        f'{part!r} {hints}, a part of the stored {ticker!r}: '
+                        f'answered with {[(found.conId, found.symbol) for found in answer]}')
+                found = universe.find_symbol(part)
+                assert found == (named[0] if named else None), (
+                    f'{part!r}, a part of the held {ticker!r}, found {found and (found.conId, found.symbol)}')
+                asked['a part'] += 1
+                asked['before the dot'] += part == before_the_dot(ticker)
+            for venue in venues:
+                assert accessor.resolve_symbol(ticker, exchange=venue) == [row]
+
+    check()
+    assert asked['before the dot'] >= 2 * examples and asked['a part'] >= 6 * examples, asked
+
+
 def test_an_exchange_hint_that_is_only_near_a_stored_venue_finds_no_row(db):
     """IB's `TSE` is Toronto and `TSEJ` is Tokyo. The Tokyo listing 4391 asked for on TSE - a
     prefix of its venue - is not found, and Royal Bank of Canada, listed in Toronto, is not
@@ -927,6 +1160,313 @@ def test_a_dispatched_command_for_a_listing_is_for_that_listing_not_the_stored_t
     if argv[0] == 'resolve':
         assert '208813720' in out and 'GOOG' in out
     assert stored(db, 'watch') == [definition(**BRK_B), definition(**GOOGL), definition(**AMD)]
+
+
+# ... and with a DOT where the space is: `BA` beside a stored or a held `BA.`, `RCI` beside `RCI.B`.
+
+@pytest.mark.parametrize('held,typed,meant', [
+    (BAE_SYSTEMS, 'BA', BOEING), (BAE_SYSTEMS, 'BA', None), (ROGERS_B, 'RCI', ROGERS_NYSE), (ROGERS_B, 'RCI', None),
+    (BT_GROUP, 'BT', None), (BT_GROUP, 'A', None), (ROGERS_B, 'B', None)],
+    ids=['BA beside a stored BA., IB lists Boeing', 'BA beside a stored BA., IB lists no BA',
+         'RCI beside a stored RCI.B, IB lists the New York RCI', 'RCI beside a stored RCI.B, IB lists no RCI',
+         'BT beside a stored BT.A', 'A beside a stored BT.A', 'B beside a stored RCI.B'])
+def test_the_text_before_the_dot_of_a_stored_ticker_is_the_listing_typed_or_nothing(db, held, typed, meant):
+    """The catalogue holds the ticker with the dot - `BA.`, BAE Systems; `RCI.B`; `BT.A` - and
+    the text typed is what stands before its dot, or after it. IB lists the dotted tickers and,
+    where the case says so, the instrument whose WHOLE ticker the text is: Boeing as `BA`,
+    Rogers' New York listing as `RCI`.
+
+    The running service has answered the dotted ticker on its exchange and remembers it. For
+    the text typed it has no row - bare, as a stock, or on an exchange the dotted ticker
+    answers on. Where IB lists the text, the SDK resolves it to THAT listing and each order - a
+    buy by quantity, a sell by amount - goes out for that conId and carries the text typed:
+    `buy BA` beside a stored `BA.` is an order for Boeing, 4762, and never one for BAE Systems.
+    Where IB lists none, the SDK resolves nothing, each order is refused and none reaches the
+    order RPC. IB is asked for the text as typed, never for the stored neighbour; and the
+    dotted ticker, typed whole on its exchange, is still itself."""
+    typed_beside_the_one_stored_ticker(db, listings(*DOTTED, AMD, *([meant] if meant else [])), held, typed, meant,
+                                       exchange=held['primary'])
+
+
+def refused(order):
+    """What an order was refused with - the text of the ValueError - or None when it was not refused."""
+    try:
+        order()
+    except ValueError as refusal:
+        return str(refusal)
+    return None
+
+
+def typed_beside_the_one_stored_ticker(db, ib, held, typed, meant, exchange=''):
+    """What trader_service, the SDK and the order RPC make of the text ``typed`` where ``held`` is
+    the one stored ticker near it: no row from the service - bare, as a stock, on each exchange
+    the stored row answers on; the listing ``meant`` from IB and two orders for it, or (None)
+    nothing resolved and three refused orders; IB asked for the text as typed and nothing else;
+    and the stored ticker, typed whole (with ``exchange`` where its ticker needs one), still
+    itself - answered and remembered before the text is typed, and ordered after."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**held), definition(**AMD)]))
+    service = Service(accessor, ib=ib)
+    sdk = sdk_for(service)
+    whole, beside = held['symbol'], f'beside a stored {held["symbol"]}'
+    assert sdk.resolve(whole, exchange=exchange) == [definition(**held)] and service.ib_requests == []   # remembered
+    for hints in [{}, {'sec_type': 'STK'}] + [{'exchange': own, 'sec_type': 'STK'} for own in venues_of(held)]:
+        answer = service.resolve_symbol(typed, **hints)
+        assert answer == [], (
+            f'trader_service answered {typed} {hints} {beside} with {[(row.conId, row.symbol) for row in answer]}')
+    resolved = sdk.resolve(typed)
+    assert resolved == ([definition(**meant)] if meant else []), (
+        f'the SDK resolved {typed} {beside} to {[(row.conId, row.symbol) for row in resolved]}')
+    if meant:
+        sdk.buy(typed, quantity=140, market=True)
+        sdk.sell(typed, amount=5250.0, limit_price=41.37)
+        assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+            (meant['con_id'], typed)] * 2, f'an order typed as {typed} {beside} went out for {service.sent_conids()}'
+    else:
+        for order in (lambda: sdk.buy(typed, quantity=140, market=True),
+                      lambda: sdk.sell(typed, quantity=140, market=True),
+                      lambda: sdk.buy(typed, amount=5250.0, limit_price=41.37)):
+            refusal = refused(order)
+            assert service.orders == [], (
+                f'an order typed as {typed} {beside} went out for conId {service.sent_conids()}')
+            assert refusal == f'Could not resolve symbol: {typed}'
+    assert set(service.asked_of_ib()) == {(typed, 'STK', '', '')}
+    sdk.sell(whole, quantity=25, market=True, exchange=exchange)
+    assert (service.orders[-1]['contract'].conId, service.orders[-1]['contract'].symbol) == (held['con_id'], whole)
+    assert set(service.asked_of_ib()) == {(typed, 'STK', '', '')}             # ... and that one from the catalogue
+
+
+@pytest.mark.parametrize('first,second', [(BOEING, BAE_SYSTEMS), (BAE_SYSTEMS, BOEING), (ROGERS_NYSE, ROGERS_B),
+                                          (ROGERS_B, ROGERS_NYSE)],
+                         ids=lambda row: row['symbol'])
+def test_a_ticker_and_the_same_text_with_a_dot_are_each_traded_as_themselves(db, first, second):
+    """`BA` and `BA.` both stored - Boeing and BAE Systems - and `RCI` beside `RCI.B`, in the
+    order named. For trader_service and for the SDK the text without the dot is its own one row
+    - not two candidates, and not the dotted row because that one was stored first - and the
+    dotted ticker, on its exchange, is its own. Neither is found on the exchange only the other
+    is listed on. Each order goes out for its own conId and IB is not asked. (The dotted ticker
+    is typed with its exchange: typed bare beside a stored `BA`, `BA.` is the defect
+    NEW-WP-27-1 names.)"""
+    plain, dotted = (first, second) if '.' in second['symbol'] else (second, first)
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**first), definition(**second)]))
+    service = Service(accessor, ib=listings(first, second))
+    sdk = sdk_for(service)
+    text, with_dot, venue = plain['symbol'], dotted['symbol'], dotted['primary']
+    for answer in (service.resolve_symbol(text), service.resolve_symbol(text, sec_type='STK'), sdk.resolve(text)):
+        assert answer == [definition(**plain)], (
+            f'{text} was answered with {[(row.conId, row.symbol) for row in answer]}')
+    for answer in (service.resolve_symbol(with_dot, exchange=venue), sdk.resolve(with_dot, exchange=venue)):
+        assert answer == [definition(**dotted)], (
+            f'{with_dot} on {venue} was answered with {[(row.conId, row.symbol) for row in answer]}')
+    assert service.resolve_symbol(text, exchange=venue, sec_type='STK') == [], f'{text} was found on {venue}'
+    assert service.resolve_symbol(with_dot, exchange=plain['primary'], sec_type='STK') == [], (
+        f'{with_dot} was found on {plain["primary"]}')
+    sdk.buy(text, quantity=140, market=True)
+    sdk.sell(with_dot, quantity=25, market=True, exchange=venue)
+    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+        (plain['con_id'], text), (dotted['con_id'], with_dot)]
+    assert service.ib_requests == []
+
+
+@pytest.mark.parametrize('stored_too', [False, True],
+                         ids=['the dotted tickers not stored', 'the dotted tickers stored'])
+def test_a_ticker_typed_with_its_dot_and_no_exchange_is_never_ordered_as_the_text_before_the_dot(db, stored_too):
+    """The other way round, where the defect NEW-WP-27-1 names is not in play: the catalogue
+    holds neither Boeing nor Rogers' New York listing, IB lists both and the two dotted tickers,
+    and `BA.` and `RCI.B` are typed with no exchange. Whatever the catalogue makes of a bare text
+    with a dot, no order typed as `BA.` goes out for Boeing and none typed as `RCI.B` for the New
+    York listing - whether or not the dotted tickers are stored - and IB is asked, if at all,
+    for the text as typed, the dot and all: never for `BA`, never for `RCI`. (A refusal is not
+    the harm; today's answer is the pin below.)"""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AMD)] + (
+        [definition(**BAE_SYSTEMS), definition(**ROGERS_B)] if stored_too else [])))
+    service = Service(accessor, ib=listings(BOEING, BAE_SYSTEMS, ROGERS_NYSE, ROGERS_B, AMD))
+    sdk = sdk_for(service)
+    for typed in ('BA.', 'RCI.B'):
+        for order in (lambda: sdk.buy(typed, quantity=140, market=True),
+                      lambda: sdk.sell(typed, amount=5250.0, limit_price=41.37)):
+            try:
+                order()
+            except ValueError:
+                pass
+    assert {(order['contract'].conId, order['contract'].symbol) for order in service.orders} <= {
+        (BAE_SYSTEMS['con_id'], 'BA.'), (ROGERS_B['con_id'], 'RCI.B')}, (
+        f'an order typed with its dot went out for {service.sent_conids()}')
+    assert set(service.asked_of_ib()) <= {('BA.', 'STK', '', ''), ('RCI.B', 'STK', '', '')}, service.asked_of_ib()
+
+
+@pytest.mark.parametrize('stored_too', [False, True],
+                         ids=['the dotted tickers not stored', 'the dotted tickers stored'])
+def test_today_a_ticker_typed_with_its_dot_and_no_exchange_is_traded_from_ibs_answer(db, stored_too):
+    """TODAY, pinned by name beside the statement above (a fix of NEW-WP-27-1 that refuses a bare
+    text ending in a dot, or answers it from the catalogue, revises this pin): with no `BA` and no
+    `RCI` stored, the catalogue has no row for the bare `BA.` or `RCI.B` - also where it holds
+    them - IB is asked for the text as typed, and the order goes out for the dotted listing."""
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**AMD)] + (
+        [definition(**BAE_SYSTEMS), definition(**ROGERS_B)] if stored_too else [])))
+    service = Service(accessor, ib=listings(BOEING, BAE_SYSTEMS, ROGERS_NYSE, ROGERS_B, AMD))
+    sdk = sdk_for(service)
+    assert service.resolve_symbol('BA.') == [] and service.resolve_symbol('RCI.B') == []
+    sdk.buy('BA.', quantity=140, market=True)
+    sdk.sell('RCI.B', quantity=25, market=True)
+    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+        (BAE_SYSTEMS['con_id'], 'BA.'), (ROGERS_B['con_id'], 'RCI.B')]
+    assert set(service.asked_of_ib()) == {('BA.', 'STK', '', ''), ('RCI.B', 'STK', '', '')}
+
+
+@pytest.mark.parametrize('held,typed,meant', [
+    (BAE_SYSTEMS, 'BA', BOEING), (ROGERS_B, 'RCI', ROGERS_NYSE), (BT_GROUP, 'BT', None), (BT_GROUP, 'A', None),
+    (BOEING, 'BA.', BAE_SYSTEMS), (ROGERS_NYSE, 'RCI.B', ROGERS_B)],
+    ids=['BA beside a held BA.', 'RCI beside a held RCI.B', 'BT beside a held BT.A', 'A beside a held BT.A',
+         'BA. beside a held BA', 'RCI.B beside a held RCI'])
+def test_the_contract_of_a_held_position_is_not_used_for_its_ticker_without_or_with_a_dot(db, held, typed, meant):
+    """The SDK's memory of the positions it has shown (``portfolio()`` keeps each holding's
+    contract by ticker), asked the same way: it names a position by its WHOLE ticker, the dot
+    and all. The catalogue is empty and one position is held and remembered.
+      - `buy BA` beside a held `BA.` is an order for Boeing, from IB - never one for the held BAE
+        Systems, traded from the remembered contract; `buy RCI` beside a held `RCI.B` is Rogers
+        in New York; `buy BT` and `buy A` beside a held `BT.A` are refused and nothing is sent.
+      - The other way round: `buy BA.` beside a held `BA` is BAE Systems and `buy RCI.B` beside
+        a held `RCI` the class B share - a held ticker is not the text without ITS dot either.
+    IB is asked for the text as typed. The held ticker, typed whole, is traded from the
+    remembered contract without the catalogue or IB being asked again."""
+    typed_beside_the_one_held_position(db, listings(BOEING, BAE_SYSTEMS, BT_GROUP, ROGERS_B, ROGERS_NYSE), held,
+                                       typed, meant)
+
+
+def typed_beside_the_one_held_position(db, ib, held, typed, meant):
+    """`buy TYPED` where the catalogue is empty and ``held`` is the one position the SDK has shown
+    and remembers: an order for the listing ``meant``, from IB - or (None) refused, nothing
+    sent - and never one traded from the held position's remembered contract; IB asked for the
+    text as typed; and the held ticker, typed whole, traded from that contract with neither the
+    catalogue nor IB asked again."""
+    service = Service(accessor_for(db), ib=ib)
+    sdk = sdk_for(service)
+    holding = Contract(conId=held['con_id'], symbol=held['symbol'], secType='STK', exchange=held['primary'],
+                       currency=held['currency'])                  # as IB reports a holding: on its listing exchange
+    sdk._contract_map[held['symbol']] = sdk._to_contract(holding)   # what portfolio() keeps for the row
+    if meant is None:
+        refusal = refused(lambda: sdk.buy(typed, quantity=140, market=True))
+        assert service.orders == [], (f'`buy {typed}` beside a held {held["symbol"]} was traded from the remembered '
+                                      f'contract: an order for conId {service.sent_conids()}')
+        assert refusal == f'Could not resolve symbol: {typed}'
+    else:
+        sdk.buy(typed, quantity=140, market=True)
+        assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+            (meant['con_id'], typed)], f'`buy {typed}` beside a held {held["symbol"]} sent {service.sent_conids()}'
+    assert set(service.asked_of_ib()) == {(typed, 'STK', '', '')}
+    asked_the_catalogue = len(service.local_questions)
+    sdk.sell(held['symbol'], quantity=25, market=True)
+    assert (service.orders[-1]['contract'].conId, service.orders[-1]['contract'].symbol) == (
+        held['con_id'], held['symbol'])
+    assert len(service.local_questions) == asked_the_catalogue and set(service.asked_of_ib()) == {
+        (typed, 'STK', '', '')}, 'the held ticker was resolved again instead of traded from its remembered contract'
+
+
+@pytest.fixture
+def dotted_stack(db, monkeypatch):
+    """`BA.` (BAE Systems), `BT.A` (BT Group), `RCI.B` (Rogers, class B) and AMD in `watch`. IB
+    lists those four, Boeing as `BA` and Rogers' New York listing as `RCI` - and no ticker `BT`.
+    The real SDK over the real service methods; the CLI's own catalogue handle and the proposal
+    store open the same temp database."""
+    config = catalogue_config(monkeypatch, db)
+    accessor = accessor_for(db)
+    accessor.update(Universe('watch', [definition(**spec) for spec in DOTTED] + [definition(**AMD)]))
+    service = Service(accessor, ib=listings(*DOTTED, AMD, BOEING, ROGERS_NYSE))
+    sdk = sdk_for(service)
+    sdk._container = SimpleNamespace(config=lambda: config)        # where `propose` would store a proposal
+    return SimpleNamespace(db=db, accessor=accessor, service=service, sdk=sdk)
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'BA'),
+    ('buy', 'BA', '--market', '--quantity', '140'),
+    ('sell', 'BA', '--limit', '41.37', '--quantity', '140'),
+    ('snapshot', 'BA', '--source', 'ib'),
+    ('universe', 'add', 'us_watch', 'BA'),
+    ('propose', 'BA', 'BUY', '--market', '--quantity', '140'),
+], ids=lambda argv: ' '.join(argv[:2]))
+def test_a_dispatched_command_for_the_text_before_a_dot_is_for_the_listing_typed(dotted_stack, capsys, argv):
+    """Through the real parser and dispatch. `BA.` is stored, `BA` is not, and IB lists both. Each
+    command does what it does to Boeing - conId 4762: that is the row shown, the order sent, the
+    quote taken, the row filed in the universe, the conId pinned in the proposal - and nothing to
+    the stored BAE Systems, which the answer never shows. (`universe add` stores the first row
+    `resolve` gives it: a catalogue that answered `BA` with its `BA.` row would file BAE Systems
+    in a US watchlist as the answer to Boeing.)"""
+    out = run_cli(dotted_stack.sdk, capsys, *argv)
+    service, db = dotted_stack.service, dotted_stack.db
+    proposals = ProposalStore(db).query()
+    command = f'`{" ".join(argv)}` beside a stored BA.'
+    assert 'BA.' not in out and '29609134' not in out, out
+    assert service.sent_conids() == ([4762] if argv[0] in ('buy', 'sell') else []), (
+        f'{command} sent an order for conId {service.sent_conids()}')
+    assert [(c.conId, c.symbol) for c in service.snapshots] == (
+        [(4762, 'BA')] if argv[0] in ('snapshot', 'propose') else []), (
+        f'{command} took a quote for {[(c.conId, c.symbol) for c in service.snapshots]}')
+    assert stored(db, 'us_watch') == ([definition(**BOEING)] if argv[0] == 'universe' else []), (
+        f'{command} stored {stored_ids(db, "us_watch")}')
+    assert [(p.symbol, p.metadata.get('con_id')) for p in proposals] == (
+        [('BA', 4762)] if argv[0] == 'propose' else []), (
+        f'{command} proposed {[(p.symbol, p.metadata.get("con_id")) for p in proposals]}')
+    if argv[0] == 'resolve':
+        assert '4762' in out
+    assert set(service.asked_of_ib()) == {('BA', 'STK', '', '')}
+    assert stored(db, 'watch') == [definition(**spec) for spec in DOTTED] + [definition(**AMD)]
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'BT'),
+    ('buy', 'BT', '--market', '--quantity', '140'),
+    ('sell', 'BT', '--limit', '41.37', '--quantity', '140'),
+    ('snapshot', 'BT', '--source', 'ib'),
+    ('universe', 'add', 'us_watch', 'BT'),
+    ('propose', 'BT', 'BUY', '--market', '--quantity', '140'),
+], ids=lambda argv: ' '.join(argv[:2]))
+def test_no_dispatched_command_takes_the_text_before_a_dot_for_the_stored_ticker(dotted_stack, capsys, argv):
+    """`BT.A` is stored and IB lists no ticker `BT`: typed as `BT`, nothing is resolved, ordered,
+    quoted, added to a universe or proposed as BT Group. The command says it could not resolve
+    the text and shows no `BT.A`."""
+    out = run_cli(dotted_stack.sdk, capsys, *argv)
+    service = dotted_stack.service
+    assert service.orders == [], f'`{" ".join(argv)}` sent an order for conId {service.sent_conids()}'
+    assert service.snapshots == [], f'`{" ".join(argv)}` took a quote for {[c.symbol for c in service.snapshots]}'
+    assert stored(dotted_stack.db, 'us_watch') == [], f'`{" ".join(argv)}` stored a row'
+    assert ProposalStore(dotted_stack.db).query() == [], f'`{" ".join(argv)}` stored a proposal'
+    assert 'Could not resolve' in out and 'BT.A' not in out and '46681391' not in out, out
+    assert set(service.asked_of_ib()) == {('BT', 'STK', '', '')}
+
+
+@pytest.mark.parametrize('argv', [
+    ('resolve', 'BA.', '--exchange', 'LSE'),
+    ('buy', 'BA.', '--market', '--quantity', '140', '--exchange', 'LSE'),
+    ('sell', 'BA.', '--limit', '41.37', '--quantity', '140', '--exchange', 'LSE'),
+    ('universe', 'add', 'uk_watch', 'BA.', '--exchange', 'LSE', '--currency', 'GBP'),
+    ('propose', 'BA.', 'BUY', '--market', '--quantity', '140', '--exchange', 'LSE'),
+], ids=lambda argv: ' '.join(argv[:2]))
+def test_a_dispatched_command_for_a_ticker_with_a_dot_on_its_exchange_is_for_that_ticker(dotted_stack, capsys, argv):
+    """And the dotted ticker itself, typed whole with its exchange, is itself for every command:
+    `BA. --exchange LSE` is BAE Systems - conId 29609134 - shown, ordered, filed and proposed
+    from the stored row, with the dot the operator typed; it is never Boeing, which IB lists as
+    `BA`, and IB is not asked."""
+    out = run_cli(dotted_stack.sdk, capsys, *argv)
+    service, db = dotted_stack.service, dotted_stack.db
+    proposals = ProposalStore(db).query()
+    command = f'`{" ".join(argv)}`'
+    assert '4762' not in out, out
+    assert service.sent_conids() == ([29609134] if argv[0] in ('buy', 'sell') else []), (
+        f'{command} sent an order for conId {service.sent_conids()}')
+    assert all(order['contract'].symbol == 'BA.' for order in service.orders)
+    assert stored(db, 'uk_watch') == ([definition(**BAE_SYSTEMS)] if argv[0] == 'universe' else []), (
+        f'{command} stored {stored_ids(db, "uk_watch")}')
+    assert [(p.symbol, p.metadata.get('con_id')) for p in proposals] == (
+        [('BA.', 29609134)] if argv[0] == 'propose' else []), (
+        f'{command} proposed {[(p.symbol, p.metadata.get("con_id")) for p in proposals]}')
+    if argv[0] == 'resolve':
+        assert '29609134' in out and 'BA.' in out
+    assert service.ib_requests == [], f'{command} asked IB {service.asked_of_ib()}'
 
 
 def test_an_exchange_near_a_stored_venue_is_not_that_venue_for_the_service_or_the_sdk(near_stack):
