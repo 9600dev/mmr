@@ -667,6 +667,39 @@ def test_for_all_universes_remove_takes_out_only_what_the_whole_text_names(db, c
     assert typed[(EVERY_PART, 'the ticker of no row')] >= examples // 3, typed
 
 
+def test_for_every_ticker_of_the_pool_remove_of_any_part_of_it_removes_nothing(db, capsys, monkeypatch):
+    """Nothing drawn: for EVERY ticker of the pool the property above draws from - held between
+    two bystanders, with no other ticker of the pool - `universe remove watch PART` for EVERY
+    proper part of it. No row goes, the answer says the part was not found, and the rows are in
+    their places: `BRK` does not remove BRK B, `GOOG` does not remove GOOGL, `JPM`, `JPM P` and
+    `JPM PR` do not remove JPM PRC - in every run, whatever the seed. The whole ticker, typed
+    last, removes its row and leaves the bystanders.
+
+    The handler and its accessor are production's and every command goes through the real
+    parser and dispatch; the store is in memory (``MemoryStore``), as in the property."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**AIG_SMART), definition(**STM_PARIS)
+    typed = collections.Counter()
+    for spec in near_pool():
+        about = definition(**spec)
+        rows = [before, about, after]
+        for part in near_parts(about.symbol):
+            holder['store'] = store = MemoryStore({'watch': rows})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', part, parser=parser)
+            assert store.rows('watch') == rows, f'`universe remove watch {part}` beside {about.symbol!r}: {out}'
+            assert out == f'Symbol "{part}" not found in watch'
+            typed['a part'] += 1
+            typed['a first word'] += part == first_word(about.symbol)
+            typed['four or more characters it starts with'] += part in proper_prefixes(about.symbol, at_least=4)
+        holder['store'] = store = MemoryStore({'watch': rows})
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', about.symbol, parser=parser)
+        assert store.rows('watch') == [before, after] and out == f'Removed {about.symbol} from watch'
+    assert typed['a part'] >= 100 and typed['a first word'] >= 3, typed
+    assert typed['four or more characters it starts with'] >= 3, typed
+
+
 def test_remove_of_a_ticker_the_universe_does_not_hold_changes_nothing(db, capsys):
     seed(db, watch=[definition(**AMD)])
     assert run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', 'BHP') == 'Symbol "BHP" not found in watch'

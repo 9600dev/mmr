@@ -20,6 +20,15 @@ ticker comparison is the only thing between a mistyped ticker and an order for
 its neighbour. (The one place where a whole value is NOT compared - a text with
 a dot - is the defect the two NEW-WP-27 xfails name.)
 
+However LONG the part is, and whether or not it is a word: `BRK` is the first
+word of `BRK B` and not that share, `GOOG` is four of GOOGL's five characters
+and another listing, `JPM P` is five of the seven of `JPM PRC` and nothing.
+Which near miss a generated catalogue is asked is a draw, so three things do
+not depend on one: named examples for those shapes; every proper part of every
+name a generated catalogue stores, asked in every example; and sweeps over the
+whole pool the catalogues are drawn from, which draw nothing (the NEAR MISSES
+FOR THE WHOLE POOL section).
+
 Stack: the real SDK, the real service methods and a real UniverseAccessor on a
 temp DuckDB file; IB is scripted (``catalogue_harness``). The writers exercised
 are production's: the trader's portfolio writer and its wipe at start-up,
@@ -32,6 +41,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import re
 from types import SimpleNamespace
 
 import pytest
@@ -1380,6 +1390,209 @@ def test_for_all_near_questions_a_universe_finds_a_row_only_by_its_whole_ticker_
         assert found is None or any(found is row for row in named), f'{question!r} in {described}: found {found}'
         for kind in kinds_of_part(question, tickers) if type(question) is str else ():
             event(kind)
+
+
+# ---------------------------------------------------------------------------
+# NEAR MISSES FOR THE WHOLE POOL: every text near every name, nothing drawn
+# ---------------------------------------------------------------------------
+#
+# The properties above draw their catalogues, so what they catch is in the end
+# a matter of what was drawn. These sweeps draw nothing. For each instrument of
+# the pool stored ALONE beside a bystander, and for the whole pool stored
+# together, they ask every text near its ticker - each proper part, each
+# one-keystroke change - and every number near its conId; and for each venue
+# and each security type of the pool, every text near it as the hint: the same
+# questions in every run. A lookup that takes a first word, a prefix or a
+# suffix of any length the pool reaches, an inner piece or a keystroke for the
+# value answers one of them with a row - in every run, whatever the seed.
+
+POOL_BYSTANDER = RY_TORONTO           # stored beside each instrument of the pool; near none of its names
+
+
+def test_the_near_pool_holds_the_shapes_a_first_word_or_a_prefix_matcher_confuses():
+    """What the generated properties and the sweeps can ask is decided by the pool, so the
+    shapes that were once missing from it are pinned. (Then, the longest proper prefix of a
+    pool ticker that anything could ask had three characters, and the first word of a ticker
+    of two words was one drawn part among nine: a catalogue that read four or more characters
+    as "starts with", or a first word as the ticker, passed every test in most runs.)"""
+    words = {ticker: first_word(ticker) for ticker in NEAR_TICKERS if first_word(ticker)}
+    assert any(word not in NEAR_TICKERS for word in words.values()), 'no first word that is no ticker of the pool'
+    assert any(word in NEAR_TICKERS for word in words.values()), 'no first word that is a ticker of the pool'
+    long_prefixes = {prefix for ticker in NEAR_TICKERS for prefix in proper_prefixes(ticker, at_least=4)}
+    assert long_prefixes & set(NEAR_TICKERS), 'no prefix of four or more characters that is a ticker of the pool'
+    assert {len(prefix) for prefix in long_prefixes - set(NEAR_TICKERS)} >= {5, 6}
+    for ticker in NEAR_TICKERS:                                    # ... and every one of them is a part that is asked
+        assert set(proper_prefixes(ticker)) <= set(near_parts(ticker)) and ticker not in near_parts(ticker)
+        assert first_word(ticker) in (None, *near_parts(ticker))
+    # the helpers that name and count them
+    assert proper_prefixes('BRK B') == ['B', 'BR', 'BRK'] and proper_prefixes('GOOGL', at_least=4) == ['GOOG']
+    assert proper_prefixes('JPM PRC', at_least=5) == ['JPM P', 'JPM PR'] and proper_prefixes('A') == []
+    assert (first_word('BRK B'), first_word('JPM PRC'), first_word('GOOGL')) == ('BRK', 'JPM', None)
+    assert kinds_of_part('BRK', {'BRK B', 'BHP'}) == [FIRST_WORD] and kinds_of_part('JPM', {'JPM PRC'}) == [FIRST_WORD]
+    assert kinds_of_part('GOOG', {'GOOGL'}) == [LONG_PREFIX] and kinds_of_part('JPM PR', {'JPM PRC'}) == [LONG_PREFIX]
+    assert kinds_of_part('GOOG', {'GOOGL', 'GOOG'}) == [] and kinds_of_part('GOO', {'GOOGL'}) == []
+    assert kinds_of_part('BRK B', {'BRK B'}) == [] and kinds_of_part('B', {'BRK B'}) == []
+    # the conIds: seven and eight of the nine digits of one are parts that are asked, and one is in the pool
+    assert {1282219, 12822198} <= set(every_part(128221987)) and 12822198 in NEAR_CONIDS
+    # the pool as ONE catalogue: an instrument per ticker, every conId different, and three numbers
+    # are the ticker of one row and the conId of another
+    pool = near_pool()
+    assert [spec['symbol'] for spec in pool] == list(NEAR_TICKERS)
+    assert len({spec['con_id'] for spec in pool}) == len(pool) and set(NEAR_CONIDS) < {spec['con_id'] for spec in pool}
+    for number in (439, 4391, 1113):
+        (as_conid,), (as_ticker,) = ([spec for spec in pool if spec['con_id'] == number],
+                                     [spec for spec in pool if spec['symbol'] == str(number)])
+        assert as_conid is not as_ticker
+
+
+def test_nothing_near_a_ticker_or_a_conid_of_the_pool_names_its_row(db):
+    """Every instrument of the pool - first stored ALONE beside a bystander, then with the
+    whole pool in one catalogue - and about each: its ticker and its conId whole; EVERY text
+    near the ticker (each proper part, each one-keystroke change); EVERY number near the
+    conId; the conId spelled as a text (bare, with a leading zero, with a sign) and a ticker
+    of digits read as an int; and the whole names once more.
+    ``UniverseAccessor.resolve_symbol`` answers each
+    with exactly the rows whose WHOLE ticker (a text) or WHOLE conId (an int) it is, and
+    ``Universe.find_symbol`` finds that row or nothing. Stored alone, each is asked bare, on
+    the instrument's route, on its listing venue, as its security type and within its
+    universe: a hint narrows an answer and never widens what the text names.
+
+    Stored alone, nothing near an instrument's names is answered at all. In the whole pool a
+    near text that is itself a ticker of the pool finds THAT ticker's row and never the one
+    it is near - `GOOG` is the GOOG row beside GOOGL, `JPM` the common stock beside JPM PRC -
+    and a number typed as a text is the ticker it spells, never the row whose conId it is.
+
+    Nothing is drawn: the same questions in every run, and their number is pinned."""
+    accessor = accessor_for(db)
+    pool, bystander = [definition(**spec) for spec in near_pool()], definition(**POOL_BYSTANDER)
+    asked = collections.Counter()
+
+    def sweep(stored_rows, about, layout):
+        accessor.library = MemoryStore({'watch': stored_rows})
+        accessor.invalidate_resolver_cache()
+        universe = Universe('watch', stored_rows)
+        wholes = [about.symbol, about.conId]
+        near = near_texts(about.symbol) + as_numbers(near_texts(str(about.conId)))
+        near += [str(about.conId), '0' + str(about.conId), '+' + str(about.conId)]     # its conId, spelled as a text
+        near += [int(about.symbol)] if about.symbol.isdigit() else []                  # its ticker, read as a number
+        every_hint = ({}, {'exchange': about.exchange}, {'exchange': about.primaryExchange},
+                      {'sec_type': about.secType}, {'universe': 'watch'})
+        for question in wholes + near + wholes:        # whole first: answered and remembered when the near ones come
+            named = [row for row in stored_rows if names_the_row(row, question)]
+            what = f'{question!r}, near {about.symbol!r} / {about.conId} ({layout})'
+            for hints in every_hint if layout == 'alone' else ({},):
+                answer = accessor.resolve_symbol(question, **hints)
+                asked_exactly = [row for row in named
+                                 if asked_for(row, question, hints.get('exchange', ''), hints.get('sec_type', ''))]
+                assert answer == asked_exactly, (
+                    f'{what} {hints}: answered with {[(row.conId, row.symbol) for row in answer]}')
+            found = universe.find_symbol(question)
+            assert found == (named[0] if named else None), f'{what}: found {found and (found.conId, found.symbol)}'
+            assert len(named) == 1 if question in wholes else len(named) <= 1, what    # every name is ONE row's
+            asked[(layout, 'whole' if question in wholes else 'near, a row' if named else 'near, no row')] += 1
+
+    for about in pool:
+        sweep([bystander, about], about, 'alone')
+        sweep(pool, about, 'the whole pool')
+    assert asked[('alone', 'near, a row')] == 0, 'the bystander is near an instrument of the pool'
+    assert asked[('alone', 'whole')] == asked[('the whole pool', 'whole')] == 4 * len(pool)
+    assert asked[('alone', 'near, no row')] >= 2000, asked
+    assert asked[('the whole pool', 'near, a row')] >= 40 and asked[('the whole pool', 'near, no row')] >= 2000, asked
+
+
+def test_nothing_near_the_venue_or_the_security_type_of_a_row_names_it(db):
+    """The two hints, swept the same way: nothing drawn. For EVERY venue of the pool, an
+    instrument routed there and one listed there (routed through SMART); for EVERY security
+    type of the pool, an instrument of that type; each stored beside a bystander. Asked by
+    ticker and by conId with every text NEAR the venue as the exchange - each proper part, each
+    one-keystroke change - and with every text near the type as the security type, the
+    catalogue answers with no row; with the venue or the type whole, with the row.
+
+    `IBIS` does not find the instrument on IBIS2 nor `IBIS2` the one on IBIS, `SEHK` not the
+    one on SEHKNTL (four of its seven characters), `ARCA` not the one on ARCAEDGE, `TSE` not
+    the one on TSEJ; `OPT` does not find the IOPT nor `FUT` the CONTFUT - in every run."""
+    accessor = accessor_for(db)
+    bystander = definition(**POOL_BYSTANDER)
+    asked = collections.Counter()
+
+    def sweep(row, field, whole, what):
+        accessor.library = MemoryStore({'watch': [bystander, row]})
+        accessor.invalidate_resolver_cache()
+        for hint in [whole] + near_texts(whole) + [whole]:         # whole first: answered and remembered
+            expected = [row] if asked_for(row, row.symbol, **{field: hint}) else []
+            for question in (row.symbol, row.conId):
+                answer = accessor.resolve_symbol(question, **{field: hint})
+                assert answer == expected, (
+                    f'{question!r} with {field} {hint!r}, near {whole!r} ({what}): answered with '
+                    f'{[(found.conId, found.symbol, found.exchange, found.secType) for found in answer]}')
+            assert bool(expected) == (hint == whole), f'{hint!r} is near {whole!r} and is a venue of the row itself'
+            asked[(field, 'the row' if expected else 'no row')] += 1
+
+    for venue in NEAR_VENUES:
+        sweep(definition(4036812, 'BHP', venue, '', 'AUD', valid=venue), 'exchange', venue, 'routed there')
+        if venue != 'SMART':                                       # a listing venue is never SMART
+            sweep(definition(4036812, 'BHP', 'SMART', venue, 'AUD', valid=f'SMART,{venue}'), 'exchange', venue,
+                  'listed there')
+    for sec_type in NEAR_TYPES:
+        sweep(definition(700010, 'AAPL', 'SMART', '', 'USD', sec_type=sec_type,
+                         multiplier='' if sec_type == 'STK' else '100'), 'sec_type', sec_type, 'of that type')
+    assert asked[('exchange', 'the row')] == 2 * (2 * len(NEAR_VENUES) - 1), asked
+    assert asked[('sec_type', 'the row')] == 2 * len(NEAR_TYPES), asked
+    assert asked[('exchange', 'no row')] >= 1200 and asked[('sec_type', 'no row')] >= 200, asked
+
+
+def test_no_part_of_a_ticker_of_the_pool_is_resolved_or_ordered_as_that_ticker(db):
+    """The same on the order path, for EVERY proper part of every ticker of the pool - first
+    with that ticker stored alone beside a bystander, then with the whole pool stored, and in
+    both answered whole first, so that the running service remembers it. IB lists the whole
+    pool and answers a question with exactly what it states (``listed_exactly``), so anything
+    near is production's own doing. For each part typed:
+      - trader_service answers with the stored row whose WHOLE ticker it is, or with no row;
+      - the SDK resolves it to the instrument of the pool whose whole ticker it is - from the
+        catalogue, or from IB where the catalogue does not hold it - or to nothing;
+      - the order typed with it goes out for that instrument and carries the text typed, or is
+        refused and never reaches the order RPC;
+      - IB is asked for the text as typed and for nothing else.
+    `BRK` beside a stored BRK B is refused; `GOOG` beside a stored GOOGL is an order for GOOG;
+    `JPM` beside a stored JPM PRC is an order for the common stock. Nothing is drawn."""
+    accessor = accessor_for(db)
+    specs = near_pool()
+    by_ticker = {spec['symbol']: spec for spec in specs}
+    asked = collections.Counter()
+
+    def sweep(stored_specs, about, layout):
+        accessor.library = MemoryStore({'watch': [definition(**spec) for spec in stored_specs]})
+        accessor.invalidate_resolver_cache()
+        assert accessor.resolve_symbol(about['symbol']) == [definition(**about)]   # answered whole, and remembered
+        for part in near_parts(about['symbol']):
+            service = Service(accessor, ib=listed_exactly(*specs, POOL_BYSTANDER))
+            sdk = sdk_for(service)
+            named = by_ticker.get(part)                            # the instrument whose WHOLE ticker the part is
+            is_stored = named is not None and named in stored_specs
+            what = f'{part!r}, a part of {about["symbol"]!r} ({layout})'
+            served, resolved = service.resolve_symbol(part, sec_type='STK'), sdk.resolve(part)
+            assert served == ([definition(**named)] if is_stored else []), (
+                f'{what}: trader_service answered with {[(row.conId, row.symbol) for row in served]}')
+            assert resolved == ([definition(**named)] if named else []), (
+                f'{what}: the SDK resolved it to {[(row.conId, row.symbol) for row in resolved]}')
+            if named:
+                sdk.buy(part, quantity=140, market=True)
+                assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+                    (named['con_id'], part)], f'{what}: sent {service.sent_conids()}'
+            else:
+                with pytest.raises(ValueError, match=f'Could not resolve symbol: {re.escape(part)}$'):
+                    sdk.buy(part, quantity=140, market=True)
+                assert service.orders == [], f'{what}: sent {service.sent_conids()}'
+            assert set(service.asked_of_ib()) <= {(part, 'STK', '', '')}, (
+                f'{what}: IB was asked {service.asked_of_ib()}')
+            asked[(layout, 'an order' if named else 'refused')] += 1
+
+    with quiet_logs():                                             # the service logs every question it is put
+        for about in specs:
+            sweep([POOL_BYSTANDER, about], about, 'alone')
+            sweep(specs, about, 'the whole pool')
+    assert asked[('alone', 'refused')] == asked[('the whole pool', 'refused')] >= 80, asked
+    assert asked[('alone', 'an order')] == asked[('the whole pool', 'an order')] >= 20, asked
 
 
 # ---------------------------------------------------------------------------
