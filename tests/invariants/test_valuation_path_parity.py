@@ -11,8 +11,8 @@ WHY THIS FILE EXISTS
     worth: a SELL limit is a floor, so a short opened with ``--limit 1`` on a
     $50 stock is a $50-a-share short, not a $1 one. It is valued at
     ``max(live, limit)``. The audit marked the class fixed. The direct path
-    was not changed, and still takes the order's limit as its first valuation
-    candidate (BUG-01, reproduced 2026-12-10):
+    was not changed, and went on taking the order's limit as its first
+    valuation candidate (BUG-01, reproduced 2026-12-10):
 
         flat, NetLiquidation 100,000, cap 10%, stock quoted 9.90 / 10.10
 
@@ -26,8 +26,16 @@ WHY THIS FILE EXISTS
     step and not on the path a human types into is not a cap, and nothing
     would have noticed: no test compared the two.
 
+    Since 2026-12 the direct path hands the gate the LARGER of its old figure
+    and the expressive path's rule for the order that was built, and nothing
+    where either has none (``gate_valuation.direct_opening_valuation``). The
+    orders above are refused on both paths. What it deliberately did not do
+    is make the two paths equal where the direct one was the stricter: that
+    would place orders that are refused today, which is a decision and not a
+    repair (the second part of B below).
+
 WHAT IS PINNED
-    One statement, in two halves, because one half is false today:
+    One statement, in two halves, because one half is still false in part:
 
       A. An order whose limit BOUNDS its cost (a BUY limit), or that carries
          no limit (a plain market order), gets the same verdict on both
@@ -48,11 +56,28 @@ WHAT IS PINNED
 
       B. An order whose limit does NOT bound its cost - a SELL limit that
          opens a short, a market order with a limit riding along - gets the
-         same verdict on both paths. FALSE today: strict expected failure,
-         naming BUG-01, with the reproduced orders pinned. The moment the
-         direct path values such an order as the expressive path does, these
-         pass, the strict marker turns that into a failure, and the marker
-         comes off.
+         same verdict on both paths. This was FALSE in both directions until
+         BUG-01's repair, and is still false in one. So it is pinned twice:
+
+         The harm - TRUE since the repair, and stated for EVERY order with an
+         opening part, whether its limit bounds it or not: the direct path
+         never places an opening that the expressive path refuses. The three
+         reproduced orders stood here as strict expected failures naming
+         BUG-01; they are plain tests now. And so that "the direct path
+         refuses everything" does not satisfy it: except for the one shape
+         named next, the direct path gives the SAME verdict as the expressive
+         one.
+
+         The statement in full - still FALSE, in one direction only: a MARKET
+         order carrying a limit ABOVE the market is still valued at that
+         limit on the direct path, so it is refused there and placed on the
+         expressive path (``mmr buy X --market --limit 100 --quantity 700`` on
+         a 10.10 stock). Strict expected failure, 'decision needed: 22': what
+         a contradictory ``--market --limit`` pair means is the owner's, and
+         valuing it as the expressive path does places an order that is
+         refused today. The moment the two paths agree there too, it passes,
+         the strict marker turns that into a failure, and the marker comes
+         off.
 
     Verdict means: did the opening shares reach the broker. From flat, onto an
     existing position, and as the opening half of a position-crossing order,
@@ -268,15 +293,19 @@ def test_with_the_side_it_trades_against_unset_the_direct_path_never_places_what
 # ---------------------------------------------------------------------------
 
 _REPRODUCED = dict(name='stock', bid=9.90, ask=10.10, net_liquidation=100_000.0)
-BUG_01 = ('BUG-01: the direct order path values an opening order at the client\'s limit price, '
-          'so the same order is refused on the expressive path and placed on the direct one')
+# What is left of BUG-01 once the direct path never values an opening order
+# BELOW the expressive path's rule: the one direction in which it values it
+# ABOVE. The reason of the one expected failure that remains (half B in full).
+DECISION_22 = ('decision needed: 22 (the undecided part of BUG-01) - the direct order path still values '
+               'a MARKET order at the limit that rides along with it when that limit is ABOVE the market, '
+               'so the same order is refused on the direct path and placed on the expressive one')
 
 
 def test_the_expressive_path_refuses_the_reproduced_orders():
-    """The control for the three expected failures below: on the expressive
+    """The control for the three reproduced orders below: on the expressive
     path each of these is refused, and a plain market order of the same size
-    is refused on the direct path too - so what the direct path lets through
-    is the limit, not the size."""
+    is refused on the direct path too - so what the direct path let through
+    was the limit, not the size."""
     assert not _opening_reaches_the_broker(
         'proposal', action='SELL', held=0, quantity=5000, kind='limit', limit=0.01, **_REPRODUCED)
     assert not _opening_reaches_the_broker(
@@ -288,7 +317,6 @@ def test_the_expressive_path_refuses_the_reproduced_orders():
             'direct', action=action, held=0, quantity=5000, kind='market', limit=None, **_REPRODUCED)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_01)
 def test_a_short_opened_with_a_lowball_limit_is_refused_on_the_direct_path_too():
     """`mmr sell X --limit 0.01 --quantity 5000`, flat, on a stock bid at
     9.90: a 69,300 CAD short in a 100,000 CAD account with a 10% cap."""
@@ -296,7 +324,6 @@ def test_a_short_opened_with_a_lowball_limit_is_refused_on_the_direct_path_too()
         'direct', action='SELL', held=0, quantity=5000, kind='limit', limit=0.01, **_REPRODUCED)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_01)
 def test_a_market_order_with_a_stray_low_limit_is_refused_on_the_direct_path_too():
     """`mmr buy X --market --limit 0.01 --quantity 5000`: a market order (the
     limit is not on it) for 70,700 CAD."""
@@ -304,7 +331,6 @@ def test_a_market_order_with_a_stray_low_limit_is_refused_on_the_direct_path_too
         'direct', action='BUY', held=0, quantity=5000, kind='market+limit', limit=0.01, **_REPRODUCED)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_01)
 def test_the_opening_half_of_a_flip_with_a_lowball_limit_is_refused_on_the_direct_path_too():
     """Long 10, `mmr sell X --limit 1 --quantity 1010`: 10 close, 1,000 open a
     13,860 CAD short. The close stands on both paths; the short must not."""
@@ -312,7 +338,48 @@ def test_the_opening_half_of_a_flip_with_a_lowball_limit_is_refused_on_the_direc
         'direct', action='SELL', held=10, quantity=1010, kind='limit', limit=1.00, **_REPRODUCED)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=BUG_01)
+def _a_limit_above_the_market_rides_on_a_market_order(order):
+    """The one shape in which the direct path is still the stricter of the
+    two: the limit is not on the order, and the direct path values the order
+    at it all the same (decision 22)."""
+    marketable = order['ask'] if order['action'] == 'BUY' else order['bid']
+    return order['kind'] == 'market+limit' and order['limit'] > marketable
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(drawn=_opening_order(_BOUNDED + _UNBOUNDED))
+@example(drawn=(dict(action='SELL', held=0, quantity=5000, kind='limit', limit=0.01, **_REPRODUCED),
+                0.14, 'flat'))
+@example(drawn=(dict(action='BUY', held=0, quantity=5000, kind='market+limit', limit=0.01, **_REPRODUCED),
+                0.14, 'flat'))
+@example(drawn=(dict(action='SELL', held=10, quantity=1010, kind='limit', limit=1.00, **_REPRODUCED),
+                0.72, 'cross'))
+@example(drawn=(dict(action='BUY', held=0, quantity=700, kind='market+limit', limit=100.0, **_REPRODUCED),
+                1.01, 'flat'))
+def test_the_direct_path_never_places_an_opening_that_the_expressive_path_refuses(drawn):
+    """HALF B, the harm - for every order with an opening part, bounded by
+    its limit or not: an opening the expressive path refuses does not go out
+    on the direct path.
+
+    And so that "the direct path refuses everything" does not satisfy it:
+    except where a limit above the market rides on a MARKET order, the direct
+    path gives the same verdict as the expressive one - and that verdict is
+    the right one, so the two are not agreeing on a mistake."""
+    order, room, shape = drawn
+    direct, proposal = _both_paths(**order)
+    event(f'{order["kind"]} {shape}: expressive {"placed" if proposal else "refused"}, '
+          f'direct {"placed" if direct else "refused"}')
+    assert proposal or not direct, (
+        f'{order}: the direct path placed an opening that the expressive path refused '
+        f'(position it leaves: {room} of the cap)')
+    assert proposal == (room > 1)
+    if not _a_limit_above_the_market_rides_on_a_market_order(order):
+        assert direct == proposal, (
+            f'{order}: the direct path refused what the expressive path placed '
+            f'(position it leaves: {room} of the cap)')
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=DECISION_22)
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(drawn=_opening_order(_UNBOUNDED))
 @example(drawn=(dict(action='SELL', held=0, quantity=5000, kind='limit', limit=0.01, **_REPRODUCED),
@@ -322,7 +389,9 @@ def test_the_opening_half_of_a_flip_with_a_lowball_limit_is_refused_on_the_direc
 @example(drawn=(dict(action='BUY', held=0, quantity=700, kind='market+limit', limit=100.0, **_REPRODUCED),
                 1.01, 'flat'))
 def test_a_short_limit_or_a_market_order_with_a_stray_limit_gets_the_same_verdict_on_both_paths(drawn):
-    """HALF B."""
+    """HALF B, in full. It fails on its third example: BUY 700 MARKET with a
+    limit of 100 riding along is 9,898 CAD at the ask, inside the cap, and is
+    refused on the direct path for the 98,000 CAD it will never cost."""
     order, room, shape = drawn
     direct, proposal = _both_paths(**order)
     assert direct == proposal, (
