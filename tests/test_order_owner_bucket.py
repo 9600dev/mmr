@@ -524,6 +524,33 @@ async def test_a_label_that_carries_the_delimiter_is_counted_under_the_owner_its
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize('path', PATHS)
+@pytest.mark.parametrize('shape', ['its-own-intent-id', 'its-own-intent-id/padded-owner',
+                                   'its-own-intent-id/no-owner'])
+async def test_the_per_strategy_turnover_cap_is_charged_to_the_owner_of_a_label_that_carries_the_delimiter(
+        tmp_path, path, shape):
+    """The other budget the owner name selects. Cap 2,500 USD per strategy
+    per day, BUY 100 at 10.00 is 1,000: two fit and the third does not, and
+    the refusal names the owner the day's rows carry. Asked for whole, the
+    label was charged nothing."""
+    label_for, owner = _CARRIES_THE_DELIMITER[shape]
+    stack = staged_stack(tmp_path, held=0, other_held=50, gate=True)
+    stack.trader.risk_gate.limits = RiskLimits(max_daily_open_notional_per_strategy=2_500.0)
+    try:
+        outcomes = []
+        for index in range(3):
+            intent = f'client-{index}'
+            outcomes.append(await _staged(stack, path, staged_broker.audit(), 'BUY', 100, limit=10.0,
+                                          label=label_for(intent), intent=intent))
+        assert _accepted(outcomes) == [True, True, False], [outcome.error for outcome in outcomes]
+        assert (f'daily turnover cap for {owner}: $2,000 opened today + $1,000 this order > $2,500'
+                in outcomes[2].error)
+        assert [row.strategy_name for row in opening_submissions(_events(stack.trader))] == [owner] * 2
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('path', PATHS)
 async def test_a_label_that_names_another_intent_is_still_refused_by_the_reservation(tmp_path, path):
     """The other half of "the reservation accepts it": a label whose suffix
     names an intent that is not this order's is refused before anything is
