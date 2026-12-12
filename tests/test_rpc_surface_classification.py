@@ -331,13 +331,16 @@ def test_the_classified_classes_are_the_only_rpc_handlers_there_are():
         f'RPC handler classes in the source: {sorted(handlers)}. A handler that is not one of the three '
         f'classified classes has endpoints this file never walked.')
     # ... and in the running interpreter: no class of the PRODUCT derives from them but these.
-    # (Test files define handlers of their own; those are not the product's.)
-    from trader.messaging import clientserver
-
+    # (Test files define handlers of their own; those are not the product's. The base is taken
+    # from the classes themselves and the comparison is by name, so that this does not depend on
+    # which module objects another test of the session has left in sys.modules.)
     def of_the_product(classes) -> set:
-        return {cls for cls in classes if cls.__module__.split('.')[0] == 'trader'}
+        return {f'{cls.__module__}.{cls.__qualname__}' for cls in classes if cls.__module__.split('.')[0] == 'trader'}
 
-    assert of_the_product(clientserver.RPCHandler.__subclasses__()) == set(APIS)
+    bases = {api.__mro__[1] for api in APIS}
+    assert {f'{base.__module__}.{base.__qualname__}' for base in bases} == {'trader.messaging.clientserver.RPCHandler'}
+    derived = set().union(*(of_the_product(base.__subclasses__()) for base in bases))
+    assert derived == {f'{api.__module__}.{api.__qualname__}' for api in APIS}
     assert all(of_the_product(api.__subclasses__()) == set() for api in APIS)
 
 
@@ -1152,12 +1155,14 @@ def test_what_the_class_holds_under_a_name_is_the_function_its_source_defines(ap
 def test_an_api_class_is_at_run_time_what_its_source_builds(api_class):
     """Nothing was added to the class after its body ran, nothing stands between it and the plain
     base class, and its constructor stores the object it is given - that object, and only it."""
-    from trader.messaging import clientserver
     assert set(vars(api_class)) - _CLASS_BOOKKEEPING == set(_written(api_class))
     assert type(api_class) is type, f'{api_class.__name__} is built by {type(api_class).__name__}'
-    assert api_class.__mro__ == (api_class, clientserver.RPCHandler, object)
+    # The marker and the base class are the RPC plumbing's own - said by where each was DEFINED, so
+    # that the answer does not depend on which module objects another test has left in sys.modules.
     module = inspect.getmodule(api_class)
-    assert module.rpcmethod is clientserver.rpcmethod and module.RPCHandler is clientserver.RPCHandler
+    described = [f'{thing.__module__}.{thing.__qualname__}' for thing in (module.rpcmethod, module.RPCHandler)]
+    assert described == ['trader.messaging.clientserver.rpcmethod', 'trader.messaging.clientserver.RPCHandler']
+    assert api_class.__mro__ == (api_class, module.RPCHandler, object)
     root = SURFACE[api_class][1]
     service = object()
     api = api_class(service)
