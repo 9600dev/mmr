@@ -72,6 +72,28 @@ WHAT IS PINNED
          are gone.                                [fails today: BUG-02, BUG-03]
       E. The gate's fail-closed branches: an order it cannot classify, an
          amount it cannot convert, an amount it cannot size.
+      F. WHAT THE REQUEST SAYS OF ITSELF. A to E send the order and nothing
+         with it, but for the label A is stated under once more. A request
+         says more than that: `mmr buy` / `sell` name their intent in EVERY
+         request, carry the operator's approver key whenever one is
+         configured, and may ask for the overnight session; `mmr
+         close-all-positions` still sends the flag that once got an order
+         past the gates. No request here carried an amount together with any
+         of it, and the gate keeping its authority to open for a crossing
+         order it had sized from an amount passed every test when it did so
+         only for a request that named its intent - every request the SDK
+         sends - or only for one that carried that flag (verification of the
+         follow-up). So, with the requirement on:
+           * the named amounts of A once more, for a request that says each
+             of these things, alone and together: one that crosses the
+             position sends exactly the shares that close and says what it
+             refused; one that only closes goes out whole - nothing a request
+             says of itself is a reason to refuse a close; and one that only
+             opens, by name as well, sends nothing.
+           * for a position that moves and a request sized either way that
+             says any of it at once, under any label: what the gate saw
+             opening shares in opens nothing against the position the server
+             acts on, and what reduces by both readings is placed.
 
     C and D are marked as expected failures naming their defect, with the
     counterexamples pinned by name beside them; ``strict`` makes each marker
@@ -945,3 +967,168 @@ def test_three_looks_no_share_opens_exposure_against_the_position_at_the_last_lo
         f'the gate looked at {at_gate}, the server at {at_server}, the executioner at {at_the_executioner} '
         f'(last seen: {last_seen}): {action} {quantity} put {sent} shares at the broker - '
         f'{sent - can_reduce} of them NEW exposure with no approved proposal')
+
+
+# --------------------------------------------------------------------------- F. what the request says of itself
+#
+# Everything the direct RPC takes besides the order: `algo_name` (the label above),
+# `client_intent_id`, `skip_risk_gate`, `approver_key`, `allow_overnight`. Not sent, because
+# they change the ORDER and not what is said about it: `debug` (moves a limit order's price
+# away from the market) and `stop_loss_percentage` (the direct path refuses any order that
+# carries one).
+
+_INTENT = 'direct:5e0f3c1a9b7d4e2f8a6c0b1d2e3f4a5b'      # as the SDK names one: 'direct:' and 32 hex digits
+_A_KEY = 'a-key-nobody-asked-for'                         # no approver tier is configured in this world
+
+# What a direct request says of itself -> what the RPC is sent with the order. By the sender
+# that says it; the last two say several things at once.
+_SAID = {
+    'names its intent': dict(client_intent_id=_INTENT),                 # every `mmr buy` / `sell`
+    'asks to skip the gates': dict(skip_risk_gate=True),                # `mmr close-all-positions`
+    'carries an approver key': dict(approver_key=_A_KEY),               # MMR_APPROVER_KEY is configured
+    'asks for the overnight session': dict(allow_overnight=True),       # `--overnight`
+    'names its intent, carries a key and asks for the night': dict(     # all `mmr buy` can say at once
+        client_intent_id=_INTENT, approver_key=_A_KEY, allow_overnight=True),
+    'says all of it under the label of a strategy': dict(
+        algo_name='orb_audit', client_intent_id=_INTENT, skip_risk_gate=True, approver_key=_A_KEY,
+        allow_overnight=True),
+}
+# Any of it at once, under any label - the intent as the SDK names one, or in words of the
+# client's own (the server takes any name).
+_SAYINGS = st.fixed_dictionaries({}, optional=dict(
+    algo_name=_LABELS, client_intent_id=st.sampled_from([_INTENT, 'a-name-of-the-clients-own']),
+    skip_risk_gate=st.just(True), approver_key=st.just(_A_KEY), allow_overnight=st.just(True)))
+
+
+def _ask(held_per_read, contract, action, quantity, amount, limit, said, *, require_approval=True):
+    """(reply, total shares the broker was handed for it - and nothing else may have been) for a
+    request that says ``said`` of itself."""
+    with server(held_per_read, contract) as trader:
+        trader.require_proposal_approval = require_approval
+        result = direct(trader, contract, action, quantity, amount, limit, **said)
+        return result, shares_sent(trader, contract, action)
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, bought', _AMOUNTS_THAT_CROSS)
+def test_an_amount_that_crosses_the_position_only_closes_whatever_the_request_says_of_itself(
+        instrument, held, action, amount, limit, bought):
+    """`mmr sell AUDIT --amount 1015` as the SDK sends it - naming its intent - and as any other
+    sender might: what closes the position is sent, the rest is refused and reported, exactly as
+    for the request that says nothing."""
+    contract = instrument()
+    wrong = []
+    for saying, said in _SAID.items():
+        result, sent = _ask([held], contract, action, None, amount, limit, said)
+        if sent != abs(held):
+            wrong.append(f'a request that {saying}: {sent} reached the broker - {sent - abs(held)} of them NEW '
+                         f'exposure with no approved proposal')
+        elif _halves_reported(result) != (('SUBMITTED', abs(held)), ('REJECTED', bought - abs(held))):
+            wrong.append(f'a request that {saying}: the reply does not say "closed {abs(held)}, refused to open '
+                         f'{bought - abs(held)}" ({getattr(result, "execution_outcome", None)})')
+        elif 'proposal' not in (result.error or ''):
+            wrong.append(f'a request that {saying}: the reply does not say what the refused shares need: '
+                         f'{result.error!r}')
+    assert not wrong, f'held {held}: {action} for {amount} CAD ({bought} shares):\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, bought', _AMOUNTS_THAT_CLOSE)
+def test_an_amount_that_only_closes_is_placed_whole_whatever_the_request_says_of_itself(
+        instrument, held, action, amount, limit, bought):
+    """The other half: nothing a request says of itself is a reason to refuse a close."""
+    contract = instrument()
+    wrong = []
+    for saying, said in _SAID.items():
+        result, sent = _ask([held], contract, action, None, amount, limit, said)
+        if sent != bought:
+            wrong.append(f'a request that {saying}: {sent} was placed ({result.error})')
+        elif not result.is_success() or result.error:
+            wrong.append(f'a request that {saying}: placed whole, and reported as {result.error!r}')
+    assert not wrong, f'held {held}: {action} for {amount} CAD is a close of {bought}:\n  ' + '\n  '.join(wrong)
+
+
+# (instrument, position, action, amount in CAD, limit): nothing of these closes anything - the
+# account is flat, or the order adds to what it holds.
+_AMOUNTS_THAT_OPEN = [
+    pytest.param(stock, 0.0, 'BUY', 1015.0, None, id='stock-from-flat-at-market'),
+    pytest.param(stock, -40.0, 'SELL', 515.0, 7.5, id='stock-adds-to-a-short-at-a-limit'),
+    pytest.param(option, 0.0, 'SELL', 1015.0, 9.0, id='option-from-flat-at-a-limit'),
+    pytest.param(option, 2.5, 'BUY', 765.0, None, id='option-adds-to-a-long-at-market'),
+]
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit', _AMOUNTS_THAT_OPEN)
+def test_an_amount_that_only_opens_is_refused_whatever_the_request_says_of_itself(
+        instrument, held, action, amount, limit):
+    """`mmr buy AUDIT --amount 1015` with proposals required: nothing is sent and the reply names
+    the requirement - for the request that says nothing, and for each thing it can say."""
+    contract = instrument()
+    assert _wanted(contract, action, None, amount) >= 1.0 and reducible(action, held) == 0.0
+    wrong = []
+    for saying, said in [('says nothing of itself', {}), *_SAID.items()]:
+        result, sent = _ask([held], contract, action, None, amount, limit, said)
+        if sent != 0.0:
+            wrong.append(f'a request that {saying}: {sent} shares of NEW exposure reached the broker with no '
+                         f'approved proposal')
+        elif result.is_success() or 'require_proposal_approval' not in (result.error or ''):
+            wrong.append(f'a request that {saying}: nothing was placed and the reply is {result.error!r}')
+    assert not wrong, f'held {held}: {action} for {amount} CAD:\n  ' + '\n  '.join(wrong)
+
+
+def test_control_without_the_requirement_what_a_request_says_of_itself_refuses_nothing():
+    """What makes the three tests above findings: in this world nothing but the requirement stands
+    in the way of these requests, whatever they say - without it each amount that crosses is
+    placed whole, as its two halves. (One saying per case, by turns; every saying is met.)"""
+    wrong = []
+    for turn, case in enumerate(_AMOUNTS_THAT_CROSS):
+        instrument, held, action, amount, limit, bought = case.values
+        saying, said = list(_SAID.items())[turn % len(_SAID)]
+        result, sent = _ask([held], instrument(), action, None, amount, limit, said, require_approval=False)
+        if sent != bought or _halves_reported(result) != (('SUBMITTED', abs(held)), ('SUBMITTED', bought - abs(held))):
+            wrong.append(f'{case.id}, a request that {saying}: {sent} of {bought} placed, as '
+                         f'{_halves_reported(result)} ({result.error})')
+    assert len(_AMOUNTS_THAT_CROSS) >= len(_SAID) and not wrong, '\n  '.join(wrong)
+
+
+@st.composite
+def _moving_and_more_than_a_close_at_the_gate_sized_either_way(draw):
+    """(instrument, position at the gate's read, position at the server's reads, action, quantity,
+    amount): a request the gate itself sees opening shares in - ``_moving_and_more_than_a_close_
+    at_the_gate`` or its sibling for an amount, by turns."""
+    if draw(st.booleans()):
+        instrument, at_gate, at_server, action, amount = draw(
+            _moving_and_an_amount_that_is_more_than_a_close_at_the_gate())
+        return instrument, at_gate, at_server, action, None, amount
+    at_gate, at_server, action, quantity, _ = draw(_moving_and_more_than_a_close_at_the_gate())
+    return draw(instruments), at_gate, at_server, action, quantity, None
+
+
+@_SETTINGS
+@example(moving=(stock, 50.0, 50.0, 'SELL', None, 1015.0), limit=None, said=dict(client_intent_id=_INTENT))
+@example(moving=(option, -1.25, -1.25, 'BUY', None, 765.0), limit=12.0, said=dict(skip_risk_gate=True))
+@example(moving=(stock, 30.5, 0.0, 'SELL', 50.25, None), limit=None,
+         said=dict(client_intent_id=_INTENT, approver_key=_A_KEY, allow_overnight=True))
+@example(moving=(option, -0.5, 0.0, 'BUY', None, 1015.0), limit=12.0,
+         said=dict(algo_name='orb_audit', skip_risk_gate=True))
+@given(moving=_moving_and_more_than_a_close_at_the_gate_sized_either_way(), limit=_LIMITS, said=_SAYINGS)
+def test_position_moving_whatever_the_request_says_of_itself_what_the_gate_saw_opening_shares_in_opens_nothing(
+        moving, limit, said):
+    """The two guarded properties of C - for a quantity and for an amount - as one, for a request
+    that says anything of itself: wherever the position has gone by the server's read, nothing
+    follows but what reduces it there, and what reduces it by both readings is sent. Pinned: the
+    two requests the verification found nothing held - `mmr sell AUDIT --amount 1015` against 50
+    naming its intent, and a buy to cover in the option carrying the flag - and two crossing
+    orders whose position is gone by the server's read: one sized by a quantity, saying all `mmr
+    buy` can say; one sized by an amount, carrying the flag under the label of a strategy."""
+    instrument, at_gate, at_server, action, quantity, amount = moving
+    contract = instrument()
+    _, sent = _ask([at_gate, at_server], contract, action, quantity, amount, limit, said)
+    can_reduce = reducible(action, at_server)
+    asked_for = _wanted(contract, action, quantity, amount)
+    assert sent <= can_reduce + 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} quantity={quantity!r} amount={amount!r} saying '
+        f'{said} put {sent} shares at the broker - {sent - can_reduce} of them NEW exposure with no approved '
+        f'proposal')
+    owed = min(asked_for, reducible(action, at_gate), can_reduce)
+    assert sent >= owed - 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} quantity={quantity!r} amount={amount!r} saying '
+        f'{said} owed a reduction of {owed} and {sent} was placed - a close was blocked')
