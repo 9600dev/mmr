@@ -1305,6 +1305,55 @@ def test_an_open_its_quote_admits_is_admitted_and_recorded_at_a_price_of_it_what
                 f'its quote the Ticker held: {world}')
 
 
+# ... and on a quote that admits the open with ONE price. On a quote at LOW throughout, whatever is read past the
+# side the order trades against is a real price too. Here that side is LOW and the rest of the quote is IBKR's
+# -1 - a name that has not traded, with one side; where the Ticker holds the sizes, a size of 0 on the other side
+# and in the last trade, and a volume of 0. The order is admitted on its one price. And the value written down
+# for the turnover budget has nothing else to be taken from: at |-1| a share, 1,000 shares at 40.00 would be on
+# record as 1,000 - a fortieth of what the day's budget is to be charged.
+@pytest.mark.parametrize('path, order_type, nav, tier', JUDGED_ON_THE_QUOTE)
+def test_an_open_admitted_on_the_one_price_of_its_quote_is_recorded_at_that_price_whatever_else_its_ticker_holds(
+        path, order_type, nav, tier):
+    """The same six kinds of open x 3 instruments x 2 sides x nine worlds,
+    on a quote whose one real price is LOW, on the side the order trades
+    against: the order reaches the broker as it was asked for, and the
+    value written down for the turnover budget is its value at that price
+    - or, for a limit order, at its limit."""
+    for instrument, (_, quantity, unit) in INSTRUMENTS.items():
+        limit = round(LOW / unit, 2) if order_type == 'LIMIT' else None
+        for side, (world, filled) in itertools.product(('BUY', 'SELL'), THE_OTHER_LIMITS_ARE_JUDGED_IN.items()):
+            kinds = {**dict.fromkeys(SIDES, '-1'), _marketable(side): 'low'}
+            (the_one_price,) = _real_prices(_quote_fields(instrument, kinds), kinds)
+            values = [price * unit for price in [the_one_price] + ([limit] if limit else [])]
+            # the fixture is what it says: at its one price, and at its limit, the order is inside the cap and
+            # under the threshold - and at 1.00 a share it is worth less than a tenth of either
+            assert max(values) <= min(0.10 * nav, tier or math.inf), (
+                f'the fixture: {instrument} at LOW is inside every limit of this account')
+            assert 1.00 * unit < 0.1 * min(values), f'the fixture: {instrument} at 1.00 is nowhere near its price'
+
+            async def main():
+                trader, contract, _, _, _ = _world(instrument, kinds, nav=nav, tier=tier,
+                                                   beside=_beside_the_quote(instrument, filled))
+                try:
+                    refusal = await _send(trader, contract, path, side, quantity, limit=limit)
+                    submitted = [e.metadata for e in trader.event_store.events
+                                 if e.event_type == EventType.ORDER_SUBMITTED]
+                    return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted
+                finally:
+                    trader.order_tracker.close(timeout=1)
+
+            placed, refusal, submitted = asyncio.run(main())
+            assert placed == [quantity], (
+                f'{side} {quantity} {instrument} ({order_type}, {path}) on a real {_marketable(side)} at LOW was not '
+                f'placed as asked: {placed} {refusal}; beside its quote the Ticker held: {world}')
+            (record,) = submitted
+            assert record['notional_evaluable'] and any(
+                math.isclose(record['notional'], value, rel_tol=1e-9) for value in values), (
+                f'{side} {quantity} {instrument} ({order_type}, {path}) was written down at {record["notional"]}: at '
+                f'the one price of its quote, or at its limit, it is worth {[round(value) for value in values]}; '
+                f'beside its quote the Ticker held: {world}')
+
+
 @pytest.mark.parametrize('instrument', sorted(INSTRUMENTS))
 def test_approve_sizes_no_amount_on_what_its_ticker_holds_beside_the_quote(instrument):
     """``MMR.approve`` of a proposal that carries an amount, as in the
