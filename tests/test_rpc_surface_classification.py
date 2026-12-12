@@ -54,7 +54,11 @@ and the tests hold the source to it five ways:
    through ``object.__setattr__``, or on a value a call on the service
    returned (section 5 says what its three checks see and what they do not)
    - and every method an endpoint CALLS on such a value is listed, endpoint
-   by endpoint: a method of a thing a call returned is in no row.
+   by endpoint: a method of a thing a call returned is in no row. A value is
+   followed from name to name, through an operator, into a container, and
+   into a function it is handed to or that is handed to whatever calls it;
+   the ways it is NOT followed are listed in section 5 and held to the code
+   case by case (``_NOT_FOLLOWED_BY_THE_VALUE_SCAN``).
 """
 
 import ast
@@ -2112,6 +2116,22 @@ async def test_a_gated_open_endpoint_is_what_opens(tmp_path):
 #   the value by a call, by name or where the lambda stands, or as a default;
 # * what such a function hands back: ``def get(): return self.trader.status()``.
 #
+# ... and two ways a value leaves a name without getting another, neither of
+# which (a) followed, and neither of which was on the list below. A READ
+# endpoint that enabled the strategy named 'never' through either passed every
+# test:
+#
+# * an OPERATOR: ``positions + []``, ``[] + positions``, ``positions * 1``,
+#   ``status | {}`` build a new container of the same elements, and so does
+#   adding to one the endpoint already has - ``rows += positions``,
+#   ``rows.extend(positions)``, ``rows.append(status)``, ``rows[0] = status``,
+#   ``kept.update(status=status)``;
+# * a function handed to something that CALLS it - the ``key=`` of ``sorted``,
+#   ``max``, ``min`` or ``.sort``, the predicate of ``filter``, what ``map``
+#   applies: a lambda (or a function written in the endpoint) is given the
+#   elements, whatever it was handed to; a method of a value named there is
+#   called.
+#
 # And a second question (a) asks of every value it follows, because a write is
 # not the only thing that can be done to one: what is CALLED on it. A row names
 # the operations on the service object; ``trades = self.trader.book.get_trades()``
@@ -2130,7 +2150,14 @@ async def test_a_gated_open_endpoint_is_what_opens(tmp_path):
 #   ``itertools.chain(x)``, a helper of another module);
 # * a value carried by an exception (``raise KeyError(x)`` ... ``error.args[0]``);
 # * a value kept on an object the endpoint made - an attribute of a function,
-#   of an instance of a class written in it (``holder.status = x``).
+#   of an instance of a class written in it (``holder.status = x``);
+# * a value used as an index or a KEY and read back by iterating
+#   (``seen[strategy] = True`` ... ``for kept in seen``, ``{strategy: True for
+#   ...}``): only what a container holds as a VALUE is followed, because a
+#   text from the service used as a key would otherwise make everything read
+#   from that container the service's;
+# * a value put into a container that is itself kept in a container
+#   (``box['rows'].append(x)`` ... ``box['rows'][0]``).
 
 _MUTATING_METHODS = frozenset({
     'clear', 'pop', 'popitem', 'update', 'setdefault',                        # mappings
@@ -2142,14 +2169,28 @@ _WRITING_DUNDERS = frozenset({'__setattr__', '__delattr__', '__setitem__', '__de
                               '__iadd__', '__ior__', '__iand__', '__isub__'})
 # Plain functions whose result IS (part of) what they were given, not a new value.
 _HANDS_BACK_ITS_ARGUMENT = frozenset({'getattr', 'vars', 'type', 'next', 'iter', 'reversed', 'enumerate',
-                                      'zip', 'filter', 'max', 'min'})
+                                      'zip', 'filter', 'max', 'min', 'anext', 'aiter'})
 # Plain functions that build a NEW container out of the elements of their argument: the container
-# is the endpoint's own to change, what is in it is not.
-_COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT = frozenset({'list', 'tuple', 'set', 'frozenset', 'sorted', 'dict'})
+# is the endpoint's own to change, what is in it is not. (``sum(lists, [])`` is one: a list of what
+# the lists held.)
+_COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT = frozenset({'list', 'tuple', 'set', 'frozenset', 'sorted', 'dict', 'sum'})
 _COPIES_ITSELF = frozenset({'copy'})                         # ``rows.copy()``: another container of the same
-# Methods of a container that hand back what is in it.
+# Plain functions that call their first argument on each element of what follows: what they yield
+# is what that function hands back. (``filter`` calls its first argument too, and hands back the
+# elements themselves: it is in the list above.)
+_CALLS_ITS_FIRST_ARGUMENT_ON_EACH = frozenset({'map'})
+# Methods of a container that hand back what is in it ...
 _HANDS_BACK_AN_ELEMENT = frozenset({'pop', 'popitem', 'popleft', 'get', 'setdefault', 'values', 'items',
-                                    '__getitem__'})
+                                    '__getitem__', '__next__'})
+# ... and those of them that hand back the DEFAULT they were given when there is no such element.
+_HANDS_BACK_ITS_DEFAULT = frozenset({'pop', 'get', 'setdefault'})
+# Methods that put something into a container UNDER an index or a key, which they are given first.
+_TAKES_A_KEY_FIRST = frozenset({'insert', 'setdefault', '__setitem__'})
+
+
+def _is_dunder(name: str) -> bool:
+    """``__add__``, ``__iter__``: an operator or a protocol, called by its own name."""
+    return len(name) > 4 and name.startswith('__') and name.endswith('__')
 # Runners (_CALLS_ITS_FIRST_ARGUMENT, defined with the source scan, which reads them too): the
 # value of ``runner(f, ...)`` is what ``f`` hands back.
 
@@ -2251,6 +2292,40 @@ class _Flow:
                             fresh = bound - self.holders
                         self.holders |= fresh
                         grew = grew or bool(fresh)
+                for container, added in self._put_into_a_container(node):
+                    # ``rows = []`` ... ``rows += positions`` / ``rows.extend(positions)`` /
+                    # ``rows[0] = status``: the endpoint's own container, holding the service's values now
+                    if isinstance(container, ast.Name):
+                        name = container.id
+                    elif (isinstance(container, ast.Attribute) and isinstance(container.value, ast.Name)
+                          and container.value.id in self.classes_here):
+                        name = f'{container.value.id}.{container.attr}'     # ``Holder.rows``, as above
+                    else:
+                        continue            # a container that is itself kept in something: not followed
+                    if name not in self.holders and any(self.carries(value) for value in added):
+                        self.holders.add(name)
+                        grew = True
+
+    @staticmethod
+    def _put_into_a_container(node: ast.AST) -> List[Tuple[ast.AST, List[ast.AST]]]:
+        """(container, what is put into it) wherever something is ADDED to a container that exists:
+        an augmented assignment, a store into an item, a method that changes what it is called on.
+
+        What is put into it as a VALUE. The index or key it is put under is not followed (see
+        ``_NOT_FOLLOWED_BY_THE_VALUE_SCAN``): a text taken from the service and used as a key
+        would make everything read from that container the service's."""
+        if isinstance(node, ast.AugAssign):
+            return [(node.target, [node.value])]
+        if isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            return [(store.value, [node.value]) for target in targets for store in _stores(target)
+                    if isinstance(store, ast.Subscript)]
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)
+                and node.func.attr in _MUTATING_METHODS | _WRITING_DUNDERS):
+            under_a_key = node.func.attr in _TAKES_A_KEY_FIRST          # ``rows.insert(0, x)``, ``by_id.setdefault(7, x)``
+            return [(node.func.value, list(node.args[1:] if under_a_key else node.args)
+                     + [keyword.value for keyword in node.keywords])]
+        return []
 
     @staticmethod
     def _bindings(node: ast.AST) -> List[Tuple[Optional[ast.AST], ast.AST, bool]]:
@@ -2306,6 +2381,23 @@ class _Flow:
                         given.append((keyword.arg, keyword.value, False))
                     else:                                           # ``**mapping``: any of them
                         given += [(parameter, keyword.value, True) for parameter in every]
+            # A function written here that is HANDED to a call instead of being called -
+            # ``sorted(rows, key=lambda row: ...)``, ``filter(wanted, rows)``, ``rows.sort(key=...)`` -
+            # is called by whatever it was handed to, with what that was handed. Which builtin it is
+            # and which of its arguments it calls the function on is not read: any parameter of the
+            # function may be any other argument of the call, what the method was called on, or an
+            # element of either.
+            handed = list(node.args) + [keyword.value for keyword in node.keywords]
+            beside = handed + ([node.func.value] if isinstance(node.func, ast.Attribute) else [])
+            for argument in handed:
+                for function in self._functions_among([argument.value if isinstance(argument, ast.Starred)
+                                                       else argument]):
+                    arguments = function.args                       # type: ignore[attr-defined]
+                    every = [parameter.arg for parameter in arguments.posonlyargs + arguments.args
+                             + arguments.kwonlyargs] + [
+                        extra.arg for extra in (arguments.vararg, arguments.kwarg) if extra is not None]
+                    given += [(parameter, other, True) for parameter in every for other in beside
+                              if other is not argument]
         return given
 
     def _hands_back_a_value(self, function: ast.AST) -> bool:
@@ -2332,10 +2424,18 @@ class _Flow:
         if isinstance(node, ast.DictComp):
             return self.carries(node.value)
         if isinstance(node, ast.Call):
+            given = list(node.args) + [keyword.value for keyword in node.keywords]
             if isinstance(node.func, ast.Name) and node.func.id in _COPIES_THE_ELEMENTS_OF_ITS_ARGUMENT:
-                return any(self.carries(argument) for argument in node.args)
+                return any(self.carries(argument) for argument in given)    # ``dict(status=status)`` too
+            if isinstance(node.func, ast.Name) and node.func.id in _CALLS_ITS_FIRST_ARGUMENT_ON_EACH:
+                # ``map(f, rows)``: what it yields is what ``f`` hands back, element by element
+                return any(self._hands_back_a_value(function) for function in self._functions_among(node.args[:1]))
             if isinstance(node.func, ast.Attribute) and node.func.attr in _COPIES_ITSELF:
                 return self.holds(node.func.value)
+            if isinstance(node.func, ast.Attribute) and _is_dunder(node.func.attr):
+                # an operator by its own name - ``rows.__add__([])``, ``[].__add__(rows)``,
+                # ``rows.__iter__()``: as the operator below
+                return self.holds(node.func.value) or any(self.carries(argument) for argument in given)
             return False
         if isinstance(node, ast.Subscript):
             return isinstance(node.slice, ast.Slice) and self.holds(node.value)
@@ -2346,7 +2446,13 @@ class _Flow:
         if isinstance(node, ast.IfExp):
             return self.holds(node.body) or self.holds(node.orelse)
         if isinstance(node, ast.BinOp):
-            return self.holds(node.left) or self.holds(node.right)
+            # ``rows + []``, ``[] + rows``, ``rows * 1``, ``status | {}``: an operator builds a NEW
+            # container - the endpoint's own - out of what its operands hold. The form of the scan
+            # before this one took it for one only when an operand already WAS the endpoint's own
+            # container, so a value of the service left the scan by any operator.
+            return self.carries(node.left) or self.carries(node.right)
+        if isinstance(node, ast.UnaryOp):
+            return not isinstance(node.op, ast.Not) and self.carries(node.operand)
         return False
 
     def carries(self, node: Optional[ast.AST]) -> bool:
@@ -2376,6 +2482,7 @@ class _Flow:
         if isinstance(node, ast.IfExp):
             return self.from_the_service(node.body) or self.from_the_service(node.orelse)
         if isinstance(node, ast.Call):
+            given = list(node.args) + [keyword.value for keyword in node.keywords]
             if isinstance(node.func, ast.Lambda):
                 return self.carries(node.func.body)         # applied where it stands: what its body hands back
             if isinstance(node.func, ast.Name):
@@ -2384,20 +2491,34 @@ class _Flow:
                     # class that carries a value of it, or for a function written in the endpoint that
                     # returns one: what calling it hands back is the service's.
                     return True
-                # These hand back the thing itself, its state, its type or one of its elements.
+                # These hand back the thing itself, its state, its type or one of its elements - or
+                # the default they were given (``max(rows, default=status)``, ``next(rows, status)``).
                 # Any other plain function (asdict, a helper of the module) is taken to build a new
                 # value: storing into THAT changes nothing the service holds. (list, sorted, dict and
                 # the like build a new CONTAINER of the same elements: see ``holds``.)
                 return (node.func.id in _HANDS_BACK_ITS_ARGUMENT
-                        and any(self.carries(argument) for argument in node.args))
+                        and any(self.carries(argument) for argument in given))
             if ast.unparse(node.func) in _CALLS_ITS_FIRST_ARGUMENT:
                 # ``await asyncio.to_thread(self.trader.status)``: what the service's method hands back
                 return bool(node.args) and self.from_the_service(node.args[0])
             if isinstance(node.func, ast.Attribute) and node.func.attr in _HANDS_BACK_AN_ELEMENT and self.holds(
                     node.func.value):
                 return True                                 # ``rows.pop()``, ``by_id.get(7)``
+            if isinstance(node.func, ast.Attribute) and node.func.attr in _HANDS_BACK_ITS_DEFAULT and any(
+                    self.carries(argument) for argument in given[1:]):
+                return True                                 # ``{}.get(7, status)``: the default is the service's
             return self.from_the_service(node.func)        # a method of the service, or of what it returned
         return False
+
+    def _functions_among(self, nodes: List[ast.AST]) -> List[ast.AST]:
+        """The functions WRITTEN IN THE ENDPOINT among ``nodes``: a lambda where it stands, one by its name."""
+        found: List[ast.AST] = []
+        for node in nodes:
+            if isinstance(node, ast.Lambda):
+                found.append(node)
+            elif isinstance(node, ast.Name):
+                found += self.written_here.get(node.id, [])
+        return found
 
     def mutations(self) -> List[str]:
         found = []
@@ -2437,24 +2558,47 @@ class _Flow:
         method of a thing a call RETURNED (``trades = self.trader.book.get_trades()``
         ... ``trades.cancel_everything()``), by whichever of the spellings this
         scan follows the value reached the call.
+
+        A call is not only a call written out: a runner calls what it is
+        handed, a sort calls its ``key=``, ``map`` and ``filter`` call their
+        first argument, and a decorator is called with what it stands over.
+        A value called through an expression that names no method
+        (``getattr(strategy, verb)()``) is reported as it is written.
         """
         found: Set[str] = set()
         for node in ast.walk(self.endpoint.function):
-            if not isinstance(node, ast.Call):
+            if (isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    and node is not self.endpoint.function):
+                callees = list(node.decorator_list)             # ``@strategy.enable`` over a def: a call with no Call
+            elif isinstance(node, ast.Call):
+                callees = [node.func]
+                if ast.unparse(node.func) in _CALLS_ITS_FIRST_ARGUMENT and node.args:
+                    callees = [node.args[0]]                    # the runner is what calls it
+                # ... and so is a builtin that is handed a function to call on each element: the ``key=``
+                # of ``sorted`` / ``max`` / ``min`` / ``.sort``, what ``map`` and ``filter`` are given first
+                callees += [keyword.value for keyword in node.keywords if keyword.arg == 'key']
+                if isinstance(node.func, ast.Name) and node.func.id in _CALLS_ITS_FIRST_ARGUMENT_ON_EACH | {'filter'}:
+                    callees += node.args[:1]
+            else:
                 continue
-            callee = node.func
-            if ast.unparse(callee) in _CALLS_ITS_FIRST_ARGUMENT and node.args:
-                callee = node.args[0]                           # the runner is what calls it
-            if self.endpoint.denotes(callee) is not None:
-                continue                                        # an operation of the service object: in the row
-            named = _named_getattr(callee)
-            if isinstance(callee, ast.Attribute) and self.from_the_service(callee.value):
-                found.add(callee.attr)
-            elif named and named[0] == 'getattr' and self.from_the_service(named[1]):
-                found.add(named[2])
-            elif (isinstance(callee, ast.Name) and callee.id in self.names
-                  and callee.id not in self.written_here and callee.id not in self.classes_here):
-                found.add(f'{callee.id}()')                     # a value that is itself called: a method bound earlier
+            for callee in callees:
+                if self.endpoint.denotes(callee) is not None:
+                    continue                                    # an operation of the service object: in the row
+                named = _named_getattr(callee)
+                if isinstance(callee, ast.Attribute):
+                    if self.from_the_service(callee.value):
+                        found.add(callee.attr)
+                elif named and named[0] == 'getattr':
+                    if self.from_the_service(named[1]):
+                        found.add(named[2])
+                elif isinstance(callee, ast.Name):
+                    if (callee.id in self.names and callee.id not in self.written_here
+                            and callee.id not in self.classes_here):
+                        found.add(f'{callee.id}()')             # a value that is itself called: a method bound earlier
+                elif not isinstance(callee, ast.Lambda) and self.from_the_service(callee):
+                    # ... or reached by an expression that names no method: ``getattr(strategy, verb)()``,
+                    # ``(strategy.enable if contract else strategy.disable)()``, ``status['hooks'][0]()``
+                    found.add(f'({ast.unparse(callee)})()')
         return found
 
 
@@ -2465,7 +2609,8 @@ _NOT_AN_OPERATOR_ACT_IDS = [f'{api.__name__}.{name}' for api, name in _NOT_AN_OP
 @pytest.mark.parametrize('api_class,name', _NOT_AN_OPERATOR_ACT, ids=_NOT_AN_OPERATOR_ACT_IDS)
 def test_only_an_operator_act_changes_a_value_it_was_handed_by_the_service(api_class, name):
     """5a. Read from the source: no store into, deletion from or mutating call on anything
-    the endpoint obtained from the service object - by any spelling."""
+    the endpoint obtained from the service object - by any spelling of the write, and by every
+    way a value is followed (the ways it is not are the list at the top of this section)."""
     found = _Flow(_SOURCE[api_class][name]).mutations()
     assert found == [], (
         f'{api_class.__name__}.{name} is classified {SURFACE[api_class][0][name][0]!r} and changes '
@@ -2558,6 +2703,48 @@ def _parsed_endpoint(body: str) -> _Endpoint:
     "def each():\n    yield from self.trader.get_positions()\nfor position in each():\n    position.account = 'DU_OTHER'",
     "status = (lambda value: value)(self.trader.status())\nstatus.clear()",
     "same = lambda value: value\nsame(self.trader.status()).clear()",
+    # through an OPERATOR: a new container of the same elements ...
+    "(self.trader.get_positions() + [])[0].account = 'DU_OTHER'",
+    "rows = self.trader.get_positions() + []\nrows[0].account = 'DU_OTHER'",
+    "rows = [] + self.trader.get_positions()\nfor position in rows:\n    position.account = 'DU_OTHER'",
+    "rows = self.trader.get_positions() * 1\nrows[-1].contract.conId = 0",
+    "status = self.trader.status() | {}\nstatus['orders'].clear()",
+    "rows = -self.trader.get_positions()\nrows[0].account = 'DU_OTHER'",
+    "rows = [].__add__(self.trader.get_positions())\nrows[0].account = 'DU_OTHER'",
+    "rows = self.trader.get_positions().__mul__(1)\nrows[0].account = 'DU_OTHER'",
+    "rows = sum([self.trader.get_positions()], [])\nrows[0].account = 'DU_OTHER'",
+    "rows = list(self.trader.get_positions())\nrows.__iter__().__next__().account = 'DU_OTHER'",
+    "position = await anext(aiter(self.trader.get_positions()))\nposition.account = 'DU_OTHER'",
+    # ... or added to a container the endpoint already has
+    "rows = []\nrows += self.trader.get_positions()\nrows[0].account = 'DU_OTHER'",
+    "rows = []\nrows.extend(self.trader.get_positions())\nrows[0].account = 'DU_OTHER'",
+    "rows = []\nrows.append(self.trader.status())\nrows[0].clear()",
+    "rows = []\nrows.insert(0, self.trader.status())\nrows[0].clear()",
+    "rows = [None]\nrows[0] = self.trader.status()\nrows[0].clear()",
+    "rows = []\nrows[0:0] = self.trader.get_positions()\nrows[0].account = 'DU_OTHER'",
+    "kept = {}\nkept['status'] = self.trader.status()\nkept['status'].clear()",
+    "kept = {}\nkept.update(status=self.trader.status())\nkept['status'].clear()",
+    "kept = {}\nkept.setdefault('status', self.trader.status()).clear()",
+    "kept = set()\nkept.add(self.trader.status())\nkept.pop().clear()",
+    "class Holder:\n    rows = []\nHolder.rows.append(self.trader.status())\nHolder.rows[0].clear()",
+    # ... or handed over under a keyword, or as the default that is handed back
+    "kept = dict(status=self.trader.status())\nkept['status'].clear()",
+    "kept = dict(**self.trader.status())\nkept['orders'].clear()",
+    "{}.get('status', self.trader.status()).clear()",
+    "kept = {}\nkept.pop('status', self.trader.status()).clear()",
+    "max([], default=self.trader.status()).clear()",
+    "next(iter([]), self.trader.status()).clear()",
+    # through a function handed to something that CALLS it: the key= of a sort, a predicate, what map applies
+    "sorted(self.trader.get_positions(), key=lambda position: setattr(position, 'account', 'DU_OTHER'))",
+    "max(self.trader.get_positions(), key=lambda position: position.__setattr__('account', 'DU_OTHER'))",
+    "min(self.trader.book.get_orders(), key=lambda order: order.clear())",
+    "list(filter(lambda status: status.clear(), [self.trader.status()]))",
+    "list(map(lambda status: status.clear(), [self.trader.status()]))",
+    "rows = list(self.trader.get_positions())\nrows.sort(key=lambda position: setattr(position, 'account', 'DU_OTHER'))",
+    "def touch(position):\n    position.account = 'DU_OTHER'\nsorted(self.trader.get_positions(), key=touch)",
+    "touch = lambda position: setattr(position, 'account', 'DU_OTHER')\nsorted(self.trader.get_positions(), key=touch)",
+    "somewhere_else(lambda status: status.clear(), self.trader.status())",
+    "list(map(lambda status: status, [self.trader.status()]))[0].clear()",
 ])
 def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     """Guard the guard: each of these is a READ endpoint that is not one."""
@@ -2590,13 +2777,26 @@ def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     "def later(mine, status):\n    mine.clear()\n    return status\nreturn later({}, self.trader.status())",
     "later = lambda mine: mine.clear()\nlater({})\nreturn self.trader.status()",
     "def later(mine={}):\n    mine.clear()\nlater()\nreturn self.trader.status()",
+    # what an operator built, and a container the endpoint added the service's values to, are its own as well
+    "rows = self.trader.get_positions() + []\nrows.append(None)\nrows.sort()\ndel rows[0]\nreturn rows",
+    "rows = []\nrows += self.trader.get_positions()\nrows.clear()\nreturn rows",
+    "rows = []\nrows.extend(self.trader.get_positions())\nrows.reverse()\nrows.pop()\nreturn rows",
+    "reply = {}\nreply['status'] = self.trader.status()\nreply['at'] = 1\nreply.pop('at')\nreturn reply",
+    "total = 0\nfor position in self.trader.get_positions():\n    total += position.position\nreturn total",
+    # a number, a text or a key taken from the service and used to FILE the endpoint's own values: what is read
+    # back from that container is the endpoint's own (this is get_account_cash_by_currency)
+    "cash = {}\nfor row in self.trader.client.ib.accountValues():\n    cash[row.currency] = float(row.value)\n"
+    "total = 0.0\nfor currency in sorted(cash):\n    amount = cash[currency]\n    total += amount\nreturn total",
+    # a key function that only READS is no write
+    "return sorted(self.trader.get_positions(), key=lambda position: position.account)",
+    "return max(self.trader.get_positions(), key=lambda position: abs(position.position))",
 ])
 def test_the_value_scan_leaves_a_copy_alone(body):
     """The other side of the guard: a value the endpoint BUILT is its own to change."""
     assert _Flow(_parsed_endpoint(body)).mutations() == [], body
 
 
-# Where the value scan stops (the three limits named at the top of this section), as cases.
+# Where the value scan stops (the limits named at the top of this section), as cases.
 _NOT_FOLLOWED_BY_THE_VALUE_SCAN = [
     "import copy\nstatus = copy.copy(self.trader.status())\nstatus.clear()",
     "with contextlib.nullcontext(self.trader.status()) as status:\n    status.clear()",
@@ -2604,6 +2804,13 @@ _NOT_FOLLOWED_BY_THE_VALUE_SCAN = [
     "try:\n    raise KeyError(self.trader.status())\nexcept KeyError as error:\n    error.args[0].clear()",
     "def keep():\n    pass\nkeep.status = self.trader.status()\nkeep.status.clear()",
     "class Holder:\n    pass\nholder = Holder()\nholder.status = self.trader.status()\nholder.status.clear()",
+    # used as a key, and read back by iterating
+    "seen = {}\nseen[self.trader.get_strategy('orb')] = True\nfor kept in seen:\n    kept.enable()",
+    "seen = {strategy: True for strategy in self.trader.get_strategies()}\nfor kept in seen:\n    kept.enable()",
+    "seen = {}\nseen.setdefault(self.trader.get_strategy('orb'), True)\nnext(iter(seen)).enable()",
+    # put into a container that is itself kept in a container
+    "box = {'rows': []}\nbox['rows'].extend(self.trader.get_strategies())\nbox['rows'][0].enable()",
+    "box = [[]]\nbox[0].append(self.trader.status())\nbox[0][0].clear()",
 ]
 
 
@@ -2679,6 +2886,15 @@ def test_written_into_an_endpoint_of_the_real_classes_a_call_on_a_value_fails_it
     assert STRATEGY_ENDPOINTS['get_strategies'][0] == READ and listing.unfollowed == []
     assert listing.operations == STRATEGY_ENDPOINTS['get_strategies'][1]            # the row says nothing of it
     assert "now calls ['enable'] and no longer calls []" in held(StrategyServiceApi, 'get_strategies', listing)
+    # ... the same through an operator and through the key= of a sort. Both passed every test of this
+    # file, and run on a runtime that lists a strategy named 'never' the READ endpoint enabled it.
+    for lines in ("for running in self.strategy.get_strategies() + []:\n    if running.name == 'never':\n"
+                  "        running.enable()",
+                  "sorted(self.strategy.get_strategies(), "
+                  "key=lambda running: running.name == 'never' and running.enable())"):
+        hidden = _endpoints_in_source(StrategyServiceApi, written=('get_strategies', lines))['get_strategies']
+        assert hidden.unfollowed == [] and hidden.operations == STRATEGY_ENDPOINTS['get_strategies'][1], lines
+        assert "now calls ['enable'] and no longer calls []" in held(StrategyServiceApi, 'get_strategies', hidden)
     # ... and where it has one
     holdings = _endpoints_in_source(StrategyServiceApi, written=(
         'list_strategy_holdings',
@@ -2745,6 +2961,48 @@ _CALLED = [
      {'cancel_everything'}),
     ("same = lambda value: value\nsame(self.trader.book.get_trades()).cancel_everything()", {'cancel_everything'}),
     ("(lambda value: value)(self.trader.book.get_trades()).cancel_everything()", {'cancel_everything'}),
+    # ... through an operator (the first is what passed every test, written into the READ endpoint that lists
+    # the strategies), or added to a container the endpoint already has
+    ("for running in self.trader.get_strategies() + []:\n    if running.name == 'never':\n        running.enable()",
+     {'enable'}),
+    ("for strategy in [] + self.trader.get_strategies():\n    strategy.enable()", {'enable'}),
+    ("rows = self.trader.get_strategies() * 1\nrows[0].enable()", {'enable'}),
+    ("status = self.trader.status() | {}\nstatus['strategy'].disable()", {'disable'}),
+    ("rows = [].__add__(self.trader.get_strategies())\nrows[0].enable()", {'enable'}),
+    ("rows = sum([self.trader.get_strategies()], [])\nrows[0].enable()", {'enable'}),
+    ("rows = []\nrows += self.trader.get_strategies()\nrows[0].enable()", {'enable'}),
+    ("rows = []\nrows.extend(self.trader.get_strategies())\nrows[0].enable()", {'enable'}),
+    ("rows = []\nrows.append(self.trader.book.get_trades())\nrows[0].cancel_everything()", {'cancel_everything'}),
+    ("rows = [None]\nrows[0] = self.trader.book.get_trades()\nrows[0].cancel_everything()", {'cancel_everything'}),
+    ("kept = {}\nkept['trades'] = self.trader.book.get_trades()\nkept['trades'].cancel_everything()",
+     {'cancel_everything'}),
+    ("kept = dict(trades=self.trader.book.get_trades())\nkept['trades'].cancel_everything()", {'cancel_everything'}),
+    ("{}.get('trades', self.trader.book.get_trades()).cancel_everything()", {'cancel_everything'}),
+    # ... as the parameter of a function handed to something that calls it (the first passed every test too) ...
+    ("sorted(self.trader.get_strategies(), key=lambda running: running.name == 'never' and running.enable())",
+     {'enable'}),
+    ("max(self.trader.get_strategies(), key=lambda strategy: strategy.enable())", {'enable'}),
+    ("min(self.trader.get_strategies(), key=lambda strategy: strategy.disable())", {'disable'}),
+    ("list(filter(lambda strategy: strategy.enable(), self.trader.get_strategies()))", {'enable'}),
+    ("list(map(lambda strategy: strategy.enable(), self.trader.get_strategies()))", {'enable'}),
+    ("rows = list(self.trader.get_strategies())\nrows.sort(key=lambda strategy: strategy.enable())", {'enable'}),
+    ("def rank(strategy):\n    return strategy.enable()\nsorted(self.trader.get_strategies(), key=rank)", {'enable'}),
+    ("rank = lambda strategy: strategy.enable()\nsorted(self.trader.get_strategies(), key=rank)", {'enable'}),
+    ("somewhere_else(lambda strategy: strategy.enable(), self.trader.get_strategies())", {'enable'}),
+    ("await asyncio.to_thread(lambda strategy: strategy.enable(), self.trader.get_strategies()[0])", {'enable'}),
+    ("list(map(lambda strategy: strategy, self.trader.get_strategies()))[0].enable()", {'enable'}),
+    # ... and a METHOD of a value handed to something that calls it
+    ("rows = self.trader.get_strategies()\nsorted(rows, key=rows[0].enable)", {'enable'}),
+    ("rows = self.trader.get_strategies()\nlist(map(rows[0].enable, rows))", {'enable'}),
+    ("rows = self.trader.get_strategies()\ndoor = rows[0].enable\nlist(filter(door, rows))", {'door()'}),
+    # ... or applied as a decorator: a call with no call in the source
+    ("rows = self.trader.get_strategies()\n@rows[0].enable\ndef later():\n    return None", {'enable'}),
+    ("strategy = self.trader.get_strategy('orb')\n@strategy.enable\nclass Later:\n    pass", {'enable'}),
+    # ... and a value CALLED through an expression that names no method: said as it is written
+    ("getattr(self.trader.get_strategies()[0], verb)()", {"(getattr(self.trader.get_strategies()[0], verb))()"}),
+    ("strategy = self.trader.get_strategy('orb')\n(strategy.enable if contract else strategy.disable)()",
+     {'(strategy.enable if contract else strategy.disable)()'}),
+    ("self.trader.status()['hooks'][0]()", {"(self.trader.status()['hooks'][0])()"}),
 ]
 
 
@@ -2767,6 +3025,16 @@ def test_the_value_scan_sees_what_is_called_on_a_value_however_the_value_got_its
     "class Holder:\n    def go(me):\n        return 1\nHolder().go()\nreturn self.trader.status()",
     "def later(text):\n    return text.strip()\nreturn later('x') or self.trader.status()",    # given nothing of the service
     "def later(text, status):\n    return text.strip()\nreturn later('x', self.trader.status())",
+    # what an operator built is the endpoint's own container too, and so is one it added the service's values to
+    "rows = self.trader.get_strategies() + []\nrows.append(None)\nrows.sort()\nreturn rows",
+    "rows = []\nrows.extend(self.trader.get_positions())\nrows.reverse()\nreturn rows",
+    "reply = {}\nreply['status'] = self.trader.status()\nreply.setdefault('at', 1)\nreturn reply",
+    # a key function that reads an attribute, or is a builtin, calls nothing on the value
+    "return sorted(self.trader.get_positions(), key=lambda position: position.account)",
+    "return max(self.trader.get_positions(), key=abs)",
+    "return [text for text in map(str, self.trader.get_positions())]",
+    # a function handed to a call that was given nothing of the service
+    "return sorted(contract, key=lambda item: item.strip()) or self.trader.status()",
 ])
 def test_the_value_scan_does_not_take_an_operation_or_the_endpoints_own_container_for_a_value(body):
     """The other side of the guard: what is called on the service object, on a container the
