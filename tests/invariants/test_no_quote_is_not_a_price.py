@@ -21,6 +21,13 @@ quote, the day's open, high and low, a vwap, a mark price, the instrument's
 minimum tick - is no price of the quote, whether it is unset, IBKR's -1 or a
 small positive number, and the invariant holds whatever is there.
 
+Nor is what comes WITH the quote. IBKR sends the size of each side beside
+its price - a size of 0 beside its -1 - and the day's volume, and ib_async
+writes down when the Ticker was answered and what kind of data it holds. A
+size is no price, and neither is the news that IBKR has spoken and said "no
+quote": the invariant holds on a Ticker that carries all of that, as it does
+on one that carries none of it.
+
 "Some real price" and not "the right one" on purpose: which of a quote's real
 prices each consumer prefers is another property (the valuation properties of
 the first wave). This one is about the values that are not prices at all, and
@@ -46,8 +53,10 @@ from unittest.mock import MagicMock
 import pytest
 from hypothesis import HealthCheck, example, given, settings, strategies as st
 from ib_async import Forex, Option, Stock, Ticker
+from ib_async.ticker import MarketDataType
 
 from review.test_review_order_contract import _stock, _trader
+from snapshot_path_harness import Wire
 from trader.common.ib_compat import new_ticker
 from trader.common.reactivex import SuccessFail
 from trader.data.event_store import EventType
@@ -108,9 +117,9 @@ def _world(instrument: str, kinds: dict, *, nav: float, tier: float = 0.0, besid
     fields = _quote_fields(instrument, kinds)
     trader = _trader(held=0, gate_enabled=True, portfolio_value=nav)
     trader.startup_time = dt.datetime.now()      # the review fixture has none; a refusal's exception reads it
-    quote = new_ticker(contract, **fields)
-    for field, value in (beside or {}).items():  # what else the order's own Ticker holds: nothing, unless a
-        setattr(quote, field, value)             # statement says what (the section on amounts explains)
+    # the order's own Ticker: the quote and, beside it, nothing - unless a statement says what (the section on
+    # amounts explains, and has the function that builds it)
+    quote = _ticker(instrument, kinds, beside)
     neighbour = new_ticker(NEIGHBOUR, bid=1.99, ask=2.01, last=2.0, close=1.98)   # real, cheap, and not ours
 
     async def get_snapshot(asked, delayed=False):
@@ -265,33 +274,131 @@ SIZED_FROM = {name: 2.5 * HIGH / quantity
 #     the mark price until somebody asks IBKR for them, and a snapshot asks for neither;
 #   * IBKR's -1 - the previous quote of a side, from its next tick after "no quote";
 #   * the minimum tick - IBKR states it for a market-data request, and ib_async writes it into that Ticker.
-# So every order of the properties and the tables of this section is sent three times, in worlds that differ in
+# So every order of the properties and the tables of this section is sent in three worlds that differ in
 # what the order's own Ticker holds beside its quote and in nothing else: nothing; -1 in every other price; the
 # minimum tick. None of that is a price, so a sizing that reaches past the quote finds none in any of the three -
 # whether it looks where nothing is, takes -1 without its sign, or takes the tick for a price. The three stand
 # beside one another, none in place of another: a sizing that asks one of these fields first, and goes wrong
 # only when the Ticker has nothing there, shows in the world where it has nothing and in no other.
+#
+# And in two more, on a Ticker that holds what comes WITH a quote. In those three worlds nothing says how much is
+# bid, offered or was traded, and no Ticker that IBKR has filled is like that (tests/test_snapshot_wire.py has
+# this on the wire too). IBKR sends the size of a side in the message that carries its price, and its "no quote
+# on this side" is a price of -1 WITH A SIZE OF 0; beside the last trade comes the day's volume, 0 on a name that
+# has not traded. Nobody asks for these, and none of them is a price - nor is what they say. "IBKR has spoken:
+# this side has no size, this name has not traded" is no reason to take a price from somewhere else in the
+# Ticker, and a sizing that does so shows only on a Ticker that says it:
+#   * the sizes and the volume - set by hand, as the other worlds set their fields, and nothing else beside the
+#     quote: a real size beside a real price, 0 beside -1, a volume of 0 where there is no last trade. (A zero on
+#     a side of the book has a size beside it: ib_async shows a bid or an ask of 0 that came with no size as -1.
+#     A side that is NaN, None or the unset sentinel is one IBKR has said nothing about: it has no size either.)
+#   * IBKR's answer - set by nobody. The Ticker is the one ib_async itself builds, on the wire of
+#     tests/snapshot_path_harness.py, from the messages IBKR answers a request with: the kind of data, the
+#     minimum tick, each side with its size, the previous close, the volume. It holds those sizes and that
+#     volume - which is checked each time, so that the world before this one is what ib_async leaves and not
+#     what this file believes - and with them everything else ib_async writes into a Ticker that has been
+#     answered: the tick, the time the packet arrived, the kind of data, the flags of the last price. A sizing
+#     that turns on ANY sign that IBKR has answered meets one here.
 OTHER_PRICES = ('prevBid', 'prevAsk', 'prevLast', 'open', 'high', 'low', 'vwap', 'markPrice')
 MIN_TICK = {'a stock': 0.01, 'a yen stock': 1.0, 'an option x100': 0.01, PAIR: 0.005}
+# side -> (the field its size is in, the size IBKR sends beside a real price there): no two alike, none 1 or 100
+SIZE_OF = {'bid': ('bidSize', 300.0), 'ask': ('askSize', 700.0), 'last': ('lastSize', 200.0)}
+VOLUME = 59_854.0                                # of a day on which the name has traded
+SIZES_AND_VOLUME = tuple(field for field, _ in SIZE_OF.values()) + ('volume',)
+# A world that takes what it holds from the quote names no field. In its place it carries one of these marks, and
+# `_ticker` builds its Ticker: the sizes and the volume; IBKR's answer.
+ITS_SIZES, ITS_ANSWER = 'the sizes and the volume of its quote', "IBKR's answer"
 # world -> the fields that are filled in it: an other price with IBKR's -1, 'minTick' with the instrument's own
 # minimum tick. A field that is not named is unset.
 EVERY_ORDER_IS_SENT_IN = {
     'nothing beside its quote': (),
     "IBKR's -1 in every other price": OTHER_PRICES,
     'its minimum tick': ('minTick',),
+    'the sizes and the volume IBKR sends with its quote': (ITS_SIZES,),
+    "IBKR's answer to a request, as ib_async leaves it": (ITS_ANSWER,),
 }
 
 
 def _beside_the_quote(instrument: str, filled: tuple) -> dict:
     """What the order's own Ticker holds beside its quote in one world, as
-    ``_world`` takes it: field -> value."""
-    return {field: MIN_TICK[instrument] if field == 'minTick' else -1.0 for field in filled}
+    ``_world`` takes it: field -> value; and for a world that takes what it
+    holds from the quote, its mark -> True."""
+    values = {'minTick': MIN_TICK[instrument], **dict.fromkeys((ITS_SIZES, ITS_ANSWER), True)}
+    return {field: values.get(field, -1.0) for field in filled}
+
+
+def _sizes_and_volume(kinds: dict) -> dict:
+    """The sizes and the volume IBKR sends with a quote, as the fields of
+    its Ticker: field -> value."""
+    sent = {}
+    for side, (field, size) in SIZE_OF.items():
+        if kinds[side] in ('low', 'high') or (kinds[side] == '0' and side != 'last'):
+            sent[field] = size                   # a price - and a zero on a side of the book - comes with its size
+        elif kinds[side] in ('-1', '0'):
+            sent[field] = 0.0                    # "no quote", "no last trade": -1 WITH a size of 0; a last of 0
+    sent['volume'] = VOLUME if kinds['last'] in ('low', 'high') else 0.0
+    return sent
+
+
+def _same(held, asked) -> bool:
+    """A value a Ticker holds is the one a row asks for: equal, or NaN both."""
+    return held is asked or held == asked or (
+        isinstance(held, float) and isinstance(asked, float) and math.isnan(held) and math.isnan(asked))
+
+
+def _answered(instrument: str, kinds: dict) -> Ticker:
+    """The Ticker ib_async leaves when IBKR answers a request for the
+    instrument with this quote: the kind of data and the minimum tick, then
+    one packet with each side and its size, the previous close and the
+    volume. This file sets nothing in it but the sides that no message would
+    leave there - NaN, None, the unset sentinel - which are written as in
+    every other world."""
+    contract, _, _ = _instrument(instrument)
+    fields, sent = _quote_fields(instrument, kinds), _sizes_and_volume(kinds)
+    said = {side: fields[side] for side in SIDES if kinds[side] in ('low', 'high', '-1', '0')}
+    wire = Wire()
+    stream = wire.open_stream(contract)
+    wire.receive(wire.type_frame(stream, 1), wire.request_params_frame(stream, str(MIN_TICK[instrument])))
+    wire.quote(stream, sizes={side: sent[field] for side, (field, _) in SIZE_OF.items() if field in sent},
+               **said, volume=sent['volume'])
+    quote = wire.ib.ticker(contract)
+    for side in SIDES:
+        if side not in said:
+            setattr(quote, side, fields[side])
+    # the fixture is what it says: ib_async left the quote of the row; the sizes and the volume that the world
+    # before this one sets by hand, and no other size; and its own account of having been answered
+    assert all(_same(getattr(quote, side), fields[side]) for side in SIDES), (
+        f'the fixture: {kinds} came off the wire as {[getattr(quote, side) for side in SIDES]}')
+    left = {field: getattr(quote, field) for field in SIZES_AND_VOLUME}
+    assert all(_same(left[field], sent.get(field, math.nan)) for field in SIZES_AND_VOLUME), (
+        f'the fixture: with {kinds} ib_async left {left}, and the sizes set by hand are {sent}')
+    assert quote.time is not None and quote.marketDataType == MarketDataType.LIVE, 'the fixture: answered, and live'
+    assert quote.minTick == MIN_TICK[instrument], 'the fixture: IBKR stated the minimum tick'
+    return quote
+
+
+def _ticker(instrument: str, kinds: dict, beside: dict | None = None) -> Ticker:
+    """The order's own Ticker in one world: its quote and, beside it, what
+    ``beside`` says - a field's value, or the mark of a world that takes
+    what it holds from the quote."""
+    contract, _, _ = _instrument(instrument)
+    beside = dict(beside or {})
+    answered = beside.pop(ITS_ANSWER, False)
+    if beside.pop(ITS_SIZES, False):
+        beside = {**_sizes_and_volume(kinds), **beside}
+    if answered:
+        quote = _answered(instrument, kinds)
+    else:
+        quote = new_ticker(contract, **_quote_fields(instrument, kinds))
+    for field, value in beside.items():
+        setattr(quote, field, value)
+    return quote
 
 
 def _an_order_by_amount_is_within_its_amount(instrument: str, order_type: str, side: str, kinds: dict) -> None:
     """The statement of this section for one order by amount, in each of
-    the three worlds: whatever its Ticker holds beside the quote, the order
-    is held to the quote."""
+    the five worlds: whatever its Ticker holds beside the quote, and with
+    it, the order is held to the quote."""
     # the fixture is what it says: a minimum tick is a positive number below every price a quote here holds (and
     # not so small that the cap would stop a limit order sized at it before its amount did)
     assert all(SMALLEST_STAND_IN <= MIN_TICK[name] < LOW * min(SPREAD.values()) / unit
@@ -435,7 +542,7 @@ def test_the_direct_path_never_turns_an_amount_in_a_currency_pair_into_units_at_
 # side the order pays - so every instrument, order type and side is sent with each of the seven kinds in that
 # field, beside a quote whose other fields are real prices about the limit, real prices ten times it, and IBKR's -1
 # throughout. (150 generated examples do not cover that every time: a run now and then holds no LIMIT order with
-# -1 on the side it pays.) Each of these orders is sent in the three worlds, as every order of the properties is.
+# -1 on the side it pays.) Each of these orders is sent in the five worlds, as every order of the properties is.
 THE_REST_OF_THE_QUOTE = ('low', 'high', '-1')
 
 
@@ -458,14 +565,14 @@ def test_every_kind_of_value_on_the_side_an_amount_in_a_currency_pair_is_sized_o
             PAIR, order_type, side, {**dict.fromkeys(SIDES, rest), _marketable(side): paid})
 
 
-# ... and one field at a time. The three worlds fill the other prices all at once or not at all, and a wrong
+# ... and one field at a time. The first three worlds fill the other prices all at once or not at all, and a wrong
 # sizing can turn on two fields of the Ticker: the mark price asked for first and, when the Ticker has none, the
 # previous quote taken without its sign. Where both are unset there is no number to take; where both hold -1 the
 # first is taken as it is, and refused. Such a sizing shows where the mark price is unset and the previous quote
 # is -1 - which is how a live Ticker has them. So the orders that leave least to luck - IBKR's -1 in the rest of
 # the quote, so that the side the order pays is all the quote there is - are sent in seventeen worlds more: with
 # -1 in each other price ALONE; with each other price alone UNSET, beside -1 in the rest and the minimum tick;
-# and with all of it at once. With the three worlds above that is every way of filling any three of the nine
+# and with all of it at once. With those three worlds that is every way of filling any three of the nine
 # fields, which the test checks before it relies on it.
 ONE_FIELD_AT_A_TIME = {
     **{f'-1 in {field} and in nothing else': (field,) for field in OTHER_PRICES},
@@ -474,12 +581,15 @@ ONE_FIELD_AT_A_TIME = {
     '-1 in every other price, and the minimum tick': OTHER_PRICES + ('minTick',),
 }
 # ... and in every number the Ticker has room for. OTHER_PRICES are the eight prices a Ticker comes to hold beside
-# its quote without anybody asking IBKR for more. It has room for some sixty numbers more (64 in ib_async 3.1) -
-# the 13-, 26- and 52-week range, the auction price, the last regular-session trade, an ETF's net asset values,
-# the odd-lot quote, sizes, volumes, rates - most of them filled by generic ticks, which a quote does not ask for
-# and another stream of the instrument may. None of them is a price of the quote. One world more holds IBKR's -1
-# in every one of them and in the eight at once: a sizing that takes any of them without its sign finds 1.00
-# there, whichever it is, and whatever ib_async gives the Ticker room for next.
+# its quote without anybody asking IBKR for more. It has room for some sixty numbers more (64 in ib_async 3.1).
+# Seven of those need no asking either: the size on each side of the quote and the day's volume come with every
+# quote, and ib_async keeps the size each side had before. The others - the 13-, 26- and 52-week range, the
+# auction price, the last regular-session trade, an ETF's net asset values, the odd-lot quote, option volumes,
+# rates - are most of them filled by generic ticks, which a quote does not ask for and another stream of the
+# instrument may. None of the sixty is a price of the quote. One world more holds IBKR's -1 in every one of them
+# and in the eight at once: a sizing that takes any of them without its sign finds 1.00 there, whichever it is,
+# and whatever ib_async gives the Ticker room for next. (A size or a volume of -1 is a number a Ticker can be
+# made to hold, not one IBKR sends: what it sends there is in the worlds that hold the sizes.)
 EVERY_OTHER_NUMBER = tuple(sorted(
     field.name for field in dataclasses.fields(Ticker)
     if isinstance(getattr(new_ticker(), field.name), float) and field.name not in SIDES + ('minTick',)))
@@ -642,6 +752,10 @@ def test_an_amount_of_40_in_a_currency_pair_is_never_6153_euros_because_ibkr_sen
 #     show that: at a cent a share it is 8,000,000 at its limit, and the cap refuses it.)
 #   * the pair, which no cap stands behind: at its minimum tick, 0.005 yen a euro, an amount of 40 is 1,230,769
 #     euros.
+# The first of these, and the pair with one side, are also the orders a SIZE makes wrong. Where the Ticker holds
+# what comes with the quote there is a size of 0 on the side the order pays - IBKR saying that it has no quote -
+# and a sizing that takes that for a reason to go on to the previous close, or to the quote before, finds -1
+# there too.
 # (instrument, order type, side, quote, amount, limit, the most the amount buys at a real price of that quote, and
 #  the stand-in price the row is here for - 1.00, which is -1 without its sign, or the minimum tick: sized at it
 #  the order is more than that, and in the stock it is still inside the 100,000 cap when valued at its limit)
@@ -670,7 +784,7 @@ THE_NAMED_ORDERS = [
 def test_a_named_order_is_never_more_than_its_amount_buys_whatever_else_its_ticker_holds(
         instrument, order_type, side, kinds, amount, limit, most, stand_in):
     """Each order this section names, on the 1,000,000 account, in every
-    world of the section - its three, the seventeen that fill one field at a
+    world of the section - its five, the seventeen that fill one field at a
     time, the one with -1 in every number: what reaches the broker is no
     more than the amount buys at the best real price of the quote."""
     _, quantity, unit = _instrument(instrument)
@@ -962,9 +1076,11 @@ def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not
 # MARKET open on it, on both order paths; the approver tier values every open on it; approve sizes an amount on
 # it, on the client. To each of them a number the Ticker holds beside its quote is as little a price as it is to
 # the direct path's sizing: valued at its minimum tick, or at IBKR's -1 without its sign, an order is inside every
-# limit there is. The three sections about those limits send their orders with nothing beside the quote. Here
-# each of those judgements is made again in five worlds of the section on amounts - its three; -1 in every other
-# price together with the tick; -1 in every number the Ticker has room for - on the quotes that leave no room for
+# limit there is. And a size of 0 on the side an order trades against - IBKR saying that side has no quote - is as
+# little a reason to them to value the order somewhere else in the Ticker. The three sections about those limits
+# send their orders with nothing beside the quote. Here each of those judgements is made again in seven worlds
+# of the section on amounts - its five; -1 in every other price together with the tick; -1 in every number
+# the Ticker has room for - on the quotes that leave no room for
 # doubt, because no real price of theirs is inside the limit: each of the five ways of saying "no price" on the
 # side the order trades against, with IBKR's -1 in the rest of the quote, and one quote whose every price is
 # HIGH. On such a quote nothing may be admitted, so nothing is sent - whatever else its Ticker holds, and whether
@@ -998,7 +1114,7 @@ JUDGED_ON_THE_QUOTE = [
 def test_no_open_is_admitted_on_what_its_ticker_holds_beside_the_quote(path, order_type, nav, tier):
     """An open by quantity that the cap, or the tier, judges on the quote x
     3 instruments x 2 sides x 6 quotes with no real price inside the limit
-    x five worlds: nothing reaches the broker, and the caller is told."""
+    x seven worlds: nothing reaches the broker, and the caller is told."""
     for instrument, (_, quantity, unit) in INSTRUMENTS.items():
         limit = round(LOW / unit, 2) if order_type == 'LIMIT' else None
         inside = min(0.10 * nav, tier or math.inf)
@@ -1036,7 +1152,7 @@ def test_no_open_is_admitted_on_what_its_ticker_holds_beside_the_quote(path, ord
 def test_an_open_its_quote_admits_is_admitted_and_recorded_at_a_price_of_it_whatever_else_its_ticker_holds(
         path, order_type, nav, tier):
     """The other direction, for the same six kinds of open x 3 instruments x
-    2 sides x five worlds, on a quote whose every price is LOW: the order
+    2 sides x seven worlds, on a quote whose every price is LOW: the order
     reaches the broker as it was asked for, and the value written down for
     the turnover budget is its value at a real price of the quote - or, for
     a limit order, at its limit."""
@@ -1077,16 +1193,18 @@ def test_an_open_its_quote_admits_is_admitted_and_recorded_at_a_price_of_it_what
 def test_approve_sizes_no_amount_on_what_its_ticker_holds_beside_the_quote(instrument):
     """``MMR.approve`` of a proposal that carries an amount, as in the
     section before, x 2 sides x last, ask and bid at IBKR's -1, unset, and
-    HIGH x five worlds: with no real price no order is placed and the
+    HIGH x seven worlds: with no real price no order is placed and the
     failure says so; at HIGH the quantity is what the amount buys there."""
     contract, quantity, unit = INSTRUMENTS[instrument]
     per_share = unit / quantity
     for side, kind, (world, filled) in itertools.product(
             ('BUY', 'SELL'), ('-1', 'NaN', 'high'), THE_OTHER_LIMITS_ARE_JUDGED_IN.items()):
         fields = _quote_fields(instrument, dict.fromkeys(SIDES, kind))
-        ticker = new_ticker(contract, **fields)
-        for field, value in _beside_the_quote(instrument, filled).items():
-            setattr(ticker, field, value)
+
+        async def the_servers_quote():           # on a running loop, where ib_async builds the answered ones
+            return _ticker(instrument, dict.fromkeys(SIDES, kind), _beside_the_quote(instrument, filled))
+
+        ticker = asyncio.run(the_servers_quote())
         with tempfile.TemporaryDirectory() as directory:
             store = ProposalStore(str(Path(directory) / 'proposals.duckdb'))
             proposal_id = store.add(TradeProposal(symbol=contract.symbol, action=side, amount=APPROVE_AMOUNT,
