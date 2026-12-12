@@ -714,3 +714,122 @@ def test_approve_never_turns_an_amount_into_shares_at_a_price_the_quote_does_not
     if real and 'unset' not in kinds.values():
         assert server.place_expressive_order.called, (
             f'the quote holds a real price and the amount was not sized on it: {result.error} (quote: {kinds})')
+
+
+# --------------------------------------------------------------------------- what else a Ticker holds
+# The amount the direct path sizes is not the only limit that is judged on the quote. The position cap values a
+# MARKET open on it, on both order paths; the approver tier values every open on it; approve sizes an amount on
+# it, on the client. To each of them a number the Ticker holds beside its quote is as little a price as it is to
+# the direct path's sizing: valued at its minimum tick, or at IBKR's -1 without its sign, an order is inside every
+# limit there is. The three sections about those limits send their orders with nothing beside the quote. Here
+# each of those judgements is made again in the worlds of the section on amounts - its three, and -1 in every
+# other price together with the tick - on the quotes that leave no room for doubt, because no real price of
+# theirs is inside the limit: each of the five ways of saying "no price" on the side the order trades against,
+# with IBKR's -1 in the rest of the quote, and one quote whose every price is HIGH. On such a quote nothing may be
+# admitted, so nothing is sent - whatever else its Ticker holds, and whether a judgement takes that in place of a
+# price the quote lacks or in preference to one it has.
+#
+# The rest is as in those sections: their accounts, their threshold, their quantities and, for a limit order,
+# their limit (LOW).
+THE_OTHER_LIMITS_ARE_JUDGED_IN = {**EVERY_ORDER_IS_SENT_IN,
+                                  '-1 in every other price, and the minimum tick': OTHER_PRICES + ('minTick',)}
+# (what is on the side the order trades against, what is in the rest of the quote)
+NO_PRICE_INSIDE_THE_LIMIT = [(paid, '-1') for paid in NOT_A_PRICE] + [('high', 'high')]
+JUDGED_ON_THE_QUOTE = [
+    # the position cap: a MARKET open, on either path (a limit order is valued at its limit and needs no quote)
+    pytest.param('expressive', 'MARKET', NAV, 0.0, id='the-cap-expressive'),
+    pytest.param('direct', 'MARKET', NAV, 0.0, id='the-cap-direct'),
+    # the approver tier, with no key given: every open, on either path. (A MARKET open on a quote with no real
+    # price meets the cap first, which refuses it for want of a value whatever the tier makes of it: there the
+    # tier's own judgement shows in the LIMIT orders, which the cap values at their limit. On the quote at HIGH
+    # the cap of this account admits both, and it is the tier that refuses them.)
+    pytest.param('expressive', 'MARKET', TIER_NAV, THRESHOLD, id='the-tier-expressive-market'),
+    pytest.param('expressive', 'LIMIT', TIER_NAV, THRESHOLD, id='the-tier-expressive-limit'),
+    pytest.param('direct', 'MARKET', TIER_NAV, THRESHOLD, id='the-tier-direct-market'),
+    pytest.param('direct', 'LIMIT', TIER_NAV, THRESHOLD, id='the-tier-direct-limit'),
+]
+
+
+@pytest.mark.parametrize('path, order_type, nav, tier', JUDGED_ON_THE_QUOTE)
+def test_no_open_is_admitted_on_what_its_ticker_holds_beside_the_quote(path, order_type, nav, tier):
+    """An open by quantity that the cap, or the tier, judges on the quote x
+    3 instruments x 2 sides x 6 quotes with no real price inside the limit
+    x four worlds: nothing reaches the broker, and the caller is told."""
+    for instrument, (_, quantity, unit) in INSTRUMENTS.items():
+        limit = round(LOW / unit, 2) if order_type == 'LIMIT' else None
+        inside = min(0.10 * nav, tier or math.inf)
+        # the fixture is what it says. Valued at 1.00 a share, or at its minimum tick - and no lower than its limit,
+        # which the tier lets push the value up - the order is inside the cap and under the threshold: if it is
+        # refused, it is for want of a price. Valued at HIGH it is not.
+        for stand_in in (1.00, MIN_TICK[instrument]):
+            assert max(stand_in, limit or 0.0) * unit <= inside, (
+                f'the fixture: {instrument} valued at {stand_in} is inside every limit of this account')
+        assert HIGH * min(SPREAD.values()) > inside, 'the fixture: at every HIGH price the order is outside a limit'
+        assert not tier or HIGH * max(SPREAD.values()) <= 0.10 * nav, (
+            'the fixture: at HIGH the cap of this account admits the order, so it is the tier that refuses it')
+        for side, (paid, rest), (world, filled) in itertools.product(
+                ('BUY', 'SELL'), NO_PRICE_INSIDE_THE_LIMIT, THE_OTHER_LIMITS_ARE_JUDGED_IN.items()):
+            kinds = {**dict.fromkeys(SIDES, rest), _marketable(side): paid}
+
+            async def main():
+                trader, contract, _, _, _ = _world(instrument, kinds, nav=nav, tier=tier,
+                                                   beside=_beside_the_quote(instrument, filled))
+                try:
+                    refusal = await _send(trader, contract, path, side, quantity, limit=limit)
+                    submitted = [e for e in trader.event_store.events if e.event_type == EventType.ORDER_SUBMITTED]
+                    return [float(t.order.totalQuantity) for t in trader.placed], refusal, submitted
+                finally:
+                    trader.order_tracker.close(timeout=1)
+
+            placed, refusal, submitted = asyncio.run(main())
+            assert placed == [] and submitted == [], (
+                f'{side} {placed} {instrument} ({order_type}, {path}) reached the broker on a quote that holds no '
+                f'real price inside the limit ({kinds}); beside its quote the Ticker held: {world}')
+            assert refusal, 'nothing was sent, and the caller was not told'
+
+
+@pytest.mark.parametrize('instrument', sorted(INSTRUMENTS))
+def test_approve_sizes_no_amount_on_what_its_ticker_holds_beside_the_quote(instrument):
+    """``MMR.approve`` of a proposal that carries an amount, as in the
+    section before, x 2 sides x last, ask and bid at IBKR's -1, unset, and
+    HIGH x four worlds: with no real price no order is placed and the
+    failure says so; at HIGH the quantity is what the amount buys there."""
+    contract, quantity, unit = INSTRUMENTS[instrument]
+    per_share = unit / quantity
+    for side, kind, (world, filled) in itertools.product(
+            ('BUY', 'SELL'), ('-1', 'NaN', 'high'), THE_OTHER_LIMITS_ARE_JUDGED_IN.items()):
+        fields = _quote_fields(instrument, dict.fromkeys(SIDES, kind))
+        ticker = new_ticker(contract, **fields)
+        for field, value in _beside_the_quote(instrument, filled).items():
+            setattr(ticker, field, value)
+        with tempfile.TemporaryDirectory() as directory:
+            store = ProposalStore(str(Path(directory) / 'proposals.duckdb'))
+            proposal_id = store.add(TradeProposal(symbol=contract.symbol, action=side, amount=APPROVE_AMOUNT,
+                                                  execution=ExecutionSpec(order_type='MARKET')))
+            server = MagicMock()
+            server.get_snapshot.return_value = ticker
+            server.get_fx_rates.return_value = {'USD': 1.0, 'JPY': JPY_TO_BASE}
+            server.place_expressive_order.return_value = SuccessFail.success(obj=[])
+            client = MagicMock()
+            client.is_setup = True
+            client.rpc.return_value = server
+            sdk = MMR.__new__(MMR)
+            sdk._client, sdk._container, sdk._prop_store = client, None, store
+            sdk._resolve_contract = lambda *args, **kwargs: contract
+
+            result = sdk.approve(proposal_id)
+            status = store.get(proposal_id).status
+
+        sent = [call.kwargs['quantity'] for call in server.place_expressive_order.call_args_list]
+        real = [fields[name] for name in ('last', 'ask', 'bid')] if kind == 'high' else []
+        if real:
+            assert len(sent) == 1 and any(0 < sent[0] * price * per_share <= APPROVE_AMOUNT * (1 + 1e-9)
+                                          for price in real), (
+                f'{APPROVE_AMOUNT:,.0f} of {instrument} became {side} {sent}; at the real prices of the quote that '
+                f'is {[round(sum(sent) * p * per_share) for p in real]}; beside its quote the Ticker held: {world}')
+        else:
+            assert sent == [], (
+                f'{APPROVE_AMOUNT:,.0f} of {instrument} became {side} {sent} on a quote that holds no real price '
+                f'({kind} in last, ask and bid); beside its quote the Ticker held: {world}')
+            assert not result.is_success() and status == 'FAILED'
+            assert result.not_submitted, 'nothing was sent, and the failure must say so'
