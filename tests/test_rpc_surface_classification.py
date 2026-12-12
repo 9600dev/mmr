@@ -22,10 +22,17 @@ and the tests hold the source to it five ways:
    - ``self.trader``, an alias of it, ``getattr(self, 'trader')``, the object
    handed to a helper of the module or reached through another method of the
    class - and a use that cannot be followed fails the suite instead of being
-   passed over (2b says which spellings are which). So that ``self`` is the
-   only way to that object, the rest of each API module is pinned as well: no
-   wrapper around the constructor's argument, no decorator around an
-   endpoint, no name from outside but the ones listed (2c);
+   passed over (2b says which spellings are which). A name is followed only
+   where it IS a name: the object, or any part of it, bound in the body of a
+   class written inside an endpoint is an attribute of that class, reached
+   as ``Holder.service``, and is refused where it is bound. So that ``self``
+   is the only way to that object, the rest of each API module is pinned as
+   well: no wrapper around the constructor's argument, no decorator around
+   an endpoint - on the endpoint, on the class, or applied by anything else
+   before the first request: what the class holds under an endpoint's name
+   when it has been imported IS the function its source defines - no
+   function in the module but the helpers listed, each of them read with the
+   endpoints that call it, no name from outside but the ones listed (2c);
 3. a class may only use the doors of its class: a READ endpoint touches no
    order, cancel, strategy-control or reconciliation door and writes nothing;
 4. run against the real stack, no endpoint outside the two GATED_OPEN ones can
@@ -296,7 +303,9 @@ class _Endpoint:
     class body is refused where it is bound, however it is read afterwards.
 
     ``operations`` are the dotted paths touched on the service object;
-    ``unfollowed`` says where the source could not be read to the end.
+    ``unfollowed`` says where the source could not be read to the end;
+    ``helpers_read`` names the module's helpers whose bodies were read on the
+    endpoint's behalf.
     """
 
     def __init__(self, function: ast.AST, root: str, helpers: Dict[str, ast.FunctionDef],
@@ -310,6 +319,7 @@ class _Endpoint:
         # local names that stand for (a part of) the service object: name -> dotted path ('' = the object)
         self.aliases: Dict[str, str] = dict(aliases or {})
         self.unfollowed: List[str] = []
+        self.helpers_read: Set[str] = set()
         self._parent = {child: parent for parent in ast.walk(function) for child in ast.iter_child_nodes(parent)}
         self._active = active
         self._followed: Set[Tuple[str, str]] = set()
@@ -484,6 +494,7 @@ class _Endpoint:
             if keyword is None or keyword.arg not in names:
                 return False
             parameter = keyword.arg
+        self.helpers_read.add(helper.name)
         if helper.name not in self._active and (helper.name, parameter) not in self._followed:
             self._followed.add((helper.name, parameter))
             self._merge(_Endpoint(helper, self.root, self.helpers, {}, {parameter: ''}, None,
@@ -505,6 +516,7 @@ class _Endpoint:
 
     def _merge(self, inside: '_Endpoint', where: str, found: Set[str]) -> None:
         found.update(inside.operations)
+        self.helpers_read |= inside.helpers_read
         for message in inside.unfollowed:
             if f'in {where}: {message}' not in self.unfollowed:
                 self.unfollowed.append(f'in {where}: {message}')
@@ -822,14 +834,30 @@ _OTHER_METHODS: Dict[type, FrozenSet[str]] = {
     StrategyServiceApi: frozenset(),
     DataServiceApi: frozenset(),
 }
+# How an endpoint is marked: by the marker itself, or through the base class (the older spelling).
+# `<anything else>.rpcmethod` is a decorator of that name from somewhere this file has not read.
+_MARKS_AN_ENDPOINT = ('rpcmethod', 'RPCHandler.rpcmethod')
+# The functions an API module defines beside its class. A function no endpoint hands the service
+# object to is read by NOTHING in this file (its names are looked at, its body is not): a helper
+# that re-binds an endpoint when it is applied to the class was one. Each function listed here is
+# read with the endpoints that call it (`test_every_function_of_an_api_module_is_read_...`).
+_MODULE_FUNCTIONS: Dict[type, FrozenSet[str]] = {
+    TraderServiceApi: frozenset({'_routed'}),
+    StrategyServiceApi: frozenset(),
+    DataServiceApi: frozenset(),
+}
 
 
 @pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
 def test_an_api_class_holds_its_constructor_its_endpoints_and_nothing_else(api_class):
-    """No ``__getattr__``, no property that stands in for the service object, no class attribute."""
+    """No ``__getattr__``, no property that stands in for the service object, no class attribute -
+    and no decorator on the class, which is handed all of that once it is built."""
     root = SURFACE[api_class][1]
     _, class_node = _class_in_source(api_class)
     assert [ast.unparse(base) for base in class_node.bases] == ['RPCHandler'] and not class_node.keywords
+    assert class_node.decorator_list == [], (
+        f'{api_class.__name__} is decorated with {[ast.unparse(d) for d in class_node.decorator_list]}: a class '
+        f'decorator is handed the finished class and can re-bind any endpoint to code this file does not read')
     unexpected = []
     for item in class_node.body:
         if isinstance(item, ast.Expr) and isinstance(item.value, ast.Constant):
@@ -848,8 +876,14 @@ def test_an_api_class_holds_its_constructor_its_endpoints_and_nothing_else(api_c
         elif _is_endpoint(item):
             assert len(item.decorator_list) == 1, (
                 f'{item.name}: an endpoint wrapped by another decorator runs code this file does not read')
+            assert ast.unparse(item.decorator_list[0]) in _MARKS_AN_ENDPOINT, (
+                f'{item.name} is marked by `{ast.unparse(item.decorator_list[0])}`: only the marker of the RPC '
+                f'plumbing is known to hand back the function it is given')
         elif item.name not in _OTHER_METHODS[api_class]:
             unexpected.append(f'def {item.name}')
+        else:
+            assert {ast.unparse(decorator) for decorator in item.decorator_list} <= {'staticmethod'}, (
+                f'{item.name}: a decorator around a method the endpoints call runs code this file does not read')
     assert unexpected == [], (
         f'{api_class.__name__} holds {unexpected}: classify it (an endpoint is decorated @rpcmethod; '
         f'any other method goes into _OTHER_METHODS and is read with the endpoints that call it)')
@@ -873,6 +907,190 @@ def test_an_api_module_runs_nothing_at_import_but_its_imports_and_its_logger(api
     assert other == [], (
         f'{pathlib.Path(inspect.getsourcefile(api_class)).name} runs {other} when it is imported: code '
         f'outside the functions of the module is not read by this file')
+    # ... and the functions it defines there are the ones listed, undecorated. `def __getattr__` at module
+    # level, or a helper that is applied to the class and never called by an endpoint, is a function too.
+    functions = [statement for statement in tree.body if isinstance(statement, ast.FunctionDef)]
+    assert {function.name for function in functions} == _MODULE_FUNCTIONS[api_class], (
+        f'{pathlib.Path(inspect.getsourcefile(api_class)).name} now defines '
+        f'{sorted({function.name for function in functions} - _MODULE_FUNCTIONS[api_class])} at module level '
+        f'and no longer {sorted(_MODULE_FUNCTIONS[api_class] - {function.name for function in functions})}: '
+        f'a function there is read by this file only through the endpoints that call it. Look at what it '
+        f'does and at who calls it, then list it in _MODULE_FUNCTIONS.')
+    assert [function.name for function in functions if function.decorator_list] == []
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_every_function_of_an_api_module_is_read_with_an_endpoint_that_calls_it(api_class):
+    """The list above is not a list of exemptions: each function on it is handed the service
+    object by some endpoint, and what it does with it is part of that endpoint's row."""
+    read = set().union(*(endpoint.helpers_read for endpoint in _SOURCE[api_class].values()))
+    assert read == _MODULE_FUNCTIONS[api_class], (
+        f'{api_class.__name__}: listed and read by no endpoint: {sorted(_MODULE_FUNCTIONS[api_class] - read)}')
+
+
+def test_a_helper_is_read_when_an_endpoint_hands_it_the_service_object_and_only_then():
+    """Guard the guard for the test above."""
+    helpers = ('def _used(trader, contract):\n    return trader.routable_contract(contract)\n\n'
+               'def _passed_on(trader):\n    return _used(trader, None)\n\n'
+               'def _applied_to_the_class(cls):\n    return cls\n\n')
+    assert _parsed('_used(self.trader, contract)', helpers).helpers_read == {'_used'}
+    assert _parsed('_passed_on(self.trader)', helpers).helpers_read == {'_passed_on', '_used'}
+    assert _parsed('_applied_to_the_class(contract)', helpers).helpers_read == set()
+    assert _parsed('return self.trader.status()', helpers).helpers_read == set()
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_the_marker_and_the_base_class_come_from_the_rpc_plumbing(api_class):
+    """``from somewhere_else import rpcmethod`` would wrap every endpoint with one changed line."""
+    tree, _ = _class_in_source(api_class)
+    bound: Dict[str, str] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.ImportFrom):
+            bound.update({alias.asname or alias.name: f'{statement.module}.{alias.name}' for alias in statement.names})
+        elif isinstance(statement, ast.Import):
+            bound.update({(alias.asname or alias.name).split('.')[0]: alias.name for alias in statement.names})
+    assert bound['rpcmethod'] == 'trader.messaging.clientserver.rpcmethod'
+    assert bound['RPCHandler'] == 'trader.messaging.clientserver.RPCHandler'
+
+
+# -- ... and what the class holds once it is imported is what its source says ------------------------
+# Everything above reads the SOURCE of an API class. A decorator on the class, a metaclass, a hook of
+# the base class, a marker that hands back a wrapper, an import that reaches back into the module:
+# each is handed the finished class, or the function, and can put another function under an
+# endpoint's name. `get_status` re-bound by a class decorator to a wrapper holding a conditional
+# `self.trader.cancel_all()`, with `_is_rpc_method` set on the wrapper, passed every test of this
+# file - the walk found an endpoint of that name and the scan read the function in the source.
+# The checks above now refuse the ways of doing that which show in the module. The checks below do
+# not depend on having thought of the way: they ask the class.
+
+# What Python itself writes into a class body's namespace.
+_CLASS_BOOKKEEPING = frozenset({'__module__', '__qualname__', '__doc__', '__dict__', '__weakref__',
+                                '__annotations__', '__firstlineno__', '__static_attributes__'})
+
+
+def _written(api_class) -> Dict[str, Any]:
+    """The functions written in the body of the class: its constructor, its endpoints, its other methods."""
+    _, class_node = _class_in_source(api_class)
+    return {item.name: item for item in class_node.body
+            if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))}
+
+
+_METHODS = [(api, name) for api in APIS for name in sorted(_written(api))]
+
+
+@pytest.mark.parametrize('api_class,name', _METHODS, ids=[f'{api.__name__}.{name}' for api, name in _METHODS])
+def test_what_the_class_holds_under_a_name_is_the_function_its_source_defines(api_class, name):
+    """No decorator around an endpoint - however, and by whatever, it is applied.
+
+    The function the class holds was compiled from the lines the scan read:
+    same file, same first line, same name, defined in the class body itself
+    (so it closes over nothing and is nobody's ``__wrapped__``), and marked
+    as an endpoint exactly when the source marks it.
+    """
+    written = _written(api_class)[name]
+    assert name in vars(api_class), f'{api_class.__name__}.{name} is not defined by the class itself'
+    held = vars(api_class)[name]
+    if [ast.unparse(decorator) for decorator in written.decorator_list] == ['staticmethod']:
+        assert type(held) is staticmethod
+        held = held.__func__
+    assert inspect.isfunction(held), f'{api_class.__name__}.{name} is a {type(held).__name__}, not a function'
+    described = f'{api_class.__name__}.{name} is {held.__module__}.{held.__qualname__}'
+    assert (held.__module__, held.__qualname__, held.__name__) == (
+        api_class.__module__, f'{api_class.__name__}.{name}', name), described
+    code = held.__code__
+    first_line = written.decorator_list[0].lineno if written.decorator_list else written.lineno
+    assert pathlib.Path(code.co_filename).resolve() == pathlib.Path(inspect.getsourcefile(api_class)).resolve()
+    assert (code.co_name, code.co_firstlineno) == (name, first_line), (
+        f'{described}, compiled from line {code.co_firstlineno}; the source defines it at line {first_line}')
+    assert held.__closure__ is None and not hasattr(held, '__wrapped__'), described
+    assert inspect.iscoroutinefunction(held) is isinstance(written, ast.AsyncFunctionDef), described
+    assert vars(held) == ({'_is_rpc_method': True} if _is_endpoint(written) else {}), (described, vars(held))
+
+
+@pytest.mark.parametrize('api_class', APIS, ids=lambda api: api.__name__)
+def test_an_api_class_is_at_run_time_what_its_source_builds(api_class):
+    """Nothing was added to the class after its body ran, nothing stands between it and the plain
+    base class, and its constructor stores the object it is given - that object, and only it."""
+    from trader.messaging import clientserver
+    assert set(vars(api_class)) - _CLASS_BOOKKEEPING == set(_written(api_class))
+    assert type(api_class) is type, f'{api_class.__name__} is built by {type(api_class).__name__}'
+    assert api_class.__mro__ == (api_class, clientserver.RPCHandler, object)
+    module = inspect.getmodule(api_class)
+    assert module.rpcmethod is clientserver.rpcmethod and module.RPCHandler is clientserver.RPCHandler
+    root = SURFACE[api_class][1]
+    service = object()
+    api = api_class(service)
+    assert type(api) is api_class and list(vars(api)) == [root] and vars(api)[root] is service
+    assert getattr(api, root) is service
+
+
+def test_the_marker_marks_and_the_base_class_adds_nothing():
+    """The two things every endpoint passes through before this file sees it.
+
+    ``rpcmethod`` sets one attribute on the function and hands back THAT
+    function; ``RPCHandler`` holds the older spelling of the marker and
+    nothing else - no ``__init_subclass__``, no ``__getattr__``, no
+    metaclass - so deriving from it does nothing to the class derived.
+    """
+    from trader.messaging import clientserver
+
+    async def endpoint(self):
+        return 7
+
+    def older(self):
+        return 8
+
+    assert clientserver.rpcmethod(endpoint) is endpoint and vars(endpoint) == {'_is_rpc_method': True}
+    assert clientserver.RPCHandler.rpcmethod(older) is older and vars(older) == {'_is_rpc_method': True}
+    assert set(vars(clientserver.RPCHandler)) - _CLASS_BOOKKEEPING == {'rpcmethod'}
+    assert type(vars(clientserver.RPCHandler)['rpcmethod']) is classmethod
+    assert type(clientserver.RPCHandler) is type and clientserver.RPCHandler.__mro__ == (clientserver.RPCHandler, object)
+
+
+def test_a_function_put_under_an_endpoints_name_after_the_fact_is_not_the_one_the_source_defines():
+    """Guard the guard: the three ways a wrapper can look like the endpoint it replaced - the same
+    name, the same marker, and ``functools.wraps`` - each leave what the test above reads different."""
+    import functools
+
+    from trader.messaging.clientserver import rpcmethod
+
+    class Api:
+        @rpcmethod
+        def get_status(self):
+            return self.trader.status()
+    original = vars(Api)['get_status']
+    first_line = original.__code__.co_firstlineno
+
+    def looks_like(function) -> List[str]:
+        """Which of the things the test above reads say that ``function`` is not ``original``."""
+        code = function.__code__
+        return [what for what, same in [
+            ('qualname', function.__qualname__ == original.__qualname__),
+            ('first line', (code.co_name, code.co_firstlineno) == ('get_status', first_line)),
+            ('closure', function.__closure__ is None),
+            ('wrapped', not hasattr(function, '__wrapped__')),
+            ('attributes', vars(function) == vars(original)),
+        ] if not same]
+
+    assert looks_like(original) == []
+
+    def get_status(self):                               # the same name, the marker set by hand
+        if self is None:
+            self.trader.cancel_all()
+        return original(self)
+    get_status._is_rpc_method = True                    # type: ignore[attr-defined]
+    assert looks_like(get_status) == ['qualname', 'first line', 'closure']
+
+    @functools.wraps(original)                          # every name copied from the original
+    def wrapper(self):
+        return original(self)
+    assert looks_like(wrapper) == ['first line', 'closure', 'wrapped', 'attributes']
+
+    def stand_in(self):                                 # the original's code swapped in place
+        return None
+    swapped = vars(Api)['get_status']
+    swapped.__code__ = stand_in.__code__
+    assert swapped is original and looks_like(swapped) == ['first line']
 
 
 # Builtins that hand back an object nobody named, or run text: `locals()['self']`, `super()`.
