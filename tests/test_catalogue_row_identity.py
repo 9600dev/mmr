@@ -20,9 +20,14 @@ ticker comparison is the only thing between a mistyped ticker and an order for
 its neighbour. (The one place where a whole value is NOT compared - a text with
 a dot - is the defect the two NEW-WP-27 xfails name.)
 
-However LONG the part is, and whether or not it is a word: `BRK` is the first
+However LONG the part is - shown for tickers of up to SIXTEEN characters, the
+longest any test here stores (the LONG TICKERS section; the pool the generated
+catalogues draw from stops at seven), and for conIds of up to ten digits, as
+many as a conId can have; a lookup that changes its mind only for a longer
+ticker is not told apart - and whether or not it is a word: `BRK` is the first
 word of `BRK B` and not that share, `GOOG` is four of GOOGL's five characters
-and another listing, `JPM P` is five of the seven of `JPM PRC` and nothing.
+and another listing, `JPM P` is five of the seven of `JPM PRC` and nothing,
+`SCHW PR` is seven of the eight of `SCHW PRD`.
 Which near miss a generated catalogue is asked is a draw, so three things do
 not depend on one: named examples for those shapes; every proper part of every
 name a generated catalogue stores, asked in every example; and sweeps over the
@@ -62,11 +67,12 @@ from ib_async import Contract, PortfolioItem
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
     AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, BT_GROUP, DOTTED, ES_DEC, EURGBP, EURUSD, EVERY_PART,
-    FIRST_WORD, LIBRARY, LONG_PREFIX, NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE,
-    STM_MILAN, STM_PARIS, STM_PARIS_LINE_2, TOKYO_4391, MemoryStore, Service, after_the_dot, as_numbers,
-    before_the_dot, catalogue_config, definition, details, dotted_tickers, every_part, first_word, idealpro,
-    kinds_of_part, listed_exactly, listings, near_changes, near_instruments, near_parts, near_pool, near_texts,
-    proper_prefixes, quiet_logs, run_cli, sdk_for, stored, stored_ids, venues_of,
+    FIRST_WORD, LIBRARY, LONG_PREFIX, LONG_TICKERS, LONG_WORD, LONG_WORDS, LONGEST_CONID, MAX_TICKER, NEAR_CONIDS,
+    NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2,
+    TOKYO_4391, MemoryStore, Service, after_the_dot, as_numbers, before_the_dot, catalogue_config, cuts,
+    definition, details, dotted_tickers, every_part, first_word, idealpro, kinds_of_part, listed_exactly, listings,
+    long_pool, near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, proper_suffixes,
+    quiet_logs, run_cli, sdk_for, sixteen_characters, stored, stored_ids, venues_of,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
@@ -112,6 +118,14 @@ JPM_PRC = dict(con_id=344809106, symbol='JPM PRC', exchange='SMART', primary='NY
 AAPL_EVERYWHERE = dict(AAPL, valid='SMART,NASDAQ,ARCA,BATS')
 # The venue copy IB lists for the same share on ARCA: routed there directly, listed on NASDAQ.
 AAPL_ON_ARCA = dict(AAPL, exchange='ARCA', valid='SMART,NASDAQ,ARCA,BATS')
+
+# Charles Schwab's common stock and two series of its preferred shares, as IB spells them: eight
+# characters, of which seven are the same in both series. (The conIds are illustrative.)
+SCHW = dict(con_id=13977, symbol='SCHW', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+SCHW_PRD = dict(con_id=418893644, symbol='SCHW PRD', exchange='SMART', primary='NYSE', currency='USD',
+                valid='SMART,NYSE')
+SCHW_PRJ = dict(con_id=481390232, symbol='SCHW PRJ', exchange='SMART', primary='NYSE', currency='USD',
+                valid='SMART,NYSE')
 
 # One row per security type the order path trades, each with what makes it NOT a unit fixture:
 # a non-US listing in another currency, an option and a future with multipliers, a currency
@@ -522,8 +536,10 @@ def test_a_first_word_that_is_another_instrument_finds_that_instrument_or_nothin
 
 
 def test_a_part_of_four_or_more_characters_finds_no_row(db):
-    """However long a part is, it is not the ticker. GOOGL and GOOG are two listings of one
-    company, and four of GOOGL's five characters are the whole of GOOG.
+    """However long a part is, it is not the ticker - four of five characters here; seven of
+    eight in the next test; and up to fifteen of SIXTEEN, the longest shown anywhere, in the
+    LONG TICKERS section. GOOGL and GOOG are two listings of one company, and four of GOOGL's
+    five characters are the whole of GOOG.
       - GOOGL stored and GOOG not: `GOOG` finds no row; nor do `OOGL`, its last four
         characters, or `GOO`.
       - GOOG stored and GOOGL not: `GOOGL` finds no row.
@@ -549,6 +565,42 @@ def test_a_part_of_four_or_more_characters_finds_no_row(db):
         assert accessor.resolve_symbol('GOOG') == [goog] and accessor.resolve_symbol('GOOGL') == [googl]
         assert accessor.resolve_symbol('GOOG', first_only=True) == [goog]
         assert accessor.resolve_symbol('GOOGL', first_only=True) == [googl]
+
+
+def test_seven_of_the_eight_characters_of_a_ticker_find_no_row(db):
+    """One character past the pool, whose longest ticker has seven. `SCHW PRD` is a preferred
+    share of Charles Schwab as IB spells it - eight characters; `SCHW` is the common stock, and
+    `SCHW PRJ` another series of the preferred, which has seven of the eight in common.
+      - Only `SCHW PRD` stored: `SCHW PR`, seven of its eight characters, finds no row. Nor do
+        its last seven (`CHW PRD`), six from inside it, its first word `SCHW`, its last word,
+        the other series one character away, or the eight and one more - bare, as a stock, on
+        the exchange it is listed on, on its route, within its universe, and for the first row
+        only. (EVERY proper part of it is asked in the LONG TICKERS section.)
+      - Only the common stock stored: `SCHW PRD` and `SCHW PR` find no row.
+      - All three stored, in either order: each finds its own row and only that - the two
+        series, which differ in their last character, included."""
+    accessor = accessor_for(db)
+    common, series_d, series_j, amd = (definition(**row) for row in (SCHW, SCHW_PRD, SCHW_PRJ, AMD))
+    accessor.update(Universe('watch', [series_d, amd]))
+    assert accessor.resolve_symbol('SCHW PRD') == [series_d] and len('SCHW PRD') == 8
+    assert {'SCHW PR', 'CHW PRD', 'CHW PR', 'SCHW', 'PRD'} <= set(near_parts('SCHW PRD'))
+    for text in ('SCHW PR', 'CHW PRD', 'CHW PR', 'SCHW', 'PRD', 'SCHW PRJ', 'SCHW PRDX'):
+        for hints in ({}, {'sec_type': 'STK'}, {'exchange': 'NYSE'}, {'exchange': 'SMART'}, {'universe': 'watch'},
+                      {'first_only': True}):
+            answer = accessor.resolve_symbol(text, **hints)
+            assert answer == [], (f'{text!r} {hints} was answered with the row of `SCHW PRD`: '
+                                  f'{[(found.conId, found.symbol) for found in answer]}')
+    assert accessor.resolve_symbol('SCHW PRD') == [series_d]
+    accessor.update(Universe('watch', [common, amd]))
+    assert accessor.resolve_symbol('SCHW') == [common]
+    assert accessor.resolve_symbol('SCHW PRD') == [] and accessor.resolve_symbol('SCHW PR') == []
+    for rows in ([common, series_d, series_j, amd], [series_j, series_d, common, amd]):
+        accessor.update(Universe('watch', rows))
+        for row in (common, series_d, series_j):
+            assert accessor.resolve_symbol(row.symbol) == [row], row.symbol
+            assert accessor.resolve_symbol(row.symbol, first_only=True) == [row], row.symbol
+            assert accessor.resolve_symbol(row.symbol, exchange='NYSE', sec_type='STK') == [row], row.symbol
+        assert accessor.resolve_symbol('SCHW PR') == [] and accessor.resolve_symbol('SCHW P') == []
 
 
 def test_a_part_of_a_ticker_finds_no_row_whatever_is_stated_with_it(db):
@@ -1441,6 +1493,39 @@ def typed_beside_the_one_held_position(db, ib, held, typed, meant):
         (typed, 'STK', '', '')}, 'the held ticker was resolved again instead of traded from its remembered contract'
 
 
+# ... and one character past the pool's seven: `SCHW PR` beside a stored or a held `SCHW PRD`.
+
+@pytest.mark.parametrize('held,typed,meant', [
+    (SCHW_PRD, 'SCHW PR', None), (SCHW_PRD, 'CHW PRD', None), (SCHW_PRD, 'SCHW PRJ', SCHW_PRJ),
+    (SCHW_PRD, 'SCHW', SCHW), (SCHW, 'SCHW PRD', SCHW_PRD), (SCHW_PRJ, 'SCHW PRD', SCHW_PRD)],
+    ids=['SCHW PR beside a stored SCHW PRD', 'CHW PRD beside a stored SCHW PRD', 'SCHW PRJ beside a stored SCHW PRD',
+         'SCHW beside a stored SCHW PRD', 'SCHW PRD beside a stored SCHW', 'SCHW PRD beside a stored SCHW PRJ'])
+def test_seven_of_the_eight_characters_of_a_stored_ticker_are_the_listing_typed_or_nothing(db, held, typed, meant):
+    """The catalogue holds ONE of Charles Schwab's listings - the preferred `SCHW PRD`, eight
+    characters; the other series `SCHW PRJ`; or the common stock - and IB lists all three, and
+    no `SCHW PR` or `CHW PRD`. The running service has answered the stored ticker and remembers
+    it. For the text typed it has no row: seven of the stored ticker's eight characters, its
+    last seven, the other series (seven characters in common), its first word, or the stored
+    common stock and a second word. Where IB lists the text, the orders go out for THAT listing
+    and carry the text typed; where it lists none (`SCHW PR`, `CHW PRD`) they are refused and
+    nothing reaches the order RPC. IB is asked for the text as typed."""
+    typed_beside_the_one_stored_ticker(db, listings(SCHW, SCHW_PRD, SCHW_PRJ, AMD), held, typed, meant)
+
+
+@pytest.mark.parametrize('held,typed,meant', [
+    (SCHW_PRD, 'SCHW PR', None), (SCHW_PRD, 'SCHW PRJ', SCHW_PRJ), (SCHW_PRD, 'SCHW', SCHW),
+    (SCHW, 'SCHW PRD', SCHW_PRD)],
+    ids=['SCHW PR beside a held SCHW PRD', 'SCHW PRJ beside a held SCHW PRD', 'SCHW beside a held SCHW PRD',
+         'SCHW PRD beside a held SCHW'])
+def test_the_contract_of_a_held_position_is_not_used_for_seven_of_its_eight_characters(db, held, typed, meant):
+    """The SDK's memory of the positions it has shown, one character past the pool: beside a
+    held `SCHW PRD`, `buy SCHW PR` - seven of its eight characters - is refused and nothing is
+    sent; `buy SCHW PRJ` is the other series and `buy SCHW` the common stock, from IB; beside a
+    held `SCHW`, `buy SCHW PRD` is the preferred. The held ticker, typed whole, is traded from
+    the remembered contract."""
+    typed_beside_the_one_held_position(db, listings(SCHW, SCHW_PRD, SCHW_PRJ), held, typed, meant)
+
+
 @pytest.fixture
 def dotted_stack(db, monkeypatch):
     """`BA.` (BAE Systems), `BT.A` (BT Group), `RCI.B` (Rogers, class B) and AMD in `watch`. IB
@@ -1798,6 +1883,29 @@ def test_a_universe_does_not_find_a_ticker_by_the_text_before_or_after_its_dot()
     for text in ('BA.', 'RCI.B', 'RCI.', 'BA.L', 'BA.LSE'):
         found = only_the_plain.find_symbol(text)
         assert found is None, f'{text!r} found {(found.conId, found.symbol)}'
+
+
+def test_a_universe_does_not_find_a_ticker_by_seven_of_its_eight_characters():
+    """One character past the pool, whose longest ticker has seven. The preferred share `SCHW
+    PRD` - eight characters - is held; the common stock `SCHW` and the other series `SCHW PRJ`
+    are not. Seven of its eight characters (`SCHW PR`) find nothing; nor do its last seven, six
+    from inside it, its first word, its last word, the other series or the eight and one more.
+    With all three held, in either order, each text finds its OWN row; and where only the
+    common stock is held, `SCHW PRD` and `SCHW PR` find nothing. (EVERY proper part of tickers
+    of up to sixteen characters is asked in the LONG TICKERS section.)"""
+    common, series_d, series_j, amd = (definition(**row) for row in (SCHW, SCHW_PRD, SCHW_PRJ, AMD))
+    universe = Universe('watch', [amd, series_d])
+    assert universe.find_symbol('SCHW PRD') == series_d
+    for text in ('SCHW PR', 'CHW PRD', 'CHW PR', 'SCHW', 'PRD', 'SCHW PRJ', 'SCHW PRDX'):
+        found = universe.find_symbol(text)
+        assert found is None, f'{text!r} found {(found.conId, found.symbol)}'
+    for rows in ([common, series_d, series_j], [series_j, series_d, common]):
+        held = Universe('watch', rows)
+        for row in (common, series_d, series_j):
+            assert held.find_symbol(row.symbol) == row, row.symbol
+        assert held.find_symbol('SCHW PR') is None and held.find_symbol('SCHW P') is None
+    only_the_common = Universe('watch', [common, amd])
+    assert only_the_common.find_symbol('SCHW PRD') is None and only_the_common.find_symbol('SCHW PR') is None
 
 
 CONID_4391_SPELLED = ('4391', '04391', '+4391', '4_391', ' 4391', '4391 ', '4391.0', '４３９１')
@@ -2442,6 +2550,221 @@ def test_no_part_of_a_ticker_of_the_pool_is_resolved_or_ordered_as_that_ticker(d
             sweep(specs, about, 'the whole pool')
     assert asked[('alone', 'refused')] == asked[('the whole pool', 'refused')] >= 80, asked
     assert asked[('alone', 'an order')] == asked[('the whole pool', 'an order')] >= 20, asked
+
+
+# ---------------------------------------------------------------------------
+# LONG TICKERS: every length from eight characters to sixteen
+# ---------------------------------------------------------------------------
+#
+# No ticker of the near pool is longer than `JPM PRC`, so nothing above asks for
+# more than six characters of a ticker - and a lookup that reads a text of seven
+# or more characters as "starts with" passed every test this file had.
+# ``LONG_TICKERS`` (tests/catalogue_harness.py) has a ticker of one word of EVERY
+# length from eight characters to sixteen, and tickers of several words between
+# those lengths; `SCHW PRD` is IB's spelling of a preferred share, the others
+# are constructed. They are swept as the near pool is, and nothing is drawn.
+# Then the same for generated texts of sixteen characters, each cut to every
+# length from two characters up. SIXTEEN characters is as far as "however long
+# the part is" is shown: a lookup that changes its mind only for a longer
+# ticker is not told apart by anything here.
+
+def test_the_long_pool_reaches_every_length_up_to_sixteen_characters():
+    """What the sweeps of this section can ask is decided by the pool, so its shape is pinned: a
+    one-word ticker of every length from eight characters to sixteen; tickers of several words,
+    one of them of three or more (its "all but the last word" is not its first word); for each,
+    the part that is all of it but its last character; and a conId of ten digits."""
+    assert MAX_TICKER == 16 and max(len(ticker) for ticker in NEAR_TICKERS) == 7     # ... where the near pool stops
+    one_word = [ticker for ticker in LONG_TICKERS if ' ' not in ticker]
+    several_words = [ticker for ticker in LONG_TICKERS if ' ' in ticker]
+    assert [len(ticker) for ticker in one_word] == list(range(8, MAX_TICKER + 1))
+    assert {len(ticker) for ticker in several_words} >= {8, MAX_TICKER} and 'SCHW PRD' in several_words
+    assert any(ticker.count(' ') >= 2 and ticker.rsplit(' ', 1)[0] != first_word(ticker) for ticker in several_words)
+    assert len(set(LONG_TICKERS)) == len(LONG_TICKERS) == 15
+    for ticker in LONG_TICKERS:
+        assert set(proper_prefixes(ticker)) <= set(near_parts(ticker)) and ticker not in near_parts(ticker)
+        assert set(proper_suffixes(ticker)) <= set(near_parts(ticker))
+        assert ticker[:-1].strip() in near_parts(ticker) and ticker[1:].strip() in near_parts(ticker)
+    assert {len(ticker) - 1 for ticker in one_word} == set(range(7, MAX_TICKER))     # seven of eight ... fifteen
+    # the helpers that cut them
+    assert cuts('AB CD') == ['A', 'AB', 'AB C', 'AB CD'] and cuts('AB CD', at_least=3) == ['AB C', 'AB CD']
+    assert cuts(LONG_WORD, at_least=8) == one_word and cuts(LONG_WORDS, at_least=8) == several_words
+    assert len(LONG_WORD) == len(LONG_WORDS) == len(set(LONG_WORD)) == MAX_TICKER
+    assert proper_suffixes('JPM PRC') == ['C', 'RC', 'PRC', 'M PRC', 'PM PRC']
+    assert proper_suffixes('GOOGL', at_least=4) == ['OOGL'] and proper_suffixes('A') == []
+    # the long pool as ONE catalogue: an instrument per ticker, every conId different, one of ten digits
+    pool = long_pool()
+    assert [spec['symbol'] for spec in pool] == list(LONG_TICKERS)
+    assert len({spec['con_id'] for spec in pool}) == len(pool)
+    assert pool[0]['con_id'] == LONGEST_CONID == 2 ** 31 - 1 and len(str(LONGEST_CONID)) == 10
+    assert all(len(str(spec['con_id'])) == 9 for spec in pool[1:])
+    assert not {POOL_BYSTANDER['symbol'], str(POOL_BYSTANDER['con_id'])} & {
+        near for spec in pool for near in near_texts(spec['symbol']) + near_texts(str(spec['con_id']))}
+
+
+def test_nothing_near_a_long_ticker_or_its_conid_names_its_row(db):
+    """The sweep of the near pool, for tickers of EVERY length from eight characters to sixteen
+    (``LONG_TICKERS``). Each is first stored ALONE beside a bystander, then with the whole long
+    pool in one catalogue, and about each is asked: its ticker and its conId whole; EVERY text
+    near the ticker (each proper part, each one-keystroke change); EVERY number near the conId;
+    the conId spelled as a text; and the whole names once more.
+    ``UniverseAccessor.resolve_symbol`` answers each with exactly the rows whose WHOLE ticker (a
+    text) or WHOLE conId (an int) it is, and ``Universe.find_symbol`` finds that row or
+    nothing. Stored alone, each is asked bare, on the instrument's route, on its listing venue,
+    as its security type, within its universe and for the first row only.
+
+    So seven of the eight characters of a ticker find no row, and neither do fifteen of
+    sixteen, the last fifteen, or any piece between; the sixteen and one more find none; nine
+    of the ten digits of the longest conId find none. In the whole pool every cut is the
+    beginning of the longer cuts, and a part that is itself a ticker of the pool finds THAT
+    ticker's row - never the longer one it starts, and never both.
+
+    Nothing is drawn: the same questions in every run, a floor on how many is asserted, and so
+    is that a proper prefix of every length from seven characters to fifteen was among them."""
+    accessor = accessor_for(db)
+    pool, bystander = [definition(**spec) for spec in long_pool()], definition(**POOL_BYSTANDER)
+    asked, prefixes_asked, digits_asked = collections.Counter(), set(), set()
+
+    def sweep(stored_rows, about, layout):
+        accessor.library = MemoryStore({'watch': stored_rows})
+        accessor.invalidate_resolver_cache()
+        universe = Universe('watch', stored_rows)
+        wholes = [about.symbol, about.conId]
+        near = near_texts(about.symbol) + as_numbers(near_texts(str(about.conId))) + [str(about.conId)]
+        every_hint = ({}, {'exchange': about.exchange}, {'exchange': about.primaryExchange},
+                      {'sec_type': about.secType}, {'universe': 'watch'}, {'first_only': True})
+        for question in wholes + near + wholes:        # whole first: answered and remembered when the near ones come
+            named = [row for row in stored_rows if names_the_row(row, question)]
+            what = f'{question!r}, near {about.symbol!r} / {about.conId} ({layout})'
+            for hints in every_hint if layout == 'alone' else ({},):
+                answer = accessor.resolve_symbol(question, **hints)
+                asked_exactly = [row for row in named
+                                 if asked_for(row, question, hints.get('exchange', ''), hints.get('sec_type', ''))]
+                assert answer == asked_exactly, (
+                    f'{what} {hints}: answered with {[(row.conId, row.symbol) for row in answer]}')
+            found = universe.find_symbol(question)
+            assert found == (named[0] if named else None), f'{what}: found {found and (found.conId, found.symbol)}'
+            assert len(named) == 1 if question in wholes else len(named) <= 1, what    # every name is ONE row's
+            asked[(layout, 'whole' if question in wholes else 'near, a row' if named else 'near, no row')] += 1
+            if type(question) is str and question in proper_prefixes(about.symbol):
+                prefixes_asked.add(len(question))
+            if type(question) is int and str(about.conId).startswith(str(question)) and question != about.conId:
+                digits_asked.add(len(str(question)))
+
+    for about in pool:
+        sweep([bystander, about], about, 'alone')
+        sweep(pool, about, 'the whole pool')
+    assert asked[('alone', 'near, a row')] == 0, 'the bystander is near an instrument of the long pool'
+    assert asked[('alone', 'whole')] == asked[('the whole pool', 'whole')] == 4 * len(pool)
+    assert asked[('alone', 'near, no row')] >= 4000, asked
+    assert asked[('the whole pool', 'near, a row')] >= 40 and asked[('the whole pool', 'near, no row')] >= 4000, asked
+    assert prefixes_asked >= set(range(7, MAX_TICKER)), sorted(prefixes_asked)       # seven characters ... fifteen
+    assert digits_asked >= set(range(7, 10)), sorted(digits_asked)                   # ... and nine of ten digits
+
+
+def test_no_beginning_or_end_of_a_long_ticker_is_resolved_or_ordered_as_that_ticker(db):
+    """The same on the order path, for EVERY proper prefix and EVERY proper suffix of every
+    ticker of the long pool - the two shapes a "starts with" or an "ends with" anywhere between
+    the command and the catalogue would confuse - with that ticker stored alone beside a
+    bystander and answered whole first, so that the running service remembers it. IB lists the
+    whole long pool and answers a question with exactly what it states (``listed_exactly``).
+    For each text typed:
+      - trader_service answers with no row;
+      - the SDK resolves it to the instrument of the pool whose WHOLE ticker it is - from IB:
+        every cut is the beginning of the longer cuts - or to nothing;
+      - the order typed with it goes out for that instrument and carries the text typed, or is
+        refused and never reaches the order RPC;
+      - IB is asked for the text as typed and for nothing else.
+    `SCHW PR` beside a stored `SCHW PRD` is refused; fifteen of the sixteen characters of the
+    longest ticker are an order for the fifteen-character ticker IB lists, and never one for
+    the stored sixteen. Nothing is drawn."""
+    accessor = accessor_for(db)
+    specs = long_pool()
+    by_ticker = {spec['symbol']: spec for spec in specs}
+    asked = collections.Counter()
+    with quiet_logs():                                             # the service logs every question it is put
+        for about in specs:
+            accessor.library = MemoryStore({'watch': [definition(**POOL_BYSTANDER), definition(**about)]})
+            accessor.invalidate_resolver_cache()
+            assert accessor.resolve_symbol(about['symbol']) == [definition(**about)]   # answered whole, and remembered
+            ticker, ends = about['symbol'], proper_suffixes(about['symbol'])
+            for part in proper_prefixes(ticker) + ends:
+                service = Service(accessor, ib=listed_exactly(*specs, POOL_BYSTANDER))
+                sdk = sdk_for(service)
+                named = by_ticker.get(part)                        # the instrument whose WHOLE ticker the part is
+                what = f'{part!r}, a part of the stored {about["symbol"]!r}'
+                served, resolved = service.resolve_symbol(part, sec_type='STK'), sdk.resolve(part)
+                assert served == [], (
+                    f'{what}: trader_service answered with {[(row.conId, row.symbol) for row in served]}')
+                assert resolved == ([definition(**named)] if named else []), (
+                    f'{what}: the SDK resolved it to {[(row.conId, row.symbol) for row in resolved]}')
+                if named:
+                    sdk.buy(part, quantity=140, market=True)
+                    assert [(order['contract'].conId, order['contract'].symbol) for order in service.orders] == [
+                        (named['con_id'], part)], f'{what}: sent {service.sent_conids()}'
+                else:
+                    with pytest.raises(ValueError, match=f'Could not resolve symbol: {re.escape(part)}$'):
+                        sdk.buy(part, quantity=140, market=True)
+                    assert service.orders == [], f'{what}: sent {service.sent_conids()}'
+                assert set(service.asked_of_ib()) <= {(part, 'STK', '', '')}, (
+                    f'{what}: IB was asked {service.asked_of_ib()}')
+                asked['an order' if named else 'refused'] += 1
+                asked['seven or more characters it starts with'] += part in proper_prefixes(ticker, at_least=7)
+                asked['seven or more characters it ends with'] += part in ends and len(part) >= 7
+    assert asked['refused'] >= 240 and asked['an order'] >= 50, asked
+    assert asked['seven or more characters it starts with'] >= 60, asked
+    assert asked['seven or more characters it ends with'] >= 60, asked
+
+
+def test_for_all_tickers_of_up_to_sixteen_characters_no_proper_part_names_the_row(db):
+    """For ALL texts of sixteen characters written as IB writes a ticker (``sixteen_characters``:
+    upper-case letters and digits in one to four words) and EVERY ticker such a text gives when
+    it is cut short, each stored alone beside a bystander: the whole ticker finds its row, and
+    EVERY proper part of it finds no row in the catalogue - bare, and as a stock on the row's
+    exchange within its universe - and nothing in ``Universe.find_symbol``. (A part that
+    happens to be the bystander's whole ticker finds the bystander, and only it.)
+
+    How long a generated ticker is, is not a draw: every example stores the text written as
+    ONE word (its spaces filled in) cut to every length from two characters to sixteen, and the
+    text itself, in its words, cut wherever a cut does not end in a space. So every example
+    asks for one of two characters, for seven of eight and for fifteen of sixteen. The test
+    counts the tickers it stored by their length and fails unless each length from two to
+    sixteen was stored once per example at least. The store is in memory, as in the properties
+    above; the accessor is production's."""
+    accessor = accessor_for(db)
+    bystander = definition(**POOL_BYSTANDER)
+    examples, stored_lengths = 25, collections.Counter()
+
+    @settings(max_examples=examples, deadline=None)
+    @given(text=sixteen_characters())
+    def check(text):
+        assert len(text) == MAX_TICKER and text == text.strip() and '  ' not in text
+        tickers = dict.fromkeys(cuts(text.replace(' ', '0'), at_least=2) + cuts(text, at_least=2))
+        for ticker in tickers:
+            row = definition(418893644 + len(ticker), ticker, 'SMART', 'NYSE', 'USD', valid='SMART,NYSE')
+            rows = [bystander, row]
+            accessor.library = MemoryStore({'watch': rows})
+            accessor.invalidate_resolver_cache()
+            universe = Universe('watch', rows)
+            for question in [ticker] + near_parts(ticker) + [ticker]:       # whole first: answered and remembered
+                named = [found for found in rows if found.symbol == question]
+                what = (f'{question!r}, {len(question)} of the {len(ticker)} characters of the stored {ticker!r}'
+                        if question != ticker else f'{ticker!r} whole')
+                for hints in ({}, {'exchange': 'NYSE', 'sec_type': 'STK', 'universe': 'watch'}):
+                    answer = accessor.resolve_symbol(question, **hints)
+                    expected = [found for found in named if asked_for(found, question, hints.get('exchange', ''))]
+                    assert answer == expected, (
+                        f'{what} {hints}: answered with {[(found.conId, found.symbol) for found in answer]}')
+                found = universe.find_symbol(question)
+                assert found == (named[0] if named else None), (
+                    f'{what}: found {found and (found.conId, found.symbol)}')
+                assert row in named if question == ticker else row not in named
+            if ' ' not in ticker:
+                stored_lengths[len(ticker)] += 1
+            event(f'a ticker of {ticker.count(" ") + 1} word(s)')
+
+    check()
+    for size in range(2, MAX_TICKER + 1):
+        assert stored_lengths[size] >= examples, f'a one-word ticker of {size} characters: {stored_lengths}'
 
 
 # ---------------------------------------------------------------------------

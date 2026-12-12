@@ -34,11 +34,11 @@ import pytest
 from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
-    AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, DOTTED, ES_DEC, EURGBP, EVERY_PART, LIBRARY, NEAR_TICKERS,
-    ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, TOKYO_4391, MemoryStore, Service, after_the_dot, before_the_dot,
-    catalogue_config, definition, dotted_tickers, first_word, idealpro, json_cli, kinds_of_part, listings,
-    near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, run_cli, sdk_for, stored,
-    stored_ids,
+    AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, DOTTED, ES_DEC, EURGBP, EVERY_PART, LIBRARY, LONG_TICKERS,
+    MAX_TICKER, NEAR_TICKERS, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, TOKYO_4391, MemoryStore, Service,
+    after_the_dot, before_the_dot, catalogue_config, cuts, definition, dotted_tickers, first_word, idealpro, json_cli,
+    kinds_of_part, listings, long_pool, near_changes, near_instruments, near_parts, near_pool, near_texts,
+    proper_prefixes, run_cli, sdk_for, sixteen_characters, stored, stored_ids,
 )
 from trader import mmr_cli
 from trader.data import universe as universe_module
@@ -64,6 +64,13 @@ GOOG = dict(con_id=208813720, symbol='GOOG', exchange='SMART', primary='NASDAQ',
 JPM = dict(con_id=1520593, symbol='JPM', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
 JPM_PRC = dict(con_id=344809106, symbol='JPM PRC', exchange='SMART', primary='NYSE', currency='USD',
                valid='SMART,NYSE')
+# One character past the pool's longest ticker: Charles Schwab's common stock and two series of its
+# preferred shares - eight characters, of which the two series have seven in common.
+SCHW = dict(con_id=13977, symbol='SCHW', exchange='SMART', primary='NYSE', currency='USD', valid='SMART,NYSE')
+SCHW_PRD = dict(con_id=418893644, symbol='SCHW PRD', exchange='SMART', primary='NYSE', currency='USD',
+                valid='SMART,NYSE')
+SCHW_PRJ = dict(con_id=481390232, symbol='SCHW PRJ', exchange='SMART', primary='NYSE', currency='USD',
+                valid='SMART,NYSE')
 
 
 class RecordingMMR:
@@ -679,6 +686,38 @@ def test_for_every_ticker_with_a_dot_remove_of_any_part_of_it_removes_nothing(db
     assert (typed['a part'], typed['before the dot'], typed['after the dot']) == (2 * 28, 2 * 3, 2 * 2), typed
 
 
+# One character past the pool's seven, and on to sixteen.
+
+@pytest.mark.parametrize('text', ['SCHW PR', 'CHW PRD', 'SCHW P', 'SCHW', 'PRD', 'SCHW PRJ', 'SCHW PRDX'])
+def test_remove_of_seven_of_the_eight_characters_of_a_stored_ticker_removes_nothing(db, capsys, text):
+    """`universe remove watch "SCHW PR"` where `watch` holds the preferred share `SCHW PRD`: seven
+    of the ticker's eight characters are not the ticker, and nothing goes. Nor do its last seven,
+    six of them, its first word (the common stock, which is not held), its last word, the other
+    series `SCHW PRJ` - one character away - or the eight and one more. The answer says the text
+    was not found and every row is still there, in its place."""
+    rows = [definition(**AMD), definition(**SCHW_PRD), definition(**STM_PARIS)]
+    seed(db, watch=rows)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+    assert stored(db, 'watch') == rows, f'`universe remove watch {text}` removed SCHW PRD: {out}'
+    assert out == f'Symbol "{text}" not found in watch'
+
+
+@pytest.mark.parametrize('held', [(SCHW, SCHW_PRD, SCHW_PRJ), (SCHW_PRJ, SCHW_PRD, SCHW)],
+                         ids=['the common stock stored first', 'the preferred shares stored first'])
+@pytest.mark.parametrize('removed', ['SCHW', 'SCHW PRD', 'SCHW PRJ'])
+def test_remove_of_one_of_three_tickers_that_start_alike_for_seven_characters_leaves_the_others(db, capsys, held,
+                                                                                               removed):
+    """The common stock `SCHW` and the two series `SCHW PRD` and `SCHW PRJ`, held in either order:
+    each `universe remove` takes out the one row whose WHOLE ticker was typed - not the ticker it
+    is the first word of, and not the series that differs in its eighth character."""
+    rows = [definition(**AMD)] + [definition(**spec) for spec in held]
+    seed(db, watch=rows)
+    out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', removed)
+    assert stored(db, 'watch') == [row for row in rows if row.symbol != removed], (
+        f'`universe remove watch {removed}`: {out}')
+    assert out == f'Removed {removed} from watch'
+
+
 @pytest.mark.parametrize('order', ['BHP BH HP', 'BH HP BHP', 'HP BHP BH'])
 def test_remove_of_a_ticker_leaves_the_tickers_it_is_part_of(db, capsys, order):
     """BH (Biglari Holdings), BHP and HP (Helmerich & Payne) held side by side, in three orders.
@@ -821,6 +860,95 @@ def test_for_every_ticker_of_the_pool_remove_of_any_part_of_it_removes_nothing(d
         assert store.rows('watch') == [before, after] and out == f'Removed {about.symbol} from watch'
     assert typed['a part'] >= 100 and typed['a first word'] >= 3, typed
     assert typed['four or more characters it starts with'] >= 3, typed
+
+
+def test_for_every_long_ticker_remove_of_anything_near_it_removes_nothing(db, capsys, monkeypatch):
+    """Nothing drawn, and past the pool's seven characters: for EVERY ticker of ``LONG_TICKERS`` -
+    one of every length from eight characters to sixteen, each held between two bystanders with
+    no other ticker of the pool - `universe remove watch TEXT` for EVERY text near it: each
+    proper part, and each one-keystroke change. No row goes, the answer says the text was not
+    found, and the rows are in their places: seven of the eight characters of `SCHW PRD` do not
+    remove it, fifteen of sixteen do not remove the sixteen-character ticker, and neither do its
+    last fifteen or the sixteen and one more. The whole ticker, typed last, removes its row and
+    leaves the bystanders. A proper prefix of every length from seven characters to fifteen is
+    among the texts typed, and that is asserted.
+
+    Then all the long tickers held together: each cut is the beginning of the longer cuts, and
+    `universe remove` of one takes out that one row and leaves the tickers that start with it."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**AIG_SMART), definition(**STM_PARIS)
+    typed, prefixes_typed = collections.Counter(), set()
+    for spec in long_pool():
+        about = definition(**spec)
+        rows = [before, about, after]
+        for text in near_texts(about.symbol):
+            holder['store'] = store = MemoryStore({'watch': rows})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text, parser=parser)
+            assert store.rows('watch') == rows, f'`universe remove watch {text}` beside {about.symbol!r}: {out}'
+            assert out == f'Symbol "{text}" not found in watch'
+            typed['near'] += 1
+            if text in proper_prefixes(about.symbol):
+                prefixes_typed.add(len(text))
+        holder['store'] = store = MemoryStore({'watch': rows})
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', about.symbol, parser=parser)
+        assert store.rows('watch') == [before, after] and out == f'Removed {about.symbol} from watch'
+    assert typed['near'] >= 3000, typed
+    assert prefixes_typed >= set(range(7, MAX_TICKER)), sorted(prefixes_typed)       # seven characters ... fifteen
+
+    together = [before] + [definition(**spec) for spec in long_pool()] + [after]
+    for ticker in LONG_TICKERS:
+        holder['store'] = store = MemoryStore({'watch': together})
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+        assert store.rows('watch') == [row for row in together if row.symbol != ticker], (
+            f'`universe remove watch {ticker}` with the whole long pool held: {out}')
+        assert out == f'Removed {ticker} from watch'
+
+
+def test_for_all_tickers_of_up_to_sixteen_characters_remove_of_any_part_removes_nothing(db, capsys, monkeypatch):
+    """`universe remove` for ALL texts of sixteen characters written as IB writes a ticker
+    (``sixteen_characters``) and EVERY ticker such a text gives when it is cut short, each held
+    between two bystanders: `universe remove watch PART` for every proper part removes nothing
+    and says the part was not found; the whole ticker, typed last, removes its row and leaves
+    the bystanders. (The bystanders' tickers hold a dot, which no generated ticker does: no
+    part can be one of them.)
+
+    How long a generated ticker is, is not a draw: every example holds the text written as ONE
+    word (its spaces filled in) cut to every length from two characters to sixteen, and the
+    text itself in its words. The test counts the tickers it held by their length and fails
+    unless each length from two to sixteen was held once per example at least. The handler and
+    its accessor are production's and every command goes through the real parser and dispatch;
+    the store is in memory (``MemoryStore``)."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**BAE_SYSTEMS), definition(**ROGERS_B)
+    examples, held_lengths = 10, collections.Counter()
+
+    @settings(max_examples=examples, deadline=None)
+    @given(text=sixteen_characters())
+    def check(text):
+        for ticker in dict.fromkeys(cuts(text.replace(' ', '0'), at_least=2) + [text]):
+            about = definition(418893644 + len(ticker), ticker, 'SMART', 'NYSE', 'USD', valid='SMART,NYSE')
+            rows = [before, about, after]
+            for part in near_parts(ticker):
+                holder['store'] = store = MemoryStore({'watch': rows})
+                out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', part, parser=parser)
+                assert store.rows('watch') == rows, (
+                    f'`universe remove watch {part}`, {len(part)} of the {len(ticker)} characters of the held '
+                    f'{ticker!r}: {out}')
+                assert out == f'Symbol "{part}" not found in watch'
+            holder['store'] = store = MemoryStore({'watch': rows})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+            assert store.rows('watch') == [before, after] and out == f'Removed {ticker} from watch'
+            if ' ' not in ticker:
+                held_lengths[len(ticker)] += 1
+            event(f'a ticker of {ticker.count(" ") + 1} word(s)')
+
+    check()
+    for size in range(2, MAX_TICKER + 1):
+        assert held_lengths[size] >= examples, f'a one-word ticker of {size} characters: {held_lengths}'
 
 
 def test_for_all_tickers_with_a_dot_remove_of_any_part_removes_nothing(db, capsys, monkeypatch):
