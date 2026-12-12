@@ -71,6 +71,7 @@ WHAT IS STATED
     the file at its default path and named by TRADER_CONFIG.
     Through the service's own entry point it is read at the same three moments.
     It is generated as well: a property whose every example is in that state.
+    And the risk limits written are read on the gate of a service that is in it.
 
 Nothing here connects to anything; the Trader is constructed and never started.
 That one class is the exception, and says so: there the Trader's own ``connect()`` runs, on
@@ -951,6 +952,10 @@ def started_by_its_entry_point(stage, reading) -> list:
 #
 #     however the three keys are    generated: EVERY example in that state - each key in any of
 #     stated in that state          the four places, any spelling of off, any amounts
+#
+#     the risk limits               the limits written are the limits the gate judges with in
+#                                   that state too, at the three MOMENTS - a state that no other
+#                                   start which reads a gate's limits is in
 
 # What an operator who arms the tier and nothing else has: the tier's variable ALONE, over the
 # shipped template - whose gate is off, whose threshold is 0 and whose time-to-live is a day.
@@ -1380,6 +1385,31 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                 f'{how}{", TRADER_CONFIG naming the file" if by_trader_config else ""}: the service on {trader.ib_account} was '
                 f'constructed holding (gate, threshold, time-to-live) = {constructed} and is UP holding {what_it_holds(trader)}')
             assert not gate_is_on(trader) and not tier_is_off(trader)
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('by_trader_config', [False, True], ids=['the file at its default path', 'TRADER_CONFIG names the file'])
+    def test_started_by_its_entry_point_with_the_tier_on_beside_a_gate_that_is_off_the_gate_judges_with_the_limits_written(
+            self, site, tmp_path_factory, how, by_trader_config):
+        """``test_started_by_its_entry_point_the_limits_written_are_still_the_limits_the_gate_judges_with``
+        in that state: at each of the three MOMENTS the service is in it, and its gate holds
+        exactly the limits written. Every other start of this file that reads a gate's limits
+        has the shipped policy - the tier off - so limits put back to the code defaults where
+        the tier is on beside a gate that is off were read by nothing."""
+        template, path = site
+        told_the_limits = ({**template, SECTION: STRICT_LIMITS}, path)
+        stated = THE_TIER_AND_THE_TIME_TO_LIVE_TIGHTENED
+        with a_place_to_start(told_the_limits, tmp_path_factory, how, stated, by_trader_config) as stage:
+            read = started_by_its_entry_point(stage, lambda trader: (
+                gate_is_on(trader), tier_is_off(trader), dataclasses.asdict(trader.risk_gate.limits)))
+            assert on_the_account_it_was_told(stage.trader, how)
+            for moment, (gate_on, tier_off, held) in read:
+                assert not gate_on and not tier_off, f'{how}: {moment} the service was not in that state'
+                judged_with_another = {name: (held[name], written) for name, written in STRICT_LIMITS.items()
+                                       if held[name] != written}
+                assert held == STRICT_LIMITS, (
+                    f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
+                    f'the service on {stage.trader.ib_account}, its tier on beside a gate that is off, {moment} judges with '
+                    f'a limit that is not the one written - (in force, written) = {judged_with_another}')
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
