@@ -20,8 +20,9 @@ import datetime as dt
 import math
 
 import pytest
+from ib_async.ticker import MarketDataType
 
-from snapshot_path_harness import OUT_MKT_DATA, Wire, now, run_virtual, stock
+from snapshot_path_harness import LIVE_SIZE_TICKS, OUT_MKT_DATA, Wire, now, run_virtual, stock
 from trader.common.ib_compat import new_ticker
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.objects import TickList
@@ -335,9 +336,10 @@ def test_a_request_for_generic_ticks_is_never_answered_from_the_live_ticker_with
 
 # --------------------------------------------------------------------------- what a quote holds beside its quote
 # A Ticker carries more than bid, ask, last and close. What the rest holds is what an order path finds if it reaches
-# past the quote, and tests/invariants/test_no_quote_is_not_a_price.py sends its orders on Tickers that hold exactly
-# these things: nothing; the instrument's minimum tick; IBKR's -1 in the previous quote. Each is shown here as
-# ib_async itself leaves it, from the messages IBKR sends.
+# past the quote, and tests/invariants/test_no_quote_is_not_a_price.py sends its orders on Tickers that hold these
+# things: nothing; the instrument's minimum tick; IBKR's -1 in the previous quote. Each is shown here as ib_async
+# itself leaves it, from the messages IBKR sends. (What comes WITH a quote - the sizes, the volume, the time of
+# the answer - has the section after this one.)
 OTHER_PRICES = ('prevBid', 'prevAsk', 'prevLast', 'open', 'high', 'low', 'vwap', 'markPrice')
 
 
@@ -410,6 +412,164 @@ def test_a_side_that_comes_in_after_no_quote_has_ibkrs_minus_one_as_its_previous
     # ... and that Ticker is what a quote for the instrument hands to an order path
     assert answer is live and (answer.prevBid, answer.prevAsk, answer.minTick) == (-1, -1, 0.01)
     assert all(math.isnan(getattr(answer, name)) for name in ('vwap', 'markPrice')), 'nobody asked for either'
+
+
+# --------------------------------------------------------------------------- what comes WITH a quote
+# The three things above are beside the quote. These come with it, and nobody has to ask for them: IBKR sends the
+# size of a side in the message that carries its price, and the day's volume beside the last trade. "No quote on
+# this side" is a price of -1 WITH A SIZE OF 0 (trader/sdk.py, normalize_ib_quote, has it from a closed ASX name,
+# 2026-11-05). And ib_async keeps a record of the answer itself: when the packet arrived, and what kind of data
+# IBKR said this is. An order path that reaches past the quote finds all of it, and
+# tests/invariants/test_no_quote_is_not_a_price.py sends its orders on Tickers that hold it as it is left here.
+SIZES = dict(bid=300.0, ask=700.0, last=200.0)                          # no two alike, and none of them 100
+SIZES_AND_VOLUME = ('bidSize', 'askSize', 'lastSize', 'volume')
+
+
+def test_a_quote_holds_the_size_ibkr_sends_with_each_side_and_the_days_volume():
+    """A first snapshot of a name with a book and a last trade. The quote
+    path asks for no generic tick, and the Ticker that comes back holds the
+    size of each side beside its price, and the day's volume."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        req_id, ticker = await _answered(wire, pending, MSFT.conId, sizes=SIZES,
+                                         bid=410.10, ask=410.30, last=410.25, close=407.80, volume=5_400.0)
+        return wire, req_id, ticker
+
+    wire, req_id, ticker = run_virtual(main)
+    assert wire.sent() == [('type', 1), ('request', req_id, MSFT.conId, True, '')], 'a snapshot, and no generic tick'
+    assert (ticker.bid, ticker.bidSize) == (410.10, 300.0)
+    assert (ticker.ask, ticker.askSize) == (410.30, 700.0)
+    assert (ticker.last, ticker.lastSize) == (410.25, 200.0)
+    assert ticker.volume == 5_400.0
+
+
+def test_no_quote_on_a_side_is_minus_one_with_a_size_of_zero_and_a_name_that_has_not_traded_has_a_volume_of_zero():
+    """After the close a live stream holds -1 with a size of 0 on both sides
+    of its book, beside the day's last trade, the size of that trade and the
+    day's volume. A first snapshot of a name with a bid and nothing else
+    holds the bid with its size, -1 with a size of 0 on the ask and in the
+    last trade, and a volume of 0. A size of 0 is a number, not a missing
+    one - it is what IBKR says about that side."""
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        live = wire.ib.ticker(AAPL)
+        wire.quote(stream, sizes=SIZES, bid=-1, ask=-1, last=348.56, close=349.46, volume=59_854.0)
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.05)
+        wire.quote(wire.request_id(MSFT.conId), sizes=SIZES, bid=410.10, ask=-1, last=-1, close=-1, volume=0.0)
+        return live, await wire.rx.get_snapshot(AAPL), await pending
+
+    live, answer, first = run_virtual(main)
+    assert (live.bid, live.bidSize, live.ask, live.askSize) == (-1, 0, -1, 0), 'no book: -1 with a size of 0, twice'
+    assert (live.last, live.lastSize, live.volume) == (348.56, 200.0, 59_854.0)
+    assert answer is live, 'and that Ticker is what a quote for the instrument hands to an order path'
+    assert (first.bid, first.bidSize) == (410.10, 300.0)
+    assert (first.ask, first.askSize, first.last, first.lastSize) == (-1, 0, -1, 0)
+    assert (first.close, first.volume) == (-1, 0.0)
+    assert not any(math.isnan(getattr(ticker, name)) for ticker in (live, first) for name in SIZES_AND_VOLUME), (
+        'a size IBKR has sent is unset')
+
+
+def test_a_zero_on_a_side_of_the_book_is_a_price_only_when_a_size_came_with_it():
+    """A zero can arrive as a price. ib_async shows a bid or an ask of 0 as
+    it came when it came with a size; with a size of 0 it reads the pair as
+    "no quote" and shows IBKR's -1. So a Ticker that holds a zero on a side
+    of its book holds a size beside it. A last trade of 0 with no size, and
+    a previous close of 0, stay as they came."""
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        wire.quote(stream, sizes=dict(bid=300.0, ask=0.0, last=0.0), bid=0.0, ask=0.0, last=0.0, close=0.0, volume=0.0)
+        return wire.ib.ticker(AAPL)
+
+    live = run_virtual(main)
+    assert (live.bid, live.bidSize) == (0.0, 300.0), 'a bid of 0 for 300: shown as it came'
+    assert (live.ask, live.askSize) == (-1, 0), 'an ask of 0 for nothing: shown as no quote'
+    assert (live.last, live.lastSize, live.close, live.volume) == (0.0, 0.0, 0.0, 0.0)
+
+
+def test_a_ticker_that_ibkr_has_answered_holds_when_and_what_kind_and_one_it_has_not_holds_neither():
+    """ib_async keeps more of an answer than its numbers: when the packet
+    arrived (as a time and as a timestamp), the kind of data IBKR said this
+    is, the exchange map and the snapshot permissions that come with the
+    minimum tick, and the flags of the last price tick. None of it is a
+    price - it says that IBKR has spoken, not what a share costs. The empty
+    Ticker the direct order path puts in place of a request that failed
+    (``new_ticker``) holds none of it, and no size."""
+    async def main():
+        wire = Wire()
+        pending = asyncio.ensure_future(wire.rx.get_snapshot(MSFT))
+        await asyncio.sleep(0.05)
+        req_id = wire.request_id(MSFT.conId)
+        wire.receive(wire.type_frame(req_id, 1), wire.request_params_frame(req_id, '0.01'),
+                     *wire.quote_frames(req_id, sizes=SIZES, bid=410.10, ask=-1, last=-1, close=-1, volume=0.0))
+        return wire.ib.wrapper.lastTime, await pending
+
+    received, ticker = run_virtual(main)
+    assert ticker.time == received, 'stamped with the time ib_async read the packet'
+    assert isinstance(ticker.timestamp, float)
+    assert ticker.marketDataType == MarketDataType.LIVE
+    assert (ticker.minTick, ticker.bboExchange, ticker.snapshotPermissions) == (0.01, 'a60001', 3)
+    assert ticker.tickAttrib is not None
+    # ... beside a quote that is one real side: nothing above is a price of it
+    assert (ticker.bid, ticker.ask, ticker.last, ticker.close) == (410.10, -1, -1, -1)
+    empty = new_ticker(MSFT)
+    assert (empty.time, empty.timestamp, empty.marketDataType, empty.tickAttrib) == (None, None, None, None)
+    assert (empty.bboExchange, empty.snapshotPermissions) == ('', 0)
+    assert all(math.isnan(getattr(empty, name)) for name in SIZES_AND_VOLUME + ('minTick',))
+
+
+def test_a_stream_on_which_ibkr_says_the_quote_twice_holds_it_as_its_previous_quote_sizes_and_all():
+    """Each tick for a side moves what the side held to its previous quote,
+    the size with the price - also when the tick says the same again. So
+    after the close, once "no quote" has been said twice, a side holds -1
+    with a size of 0 and has -1 with a size of 0 behind it; and a last trade
+    that is repeated is its own previous one."""
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        live = wire.ib.ticker(AAPL)
+        for _ in range(2):
+            wire.quote(stream, sizes=SIZES, bid=-1, ask=-1, last=348.56, close=349.46, volume=59_854.0)
+        return live
+
+    live = run_virtual(main)
+    assert (live.bid, live.bidSize, live.prevBid, live.prevBidSize) == (-1, 0, -1, 0)
+    assert (live.ask, live.askSize, live.prevAsk, live.prevAskSize) == (-1, 0, -1, 0)
+    assert (live.last, live.lastSize, live.prevLast, live.prevLastSize) == (348.56, 200.0, 348.56, 200.0)
+
+
+def test_a_size_that_comes_alone_is_written_beside_whatever_price_is_there():
+    """IBKR sends a size without a price when only the size has changed. A
+    size of 0 for a side of the book empties it: ib_async shows -1 with a
+    size of 0. The next size that comes alone is written beside that -1 -
+    "no quote", for 500 - and a last-trade size of 0 is written beside a
+    real last trade. So the sizes in a Ticker are not always the sizes of
+    the prices next to them: a size says nothing about what a share costs,
+    and not even whether the side has a price."""
+    async def main():
+        wire = Wire()
+        stream = wire.open_stream(AAPL)
+        live = wire.ib.ticker(AAPL)
+
+        def bid_and_last():
+            return live.bid, live.bidSize, live.last, live.lastSize
+
+        wire.quote(stream, sizes=SIZES, bid=348.43, ask=348.55, last=348.56, close=349.46, volume=59_854.0)
+        a_book = bid_and_last()
+        wire.receive(wire.size_frame(stream, LIVE_SIZE_TICKS['bid'], 0.0))
+        emptied = bid_and_last()
+        wire.receive(wire.size_frame(stream, LIVE_SIZE_TICKS['bid'], 500.0),
+                     wire.size_frame(stream, LIVE_SIZE_TICKS['last'], 0.0))
+        return a_book, emptied, bid_and_last(), await wire.rx.get_snapshot(AAPL) is live
+
+    a_book, emptied, afterwards, handed_to_an_order_path = run_virtual(main)
+    assert a_book == (348.43, 300.0, 348.56, 200.0)
+    assert emptied == (-1, 0, 348.56, 200.0), 'a size of 0 alone: the bid is shown as no quote'
+    assert afterwards == (-1, 500.0, 348.56, 0.0), 'a real size beside -1, and a size of 0 beside a real last trade'
+    assert handed_to_an_order_path
 
 
 # --------------------------------------------------------------------------- owner decision 14, as the code stands
