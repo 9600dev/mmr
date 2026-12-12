@@ -49,8 +49,10 @@ The file has five parts:
 4. the defects of this block, pinned as strict xfails: BUG-56, and two the
    gap register does not hold ('WP-04 finding 1': one approval is spent once
    per spelling of its id; 'WP-04 finding 3': a request that matches and
-   cannot be placed spends the approval) - and BUG-59, fixed since (fix unit
-   U01), whose two pins stand there as ordinary regression tests;
+   cannot be placed spends the approval) - and, on the direct door,
+   NEW-WP-04-2 (a direct order that names no size is refused for an FX rate
+   that is not missing) - and BUG-59, fixed since (fix unit U01), whose two
+   pins stand there as ordinary regression tests;
 5. the pure module itself: which flag each difference turns off, and what it
    hands back when a condition cannot be evaluated.
 
@@ -3337,6 +3339,46 @@ async def test_a_request_cannot_make_its_order_cheaper_by_what_its_own_contract_
     assert (forged.conId, forged.symbol, forged.secType) == (honest.conId, honest.symbol, honest.secType)
     result, sent = await _send_understated(tmp_path, case, forged)
     assert not result.is_success() and sent == [], (label, sent)
+
+
+# -- ... and one on the direct door, found while its gate was being run for every shape of order ----
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('required,refusal', [
+    (False, 'equity_amount or quantity need to be specified'),
+    (True, 'Cannot size base-currency amount: FX rate unavailable'),
+], ids=['approvals not required', 'approvals required'])
+async def test_today_a_direct_order_that_names_no_size_is_refused_in_two_wordings(tmp_path, required, refusal):
+    """Today's two answers to the same request - a direct order with neither a quantity nor an
+    amount - pinned by name: they describe what is there, they do not endorse the second.
+    Nothing is sent either way, on an account whose rate for the instrument's currency is 1.40."""
+    trader = _approval_trader(tmp_path, base='CAD', rates={'USD': 1.40})
+    trader.require_proposal_approval = required
+    try:
+        assert trader.convert_notional(1.0, 'USD') == pytest.approx(1.40)       # the rate is there to be read
+        result = await TraderServiceApi(trader).place_order_simple(_audit(), 'BUY', None, None, 10.5)
+        assert not result.is_success() and _nothing_reached_the_broker(trader)
+        assert refusal in str(result.error), result.error
+    finally:
+        _close(trader)
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    'NEW-WP-04-2: where approvals are required, a direct order that names neither a quantity nor an amount '
+    'is refused as "Cannot size base-currency amount: FX rate unavailable" although the rate was read and '
+    'is not the reason (trader_service_api.py:161 tests the rate and the missing amount in one condition)'))
+@pytest.mark.asyncio
+async def test_a_direct_order_that_names_no_size_is_not_refused_for_a_missing_fx_rate(tmp_path):
+    """The refusal is right; the reason it gives is not. An operator told that the FX rate is
+    unavailable looks at the account's exchange rates, which are fine: the request named no size,
+    which is what the same request is told where approvals are not required."""
+    trader = _approval_trader(tmp_path, base='CAD', rates={'USD': 1.40})
+    try:
+        result = await TraderServiceApi(trader).place_order_simple(_audit(), 'BUY', None, None, 10.5)
+        assert not result.is_success() and _nothing_reached_the_broker(trader)
+        assert 'FX rate' not in str(result.error), result.error
+    finally:
+        _close(trader)
 
 
 # --------------------------------------------------------------------------- 5. the pure module
