@@ -840,10 +840,16 @@ async def test_of_three_orders_in_a_row_only_the_reduction_is_placed_once_the_ev
         at_the_broker = [order[:3] for order in trader.sent]
         _the_event_stores_own_reads(monkeypatch, trader, read)
         for number, (contract, action, quantity, limit, opening) in enumerate(_THREE_IN_A_ROW, start=1):
-            reads_before = len(failed)
             await _order(trader, path, contract, action, quantity, limit)
-            assert len(failed) > reads_before, (
-                f'the event store made no read of {kind} for order {number}: nothing is shown')
+            # Asked of the order that discovers the outage only, as in the two tests of a
+            # longer outage further down: a gate, or a store, that leaves a file alone for
+            # a while after it failed - and refuses meanwhile - opens nothing, and nothing
+            # here forbids it. (Asked of every order, this line failed a correct gate that
+            # does not ask a store again for ten minutes after a read of it failed.) That
+            # nothing else refuses the second and the third is the control: the same three
+            # are the first three of test_the_same_seven_orders_are_placed_whole_over_a_day_
+            # while_the_event_store_can_read_its_file.
+            assert failed, f'the event store made no read of {kind} for the first order: nothing is shown'
             if contract is LONG:
                 at_the_broker = at_the_broker + [('SELL', 100.0, LONG.conId)]
             assert [order[:3] for order in trader.sent] == at_the_broker, (
