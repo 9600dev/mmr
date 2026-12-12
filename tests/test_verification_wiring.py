@@ -100,7 +100,7 @@ _ORACLE_EXCLUSIONS = {
     #       whole oracle kills). The survivors are x_disqualifies__mutmut_4 and
     #       _8, split(':', 1) -> split(':') and -> split(':', 2); element [0] is
     #       the same for any maxsplit >= 1, so nothing can tell them apart, and
-    #       the three files, run against each by hand, do not (472 passed and
+    #       the three files, run against each by hand, do not (474 passed and
     #       20 expected failures, each time).
     #   reduction_capacity.py  46 killed, 0 survived: nothing is left to kill.
     # For the other modules they execute nothing was measured this time
@@ -115,6 +115,18 @@ _ORACLE_EXCLUSIONS = {
     # it (MUTANT_UNDER_TEST in mutants/, or the change by hand in a scratch
     # copy), and take a file off this list only if it kills what nothing
     # cheaper does.
+    #
+    # Corrected, and measured once more, later on 2026-12-13 (second round of
+    # that follow-up). The figure in the gate_evidence.py entry read "472
+    # passed" and did not reproduce: the three files held 494 tests, and
+    # against either survivor applied by hand they give what the unmodified
+    # tree gives - 474 passed and 20 expected failures. The second round then
+    # added 106 tests to two of the three (sections F and G of
+    # test_direct_gate_moving_position.py, H and I of test_gates_both_paths.py):
+    # 600 tests, 580 passed and 20 expected failures on the unmodified tree and
+    # against each survivor, in 1.3 times the seconds again (366 s -> 478 s, the
+    # runs side by side). The cost stated above has grown; nothing else in it
+    # has changed.
     'tests/invariants/test_direct_gate_moving_position.py',
     'tests/invariants/test_expressive_gate_split.py',
     'tests/invariants/test_gates_both_paths.py',
