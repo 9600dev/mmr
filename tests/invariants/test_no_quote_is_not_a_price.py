@@ -616,6 +616,79 @@ def test_an_amount_of_40_in_a_currency_pair_is_never_6153_euros_because_ibkr_sen
     assert len(placed) == 1 and 1 <= placed[0] <= 25, f'{side} 40 of EUR.JPY on 245.54 x 246.77: {placed} {refusal}'
 
 
+# The named orders once more, whatever else the Ticker holds: the two above sent their orders with nothing beside
+# the quote. With them, on the 1,000,000 account, three that only another field of the Ticker makes wrong:
+#   * a name that has not traded and has one side - IBKR's -1 in the rest of its quote. A sizing that goes on to
+#     the previous close for want of something it asked first finds -1 there, and at 1.00 a share the 2,000 are
+#     2,000 shares: 80,000 at the limit, inside the cap, and 79,800 at the one real price there is;
+#   * an amount of 50 at a limit of 10.00. At the stock's minimum tick, a cent, 50 are 5,000 shares: 50,000 at the
+#     limit, inside the cap, and some 200,000 at the prices the quote holds. (The order of 2,000 at 40.00 cannot
+#     show that: at a cent a share it is 8,000,000 at its limit, and the cap refuses it.)
+#   * the pair, which no cap stands behind: at its minimum tick, 0.005 yen a euro, an amount of 40 is 1,230,769
+#     euros.
+# (instrument, order type, side, quote, amount, limit, the most the amount buys at a real price of that quote, and
+#  the stand-in price the order is here for: sized at it, and valued at its limit, it is inside the 100,000 cap)
+THE_NAMED_ORDERS = [
+    *[pytest.param('a stock', 'LIMIT', *row.values, 2_000.0, 40.00, 50, 1.00, id=f'2000-at-40-{row.id}')
+      for row in NO_BOOK],
+    *[pytest.param(PAIR, order_type, *row.values, 40.0, 246.15, 25, 1.00,
+                   id=f'40-in-the-pair-{order_type.lower()}-{row.id}')
+      for row in NO_BOOK_IN_THE_PAIR for order_type in ('MARKET', 'LIMIT')],
+    pytest.param('a stock', 'LIMIT', 'BUY', dict(bid='low', ask='-1', last='-1', close='-1'), 2_000.0, 40.00, 50,
+                 1.00, id='2000-at-40-buy-a-bid-and-nothing-else'),
+    pytest.param('a stock', 'LIMIT', 'SELL', dict(bid='-1', ask='low', last='-1', close='-1'), 2_000.0, 40.00, 49,
+                 1.00, id='2000-at-40-sell-an-ask-and-nothing-else'),
+    pytest.param('a stock', 'LIMIT', 'BUY', dict(bid='low', ask='-1', last='low', close='low'), 50.0, 10.00, 1,
+                 0.01, id='50-at-10-buy-no-ask'),
+    pytest.param('a stock', 'LIMIT', 'SELL', dict(bid='-1', ask='low', last='low', close='low'), 50.0, 10.00, 1,
+                 0.01, id='50-at-10-sell-no-bid'),
+    pytest.param(PAIR, 'MARKET', 'BUY', dict(bid='low', ask='-1', last='-1', close='-1'), 40.0, 246.15, 25, 0.005,
+                 id='40-in-the-pair-market-buy-a-bid-and-nothing-else'),
+    pytest.param(PAIR, 'LIMIT', 'SELL', dict(bid='-1', ask='low', last='-1', close='-1'), 40.0, 246.15, 24, 0.005,
+                 id='40-in-the-pair-limit-sell-an-ask-and-nothing-else'),
+]
+
+
+@pytest.mark.parametrize('instrument, order_type, side, kinds, amount, limit, most, stand_in', THE_NAMED_ORDERS)
+def test_a_named_order_is_never_more_than_its_amount_buys_whatever_else_its_ticker_holds(
+        instrument, order_type, side, kinds, amount, limit, most, stand_in):
+    """Each order this section names, on the 1,000,000 account, in every one
+    of the twenty worlds: what reaches the broker is no more than the
+    amount buys at the best real price of the quote."""
+    _, quantity, unit = _instrument(instrument)
+    per_share = unit / quantity                              # base-currency value of one share at price 1
+
+    async def send(quote, filled):
+        trader, contract, _, _, _ = _world(instrument, quote, nav=NAV, beside=_beside_the_quote(instrument, filled))
+        try:
+            refusal = await _send(trader, contract, 'direct', side, None, amount=amount,
+                                  limit=limit if order_type == 'LIMIT' else None)
+            return [float(t.order.totalQuantity) for t in trader.placed], refusal
+        finally:
+            trader.order_tracker.close(timeout=1)
+
+    def buys(quote):
+        return max(amount // (price * per_share) for price in _real_prices(_quote_fields(instrument, quote), quote))
+
+    # the fixture is what it says
+    assert buys(kinds) == most, f'the quote: {amount:,.0f} is {most} at its best real price'
+    assert amount // (stand_in * per_share) > most, f'the row: sized at {stand_in} the order is more than that'
+    assert instrument == PAIR or amount / stand_in * limit <= CAP, (
+        f'the order: sized at {stand_in} a share it is still inside the position cap at its limit')
+    real = _real_prices(_quote_fields(instrument, kinds), kinds)
+    for world, filled in {**EVERY_ORDER_IS_SENT_IN, **ONE_FIELD_AT_A_TIME}.items():
+        placed, refusal = asyncio.run(send(kinds, filled))
+        assert sum(placed) <= most, (
+            f'{side} {placed} {instrument} ({order_type}) reached the broker for an amount of {amount:,.0f}: at the '
+            f'real prices of its quote that is {[round(sum(placed) * p * per_share) for p in real]} ({kinds}; '
+            f'beside its quote the Ticker held: {world})')
+    # ... and with a book on both sides the same order is sized on it and sent
+    book = {**kinds, 'bid': 'low', 'ask': 'low'}
+    placed, refusal = asyncio.run(send(book, ()))
+    assert len(placed) == 1 and 1 <= placed[0] <= buys(book), (
+        f'{side} {amount:,.0f} of {instrument} ({order_type}) on a book: {placed} {refusal}')
+
+
 # ... and when the direct path has no quote at all. Every world above answers the request for a snapshot. The
 # request can also fail - market data dark (IB 10197), a venue with delayed data only, a request nobody answers -
 # and the direct path then goes on with an empty quote in its place whenever the order carries a limit: the
