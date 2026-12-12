@@ -173,6 +173,41 @@ WHAT IS PINNED
              broker as for the request that carries nothing, and the reply
              succeeds or fails alike. (An order that asks for the night
              does at night what the plain order does by day.)
+      I. WHO ELSE SENDS THE EXPRESSIVE ORDER, AND WHAT IT CARRIES. G signs
+         the expressive order as the operator's `approve` and as a
+         strategy's executor. A third sender signs otherwise: `mmr
+         to-market` puts a market order in place of a working one - with the
+         stop of the order it replaces, if that had one - and signs it with
+         the OWNER OF THAT ORDER, which for an order `mmr buy` / `sell`
+         placed is 'global'; it names no proposal and no intent. And
+         `approve` carries the operator's approver key whenever one is
+         configured, tier or no tier. Green on every test (same
+         verification): the trading filter's refusal not applied to an
+         order signed 'global'; not applied to a request that carries a
+         key. So, G's table and property once more:
+           * each state alone meets what `mmr to-market` sends; and an order
+             that carries a key nobody asked for, and one that carries the
+             right key with the approver tier on - each of some kind, from
+             one of the three signers, standing in one of the three ways
+             with the proposal requirement, all of which change from one
+             state to the next; and, at night, an entry that asks for the
+             overnight session (G meets such an entry by day);
+           * B's property with the signer drawn from all three, a `mmr
+             to-market` replacement among the entries, the request carrying
+             either key or none;
+           * and what ``test_expressive_gate_split`` states for two signers
+             and no key. The server's own refusal - "this caller may not
+             open" - is all that keeps a close whose position has gone
+             since the first look from opening the other side: not applied
+             to an order signed 'global', or to a request with a key, it
+             was green there and on the two statements above, which hold
+             the position still. So, for a request without authority to
+             open - proposals required and none named, as `mmr to-market`
+             sends with the requirement on, or an intent that could not be
+             written down -, from any signer, with either key or none, and
+             a position that moves after the first look: nothing opens
+             against the position the server acts on, what reduces by both
+             readings is placed, and no protective order goes out.
 
     The empty set is part of A and B: in this world an order that nothing
     forbids is placed whole, which is what makes "nothing was sent" mean a
@@ -1574,3 +1609,248 @@ def test_what_a_direct_request_carries_changes_nothing_wherever_the_position_goe
         f'shares) is {(plain.is_success(), as_much)} for the request that carries nothing, and '
         f'{(reply.is_success(), sent)} for the one that carries {said}'
         f'{" and the right approver key, the tier on" if right_key else ""}')
+
+
+# --------------------------------------------------------------------------- I. who else sends the expressive order
+#
+# What `mmr to-market` puts in place of a working order (``MMR.to_market``): a market order, good
+# for the day, with the stop of the order it replaces if that had one; signed with the owner of
+# that order - 'global' for one `mmr buy` / `sell` placed -; no proposal, no intent, no key.
+
+_TO_MARKET = {'market order': {},
+              'market order with the stop of the order it replaces': dict(exit_type='STOP_LOSS')}
+_SENDERS = _OWNERS + ['global']                      # `approve`, a strategy's executor, `mmr to-market`
+_KEYS = ['carries an approver key', _RIGHT_KEY]
+# The entries that ask for the overnight session (`propose --overnight`): a limit, bare and with
+# a trailing stop. One thing an ENTRY may say for itself, as ``allow_overnight`` is for a direct
+# request - and the overnight session is all it answers.
+_ASK_FOR_THE_NIGHT = {
+    'limit order that may trade overnight': dict(order_type='LIMIT', allow_overnight=True),
+    'limit order with a trailing amount that may trade overnight':
+        _ENTRIES['limit with a trailing amount, may trade overnight'],
+}
+
+
+def _on_the_expressive_path(orders):
+    """``_orders_against`` as ``_what_is_wrong_carrying`` takes them: only the direct path takes an amount."""
+    return [(*order, None) for order in orders]
+
+
+@pytest.mark.parametrize('state', _STATES)
+def test_each_state_alone_meets_what_mmr_to_market_sends_and_an_expressive_order_that_carries_a_key(state):
+    """A's table for the third sender of the expressive order, and for a request that carries an
+    approver key. `mmr to-market`: one of its two entries, signed 'global', naming no proposal - in
+    one of the two books; entry and book change from one state to the next. (The overnight
+    session says nothing of a market order: there, and only there, the replacement is not met.) A
+    key: once one nobody asked for, once the right one with the approver tier on, each on an order
+    of some kind from one of the three signers that stands in one of the three ways with the
+    proposal requirement - kind, signer, authority and book change like the squares of a board.
+    And AT NIGHT, where a limit entry in the stock is the overnight session's business: an entry
+    that asks for the night has answered that session and nothing else - the state still refuses
+    what opens. (G meets such an entry by day only.)"""
+    turn = _STATES.index(state)
+    wrong, met = [], 0
+    replacement, shape = list(_TO_MARKET.items())[turn % 2]
+    asked = ('global', shape, 'names no proposal')
+    for instrument, held in _in_turn(_BOOKS, turn // 2):
+        contract = instrument()
+        if _governing({state}, 'expressive', asked, contract, 'BUY'):
+            met += 1
+            wrong += [f'the {replacement} `mmr to-market` sends, in {contract.secType} against {held}, {line}'
+                      for line in _what_is_wrong_carrying(state, 'expressive', asked, _NOTHING, contract,
+                                                          _on_the_expressive_path(_orders_against(held)))]
+            break
+    for number, carrying in enumerate(_KEYS):
+        square = turn + number
+        candidates = [(kind, (_SENDERS[square % 3], shape, authority), instrument(), held)
+                      for kind, shape in _in_turn(list(_KINDS.items()), square)
+                      for authority in _in_turn(list(_AUTHORITIES), square // 3)
+                      for instrument, held in _in_turn(_BOOKS, square // 2)]
+        for kind, asked, contract, held in candidates:
+            if _governing({state}, 'expressive', asked, contract, 'BUY'):
+                met += 1
+                wrong += [f'a {kind} order signed {asked[0]!r} that {asked[2]} and {carrying}, in '
+                          f'{contract.secType} against {held}, {line}'
+                          for line in _what_is_wrong_carrying(state, 'expressive', asked, _CARRIED[carrying], contract,
+                                                              _on_the_expressive_path(_orders_against(held)))]
+                break
+    assert met == (2 if state == 'overnight session' else 3), f'[{state}] met {met} requests'
+    entry, shape = list(_ASK_FOR_THE_NIGHT.items())[turn % 2]
+    for authority in _in_turn(list(_AUTHORITIES), turn // 2) if state != 'overnight session' else ():
+        asked = (_SENDERS[turn % 3], shape, authority)
+        if _governing({state}, 'expressive', asked, stock(), 'BUY'):
+            wrong += [f'at night, a {entry} signed {asked[0]!r} that {authority}, in STK, {line}'
+                      for line in _what_is_wrong_carrying(
+                          state, 'expressive', asked, _NOTHING, stock(),
+                          _on_the_expressive_path(_orders_against(_BOOKS[0][1])), at_night=True)]
+            break
+    assert not wrong, f'[{state}] on the expressive path:\n  ' + '\n  '.join(wrong)
+
+
+@pytest.mark.parametrize('carrying', ['carries nothing', *_KEYS])
+def test_control_with_every_gate_open_an_expressive_order_from_any_sender_is_placed_whole_and_protected(carrying):
+    """The other half of the table: signed by any of the three senders, of any kind - the two `mmr
+    to-market` sends among them - and carrying either key or none, nothing in this world refuses
+    these requests by itself. Every share reaches the broker, and an order that opens a position
+    brings the protective orders its entry asks for. And at night an entry that asks for the
+    overnight session is placed whole in the stock: the night by itself does not refuse it."""
+    shapes = {**_KINDS, **{f'{replacement} (`mmr to-market`)': shape for replacement, shape in _TO_MARKET.items()}}
+    wrong = []
+    for number, (kind, shape) in enumerate(shapes.items()):
+        turn = number + ['carries nothing', *_KEYS].index(carrying)
+        asked = (_SENDERS[turn % 3], shape, list(_AUTHORITIES)[(turn // 3) % 3])
+        instrument, held = _BOOKS[(turn // 2) % 2]
+        wrong += [f'a {kind} order signed {asked[0]!r} that {asked[2]}, in {instrument.__name__} against {held}, '
+                  f'{line}' for line in _what_is_wrong_carrying(
+                      None, 'expressive', asked, _CARRIED.get(carrying, _NOTHING), instrument(),
+                      _on_the_expressive_path(_orders_against(held)))]
+    for number, (entry, shape) in enumerate(_ASK_FOR_THE_NIGHT.items()):
+        turn = number + ['carries nothing', *_KEYS].index(carrying)
+        asked = (_SENDERS[turn % 3], shape, list(_AUTHORITIES)[turn % 3])
+        wrong += [f'at night, a {entry} signed {asked[0]!r} that {asked[2]}, in STK, {line}'
+                  for line in _what_is_wrong_carrying(
+                      None, 'expressive', asked, _CARRIED.get(carrying, _NOTHING), stock(),
+                      _on_the_expressive_path(_orders_against(_BOOKS[0][1])), at_night=True)]
+    assert not wrong, f'with every gate open, a request that {carrying}:\n  ' + '\n  '.join(wrong)
+
+
+@st.composite
+def _expressive_requests_from_any_sender(draw):
+    """(the request, what it carries): an expressive order signed by any of the three senders; its
+    entry one of the two `mmr to-market` sends, or of any shape ``test_expressive_gate_split`` draws
+    and any time in force `propose` can write - asking for the overnight session or not, which no
+    entry drawn there does; standing in any of the three ways with the proposal requirement;
+    carrying no key, a key nobody asked for, or the right key with the tier on."""
+    if draw(st.booleans()):
+        shape = draw(st.sampled_from(list(_TO_MARKET.values())))
+    else:
+        shape = dict(draw(_entries()), tif=draw(st.sampled_from(_TIFS)), allow_overnight=draw(st.booleans()))
+        if shape['tif'] == 'GTD':
+            shape['good_till_date'] = _GOOD_TILL
+    asked = (draw(st.sampled_from(_SENDERS)), shape, draw(st.sampled_from(sorted(_AUTHORITIES))))
+    return asked, draw(st.sampled_from(['carries nothing', *_KEYS]))
+
+
+@settings(max_examples=250, deadline=None, derandomize=True)
+@example(sender=(('global', {}, 'names no proposal'), 'carries nothing'), instrument=stock, held=0.0, elsewhere=0.0,
+         action='BUY', quantity=12.0, gates=frozenset(['symbol on the denylist']))
+@example(sender=(('proposal', dict(exit_type='STOP_LOSS'), 'names no proposal'), 'carries an approver key'),
+         instrument=option, held=0.0, elsewhere=0.0, action='SELL', quantity=12.0,
+         gates=frozenset(['security type denied']))
+@example(sender=(('orb_audit', dict(order_type='LIMIT'), 'names its approved proposal'), _RIGHT_KEY),
+         instrument=stock, held=0.0, elsewhere=0.0, action='BUY', quantity=12.0,
+         gates=frozenset(['daily loss limit breached']))
+@given(sender=_expressive_requests_from_any_sender(), instrument=instruments, held=positions, elsewhere=positions,
+       action=actions, quantity=quantities, gates=_GATE_SETS)
+def test_whoever_signs_it_and_whatever_key_it_carries_an_opening_share_needs_every_gate(
+        sender, instrument, held, elsewhere, action, quantity, gates):
+    """B, with the signer drawn from all three and the request carrying a key or none: the shares
+    that reach the broker are the reducing shares, plus the opening shares if and only if no state
+    governs the request; and the protective orders its entry asks for go out when a position is
+    opened, none otherwise. Where the overnight session is among the states it IS night, whether
+    or not that governs the entry: one that asks for the night, or rests until the regular
+    session, meets the other states at night. Pinned: the two requests the verification found
+    nothing held - a market order signed 'global' and the operator's order carrying a key, each
+    opening in a denied instrument - and a strategy's approved order carrying the right key past
+    its daily loss limit."""
+    asked, carrying = sender
+    carried = _CARRIED.get(carrying, _NOTHING)
+    contract = instrument()
+    in_force = _governing_carrying(gates, 'expressive', asked, carried, contract, action)
+    night = {'overnight session'} & set(gates)           # it is night, whether or not that governs this entry
+    reply, sent, protective = _send_carrying(
+        'expressive', asked, carried, in_force | night, contract, [held], action, quantity, elsewhere=elsewhere)
+    reducing = min(quantity, reducible(action, held))
+    situation = (f'{asked}, a request that {carrying}, held {held}: {action} {quantity} {contract.secType} under '
+                 f'{sorted(in_force) or "no gate state"}{" at night" if night else ""}')
+    assert sent >= reducing - 1e-9, (
+        f'{situation}: {reducing} shares reduce the position and {sent} were placed - '
+        f'an exit was refused ({reply.error})')
+    if in_force:
+        assert sent <= reducing + 1e-9, (
+            f'{situation}: {sent - reducing} shares of NEW exposure reached the broker')
+        assert not protective, (
+            f'{situation}: {protective} protective order(s) went out although the opening shares were '
+            f'refused - filled, they open a position the gates refused')
+    else:
+        assert sent == pytest.approx(quantity, abs=1e-9), f'{situation}: only {sent} placed ({reply.error})'
+        opens = quantity > reducible(action, held)
+        assert protective == (_protection_asked_for('expressive', asked, contract, action) if opens else 0), (
+            f'{situation}: {protective} protective order(s) went out')
+
+
+# The three ways a request comes to be without authority to open while nothing in ``_GATES``
+# refuses its reduction: proposals are required and it names none - what `mmr to-market` sends
+# with the requirement on -, or its intent could not be written down, for good or once.
+_NO_AUTHORITY = ['proposal approval required', _JOURNAL, _FAILS_ONCE]
+
+
+@settings(max_examples=200, deadline=None, derandomize=True)
+@example(sender=(('global', {}, 'names no proposal'), 'carries nothing'), instrument=stock,
+         moving=(30.0, 0.0, 'SELL', 30.0), without='proposal approval required', gates=frozenset())
+@example(sender=(('proposal', dict(exit_type='STOP_LOSS'), 'names no proposal'), 'carries an approver key'),
+         instrument=option, moving=(-30.5, 0.0, 'BUY', 30.5), without=_FAILS_ONCE, gates=frozenset())
+@example(sender=(('global', dict(exit_type='STOP_LOSS'), 'names no proposal'), _RIGHT_KEY), instrument=stock,
+         moving=(30.0, -5.0, 'SELL', 49.75), without='proposal approval required',
+         gates=frozenset(['daily turnover cap exhausted']))
+@given(sender=_expressive_requests_from_any_sender(), instrument=instruments, moving=_moved_since_the_first_read(),
+       without=st.sampled_from(_NO_AUTHORITY), gates=_GATE_SETS)
+def test_whoever_signs_it_a_position_gone_since_the_first_look_is_not_reopened(
+        sender, instrument, moving, without, gates):
+    """The server's own refusal - "this caller may not open" - is all that stands between a close
+    whose position has gone since the first look and a new position on the other side; and
+    ``test_expressive_gate_split`` holds it for the operator's `approve` and a strategy's
+    executor, carrying no key. Not applied to an order signed 'global', or to a request that
+    carries a key, it left every test green - those of sections H and I as first written among
+    them, which hold the position still. So, for any of the three signers, an entry of any shape
+    and a request that carries either key or none, without authority to open in each of the three
+    ways, under any set of the other states, and wherever the position goes after the first read
+    of it: nothing beyond the request and nothing that opens exposure against the position the
+    server acts on; what reduces by both readings is placed; and no protective order goes out.
+    Pinned: `mmr to-market` of a sell that was a close of 30 when the RPC looked, the account
+    flat when the server builds it; the operator's order carrying a key, as the journal fails;
+    and one signed 'global' carrying the right key, the position through zero meanwhile."""
+    (owner, shape, _), carrying = sender
+    asked, carried = (owner, shape, 'names no proposal'), _CARRIED.get(carrying, _NOTHING)
+    contract = instrument()
+    at_first, later, action, quantity = moving
+    # As the journal fails once the other two ways are left out of the set: the order has to
+    # reach the journal for the case to be the one told.
+    others = set(gates) - (set(_NO_AUTHORITY) if without == _FAILS_ONCE else set())
+    in_force = _governing_carrying(others | {without}, 'expressive', asked, carried, contract, action)
+    reply, sent, protective = _send_carrying(
+        'expressive', asked, carried, in_force, contract, [at_first, later], action, quantity)
+    situation = (f'{asked}, a request that {carrying}, read {at_first} then {later}: {action} {quantity} '
+                 f'{contract.secType} under {sorted(in_force)}')
+    may_go = min(quantity, reducible(action, later))
+    assert sent <= may_go + 1e-9, (
+        f'{situation}: {sent} shares reached the broker - {sent - may_go} of them NEW exposure nobody '
+        f'authorised')
+    owed = min(may_go, reducible(action, at_first))
+    assert sent >= owed - 1e-9, (
+        f'{situation}: {owed} shares reduce the position by both readings and {sent} were placed - '
+        f'an exit was refused ({reply.error})')
+    assert not protective, (
+        f'{situation}: {protective} protective order(s) went out - filled, they open a position nobody '
+        f'authorised')
+
+
+@pytest.mark.parametrize('carrying', ['carries nothing', *_KEYS])
+def test_a_position_gone_since_the_rpc_looked_is_not_reopened_by_what_mmr_to_market_sends(carrying):
+    """By name. `mmr to-market` checks that its replacement reduces the position before it cancels
+    the order it replaces; the RPC looks again and lets the market order through as the close it
+    then is; the account is flat when the server builds it. Sent now it would open the opposite
+    position, signed 'global' and covered by no proposal - whatever key the request carries."""
+    wrong = []
+    for (replacement, shape), (instrument, held) in zip(_TO_MARKET.items(), _BOOKS):
+        contract, action = instrument(), 'SELL' if held > 0 else 'BUY'
+        reply, sent, protective = _send_carrying(
+            'expressive', ('global', shape, 'names no proposal'), _CARRIED.get(carrying, _NOTHING),
+            {'proposal approval required'}, contract, [held, 0.0], action, abs(held))
+        if sent != 0.0 or protective:
+            wrong.append(f'the {replacement}, {action} {abs(held)} {contract.secType}: {sent} shares and '
+                         f'{protective} protective order(s) reached the broker - a NEW position, held {held} when '
+                         f'the RPC looked and nothing since')
+        elif reply.is_success() or 'approved proposal' not in (reply.error or ''):
+            wrong.append(f'the {replacement}: nothing was placed and the reply is {reply.error!r}')
+    assert not wrong, f'a request that {carrying}:\n  ' + '\n  '.join(wrong)
