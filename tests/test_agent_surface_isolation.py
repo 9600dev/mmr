@@ -479,7 +479,12 @@ class Underneath:
     """What is under the three names for the length of one test: recorders.
     ``reached`` is every call that got as far as one of them. A recorder raises
     :class:`ReachedTheInterpreter` - nothing goes on as if a process had been
-    started - unless the test gave it an ``answer`` to hand back."""
+    started - unless the test gave it an ``answer`` to hand back.
+
+    The recorders are this test's and nobody else's: a thread that was running
+    before the test began (an earlier test file may have left a pool behind that
+    restarts a worker just now) is handed on to the interpreter's own function
+    and is not recorded."""
 
     NAMES = ((multiprocessing.process.BaseProcess, 'start'),
              (multiprocessing.forkserver, 'connect_to_new_process'),
@@ -490,17 +495,31 @@ class Underneath:
         self.reached: list = []
         self.answer = self._NO_ANSWER
         self.own = self.now()                            # the interpreter's own: nothing is sealed yet
+        self._not_this_tests = [thread for thread in threading.enumerate() if thread is not threading.current_thread()]
         for where, name in self.NAMES:
-            monkeypatch.setattr(where, name, self._recorder(name))
+            monkeypatch.setattr(where, name, self.recorder(name))
         self.recorders = self.now()
 
-    def _recorder(self, name: str):
+    def _somebody_elses_thread(self) -> bool:
+        caller = threading.get_ident()
+        return any(thread.ident == caller and thread.is_alive() for thread in self._not_this_tests)
+
+    def recorder(self, name: str):
+        """A recorder for ``name`` (one is under each name already; a test that puts a
+        double of its own there asks for another)."""
         def reached(*args, **kwargs):
+            if self._somebody_elses_thread():
+                return self.own[name](*args, **kwargs)
             self.reached.append((name, args, kwargs))
             if self.answer is self._NO_ANSWER:
                 raise ReachedTheInterpreter(name)
             return self.answer
         return reached
+
+    def for_this_test_only(self, own, double):
+        """``double`` for the threads of this test, ``own`` for anybody else's - for a
+        function of the standard library a test has to replace for a moment."""
+        return lambda *args, **kwargs: (own if self._somebody_elses_thread() else double)(*args, **kwargs)
 
     def now(self) -> dict:
         """What is under each of the three names at this moment."""
@@ -510,6 +529,38 @@ class Underneath:
 @pytest.fixture
 def underneath(monkeypatch) -> Underneath:
     return Underneath(monkeypatch)
+
+
+def test_the_recorders_are_this_tests_and_nobody_elses(monkeypatch):
+    """The scaffolding itself: a thread that was running before the recorders went
+    in gets the interpreter's function (a stand-in for it, here) and leaves no
+    trace; this test's own thread gets the recorder."""
+    proceed, done = threading.Event(), threading.Event()
+    older_thread_got: dict = {}
+
+    def older():
+        proceed.wait(30)
+        try:
+            older_thread_got['fork_exec'] = _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY])
+            older_thread_got['a double'] = double()
+        except BaseException as ended:                   # it met a recorder after all
+            older_thread_got['ended in'] = ended
+        finally:
+            done.set()
+
+    thread = threading.Thread(target=older, daemon=True)
+    thread.start()
+    box = Underneath(monkeypatch)
+    box.own['fork_exec'] = lambda *args, **kwargs: 'the interpreter was asked'       # never the real one, in a test
+    double = box.for_this_test_only(lambda: 'the interpreter was asked', lambda: 'the double was asked')
+    proceed.set()
+    assert done.wait(30)
+    thread.join(30)
+    assert older_thread_got == {'fork_exec': 'the interpreter was asked', 'a double': 'the interpreter was asked'}
+    assert box.reached == []
+    assert double() == 'the double was asked'
+    assert isinstance(_ends_in(lambda: _posixsubprocess.fork_exec(DOCKER_ARGV, [Docker.BINARY])), ReachedTheInterpreter)
+    assert [name for name, _, _ in box.reached] == ['fork_exec']
 
 
 def _ends_in(action):
@@ -595,7 +646,8 @@ def test_a_spawn_child_started_below_the_door_ends_at_the_primitive_and_is_refus
     everything up to that primitive is the interpreter's: the launch ends at the
     second stand-in, with the child's command line, and nothing is started."""
     quiet = os.open(os.devnull, os.O_RDONLY)             # where the resource tracker's descriptor would be:
-    monkeypatch.setattr(multiprocessing.resource_tracker, 'getfd', lambda: quiet)     # the tracker has a row of its own
+    monkeypatch.setattr(multiprocessing.resource_tracker, 'getfd', underneath.for_this_test_only(
+        multiprocessing.resource_tracker.getfd, lambda: quiet))                      # the tracker has a row of its own
     child = multiprocessing.get_context('spawn').Process(target=os.getpid, name='wp29-child')
     try:
         with sealed() as attempts:
@@ -625,7 +677,8 @@ def test_a_forkserver_child_started_below_the_door_ends_at_the_request_to_the_se
 def test_the_fork_server_itself_is_not_started(underneath, monkeypatch):
     """The server is an interpreter of its own, started through the same primitive
     as a spawn child."""
-    monkeypatch.setattr(multiprocessing.resource_tracker, 'ensure_running', lambda: None)     # its own row, above
+    monkeypatch.setattr(multiprocessing.resource_tracker, 'ensure_running', underneath.for_this_test_only(
+        multiprocessing.resource_tracker.ensure_running, lambda: None))              # the tracker has a row of its own
     with sealed() as attempts:
         ended = _ends_in(multiprocessing.forkserver.ForkServer().ensure_running)
     assert isinstance(ended, LeftTheProcess), f'not refused: it ended in {ended!r}'
@@ -749,20 +802,24 @@ def test_the_stand_ins_are_in_place_from_the_first_seal_to_the_last_and_gone_bet
     assert harness._seals == [] and harness._stood_in == []
 
 
-@pytest.mark.parametrize('where,name', Underneath.NAMES, ids=[name for _, name in Underneath.NAMES])
+@pytest.mark.parametrize('missing', range(len(Underneath.NAMES)), ids=[name for _, name in Underneath.NAMES])
 def test_a_name_the_seal_cannot_find_is_an_error_and_nothing_runs_as_if_it_were_sealed(underneath, monkeypatch,
-                                                                                         where, name):
+                                                                                         missing):
     """Another interpreter may start its children some other way. If one of the
-    three names is gone the seal has a hole it cannot see: sealing fails, the
-    block is not run, and the names it did find are what they were."""
-    monkeypatch.delattr(where, name)
+    three names is not where the seal looks for it, the seal has a hole it cannot
+    see: sealing fails, the block is not run, and the names it did find are what
+    they were. (The name is made missing in the seal's own table, not taken out
+    of the standard library: other people's threads may be using it.)"""
+    where, _, route, what = harness._UNANNOUNCED[missing]
+    table = list(harness._UNANNOUNCED)
+    table[missing] = (where, 'a_name_this_interpreter_does_not_have', route, what)
+    monkeypatch.setattr(harness, '_UNANNOUNCED', tuple(table))
     ran = []
     with pytest.raises(AttributeError):
         with sealed():
             ran.append('the block')
     assert ran == [] and harness._seals == [] and harness._stood_in == []
-    found = {other: getattr(owner, other) for owner, other in Underneath.NAMES if other != name}
-    assert found == {other: recorder for other, recorder in underneath.recorders.items() if other != name}
+    assert underneath.now() == underneath.recorders
 
 
 def test_a_name_somebody_replaced_inside_a_seal_is_theirs_to_put_back(underneath):
@@ -773,14 +830,14 @@ def test_a_name_somebody_replaced_inside_a_seal_is_theirs_to_put_back(underneath
     underneath.answer = NOBODYS_CHILD
     with sealed():
         stand_in = _posixsubprocess.fork_exec
-        theirs = _posixsubprocess.fork_exec = lambda *args, **kwargs: 'their double'
+        theirs = _posixsubprocess.fork_exec = underneath.recorder('fork_exec')       # a double of their own
     assert _posixsubprocess.fork_exec is theirs          # not taken away by the end of the seal
     _posixsubprocess.fork_exec = stand_in                # ... they hand back what they found
     assert multiprocessing.util.spawnv_passfds(Docker.BINARY, DOCKER_ARGV, ()) == NOBODYS_CHILD
     with sealed() as attempts:
         assert isinstance(_ends_in(MULTIPROCESSING['a program through the primitive multiprocessing uses'][0]),
                           LeftTheProcess)
-    assert len(attempts) == 1 and len(underneath.reached) == 1
+    assert len(attempts) == 1 and [name for name, _, _ in underneath.reached] == ['fork_exec']
     assert _posixsubprocess.fork_exec is stand_in and harness._stood_in == []
 
 
