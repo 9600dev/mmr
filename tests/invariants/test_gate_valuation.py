@@ -476,6 +476,22 @@ def _tier_case(draw):
 @example(path='proposal', case=('stock', 'BUY', 100, 20, 'market', 1.0, 3.0, False, '', 0.9))
 @example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
 @example(path='proposal', case=('stock', 'SELL', -100, 20, 'market', 1.0, 3.0, False, '', 1.1))
+#   the same four with a quote whose bid is not the unit (1.50 / 4.50). The
+#   wide quotes are the only lines here that tell the bid from the ask for an
+#   add, and at a bid of 1.00 the notional of the SELL is its share count -
+#   20 x 1.00 - so a figure that carried the bid twice would read the same
+#   20.00. A BUY onto a long is 90.00 at the ask, over a threshold of 81.00,
+#   and would be 30.00 at the bid; a SELL onto a short is 30.00 at the bid,
+#   under a threshold of 33.00, and would be 90.00 at the ask - or 45.00
+#   with the bid carried twice
+@example(path='direct', case=('stock', 'BUY', 100, 20, 'market', 1.5, 4.5, False, '', 0.9))
+@example(path='proposal', case=('stock', 'BUY', 100, 20, 'market', 1.5, 4.5, False, '', 0.9))
+@example(path='direct', case=('stock', 'SELL', -100, 20, 'market', 1.5, 4.5, False, '', 1.1))
+@example(path='proposal', case=('stock', 'SELL', -100, 20, 'market', 1.5, 4.5, False, '', 1.1))
+#   ... and for an option, where a contract is a hundred shares: six onto
+#   seven, 2,700.00 at the ask against 900.00 at the bid
+@example(path='direct', case=('option', 'SELL', -7, 6, 'market', 1.5, 4.5, False, '', 1.1))
+@example(path='proposal', case=('option', 'BUY', 7, 6, 'market', 1.5, 4.5, False, '', 0.9))
 # An add of exactly the position's OWN SIZE. Every add above stands beside a
 # position larger or smaller than the order (100 and 20, 3 and 20, 3 and 6),
 # and `_tier_case` draws the two sizes independently of each other. With "an
