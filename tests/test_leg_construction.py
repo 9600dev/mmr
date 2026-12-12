@@ -206,7 +206,12 @@ _SETTINGS = settings(max_examples=60, deadline=None,
 
 _OWNERS = st.sampled_from(['proposal', 'global', 'orb_audit', 'vwap_other'])
 _SPELLINGS = st.sampled_from(['BUY', 'SELL', 'buy', 'sell', ' Buy ', 'Sell\n'])
-_TIFS = st.sampled_from(['DAY', 'GTC', 'IOC'])
+# Every time in force the spec accepts but GTD (which needs a date; its legs are an owner
+# decision, recorded at the end of this file). FOK and OPG were missing until the review of
+# 2026-12-12: the legs of such an entry could go out FOK / OPG themselves, and the entry as a
+# DAY order, with every test green.
+NOT_GTD = ['DAY', 'GTC', 'IOC', 'FOK', 'OPG']
+_TIFS = st.sampled_from(NOT_GTD)
 _CENTS = st.integers(min_value=1, max_value=400).map(lambda cents: cents / 100.0)
 
 
@@ -365,6 +370,8 @@ def test_for_all_closing_entries_exactly_one_order_goes_out(request, held, fract
     (only,) = broker.sent
     assert (only.action, only.quantity, only.parent_id, only.transmit) == (side, float(quantity), 0, True)
     assert broker.working() == [only]
+    # ... as asked: a close that was to fill at once or not at all does not rest in the book
+    assert (only.tif, only.outside_rth) == (spec['tif'], spec['outside_rth'])
 
 
 # ---------------------------------------------------------------------------
@@ -468,7 +475,7 @@ async def test_owner_decision_unsure_01_today_the_legs_of_a_gtd_entry_expire_wit
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize('tif', ['DAY', 'GTC', 'IOC'])
+@pytest.mark.parametrize('tif', NOT_GTD)
 @pytest.mark.parametrize('name', _LEGGED_LIMIT)
 async def test_only_a_gtd_order_carries_a_good_till_date(tmp_path, name, tif):
     """A spec can hold a date beside any time in force (one edited from GTD to DAY keeps it).
@@ -482,6 +489,101 @@ async def test_only_a_gtd_order_carries_a_good_till_date(tmp_path, name, tif):
             audit(), 'BUY', QUANTITY, dict(spec, tif=tif, good_till_date=GTD_DATE), algo_name=OWNER)
         assert result.is_success(), result.error
         assert [(s.tif, s.good_till_date) for s in stack.broker.sent] == [(tif, '')] + [('GTC', '')] * (len(legs) - 1)
+    finally:
+        stack.close()
+
+
+# ---- the entry's time in force is the ENTRY's: every table row under every one of them -------
+#
+# `tif` says how long the ENTRY may wait: FOK fills whole at once or not at all, IOC takes
+# what is there and cancels the rest, OPG trades in the opening auction. Two things follow
+# for every order the spec turns into, and until the review of 2026-12-12 FOK and OPG were
+# drawn by no test and sent by no example:
+#   * the entry (and each half of an order that crosses the position, and a close) goes out
+#     with THAT time in force. A fill-or-kill entry sent as a DAY order rests in the book and
+#     can fill hours later, in parts - the opposite of what was asked;
+#   * a protective leg never inherits it. A stop that is itself fill-or-kill, or good for
+#     the opening auction only, cannot rest beside the position it is for - the 2026-11-05
+#     defect (a DAY stop expiring at the close) with a shorter fuse.
+# The tables at the top give each group under the one time in force its row carries (DAY
+# for most); here every row - both sides, LIMIT and MARKET, every copy of the leg builder,
+# the plain entries - goes out again under each of the five, and what the broker is sent
+# differs in the entry's time in force alone.
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tif', NOT_GTD)
+@pytest.mark.parametrize('action, name, spec, legs', _CASES, ids=[f'{a}-{n}' for a, n, _s, _l in _CASES])
+async def test_the_entry_goes_out_with_the_time_in_force_asked_for_and_every_leg_good_till_cancelled(
+        tmp_path, action, name, spec, legs, tif):
+    stack = staged_stack(tmp_path, gate=True, other_held=-50 if action == 'BUY' else 50)
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), action, QUANTITY, dict(spec, tif=tif), algo_name=OWNER)
+        assert result.is_success(), result.error
+        entry, *protective = legs
+        assert _as_sent(stack.broker) == [entry[:8] + (tif,)] + protective
+        assert all(leg[8] == 'GTC' for leg in protective)                # what the tables say of every leg
+        assert {s.good_till_date for s in stack.broker.sent} == {''}
+        assert [s.order_id for s in stack.broker.working()] == [s.order_id for s in stack.broker.sent]
+    finally:
+        stack.close()
+
+
+_CLOSES = [
+    # (id, the spec of the close: one that carries legs - they are dropped - and a plain one)
+    ('limit-with-a-stop-loss-in-the-spec',
+     {'order_type': 'LIMIT', 'limit_price': 10.0, 'exit_type': 'STOP_LOSS', 'stop_loss_price': 8.25}, 'LMT'),
+    ('plain-market', {'order_type': 'MARKET'}, 'MKT'),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tif', NOT_GTD + ['GTD'])
+@pytest.mark.parametrize('held, action', [(100, 'SELL'), (-100, 'BUY')], ids=['close-a-long', 'cover-a-short'])
+@pytest.mark.parametrize('spec, order_type', [case[1:] for case in _CLOSES], ids=[case[0] for case in _CLOSES])
+async def test_a_closing_entry_goes_out_with_the_time_in_force_asked_for(tmp_path, held, action, spec, order_type, tif):
+    """An exit is sent as it was asked for. A close that was to fill at once or be cancelled
+    (FOK, IOC) and went out as a DAY order is still working after its caller has stopped
+    expecting it; one that was to rest (GTC, or until a date) and went out DAY is gone at the
+    close with the position still there. The spec holds a date beside every time in force:
+    it goes out on the GTD close and on no other. (No test read the time in force of an order
+    that only closes: the examples above this section check its side, size and legs.)"""
+    stack = staged_stack(tmp_path, held=held, other_held=-held, gate=True)
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), action, 60, dict(spec, tif=tif, good_till_date=GTD_DATE), algo_name=OWNER)
+        assert result.is_success(), result.error
+        (only,) = stack.broker.sent
+        assert (only.order_type, only.action, only.quantity, only.parent_id, only.transmit) == (
+            order_type, action, 60.0, 0, True)
+        assert (only.tif, only.good_till_date) == (tif, GTD_DATE if tif == 'GTD' else '')
+        assert stack.broker.working() == [only]
+    finally:
+        stack.close()
+
+
+_CROSSINGS = [(HELD, 'SELL', name, *SELL_SPECS[name]) for name in ('bracket', 'trailing-amount', 'plain-market')] \
+    + [(-HELD, 'BUY', name, *BUY_SPECS[name]) for name in ('market-bracket', 'stop-loss', 'trailing-percent')]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('tif', ['IOC', 'FOK', 'OPG'])
+@pytest.mark.parametrize('held, action, name, spec, legs', _CROSSINGS,
+                         ids=[f'{a}-{n}' for _h, a, n, _s, _l in _CROSSINGS])
+async def test_both_halves_of_a_position_crossing_order_keep_its_time_in_force_and_no_leg_does(
+        tmp_path, held, action, name, spec, legs, tif):
+    """SELL 137 FOK with 100 held: the 100 that close and the 37 that open both go out FOK;
+    the legs of the 37 are good till cancelled."""
+    stack = staged_stack(tmp_path, held=held, gate=True)
+    try:
+        result = await stack.api.place_expressive_order(
+            audit(), action, HELD + QUANTITY, dict(spec, tif=tif), algo_name=OWNER)
+        assert result.is_success(), result.error
+        reduction, opening = stack.broker.sent[0], stack.broker.sent[1:]
+        entry, *protective = legs
+        assert _rows([reduction]) == [(entry[0], action, HELD, entry[3], None, None, None, True, tif)]
+        assert _rows(opening) == [entry[:8] + (tif,)] + protective
+        assert all(leg[8] == 'GTC' for leg in protective)
     finally:
         stack.close()
 
