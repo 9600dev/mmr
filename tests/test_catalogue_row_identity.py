@@ -1097,6 +1097,18 @@ def test_today_a_universe_compares_a_digit_ticker_as_written():
 # prefix, a suffix, an inner piece) and one keystroke (a character more, one
 # changed, two swapped, one dropped) - a matcher by prefix, by containment or by
 # edit distance answers one of them with the stored row.
+#
+# WHICH near miss a drawn question is, is a draw. So besides one drawn question
+# of each shape, every example of every property here asks EVERY proper part of
+# every ticker (and, where an int can be asked, of every conId) it stores, with
+# no hints: what a property catches then depends only on what its catalogue
+# holds, not on which of a ticker's parts was drawn. What a catalogue holds is
+# still a draw, and an uneven one: the catalogues of one run resemble each
+# other, and a run can go by without one that stores a ticker of two words or
+# of five characters. So two kinds of part are reported as events (the first
+# word of a stored ticker; four or more characters that one starts with), and
+# their being asked in EVERY run is left to the examples above and to the
+# sweeps over the whole pool below, which draw nothing.
 
 def names_the_row(row, question) -> bool:
     return row.conId == question if type(question) is int else row.symbol == question
@@ -1201,9 +1213,19 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
     stored ticker and conId is asked whole at the end, so an answer remembered for a near
     question has not become the answer to it.
 
+    And EVERY proper part of every stored ticker and conId is asked, with no hints - after the
+    whole names have been answered and remembered, so that no remembered answer becomes a
+    part's, and before they are asked whole once more. Which parts are asked is not a draw.
+
     The store is in memory here (``MemoryStore``: some thousand questions on a DuckDB file take
     minutes); the accessor is production's. The test counts what it asked and fails unless,
-    for each near shape, most questions were ones the catalogue had to answer with no row."""
+    for each near shape, most questions were ones the catalogue had to answer with no row.
+    (How often a part was the first word of a stored ticker of two words, or four or more
+    characters that one starts with, is reported as a Hypothesis event and NOT asserted: it
+    depends on what the drawn catalogues store. Measured over 240 seeds, a run asked for a
+    first word between 2 and 77 times and for such a prefix between 0 and 101 times - in one
+    run of the 240, never. That every such part of the pool is asked in every run is the
+    statement of the sweep below, which draws nothing.)"""
     accessor = accessor_for(db)
     examples, asked = 150, collections.Counter()
 
@@ -1215,9 +1237,13 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
         accessor.library = MemoryStore(held)
         accessor.invalidate_resolver_cache()
         everything = [row for name in sorted(held) for row in held[name]]
+        tickers = {row.symbol for row in everything}
         questions = [(shape, *data.draw(near_questions(specs, universes, shape))) for shape in SHAPES]
-        questions += [('whole', whole, '', '', '') for whole in dict.fromkeys(
+        wholes = [('whole', whole, '', '', '') for whole in dict.fromkeys(
             key for row in everything for key in (row.symbol, row.conId))]
+        questions += wholes
+        questions += [(EVERY_PART, part, '', '', '') for _, whole, *_ in wholes for part in every_part(whole)]
+        questions += wholes
         for shape, question, exchange, universe, sec_type in questions:
             scope = held.get(universe, []) if universe else everything     # a name that is no universe's holds nothing
             expected = {row for row in scope if asked_for(row, question, exchange, sec_type)}
@@ -1231,12 +1257,15 @@ def test_for_all_near_questions_the_catalogue_answers_with_exactly_the_rows_aske
                     f'stored: {[(r.conId, r.symbol, r.exchange, r.primaryExchange, r.secType) for r in scope]}')
             asked[(shape, 'a row' if expected else 'no row')] += 1
             event(f'{shape}: {"a row" if expected else "no row"}')
+            for kind in kinds_of_part(question, tickers) if shape == EVERY_PART and type(question) is str else ():
+                event(kind)
 
     check()
     assert asked[(RIGHT, 'a row')] >= examples and asked[('whole', 'a row')] >= examples, asked
     assert asked[(RIGHT, 'no row')] == 0 and asked[('whole', 'no row')] == 0, asked
     for shape in NEAR_SHAPES:
         assert asked[(shape, 'no row')] >= examples // 2, f'{shape}: {asked[(shape, "no row")]} of {examples}'
+    assert asked[(EVERY_PART, 'no row')] >= 5 * examples, asked     # the shortest conId alone has five parts
 
 
 def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_exchange_typed(db):
@@ -1253,8 +1282,15 @@ def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_e
       - IB is asked for the text and the exchange as typed, never for a neighbour;
       - an order is only ever for such an instrument, and carries the ticker typed; when
         exactly one instrument is that, the order goes out for it.
+    And the same for EVERY proper part of every ticker IB lists, stored or not, typed with no
+    exchange: which parts are typed is not a draw.
+
     The test counts what it asked and fails unless, for each near shape, most questions were
-    ones no instrument answers to, and most right questions ended in an order."""
+    ones no instrument answers to, and most right questions ended in an order. (How often the
+    first word of a stored ticker, or four or more characters one starts with, was among the
+    parts typed is reported as a Hypothesis event and not asserted: with forty catalogues a run
+    without one is rare and possible. That every such part of the pool is typed in every run
+    is the sweep's statement, below.)"""
     accessor = accessor_for(db)
     examples, asked = 40, collections.Counter()
     shapes = (RIGHT, NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED, ANYTHING)   # stocks: no type hint
@@ -1267,8 +1303,12 @@ def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_e
                                         for name, rows in universes.items()})
         accessor.invalidate_resolver_cache()
         listed = [(spec['con_id'], spec['symbol'], spec['exchange'], spec['primary']) for spec in specs]
-        for shape in shapes:
-            text, exchange, _, _ = data.draw(near_questions(specs, universes, shape, tickers_only=True))
+        stored_tickers = {spec['symbol'] for held in universes.values() for spec in held}
+        typed_as = [(shape, *data.draw(near_questions(specs, universes, shape, tickers_only=True))[:2])
+                    for shape in shapes]
+        typed_as += [(EVERY_PART, part, '') for ticker in dict.fromkeys(spec['symbol'] for spec in specs)
+                     for part in near_parts(ticker)]
+        for shape, text, exchange in typed_as:
             service = Service(accessor, ib=listed_exactly(*specs))     # one running service, a command at a time
             sdk = sdk_for(service)
             typed = {spec['con_id'] for spec in specs
@@ -1295,6 +1335,8 @@ def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_e
             outcome = 'an order' if service.orders else 'nothing typed exists' if not typed else 'a refusal'
             asked[(shape, outcome)] += 1
             event(f'{shape}: {outcome}')
+            for kind in kinds_of_part(text, stored_tickers) if shape == EVERY_PART else ():
+                event(kind)
 
     with quiet_logs():                                             # the service logs every question it is put
         check()
@@ -1302,6 +1344,7 @@ def test_for_all_near_questions_what_is_resolved_and_ordered_is_the_ticker_and_e
     for shape in (NAME_PART, NAME_CHANGED, EXCHANGE_PART, EXCHANGE_CHANGED):
         assert asked[(shape, 'nothing typed exists')] >= examples // 2, (
             f'{shape}: {asked[(shape, "nothing typed exists")]} of {examples}')
+    assert asked[(EVERY_PART, 'nothing typed exists')] >= examples, asked
 
 
 @settings(max_examples=200, deadline=None)
@@ -1311,11 +1354,15 @@ def test_for_all_near_questions_a_universe_finds_a_row_only_by_its_whole_ticker_
     each: its ticker and its conId whole; a part of each; each a keystroke away; its conId
     typed as text; the number a held digit ticker spells, as an int; another field of the row;
     any ticker and any conId of the pools. A row is found exactly when one is named by the WHOLE
-    text (its ticker) or the WHOLE int (its conId), and the row found is one of those."""
+    text (its ticker) or the WHOLE int (its conId), and the row found is one of those.
+
+    And EVERY proper part of the ticker and of the conId of EVERY held row is asked: which
+    parts are asked is not a draw."""
     specs = data.draw(near_instruments())
     rows = [definition(**spec) for spec in data.draw(st.lists(st.sampled_from(specs), min_size=1, max_size=6))]
     about = data.draw(st.sampled_from(rows))
     universe, described = Universe('watch', rows), [(row.conId, row.symbol) for row in rows]
+    tickers = {row.symbol for row in rows}
     for question in (
             about.symbol, about.conId,
             data.draw(some(near_parts(about.symbol) or near_changes(about.symbol))),
@@ -1325,11 +1372,14 @@ def test_for_all_near_questions_a_universe_finds_a_row_only_by_its_whole_ticker_
             str(about.conId),
             data.draw(some([int(row.symbol) for row in rows if row.symbol.isdigit()] or [about.conId])),
             data.draw(some((about.exchange, about.currency, about.secType))),
-            data.draw(some(NEAR_TICKERS)), data.draw(some(NEAR_CONIDS))):
+            data.draw(some(NEAR_TICKERS)), data.draw(some(NEAR_CONIDS)),
+            *[part for row in rows for part in every_part(row.symbol) + every_part(row.conId)]):
         found = universe.find_symbol(question)
         named = [row for row in rows if names_the_row(row, question)]
         assert (found is not None) == bool(named), f'{question!r} in {described}: found {found}'
         assert found is None or any(found is row for row in named), f'{question!r} in {described}: found {found}'
+        for kind in kinds_of_part(question, tickers) if type(question) is str else ():
+            event(kind)
 
 
 # ---------------------------------------------------------------------------

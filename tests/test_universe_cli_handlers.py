@@ -600,6 +600,12 @@ def test_for_all_universes_remove_takes_out_only_what_the_whole_text_names(db, c
         found, whatever it is near and whether or not it is some row's conId.
       - A text that is the ticker of exactly one instrument removes it and says so.
 
+    And one more command for EVERY proper part of EVERY held ticker, each on a copy of the
+    universe: which parts are typed is not a draw. (How often one of them was the first word
+    of a held ticker, or four or more characters one starts with, is reported as a Hypothesis
+    event and not asserted: with thirty universes a run without one is rare and possible.
+    That every such part of the pool is typed in every run is the sweep's statement, below.)
+
     Holds today and after a fix of BUG-97 (two listings under one ticker: refuse, or say which
     went). The handler and its accessor are production's; the store is in memory here
     (``MemoryStore``) - the examples above write a DuckDB file. The test counts what it typed
@@ -608,6 +614,7 @@ def test_for_all_universes_remove_takes_out_only_what_the_whole_text_names(db, c
     holder = {}
     monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
     examples, typed = 30, collections.Counter()
+    parser = mmr_cli.build_parser()                                # for the commands of EVERY_PART only
 
     @settings(max_examples=examples, deadline=None)
     @given(data=st.data())
@@ -628,9 +635,12 @@ def test_for_all_universes_remove_takes_out_only_what_the_whole_text_names(db, c
                                                  st.sampled_from(near_texts(str(about.conId))),
                                                  st.sampled_from((about.exchange, about.currency)))),
         }
-        for shape, text in commands.items():
+        part_commands = [(EVERY_PART, part) for part in dict.fromkeys(
+            part for row in rows for part in near_parts(row.symbol))]
+        for shape, text in list(commands.items()) + part_commands:
             holder['store'] = store = MemoryStore({'watch': rows, 'other': bystanders})
-            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text)
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', text,
+                          parser=parser if shape == EVERY_PART else None)
 
             kept = store.rows('watch')
             named = {row.conId for row in rows if row.symbol == text}
@@ -646,12 +656,15 @@ def test_for_all_universes_remove_takes_out_only_what_the_whole_text_names(db, c
             outcome = 'removed' if gone else 'the ticker of no row' if not named else 'two listings, nothing removed'
             typed[(shape, outcome)] += 1
             event(f'{shape}: {outcome}')
+            for kind in kinds_of_part(text, {row.symbol for row in rows}) if shape == EVERY_PART else ():
+                event(kind)
 
     check()
     assert typed[('its ticker', 'removed')] >= examples // 2, typed
     for shape in ('a part of its ticker', 'its ticker one keystroke away', 'the digits of its conId'):
         assert typed[(shape, 'the ticker of no row')] >= examples // 2, (
             f'{shape}: {typed[(shape, "the ticker of no row")]} of {examples}')
+    assert typed[(EVERY_PART, 'the ticker of no row')] >= examples // 3, typed
 
 
 def test_remove_of_a_ticker_the_universe_does_not_hold_changes_nothing(db, capsys):
