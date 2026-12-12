@@ -84,6 +84,37 @@ _ORACLE_EXCLUSIONS = {
     # (order_split has three) holds a worker for that time x mutmut's timeout
     # multiplier - three were still running after 19 minutes. Move them into the
     # oracle when a module they drive end to end enters only_mutate.
+    #
+    # Measured again on 2026-12-13 (follow-up of the WP-05 review), because that
+    # condition has been met since and "none of it in only_mutate" is no longer
+    # exact. WP-01 extracted the chokepoint's two decisions from executioner.py
+    # into gate_evidence.py and reduction_capacity.py, both in only_mutate, and
+    # these files call them through the real sink: record_refusal / disqualifies
+    # for every opening order that reaches it, working_quantity for every
+    # working order beside a reduction (reserved_capacity never: nothing in
+    # their world competes for the shares). Under coverage they run function
+    # bodies in 24 of the 60 modules of the scope - the kernel of the order path.
+    # What they add to the oracle for the two extracted modules is nothing:
+    #   gate_evidence.py       21 killed, 2 survived under the five oracle files
+    #       WP-01 listed for it (a subset of the oracle: what it kills the
+    #       whole oracle kills). The survivors are x_disqualifies__mutmut_4 and
+    #       _8, split(':', 1) -> split(':') and -> split(':', 2); element [0] is
+    #       the same for any maxsplit >= 1, so nothing can tell them apart, and
+    #       the three files, run against each by hand, do not (472 passed and
+    #       20 expected failures, each time).
+    #   reduction_capacity.py  46 killed, 0 survived: nothing is left to kill.
+    # For the other modules they execute nothing was measured this time
+    # (exit_class, order_split and risk_gate were, at a46ee8a: the paragraph
+    # above). So they stay out, for the cost stated above
+    # and more of it: 494 tests where there were 325, since the follow-up added
+    # sections F and G to test_gates_both_paths.py, and 1.6 times the seconds
+    # (386 s -> 623 s side by side on a loaded machine), paid by every
+    # surviving mutant they cover. The condition to revisit is therefore not "a
+    # module they drive enters only_mutate" - many have - but a mutant that
+    # SURVIVES the oracle in a module they execute: run the three files against
+    # it (MUTANT_UNDER_TEST in mutants/, or the change by hand in a scratch
+    # copy), and take a file off this list only if it kills what nothing
+    # cheaper does.
     'tests/invariants/test_direct_gate_moving_position.py',
     'tests/invariants/test_expressive_gate_split.py',
     'tests/invariants/test_gates_both_paths.py',
