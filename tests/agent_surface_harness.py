@@ -166,18 +166,32 @@ _STARTS_A_PROCESS = frozenset({'subprocess.Popen', 'os.exec', 'os.posix_spawn', 
 #
 # Each row: where the name lives, the name, the route as an attempt names it, and
 # how to say what was to be started from the call's own arguments - never what it
-# was to be handed (the target's arguments, the environment).
+# was to be handed (the environment; the target's arguments, whether they were
+# given to the Process, bound into a partial or kept in the object that is
+# called).
 try:
     import _posixsubprocess
 except ImportError:                                      # not a POSIX interpreter: no such primitive to stand in for
     _posixsubprocess = None
 
 
+def _by_name(thing) -> Optional[str]:
+    """``module.qualified_name`` of something that HAS a name of its own (a
+    function, a method, a class), else None. Only its name is asked for."""
+    name, module = getattr(thing, '__qualname__', None), getattr(thing, '__module__', None)
+    return f'{module if isinstance(module, str) else "?"}.{name}' if isinstance(name, str) else None
+
+
 def _the_process(process=None, *_, **__) -> str:
-    """``BaseProcess.start(process)``: the kind of process, its name, the function it was to run."""
+    """``BaseProcess.start(process)``: the kind of process, its name, and what it was
+    to run - by NAME. A target that has no name of its own (a ``functools.partial``,
+    an object that can be called) is named by its TYPE and no further: what such a
+    target shows of itself is what it carries - a partial's bound arguments, an
+    object's fields - and that is what the child was to be handed. Nothing is
+    asked for its representation."""
     target = getattr(process, '_target', None)
     function = (f'{type(process).__qualname__}.run' if target is None else
-                f'{getattr(target, "__module__", "?")}.{getattr(target, "__qualname__", repr(target))}')
+                _by_name(target) or f'an instance of {_by_name(type(target))}')
     return f'{type(process).__name__} {getattr(process, "name", "?")!r} to run {function}'
 
 

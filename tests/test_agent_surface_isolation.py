@@ -54,6 +54,8 @@ import _posixsubprocess
 import ast
 import asyncio
 import concurrent.futures
+import dataclasses
+import functools
 import hashlib
 import logging
 import multiprocessing
@@ -977,7 +979,8 @@ def test_what_is_reported_of_a_multiprocessing_attempt_is_never_what_the_child_w
     """An attempt ends up in a failure message and in the session's last line. What
     was to be started is in it; the environment a program was to run with is not,
     and neither are the arguments of a child's target (a manager hands its server
-    the authentication key that way)."""
+    the authentication key that way). Here they are given to the Process beside
+    the target; a target that carries them in itself is the next test."""
     environment = [b'MMR_APPROVER_KEY=s3cr3t-out-of-band', b'PATH=/usr/bin']
     child = multiprocessing.get_context('spawn').Process(
         target=os.getenv, name='wp29-child', args=('s3cr3t-out-of-band',), kwargs={'default': 's3cr3t'})
@@ -993,12 +996,89 @@ def test_what_is_reported_of_a_multiprocessing_attempt_is_never_what_the_child_w
     assert underneath.reached == []
 
 
-class _Unspeakable:
-    """Something that cannot be put into words: it has no name of its own, and
-    asking for its representation raises."""
+_SECRET = 's3cr3t-out-of-band'
+
+
+@dataclasses.dataclass
+class _Job:
+    """An object that can be called. What it was built with is what it carries -
+    and what its representation shows."""
+    approver_key: str
 
     def __call__(self):
         return None
+
+    def run(self):
+        return None
+
+
+class _Shown:
+    """A target that counts how often it is asked for its representation (which
+    shows what it carries)."""
+
+    def __init__(self, carries: str):
+        self.carries, self.asked = carries, 0
+
+    def __call__(self):
+        return None
+
+    def __repr__(self):
+        self.asked += 1
+        return f'_Shown({self.carries!r})'
+
+
+def _closes_over(secret: str):
+    def reads_it():
+        return os.getenv(secret)
+    return reads_it
+
+
+# A child's target that carries its arguments IN ITSELF, and all that an attempt
+# may say of it. The last has a name of its own (a function's, as a wrapper
+# carries it) AND a representation that shows what it holds: only the name is used.
+CARRIES_ITS_ARGUMENTS = {
+    'a partial': (lambda: functools.partial(os.getenv, _SECRET, default=_SECRET), 'an instance of functools.partial'),
+    'a partial of a partial': (lambda: functools.partial(functools.partial(os.getenv, _SECRET), default=_SECRET),
+                               'an instance of functools.partial'),
+    'an object that can be called': (lambda: _Job(_SECRET), f'an instance of {__name__}._Job'),
+    'a method of such an object': (lambda: _Job(_SECRET).run, f'{__name__}._Job.run'),
+    'a function that closes over them': (lambda: _closes_over(_SECRET), f'{__name__}._closes_over.<locals>.reads_it'),
+    'an object that shows what it carries': (lambda: _Shown(_SECRET), f'an instance of {__name__}._Shown'),
+    'the same, under the name of a function': (lambda: functools.update_wrapper(_Shown(_SECRET), os.getenv),
+                                               'os.getenv'),
+}
+
+
+@pytest.mark.parametrize('carrier', CARRIES_ITS_ARGUMENTS)
+def test_a_target_that_carries_its_arguments_in_itself_is_named_and_never_shown(underneath, carrier):
+    """A child's target need not be a function that is handed its arguments beside
+    it: a partial has them bound in, an object that can be called keeps them in
+    its fields, a closure in its cells. The attempt NAMES such a target - by its
+    own name where it has one, by its type where it has none - and that is all it
+    says: what such a target shows of itself is what the child was to be handed.
+    It is not asked for its representation at all."""
+    make, named = CARRIES_ITS_ARGUMENTS[carrier]
+    target = make()
+    child = multiprocessing.get_context('spawn').Process(target=target, name='wp29-child')
+    with sealed() as attempts:
+        started = _ends_in(child.start)
+    assert isinstance(started, LeftTheProcess), f'not refused: it ended in {started!r}'
+    assert attempts == [f"multiprocessing.Process.start: SpawnProcess 'wp29-child' to run {named}"]
+    assert 's3cr3t' not in attempts[0] and 's3cr3t' not in str(started)
+    assert getattr(target, 'asked', 0) == 0              # ... and nobody asked it to show itself
+    assert underneath.reached == []
+
+
+class _Unspeakable:
+    """Something that cannot be put into words: asked for its name it raises (it
+    does not even say that it has none), and asked for its representation it
+    raises as well."""
+
+    def __call__(self):
+        return None
+
+    def __getattr__(self, name):                         # a name it has not: __qualname__, when it is to be described
+        raise RuntimeError(f'this will not say what its {name} is')
 
     def __repr__(self):
         raise RuntimeError('this cannot be shown')
@@ -1006,9 +1086,9 @@ class _Unspeakable:
 
 def test_an_attempt_is_refused_and_kept_whether_or_not_it_can_be_described(underneath):
     """Saying what was to be started is a courtesy; refusing it is not. A child whose
-    target has no name to give, and a command line that cannot be shown: each is
-    refused as LeftTheProcess - not as whatever the describing raised, which the
-    code on the way could catch - and each is kept."""
+    target will not say what it is, and a command line that cannot be shown: each
+    is refused as LeftTheProcess - not as whatever the describing raised, which
+    the code on the way could catch - and each is kept."""
     child = multiprocessing.get_context('spawn').Process(target=_Unspeakable(), name='wp29-child')
     with sealed() as attempts:
         by_multiprocessing = _ends_in(child.start)
