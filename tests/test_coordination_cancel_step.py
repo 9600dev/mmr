@@ -37,6 +37,15 @@ The reservations are counted twice, before the cancel and after it. What an
 earlier send of unknown outcome holds is what it holds at the second count:
 the broker may have reported its fate in between.
 
+The position is read twice as well, after each count, and each read is
+reached two ways: the first with an order working or with only an
+unconfirmed claim on the shares, the second after a cancel or with nothing
+to cancel (the exit is still cut to what another owner leaves free). At each
+of the four a position that cannot be believed refuses the exit and sends
+nothing -- whether the request fails or answers with something that is not
+a number of shares. An infinite position is the one that matters: believed,
+it has room for any exit, and after a cancel the owner's stop is already gone.
+
 A test here scripts the broker, so each one checks that the broker did what
 was scripted. Those checks raise ``HarnessError``, never ``AssertionError``,
 and the strict xfails expect an ``AssertionError``: a cell whose event did
@@ -255,6 +264,41 @@ async def test_position_unreadable_before_the_cancel_refuses_and_touches_nothing
     assert _sent_after(trader, 2) == [], 'an exit was sent against a position nobody could read'
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_beside_an_unconfirmed_send_alone_refuses_and_sends_nothing(make, door, held, how):
+    """No order is working on the instrument at all. Two fifths of the
+    position are claimed by an earlier send whose outcome is unknown, so the
+    exit must still be sized against the position -- and the position has
+    just become unreadable. A claim holds shares exactly as a working order
+    does: beside it, a position that cannot be believed is no more a licence
+    to send than beside a stop. (Taken for a number, an infinite position has
+    room for the close AND the claim: 140% of what is held.)"""
+    trader = make(held)
+    size = abs(held)
+    await _lost_send(trader, size * 2 // 5)
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    broken = _position_that_cannot_be_believed(trader, held, how)
+    count = trader.unobserved_reduction_quantity
+
+    async def then_the_position_goes_dark(contract, action):
+        value = await count(contract, action)
+        trader.get_positions = broken
+        return value
+
+    trader.unobserved_reduction_quantity = then_the_position_goes_dark
+
+    result = await _exit(trader, door, size)
+
+    assert _sent_after(trader, 1) == [], 'an exit was sent against a position nobody could read'
+    assert not result.is_success()
+    assert 'UNKNOWN: cannot coordinate reductions without broker inventory' in result.error, result.error
+    trader.client.ib.cancelOrder.assert_not_called()
+    assert bystander.orderStatus.status == 'Submitted'
+
+
 # ---------------------------------------------------------------------------
 # After the cancel: the position cannot be read, is gone, or has reversed
 # ---------------------------------------------------------------------------
@@ -290,6 +334,49 @@ async def test_position_unreadable_after_the_cancel_sends_nothing(make, door, he
     assert not result.is_success()
     assert 'UNKNOWN: broker inventory unreadable after cancellation' in result.error, result.error
     assert stop.orderStatus.status == 'Cancelled' and bystander.orderStatus.status == 'Submitted'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', DOORS)
+@pytest.mark.parametrize('held', [100, -60])
+@pytest.mark.parametrize('how', UNBELIEVABLE)
+async def test_position_unreadable_at_the_second_count_sends_nothing_when_nothing_had_to_be_cancelled(
+        make, door, held, how):
+    """The position is read a second time whether or not anything was
+    cancelled: it is what the exit is finally sized against.
+
+    Another owner's stop holds two fifths and the operator closes everything.
+    Nothing of the operator's is working, so no cancel is sent; the close is
+    to be cut to the three fifths that stop leaves free. Between the first
+    look at the position and the second (while the reservations are counted
+    again) the position becomes unreadable. Sized against an infinite
+    position the close would go out whole beside the other owner's stop: 140%
+    of what is held. Nothing may be sent, and nothing was touched."""
+    trader = make(held)
+    size = abs(held)
+    theirs = await _protect(trader, size * 2 // 5, owner='orb_other')
+    bystander = await _protect(trader, OTHER_HELD, contract=OTHER)
+    broken = _position_that_cannot_be_believed(trader, held, how)
+    count = trader.unobserved_reduction_quantity
+    counted = []
+
+    async def then_the_position_goes_dark(contract, action):
+        value = await count(contract, action)
+        counted.append(value)
+        if len(counted) == 2:
+            trader.get_positions = broken
+        return value
+
+    trader.unobserved_reduction_quantity = then_the_position_goes_dark
+
+    result = await _exit(trader, door, size)
+
+    _require(len(counted) >= 2, f'the reservations were counted {len(counted)} time(s): the position never went dark')
+    assert _sent_after(trader, 2) == [], 'an exit was sent against a position nobody could read'
+    assert not result.is_success()
+    assert 'UNKNOWN: broker inventory unreadable' in result.error, result.error
+    trader.client.ib.cancelOrder.assert_not_called()
+    assert (theirs.orderStatus.status, bystander.orderStatus.status) == ('Submitted', 'Submitted')
 
 
 @pytest.mark.asyncio
