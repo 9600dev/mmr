@@ -35,10 +35,10 @@ from hypothesis import event, given, settings, strategies as st
 
 from catalogue_harness import (
     AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, DOTTED, ES_DEC, EURGBP, EVERY_PART, LIBRARY, LONG_TICKERS,
-    MAX_TICKER, NEAR_TICKERS, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, TOKYO_4391, MemoryStore, Service,
-    after_the_dot, before_the_dot, catalogue_config, cuts, definition, dotted_tickers, first_word, idealpro, json_cli,
-    kinds_of_part, listings, long_pool, near_changes, near_instruments, near_parts, near_pool, near_texts,
-    proper_prefixes, run_cli, sdk_for, sixteen_characters, stored, stored_ids,
+    MARKED_TICKERS, MAX_TICKER, NEAR_TICKERS, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, TOKYO_4391, MemoryStore,
+    Service, after_the_dot, before_the_dot, catalogue_config, cuts, definition, dotted_tickers, first_word, idealpro,
+    json_cli, kinds_of_part, listings, long_pool, marked_pool, near_changes, near_instruments, near_parts, near_pool,
+    near_texts, proper_prefixes, run_cli, sdk_for, sixteen_characters, stored, stored_ids,
 )
 from trader import mmr_cli
 from trader.data import universe as universe_module
@@ -684,6 +684,35 @@ def test_for_every_ticker_with_a_dot_remove_of_any_part_of_it_removes_nothing(db
             assert store.rows('watch') == [row for row in rows if row.symbol != ticker]
             assert out == f'Removed {ticker} from watch'
     assert (typed['a part'], typed['before the dot'], typed['after the dot']) == (2 * 28, 2 * 3, 2 * 2), typed
+
+
+def test_for_every_ticker_with_another_mark_remove_of_any_part_of_it_removes_nothing(db, capsys, monkeypatch):
+    """Nothing gives any OTHER mark a meaning either. The ten constructed tickers with a hyphen, an
+    ampersand, a slash, a plus sign or an underscore in them - the mark inside (`BF-B`, as other
+    sources write IB's `BF B`) and the mark at the end (`BF-`) - each held between two
+    bystanders: `universe remove watch PART` for every proper part that can be typed removes
+    nothing and says the part was not found; the whole ticker removes its own row. (A text that
+    starts with a hyphen is an option to the parser, never a symbol: `-` and `-B` are not typed.)
+    Nothing is drawn."""
+    holder = {}
+    monkeypatch.setattr(universe_module, 'DuckDBObjectStore', lambda db_path: holder['store'])
+    parser = mmr_cli.build_parser()
+    before, after = definition(**AIG_SMART), definition(**STM_PARIS)
+    typed = collections.Counter()
+    for spec in marked_pool():
+        about, ticker = definition(**spec), spec['symbol']
+        rows = [before, about, after]
+        for part in [part for part in near_parts(ticker) if not part.startswith('-')]:
+            holder['store'] = store = MemoryStore({'watch': rows})
+            out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', part, parser=parser)
+            assert store.rows('watch') == rows, f'`universe remove watch {part}` beside {ticker!r}: {out}'
+            assert out == f'Symbol "{part}" not found in watch'
+            typed['a part'] += 1
+            typed['before the mark'] += part == 'BF'
+        holder['store'] = store = MemoryStore({'watch': rows})
+        out = run_cli(RecordingMMR(), capsys, 'universe', 'remove', 'watch', ticker, parser=parser)
+        assert store.rows('watch') == [before, after] and out == f'Removed {ticker} from watch'
+    assert typed['before the mark'] == len(MARKED_TICKERS) == 10 and typed['a part'] == 65 - 3, typed
 
 
 # One character past the pool's seven, and on to sixteen.

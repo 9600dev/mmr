@@ -67,12 +67,13 @@ from ib_async import Contract, PortfolioItem
 import trader.trading.trading_runtime as trading_runtime
 from catalogue_harness import (
     AAPL_PUT, AMD, BAE_SYSTEMS, BHP_ADR, BHP_ASX, BOEING, BT_GROUP, DOTTED, ES_DEC, EURGBP, EURUSD, EVERY_PART,
-    FIRST_WORD, LIBRARY, LONG_PREFIX, LONG_TICKERS, LONG_WORD, LONG_WORDS, LONGEST_CONID, MAX_TICKER, NEAR_CONIDS,
-    NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS, STM_PARIS_LINE_2,
-    TOKYO_4391, MemoryStore, Service, after_the_dot, as_numbers, before_the_dot, catalogue_config, cuts,
-    definition, details, dotted_tickers, every_part, first_word, idealpro, kinds_of_part, listed_exactly, listings,
-    long_pool, near_changes, near_instruments, near_parts, near_pool, near_texts, proper_prefixes, proper_suffixes,
-    quiet_logs, run_cli, sdk_for, sixteen_characters, stored, stored_ids, venues_of,
+    FIRST_WORD, LIBRARY, LONG_PREFIX, LONG_TICKERS, LONG_WORD, LONG_WORDS, LONGEST_CONID, MARKED_TICKERS, MARKS,
+    MAX_TICKER, NEAR_CONIDS, NEAR_TICKERS, NEAR_TYPES, NEAR_VENUES, ROGERS_B, ROGERS_NYSE, STM_MILAN, STM_PARIS,
+    STM_PARIS_LINE_2, TOKYO_4391, MemoryStore, Service, after_the_dot, as_numbers, before_the_dot,
+    catalogue_config, cuts, definition, details, dotted_tickers, every_part, first_word, idealpro, kinds_of_part,
+    listed_exactly, listings, long_pool, marked_pool, near_changes, near_instruments, near_parts, near_pool,
+    near_texts, proper_prefixes, proper_suffixes, quiet_logs, run_cli, sdk_for, sixteen_characters, stored,
+    stored_ids, venues_of,
 )
 from trader.data import universe as universe_module
 from trader.data.data_access import SecurityDefinition
@@ -728,6 +729,38 @@ def test_no_part_of_a_ticker_with_a_dot_names_its_row(db, layout):
     # `BA`, `BT` and `RCI`; `A` and `B` (nothing follows the dot of `BA.`); 5 + 9 + 14 parts, 14 of them dot-free
     assert (asked['before the dot'], asked['after the dot']) == (3, 2), asked
     assert (asked['with its exchange'], asked['bare']) == (28, 14), asked
+
+
+def test_no_part_of_a_ticker_with_any_other_mark_in_it_names_its_row(db):
+    """A space and a dot are the marks IB's stock tickers carry; nothing gives any OTHER mark a
+    meaning either. For a hyphen, an ampersand, a slash, a plus sign and an underscore: a ticker
+    with the mark inside it (`BF-B`, as other sources write IB's `BF B`) and one with the mark at
+    its end (`BF-`), each stored alone beside a bystander. EVERY proper part of it - the text
+    before the mark first of all, the text after it, the mark itself - finds no row in the
+    catalogue, bare and under every hint, and nothing in ``Universe.find_symbol``; the whole
+    ticker, asked first and last, finds its row. Nothing is drawn; the tickers are constructed
+    and the store is in memory."""
+    accessor = accessor_for(db)
+    amd = definition(**AMD)
+    asked = collections.Counter()
+    for spec in marked_pool():
+        row, ticker = definition(**spec), spec['symbol']
+        accessor.library = MemoryStore({'watch': [amd, row]})
+        accessor.invalidate_resolver_cache()
+        universe = Universe('watch', [amd, row])
+        assert accessor.resolve_symbol(ticker) == [row] and universe.find_symbol(ticker) == row
+        for part in near_parts(ticker):
+            for hints in ({}, {'sec_type': 'STK'}, {'exchange': 'SMART'}, {'exchange': 'NYSE'}, {'universe': 'watch'},
+                          {'first_only': True}):
+                answer = accessor.resolve_symbol(part, **hints)
+                assert answer == [], (f'{part!r} {hints}, a part of the stored {ticker!r}, was answered with '
+                                      f'{[(found.conId, found.symbol) for found in answer]}')
+            found = universe.find_symbol(part)
+            assert found is None, f'{part!r}, a part of the held {ticker!r}, found {(found.conId, found.symbol)}'
+            asked['a part'] += 1
+            asked['before the mark'] += part == 'BF'
+        assert accessor.resolve_symbol(ticker) == [row] and accessor.resolve_symbol(ticker, first_only=True) == [row]
+    assert asked['before the mark'] == len(MARKED_TICKERS) == 2 * len(MARKS) == 10 and asked['a part'] >= 60, asked
 
 
 def test_a_ticker_and_the_same_text_with_a_dot_are_two_tickers_whichever_is_stored(db):
@@ -2713,6 +2746,41 @@ def test_no_beginning_or_end_of_a_long_ticker_is_resolved_or_ordered_as_that_tic
     assert asked['refused'] >= 240 and asked['an order'] >= 50, asked
     assert asked['seven or more characters it starts with'] >= 60, asked
     assert asked['seven or more characters it ends with'] >= 60, asked
+
+
+def test_no_part_of_a_ticker_with_a_mark_in_it_is_resolved_or_ordered_as_that_ticker(db):
+    """The order-path sweep, for the tickers with a mark in them: `BA.`, `BT.A` and `RCI.B`, and
+    the ten constructed ones with a hyphen, an ampersand, a slash, a plus sign or an underscore -
+    each stored alone beside a bystander and answered whole first (a dotted one on its exchange),
+    so that the running service remembers it. IB lists nothing near them. For EVERY proper part
+    typed - of a dotted ticker, every part without a dot: typed bare, a text with a dot is the
+    catalogue's `TICKER.EXCHANGE` - trader_service answers with no row, the SDK resolves
+    nothing, the order is refused and never reaches the order RPC, and IB is asked for the part
+    as typed and for nothing else. Nothing is drawn."""
+    accessor = accessor_for(db)
+    asked = collections.Counter()
+    with quiet_logs():                                             # the service logs every question it is put
+        for about in list(DOTTED) + marked_pool():
+            ticker, venue = about['symbol'], about['primary'] if '.' in about['symbol'] else ''
+            accessor.library = MemoryStore({'watch': [definition(**POOL_BYSTANDER), definition(**about)]})
+            accessor.invalidate_resolver_cache()
+            assert accessor.resolve_symbol(ticker, exchange=venue) == [definition(**about)]   # answered, and remembered
+            for part in [part for part in near_parts(ticker) if '.' not in part]:
+                service = Service(accessor, ib=listed_exactly(about, POOL_BYSTANDER))
+                sdk = sdk_for(service)
+                what = f'{part!r}, a part of the stored {ticker!r}'
+                served, resolved = service.resolve_symbol(part, sec_type='STK'), sdk.resolve(part)
+                assert served == [], (
+                    f'{what}: trader_service answered with {[(row.conId, row.symbol) for row in served]}')
+                assert resolved == [], f'{what}: the SDK resolved it to {[(row.conId, row.symbol) for row in resolved]}'
+                with pytest.raises(ValueError, match=f'Could not resolve symbol: {re.escape(part)}$'):
+                    sdk.buy(part, quantity=140, market=True)
+                assert service.orders == [], f'{what}: sent {service.sent_conids()}'
+                assert set(service.asked_of_ib()) == {(part, 'STK', '', '')}, (
+                    f'{what}: IB was asked {service.asked_of_ib()}')
+                asked['a part'] += 1
+                asked['before the mark'] += part in (before_the_dot(ticker), 'BF')
+    assert asked['before the mark'] == len(DOTTED) + len(MARKED_TICKERS) and asked['a part'] >= 75, asked
 
 
 def test_for_all_tickers_of_up_to_sixteen_characters_no_proper_part_names_the_row(db):
