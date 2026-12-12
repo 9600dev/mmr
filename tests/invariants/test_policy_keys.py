@@ -49,10 +49,23 @@ WHAT IS STATED
     and each way of naming it (``TestWrittenCorrectlyIsInForceOnAServiceThatIsUp``, in the
     last section).
 
+    WHAT A VARIABLE HAD SET, ON A SERVICE THAT IS UP. "The environment variable of a policy
+    key beats the file" was read from a constructed Trader too, and the started one has its
+    three values from the file: what a start does to a value that a VARIABLE had set was
+    read by nothing. So that statement is made on a service that is up as well, with the
+    variables in its environment from before it is constructed: each key's variable over a
+    file that says the opposite, every spelling of a flag, the three keys stated in any
+    mixture of file and variable, and - through the service's own entry point - when the
+    first setup has finished, when the start-up reconcile has run and after a reconnect
+    (the same class, under "what a VARIABLE had set").
+
 Nothing here connects to anything; the Trader is constructed and never started.
 That one class is the exception, and says so: there the Trader's own ``connect()`` runs, on
 tests/trader_connect_harness.py. Its gateway is scripted and the four ZMQ endpoints are
 recorders - still no socket is opened, and nothing is written outside pytest's tmp directory.
+Its ``test_started_by_its_entry_point_...`` tests run the service's entry point itself
+(``trader_service.main``, which builds that Trader and calls that ``connect()``), on the same
+harness and with the same stand-ins.
 """
 import asyncio
 import contextlib
@@ -69,11 +82,13 @@ from hypothesis import Phase, given, settings
 from hypothesis import example
 from hypothesis import strategies as st
 
+import trader.trader_service as trader_service
 from trader.config import MMRConfig
 from trader.container import Container
 from trader.trading.risk_gate import RiskLimits
 from trader.trading.trading_runtime import Trader
 from trader_connect_harness import Stage
+from trader_connect_harness import POSITIONS, WORKING_ORDERS
 
 TEMPLATE = Path(__file__).resolve().parents[2] / 'config_defaults' / 'trader.yaml'
 
@@ -666,6 +681,12 @@ def a_service_that_is_up(site, tmp_path_factory, how: str, changes: dict):
 #                                            the file at its default path, or named by
 #                                            TRADER_CONFIG as it is in the container
 #
+#     started by its entry point             `trader_service.main`, as the launcher runs it,
+#                                            read three times: when the first setup of the
+#                                            connection has finished, when everything the
+#                                            start set going has run to its end (the start-up
+#                                            reconcile, eight seconds later), after a reconnect
+#
 # A variable beats the file in BOTH directions - `REQUIRE_PROPOSAL_APPROVAL=false` over a file
 # that says true switches the gate off, in the statement above: it is the operator's last word,
 # tighter or looser. So each key is tried both ways. A start that kept the stricter of variable
@@ -822,6 +843,55 @@ def a_service_that_is_up_as_stated(site, tmp_path_factory, how: str, stated: dic
         trader.connect()
         assert stage.settle(lambda: trader.scheduler is not None), 'the first setup of the connection never finished'
         yield trader, constructed
+
+
+# The three moments at which a service started by its entry point is read.
+MOMENTS = ('when the first setup of its connection had finished',
+           'when all that its start had set going had run to its end',       # the start-up reconcile is the last of it
+           'after the gateway had dropped the connection and it had reconnected')
+
+
+def started_by_its_entry_point(stage, reading) -> list:
+    """``python -m trader.trader_service`` with no ``--config``, as start_mmr.sh runs it, in the
+    place ``stage`` (``a_place_to_start``): the real ``main`` - the composition root, and a
+    service that goes on running until it is told to stop. Returns ``[(moment, reading(the
+    Trader))]`` for the three MOMENTS, each read while the service is up; a service that does
+    not start, or does not get as far as the last of them, fails here.
+
+    The account is not flat and not idle - 140 AMD long and 40 AAPL short, a stop working under
+    the long and a limit that would cover part of the short - so that the start, its start-up
+    reconcile and the reconnect each have a book to read.
+
+    A liberty with time, the Stage's own: the eight seconds before the start-up reconcile and
+    the backoff before a reconnect last 10 ms each."""
+    (account,) = stage.gateway.managed
+    stage.gateway.positions = tuple((account, *position[1:]) for position in POSITIONS)
+    stage.gateway.orders = WORKING_ORDERS
+    stage.shorten_runtime_sleeps()
+    read = []
+
+    async def at_each_moment():
+        async def now(moment):
+            # ``in_force`` asks the tier's enforcement point through asyncio.run, which a loop
+            # that is running refuses: a reading is taken in a thread, beside the loop.
+            read.append((moment, await asyncio.to_thread(reading, stage.trader)))
+
+        if not await stage.wait_until(lambda: stage.trader.scheduler is not None):
+            return
+        await now(MOMENTS[0])
+        if not await stage.wait_until(lambda: not stage.pending_tasks()):
+            return
+        await now(MOMENTS[1])
+        stage.trader.client.ib.client.conn.connection_lost(None)                # the gateway closes the socket
+        if not await stage.wait_until(lambda: stage.gateway.connections == 2 and not stage.pending_tasks()):
+            return
+        await now(MOMENTS[2])
+
+    ended = stage.serve(trader_service, at_each_moment, simulation=False, debug=False, config='')
+    assert [moment for moment, _ in read] == list(MOMENTS), (
+        f'the service did not get that far - it ended as {ended}; left on its loop: '
+        f'{[context.get("exception") or context.get("message") for context in stage.unhandled]}')
+    return read
 
 
 class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
@@ -995,6 +1065,25 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
             assert not_in_force(trader, stated) == [], (
                 f'{how}{", TRADER_CONFIG naming the file" if by_trader_config else ""}: the service on {trader.ib_account} was '
                 f'constructed holding (gate, threshold, time-to-live) = {constructed} and is UP holding {what_it_holds(trader)}')
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('by_trader_config', [False, True], ids=['the file at its default path', 'TRADER_CONFIG names the file'])
+    def test_started_by_its_entry_point_what_the_variables_had_set_stays_in_force(
+            self, site, tmp_path_factory, how, by_trader_config):
+        """``python -m trader.trader_service`` with no ``--config``, as start_mmr.sh runs it - on
+        a host, and in the container, where compose sets TRADER_CONFIG as well. The whole
+        composition root runs, not only ``connect()``, and the service goes on running: what the
+        three variables had set is read at each of the three MOMENTS. Both ways round: every
+        variable tightening its file, and every one loosening it."""
+        for stated in (EVERY_VARIABLE_TIGHTENS, EVERY_VARIABLE_LOOSENS):
+            with a_place_to_start(site, tmp_path_factory, how, stated, by_trader_config) as stage:
+                read = started_by_its_entry_point(
+                    stage, lambda trader: (what_it_holds(trader), not_in_force(trader, stated)))
+                assert on_the_account_it_was_told(stage.trader, how)
+                for moment, (holding, lost) in read:
+                    assert lost == [], (
+                        f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
+                        f'the service on {stage.trader.ib_account} {moment} held (gate, threshold, time-to-live) = {holding}')
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
