@@ -68,6 +68,17 @@ Found while writing this file, and xfail(strict) under its own marker: the
 cancel-all in step 2 has no isolation either. One that does not answer ends the
 command before any close is sent, although the handler carries on after a
 cancel-all that is REFUSED.
+
+Found while writing statement 5, and xfail(strict) under its own marker
+(NEW-WP-29-1): statement 3 is false for a refusal whose WORDS the console reads
+as markup. The report lines put the server's words between console tags without
+escaping them. Words that contain a closing tag - "[/stop 1090]", a path in
+brackets - raise inside the loop and end the liquidation there, with the
+positions after it never attempted (the outcome of BUG-76, reached by a close
+that WAS answered); in the cancel-all's refusal they end it before any close.
+And words in [lower-case brackets] are dropped from the reason the caller
+reads. The properties of statements 4 and 5 draw their words without "[" for
+that reason, and say so where they do.
 """
 from __future__ import annotations
 
@@ -94,6 +105,22 @@ BUG_76 = pytest.mark.xfail(strict=True, reason=(
 CANCEL_UNANSWERED = pytest.mark.xfail(strict=True, reason=(
     'WP-29 finding (the BUG-76 family, no BUG id): a cancel-all that does not answer ends close-all-positions '
     'before any close is sent - the handler carries on after a REFUSED cancel but not after one that raises'))
+
+MARKUP_IN_THE_WORDS = pytest.mark.xfail(strict=True, reason=(
+    "NEW-WP-29-1: the report lines of close-all-positions put the server's words into console markup unescaped, so "
+    "words that contain a closing tag ('[/stop 1090]', a path in brackets) raise MarkupError inside the loop - the "
+    "positions after that close are never attempted although their stops were cancelled, and no close is sent at "
+    "all when they are the words of the cancel-all's refusal - and words in [lower-case brackets] are dropped from "
+    "the reason the caller reads"))
+
+# Words of a refusal that the console reads as a closing tag.
+_READ_AS_A_CLOSING_TAG = {
+    'the stop that holds the shares': (
+        'DEFERRED: SELL 100 of conId 9599491 not placed: all held are reserved by working reductions [/stop 1090]'),
+    'the path of a log file': (
+        'REJECTED: the order journal is not writable - see [/home/trader/.local/share/mmr/logs/trader_service.log]'),
+    'a bare one': 'REJECTED: [/]',
+}
 
 # Two listings of one ticker (BHP in Sydney and its ADR), a currency pair's base,
 # a ticker with a blank in it: a symbol does not name a position, a conId does.
@@ -230,6 +257,49 @@ class TestOneFailureNeverStrandsTheRest:
         result = _liquidate(rpc, '--yes')
         assert Counter(rpc.orders) == _closes(book)
         assert result.returncode == 1
+
+    @MARKUP_IN_THE_WORDS
+    @pytest.mark.parametrize('words', _READ_AS_A_CLOSING_TAG.values(), ids=list(_READ_AS_A_CLOSING_TAG))
+    def test_a_refused_close_stops_nothing_whatever_its_words_look_like_to_the_console(self, words):
+        """"Whatever happens to one close" includes what the server SAYS about it. The
+        BUG-76 book; F's close is refused in words the console reads as a closing
+        tag, T's is placed. T is still closed, the reason reaches the caller as it
+        was given, and the exit status says the liquidation is incomplete."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, place_order_simple=lambda **order: (
+            SuccessFail.fail(error=words) if order['contract'].conId == 9599491 else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
+        assert words in result.flat and result.returncode == 1
+
+    @MARKUP_IN_THE_WORDS
+    @pytest.mark.parametrize('words', _READ_AS_A_CLOSING_TAG.values(), ids=list(_READ_AS_A_CLOSING_TAG))
+    def test_a_refused_cancel_stops_nothing_whatever_its_words_look_like_to_the_console(self, words):
+        """The cancel-all is refused in such words (the property at the top has it
+        refused in plain ones): every position is still closed."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        rpc = AccountRpc(book, cancel_all=lambda: SuccessFail.fail(error=words))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book), f'attempted {[order.symbol for order in rpc.orders]}'
+        assert words in result.flat and result.returncode == 0
+
+    @MARKUP_IN_THE_WORDS
+    def test_the_reason_for_a_refusal_reaches_the_caller_whole_brackets_and_all(self):
+        """Statement 3: "for a refusal the server's own reason". Words in lower-case
+        brackets raise nothing - both positions are attempted - but the console
+        takes them for a style and they are gone from what the caller reads: here,
+        WHICH orders hold the shares."""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        words = ('DEFERRED: SELL 100 of conId 9599491 not placed: all held are reserved by working reductions '
+                 '[stop 1090, trail 1091]')
+        rpc = AccountRpc(book, place_order_simple=lambda **order: (
+            SuccessFail.fail(error=words) if order['contract'].conId == 9599491 else SuccessFail.success()))
+        result = _liquidate(rpc, '--yes')
+        assert Counter(rpc.orders) == _closes(book) and result.returncode == 1
+        assert words in result.flat
 
 
 # What a call that is not answered ends in. Once the request has left, the
