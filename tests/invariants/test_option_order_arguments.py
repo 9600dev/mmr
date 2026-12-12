@@ -52,6 +52,28 @@ tests/test_option_reply_envelope.py).
      success object that carries PARTIAL) and the UNKNOWN answer a lost
      reply should become - both BUG-73, stated by the strict xfails among
      the examples (tests/test_option_reply_envelope.py).
+  2b. 2a holds for ANY option and any order, and for every answer the order
+     RPC gives. For each kind of answer the underlying, the expiry, the
+     strike, the right - upper case or lower, as the caller gave it - and
+     the contract IB answered with are drawn with the size and the price
+     instruction: stated on one option, 2a passed while a refused order was
+     told as placed for puts only, for a right in lower case, and for every
+     underlying, strike, expiry and contract but the one it was run on.
+     What is not a number is also SWEPT - every right, price instruction,
+     contract, set of displaced exits, wording and type of exception in
+     every combination - because the draw does not reach every pair.
+     Three answers join the four of 2a: a failure with NO reason - none at
+     all (what the order RPC answers when placement ended without a result)
+     or the empty text -, a failure that carries the exception the server
+     raised, and the same for an exception that has no text. None of them
+     is told as placed.
+     "Nothing was sent" is told exactly when the server marked the answer
+     so, for every kind of answer: a failure the server did not mark is
+     never told as provably unsent - not by the wording of its error, not
+     by the type of its exception, not for lack of a reason.
+     The server's words reach the caller whole - an UNKNOWN answer keeps
+     the word UNKNOWN - and an order that was placed is answered with the
+     order the server placed.
   3. An order with no price instruction is refused before anything is asked
      or sent.
   4. When IB answers with more than one contract, nothing is ordered
@@ -67,9 +89,11 @@ real one. Recorded calls are read by the SERVER's parameter names, so the
 statements do not depend on how the SDK spells a call.
 """
 import datetime as dt
+import itertools
 
 import pytest
 from hypothesis import example, given, settings, strategies as st
+from ib_async import Contract, Order, OrderStatus, Trade
 
 from non_stock_harness import OptionDesk, definition, sdk_over
 from trader.common.reactivex import SuccessFail
@@ -276,6 +300,208 @@ def test_an_order_whose_reply_never_arrived_is_not_reported_as_placed(method, lo
     assert len(desk.orders) == 1                # the case: the order did leave
     assert told is None or not told.is_success(), 'an order nobody answered for was reported as placed'
     assert told is None or not told.not_submitted, 'an order that did leave was reported as never sent'
+
+
+# --------------------------------------------------------------------------
+# Statement 2b: for any option, any order and every answer the server gives
+# --------------------------------------------------------------------------
+
+# Three answers the order RPC gives that are not among the four above
+# (trader/messaging/trader_service_api.py, place_order_simple):
+#   NO_REASON    placement ended without a result and the handler answers
+#                `SuccessFail.fail()`: no error, no exception;
+#   RAISED       placement raised: the handler answers with the exception and
+#                its text (`fail(error=str(ex), exception=ex)`) - the shape a
+#                gate's refusal arrives in on this path;
+#   RAISED_MUTE  the same for an exception that has no text (a bare
+#                `TimeoutError()`): `error` is '' and only the type of the
+#                exception says anything.
+# and EMPTY_REASON: a failure whose `error` is the empty text and nothing
+# else. "No words" then has its three spellings here - None, '' beside an
+# exception, '' alone - and none of them is the one a rule happens to hold
+# for.
+NO_REASON, RAISED, RAISED_MUTE, EMPTY_REASON = (
+    'failed, no reason given', 'failed, with the exception the server raised',
+    'failed, with an exception that has no text', 'failed, with an empty reason')
+_EVERY_KIND = [PLACED, REFUSED, REFUSED_NOTHING_SENT, UNKNOWN, NO_REASON, RAISED, RAISED_MUTE, EMPTY_REASON]
+# What placement can raise: the handler answers with the exception itself,
+# whatever its type.
+_RAISED_AS = [RuntimeError, ValueError, TimeoutError, ConnectionError, LookupError]
+# How the server words a failure of this path once the order has a journal
+# entry: `<status>: intent <id>: <reason>`. REJECTED and RETRYABLE there are
+# the journal's words for "no broker order is recorded for this intent" -
+# and they are words. Whether nothing was sent is the server's MARK on the
+# answer: an SDK that reads it off the status word marks what the server did
+# not. The third is the handler's own refusal of an opening order that needs
+# an approved proposal, given before the order has a journal entry.
+_AS_JOURNALED = [
+    'REJECTED: intent simple:5f0c2a71: risk gate rejected: position concentration too high',
+    'RETRYABLE: intent simple:91be07d4: DEFERRED: complete broker state unavailable',
+    'Direct order rejected: require_proposal_approval is true',
+]
+
+
+def _answer(kind, reason, displaced, placed=None, raised_as=RuntimeError):
+    """The reply object for any kind of answer. Like `_server_reply`, it is
+    built afresh for every order and never read again. `placed` is the order
+    the server says it placed (PLACED only)."""
+    if kind == PLACED:
+        reply = SuccessFail.success(obj=placed)
+    elif kind == NO_REASON:
+        reply = SuccessFail.fail()
+    elif kind == EMPTY_REASON:
+        reply = SuccessFail.fail(error='')
+    elif kind in (RAISED, RAISED_MUTE):
+        raised = raised_as(reason) if kind == RAISED else raised_as()
+        reply = SuccessFail.fail(error=str(raised), exception=raised)
+    else:
+        return _server_reply(kind, reason, displaced)
+    reply.warnings = list(displaced)
+    return reply
+
+
+def _words(kind, reason):
+    """Every word the server gave for an answer; '' when it gave none.
+    Written out here, not read from the reply (see `_server_reply`)."""
+    if kind in (REFUSED, REFUSED_NOTHING_SENT, RAISED):
+        return reason
+    if kind == UNKNOWN:
+        return f'UNKNOWN: {reason}; reconcile before retrying'
+    return ''
+
+
+def _the_caller_is_told_the_answer(method, kind, reason, displaced, quantity, price, symbol, expiry, strike, right,
+                                   con_id, venue='SMART', listed_on='', order_id=7741, raised_as=RuntimeError):
+    """One order in one option, answered in one way: what its caller is told.
+    `expiry` is the ISO date the caller gives; `venue` and `listed_on` are
+    where the contract IB answers with is routed and listed."""
+    limit, market = price
+    action = SIDES[method]
+    placed = Trade(Contract(conId=con_id), Order(orderId=order_id, action=action, totalQuantity=quantity),
+                   OrderStatus(orderId=order_id, status='Submitted')) if kind == PLACED else None
+    row = definition(conId=con_id, symbol=symbol, secType='OPT', exchange=venue, primaryExchange=listed_on,
+                     currency='USD', multiplier='100')
+    desk = OptionDesk([row], reply=_answer(kind, reason, displaced, placed, raised_as))
+
+    told = getattr(sdk_over(desk), method)(symbol, expiry, strike, right, quantity,
+                                           limit_price=limit, market=market)
+
+    order = (f'{action} {quantity} {symbol} {expiry} {strike}{right} (conId {con_id} on {venue}) '
+             + ('at market' if market else f'at {limit}'))
+    assert len(desk.orders) == 1, f'{order}: the answer is the answer to the one order that was handed over'
+    assert told is not None, f'{order}: the server answered {kind!r} and the caller was told nothing at all'
+    assert told.is_success() is (kind == PLACED), (
+        f'{order}: the server answered {kind!r} and the caller was told the order was '
+        f'{"placed" if told.is_success() else "not placed"}')
+    words = _words(kind, reason)
+    if words:
+        assert words in str(told.error), f'{order}: the caller is not told why, in the words the server gave'
+    for exit_withdrawn in displaced:
+        assert any(exit_withdrawn in str(line) for line in told.warnings), (
+            f'{order}: a working exit the server withdrew for this order is missing from what the caller is told')
+    assert bool(told.not_submitted) is (kind == REFUSED_NOTHING_SENT), (
+        f'{order}: the server answered {kind!r} and the caller was told '
+        f'{"that nothing was sent" if told.not_submitted else "nothing of whether anything was sent"}')
+    if kind == PLACED:
+        assert getattr(getattr(told.obj, 'order', None), 'orderId', None) == order_id, (
+            f'{order}: the order the server placed (id {order_id}) is not in what the caller is told')
+
+
+_routes = st.sampled_from(['SMART', 'CBOE', 'ISE', 'PHLX'])
+_listed_on = st.sampled_from(['', 'CBOE', 'AMEX'])
+_order_ids = st.integers(min_value=1, max_value=2**31 - 1)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('kind', _EVERY_KIND)
+@_SETTINGS
+@given(reason=st.one_of(_reasons, st.sampled_from(_AS_JOURNALED)), displaced=_displaced, quantity=_quantities,
+       price=_prices, symbol=_symbols, expiry=_expiries, strike=_strikes, right=_rights, con_id=_con_ids,
+       venue=_routes, listed_on=_listed_on, order_id=_order_ids, raised_as=st.sampled_from(_RAISED_AS))
+def test_the_caller_is_told_what_the_server_answered_about_any_option(
+        kind, method, reason, displaced, quantity, price, symbol, expiry, strike, right, con_id, venue, listed_on,
+        order_id, raised_as):
+    """HARM. As in 2a - and which option was ordered is no detail of it. An
+    SDK that tells a refused order as placed for puts only, or for a right
+    given in lower case, or for every underlying but one, is as wrong as one
+    that does it always, and on the day it matters the position the operator
+    believes is closed is a written put. The option, the contract IB
+    answered with and the order are drawn for EVERY kind of answer - each
+    kind has its own run, a failure the server gives no reason for and one
+    that carries the exception the server raised among them."""
+    _the_caller_is_told_the_answer(method, kind, reason, displaced, quantity, price, symbol, expiry.isoformat(),
+                                   strike, right, con_id, venue, listed_on, order_id, raised_as)
+
+
+# What an order and its answer consist of that is not a number - swept, in
+# every combination. Hypothesis draws these too, but not evenly: measured
+# with the kind of answer drawn like the rest, 200 examples held ONE failure
+# that carried a LookupError, and none marked "nothing was sent" for a put
+# in lower case. A rule that fails for one such pair only is found by the
+# draw on some runs and not on others.
+_SWEPT_RIGHTS = ['C', 'P', 'c', 'p']
+_SWEPT_PRICES = [(None, True), (2.5, False), (0.05, False)]
+# the underlying; where the contract IB answers with is routed; where it is listed
+_SWEPT_CONTRACTS = [('AAPL', 'SMART', ''), ('SPY', 'CBOE', 'CBOE'), ('BRK B', 'PHLX', 'AMEX')]
+_SWEPT_EXITS = [[], _DISPLACED[:1], _DISPLACED[1:], _DISPLACED]
+_SWEPT_WORDS = [_GATE_REFUSAL, 'DEFERRED: another owner is reducing this position', 'market closed', *_AS_JOURNALED]
+
+
+_SWEPT_STRIKES = [250.0, 0.5, 520.5, 7.5, 5125.0, 31.25, 1.0]
+_SWEPT_EXPIRIES = ['2026-03-20', '2027-01-15', '2026-06-19', '2031-12-19', '2035-06-15', '2029-09-21',
+                   '2028-03-17', '2026-12-18', '2030-01-18', '2033-03-18', '2027-06-18']
+_SWEPT_SIZES = [3, 1, 50, 7, 12, 2, 100, 0.5, 5000, 25, 4, 9, 33]
+
+
+def _numbers(n):
+    """The numbers of the n-th order of a sweep. They are not swept - the
+    properties draw them - but no two orders of a sweep are for the same
+    contract, and strike, expiry and size run through lists of 7, 11 and 13
+    values: lengths that share no factor with the number of rights, price
+    instructions, contracts, exits, wordings or exception types, so each of
+    these numbers meets each of those."""
+    return dict(strike=_SWEPT_STRIKES[n % 7], expiry=_SWEPT_EXPIRIES[n % 11], quantity=_SWEPT_SIZES[n % 13],
+                con_id=4242 + 7919 * n)
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('kind', _EVERY_KIND)
+def test_each_kind_of_answer_is_told_as_given_for_every_right_price_instruction_contract_and_exit(kind, method):
+    """Not left to the draw: every right as a caller can give it, at market
+    and at two limits, on three contracts, with no working exit displaced,
+    either one and both - and, for an answer that has them, every wording
+    (the gate's, DEFERRED, two words, the journal's REJECTED and RETRYABLE,
+    the approval refusal) and every type of exception. Among the kinds, by
+    name: the failure the order RPC gives no reason for is not told as
+    placed, and no failure but the one the server marked is told as
+    provably unsent."""
+    words = _SWEPT_WORDS if kind in (REFUSED, REFUSED_NOTHING_SENT, UNKNOWN, RAISED) else ['']
+    raised = _RAISED_AS if kind in (RAISED, RAISED_MUTE) else [RuntimeError]
+    combinations = itertools.product(_SWEPT_RIGHTS, _SWEPT_PRICES, _SWEPT_CONTRACTS, _SWEPT_EXITS, words, raised)
+    for n, (right, price, (symbol, venue, listed_on), displaced, reason, raised_as) in enumerate(combinations):
+        _the_caller_is_told_the_answer(method, kind, reason, displaced, price=price, symbol=symbol, right=right,
+                                       venue=venue, listed_on=listed_on, order_id=20877 + n, raised_as=raised_as,
+                                       **_numbers(n))
+
+
+@pytest.mark.parametrize('method', sorted(SIDES))
+@pytest.mark.parametrize('right, price', [('C', (2.5, False)), ('P', (None, True))],
+                         ids=['a call at a limit', 'a put at market'])
+def test_a_failure_the_server_gives_no_reason_for_is_not_told_as_placed(right, price, method):
+    """By name, because it is the answer no test gave. When placement ends
+    without a result the order RPC answers `SuccessFail.fail()` - no error,
+    no exception (trader_service_api.py: `return result if result else
+    SuccessFail.fail()`). What became of the order is not known then: the
+    caller is not told that it was placed, and not that nothing was sent."""
+    limit, market = price
+    desk = OptionDesk([_row(777, 'SPY')], reply=SuccessFail.fail())
+
+    told = getattr(sdk_over(desk), method)('SPY', '2026-06-19', 520.5, right, 7, limit_price=limit, market=market)
+
+    assert len(desk.orders) == 1                # the case: the order was handed over
+    assert told is not None, 'a failure the server gave no reason for was answered with nothing at all'
+    assert not told.is_success(), 'a failure the server gave no reason for was told as placed'
+    assert not told.not_submitted, 'a failure the server gave no reason for was told as provably unsent'
 
 
 _venues = st.sampled_from(['SMART', 'CBOE', 'ISE', 'PHLX'])
