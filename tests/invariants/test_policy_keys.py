@@ -70,6 +70,7 @@ WHAT IS STATED
     the gate off and the tier on however each comes to be so, in each of the six ways, with
     the file at its default path and named by TRADER_CONFIG.
     Through the service's own entry point it is read at the same three moments.
+    It is generated as well: a property whose every example is in that state.
 
 Nothing here connects to anything; the Trader is constructed and never started.
 That one class is the exception, and says so: there the Trader's own ``connect()`` runs, on
@@ -947,6 +948,9 @@ def started_by_its_entry_point(stage, reading) -> list:
 #
 #     started by its entry point    three of the six, as `trader_service.main` starts a service
 #                                   on a host and in the container, read at the three MOMENTS
+#
+#     however the three keys are    generated: EVERY example in that state - each key in any of
+#     stated in that state          the four places, any spelling of off, any amounts
 
 # What an operator who arms the tier and nothing else has: the tier's variable ALONE, over the
 # shipped template - whose gate is off, whose threshold is 0 and whose time-to-live is a day.
@@ -986,6 +990,19 @@ THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF = {
 # - shorter than the file's, and longer.
 THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF_AT_THE_ENTRY_POINT = (
     THE_TIERS_VARIABLE_ALONE, THE_TIER_AND_THE_TIME_TO_LIVE_TIGHTENED, EVERY_VARIABLE_LOOSENS_AND_THE_TIER_IS_STILL_ON)
+
+
+@st.composite
+def three_keys_stated_with_the_tier_on_beside_a_gate_that_is_off(draw):
+    """``three_keys_stated``, every draw in that one state: the gate OFF and the tier ON, each
+    of the three keys stated in one of the four places - and not all three simply in the file."""
+    spelt = draw(st.sampled_from(TestWrittenCorrectlyIsInForceInEitherMode.SPELT[False]))
+    threshold, another = draw(st.tuples(positive_money, any_threshold).filter(lambda two: two[0] != two[1]))
+    hours, other_hours = draw(st.tuples(positive_hours, positive_hours).filter(lambda two: two[0] != two[1]))
+    places = draw(st.tuples(*[st.sampled_from(PLACES)] * 3).filter(lambda three: set(three) != {IN_THE_FILE}))
+    return {GATE: stated_in(places[0], False, spelt, True),
+            TIER: stated_in(places[1], threshold, repr(threshold), another),
+            TTL: stated_in(places[2], hours, repr(hours), other_hours)}
 
 
 class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
@@ -1312,6 +1329,57 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                     assert lost == [], (
                         f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
                         f'the service on {stage.trader.ib_account} {moment} held (gate, threshold, time-to-live) = {holding}')
+
+    @given(stated=three_keys_stated_with_the_tier_on_beside_a_gate_that_is_off())
+    @settings(max_examples=200, deadline=None)
+    def test_whatever_is_drawn_in_that_state_is_in_it_and_means_what_it_says(self, stated):
+        """(Nothing is started.) What the property below is handed: the gate off and the tier
+        on; the three keys not all simply in the file; a variable that spells what must be in
+        force, over a file that says something else; and the file's own word wherever there is
+        no variable or an empty one."""
+        spelt = TestWrittenCorrectlyIsInForceInEitherMode.SPELT
+        assert set(stated) == set(POLICY_KEYS)
+        assert stated[GATE].in_force is False and stated[TIER].in_force > 0
+        assert {the_place_of(said) for said in stated.values()} != {IN_THE_FILE}
+        for key, said in stated.items():
+            place = the_place_of(said)
+            if place in (IN_THE_FILE, BESIDE_AN_EMPTY_VARIABLE):
+                assert said.in_force == said.in_the_file
+            else:
+                assert said.variable in spelt[False] if key == GATE else float(said.variable) == said.in_force
+                assert place == WHERE_THE_FILE_IS_SILENT or said.in_the_file != said.in_force
+
+    def test_in_that_state_every_place_a_key_can_be_stated_in_is_drawn_for_every_key(self):
+        """(Nothing is started.) So that the property below cannot shrink to one way of being
+        off, or to one way of being on, unnoticed."""
+        drawn = set()
+
+        @given(stated=three_keys_stated_with_the_tier_on_beside_a_gate_that_is_off())
+        @settings(max_examples=200, deadline=None, database=None)
+        def draw(stated):
+            drawn.update((key, the_place_of(said)) for key, said in stated.items())
+
+        draw()
+        assert drawn == {(key, place) for key in POLICY_KEYS for place in PLACES}
+
+    # As above: an example is a real start, and one that fails is reported as it was drawn.
+    @EVERY_WAY
+    @given(stated=three_keys_stated_with_the_tier_on_beside_a_gate_that_is_off(), by_trader_config=st.booleans())
+    @settings(max_examples=6, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+    def test_however_the_three_keys_are_stated_a_tier_on_beside_a_gate_that_is_off_is_in_force_once_the_service_is_up(
+            self, site, tmp_path_factory, how, stated, by_trader_config):
+        """``test_however_the_three_keys_are_stated_each_is_in_force_once_the_service_is_up``
+        with EVERY example in that state. For any way of stating the three keys that leaves the
+        gate OFF and the tier ON - each key in the file, in its variable over a file that says
+        something else or does not have the key, or in the file beside an empty variable - with
+        the file at its default path or named by TRADER_CONFIG, in either mode and each way of
+        naming it: every one of the three is in force on the service that is up."""
+        with a_service_that_is_up_as_stated(site, tmp_path_factory, how, stated, by_trader_config) as (trader, constructed):
+            assert on_the_account_it_was_told(trader, how)
+            assert not_in_force(trader, stated) == [], (
+                f'{how}{", TRADER_CONFIG naming the file" if by_trader_config else ""}: the service on {trader.ib_account} was '
+                f'constructed holding (gate, threshold, time-to-live) = {constructed} and is UP holding {what_it_holds(trader)}')
+            assert not gate_is_on(trader) and not tier_is_off(trader)
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
