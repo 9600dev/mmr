@@ -1295,6 +1295,18 @@ class Trader():
             # setup the observable for the first time
             try:
                 auto_detach = AutoDetachObserver(on_next=on_next, on_completed=on_completed, on_error=on_error)
+                # "No filter" is not "no subscription": a publish whose request
+                # IB refused left its own behind (no filter was recorded for
+                # it, so this branch runs again). End it before the next one is
+                # made - a second observer puts every tick on the publisher
+                # twice and spends a second rebuild on every stream error
+                # (BUG-103). It is NOT ended when the request fails: once the
+                # rebuild budget is spent it is all that publishes the streams
+                # still live at IB, and a holding's exits ride that feed.
+                try:
+                    self.zmq_pubsub_contract_subscription.dispose()
+                except Exception:
+                    pass
                 subscription = self.client.contracts_subject.subscribe(auto_detach)  # , scheduler=NewThreadScheduler())
                 self.zmq_pubsub_contract_subscription = subscription
             except Exception as ex:
