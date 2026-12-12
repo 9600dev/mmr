@@ -970,7 +970,8 @@ def _came_back_as_itself(world, refusals: int) -> None:
     23's, at the trader's address; each of the refused ones had said so, and
     was told IB 326; the first connection was the start's and every one
     since the reconnect loop's; and the one that got through asks for
-    DU5550001 and holds its two positions."""
+    DU5550001 and holds its two positions - on a connection it can send
+    orders on, with the history client beside it where it was."""
     gateway = world.gateway
     assert world.connections() == [ME] + [TOLD_IN_USE] * refusals + [ME], world.connections()
     assert [session.told for session in gateway.sessions[1:]] == [[CLIENT_ID_IN_USE]] * refusals + [[]]
@@ -982,6 +983,18 @@ def _came_back_as_itself(world, refusals: int) -> None:
     assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == mine
     assert world.set_up() and not world.reconnecting() and world.errors == []
     assert session.streams() == {NVDA.conId: 1}
+    _it_can_trade_and_its_history_client_has_not_moved(world, 23)
+
+
+def _it_can_trade_and_its_history_client_has_not_moved(world, client_id: int) -> None:
+    """Coming back "as itself" is more than the three things a connection
+    says of itself. A connection made read-only says the same client id and
+    asks for the same account - and no order can be sent on it; ib_async asks
+    such a connection for no open orders when it connects, which is how the
+    wire shows it. And the wrapper's second client, for history, stays on
+    the id next to the trader's."""
+    assert 'openOrders' in world.gateway.session.names(), 'the trader came back on a read-only connection'
+    assert world.client.history_worker.ib_client_id == client_id + 1
 
 
 def test_a_gateway_that_holds_the_client_id_until_it_lets_go_says_326_to_every_attempt_until_then(somebody):
@@ -1205,6 +1218,7 @@ def test_a_trader_that_was_let_in_and_lost_the_connection_during_setup_is_told_3
     assert sorted((p.account, p.contract.conId, float(p.position)) for p in world.trader.get_positions()) == mine
     assert world.set_up() and not world.reconnecting() and world.errors == []
     assert gateway.session.streams() == {NVDA.conId: 1}
+    _it_can_trade_and_its_history_client_has_not_moved(world, 23)
 
 
 # ... and the rule. The examples above hold one state at a time (and one of
@@ -1347,7 +1361,8 @@ def test_whatever_is_true_of_a_trader_when_it_is_told_326_every_attempt_is_made_
     * every one of them goes to the trader's gateway, every connection that
       gets as far as saying who it is says the trader's client id, and the
       ones that are let in ask for the trader's account and no other;
-    * and what the trader holds at the end is its own two positions.
+    * and what the trader holds at the end is its own two positions, on a
+      connection it can send orders on.
 
     What the trader knows is read off it in mid-outage, so that the states
     this is about are known to have been there."""
@@ -1442,5 +1457,6 @@ def test_whatever_is_true_of_a_trader_when_it_is_told_326_every_attempt_is_made_
                           for item in world.ib.portfolio()) == mine
             assert world.set_up() and not world.reconnecting() and world.errors == []
             assert session.streams() == {NVDA.conId: 1}
+            _it_can_trade_and_its_history_client_has_not_moved(world, who['client_id'])
         finally:
             world.close()
