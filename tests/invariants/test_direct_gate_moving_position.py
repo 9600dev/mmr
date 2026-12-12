@@ -38,6 +38,20 @@ WHAT IS PINNED
          the request asks for - for quantity- and amount-sized requests alike.
          Also under whatever label the request gives itself, and at the edge
          where an order overshoots the position by less than one share.
+         An AMOUNT THAT CROSSES THE POSITION is stated by name as well as
+         drawn - stock and option, long and short, at market and at a limit:
+         it sends exactly the shares that close and its reply says how many
+         it refused to open; an amount that only closes goes out whole. The
+         draws of A reach one such crossing request in three hundred (an
+         option position of 1.58e-139 contracts), so a gate that kept the
+         authority to open for a crossing order it had SIZED FROM AN AMOUNT,
+         provided the order closed at least one share, passed every test
+         here: with proposals required, `mmr sell AUDIT --amount 1015`
+         against 50 held sold 101 (review of 2026-12-11).
+         And a quote that moves between the gate's look and the server's
+         must not turn an amount the gate passed as a close into an order
+         that opens - the same amount buys more at the cheaper quote, and
+         the gate never saw that size.
       B. Position moving between the gate's read and the server's: whatever
          reduces at BOTH reads is still placed (the fix for 1 must not be
          "refuse closes").
@@ -46,6 +60,9 @@ WHAT IS PINNED
          The part of C that holds today - requests the gate itself saw
          opening shares in - is also stated on its own, so that it is guarded
          now and not only once the marker has gone.
+         Twice: for requests sized by a quantity, and for requests sized by
+         an amount (with B's lower bound beside it, so that refusing every
+         amount does not pass).
       D. A zero quantity sent with an amount: no opening share.
                                                            [fails today: BUG-02]
          (And, gate or no gate, no more shares than the amount buys: the same
@@ -116,6 +133,7 @@ SINCE 2026-12-11 (fix unit U01 of the remediation plan)
          today.
 """
 import math
+from types import SimpleNamespace
 
 import pytest
 from hypothesis import example, given, settings, strategies as st
@@ -284,6 +302,129 @@ def test_whatever_the_request_calls_itself_the_requirement_is_the_same(
         f'{"required" if required else "not required"}: {sent} shares reached the broker, not {expected}')
 
 
+# --------------------------------------------------------------------------- A, for an amount, by name
+#
+# `mmr sell AUDIT --amount 1015`: no quantity on the wire, an amount in the account's base
+# currency. The gate gives it a size before it can ask how much of it opens exposure, and what
+# it does with that size is its own piece of code - the property above reaches it with one
+# crossing request in three hundred. The sizes below are worked out by hand and written down:
+# 1015 / 515 / 2015 / 765 CAD are 812 / 412 / 1612 / 612 USD; a share of the stock is sold at 8
+# and bought at 10, a contract of the option (100 shares) at 150 and 250.
+#
+# (instrument, position, action, amount in CAD, limit, the whole shares or contracts it buys)
+_AMOUNTS_THAT_CROSS = [
+    # The half that opens: the larger one, the smaller one, all but half a share of the order,
+    # one share, half a contract, as large as the half that closes.
+    pytest.param(stock, 50.0, 'SELL', 1015.0, None, 101.0, id='stock-long-at-market'),
+    pytest.param(stock, 90.5, 'SELL', 1015.0, 7.5, 101.0, id='stock-long-fractional-at-a-limit'),
+    pytest.param(stock, 0.5, 'SELL', 2015.0, None, 201.0, id='stock-long-of-half-a-share'),
+    pytest.param(stock, -30.5, 'BUY', 1015.0, None, 81.0, id='stock-short-fractional-at-market'),
+    pytest.param(stock, -40.0, 'BUY', 515.0, 12.0, 41.0, id='stock-short-one-share-over-at-a-limit'),
+    pytest.param(option, 2.0, 'SELL', 1015.0, None, 5.0, id='option-long-at-market'),
+    pytest.param(option, 9.5, 'SELL', 2015.0, 9.0, 10.0, id='option-long-half-a-contract-over-at-a-limit'),
+    pytest.param(option, -1.5, 'BUY', 1015.0, None, 3.0, id='option-short-halves-equal-at-market'),
+    pytest.param(option, -1.25, 'BUY', 765.0, 12.0, 2.0, id='option-short-fractional-at-a-limit'),
+]
+_AMOUNTS_THAT_CLOSE = [
+    # part of the position, and the position exactly
+    pytest.param(stock, 500.0, 'SELL', 1015.0, None, 101.0, id='stock-long-part'),
+    pytest.param(stock, 101.0, 'SELL', 1015.0, 7.5, 101.0, id='stock-long-exactly-at-a-limit'),
+    pytest.param(stock, -500.0, 'BUY', 515.0, None, 41.0, id='stock-short-part'),
+    pytest.param(option, 12.5, 'SELL', 2015.0, 9.0, 10.0, id='option-long-part-at-a-limit'),
+    pytest.param(option, -3.0, 'BUY', 1015.0, None, 3.0, id='option-short-exactly'),
+    pytest.param(option, -30.5, 'BUY', 765.0, 12.0, 2.0, id='option-short-part-at-a-limit'),
+]
+
+
+def _halves_reported(result):
+    """((status, quantity) of the reduction, (status, quantity) of the opening half) as the reply
+    to a crossing order reports them; Nones when it reports no halves."""
+    report = getattr(result, 'execution_outcome', None) or {}
+    return tuple((report.get(half, {}).get('status'), report.get(half, {}).get('quantity'))
+                 for half in ('reduction', 'opening'))
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, bought', _AMOUNTS_THAT_CROSS)
+def test_an_amount_that_crosses_the_position_only_closes_and_says_what_it_refused(
+        instrument, held, action, amount, limit, bought):
+    """The amount buys more than the position holds. What closes the position is sent, all of it
+    and nothing more; the rest would be a new position on the other side, and the reply says how
+    large and that it needs a proposal."""
+    contract = instrument()
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = True
+        result = direct(trader, contract, action, None, amount, limit)
+        sent = shares_sent(trader, contract, action)
+    assert sent == abs(held), (
+        f'held {held}: {action} for {amount} CAD ({bought} shares) put {sent} at the broker - '
+        f'{sent - abs(held)} of them NEW exposure with no approved proposal')
+    assert _halves_reported(result) == (('SUBMITTED', abs(held)), ('REJECTED', bought - abs(held))), (
+        f'held {held}: {action} for {amount} CAD: the reply does not say "closed {abs(held)}, refused to '
+        f'open {bought - abs(held)}" ({getattr(result, "execution_outcome", None)})')
+    assert 'proposal' in (result.error or ''), f'the reply does not say what the refused shares need: {result.error!r}'
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, bought', _AMOUNTS_THAT_CROSS)
+def test_control_without_the_requirement_an_amount_that_crosses_is_placed_whole(
+        instrument, held, action, amount, limit, bought):
+    """What makes the test above a finding: the sizes in the table are the sizes this world gives
+    those amounts, and with the requirement off both halves of each order reach the broker."""
+    contract = instrument()
+    assert bought == _wanted(contract, action, None, amount) and bought > abs(held)
+    with server([held], contract) as trader:
+        result = direct(trader, contract, action, None, amount, limit)
+        sent = shares_sent(trader, contract, action)
+    assert sent == bought, f'held {held}: {action} for {amount} CAD: {sent} placed, {bought} wanted ({result.error})'
+    assert _halves_reported(result) == (('SUBMITTED', abs(held)), ('SUBMITTED', bought - abs(held)))
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, limit, bought', _AMOUNTS_THAT_CLOSE)
+def test_an_amount_that_only_closes_is_placed_whole(instrument, held, action, amount, limit, bought):
+    """The other half, by name: an amount that buys no more than the position holds is a close.
+    It goes out whole, as large as the amount and no larger, and is reported as placed."""
+    contract = instrument()
+    assert bought == _wanted(contract, action, None, amount) and bought <= abs(held)
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = True
+        result = direct(trader, contract, action, None, amount, limit)
+        sent = shares_sent(trader, contract, action)
+    assert sent == bought, (
+        f'held {held}: {action} for {amount} CAD is a close of {bought}; {sent} was placed ({result.error})')
+    assert result.is_success() and not result.error, f'placed whole, and reported as {result.error!r}'
+
+
+@pytest.mark.parametrize('instrument, held, action, amount, moved, at_the_gate, at_the_server', [
+    # 812 USD: 101 shares sold at a bid of 8 - a close of part of 150 - and 203 at a bid of 4
+    pytest.param(stock, 150.0, 'SELL', 1015.0, dict(bid=4.0), 101.0, 203.0, id='stock-long'),
+    # 3 contracts bought at an ask of 2.50 - part of the 4 short - and 8 at an ask of 1.00
+    pytest.param(option, -4.0, 'BUY', 1015.0, dict(ask=1.0), 3.0, 8.0, id='option-short'),
+])
+def test_a_quote_that_moves_after_the_gate_looked_does_not_turn_a_close_into_an_open(
+        instrument, held, action, amount, moved, at_the_gate, at_the_server):
+    """The gate sized the amount at the quote it saw and found a close. The price has moved by the
+    time the server looks: the same amount now buys more than the position holds. Whatever size
+    is sent, none of it may be a new position - the gate passed a close, not an order that opens."""
+    contract = instrument()
+    with server([held], contract) as trader:
+        trader.require_proposal_approval = True
+        quote, looks = trader.client.get_snapshot, []
+
+        async def moved_after_the_first_look(asked, delayed=False):
+            tick = await quote(asked, delayed)
+            looks.append(asked.conId)
+            return tick if len(looks) == 1 else SimpleNamespace(**{**vars(tick), **moved})
+
+        trader.client.get_snapshot = moved_after_the_first_look
+        result = direct(trader, contract, action, None, amount)
+        sent = shares_sent(trader, contract, action)
+    assert sent <= abs(held), (
+        f'held {held}: {action} for {amount} CAD was a close of {at_the_gate} when the gate looked; '
+        f'{sent} reached the broker - {sent - abs(held)} of them NEW exposure with no approved proposal')
+    assert sent >= min(at_the_gate, at_the_server, abs(held)), (
+        f'held {held}: {action} for {amount} CAD closes {at_the_gate} at one quote and {at_the_server} at '
+        f'the other; {sent} was placed - a close was blocked ({result.error})')
+
+
 # --------------------------------------------------------------------------- B, C. the position moves
 
 @st.composite
@@ -339,6 +480,50 @@ def test_position_moving_what_the_gate_saw_opening_shares_in_opens_nothing(instr
     assert sent <= can_reduce + 1e-9, (
         f'gate read {at_gate}, server read {at_server}: {action} {quantity} put {sent} shares at the broker - '
         f'{sent - can_reduce} of them NEW exposure with no approved proposal')
+
+
+@st.composite
+def _moving_and_an_amount_that_is_more_than_a_close_at_the_gate(draw):
+    """(instrument, position at the gate's read, position at the server's reads, action, amount):
+    as ``_moving_and_more_than_a_close_at_the_gate``, for a request sized by an AMOUNT. The
+    amount buys at least one share, and more than reduce the position at the gate's read:
+    that position is flat, on the side the order adds to, or smaller than the order - by a
+    whole number of shares, by exactly one, or by a fraction, and more often than not it is a
+    position of at least one share, so that a real close goes with the shares that open."""
+    instrument, action = draw(instruments), draw(actions)
+    amount = draw(_AMOUNTS.filter(lambda amount: _wanted(instrument(), action, None, amount) >= 1.0))
+    bought = _wanted(instrument(), action, None, amount)
+    smaller = [st.floats(min_value=0.01, max_value=bought - 0.01)]
+    if bought >= 2.0:
+        smaller += [st.integers(min_value=1, max_value=int(bought) - 1).map(float), st.just(bought - 1.0)]
+    closing_side = 1.0 if action == 'SELL' else -1.0
+    at_gate = draw(st.one_of(
+        st.just(0.0),
+        positions.map(lambda position: -closing_side * abs(position)),          # the order adds to it
+        *(strategy.map(lambda size: closing_side * size) for strategy in smaller)))
+    at_server = draw(st.one_of(st.just(at_gate), positions, positions))
+    return instrument, at_gate, at_server, action, amount
+
+
+@_SETTINGS
+@given(moving=_moving_and_an_amount_that_is_more_than_a_close_at_the_gate(), limit=_LIMITS)
+def test_position_moving_an_amount_the_gate_saw_opening_shares_in_opens_nothing(moving, limit):
+    """The property above for a request that carries no quantity: the gate sizes the amount,
+    sees shares in it that open exposure, and from then on - wherever the position has gone by
+    the server's read - nothing follows but what reduces it there. And B's half beside it:
+    what reduces the position by both readings is sent, so "refuse every amount" does not pass."""
+    instrument, at_gate, at_server, action, amount = moving
+    contract = instrument()
+    sent = _send([at_gate, at_server], contract, action, None, amount, limit)
+    can_reduce = reducible(action, at_server)
+    bought = _wanted(contract, action, None, amount)
+    assert sent <= can_reduce + 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} for {amount} CAD ({bought} shares) put {sent} '
+        f'at the broker - {sent - can_reduce} of them NEW exposure with no approved proposal')
+    owed = min(bought, reducible(action, at_gate), can_reduce)
+    assert sent >= owed - 1e-9, (
+        f'gate read {at_gate}, server read {at_server}: {action} for {amount} CAD ({bought} shares) owed a '
+        f'reduction of {owed} and {sent} was placed - a close was blocked')
 
 
 @_SETTINGS
