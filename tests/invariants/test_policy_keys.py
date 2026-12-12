@@ -69,6 +69,7 @@ WHAT IS STATED
     "the tier ON beside a gate that is OFF"), tried in every run whatever Hypothesis draws:
     the gate off and the tier on however each comes to be so, in each of the six ways, with
     the file at its default path and named by TRADER_CONFIG.
+    Through the service's own entry point it is read at the same three moments.
 
 Nothing here connects to anything; the Trader is constructed and never started.
 That one class is the exception, and says so: there the Trader's own ``connect()`` runs, on
@@ -943,6 +944,9 @@ def started_by_its_entry_point(stage, reading) -> list:
 #     tried in every run            the six statements below - the gate off and the tier on,
 #                                   however each comes to be so - in each of the six ways, with
 #                                   the file at its default path and named by TRADER_CONFIG
+#
+#     started by its entry point    three of the six, as `trader_service.main` starts a service
+#                                   on a host and in the container, read at the three MOMENTS
 
 # What an operator who arms the tier and nothing else has: the tier's variable ALONE, over the
 # shipped template - whose gate is off, whose threshold is 0 and whose time-to-live is a day.
@@ -976,6 +980,12 @@ THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF = {
     'the variable of the time-to-live alone beside a tier that the file has on': THE_TIME_TO_LIVES_VARIABLE_ALONE,
     'three empty variables beside a file that has the tier on and the gate off': EMPTY_VARIABLES_AND_THE_FILES_TIER_ON,
 }
+# The three of them that a service started by its entry point is read with. Between the three,
+# the tier's variable arms a tier the file has off, tightens one and loosens one; the gate is off
+# by the file's word and by its variable; and the time-to-live is the file's, or its variable's
+# - shorter than the file's, and longer.
+THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF_AT_THE_ENTRY_POINT = (
+    THE_TIERS_VARIABLE_ALONE, THE_TIER_AND_THE_TIME_TO_LIVE_TIGHTENED, EVERY_VARIABLE_LOOSENS_AND_THE_TIER_IS_STILL_ON)
 
 
 class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
@@ -1250,6 +1260,20 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
         lives = [stated[TTL] for stated in every if the_place_of(stated[TTL]) == OVER_THE_FILE]
         assert any(said.in_force < said.in_the_file for said in lives)
         assert any(said.in_force > said.in_the_file for said in lives)
+        # ... and the three that a service started by its entry point is read with are three of
+        # the six, and what the comment above them says.
+        at_the_entry_point = THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF_AT_THE_ENTRY_POINT
+        assert len(at_the_entry_point) == 3 and all(any(one is stated for stated in every) for one in at_the_entry_point)
+        tiers = [stated[TIER] for stated in at_the_entry_point]
+        assert {the_place_of(said) for said in tiers} == {OVER_THE_FILE}
+        assert any(said.in_the_file == 0 for said in tiers)
+        assert any(0 < said.in_force < said.in_the_file for said in tiers)
+        assert any(said.in_force > said.in_the_file > 0 for said in tiers)
+        assert {the_place_of(stated[GATE]) for stated in at_the_entry_point} == {IN_THE_FILE, OVER_THE_FILE}
+        lives = [stated[TTL] for stated in at_the_entry_point]
+        assert {the_place_of(said) for said in lives} == {IN_THE_FILE, OVER_THE_FILE}
+        assert any(said.in_force < said.in_the_file for said in lives)
+        assert any(said.in_force > said.in_the_file for said in lives)
 
     @EVERY_WAY
     @pytest.mark.parametrize('by_trader_config', [False, True], ids=['the file at its default path', 'TRADER_CONFIG names the file'])
@@ -1269,6 +1293,25 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                 f'{trader.ib_account} was constructed holding (gate, threshold, time-to-live) = {constructed} and is UP '
                 f'holding {what_it_holds(trader)}')
             assert not gate_is_on(trader) and not tier_is_off(trader)
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('by_trader_config', [False, True], ids=['the file at its default path', 'TRADER_CONFIG names the file'])
+    def test_started_by_its_entry_point_a_tier_that_is_on_beside_a_gate_that_is_off_stays_in_force_as_stated(
+            self, site, tmp_path_factory, how, by_trader_config):
+        """``test_started_by_its_entry_point_what_the_variables_had_set_stays_in_force``, in the
+        state that neither of its two statements is in. ``trader_service.main`` on a host and as
+        the container has it, read at each of the three MOMENTS: the tier's variable alone over
+        the shipped template; the tier's and the time-to-live's tightening a file that has the
+        gate off; and all three variables loosening the file, the tier still on."""
+        for stated in THE_TIER_ON_BESIDE_A_GATE_THAT_IS_OFF_AT_THE_ENTRY_POINT:
+            with a_place_to_start(site, tmp_path_factory, how, stated, by_trader_config) as stage:
+                read = started_by_its_entry_point(
+                    stage, lambda trader: (what_it_holds(trader), not_in_force(trader, stated)))
+                assert on_the_account_it_was_told(stage.trader, how)
+                for moment, (holding, lost) in read:
+                    assert lost == [], (
+                        f'{how}, started by trader_service.main{" with TRADER_CONFIG naming the file" if by_trader_config else ""}: '
+                        f'the service on {stage.trader.ib_account} {moment} held (gate, threshold, time-to-live) = {holding}')
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
