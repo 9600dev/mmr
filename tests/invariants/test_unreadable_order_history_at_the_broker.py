@@ -66,7 +66,9 @@ has lasted from a wait made in a thread (a timer thread, a ``sleep``), from
 object, or from a clock that is not Python's, and carries on without the
 history after half a minute, passes every statement here. The other file
 says so in full; ``tests/test_outage_clock_census.py`` lists where such a
-clock is reached today.
+clock is reached today in a way that can be seen in the source (a timer
+thread, a wall clock imported where it is used or reached through an object,
+the clock of ``pandas`` - not a ``sleep`` or a timeout in a thread).
 
 Not in the mutation oracle, on purpose (``tests/test_verification_wiring.py``):
 what this file constrains is the two call sites, which are outside the

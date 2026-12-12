@@ -903,7 +903,9 @@ async def test_of_three_orders_in_a_row_only_the_reduction_is_placed_once_the_ev
 # clock that is not read through a module's own global (``datetime`` imported
 # inside a function, ``type(a_datetime).now()``, a ``now`` bound when its
 # module was imported). tests/test_outage_clock_census.py lists what of that
-# exists where trader_service's order path lives, so that a new one is seen.
+# can be seen in the source where trader_service's order path lives - a timer
+# thread and the wall clock in those three ways, not a ``sleep`` or a timeout
+# - so that a new one is looked at.
 
 #: (seconds after the order before it was answered, contract, action, quantity,
 #: limit, the order of it that OPENS exposure)

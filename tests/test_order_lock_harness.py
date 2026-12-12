@@ -42,7 +42,8 @@ module of a package that is handed over - loaded before the clocks were
 installed or while they are, one that reads a clock in the middle of its own
 import included - and the date a dataclass gives its records by default; and
 a default that cannot be moved is SAID, with nothing left half installed.
-(``tests/test_outage_clock_census.py`` lists the clocks they do not reach.)
+(``tests/test_outage_clock_census.py`` lists, of the clocks they do not reach,
+the ones that can be seen in the source.)
 """
 import asyncio
 import datetime as dt

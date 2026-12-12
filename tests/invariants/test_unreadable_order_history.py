@@ -101,10 +101,13 @@ it out or default it - which is the change these properties stand in front of.
        or from a clock that is not Python's - ``pandas.Timestamp.now()``,
        the database's own ``now()``, a file's modification time.
      The first and the second were each shown to pass, with one real wait of
-     31 seconds. ``tests/test_outage_clock_census.py`` lists every place
-     where the order path lives that reaches a clock in one of those ways -
-     a thread's ``sleep`` or timeout excepted - and fails when one is
-     added. That is a list for a reader, not a statement about an outage.
+     31 seconds. ``tests/test_outage_clock_census.py`` lists the places
+     where the order path lives that reach such a clock in a way that can
+     be seen in the source - a timer thread; the wall clock imported where
+     it is used, reached through an object or bound at import; the clock
+     of ``pandas`` - and fails when one is added. A ``sleep`` or a timeout
+     in a thread, the database's ``now()`` and the time of a file are not
+     on it. It is a list for a reader, not a statement about an outage.
 
 What the refusal should LOOK like - an ``unevaluable:`` check naming the
 history, a reply that says nothing was sent - needs a state the gate's
