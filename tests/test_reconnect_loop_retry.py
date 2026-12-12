@@ -24,6 +24,7 @@ production values; the clock is virtual, so a twelve-attempt outage of twenty
 minutes takes milliseconds and its instants are exact.
 """
 import asyncio
+import datetime
 import logging
 from types import SimpleNamespace
 
@@ -703,6 +704,150 @@ def test_a_gateway_that_holds_the_traders_client_id_for_a_day_is_asked_under_tha
     assert world.set_up() and not world.reconnecting()
     assert world.gateway.session.streams() == {NVDA.conId: 1}
     assert world.errors == []
+
+
+# ----------------------------------------------------------- the trader that meets IB 326 in production
+#
+# Every trader above is started the way production starts one (the harness's
+# ``start`` is ``Trader.connect()``'s own sequence: the synchronous connect,
+# and the instant written down). Two things can still be true of a trader
+# that is told IB 326 in production, and are true of none above:
+#
+# * it has been UP. A reconnect is what happens to a trader that was
+#   running - for an hour, or for weeks. Every trader above is seconds old
+#   when its link goes (the one that is refused all day spends that day
+#   DOWN);
+# * it is the LIVE one. Every trader above is a paper trader.
+#
+# (A third - its own START was turned away before it got in, the documented
+# restart - is in tests/test_reconnect_harness_start.py.)
+#
+# Each is something a reconnect could go by, and "come back under another
+# client id" is most persuasive exactly there: "up since yesterday, so the
+# id is held by my own dead connection and will not be freed"; "the live
+# book cannot wait for the gateway".
+
+A_DAY_AND_TWO_HOURS = 26 * AN_HOUR
+
+
+def test_a_trader_that_had_been_up_since_the_day_before_asks_again_as_itself_when_its_client_id_is_in_use(
+        tmp_path, monkeypatch, caplog):
+    """The refusals of 2026-12-09, for a trader that is not new. It has been
+    up for twenty-six hours on every clock it reads: the process started
+    then, it connected then (its two records of the wall clock), and for
+    those twenty-six hours its one connection answered every heartbeat -
+    3,120 of them. Then the link falls silent, the trader closes its end at
+    the fourth miss, and the gateway, which still holds the dead connection,
+    answers nine attempts with IB 326 before it lets the tenth in.
+
+    Every one of the eleven connections is client 23's, at the trader's
+    address; the two that were let in asked for DU5550001's updates and no
+    other; the nine attempts were made when the backoff says. How long a
+    trader had been up before its link died changes nothing about who it
+    comes back as."""
+    world = LinkWorld(tmp_path, monkeypatch, account='DU5550001', client_id=23, host='ib-gateway', port=4004)
+    try:
+        world.hold(AAPL, 100.0, 150.25)
+        world.hold(BHP, -40.0, 45.5)
+        world.start()
+        world.publish(NVDA)
+        started = world.loop.time()
+
+        world.up_for(A_DAY_AND_TWO_HOURS)
+
+        trader, first = world.trader, world.gateway.session
+        # it HAS been up that long, as far as anything in it can tell, and answering all the while
+        now = datetime.datetime.now()
+        assert now - trader.startup_time >= datetime.timedelta(hours=26)
+        assert now - trader.last_connect_time >= datetime.timedelta(hours=26)
+        assert world.loop.time() - started == A_DAY_AND_TWO_HOURS
+        assert len(world.gateway.sessions) == 1 and world.set_up()
+        assert first.outcomes_of('currentTime') == ['answered'] * (A_DAY_AND_TWO_HOURS // 30)
+
+        world.gateway.connects.extend(['in_use'] * 9)
+        world.gateway.unanswered['currentTime'] = 4         # the link falls silent ...
+        with caplog.at_level(logging.ERROR):
+            world.advance(4 * 30 + 6)                       # ... and at the fourth miss the trader closes its end
+            assert first.closed_by == 'client'
+            world.reconnected()
+
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        refused = ('ib-gateway', 4004, 23, [])              # it said who it was, and was told the id is taken
+        assert world.connections() == [me] + [refused] * 9 + [me]
+        assert [session.told for session in world.gateway.sessions[1:]] == [[CLIENT_ID_IN_USE]] * 9 + [[]]
+        assert set(world.gateway.attempt_addresses) == {me[:2]}
+        assert _gaps(world, first.closed_at) == [2, 4, 8, 16, 32, 64, 120, 120, 120, 120]
+        reason = ('ConnectionError: Error 326: Unable to connect as the client id is already in use. '
+                  'Retry with a unique client id.')
+        assert [r.getMessage() for r in caplog.records if r.getMessage().startswith('reconnection attempt')] == [
+            f'reconnection attempt {attempt} failed: {reason}' for attempt in range(1, 10)]
+        session = world.gateway.session
+        assert set(session.accounts_named('pnl', 'pnlSingle')) == {'DU5550001'}
+        mine = [('DU5550001', AAPL.conId, 100.0), ('DU5550001', BHP.conId, -40.0)]
+        assert sorted((p.account, p.contract.conId, float(p.position)) for p in trader.get_positions()) == mine
+        assert world.set_up() and not world.reconnecting()
+        assert session.streams() == {NVDA.conId: 1}
+        assert world.errors == [], 'the loop itself died'
+    finally:
+        world.close()
+
+
+LIVE_LOGIN = ['F5550001', 'U5550002', 'U5550001', 'U5550003']       # a master, and three live accounts
+
+
+def test_a_live_trader_told_that_its_client_id_is_in_use_asks_again_as_itself_for_its_own_account(
+        tmp_path, monkeypatch):
+    """The trader of every test above is a paper trader: ``paper_trading``
+    is set and its account is a DU one. The service whose identity matters
+    most is the other one - and "on the live account we cannot wait for the
+    gateway to let go of the id" is an answer only that one can give.
+
+    So the same refusals for a LIVE trader: client 11 of the gateway at
+    ib-gateway:4003, pinned to U5550001, which the login lists third of
+    four - after a master that holds 9,000 AAPL and a live account that is
+    long 1,250 BHP, where this one holds 60 AAPL and is short 25 BHP. The
+    socket drops; the gateway says twice that the client id is in use, is
+    unreachable once, says it again, and then lets the trader in. It comes
+    back as client 11 for U5550001, and holds that account's two
+    positions."""
+    world = LinkWorld(tmp_path, monkeypatch, account='U5550001', client_id=11, host='ib-gateway', port=4003,
+                      paper_trading=False)
+    try:
+        gateway = world.gateway
+        gateway.managed = list(LIVE_LOGIN)
+        gateway.other_positions = {'F5550001': [(AAPL, 9_000.0, 171.4)], 'U5550002': [(BHP, 1_250.0, 44.9)],
+                                   'U5550003': [(NVDA, 700.0, 131.2)]}
+        world.hold(AAPL, 60.0, 171.4)
+        world.hold(BHP, -25.0, 44.9)
+        world.start()
+        world.publish(NVDA)
+        trader = world.trader
+        # a live trader on a live login: nothing in it is a paper account
+        assert trader.paper_trading is False and world.ib.managedAccounts() == LIVE_LOGIN
+        assert not [account for account in LIVE_LOGIN if account.startswith('D')]
+
+        gateway.connects.extend(['in_use', 'in_use', 'refuse', 'in_use'])
+        dropped = _drop(world)
+        world.reconnected()
+
+        me = ('ib-gateway', 4003, 11, ['U5550001'])
+        told_in_use = ('ib-gateway', 4003, 11, [])
+        assert gateway.attempt_outcomes == ['ok', 'in_use', 'in_use', 'refuse', 'in_use', 'ok']
+        assert world.connections() == [me, told_in_use, told_in_use, told_in_use, me]
+        assert gateway.attempt_addresses == [me[:2]] * 6
+        assert _gaps(world, dropped) == [2, 4, 8, 16, 32]
+        for session in gateway.sessions:
+            assert set(session.accounts_named('accountUpdates', 'pnl', 'pnlSingle')) <= {'U5550001'}, session.accounts
+        mine = [('U5550001', AAPL.conId, 60.0), ('U5550001', BHP.conId, -25.0)]
+        assert sorted((p.account, p.contract.conId, float(p.position)) for p in trader.get_positions()) == mine
+        assert sorted((item.account, item.contract.conId, float(item.position))
+                      for item in world.ib.portfolio()) == mine
+        assert sorted(gateway.session.asked('pnlSingle')) == [AAPL.conId, BHP.conId]
+        assert world.set_up() and not world.reconnecting()
+        assert gateway.session.streams() == {NVDA.conId: 1}
+        assert world.errors == []
+    finally:
+        world.close()
 
 
 @pytest.mark.parametrize('trouble, waits_for_an_answer', [

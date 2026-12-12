@@ -54,6 +54,10 @@ What is not:
     ``time.monotonic()`` / ``time.time()`` there read the same number as the
     loop. No assertion in a test that uses this harness depends on the wall
     clock.
+    (Two fields of a trader ARE readings of the wall clock, which nothing
+    here moves: when the process started and when it connected. A test about
+    a trader that has been up for a day moves them back - ``LinkWorld.up_for``
+    - and reads them with hours to spare.)
 
 ``Wire`` is the three of them together. ``LinkWorld`` adds a trader, wired as
 ``Trader.connect()`` wires it (trading_runtime.py 384-396): the wrapper and
@@ -1187,6 +1191,23 @@ class LinkWorld(Wire):
         self.settle()
         self.loop.run_until_complete(asyncio.wait_for(wait(), within))
         self.settle()
+
+    def up_for(self, seconds: float) -> None:
+        """The trader has been up - started, connected, answered, subscribed -
+        for ``seconds`` longer than it has. A trader of a test is seconds
+        old, and a trader whose link dies in production was running, for an
+        hour or for weeks: whatever tells the two apart must be old here
+        too. A trader reads two clocks. Its own two records of the WALL
+        clock - when the process started (``startup_time``), when it
+        connected (``last_connect_time``) - are moved back, since nothing in
+        this harness moves the wall clock. Everything else in it reads the
+        clock the loop reads, and that one is let run, heartbeats and all,
+        with no log written (``quietly``)."""
+        ago = datetime.timedelta(seconds=seconds)
+        self.trader.startup_time -= ago
+        self.trader.last_connect_time -= ago
+        with self.quietly():
+            self.advance(seconds)
 
     # -- what a test asserts on ----------------------------------------------------------------
     def set_up(self) -> bool:
