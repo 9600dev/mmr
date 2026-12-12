@@ -195,6 +195,29 @@ _UNBOUNDED = [('SELL', 'limit'), ('BUY', 'market+limit'), ('SELL', 'market+limit
 
 @settings(max_examples=120, deadline=None, suppress_health_check=[HealthCheck.too_slow])
 @given(drawn=_opening_order(_BOUNDED))
+# A BUY limit that CROSSES a short: the short is covered and the rest opens a
+# long. On the direct path the opening half is handed its share of the value of
+# the whole order at its limit - one line, reached by nothing else in the spec
+# and, until a review (2026-12-10), by no example anywhere. With that share
+# valued at zero this property passed under one Hypothesis seed in twenty: a
+# limit order that crosses a position AND is over the cap was drawn once in
+# 120 examples. Pinned on either side of the cap, below the market and above
+# it, for a stock and an option (x100). The account is sized as `_opening_order`
+# sizes it: opening shares x limit x multiplier x 1.40 x room / 10%.
+@example(drawn=(dict(name='stock', action='BUY', held=-10, quantity=110, kind='limit', limit=9.00,
+                     bid=9.90, ask=10.10, net_liquidation=100 * 9.00 * 1.40 * 0.97 / 0.10), 0.97, 'cross'))
+@example(drawn=(dict(name='stock', action='BUY', held=-10, quantity=110, kind='limit', limit=9.00,
+                     bid=9.90, ask=10.10, net_liquidation=100 * 9.00 * 1.40 * 1.03 / 0.10), 1.03, 'cross'))
+@example(drawn=(dict(name='option', action='BUY', held=-3, quantity=8, kind='limit', limit=6.00,
+                     bid=4.90, ask=5.10, net_liquidation=5 * 6.00 * 100 * 1.40 * 0.8 / 0.10), 0.8, 'cross'))
+@example(drawn=(dict(name='option', action='BUY', held=-3, quantity=8, kind='limit', limit=6.00,
+                     bid=4.90, ask=5.10, net_liquidation=5 * 6.00 * 100 * 1.40 * 1.25 / 0.10), 1.25, 'cross'))
+# ... and a short that is most of the order, so that the opening half's share
+# of the whole is small: 40 of 290 shares.
+@example(drawn=(dict(name='stock', action='BUY', held=-250, quantity=290, kind='limit', limit=9.00,
+                     bid=9.90, ask=10.10, net_liquidation=40 * 9.00 * 1.40 * 0.97 / 0.10), 0.97, 'cross'))
+@example(drawn=(dict(name='stock', action='BUY', held=-250, quantity=290, kind='limit', limit=9.00,
+                     bid=9.90, ask=10.10, net_liquidation=40 * 9.00 * 1.40 * 1.03 / 0.10), 1.03, 'cross'))
 def test_a_buy_limit_or_a_plain_market_order_gets_the_same_verdict_on_both_paths(drawn):
     """HALF A."""
     order, room, shape = drawn
