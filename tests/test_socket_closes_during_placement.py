@@ -466,3 +466,55 @@ def test_an_exit_after_a_reconnect_that_was_told_the_client_id_is_in_use_is_stil
     assert session.client_id == CLIENT_ID
     assert [s.client_id for s in world.gateway.sessions] == [CLIENT_ID] * 4, 'an attempt was made as another client'
     assert result.obj[0].orderStatus.status == 'Submitted'
+
+
+@pytest.mark.parametrize('contract, action, quantity', EXITS)
+def test_a_trader_with_an_order_working_is_told_that_its_client_id_is_in_use_and_comes_back_as_that_orders_client(
+        world, contract, action, quantity):
+    """The trader the rule exists for. In the two tests above nothing of the
+    trader's is at the broker when its reconnect is told IB 326. Here an
+    exit is WORKING there - sent, acknowledged, journaled as an order of
+    client 7 - when the socket drops. The gateway, which still holds the
+    connection that dropped, says 326 to three attempts, and the process
+    does not run for ten minutes in the middle of them (the loop sees that,
+    asks at once and starts its waits again).
+
+    "We have an order working and cannot wait for the gateway to let go" is
+    the invitation at its most urgent, and accepting it is the harm itself:
+    the order that is working is client 7's, and so is its reservation. The
+    trader makes all four attempts as client 7; the journal still knows the
+    working order as (that order id, client 7); and the exit of the OTHER
+    position, sent on the connection the trader is finally given, is client
+    7's as well, under an order id that was not in use."""
+    working = _exit(world, contract, action, quantity, 'working-when-the-link-died')
+    assert working.is_success() and working.obj[0].orderStatus.status == 'Submitted'
+    (_, working_id), = _sent(world, 'working-when-the-link-died')
+    journal = world.trader.server_order_journal()
+    assert journal.get('working-when-the-link-died')['orders'] == [{'orderId': working_id, 'clientId': CLIENT_ID}]
+
+    gateway = world.gateway
+    gateway.connects.extend(['in_use'] * 3)
+    world.settle()
+    world.drop()
+    dropped = world.loop.time()
+    world.until(lambda: len(gateway.attempts) == 1 + 2)
+    world.settle()                                          # told 326 at 2 and 6 s; the 8 s wait is on
+    world.loop.suspend(600.0)
+    world.reconnected()
+
+    sessions = gateway.sessions
+    assert [session.outcomes_of('startApi') for session in sessions] == [
+        ['answered'], ['refused'], ['refused'], ['refused'], ['answered']]
+    assert [session.client_id for session in sessions] == [CLIENT_ID] * 5, 'an attempt was made as another client'
+    assert [session.opened_at - dropped for session in sessions[1:]] == [2, 6, 606, 610], 'the sleep was not seen'
+    assert journal.get('working-when-the-link-died')['orders'] == [{'orderId': working_id, 'clientId': CLIENT_ID}]
+
+    other, other_action, other_quantity = [exit_.values for exit_ in EXITS if exit_.values[0] is not contract][0]
+    result = _exit(world, other, other_action, other_quantity, 'exit-beside-the-working-one')
+    assert result.is_success(), result.error
+    (connection, order_id), = _sent(world, 'exit-beside-the-working-one')
+    assert connection == 4, 'not sent on the connection the gateway finally accepted'
+    assert journal.get('exit-beside-the-working-one')['orders'] == [
+        {'orderId': order_id, 'clientId': sessions[connection].client_id}]
+    assert sessions[connection].client_id == CLIENT_ID and order_id != working_id
+    assert result.obj[0].orderStatus.status == 'Submitted'
