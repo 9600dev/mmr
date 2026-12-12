@@ -497,13 +497,12 @@ class Trader():
             #     the Container and a path under the home directory to
             #     resolve() - the account of one file, the limits of another.
             #   * otherwise the path the Container was handed - `--config`,
-            #     else the default one - which it hands on as trader_config.
-            #     Asked with no path, the loader would take the DEFAULT file: a
-            #     service started with `--config X` and no TRADER_CONFIG took
-            #     its account from X and its limits from another file.
-            #     NOT CLOSED: a `--config` name that itself begins with `~`
-            #     reaches the Trader expanded, as above (an expected failure
-            #     in tests/test_trader_limits_file.py).
+            #     else the default one - which it hands on as trader_config,
+            #     by a name resolve() leaves alone (`./~...` for one that
+            #     begins with `~`). Asked with no path, the loader would take
+            #     the DEFAULT file: a service started with `--config X` and no
+            #     TRADER_CONFIG took its account from X and its limits from
+            #     another file.
             # getattr: fixtures build Traders with object.__new__. Such a
             # Trader, and one built without a Container (''), leave the loader
             # to its own rule.

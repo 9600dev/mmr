@@ -33,12 +33,12 @@ read from: ``STANDARD`` (the default path, nothing exported - a host start, flag
 file - the container, or a launcher that exports it). In the last two the file at the DEFAULT
 path states the other limits, so a service that read the wrong file would judge differently.
 
-``TILDE_EXPORTED`` is ``EXPORTED`` with a name that begins with ``~`` and that no shell
-expanded: the file is below a directory literally called ``~`` in the working directory, and
-where the name leads once the ``~`` IS expanded - under the home directory, which is a
-directory of the stage - a third file states the other limits too (``Container.resolve()``
-expands such a name on its way to a constructor; the Container and the limits loader open it
-as written).
+``TILDE_EXPORTED`` and ``TILDE_CONFIG_FLAG`` are ``EXPORTED`` and ``CONFIG_FLAG`` with a name
+that begins with ``~`` and that no shell expanded: the file is below a directory literally
+called ``~`` in the working directory, and where the name leads once the ``~`` IS expanded -
+under the home directory, which is a directory of the stage - a third file states the other
+limits too (``Container.resolve()`` expands such a name on its way to a constructor; the
+Container and the limits loader open it as written).
 """
 from __future__ import annotations
 
@@ -89,7 +89,8 @@ STARTS = (STANDARD, CONFIG_FLAG, EXPORTED)
 # The file named by a name that begins with `~` (see the module docstring).
 TILDE_NAME = '~/cfg/named.yaml'
 TILDE_EXPORTED = f'TRADER_CONFIG={TILDE_NAME} exported, as written'
-TILDE_STARTS = (TILDE_EXPORTED,)
+TILDE_CONFIG_FLAG = f'--config {TILDE_NAME} as written, nothing exported'
+TILDE_STARTS = (TILDE_EXPORTED, TILDE_CONFIG_FLAG)
 
 
 def working_orders(stop_owner: str) -> tuple:
@@ -257,7 +258,7 @@ def start_service(stage: Stage, started: str, in_force: int, stop_owner: str = '
             named = _a_file_below_a_directory_called_tilde(stage, in_force, other)
         else:
             named = stage.write_config(path=stage.tmp_path / 'named.yaml', max_open_orders=in_force)
-        if started == CONFIG_FLAG:
+        if started in (CONFIG_FLAG, TILDE_CONFIG_FLAG):
             path = named
         else:
             assert started in (EXPORTED, TILDE_EXPORTED), started

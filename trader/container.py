@@ -124,17 +124,22 @@ class Container():
         # in the YAML itself cannot name another file. Not part of the identity
         # (service_identity.resolve_identity).
         #
-        # What a constructor parameter called `trader_config` RECEIVES is not
-        # always this string. resolve() fills it from the TRADER_CONFIG
-        # variable when that is set (the variable that chose this file above)
-        # and from this entry otherwise - and expands a leading `~` in either,
-        # which the open() above did not: a name that begins with `~` is a
-        # file below a directory called `~` here, and a path under the home
-        # directory there. So Trader.connect() does not use its parameter when
-        # TRADER_CONFIG is set; and a `--config` name that begins with `~`
-        # reaches the Trader as another path (not closed: pinned as an
-        # expected failure in tests/test_trader_limits_file.py).
-        self.configuration['trader_config'] = self.config_file
+        # It is handed on by a name that reaches a constructor as it is.
+        # resolve() expands a leading `~` in every string argument, which the
+        # open() above did not: a name that begins with `~` is a file below a
+        # directory called `~` here, and would be a path under the home
+        # directory there. Such a name is handed on as `./~...` - the same
+        # file, which resolve() leaves alone.
+        #
+        # With TRADER_CONFIG set, a constructor parameter called
+        # `trader_config` does NOT receive this entry: resolve() fills it from
+        # that variable (the one that chose this file above) and expands it
+        # all the same. That is why Trader.connect() does not use its
+        # parameter then.
+        handed_on = self.config_file
+        if isinstance(handed_on, str) and handed_on.startswith('~'):
+            handed_on = os.path.join(os.curdir, handed_on)
+        self.configuration['trader_config'] = handed_on
 
     @classmethod
     def create(cls, config_file: str = '') -> 'Container':

@@ -165,15 +165,15 @@ class TestInTheStateThatNewlyRefusesOpenings:
 
 
 class TestAStartByANameThatBeginsWithATilde:
-    """The service's file is named by a name that begins with ``~`` and that no shell
-    expanded: a file below a directory literally called ``~``. ``Container.resolve()``
-    expands such a name on its way to the Trader, and with the limits read from what the
-    Trader was handed they came from another file - here one that states the OTHER limit -
-    where the Container and the limits loader open the name as it is written (found in
-    review). In such a start too: the gate holds the limits of the file the service was
-    started with, the strict file refuses every opening order and the loose one lets it
-    through, and every exit is the order it is in the reference start, with the same cancels
-    beside it, under either file."""
+    """The service's file is named - in TRADER_CONFIG, or with ``--config`` - by a name that
+    begins with ``~`` and that no shell expanded: a file below a directory literally called
+    ``~``. ``Container.resolve()`` expands such a name on its way to the Trader, and with
+    the limits read from what the Trader was handed they came from another file - here one
+    that states the OTHER limit - where the Container and the limits loader open the name
+    as it is written (found in review). In such a start too: the gate holds the limits of
+    the file the service was started with, the strict file refuses every opening order and
+    the loose one lets it through, and every exit is the order it is in the reference
+    start, with the same cancels beside it, under either file."""
 
     FILES = [pytest.param(LOOSE, id='loose limits'), pytest.param(TIGHT, id='strict limits')]
 
