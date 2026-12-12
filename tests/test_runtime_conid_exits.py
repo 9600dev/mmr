@@ -36,10 +36,13 @@ did not name:
    returns - instead of from the startup, and the bars that formed while the
    service was down were not backfilled for it. Its SELL went out later by
    120 s / 300 s (max_hold_bars, a backfill of 90 s / 300 s), by 60 s / 240 s
-   (close_by_time), by 590 s and 900 s when fifteen bars had formed while the
-   service was down, and not at all when an entry the loader refuses was added
-   to the file ten seconds after the start (every reload then returns before
-   the feed of a managed holding is asked for). ``TestAfterAStartOfTheService``.
+   (close_by_time), by 590 or 600 s, and by 900 s, when fifteen bars had
+   formed while the service was down (590 or 600: without the comparison that
+   exit goes out on the listing's first tick after the start or on its
+   second, and the runtime does not decide which - 'The history read and the
+   tick' below), and not at all when an entry the loader refuses was added to
+   the file ten seconds after the start (every reload then returns before the
+   feed of a managed holding is asked for). ``TestAfterAStartOfTheService``.
 
 3. THE SAME COMPARISON IN THE RECONCILE PASS ONLY. After a restart of the
    TRADER the strategy's wrong subscription is what asks for the listing's
@@ -71,8 +74,13 @@ TO PUBLISH IT. Two harnesses:
   ``get_historical_data`` over the real history store with an IB link that
   answers the bars that formed while the service was down. A harness that
   runs a reconcile pass before the first tick cannot see shape 2 at all.
+  One thing in such a start the runtime leaves to a thread race - whether the
+  stored bars of an instrument are in the frame of its first tick or only of
+  its second - and there the harness decides, and each test that depends on
+  it names the order it pins ('The history read and the tick' below).
 """
 import asyncio
+import concurrent.futures
 import dataclasses
 import datetime as dt
 import os
@@ -362,6 +370,90 @@ def _no_history_left_over():
     HistoryLink.bars, HistoryLink.requested = {}, []
 
 
+# The history read and the tick.
+#
+# ``StrategyRuntime._strategy_frame`` hands the read of an instrument's stored
+# bars to a two-thread pool (``_history_pool.submit(self._prime_hist_bars, ...)``)
+# and, some twenty lines further down IN THE SAME CALL, builds the frame from
+# whatever history is there by then. Nothing in the runtime orders the two.
+# Usually the tick goes on before the read has finished: the first tick of an
+# instrument after a start sees no stored bar, and the bars that formed while
+# the service was down are in the frame from its SECOND tick. When the pool
+# thread finishes first - a busy machine is enough - the first tick already
+# holds them.
+#
+# So for a time exit which those bars make due, what the runtime decides is
+# that it goes out on one of the instrument's first two ticks after the start;
+# it does not decide on which. On the schedule of ``_a_start``, where a
+# published instrument ticks every ten seconds, that is second 0 or second 10
+# (in a running service: the distance between two ticks of the listing). The
+# code is the same on 768b2d5, the tree unit U11 started from, and so is the
+# race.
+#
+# A test that states a second therefore has to say which order it is stated
+# for, and the harness has to make that order happen: ``_a_start`` takes it as
+# ``history_read`` and serves the reads itself (``_HistoryReads``), in the
+# usual order unless a test says otherwise. As first committed, three tests of
+# part 2 asserted 'second 10' over the runtime's own pool: true in the usual
+# order only, and they failed with 'second 0' in 5 of about 144 executions on
+# a machine at load 30 to 50 (third review of U11).
+
+THE_TICK_GOES_ON_FIRST = 'the tick goes on before the history read has finished'
+THE_READ_FINISHES_FIRST = 'the history read finishes before the tick goes on'
+ON_THE_RUNTIMES_OWN_POOL = 'on the pool of the runtime, where nothing orders the two'
+
+
+class _HistoryRead(concurrent.futures.Future):
+    """One read the runtime asked its pool for. It is done when the harness
+    says so - and at once for a caller that WAITS for it: a tick that waits
+    for its read is the order in which the read finishes first, so a runtime
+    changed to wait shows as the other second, not as a test that hangs."""
+
+    def __init__(self, read, arguments, keywords):
+        super().__init__()
+        self._asked = read, arguments, keywords
+
+    def finish(self):
+        if self.done():
+            return
+        read, arguments, keywords = self._asked
+        try:
+            self.set_result(read(*arguments, **keywords))
+        except Exception as ex:                          # pragma: no cover - _prime_hist_bars reports and returns
+            self.set_exception(ex)
+
+    def result(self, timeout=None):
+        self.finish()
+        return super().result(timeout)
+
+
+class _HistoryReads:
+    """Stands in for ``StrategyRuntime._history_pool`` in a start whose order is
+    decided. The read is the runtime's own (``_prime_hist_bars`` over the real
+    history store); what is taken from the pool is WHEN it is done: before
+    ``submit`` returns, or once the ticks of the step have been handled."""
+
+    def __init__(self, order):
+        self.before_the_tick_goes_on = order == THE_READ_FINISHES_FIRST
+        self.asked = []
+
+    def submit(self, read, *arguments, **keywords):
+        job = _HistoryRead(read, arguments, keywords)
+        if self.before_the_tick_goes_on:
+            job.finish()
+        else:
+            self.asked.append(job)
+        return job
+
+    def finish(self):
+        """The ticks of the step have been handled: every read they asked for is done now."""
+        while self.asked:
+            self.asked.pop(0).finish()
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        pass
+
+
 def _the_previous_process(service, tmp_path, monkeypatch, clock, *, held, adopted, max_hold_bars, close_by_time,
                           stop_pct):
     """A strategy service that ran before: 'watcher' declared the three
@@ -404,7 +496,8 @@ def _the_previous_process(service, tmp_path, monkeypatch, clock, *, held, adopte
 
 def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False, numeric_ticker=True,
              max_hold_bars=None, close_by_time=None, stop_pct=None, backfill_seconds=0, down_bars=None,
-             seconds=190, step=10, trader_still_publishing=False, refused_entry_at=None):
+             seconds=190, step=10, trader_still_publishing=False, refused_entry_at=None,
+             history_read=THE_TICK_GOES_ON_FIRST):
     """The strategy service starts on an entry whose conids are ``conids``,
     over the holding a previous process left behind, and runs for ``seconds``.
 
@@ -423,8 +516,18 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
     ``get_historical_data`` over the real history store, the IB link answering
     a request for a contract with those bars; it takes no time.
 
+    ``history_read``: when the stored bars a tick asks for are read ('The
+    history read and the tick' above). ``THE_TICK_GOES_ON_FIRST``, the usual
+    order: once the ticks of the step have been handled, so that they are in
+    the frame of the instrument's next tick. ``THE_READ_FINISHES_FIRST``:
+    before the tick that asked goes on, so that they are in its own frame.
+    ``ON_THE_RUNTIMES_OWN_POOL``: by the runtime's pool threads, as in the
+    service - and then no test may state which of the two it was. It matters
+    only where the store holds bars, that is with ``down_bars``.
+
     Returns what reached the broker after the start - ``sent``: (second,
     action, symbol, quantity) - and what the start looked like."""
+    assert history_read in (THE_TICK_GOES_ON_FIRST, THE_READ_FINISHES_FIRST, ON_THE_RUNTIMES_OWN_POOL)
     clock = [BAR + pd.Timedelta(seconds=70)]
     sdk, module = _the_previous_process(service, tmp_path, monkeypatch, clock, held=held, adopted=adopted,
                                         max_hold_bars=max_hold_bars, close_by_time=close_by_time, stop_pct=stop_pct)
@@ -457,6 +560,10 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
     runtime.zmq_strategy_rpc_server = SimpleNamespace(serve=AsyncMock(), aclose=AsyncMock())
     monkeypatch.setattr(runtime_module, 'TopicPubSub', _NoTicks)
     monkeypatch.setattr(runtime_module, 'IBHistoryWorker', HistoryLink if real_backfill else _NoHistory)
+    reads = None                                          # None: the runtime's own pool reads, when it gets to it
+    if history_read != ON_THE_RUNTIMES_OWN_POOL:
+        runtime._history_pool.shutdown(wait=False)        # never used: it starts a thread only when asked to read
+        reads = runtime._history_pool = _HistoryReads(history_read)
     sent, volume = [], {}
     the_real_backfill = runtime.get_historical_data
 
@@ -509,7 +616,9 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
             for conid in sorted(trader.publishing):       # only a published instrument ticks
                 volume[conid] = volume.get(conid, 1000) + 7
                 runtime.on_ticker_next(_ticker(_row(conid, LISTED.get(conid, QUOTED)), market, 100.0, volume[conid]))
-            for job in list(runtime._history_jobs.values()):      # the history half of a frame is read on a pool
+            if reads is not None:
+                reads.finish()                            # the ticks have gone on: now the reads they asked for
+            for job in list(runtime._history_jobs.values()):      # on the runtime's own pool: until each is in
                 await asyncio.to_thread(job.result, 20)
             _drain(started)
             sent.extend((second, call['action'], call['symbol'], call['quantity'])
@@ -522,7 +631,7 @@ def _a_start(service, tmp_path, monkeypatch, *, conids, held=HELD, adopted=False
 
     at_start = asyncio.run(run_the_service())
     return SimpleNamespace(
-        sent=sent, at_start=at_start, trader=trader,
+        sent=sent, at_start=at_start, trader=trader, history_read=history_read,
         held=sdk.broker.get(held), still_attributed=started.state.open_position('watcher', held) is not None,
         stops_before=stops_before, stops=sorted(sdk.active_stops), cancels=list(sdk.cancel_calls),
         stops_placed=[(call.get('con_id'), call.get('quantity')) for call in sdk.protective_calls])
@@ -684,11 +793,19 @@ class TestAfterAStartOfTheService:
         """The service was down for fifteen one-minute bars and the holding was
         to be held for ten. The startup backfill fetches the history of the
         strategy's instruments - today that includes the listing - and a
-        max_hold_bars exit counts the bars it then finds in the frame: it is
-        due on the first bar it is shown. Shape 2: history requested for 1111,
-        2222, 3333 only, and the exit at second 600."""
+        max_hold_bars exit counts the bars it finds in the frame: it is due on
+        the first tick of the listing whose frame holds the bars of the
+        downtime. That is its first tick after the start or its second, and
+        the runtime does not decide which ('The history read and the tick').
+        Stated here for the usual order, the tick going on first: the second
+        tick, which is second 10 on this schedule. The other order and the
+        runtime's own pool are stated by
+        ``test_the_runtime_does_not_decide_which_of_the_first_two_ticks_carries_that_exit``.
+        Shape 2: history requested for 1111, 2222, 3333 only, and the exit at
+        second 600 in either order."""
         seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
-                        adopted=HELD_ON_THE_LISTING[holding], max_hold_bars=10, down_bars=15, seconds=20)
+                        adopted=HELD_ON_THE_LISTING[holding], max_hold_bars=10, down_bars=15, seconds=20,
+                        history_read=THE_TICK_GOES_ON_FIRST)
         assert seen.at_start.history_requested == [1111, 2222, 3333, NUMERIC]
         assert seen.sent == [(10, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
 
@@ -704,10 +821,52 @@ class TestAfterAStartOfTheService:
             self, service, tmp_path, monkeypatch):
         """The feed never stopped, so only the count is in play: fifteen bars
         formed while the strategy service was down and ten were to be held.
-        Shape 2: second 600."""
+        As above, the exit is due on the listing's first tick after the start
+        whose frame holds those bars, and it is stated for the usual order,
+        the tick going on first: the second tick, second 10 on this schedule
+        (second 0 in the other order). Shape 2: second 600 in either order."""
         seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
-                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=20, trader_still_publishing=True)
+                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=20, trader_still_publishing=True,
+                        history_read=THE_TICK_GOES_ON_FIRST)
         assert seen.sent == [(10, 'SELL', 'RIO', 5.0)] and _exited(seen, 'RIO', 5.0), seen
+
+    @pytest.mark.parametrize('history_read, one_of', [
+        (THE_TICK_GOES_ON_FIRST, {10}), (THE_READ_FINISHES_FIRST, {0}), (ON_THE_RUNTIMES_OWN_POOL, {0, 10})],
+        ids=[THE_TICK_GOES_ON_FIRST, THE_READ_FINISHES_FIRST, ON_THE_RUNTIMES_OWN_POOL])
+    def test_the_runtime_does_not_decide_which_of_the_first_two_ticks_carries_that_exit(
+            self, service, tmp_path, monkeypatch, history_read, one_of):
+        """Which tick it is, in the state of the first of the three tests
+        above: down for fifteen bars, ten to hold, the policy recorded with
+        the holding. The three cases differ only in when the stored bars a
+        tick asks for are read ('The history read and the tick').
+
+        With the tick going on first the exit is on the listing's second tick
+        after the start, second 10 on this schedule; with the read finishing
+        first, on its first tick, second 0. The third case leaves the read to
+        the runtime's own pool threads, as the service does, and what can be
+        stated for it is what the runtime decides and no more: one of the
+        two. The 10 of the tests above is therefore the usual order of a race
+        and not a property of the runtime, and no more is the 0.
+
+        The two decided cases fail when a change moves the exit to another
+        tick in their order. The third cannot tell the two ticks apart; it
+        fails when the exit is on neither. Shape 2: second 600 in all three
+        (measured).
+
+        768b2d5, the tree unit U11 started from, in the same state (measured,
+        this file in a worktree of it): second 10 and second 0 in the two
+        decided orders, as on U11's own tree, whose code here is the same.
+        Over its own pool: second 10 in 400 starts of 400; U11's tree, second
+        10 in 399 of 400 and second 0 once (machine load 28 to 45). The third
+        review of U11 saw the pool give second 0 on both trees at load 30 to
+        50: in 5 of about 144 executions of the three tests above, and in 1
+        of 5 runs of the second review's probe on 768b2d5."""
+        seen = _a_start(service, tmp_path, monkeypatch, conids=QUOTED_BESIDE_THE_INTEGERS, held=NUMERIC,
+                        adopted=RECORDED, max_hold_bars=10, down_bars=15, seconds=20, history_read=history_read)
+        assert seen.at_start.history_requested == [1111, 2222, 3333, NUMERIC]
+        assert _exited(seen, 'RIO', 5.0), seen                # one SELL RIO 5, and the holding is gone
+        (second, *_), = seen.sent
+        assert second in one_of, seen
 
     def test_an_entry_the_loader_refuses_is_added_to_the_file_ten_seconds_after_the_start(
             self, service, tmp_path, monkeypatch):
