@@ -34,10 +34,10 @@ and the tests hold the source to it five ways:
    tested, named by a plain assignment) and is refused where it is used as
    a value and so goes on under a name the scan does not follow: a loop
    variable, a parameter, an element of a container. The few parts that
-   are plain values are listed (``_PLAIN_VALUES``). NOT read: what an
-   endpoint does to the value a CALL on the service handed back - the call
-   is the operation its row names, and a method of what it returned is not
-   one (section 5 follows such a value for writes). So that ``self``
+   are plain values are listed (``_PLAIN_VALUES``). What a CALL on the
+   service hands back is not a part of it: the call is the operation the
+   row names, and what the endpoint then does to the value is section 5's
+   to follow - for writes, and for what is called on it. So that ``self``
    is the only way to that object, the rest of each API module is pinned as
    well: no wrapper around the constructor's argument, no decorator around
    an endpoint - on the endpoint, on the class, or applied by anything else
@@ -52,7 +52,9 @@ and the tests hold the source to it five ways:
    endpoint touches anything its row does not name;
 5. "writes nothing" holds however the write is spelled: through ``vars()``,
    through ``object.__setattr__``, or on a value a call on the service
-   returned (section 5 says what its three checks see and what they do not).
+   returned (section 5 says what its three checks see and what they do not)
+   - and every method an endpoint CALLS on such a value is listed, endpoint
+   by endpoint: a method of a thing a call returned is in no row.
 """
 
 import ast
@@ -502,7 +504,8 @@ class _Endpoint:
     duration, the record of limits), which may go wherever a value goes.
     What a CALL on the object hands back is not a part of it: the call is
     the operation, and what the endpoint then does to the value is section
-    5's to follow (for writes), not this scan's.
+    5's to follow (for writes, and for what is called on it), not this
+    scan's.
 
     ``operations`` are the dotted paths touched on the service object;
     ``unfollowed`` says where the source could not be read to the end;
@@ -1157,12 +1160,13 @@ def test_a_part_of_the_object_used_as_a_value_is_refused_unless_it_is_a_plain_va
     assert _parsed('_account(self.trader)', "def _account(trader):\n    return {'account': trader.ib_account}\n\n"
                    ).unfollowed == []
 
-    # What is NOT read, so that it is not taken for a claim: the value a CALL on the service handed back.
-    # The call is the operation; a method of what it returned is not one. (Section 5 follows such a value
-    # for writes; the recorder and the witness of section 4 see what is done to it when the line runs.)
+    # What THIS scan does not read, so that it is not taken for a claim: the value a CALL on the service
+    # handed back. The call is the operation; a method of what it returned is not one, and no row names
+    # it. That is held in section 5, which follows the value and lists what each endpoint calls on one.
     returned = _parsed("trades = self.trader.book.get_trades()\nif contract == 'open':\n"
                        "    trades.cancel_everything()\nreturn trades")
     assert returned.operations == {'book.get_trades'} and returned.unfollowed == []
+    assert _Flow(returned).called_on_a_value() == {'cancel_everything'}
 
 
 def test_the_parts_listed_as_plain_values_are_plain_values():
@@ -2100,9 +2104,33 @@ async def test_a_gated_open_endpoint_is_what_opens(tmp_path):
 # * an ELEMENT of a container the endpoint built: ``rows = list(positions)``
 #   is the endpoint's own list, and ``rows[0]`` is still the service's object.
 #
-# What (a) does not follow, so that it is not taken for a claim: a value that
-# goes through a function this file has not listed (``copy.copy(x)``,
-# ``itertools.chain(x)``, a helper of another module) is taken for a new one.
+# ... and the ways a value gets a name that are not an assignment, a loop or a
+# ``with``, each of which (a) did not follow either:
+#
+# * a ``match``: every name a pattern captures is the subject or a piece of it;
+# * a parameter of a function or a lambda written inside the endpoint - given
+#   the value by a call, by name or where the lambda stands, or as a default;
+# * what such a function hands back: ``def get(): return self.trader.status()``.
+#
+# And a second question (a) asks of every value it follows, because a write is
+# not the only thing that can be done to one: what is CALLED on it. A row names
+# the operations on the service object; ``trades = self.trader.book.get_trades()``
+# and then ``trades.cancel_everything()`` is the operation ``book.get_trades``
+# to section 2, and a READ endpoint with that line passed every test. Where a
+# call returns a record that is nothing; where it returns a live object - a
+# strategy, a subscription - it is a door no row names. So the methods each
+# endpoint calls on a value are listed (``_CALLED_ON_A_VALUE``), and read.
+#
+# What (a) does not follow, so that it is not taken for a claim - each of these
+# is taken for a NEW value, and `_NOT_FOLLOWED_BY_THE_VALUE_SCAN` holds this
+# list to the code:
+#
+# * a value that goes through a function that is neither written in the
+#   endpoint nor listed here (``copy.copy(x)``, ``contextlib.nullcontext(x)``,
+#   ``itertools.chain(x)``, a helper of another module);
+# * a value carried by an exception (``raise KeyError(x)`` ... ``error.args[0]``);
+# * a value kept on an object the endpoint made - an attribute of a function,
+#   of an instance of a class written in it (``holder.status = x``).
 
 _MUTATING_METHODS = frozenset({
     'clear', 'pop', 'popitem', 'update', 'setdefault',                        # mappings
@@ -2173,10 +2201,36 @@ class _Flow:
         self.endpoint = endpoint
         self.names: Set[str] = set()
         self.holders: Set[str] = set()
+        # The functions and classes written INSIDE the endpoint, by name. A value handed to such a
+        # function goes on under the name of its parameter, and what the function hands back is read.
+        self.written_here: Dict[str, List[ast.AST]] = {}
+        self.classes_here: Set[str] = set()
+        for node in ast.walk(endpoint.function):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node is not endpoint.function:
+                self.written_here.setdefault(node.name, []).append(node)
+            elif (isinstance(node, ast.Assign) and isinstance(node.value, ast.Lambda) and len(node.targets) == 1
+                  and isinstance(node.targets[0], ast.Name)):
+                self.written_here.setdefault(node.targets[0].id, []).append(node.value)
+            elif isinstance(node, ast.ClassDef):
+                self.classes_here.add(node.name)
         grew = True
         while grew:                     # to a fixed point: ``a = self.trader.x(); b = a['y']; c = b``
             grew = False
+            for name, functions in self.written_here.items():
+                if name not in self.names and any(self._hands_back_a_value(function) for function in functions):
+                    self.names.add(name)                # ``def get(): return self.trader.status()`` ... ``get()``
+                    grew = True
             for node in ast.walk(endpoint.function):
+                for parameter, value, taken_apart in self._given_to_a_parameter(node):
+                    if self.from_the_service(value) or (taken_apart and self.holds(value)):
+                        known = self.names
+                    elif self.holds(value):
+                        known = self.holders
+                    else:
+                        continue
+                    if parameter not in known:
+                        known.add(parameter)
+                        grew = True
                 for target, value, taken_apart in self._bindings(node):
                     bound = set(_bound_names(target))
                     whole = isinstance(target, ast.Name) and not taken_apart
@@ -2212,7 +2266,54 @@ class _Flow:
             return [(node.target, node.iter, True)]
         if isinstance(node, (ast.With, ast.AsyncWith)):
             return [(item.optional_vars, item.context_expr, False) for item in node.items]
+        if isinstance(node, ast.Match):
+            # every name a pattern captures is the subject, or something taken out of it
+            captured = [inner.name for case in node.cases for inner in ast.walk(case.pattern)
+                        if isinstance(inner, (ast.MatchAs, ast.MatchStar)) and inner.name]
+            captured += [inner.rest for case in node.cases for inner in ast.walk(case.pattern)
+                         if isinstance(inner, ast.MatchMapping) and inner.rest]
+            return [(ast.Name(id=name, ctx=ast.Store()), node.subject, True) for name in captured]
         return []
+
+    def _given_to_a_parameter(self, node: ast.AST) -> List[Tuple[str, ast.AST, bool]]:
+        """(parameter, value, taken apart) wherever a function WRITTEN IN THE ENDPOINT is given a
+        value: as a default, or by a call - of a lambda where it stands, or of the function by name."""
+        given: List[Tuple[str, ast.AST, bool]] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            arguments = node.args
+            positional = arguments.posonlyargs + arguments.args
+            given += [(parameter.arg, default, False) for parameter, default in
+                      zip(positional[len(positional) - len(arguments.defaults):], arguments.defaults)]
+            given += [(parameter.arg, default, False) for parameter, default in
+                      zip(arguments.kwonlyargs, arguments.kw_defaults) if default is not None]
+        if isinstance(node, ast.Call):
+            called = [node.func] if isinstance(node.func, ast.Lambda) else (
+                self.written_here.get(node.func.id, []) if isinstance(node.func, ast.Name) else [])
+            for function in called:
+                arguments = function.args                           # type: ignore[attr-defined]
+                positional = [parameter.arg for parameter in arguments.posonlyargs + arguments.args]
+                every = positional + [parameter.arg for parameter in arguments.kwonlyargs] + [
+                    extra.arg for extra in (arguments.vararg, arguments.kwarg) if extra is not None]
+                for index, argument in enumerate(node.args):
+                    if isinstance(argument, ast.Starred):           # which parameters it lands in is not read: any
+                        given += [(parameter, argument.value, True) for parameter in every]
+                    elif index < len(positional):
+                        given.append((positional[index], argument, False))
+                    else:
+                        given += [(parameter, argument, False) for parameter in every]
+                for keyword in node.keywords:
+                    if keyword.arg in every:
+                        given.append((keyword.arg, keyword.value, False))
+                    else:                                           # ``**mapping``: any of them
+                        given += [(parameter, keyword.value, True) for parameter in every]
+        return given
+
+    def _hands_back_a_value(self, function: ast.AST) -> bool:
+        """A function written in the endpoint returns (or yields) a value of the service."""
+        if isinstance(function, ast.Lambda):
+            return self.carries(function.body)
+        return any(self.carries(inner.value) for inner in ast.walk(function)
+                   if isinstance(inner, (ast.Return, ast.Yield, ast.YieldFrom)) and inner.value is not None)
 
     def holds(self, node: Optional[ast.AST]) -> bool:
         """``node`` is a container the endpoint built whose elements are values of the service."""
@@ -2275,10 +2376,13 @@ class _Flow:
         if isinstance(node, ast.IfExp):
             return self.from_the_service(node.body) or self.from_the_service(node.orelse)
         if isinstance(node, ast.Call):
+            if isinstance(node.func, ast.Lambda):
+                return self.carries(node.func.body)         # applied where it stands: what its body hands back
             if isinstance(node.func, ast.Name):
                 if node.func.id in self.names:
-                    # A name that stands for a method of the service (``get = self.trader.status``), or
-                    # for a class that carries a value of it: what calling it hands back is the service's.
+                    # A name that stands for a method of the service (``get = self.trader.status``), for a
+                    # class that carries a value of it, or for a function written in the endpoint that
+                    # returns one: what calling it hands back is the service's.
                     return True
                 # These hand back the thing itself, its state, its type or one of its elements.
                 # Any other plain function (asdict, a helper of the module) is taken to build a new
@@ -2323,6 +2427,34 @@ class _Flow:
                             self.from_the_service(func.value)
                             or any(self.from_the_service(argument) for argument in node.args)):
                         found.append(f'{ast.unparse(node)[:80]}')
+        return found
+
+    def called_on_a_value(self) -> Set[str]:
+        """The methods the endpoint calls ON A VALUE the service handed it.
+
+        Not on the service object or a part of it: that is an operation, and
+        stands in the endpoint's row. This is what the row does not say - a
+        method of a thing a call RETURNED (``trades = self.trader.book.get_trades()``
+        ... ``trades.cancel_everything()``), by whichever of the spellings this
+        scan follows the value reached the call.
+        """
+        found: Set[str] = set()
+        for node in ast.walk(self.endpoint.function):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = node.func
+            if ast.unparse(callee) in _CALLS_ITS_FIRST_ARGUMENT and node.args:
+                callee = node.args[0]                           # the runner is what calls it
+            if self.endpoint.denotes(callee) is not None:
+                continue                                        # an operation of the service object: in the row
+            named = _named_getattr(callee)
+            if isinstance(callee, ast.Attribute) and self.from_the_service(callee.value):
+                found.add(callee.attr)
+            elif named and named[0] == 'getattr' and self.from_the_service(named[1]):
+                found.add(named[2])
+            elif (isinstance(callee, ast.Name) and callee.id in self.names
+                  and callee.id not in self.written_here and callee.id not in self.classes_here):
+                found.add(f'{callee.id}()')                     # a value that is itself called: a method bound earlier
         return found
 
 
@@ -2404,6 +2536,28 @@ def _parsed_endpoint(body: str) -> _Endpoint:
     "orders = dict(self.trader.book.get_orders())\nfor order in orders.values():\n    order.clear()",
     "by_id = {order.orderId: order for order in self.trader.book.get_orders()}\nby_id.get(7).totalQuantity = 0",
     "class Holder:\n    rows = list(self.trader.get_positions())\nHolder.rows[0].account = 'DU_OTHER'",
+    # by a name the value got in a `match` ...
+    "match self.trader.status():\n    case status:\n        status.clear()",
+    "match self.trader.status():\n    case dict() as status:\n        status.clear()",
+    "match self.trader.status():\n    case {'orders': orders}:\n        orders.clear()",
+    "match self.trader.get_positions():\n    case [first, *others]:\n        first.account = 'DU_OTHER'",
+    "match [self.trader.status()]:\n    case [status]:\n        status.clear()",
+    # ... as a parameter of a function or a lambda written inside the endpoint, by a call or as a default ...
+    "(lambda status: status.clear())(self.trader.status())",
+    "later = lambda status: status.clear()\nlater(self.trader.status())",
+    "def later(status):\n    status.clear()\nlater(self.trader.status())",
+    "def later(contract, status=None):\n    status.clear()\nlater(contract, status=self.trader.status())",
+    "def later(*rows):\n    rows[0].account = 'DU_OTHER'\nlater(*self.trader.get_positions())",
+    "def later(**named):\n    named['status'].clear()\nlater(**{'status': self.trader.status()})",
+    "def later(status=self.trader.status()):\n    status.clear()\nlater()",
+    "def later(mine, status=self.trader.status()):\n    status.clear()\nlater({})",
+    "def later(*, status=self.trader.status()):\n    status.clear()\nlater()",
+    "later = lambda status=self.trader.status(): status.clear()\nlater()",
+    # ... or from what such a function hands back
+    "def get():\n    return self.trader.status()\nget().clear()",
+    "def each():\n    yield from self.trader.get_positions()\nfor position in each():\n    position.account = 'DU_OTHER'",
+    "status = (lambda value: value)(self.trader.status())\nstatus.clear()",
+    "same = lambda value: value\nsame(self.trader.status()).clear()",
 ])
 def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     """Guard the guard: each of these is a READ endpoint that is not one."""
@@ -2431,10 +2585,193 @@ def test_the_value_scan_sees_a_write_however_it_is_spelled(body):
     "summary['total'] = 0\nsummary.pop('total')\nreturn summary",
     "seen = set(self.trader.zmq_pubsub_contracts.keys())\nseen.add(7)\nseen.discard(8)\nreturn sorted(seen)",
     "rows = await asyncio.to_thread(sorted, contract)\nrows.clear()\nreturn self.trader.status()",
+    # a `match` on something that is not the service's, and a parameter that was given the endpoint's own value
+    "match contract:\n    case {'limits': limits}:\n        limits.clear()\nreturn self.trader.status()",
+    "def later(mine, status):\n    mine.clear()\n    return status\nreturn later({}, self.trader.status())",
+    "later = lambda mine: mine.clear()\nlater({})\nreturn self.trader.status()",
+    "def later(mine={}):\n    mine.clear()\nlater()\nreturn self.trader.status()",
 ])
 def test_the_value_scan_leaves_a_copy_alone(body):
     """The other side of the guard: a value the endpoint BUILT is its own to change."""
     assert _Flow(_parsed_endpoint(body)).mutations() == [], body
+
+
+# Where the value scan stops (the three limits named at the top of this section), as cases.
+_NOT_FOLLOWED_BY_THE_VALUE_SCAN = [
+    "import copy\nstatus = copy.copy(self.trader.status())\nstatus.clear()",
+    "with contextlib.nullcontext(self.trader.status()) as status:\n    status.clear()",
+    "status = somewhere_else(self.trader.status())\nstatus.clear()",
+    "try:\n    raise KeyError(self.trader.status())\nexcept KeyError as error:\n    error.args[0].clear()",
+    "def keep():\n    pass\nkeep.status = self.trader.status()\nkeep.status.clear()",
+    "class Holder:\n    pass\nholder = Holder()\nholder.status = self.trader.status()\nholder.status.clear()",
+]
+
+
+@pytest.mark.parametrize('body', _NOT_FOLLOWED_BY_THE_VALUE_SCAN)
+def test_where_the_value_scan_stops_is_where_this_file_says_it_stops(body):
+    """Not a property anybody wants: the statement of a limit, held to the code so that the
+    comment cannot say more than the scan does. Each of these changes what the service holds,
+    and the source scan of 5a sees none of them (the witness of 5b does, when the line runs).
+    A case that starts to be seen is good news: take it out of here and out of the comment."""
+    flow = _Flow(_parsed_endpoint(body))
+    assert flow.mutations() == [] and flow.called_on_a_value() == set(), body
+
+
+# -- 5a, the second question: what is CALLED on a value -----------------------------------
+# Every method an endpoint calls on a value the service handed it - not on the service object:
+# that is an operation, and in its row. Each entry was read: what the method is called on, and
+# that calling it does nothing the endpoint's class may not.
+_CALLED_ON_A_VALUE: Dict[type, Dict[str, FrozenSet[str]]] = {
+    TraderServiceApi: {
+        # What the placement handed back: the observable is piped and subscribed to for the one
+        # Trade it emits, the subscription is disposed of, and the outcome record - a dict - is read.
+        'place_order_simple': frozenset({'pipe', 'subscribe', 'dispose', 'get'}),
+    },
+    StrategyServiceApi: {
+        'list_strategy_holdings': frozenset({'get'}),       # a row of managed_positions(): a dict
+    },
+    DataServiceApi: {},
+}
+# All a READ or DATA endpoint may call on a value: the lookups of a mapping.
+_LOOKS_UP_IN_A_MAPPING = frozenset({'get', 'keys', 'values', 'items'})
+
+
+def _calls_on_a_value_not_as_listed(api_class, name: str, endpoint: _Endpoint,
+                                    listed: Optional[Dict[str, FrozenSet[str]]] = None) -> Optional[str]:
+    """What is wrong with what ``endpoint`` calls on a value, held against the list (``listed``:
+    another list, for the tests of this function) - or None when there is nothing to say."""
+    entry = (_CALLED_ON_A_VALUE[api_class] if listed is None else listed).get(name, frozenset())
+    called = _Flow(endpoint).called_on_a_value()
+    kind = SURFACE[api_class][0][name][0]
+    if called != entry:
+        return (f'{api_class.__name__}.{name} ({kind!r}) now calls {sorted(called - entry)} and no longer calls '
+                f'{sorted(entry - called)} on a value the service handed it. A method of what a call returned '
+                f'is not an operation of the service object and stands in no row: read what it is called on '
+                f'and what it does, check the class still holds, then list it in _CALLED_ON_A_VALUE.')
+    if kind in (READ, DATA) and not entry <= _LOOKS_UP_IN_A_MAPPING:
+        return (f'{api_class.__name__}.{name} is classified {kind!r} and calls '
+                f'{sorted(entry - _LOOKS_UP_IN_A_MAPPING)} on a value the service handed it')
+    return None
+
+
+@pytest.mark.parametrize('api_class,name', ROWS, ids=_IDS)
+def test_an_endpoint_calls_on_a_value_the_service_handed_it_only_what_is_listed(api_class, name):
+    """5a, the second question. A method of a thing a call RETURNED is in no row."""
+    assert _calls_on_a_value_not_as_listed(api_class, name, _SOURCE[api_class][name]) is None
+
+
+def test_the_list_of_what_is_called_on_a_value_names_endpoints_and_nothing_else():
+    """Guard the list: an entry for an endpoint that does not exist is checked by nothing."""
+    for api_class in APIS:
+        assert set(_CALLED_ON_A_VALUE[api_class]) <= set(SURFACE[api_class][0]), api_class.__name__
+        assert all(_CALLED_ON_A_VALUE[api_class].values()), 'an empty entry says nothing: leave it out'
+
+
+def test_written_into_an_endpoint_of_the_real_classes_a_call_on_a_value_fails_its_entry():
+    """Guard the guard where it counts: the question is asked of the three API classes as their
+    source has them, with the answer this file expects - and a line more, or less, changes it."""
+    def held(api_class, name, endpoint, listed=None) -> str:
+        return _calls_on_a_value_not_as_listed(api_class, name, endpoint, listed) or 'nothing to say'
+
+    # a READ endpoint that enables the strategies it lists: a call more, where the list has no entry ...
+    listing = _endpoints_in_source(StrategyServiceApi, written=(
+        'get_strategies', "for strategy in self.strategy.get_strategies():\n    strategy.enable()"))['get_strategies']
+    assert STRATEGY_ENDPOINTS['get_strategies'][0] == READ and listing.unfollowed == []
+    assert listing.operations == STRATEGY_ENDPOINTS['get_strategies'][1]            # the row says nothing of it
+    assert "now calls ['enable'] and no longer calls []" in held(StrategyServiceApi, 'get_strategies', listing)
+    # ... and where it has one
+    holdings = _endpoints_in_source(StrategyServiceApi, written=(
+        'list_strategy_holdings',
+        "for row in await asyncio.to_thread(executor.managed_positions):\n    row.clear()"))['list_strategy_holdings']
+    assert "now calls ['clear'] and no longer calls []" in held(StrategyServiceApi, 'list_strategy_holdings', holdings)
+    # a call less: an entry that says more than the endpoint does is not a harmless one
+    nothing = _parsed('return []', api_class=StrategyServiceApi)
+    assert "now calls [] and no longer calls ['get']" in held(StrategyServiceApi, 'list_strategy_holdings', nothing)
+    # an entry that makes the extra call "listed" is itself refused for an endpoint that only reads ...
+    listed = {'get_strategies': frozenset({'enable'})}
+    assert "is classified 'read' and calls ['enable']" in held(StrategyServiceApi, 'get_strategies', listing, listed)
+    listed = {'status': frozenset({'enable'})}
+    served = _parsed("for job in self.service.status():\n    job.enable()", api_class=DataServiceApi)
+    assert "is classified 'data' and calls ['enable']" in held(DataServiceApi, 'status', served, listed)
+    # ... and is what the list is for where the endpoint may do more: the placement's own subscription
+    placing = _SOURCE[TraderServiceApi]['place_order_simple']
+    assert TRADER_ENDPOINTS['place_order_simple'][0] == GATED_OPEN
+    assert _CALLED_ON_A_VALUE[TraderServiceApi]['place_order_simple'] - _LOOKS_UP_IN_A_MAPPING == {
+        'pipe', 'subscribe', 'dispose'}
+    assert held(TraderServiceApi, 'place_order_simple', placing) == 'nothing to say'
+
+
+_CALLED = [
+    # (the body of an endpoint, what it calls on a value the service handed it)
+    ("trades = self.trader.book.get_trades()\nif contract == 'open':\n    trades.cancel_everything()\nreturn trades",
+     {'cancel_everything'}),
+    ("self.trader.book.get_trades().cancel_everything()", {'cancel_everything'}),
+    ("for strategy in self.trader.get_strategies():\n    strategy.enable()", {'enable'}),
+    ("rows = list(self.trader.get_strategies())\nrows[0].enable()", {'enable'}),
+    ("getattr(self.trader.status(), 'clear')()", {'clear'}),
+    ("cancel = self.trader.book.get_trades().cancel_everything\ncancel()", {'cancel()'}),
+    ("trades = self.trader.book.get_trades()\nawait asyncio.to_thread(trades.cancel_everything)",
+     {'cancel_everything'}),
+    ("rows = await asyncio.to_thread(self.trader.get_strategies)\nfor row in rows:\n    row.get('name').strip()",
+     {'get', 'strip'}),
+    ("class Holder:\n    trades = self.trader.book.get_trades()\nHolder.trades.cancel_everything()",
+     {'cancel_everything'}),
+    # ... by a name the value got in a `match`, as a parameter, as a default, from a function written here
+    ("match self.trader.book.get_trades():\n    case trades:\n        trades.cancel_everything()",
+     {'cancel_everything'}),
+    ("match self.trader.get_strategies():\n    case [first, *others]:\n        first.enable()\n        others[0].disable()",
+     {'enable', 'disable'}),
+    ("match self.trader.status():\n    case {'strategy': strategy, **others}:\n        strategy.enable()\n"
+     "        others['x'].disable()", {'enable', 'disable'}),
+    ("(lambda trades: trades.cancel_everything())(self.trader.book.get_trades())", {'cancel_everything'}),
+    ("later = lambda trades: trades.cancel_everything()\nlater(self.trader.book.get_trades())",
+     {'cancel_everything'}),
+    ("def later(trades):\n    return trades.cancel_everything()\nlater(self.trader.book.get_trades())",
+     {'cancel_everything'}),
+    ("def later(contract, trades=None):\n    return trades.cancel_everything()\n"
+     "later(contract, trades=self.trader.book.get_trades())", {'cancel_everything'}),
+    ("def later(*everything, **named):\n    return everything[0].cancel_everything()\n"
+     "later(*[self.trader.book.get_trades()])", {'cancel_everything'}),
+    ("def later(trades=self.trader.book.get_trades()):\n    return trades.cancel_everything()\nlater()",
+     {'cancel_everything'}),
+    ("def later(text, trades=self.trader.book.get_trades()):\n    return text.strip(), trades.cancel_everything()\n"
+     "later('x')", {'cancel_everything'}),                      # a default belongs to the LAST parameters
+    ("def later(*, trades=self.trader.book.get_trades()):\n    return trades.cancel_everything()\nlater()",
+     {'cancel_everything'}),
+    ("later = lambda trades=self.trader.book.get_trades(): trades.cancel_everything()\nlater()",
+     {'cancel_everything'}),
+    ("def get():\n    return self.trader.book.get_trades()\nget().cancel_everything()", {'cancel_everything'}),
+    ("def each():\n    yield self.trader.book.get_trades()\nfor trades in each():\n    trades.cancel_everything()",
+     {'cancel_everything'}),
+    ("same = lambda value: value\nsame(self.trader.book.get_trades()).cancel_everything()", {'cancel_everything'}),
+    ("(lambda value: value)(self.trader.book.get_trades()).cancel_everything()", {'cancel_everything'}),
+]
+
+
+@pytest.mark.parametrize('body,called', _CALLED, ids=[body for body, _ in _CALLED])
+def test_the_value_scan_sees_what_is_called_on_a_value_however_the_value_got_its_name(body, called):
+    """Guard the guard: written into an endpoint, each of these fails its entry in the list."""
+    assert _Flow(_parsed_endpoint(body)).called_on_a_value() == called, body
+
+
+@pytest.mark.parametrize('body', [
+    "return self.trader.book.get_trades()",                                 # an operation: in the row
+    "book = self.trader.book\nreturn book.get_trades()",                    # ... through an alias of a part
+    "get = self.trader.book.get_trades\nreturn get()",                      # ... through a name for the method
+    "return await asyncio.to_thread(self.trader.book.get_trades)",          # ... through a runner
+    "rows = list(self.trader.get_positions())\nrows.append(None)\nrows.sort()\nreturn rows",    # its own container
+    "result = {}\nresult.update(status=self.trader.status())\nreturn result",
+    "return SuccessFail.success(obj=self.trader.status())",                 # a function GIVEN a value is not a method of it
+    "return [str(position) for position in self.trader.get_positions()]",
+    "def build():\n    return {}\nresult = build()\nresult.setdefault('status', self.trader.status())\nreturn result",
+    "class Holder:\n    def go(me):\n        return 1\nHolder().go()\nreturn self.trader.status()",
+    "def later(text):\n    return text.strip()\nreturn later('x') or self.trader.status()",    # given nothing of the service
+    "def later(text, status):\n    return text.strip()\nreturn later('x', self.trader.status())",
+])
+def test_the_value_scan_does_not_take_an_operation_or_the_endpoints_own_container_for_a_value(body):
+    """The other side of the guard: what is called on the service object, on a container the
+    endpoint built, or on something that never came from the service, is not on this list."""
+    assert _Flow(_parsed_endpoint(body)).called_on_a_value() == set(), body
 
 
 # -- 5b. on a witness --------------------------------------------------------------------
