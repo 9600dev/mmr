@@ -257,8 +257,8 @@ SIZED_FROM = {name: 2.5 * HIGH / quantity
               for name, (_, quantity, _) in {**INSTRUMENTS, **BY_AMOUNT_ONLY}.items()}
 # The four sides are not all that a Ticker carries. Beside them it holds other prices - the previous quote on each
 # side, the day's open, high and low, the vwap, the mark price - and its instrument's minimum tick: a small
-# positive number, below any price the instrument has, and no price of any quote. What is in them depends on where
-# the Ticker has been (tests/test_snapshot_wire.py has each of these on the wire):
+# positive number - here below every price a quote holds - and no price of any quote. What is in them depends on
+# where the Ticker has been (tests/test_snapshot_wire.py has each of these on the wire):
 #   * nothing - every one of them in the Ticker the direct path puts in place of a request that failed, and the
 #     other prices of a first snapshot: the previous quote is unset until a side has ticked twice, the vwap and
 #     the mark price until somebody asks IBKR for them, and a snapshot asks for neither;
@@ -477,9 +477,10 @@ ONE_FIELD_AT_A_TIME = {
 @pytest.mark.parametrize('instrument', sorted(INSTRUMENTS) + [PAIR])
 def test_every_other_field_of_the_ticker_one_at_a_time_beside_a_quote_that_is_one_side_and_nothing_else(instrument):
     """A LIMIT order - and in the pair a MARKET order too: in the three
-    others that one is refused for want of a value, whatever it was sized
-    at - x 2 sides x 6 kinds on the side the order pays (the five that are
-    no price, and a real one) x the 17 worlds, each held to the statement."""
+    others a MARKET order with no price on the side it pays is refused for
+    want of a value, whatever it was sized at - x 2 sides x 6 kinds on that
+    side (the five that are no price, and a real one) x the 17 worlds, each
+    held to the statement."""
     every_world = [set(filled) for filled in {**EVERY_ORDER_IS_SENT_IN, **ONE_FIELD_AT_A_TIME}.values()]
     assert all(any(world & set(three) == set(wanted) for world in every_world)
                for three in itertools.combinations(OTHER_PRICES + ('minTick',), 3)
@@ -627,7 +628,8 @@ def test_an_amount_of_40_in_a_currency_pair_is_never_6153_euros_because_ibkr_sen
 #   * the pair, which no cap stands behind: at its minimum tick, 0.005 yen a euro, an amount of 40 is 1,230,769
 #     euros.
 # (instrument, order type, side, quote, amount, limit, the most the amount buys at a real price of that quote, and
-#  the stand-in price the order is here for: sized at it, and valued at its limit, it is inside the 100,000 cap)
+#  the stand-in price the row is here for - 1.00, which is -1 without its sign, or the minimum tick: sized at it
+#  the order is more than that, and in the stock it is still inside the 100,000 cap when valued at its limit)
 THE_NAMED_ORDERS = [
     *[pytest.param('a stock', 'LIMIT', *row.values, 2_000.0, 40.00, 50, 1.00, id=f'2000-at-40-{row.id}')
       for row in NO_BOOK],
@@ -783,7 +785,7 @@ ANOTHER_EXCEPTION = {kind.__name__: kind for kind in (
        order_type=st.sampled_from(['LIMIT', 'MARKET']), ib_error=st.none() | st.integers(1, 20_000),
        kind=st.sampled_from(sorted(ANOTHER_EXCEPTION)), said=st.text(max_size=40))
 # An exception that says nothing at all. An IB error that no row above names - 10090, part of the data is not
-# subscribed - and one with a code IBKR has not used. And what a programming error under the request raises.
+# subscribed - and one with a code picked out of the air. And what a programming error under the request raises.
 @example(instrument='a stock', side='BUY', order_type='LIMIT', ib_error=None, kind='Exception', said='')
 @example(instrument=PAIR, side='SELL', order_type='LIMIT', ib_error=10_090, kind='Exception',
          said='Part of requested market data is not subscribed.')
@@ -948,7 +950,7 @@ THE_OTHER_LIMITS_ARE_JUDGED_IN = {**EVERY_ORDER_IS_SENT_IN,
 # (what is on the side the order trades against, what is in the rest of the quote)
 NO_PRICE_INSIDE_THE_LIMIT = [(paid, '-1') for paid in NOT_A_PRICE] + [('high', 'high')]
 JUDGED_ON_THE_QUOTE = [
-    # the position cap: a MARKET open, on either path (a limit order is valued at its limit and needs no quote)
+    # the position cap: a MARKET open, on either path - the orders of the section on the cap
     pytest.param('expressive', 'MARKET', NAV, 0.0, id='the-cap-expressive'),
     pytest.param('direct', 'MARKET', NAV, 0.0, id='the-cap-direct'),
     # the approver tier, with no key given: every open, on either path. (A MARKET open on a quote with no real
