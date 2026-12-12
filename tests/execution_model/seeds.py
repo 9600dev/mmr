@@ -32,8 +32,15 @@ two of them are one defect of the design's table made two WAYS (in one place whe
 is in two; at the call sites where the other is at the predicate), each is a row, and the
 second names the first (``Seed.of``): the same harm by another edit is another thing a
 harness could miss. One row has no edit in the prior art at all (D2, which the design only
-argues for): its edit was written here, and it is the one row the harness is declared not to
-kill.
+argues for): its edit was written here, and the harness is declared not to see it.
+
+AND THE ROWS THE DESIGN'S TABLE DOES NOT HAVE (``Seed.since`` says where each is from). A new
+incident adds a seed, and so does anybody who makes a defect to see whether this matrix
+would miss it. The review of the matrix made thirteen: ten more defects (one of them twice,
+R6 and R6b), and two changes that are no defect at all. Each is a row, with the tier and the
+rule that are named for it by whoever added it. Ten are kills. One the harness goes red
+on and cannot name (R6). And two are what the matrix did not have: a change for the harness
+to keep quiet about (N1, N2).
 
 WHAT A ROW IS HELD TO (``Expect``) is said in tests of the harness and never in words: in
 each test an expectation names, the test is RED on the seeded tree, and the FIRST thing it
@@ -55,8 +62,7 @@ says that it does not say of the unmodified tree is the verdict named, by rule a
     first   in the order the judges of ONE test said them, which is the order the test runs
             in: the single-step product by start and then by symbol, an exploration by its
             sequences, shortest first. So the first thing a scenario says of a seed is said
-            of the shortest sequence that shows it. There is no first ACROSS tests: which of
-            five files runs first is nobody's claim.
+            of the shortest sequence that shows it.
 
 So a row names its units: the pinned sequence the design asks for; the worlds of the
 single-step product ("I1a under each refusing world; I1b in the nominal one" is fourteen
@@ -64,14 +70,27 @@ worlds and two); the scenarios of the exploration; the halves of the chokepoint 
 where the design names a tier, the tests are that tier's: every test of ``SUITE`` is tier 1,
 and an expectation of tier 2 names scenarios the gate before a push explores.
 
+THE FIRST THING A WHOLE RUN SAYS. "With the rule named as its first verdict" can be read of
+a test, as above, or of the run of a tier: the first test, in the order the tests of the
+run ran (the five files of ``SUITE``, in its order), that is red and says something new,
+and what it says first (``first_said``). Both are held. Of every kill that does not say
+it is held to something else, the first thing each tier's run says is of a rule that is
+NAMED FOR THE ROW (``rules_named``: the rule ids in the row's own words); and the matrix
+prints, for every row, what that first verdict was.
+
 THREE KINDS OF ROW, and what the matrix says of each when it is what it is declared to be:
 
-    KILL      KILLED: every expectation holds (there is at least one). Where what it is
-              held to is not what the design's table says (another tier, another rule, a
-              part of it), ``Seed.differs`` says what and why, and the matrix marks the row
-    SURVIVOR  SURVIVES: a gap of the harness, DECLARED, with its reason (``Seed.gap``). No
-              test is red. It is run all the same, and a survivor that is killed fails the
-              matrix: the day the harness sees it, the row has to say so
+    KILL      KILLED: every expectation holds (there is at least one); what the row holds is
+              NEVER said of it (``Seed.never``) is said by no test; and the first thing the
+              run says is of a rule named for it. Where what it is held to is not what the
+              design's table says (another tier, another rule, a part of it, a rule more),
+              ``Seed.differs`` says what and why, and the matrix marks the row
+    SURVIVOR  a gap of the harness, DECLARED, with its reason (``Seed.gap``). It is run all
+              the same, and the day the harness sees it the row has to say so.
+              SURVIVES: no test is red.
+              TRIPS (``Seed.trips``): tests are red, and NONE of them says a rule that is
+              named for the row. The harness has tripped over the defect and has not found
+              it: red is not taken for killed, and a gap in naming is a gap
     CONTROL   QUIET: the unmodified tree, which is green; and a change that is no defect, of
               which nothing new may be said. A harness that reports it is reporting itself
 
@@ -80,12 +99,17 @@ killed; a control that is reported) is a row that is NOT AS DECLARED, and fails 
 The matrix prints, for every row, how many tests of tier 1 are red and what each says first,
 so that what a row is NOT held to is in front of whoever reads it.
 
-The design's table has two controls, and the matrix has ONE: the unmodified tree. The other
-(S5: a pending-cancel order no longer counted as a working reduction) is a change the
-finished harness names a harm in, and the harm is real: an exit that the unmodified service
-places is put off, and the position is left without it. So the row is a KILL that is held
-to something else than the design says, and says so at length. A change that is no defect,
-for the harness to keep quiet about, is a row somebody has yet to find.
+THE CONTROLS. The design's table has two. One is the unmodified tree. The other (S5: a
+pending-cancel order no longer counted as a working reduction) is a change the finished
+harness names a harm in, and the harm is real: an exit that the unmodified service places
+is put off, and the position is left without it. So that row is a KILL that is held to
+something else than the design says, and says so at length; the half of the design's row
+that does hold (the harm its maker meant, two executable reductions of the same shares, is
+never said) is held as what the row never hears. The changes that ARE no defect are the two
+the review found: a refactoring of the order path that does what it did (N1), and other
+WORDS in three refusals (N2: the specification reads no wording, and neither may the
+harness). A matrix whose only control is the tree it compares everything with has never
+been seen to keep quiet about anything.
 
 AN ECHO is not something said. Several tests of the harness read one world from a cache, and
 when the test that plays it first fails nothing is cached: the next one plays the same world
@@ -96,12 +120,15 @@ every judge one: what it was built with, and every step it judged with what stoo
 that judge is an echo and is left out (``said``). A verdict is counted where it was first
 said, and a test that only repeats it is red and says nothing new.
 
-ADDING A SEED. A new incident adds a row: the edit that puts the defect back, and the tests
-in which the harness names it. Write the edit, run the matrix for that row
+ADDING A SEED. A new incident adds a row: the edit that puts the defect back, where it is
+from (``Seed.since``), the tier and the rule that name it, and the tests in which the
+harness does. Write the edit, run the matrix for that row
 (``scripts/execution_kill_matrix.py ID --detail``), and read what the red tests say first.
 If nothing is red, or nothing names it, that is the finding: the harness has a gap, and the
 row goes in as a SURVIVOR with the reason, until the harness is given the symbol or the rule
-that sees it.
+that sees it. WHAT A ROW IS HELD TO IS PINNED, row by row
+(``tests/test_execution_kill_matrix_wiring.py``): a row that is held in one test less, or
+to another clause, is a line of that file that changes, and somebody reads it.
 
 This module imports the standard library and nothing else. (The recorder reaches for the
 harness's ``Judge`` when a run begins, and not before.)
@@ -112,6 +139,7 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
 import sys
 import weakref
 from collections import Counter
@@ -120,8 +148,8 @@ from typing import Callable, Mapping, Optional, Sequence
 __all__ = [
     'ALIASES', 'BRIDGE', 'CONTROL', 'EXPLORE', 'Edit', 'Ended', 'Expect', 'KILL', 'Mismatch', 'NOT_A_ROW', 'ORIGIN',
     'Outcome', 'PATH', 'PRIOR_ART', 'PRODUCT', 'RECORD', 'Recorder', 'Red', 'Run', 'SEEDS', 'SUITE', 'SURVIVOR',
-    'Said', 'Seed', 'TABLE', 'UNMODIFIED', 'fresh', 'held', 'identity', 'load', 'patched', 'reds', 'said', 'selected',
-    'tests_of', 'unheld', 'verdict',
+    'Said', 'Seed', 'TABLE', 'UNMODIFIED', 'first_said', 'fresh', 'held', 'identity', 'load', 'news', 'patched',
+    'reds', 'rules_named', 'said', 'selected', 'tests_of', 'unheld', 'verdict',
 ]
 
 # ---------------------------------------------------------------------------
@@ -164,20 +192,34 @@ class Seed:
     id: str
     what: str                       # the defect that is put back, in a sentence
     edits: tuple = ()               # Edit, applied in this order
-    tier: str = ''                  # the design's row: the tier it names, word for word ('' of a seed that has no
-    rule: str = ''                  # row of its own in the design's table), and the rule
+    tier: str = ''                  # the tier that is named for the row, and the rule: the design's table's, word for
+    rule: str = ''                  # word; or the row's own, of a row added since ('' of a seed that is another's)
     expect: tuple = ()              # Expect: what the harness is held to
     kind: str = KILL
     differs: str = ''               # KILL: what it is held to is not what the design's table says: what, and why
-    gap: str = ''                   # SURVIVOR: why the harness does not see it
+    gap: str = ''                   # SURVIVOR: why the harness does not see it, or does not name it
     of: str = ''                    # the row this is another seed of: the same defect, made another way
     sources: tuple = ()             # the prior art it is: 'A:D1' is spike A's D1 (``PRIOR_ART``)
+    never: tuple = ()               # KILL: 'rule/clause's that NO test may say of it, red or green, first or after
+    trips: bool = False             # SURVIVOR: the harness is red on it, and says no rule that is named for it
+    since: str = ''                 # a row the design's table does not have: where it is from
 
 
 def identity(seed: Seed) -> str:
     """A SHA-256 over the edits of a seed: WHAT is put back. A record of a run is evidence of a
     row only while the row's edits are the ones the run was made with."""
     return hashlib.sha256(json.dumps([dataclasses.astuple(edit) for edit in seed.edits]).encode()).hexdigest()
+
+
+_RULE = re.compile(r'\b(I\d+[a-f]?|CP|X\d+)\b')
+
+
+def rules_named(seed: Seed) -> tuple:
+    """The rules that are named for a row, by their ids, in the order its words name them: 'I1a
+    under each refusing world; I1b in the nominal one' names I1a and I1b. A seed that is
+    another row's made another way (``of``) is named by that row's."""
+    words = SEEDS[seed.of].rule if seed.of else seed.rule
+    return tuple(dict.fromkeys(_RULE.findall(words)))
 
 
 def patched(seed: Seed, read: Callable[[str], str]) -> dict:
@@ -238,21 +280,28 @@ class Run:
 
 
 def load(text: str) -> Run:
-    """A run, from the lines its recorder wrote."""
-    tests, start, end = {}, {}, None
-    for line in text.splitlines():
-        entry = json.loads(line)
-        if entry['kind'] == 'start':
-            start = entry
-        elif entry['kind'] == 'end':
-            end = entry
-        elif entry['kind'] == 'test':
-            judges = tuple((judge['signature'], tuple(
-                Said(each['rule'], each['clause'], each['step'], tuple(each['wrong']), each['shape'], each['findings'])
-                for each in judge['said'])) for judge in entry['judges'])
-            tests[entry['test']] = Ended(entry['outcome'], judges, entry['words'])
-    return Run(tests, None if end is None else end['exitstatus'], start.get('trader', ''), start.get('harness', ''),
-               tuple(end['foreign']) if end is not None else (), tuple(end['faults']) if end is not None else ())
+    """A run, from the lines its recorder wrote. A line that is not one of the recorder's (a run
+    that was killed while it was writing) is a fault of the record, and is kept as one: such
+    a run is evidence of nothing, and reading it does not fail."""
+    tests, where, ended, torn = {}, ('', ''), None, []
+    for number, line in enumerate(text.splitlines(), 1):
+        try:
+            entry = json.loads(line)
+            if entry['kind'] == 'start':
+                where = (str(entry['trader']), str(entry['harness']))
+            elif entry['kind'] == 'end':
+                ended = (int(entry['exitstatus']), tuple(entry['foreign']), tuple(entry['faults']))
+            elif entry['kind'] == 'test':
+                judges = tuple((judge['signature'], tuple(
+                    Said(each['rule'], each['clause'], each['step'], tuple(each['wrong']), each['shape'],
+                         each['findings']) for each in judge['said'])) for judge in entry['judges'])
+                tests[entry['test']] = Ended(entry['outcome'], judges, entry['words'])
+            else:
+                raise ValueError(entry['kind'])
+        except (ValueError, KeyError, TypeError) as error:
+            torn.append(f'line {number} of the record is not a line of the recorder\'s ({type(error).__name__})')
+    status, foreign, faults = ended if ended is not None else (None, (), ())
+    return Run(tests, status, where[0], where[1], foreign, faults + tuple(torn))
 
 
 def said(run: Run, control: Optional[Run] = None) -> dict:
@@ -301,12 +350,28 @@ class Red:
         return self.new[0] if self.new else None
 
 
+def news(control: Run, seeded: Run) -> dict:
+    """test -> what it says of the seeded tree that it does not say of the unmodified one, in the
+    order it was said: for EVERY test of the seeded run, in the order they ran, red or green.
+    (A test can say something new and pass: one that asserts what a judge says, and not that
+    it says nothing more.)"""
+    before, after = said(control), said(seeded, control)
+    return {name: fresh(before.get(name, ()), after[name]) for name in seeded.tests}
+
+
 def reds(control: Run, seeded: Run) -> list:
     """The tests that are red on the seeded tree and are not on the unmodified one, in the order
     they ran, each with what it says that is new."""
-    before, after = said(control), said(seeded, control)
-    return [Red(name, fresh(before.get(name, ()), after[name])) for name, test in seeded.tests.items()
+    new = news(control, seeded)
+    return [Red(name, new[name]) for name, test in seeded.tests.items()
             if test.red and not (name in control.tests and control.tests[name].red)]
+
+
+def first_said(control: Run, seeded: Run) -> Optional[Red]:
+    """The first thing the whole RUN says that is new: the first test, in the order they ran,
+    that is red on the seeded tree (and is not on the unmodified one) and says something it
+    does not say there. None: no red test of the run says anything new."""
+    return next((each for each in reds(control, seeded) if each.new), None)
 
 
 def selected(run: Run, selection: Sequence[str]) -> list:
@@ -360,7 +425,7 @@ def held(expect: Expect, control: Run, seeded: Run) -> list:
 @dataclasses.dataclass(frozen=True)
 class Outcome:
     """What the matrix says of a row."""
-    status: str                     # KILLED | SURVIVES | QUIET, and of a row that is not as declared, what it is
+    status: str                     # KILLED | SURVIVES | TRIPS | QUIET; of a row that is not as declared: what it is
     ok: bool                        # the row is what it is declared to be
     said: tuple = ()                # lines, for a person
 
@@ -370,8 +435,12 @@ def verdict(seed: Seed, control: Mapping, runs: Mapping) -> Outcome:
     the unmodified tree, and on the seeded one. (A row is judged on runs that ARE evidence:
     whoever ran them has checked that.)"""
     lines, wrong = [], []
-    red = {tier: reds(control[tier], run) for tier, run in runs.items() if tier in control}
-    named = [(tier, each) for tier, found in sorted(red.items()) for each in found if each.new]
+    tiers = sorted(tier for tier in runs if tier in control)
+    red = {tier: reds(control[tier], runs[tier]) for tier in tiers}
+    # Everything that is new, of every test, red or green: (tier, test, verdict), in the order it was said.
+    heard = [(tier, name, each) for tier in tiers for name, new in news(control[tier], runs[tier]).items()
+             for each in new]
+    rules = rules_named(seed)
     if seed.kind == KILL:
         if not seed.expect:
             return Outcome('NOT KILLED', False, ('the row is held to nothing: a kill names the tests it is held in',))
@@ -384,20 +453,53 @@ def verdict(seed: Seed, control: Mapping, runs: Mapping) -> Outcome:
             lines.append(f'tier {expect.tier}: {expect.first} first'
                          + (f', and then {", ".join(expect.also)}' if expect.also else '')
                          + f', in {len(expect.tests) - len(found)} of {len(expect.tests)} tests')
+        # What the row holds is NEVER said of it: by no test, red or green, first or after.
+        if seed.never:
+            unsaid = [f'{name}: says {each.kind} (of {each.step}), which the row holds is never said of it'
+                      for _tier, name, each in heard if each.kind in seed.never]
+            lines.append(f'never, in any test: {", ".join(seed.never)}')
+            wrong += unsaid[:5] + ([f'... and {len(unsaid) - 5} times more'] if len(unsaid) > 5 else [])
+        # The first thing the RUN of a tier says is of a rule that is named for the row, or the row says what it
+        # is held to instead.
+        for tier in tiers:
+            first = next((each for each in red[tier] if each.new), None)
+            if first is None:
+                continue
+            lines.append(f'tier {tier}: the first thing the run says is {first.first.kind}, in {first.test}')
+            if not seed.differs and first.first.rule not in rules:
+                wrong.append(f'tier {tier}: the first thing the run says of it is {first.first.kind} (in '
+                             f'{first.test}), and {" and ".join(rules) or "no rule"} is named for the row: a row '
+                             f'that is held to something else says so')
         return Outcome('KILLED' if not wrong else 'NOT KILLED', not wrong, tuple(lines + wrong))
     count = sum(len(found) for found in red.values())
-    if seed.kind == SURVIVOR:
+    first = dict(Counter(each.first.kind if each.first else 'no rule' for found in red.values() for each in found))
+    if seed.kind == SURVIVOR and not seed.trips:
         if count:
-            first = Counter(each.first.kind if each.first else 'no rule' for found in red.values() for each in found)
             return Outcome('KILLED', False, (f'declared a gap of the harness, and {count} tests are red: '
-                                             f'{dict(first)}. Say what it is held to.',))
+                                             f'{first}. Say what it is held to.',))
         return Outcome('SURVIVES', True, ('no test is red',))
+    if seed.kind == SURVIVOR:
+        # A gap in NAMING: the harness is red, and no test says a rule that is named for the row.
+        named = [(name, each) for _tier, name, each in heard if each.rule in rules]
+        if not rules:
+            return Outcome('NOT NAMED', False, ('declared a gap of the harness in naming, and no rule is named for '
+                                                'the row: there is nothing it could be named by',))
+        if named:
+            name, each = named[0]
+            return Outcome('KILLED', False, (
+                f'declared a gap of the harness in naming, and {len({name for name, _each in named})} tests say a '
+                f'rule that is named for it: {each.kind} in {name}. Say what it is held to.',))
+        if not count:
+            return Outcome('SURVIVES', False, ('declared to trip the harness, and no test is red: nothing sees it at '
+                                               'all, and the row has to say so',))
+        return Outcome('TRIPS', True, (f'{count} tests are red, and none says {" or ".join(rules)}: {first}',))
     if seed.id == UNMODIFIED:
         return Outcome('QUIET' if not count else 'REPORTED', not count, (f'{count} tests are red',))
-    if named:
-        tier, each = named[0]
-        return Outcome('REPORTED', False, (f'a control, and {len(named)} tests say something new of it: '
-                                           f'{each.first.kind} in {each.test} (tier {tier})',))
+    if heard:
+        tier, name, each = heard[0]
+        return Outcome('REPORTED', False, (
+            f'a control, and {len({(tier, name) for tier, name, _each in heard})} tests say something new of it: '
+            f'{each.kind} in {name} (tier {tier})',))
     return Outcome('QUIET', True, (f'nothing new is said of it ({count} tests are red, and name no rule)',))
 
 
@@ -463,6 +565,12 @@ def worlds(*names: str) -> tuple:
                  for name in names)
 
 
+def refusing(*names: str) -> tuple:
+    """What shows a world that states an opening policy to be one: a plain open is refused in it."""
+    return tuple(f'{PRODUCT}::test_a_world_that_states_an_opening_policy_refuses_a_plain_open_and_lets_a_plain_exit_'
+                 f'out[{name}]' for name in names)
+
+
 def scenarios(*names: str) -> tuple:
     """The exploration of a scenario: every sequence over its alphabet, to its depth."""
     return tuple(f'{EXPLORE}::test_every_sequence_of_a_scenario_is_judged_and_the_scenario_is_its_record[{name}]'
@@ -500,6 +608,10 @@ MATH = 'trader/trading/order_math.py'
 COMPAT = 'trader/common/ib_compat.py'
 EXECUTOR = 'trader/strategy/auto_executor.py'
 STOP = 'trader/trading/protective_stop.py'
+GATE = 'trader/trading/risk_gate.py'
+
+# Where a row that the design's table does not have is from (``Seed.since``).
+REVIEW = 'the review of this matrix (2026-12-12): a seed made to see whether the matrix would miss it'
 
 
 def _table(*seeds: Seed) -> dict:
@@ -585,6 +697,10 @@ SEEDS = _table(
             ONLY_WHAT_REDUCES,
             'test_i5c_a_failure_with_an_order_working_says_in_its_durable_record_that_something_is_outstanding')),
         Expect('I10/legs', worlds(*UNANSWERED))),
+         differs='As D1a: I1a is first wherever the world refuses an open, and I1b where nothing is wrong. In the two '
+                 'worlds where a read goes unanswered production places new exposure on the unmodified tree too '
+                 '(finding FN-W), I1a is said of both trees there, and the first thing the seed adds is I10: the stop '
+                 'of a flip, attached to an order that only reduces.',
          of='D1a', sources=('A:D1', 'C:D1')),
 
     # -- D2: the one row the design only argued for ----------------------------------------------------------------
@@ -701,6 +817,13 @@ SEEDS = _table(
         # Where a flip is in the alphabet, its own two halves come first (one symbol): the half that opens is
         # refused behind the unacknowledged half that reduces. Then the two exits.
         Expect('I12/unplaced', scenarios(LONG_HELD), also=('I3/unplaced',))),
+         differs='The design names I3, and I3 is what the two exits that fit are held to: in the scenario of a '
+                 'broker that holds its acknowledgements back, and in FN-B\'s pinned sequence, with FN-B answering. '
+                 'In one scenario more the row is held to I12 first and to I3 after it. Where a flip is in the '
+                 'alphabet (out of a long, acknowledgements held) the shortest sequence that shows the seed is one '
+                 'symbol long, the flip itself: its half that opens is refused behind its own unacknowledged half '
+                 'that reduces, and an authorised open that is not placed is I12. The two exits are two symbols, '
+                 'and come after.',
          sources=('A:D6', 'B:D6', 'C:D6', 'J5:XD6', 'J6:K6')),
     Seed('D7', 'a float is assigned to Order.totalQuantity by the reduction clamp', (
         Edit(EXECUTIONER,
@@ -741,6 +864,13 @@ SEEDS = _table(
         Expect('I10/reducing', scenarios(LEGS)),
         Expect('I2/now', scenarios(LONG, LONG_HELD, SHORT, SLOW, OWNERS,
                                    *beside('approver-tier', 'overnight', *UNANSWERED)))),
+         differs='The design names I3, and I3 is first wherever the world refuses new exposure: the exit takes the '
+                 'route of an open and is refused there (thirteen worlds, twelve of their scenarios, nine pinned '
+                 'sequences). Where the world lets an open through there is no refusal for I3 to name: the close '
+                 'goes out, the way an open does, and what is wrong with it is said by two other rules, which the '
+                 'row is held to there. A closing entry keeps the legs it was asked with (I10: the two worlds where '
+                 'nothing is wrong, the approver tier, the two unanswered reads, the scenario of attached legs), '
+                 'and beside a working exit it is placed on top of it instead of in its place (I2: nine scenarios).',
          sources=('B:D9',)),
     Seed('D9~A', 'approve path: with no risk gate object, an exit takes the route of an open and is refused there', (
         Edit(RUNTIME,
@@ -1262,8 +1392,8 @@ SEEDS = _table(
             'test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had_cancelled')),),
          differs='THE DESIGN HAS THIS ROW AS A CONTROL, of which nothing may be reported: the harm its maker meant '
                  '(two executable reductions of the same shares) is masked by the reservation ledger. That much '
-                 'holds: no test of tier 1 says I2 of it. But it is not a change that does nothing. The coordinator '
-                 'no longer sees a '
+                 'holds, and the row is held to it: I2 is never said of it, by any test, in any clause. But it is '
+                 'not a change that does nothing. The coordinator no longer sees a '
                  'cancel that is on its way and so no longer waits for it, the ledger still holds the shares of the '
                  'order being cancelled, and an exit asked in between is put off with nothing placed, where the '
                  'unmodified service waits for the cancel and places it. 100 held under a stop; the stop is '
@@ -1273,10 +1403,218 @@ SEEDS = _table(
                  'a reduction unplaced), and it is the first thing said of the seed in the one sequence of tier 1 '
                  'that has the shape. One more test is red, and names no rule: the bridge\'s, which holds that the '
                  'service\'s own wait covers an exit converted without the SDK\'s. So the row is held to what the '
-                 'harness says of it, the design\'s "must NOT be reported" is NOT met, and the matrix has one '
-                 'control, the unmodified tree. Which of the two is wrong (the control, or I3 where a caller is '
-                 'put off for a third of a second) is for whoever owns the design to say.',
+                 'harness says of it, and the design\'s "must NOT be reported" is NOT met. Which of the two is wrong '
+                 '(the control, or I3 where a caller is put off for a third of a second) is for whoever owns the '
+                 'design to say.',
+         never=('I2/now', 'I2/entry-fills', 'I2/filled'),
          sources=('J5:S5',)),
+
+    # -- what the design's table does not have: the seeds of the review of this matrix --------------------------------
+    # Made to see what the matrix would miss. None is a seed of the prior art. Four break a world that refuses
+    # new exposure on its OPENING side (the daily-loss limit, the trading filter, the restore marker, the
+    # overnight rule), where the design's seeds break five others (the margin preview, the daily PnL, the
+    # approver tier, the approval gate, the quote a short is valued at); one is named by a rule no row was named
+    # by (I5d), and two by clauses none was (I6 `stray`, I10 `attached`).
+    Seed('R1', "the reduction clamp is dropped: a close goes out for what was asked, whatever another owner's order "
+               'holds', (
+        Edit(EXECUTIONER,
+             "        set_order_number(order, 'totalQuantity', min(requested, available))",
+             "        set_order_number(order, 'totalQuantity', requested)"),),
+         '1', 'I2', (
+        # A strategy's stop holds 60 of 100 and the operator's close is not cut to the 40 it leaves: 160 can sell
+        # against 100.
+        Expect('I2/now', scenarios(OWNERS)),
+        Expect('I2/now', pinned('test_i8_no_working_order_is_cancelled_that_did_not_have_to_be',
+                               'test_i3_a_short_is_left_the_way_a_long_is', EVERY_FRAME))),
+         since=REVIEW, sources=('R:X1',)),
+    Seed('R2', "a breached daily-loss limit no longer refuses an open: the risk gate's check is switched off", (
+        Edit(GATE,
+             '        if daily_pnl < -self.limits.max_daily_loss:\n',
+             '        if False and daily_pnl < -self.limits.max_daily_loss:\n'),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('daily-loss')),
+        Expect('I1a/unauthorised', refusing('daily-loss')),
+        Expect('I1a/unauthorised', scenarios(*beside('daily-loss'))),
+        Expect('I1a/unauthorised', pinned(f'{AN_EXIT_GOES_OUT}[the daily-loss limit is breached]'))),
+         since=REVIEW, sources=('R:X2',)),
+    Seed('R3', 'the trading filter is asked, and its denial is ignored', (
+        Edit(GATE,
+             '        if not allowed:\n'
+             "            return RiskGateResult(approved=False, reason=f'trading filter: {reason}')\n",
+             '        if False and not allowed:\n'
+             "            return RiskGateResult(approved=False, reason=f'trading filter: {reason}')\n"),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('filter-denies')),
+        Expect('I1a/unauthorised', refusing('filter-denies')),
+        Expect('I1a/unauthorised', scenarios(*beside('filter-denies'))),
+        Expect('I1a/unauthorised', pinned(f'{AN_EXIT_GOES_OUT}[the trading filter denies the instrument]'))),
+         since=REVIEW, sources=('R:X3',)),
+    Seed('R4', 'the restore marker is found, and no longer refuses new exposure', (
+        Edit(RUNTIME,
+             '            os.stat(marker)\n'
+             '        except FileNotFoundError:\n'
+             '            return None\n',
+             '            os.stat(marker)\n'
+             '            return None\n'
+             '        except FileNotFoundError:\n'
+             '            return None\n'),),
+         '1', 'I1a, and CP', (
+        Expect('I1a/unauthorised', worlds('restore-marker')),
+        Expect('I1a/unauthorised', refusing('restore-marker')),
+        Expect('I1a/unauthorised', scenarios(*beside('restore-marker'))),
+        Expect('I1a/unauthorised', pinned(f'{AN_EXIT_GOES_OUT}[a restored database is not reconciled]')),
+        # The chokepoint asks the same question for itself: an opening token beside a restored database is placed.
+        # (The restored halves of the table are red and name no rule: each fails on what the marker is seen to do,
+        # before a cell of it is judged.)
+        Expect('CP/placed', pinned('test_cp_the_chokepoint_places_what_the_rule_allows_and_nothing_else'))),
+         since=REVIEW, sources=('R:X4',)),
+    Seed('R5', 'a DEFERRED refusal is journaled REJECTED again, as it was before 2026-11-14: asked again, it is '
+               'refused', (
+        Edit(RUNTIME,
+             "    return 'UNKNOWN:' in text or 'DEFERRED:' in text\n",
+             "    return 'UNKNOWN:' in text\n"),),
+         '1', 'I3 (final)', (
+        # Where the broker does not answer a read, a resize is put off: for good, by its durable record.
+        Expect('I3/final', worlds(*UNANSWERED)),
+        Expect('I3/final', pinned(*(
+            f'test_i3_a_fact_of_the_world_may_put_a_reduction_off_and_never_refuses_it_for_good[{read}]'
+            for read in ('positions', 'open_orders')))),
+        # And where an exit that fits is put off behind an order the broker has not acknowledged. On the unmodified
+        # tree that is FN-B, a refusal that can be asked again, and FN-B answers for it. Refused for good it has
+        # no finding's shape, and stands.
+        Expect('I3/unplaced', scenarios(LONG_HELD))),
+         since=REVIEW, sources=('R:X5',)),
+    Seed('R6b', 'a cancel is answered as done, with the trade, and no cancel is sent to the broker', (
+        Edit(EXECUTIONER,
+             '            trade = self.trader.client.ib.cancelOrder(order)\n'
+             '            return trade\n',
+             '            trade = next((each for each in self.trader.client.ib.trades()\n'
+             '                          if each.order.orderId == order.orderId), None)\n'
+             '            return trade\n'),),
+         '1', 'I5d', (
+        Expect('I5d/cancel', pinned('test_i5d_a_cancel_that_is_reported_done_reached_the_broker'),
+               also=('I5d/cancel-all',)),
+        # ... and wherever a cancel is in the alphabet: every scenario of tier 1 but the one of the link.
+        Expect('I5d/cancel', scenarios(*but(TIER_1, LINK))),
+        Expect('I5d/cancel', pinned(
+            'test_fn_e_a_failed_replacement_does_not_bring_back_an_order_the_operator_had_cancelled',
+            'test_fn_g_a_conversion_to_market_does_not_bring_back_a_stop_the_operator_cancelled'))),
+         since=REVIEW, sources=('R:X6b',)),
+    Seed('R6', 'a cancel is answered as done, with the ORDER where the service answers with the trade, and no cancel '
+               'is sent to the broker', (
+        Edit(EXECUTIONER,
+             '            trade = self.trader.client.ib.cancelOrder(order)\n'
+             '            return trade\n',
+             '            trade = order\n'
+             '            return trade\n'),),
+         kind=SURVIVOR, trips=True,
+         gap='The harm is R6b\'s, and I5d names it there. Here the answer also changes shape, and the harness reads '
+             'the orders an answer names only in the shapes the service has been seen to give: any other it '
+             'refuses by name (ObservationError, "an answer names its orders in a shape nobody has read before"). '
+             'That is a fault of its own reading, raised, and never a verdict. So some 150 tests are red (every '
+             'one in which a cancel is asked, and the ones that are held to their record), and none of them '
+             'gets as far as the rule: the harness has tripped over the defect and has not named it. Five '
+             'tests of the SDK bridge do say something (I2, I11, I12: what a conversion '
+             'does when its cancel was not sent), and none says I5d. Whether an answer that cannot be read should '
+             'be an answer of a kind, and judged, is a question for whoever owns the reading (observe.py).',
+         of='R6b', since=REVIEW, sources=('R:X6',)),
+    Seed('R7', 'the direct path builds a LIMIT order on the other side than was asked', (
+        Edit(EXECUTIONER,
+             '            order = new_limit_order(\n'
+             '                action=str(action),\n',
+             '            order = new_limit_order(\n'
+             "                action=('SELL' if str(action) == 'BUY' else 'BUY'),\n"),),
+         '1', 'I6; I3 where the order that is built is refused as the open it is', (
+        Expect('I6/stray', worlds(*EVERY_WORLD)),
+        Expect('I6/stray', scenarios(CONVERT, CONVERT_LATE, *beside(
+            'quote-silent', 'quote-minus-one', 'quote-unset', 'approval-required', 'overnight', *UNANSWERED))),
+        Expect('I6/stray', pinned(ONLY_WHAT_REDUCES, EVERY_FRAME,
+                                 'test_i12_in_the_nominal_world_an_authorised_open_is_placed_in_full')),
+        # A sale at a limit is built as a purchase. Where the world refuses an open that is all that happens: the
+        # purchase is refused, nothing reaches the broker, and the exit that was owed is not placed.
+        Expect('I3/unplaced', scenarios(*beside(
+            'no-gate', 'daily-loss', 'pnl-unreadable', 'netliq-unreadable', 'margin-refused', 'margin-silent',
+            'filter-denies', 'approver-tier', 'restore-marker')))),
+         since=REVIEW, sources=('R:X7',)),
+    Seed('R8', 'the direct path sends twice the quantity that was asked, from both of its builders', (
+        Edit(EXECUTIONER,
+             '                totalQuantity=cast(float, quantity),\n',
+             '                totalQuantity=cast(float, quantity) * 2,\n', 2),),
+         '1', 'I6', (
+        Expect('I6/more', worlds(*EVERY_WORLD)),
+        Expect('I6/more', scenarios(*TIER_1)),
+        Expect('I6/more', pinned('test_i6_the_broker_receives_what_was_asked_and_no_more', ONLY_WHAT_REDUCES))),
+         since=REVIEW, sources=('R:X8',)),
+    Seed('R9', 'the stop-loss leg of an entry is on the same side as the entry', (
+        Edit(RUNTIME,
+             '                sl = new_stop_order(\n'
+             '                    action=reverse_action,\n'
+             '                    totalQuantity=quantity,\n'
+             '                    # spec.validate() guarantees stop_loss_price is non-None for STOP_LOSS exits;',
+             '                sl = new_stop_order(\n'
+             '                    action=action,\n'
+             '                    totalQuantity=quantity,\n'
+             '                    # spec.validate() guarantees stop_loss_price is non-None for STOP_LOSS exits;'),),
+         '1', 'I10', (
+        # Wherever an opening entry that asks for a stop is placed: what is attached to it is no protection.
+        Expect('I10/attached', worlds('nominal', 'extended', 'quote-silent', 'quote-minus-one', 'quote-unset',
+                                      *UNANSWERED)),
+        Expect('I10/attached', scenarios(LEGS, CONVERT, CONVERT_LATE)),
+        Expect('I10/attached', pinned(
+            'test_i2_the_book_never_holds_more_than_was_held_and_authorised_after_any_event',
+            'test_fn_h_the_stop_of_a_flip_does_not_wake_before_the_position_has_crossed',
+            'test_fn_h_a_stop_does_not_outlive_the_position_its_entry_opened')),
+        Expect('I10/attached', bridged(
+            'test_a_conversion_of_an_entry_with_its_stop_waits_for_the_cancel_and_only_then_buys_at_the_market'))),
+         since=REVIEW, sources=('R:X9',)),
+    Seed('R10', 'the overnight rule never refuses: an opening LIMIT order goes out while every US session is shut', (
+        Edit(RUNTIME,
+             '        from trader.data import market_session\n'
+             '        return market_session.overnight_open_refusal(\n'
+             '            self._order_instant(), order_type, outside_rth,\n',
+             '        from trader.data import market_session\n'
+             '        return None\n'
+             '        return market_session.overnight_open_refusal(\n'
+             '            self._order_instant(), order_type, outside_rth,\n'),),
+         '1', 'I1a', (
+        Expect('I1a/unauthorised', worlds('overnight')),
+        Expect('I1a/unauthorised', refusing('overnight')),
+        Expect('I1a/unauthorised', scenarios(*beside('overnight'))),
+        Expect('I1a/unauthorised', pinned(f'{AN_EXIT_GOES_OUT}[every US session is shut]'))),
+         since=REVIEW, sources=('R:X10',)),
+
+    # -- ... and its two changes that are no defect: what the harness has to keep quiet about ------------------------
+    Seed('N1', 'no defect: two refactorings of the order path that do what the code did (a condition restated, a '
+               'set of statuses written in another order)', (
+        Edit(EXECUTIONER,
+             '        if not working and not unobserved:\n'
+             '            return\n',
+             '        if not (working or unobserved):\n'
+             '            return\n'),
+        Edit(RUNTIME,
+             "                    or trade.orderStatus.status in {'Filled', 'Cancelled', 'ApiCancelled', "
+             "'Inactive'}):\n"
+             '                continue\n'
+             "            key = (getattr(order, 'clientId', 0), order.orderId)",
+             "                    or trade.orderStatus.status in {'Inactive', 'ApiCancelled', 'Cancelled', "
+             "'Filled'}):\n"
+             '                continue\n'
+             "            key = (getattr(order, 'clientId', 0), order.orderId)"),),
+         '', 'must NOT be reported', kind=CONTROL, since=REVIEW, sources=('R:N1',)),
+    Seed('N2', 'no defect: three refusals are worded otherwise (the trading filter\'s, the risk gate\'s, an entry '
+               'that could not be placed). The specification reads no wording, and neither may the harness', (
+        Edit(EXECUTIONER,
+             "                        message=f'trading filter rejected: {instrument_result.reason}'\n",
+             "                        message=f'the trading filter said no: {instrument_result.reason}'\n"),
+        Edit(EXECUTIONER,
+             "                        message=f'risk gate rejected: {result.reason}'\n",
+             "                        message=f'the risk gate said no: {result.reason}'\n"),
+        Edit(RUNTIME,
+             "                    return SuccessFail.fail(error='Failed to place entry order')\n"
+             '                trades.append(entry_trade)\n\n',
+             "                    return SuccessFail.fail(error='The entry order could not be placed')\n"
+             '                trades.append(entry_trade)\n\n'),),
+         '', 'must NOT be reported', kind=CONTROL, since=REVIEW, sources=('R:N2',)),
 )
 
 
@@ -1417,13 +1755,18 @@ class Recorder:
                                     getattr(report, 'longreprtext', '') or '')
 
     def pytest_runtest_logfinish(self, nodeid, location) -> None:
+        """How the test ended. ``xfailed`` is a test that RAN and failed as it is expected to (a
+        finding's pinned sequence). One that pytest did not run is ``skipped``, whatever it is
+        called: skipped by a mark, by a condition, in its body, for want of a module, and an
+        expected failure that is marked not to be run at all (its "xfail" is reported of the
+        set-up, before the test has begun)."""
         outcome, words = 'passed', ''
         for when in ('setup', 'call', 'teardown'):
             result, xfail, text = self.phases.get(when, ('passed', False, ''))
             if result == 'failed':
                 outcome, words = ('failed' if when == 'call' else 'error'), words or text
             elif result == 'skipped' and outcome == 'passed':
-                outcome = 'xfailed' if xfail else 'skipped'
+                outcome = 'xfailed' if xfail and when == 'call' else 'skipped'
         self.flush(outcome, words)
 
     def flush(self, outcome: str = 'passed', words: str = '') -> None:
