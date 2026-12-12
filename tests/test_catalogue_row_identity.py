@@ -1933,6 +1933,9 @@ def test_a_trader_start_empties_the_portfolio_universe_before_it_reaches_the_gat
     trader.trading_runtime_ib_client_id, trader.ib_account = 905, 'DU1234567'
     trader.history_duckdb_path = str(tmp_path / 'history.duckdb')
     trader.duckdb_path, trader.universe_library = db, LIBRARY
+    # What __init__ leaves when gateway recovery is switched off (gateway_lost_after_s: 0): connect()
+    # reads both and then builds no statement writer. This Trader never went through __init__.
+    trader._gateway_watch = trader._gateway_marker = None
     with pytest.raises(ConnectionRefusedError):
         Trader.connect.__wrapped__(trader)                         # the body, without the retry decorator
     assert reached == [[]], 'the portfolio universe still held rows when the gateway was contacted'
