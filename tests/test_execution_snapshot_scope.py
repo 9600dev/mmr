@@ -418,6 +418,30 @@ async def test_a_snapshot_is_complete_only_when_nothing_at_all_went_wrong(
 
 
 @pytest.mark.asyncio
+async def test_a_leg_is_observed_by_a_row_of_the_answer_not_by_a_row_of_another_account(tmp_path):
+    """"Leg missing" in the table is an order number nobody has (404). The
+    harder one is a number somebody else has: the tracker holds order 78 of
+    OUR client id - in the other account (one client places orders for every
+    account of the login). Asked for legs 77 and 78, the snapshot shows 77
+    alone, as it must, and may not call itself complete: with a leg counted
+    as observed from any row the tracker holds, the executor would be told
+    that both its legs were seen and shown one."""
+    trader = table_trader(tmp_path)
+    try:
+        one_leg = await trader.execution_snapshot(order_ids=[77])
+        assert one_leg['complete'] is True, 'control: leg 77 alone is observed, and nothing else is wrong'
+
+        snapshot = await trader.execution_snapshot(order_ids=[77, 78])
+        assert sorted((row['account'], row['clientId'], row['orderId']) for row in snapshot['orders']) == [
+            (OWN, 7, 77)]
+        assert (snapshot['orders_complete'], snapshot['positions_complete'], snapshot['executions_complete'],
+                snapshot['account_confirmed']) == (True, True, True, True), 'every read was answered'
+        assert snapshot['complete'] is False
+    finally:
+        trader.order_tracker.close(timeout=1)
+
+
+@pytest.mark.asyncio
 async def test_positions_are_not_complete_when_the_socket_is_gone_although_the_account_is_still_listed(tmp_path):
     """ib_async empties its account list in the same teardown that closes the
     socket, so the production stack cannot show this clause apart; a client
