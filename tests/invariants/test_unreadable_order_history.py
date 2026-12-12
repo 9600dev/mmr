@@ -56,6 +56,16 @@ it out or default it - which is the change these properties stand in front of.
      instrument of every security type; a Trader that is on the paper
      account; every kind as a first order in each of the nine ways; and the
      same order asked for again while a read of its history is still slow.)
+     (Since the fourth: every kind of the approve path as an approved
+     proposal, counted - the two at a Trader that is on the paper account
+     or a simulation had not been; an instrument of every security type
+     into the read that takes an hour as well as into reads that fail; a
+     first order of every kind in each of the nine ways WHICHEVER history
+     it is that cannot be read - the order rate with and without turnover
+     caps, the day's submissions, the day's fills; the same order asked
+     for again in holds whose slow reads take seconds and minutes as well
+     as an hour; and TWO things at once - every pair of what an opening
+     order can be, as one order. Three at once are not examined.)
   6. And however LONG the outage lasts - in orders and in time. An order is
      "of the outage" for as long as the history cannot be read: the twentieth
      as much as the second, an hour after the store went down as much as

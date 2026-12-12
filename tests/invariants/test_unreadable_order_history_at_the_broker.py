@@ -44,6 +44,23 @@ whole order is in view, and so is every clock and every counter:
      made for the second can - and what opens exposure is judged against
      when its own request was made. An answer that was read for an earlier
      request for the same order, kept or joined, is not this one's history.
+     Since the fourth review, what the third added is held to its own words.
+     "For every kind the approve path has" is counted: 23 kinds are sent as
+     approved proposals, the two "at a Trader that is ..." among them - no
+     order had been both approved and at such a Trader.
+     "An instrument of every security type" is sent into the read that takes
+     an hour as well, and not only into reads that fail: after an order the
+     Trader placed, and three times in one hold as the first orders of a
+     Trader's life - with its control on that Trader. And into every way a
+     read fails, as the kinds are: the nine as a first order (it had been
+     three of them), and the nine after an order the Trader placed.
+     "As the first order of a Trader's life" is every kind in each of the
+     nine ways WHICHEVER history it is that cannot be read: the order rate
+     with no turnover cap and under both caps, the day's submissions, the
+     day's fills. Which of them it was can be told where the gate is called.
+     And "asked for again in one hold" is asked in holds whose slow reads
+     take seconds and minutes as well as an hour: an answer that is kept and
+     EXPIRES is on offer for seconds or minutes, and an hour later it is not.
      And TWO things at once. Each kind is one thing an order path can see,
      and "a human approved it, AND this is only the paper account" was one
      ``and`` between two of them. So every pair of what an opening order can
@@ -117,6 +134,13 @@ only more so.)
 (And with the approved orders of a Trader whose proposal gate is on from the
 start, 336 more: 5,889 as counted, in 236 s under the same kind of load. The
 drawn runs move the figure by a few dozen from one run to the next.)
+(Counted again after the fourth review: 10,634 orders in some 4,800 tests,
+and about two and a half times the time - on a machine under heavy load,
+where the 5,889 of before now took 150 s, these took 390 s; 800 s when it
+was busier still. The largest part of the growth is 1,603 Traders that are
+built for ONE order each, a first order on a history other than the order
+rate; then the security types in each of the nine ways, the pairs, and every
+kind asked for again in the two shorter holds.)
 """
 import asyncio
 import tempfile
