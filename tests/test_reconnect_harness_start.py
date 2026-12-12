@@ -11,8 +11,8 @@ Both send the same; the difference was thought to be none.
 
 It was this: whatever a reconnect could go by to tell a trader that HAS BEEN
 UP from one that has not - a mark the synchronous connect leaves in the
-wrapper, the trader's ``last_connect_time`` (written by ``Trader.connect()``
-and by nothing else) - was in every production trader at every reconnect it
+wrapper, the trader's ``last_connect_time`` (written by ``Trader.connect()``,
+which no world ran) - was in every production trader at every reconnect it
 ever makes, and in no trader of any test. So "no failed attempt is a reason
 to come back as somebody else" was asserted, with IB 326 and all, for a
 trader no process has ever been: one that answered 326 by taking another
@@ -114,10 +114,13 @@ def test_a_worlds_first_connection_is_the_synchronous_connects_and_every_later_o
 
 def test_a_started_world_is_left_with_what_trader_connect_leaves(tmp_path, monkeypatch):
     """``Trader.connect()`` writes down the instant it connected
-    (``last_connect_time``, trading_runtime.py 413) and nothing else ever
-    does: a trader that has it is one that was started. A world's trader has
-    it, set when its start was made; and the status watcher is attached
-    once."""
+    (``last_connect_time``, trading_runtime.py 413), and a trader has no
+    such instant before: one that has it is one that was started. A world's
+    trader has it, set when its start was made; and the status watcher is
+    attached once, and still once after a reconnect. (What a reconnect does
+    to that instant is production's own doing here as in a service - today
+    it leaves it, which is NEW-WP-22-4 in
+    tests/test_connected_event_reestablishment.py.)"""
     world = _a_world(tmp_path, monkeypatch)
     try:
         trader = world.trader
@@ -132,10 +135,9 @@ def test_a_started_world_is_left_with_what_trader_connect_leaves(tmp_path, monke
         assert abs(datetime.datetime.now() - connected_at) < datetime.timedelta(minutes=1)
         assert trader.startup_time <= connected_at
         assert world.client.farm_ok_listeners == [trader._on_farm_ok]
-        # ... and a reconnect does not write it again: it is the START that is written down
         world.drop()
         world.reconnected()
-        assert trader.last_connect_time is connected_at and world.set_up()
+        assert world.set_up() and isinstance(trader.last_connect_time, datetime.datetime)
         assert world.client.farm_ok_listeners == [trader._on_farm_ok]
     finally:
         world.close()
@@ -329,22 +331,17 @@ def test_from_its_connect_on_a_worlds_start_does_what_trader_connect_does_in_tha
 def test_in_production_the_synchronous_connect_is_made_once_by_the_start_and_connect_async_only_replaces_it():
     """The fact the harness's start rests on, read off the source: of all
     the methods of ``Trader``, ``connect`` alone calls the wrapper's
-    synchronous ``connect``, ``disconnected_event`` (the reconnect loop)
-    alone calls its ``connect_async``, and ``connect`` alone writes
-    ``last_connect_time``. A second caller of either way in - a start that
-    connects asynchronously, a reconnect that goes through the synchronous
-    connect - is a sequence no world of the harness makes."""
+    synchronous ``connect``, and ``disconnected_event`` (the reconnect loop)
+    alone calls its ``connect_async``. A second caller of either way in - a
+    start that connects asynchronously, a reconnect that goes through the
+    synchronous connect - is a sequence no world of the harness makes."""
     callers = {'self.client.connect': [], 'self.client.connect_async': []}
-    writers = []
     for name, method in _methods_of_the_trader().items():
         done = _what(method.body)
         for way_in in callers:
             if ('call', way_in) in done:
                 callers[way_in].append(name)
-        if ('set', 'self.last_connect_time') in done:
-            writers.append(name)
     assert callers == {'self.client.connect': ['connect'], 'self.client.connect_async': ['disconnected_event']}
-    assert writers == ['connect']
 
 
 # --------------------------------------------------- with no stand-in: Trader.connect() itself starts it

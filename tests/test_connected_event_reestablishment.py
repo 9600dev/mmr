@@ -17,6 +17,7 @@ publisher. The account is not a unit fixture: a long position in USD and a
 short one in AUD on another exchange, one ticker published live and one
 delayed.
 """
+import datetime
 import logging
 
 import pytest
@@ -537,6 +538,37 @@ def test_positions_are_read_from_the_new_connection_not_remembered(world):
     _reconnect(world)
     assert [(p.contract.conId, float(p.position)) for p in world.trader.get_positions()] == [(AAPL.conId, 60.0)]
     assert sorted(world.gateway.session.asked('pnlSingle')) == [AAPL.conId]
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-22-4: Trader.last_connect_time is written once, by Trader.connect(), and no reconnect writes it: '
+    'after any number of reconnects it still names the instant of the FIRST connection - and that is what a '
+    'TraderException prints as "last_connect_time".'))
+def test_after_a_reconnect_last_connect_time_is_when_the_trader_last_connected(world):
+    """``last_connect_time`` is one of the two instants a ``TraderException``
+    carries ("startup_time: ... last_connect_time: ..."): what an operator
+    reads to tell how old the connection was when something failed. The
+    other is the process's start. A reconnect is a connect, and the last one
+    is the one the trader is on.
+
+    The trader has been up for three hours when its socket drops; it
+    reconnects and is subscribed again. Its last connect was a moment ago.
+
+    (Only the last line is the property. That the scenario happened - a
+    first connection three hours old, a second one made and set up - is
+    checked with an error of another type. Until 2026-12-12 no world's
+    trader had this field at all: the harness did not start it as
+    ``Trader.connect()`` does.)"""
+    world.start()
+    world.up_for(3 * 3600.0)
+    first_connected = world.trader.last_connect_time
+    _reconnect(world)
+    now = datetime.datetime.now()
+    if not (world.set_up() and len(world.gateway.sessions) == 2
+            and now - first_connected >= datetime.timedelta(hours=3)):
+        raise RuntimeError('the scenario did not take place')
+    assert now - world.trader.last_connect_time < datetime.timedelta(minutes=1), (
+        f'last_connect_time is {world.trader.last_connect_time}: the first connection\'s, three hours ago')
 
 
 # ------------------------------------------------------------------ the handlers on the new IB
