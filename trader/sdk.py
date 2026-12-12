@@ -2062,8 +2062,13 @@ class MMR:
         if not str(symbol or '').strip():
             raise ValueError('symbol is required')
 
-        if metadata is None:
-            metadata = {}
+        # propose writes its own keys (the pinned conId, the sizing result)
+        # into a COPY: the dict it was handed belongs to the caller and is
+        # never modified. Written in place, one dict reused for 'AMD' and then
+        # 'NVDA' carried AMD's pin into the second call, which skipped
+        # resolution for it - the NVDA proposal was shown as NVDA and approval
+        # placed AMD. (Shallow: only top-level keys are set below.)
+        metadata = dict(metadata) if metadata is not None else {}
 
         # Resolve the contract now when trader_service is reachable: a symbol
         # that doesn't exist (or is ambiguous) is refused here, and a resolved
@@ -2442,6 +2447,7 @@ class MMR:
             'tif': p.execution.tif,
             'outside_rth': p.execution.outside_rth,
             'good_till_date': p.execution.good_till_date,
+            'allow_overnight': p.execution.allow_overnight,
             'reasoning': p.reasoning,
             'confidence': p.confidence,
             'thesis': p.thesis,
@@ -2488,6 +2494,14 @@ class MMR:
         # and must not be acted on as instruction). The FRESH portfolio-risk
         # report and whatIf leverage the approver should consult are recomputed
         # at approval, not stored here.
+        # EVERY ExecutionSpec field is listed (here and in the flat keys
+        # above): approve sends the whole spec, so a field missing from this
+        # block is sent without having been shown. allow_overnight - whether
+        # an opening limit may trade in the thin overnight session - was that
+        # field; tests/test_propose_review_surface.py holds the block to
+        # dataclasses.fields(ExecutionSpec), so the next one cannot be
+        # forgotten. The pinned conId is deliberately NOT here: it lives in
+        # metadata, which is proposer-supplied (see `untrusted` below).
         detail['trusted'] = {
             'symbol': p.symbol,
             'action': p.action,
@@ -2507,6 +2521,7 @@ class MMR:
             'tif': p.execution.tif,
             'outside_rth': p.execution.outside_rth,
             'good_till_date': p.execution.good_till_date,
+            'allow_overnight': p.execution.allow_overnight,
             'group': p.group,
             'status': p.status,
         }
