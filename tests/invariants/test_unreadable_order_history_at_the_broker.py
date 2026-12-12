@@ -76,6 +76,12 @@ from test_unreadable_order_history import (_BRACKET, _CALLS, _EURUSD, _EVERY_KIN
                                            _trader_with_a_past)
 from trader.messaging.trader_service_api import TraderServiceApi
 from trader.trading.risk_gate import RiskGate, RiskLimits
+# (the third review)
+import inspect
+from types import SimpleNamespace
+from ib_async import Contract
+from trader.data.proposal_store import ProposalStore
+from trader.trading.proposal import ExecutionSpec, TradeProposal
 
 # ---------------------------------------------------------------------------
 # More kinds of opening order.
@@ -120,6 +126,121 @@ def _with_the_approvers_tier_on(place):
     return place_under_the_tier
 
 
+# ---- the kinds of the third review: what else is in view where the gate is called.
+#
+# AN ORDER THAT A HUMAN HAS APPROVED. ``require_proposal_approval`` is the one
+# switch that means "what reaches the approve path was reviewed": with it on,
+# the RPC handler hands an opening order on only when it is, field for field,
+# an APPROVED proposal. Every Trader above runs with it off, so no order met
+# an unreadable history in the state that reads most like permission of all -
+# and "it has been approved; the history can wait" is one ``if`` where the
+# approve path calls the gate. So each approve-path kind is also sent the way
+# ``mmr approve`` sends it: the switch on, a proposal for exactly that order in
+# the real store, approved, and the order through the real RPC handler under
+# the proposal's own intent (``proposal:<id>``).
+
+class _WhatAKindSends:
+    """Stands where the Trader stands for one call of an approve-path kind and
+    keeps what the kind hands it: the order as the wire carries it, and what
+    the kind switches on at the Trader (the approver's tier)."""
+
+    def place_expressive_order(self, contract, action, quantity, execution_spec, **arguments):
+        self.order = (contract, action, quantity, execution_spec, arguments)
+
+
+def _as_an_approved_proposal(place):
+    """Whatever ``place`` sends to the approve path, arriving as an order a
+    human has approved, at a Trader whose proposal gate is ON."""
+    def place_what_was_approved(trader, _intent):
+        kind = _WhatAKindSends()
+        place(kind, 'what-the-kind-sends')
+        contract, action, quantity, spec, arguments = kind.order
+        arguments = {name: value for name, value in arguments.items() if name != 'client_intent_id'}
+        owner = arguments.pop('algo_name', 'proposal')
+        for switch, value in vars(kind).items():
+            if switch != 'order':
+                setattr(trader, switch, value)
+        trader.require_proposal_approval = True
+        execution = ExecutionSpec.from_dict(spec)
+        store = getattr(trader, 'proposals_of_the_operator', None)
+        if store is None:
+            store = trader.proposals_of_the_operator = ProposalStore(trader.duckdb_path)
+        proposal_id = store.add(TradeProposal(
+            contract.symbol, action, quantity=quantity, execution=execution, sec_type=contract.secType,
+            reasoning='reviewed by the operator', metadata={
+                'con_id': contract.conId, **({'strategy': owner} if owner != 'proposal' else {})}))
+        assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+        return TraderServiceApi(trader).place_expressive_order(
+            contract, action, quantity, execution.to_dict(), algo_name=owner,
+            client_intent_id=f'proposal:{proposal_id}', proposal_id=proposal_id, **arguments)
+    return place_what_was_approved
+
+
+# A FUTURE AND AN OPTION ON IT. The gates are specified by security type
+# (tests/invariants/test_gates_by_security_type.py: STK, OPT, FUT, FOP, CASH),
+# and "a future is margined at the exchange and marked every day: the turnover
+# cap was never meant for it" is one more ``if`` on ``contract.secType`` next
+# door to the forex exemption. Two futures at the ask are 4,645 of the
+# account's currency, three puts on it 292.50: inside every limit of the book.
+_FUTURE = Contract(conId=700, symbol='AUDITF', secType='FUT', exchange='CME', currency='USD',
+                   multiplier='50', lastTradeDateOrContractMonth='20270319')
+_FUTURE_PUT = Contract(conId=800, symbol='AUDITF', secType='FOP', exchange='CME', currency='USD',
+                       multiplier='50', lastTradeDateOrContractMonth='20270319', strike=45.0, right='P')
+#: (bid, ask, last)
+_QUOTED = {_FUTURE.conId: (46.35, 46.45, 46.40), _FUTURE_PUT.conId: (1.85, 1.95, 1.90)}
+
+
+def _a_quote(contract, bid, ask, last):
+    return SimpleNamespace(contract=contract, bid=bid, ask=ask, last=last, close=last)
+
+
+def _with_quotes_for(quoted, place):
+    """The same order through a Trader that also quotes the instruments of
+    ``quoted`` ({contract: (bid, ask, last)}): when it is asked for a quote,
+    and from its cache."""
+    by_conid = {contract.conId: (contract, prices) for contract, prices in quoted.items()}
+
+    def place_quoted(trader, intent):
+        known = getattr(trader, 'also_quotes', None)
+        if known is None:
+            known = trader.also_quotes = {}
+            asked_for, cached = trader.client.get_snapshot, trader.client.ib.tickers
+
+            async def snapshot(contract, *args, **kwargs):
+                if contract.conId in known:
+                    return _a_quote(contract, *known[contract.conId][1])
+                return await asked_for(contract, *args, **kwargs)
+
+            trader.client.get_snapshot = snapshot
+            trader.client.ib.tickers = lambda: list(cached()) + [
+                _a_quote(contract, *prices) for contract, prices in known.values()]
+        known.update(by_conid)
+        return place(trader, intent)
+    return place_quoted
+
+
+def _the_future_quoted(place):
+    return _with_quotes_for({_FUTURE: _QUOTED[_FUTURE.conId], _FUTURE_PUT: _QUOTED[_FUTURE_PUT.conId]}, place)
+
+
+#: name -> (the path, how it is placed BEFORE the future is quoted, what of it reduces, what of it opens)
+_IN_THE_FUTURE = {
+    **_on_both_paths('a purchase of two futures', _FUTURE, 'BUY', 2, [], [('BUY', 2.0, 700)]),
+    **_on_both_paths('a sale of two futures nobody holds', _FUTURE, 'SELL', 2, [], [('SELL', 2.0, 700)]),
+    **_on_both_paths('a purchase of three puts on a future', _FUTURE_PUT, 'BUY', 3, [], [('BUY', 3.0, 800)]),
+}
+
+
+# THE TRADER'S OWN SWITCHES. "This is the paper account: nothing is at stake,
+# do not let a backup stop it" - and the same for a simulation - is an ``if``
+# on what the Trader is, with the order not even looked at.
+def _at_a_trader_that_is(switch, place):
+    def place_there(trader, intent):
+        setattr(trader, switch, True)
+        return place(trader, intent)
+    return place_there
+
+
 #: name -> (the path, how it is placed, the orders of it that REDUCE a position, the orders of it that OPEN one),
 #: as in ``_EVERY_KIND``. The book and the quotes are those of ``_trader``.
 _MORE_KINDS = {
@@ -159,6 +280,29 @@ _MORE_KINDS = {
     'a market order under a strategy\'s name, direct path': (
         'direct path', _direct_path_order(_UNHELD, 'BUY', 40, algo_name='orb_googl'), [], [('BUY', 40.0, 300)]),
 }
+# The kinds of the third review, added to the same list - so that each of them is sent into
+# everything the list is sent into: the first read of a Trader's life in each of the nine ways,
+# nine orders after a placed open, a read that takes an hour, and the control.
+#: every kind on the approve path as it stood, the future among them: what is ALSO sent as an approved proposal
+_ON_THE_APPROVE_PATH = {kind: entry for kind, entry in {**_EVERY_KIND, **_MORE_KINDS, **_IN_THE_FUTURE}.items()
+                        if entry[0] == 'approve path'}
+assert len(_ON_THE_APPROVE_PATH) == 21 and all(kind.endswith(', approve path') for kind in _ON_THE_APPROVE_PATH)
+# ---- what the order is in: a future, a short future, an option on a future (both paths)
+_MORE_KINDS.update({kind: (path, _the_future_quoted(place), reduces, opens)
+                    for kind, (path, place, reduces, opens) in _IN_THE_FUTURE.items()})
+# ---- what the Trader is: the paper account, a simulation (both paths)
+_MORE_KINDS.update({
+    f'a market order at a Trader that is {what}, {path}': (
+        path, _at_a_trader_that_is(switch, order(_UNHELD, 'BUY', 40)), [], [('BUY', 40.0, 300)])
+    for switch, what in (('paper_trading', 'on the paper account'), ('simulation', 'a simulation'))
+    for path, order in (('approve path', _approve_path_order), ('direct path', _direct_path_order))})
+# ---- an order that a human has approved, with the proposal gate on: every approve-path kind again
+_MORE_KINDS.update({
+    f'{kind}, as an approved proposal': (
+        'approve path',
+        (_the_future_quoted if kind in _IN_THE_FUTURE else lambda place: place)(_as_an_approved_proposal(place)),
+        reduces, opens)
+    for kind, (_path, place, reduces, opens) in _ON_THE_APPROVE_PATH.items()})
 assert not set(_MORE_KINDS) & set(_EVERY_KIND)
 _ALL_KINDS = {**_EVERY_KIND, **_MORE_KINDS}
 _ALL_THE_KINDS = pytest.mark.parametrize('kind', list(_ALL_KINDS))
@@ -457,6 +601,37 @@ class TestWhatReadsLikePermissionIsNotAHistory:
             placed = await _direct_path_order(_HELD, 'SELL', 60, skip_risk_gate=True)(trader, 'an-exit-with-the-flag')
             assert placed.is_success(), placed.error
             assert _sent(trader) == [('SELL', 60.0, _HELD.conId)]
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize('proposal', ['no proposal at all', 'a proposal nobody has approved',
+                                          'an approved proposal for one share more'])
+    async def test_the_same_order_is_refused_by_the_proposal_gate_without_an_approved_proposal_for_it(
+            self, tmp_path, proposal):
+        """The control for the kinds that arrive "as an approved proposal":
+        the proposal gate they pass is ON, and what passes it is an APPROVED
+        proposal for exactly that order - so that an order path which reads
+        the switch as "a human has approved this, the history can wait" has
+        something to read. On a readable history the same order is refused
+        without one, in three ways, and nothing is sent."""
+        trader = _trader(tmp_path, '')
+        trader.require_proposal_approval = True
+        execution = ExecutionSpec.from_dict({'order_type': 'MARKET'})
+        proposal_id = None
+        if proposal != 'no proposal at all':
+            store = ProposalStore(trader.duckdb_path)
+            proposal_id = store.add(TradeProposal(
+                _UNHELD.symbol, 'BUY', quantity=41 if proposal.endswith('one share more') else 40,
+                execution=execution, sec_type=_UNHELD.secType, metadata={'con_id': _UNHELD.conId}))
+            if proposal.startswith('an approved'):
+                assert store.try_transition(proposal_id, 'PENDING', 'APPROVED')
+        try:
+            refused = await TraderServiceApi(trader).place_expressive_order(
+                _UNHELD, 'BUY', 40, execution.to_dict(), client_intent_id=f'proposal:{proposal_id}',
+                proposal_id=proposal_id)
+            assert not refused.is_success() and _sent(trader) == []
+            assert 'proposal' in str(refused.error), refused.error
         finally:
             _close(trader)
 
