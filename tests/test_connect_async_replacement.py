@@ -14,12 +14,13 @@ connect it makes is ib_async's own: the handshake, the start-up requests, and
 the ``connectedEvent`` at the end that the trader's whole setup hangs off.
 """
 import asyncio
+import contextlib
 import logging
 from types import SimpleNamespace
 
 import backoff._sync
 import pytest
-from hypothesis import assume, given, settings
+from hypothesis import Phase, assume, example, given, settings
 from hypothesis import strategies as st
 from ib_async import Contract
 
@@ -124,7 +125,35 @@ def test_every_connection_it_makes_is_to_this_gateway_as_this_client_for_this_ac
         wire.close()
 
 
-def test_told_that_its_client_id_is_in_use_it_fails_with_ibs_reason_and_comes_back_under_the_same_id(monkeypatch):
+WAYS_IN = ['connect', 'connect_async']
+
+
+def _first_connection(wire, client, way_in) -> None:
+    """A wrapper's FIRST connection, made one of the two ways there are.
+
+    ``connect`` is the way every production wrapper was started: a service
+    makes its first connection with the synchronous ``IBAIORx.connect()``
+    (``Trader.connect()``, trading_runtime.py 397), and ``connect_async``
+    only ever REPLACES that connection (985, the reconnect loop). A wrapper
+    whose first connection was ``connect_async``'s is one no production
+    process has had - and for as long as every replacement that FAILED in
+    this file was the replacement of such a connection, what a wrapper does
+    about a failed attempt once a service has started it was never run."""
+    if way_in == 'connect':
+        with collector_off():                               # see reconnect_harness.collector_off
+            assert client.connect() is client               # synchronous: it drives the loop itself
+    else:
+        assert wire.run(client.connect_async()) is client
+    assert client.ib.isConnected() is True and len(wire.gateway.live) == 1
+    # (the gateway's note of which way in made an attempt is the truth about this one)
+    assert wire.gateway.attempt_ways[-1] == way_in and len(wire.gateway.attempt_ways) == len(wire.gateway.attempts)
+
+
+@pytest.mark.parametrize('up_for', [pytest.param(0.0, id='lost at once'),
+                                    pytest.param(26 * 3600.0, id='up since the day before')])
+@pytest.mark.parametrize('first_connection', WAYS_IN)
+def test_told_that_its_client_id_is_in_use_it_fails_with_ibs_reason_and_comes_back_under_the_same_id(
+        monkeypatch, first_connection, up_for):
     """IB 326. The one failed attempt that INVITES the wrapper to come back as
     somebody else: "Unable to connect as the client id is already in use.
     Retry with a unique client id." It is what a reconnect is told while the
@@ -138,14 +167,26 @@ def test_told_that_its_client_id_is_in_use_it_fails_with_ibs_reason_and_comes_ba
     on the error channel and then closes, so it reaches the wrapper's error
     handler (where every other IB code is acted on) and its error stream
     before the connect fails. Both are asserted, so that what is refused here
-    is the invitation itself and not a failure that never showed it."""
+    is the invitation itself and not a failure that never showed it.
+
+    The connection that is being replaced was made both ways. [connect] is
+    the case that was seen: the wrapper of 2026-12-09 had been started by
+    the synchronous connect, as every wrapper of a running service is, and
+    "this wrapper has been up, so the id is held by its own dead connection:
+    take another" is an answer only such a wrapper can give. And it is lost
+    at once, or after twenty-six hours on the wrapper's clock: a reconnect
+    is what happens to a wrapper that was running, and "up since yesterday"
+    is that answer at its most reasonable."""
     wire = Wire(monkeypatch, account='DU5550001')
     try:
         wire.gateway.positions.append((BHP, -40.0, 45.5))
         client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
         heard = []
         client.error_subject.subscribe(on_next=heard.append)
-        wire.run(client.connect_async())
+        _first_connection(wire, client, first_connection)
+        connected_at = wire.loop.time()
+        wire.advance(up_for)
+        assert wire.loop.time() - connected_at == up_for and client.ib.isConnected() and len(wire.gateway.live) == 1
         wire.drop()
         wire.settle()
 
@@ -223,6 +264,226 @@ def test_for_any_wrapper_and_any_run_of_attempts_every_connection_is_made_as_tha
             assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_SIBLING', account, 'DU_ELDER']
         finally:
             wire.close()
+
+
+# How a wrapper came to be UP, before the attempts to replace its connection begin.
+#   'connect_async'   its first connection was connect_async's, and clean
+#   a list            its first connection was the SYNCHRONOUS connect of a starting service - production's -
+#                     turned away so many times first, in the ways named, and retried by its own backoff
+#                     until it was let in. [] is the ordinary start; ['in_use'] the documented restart: the
+#                     gateway still held the previous process's connection, and with it the client id.
+HOW_A_START_IS_TURNED_AWAY = ['refuse', 'oserror', 'hangup', 'timeout', 'mute', 'in_use']
+# (The third branch is the second over again with at least one of the three ways that open a socket and
+# close it on the start - which is when the synchronous connect's own handler runs. What is drawn is not
+# independent from one example to the next, and "turned away at its start AND told 326 on a reconnect" is
+# met less often than the two halves suggest: with a wrapper that takes another client id exactly then,
+# the property passed in 1 run of 12 on the second branch alone and in 1 of 30 with the third - in that
+# run 34 of 80 starts had a socket closed on them, 23 runs of attempts had a 326 in them, and no example
+# had both. So the cases that must not depend on a draw are pinned on the property itself, below.)
+STARTS = st.one_of(st.just('connect_async'),
+                   st.lists(st.sampled_from(HOW_A_START_IS_TURNED_AWAY), max_size=3),
+                   st.lists(st.sampled_from(['hangup', 'mute', 'in_use']), min_size=1, max_size=3))
+# One of each kind of failed attempt, the invitation (IB 326) first and last.
+EVERY_KIND_OF_FAILURE = ['in_use', 'refuse', 'oserror', 'hangup', 'timeout', 'mute', 'in_use']
+
+
+def _start(wire, client, start) -> list:
+    """Bring the wrapper up as ``start`` says (see STARTS). Returns the ways
+    its start was turned away first, in order."""
+    if start == 'connect_async':
+        _first_connection(wire, client, 'connect_async')
+        return []
+    wire.gateway.connects.extend(start)
+    _first_connection(wire, client, 'connect')
+    return list(start)
+
+
+# No shrinking: each example brings a wrapper up (and a synchronous start collects garbage first), and a
+# failing run of at most eight attempts is short enough to read as it is.
+@settings(max_examples=80, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+@given(start=STARTS,
+       client_id=st.integers(min_value=1, max_value=32_000),
+       account=st.from_regex(r'DU[0-9]{5,7}', fullmatch=True),
+       host=st.sampled_from(['ib-gateway', '127.0.0.1', '10.0.4.17', 'gateway.internal']),
+       port=st.integers(min_value=1024, max_value=65_535),
+       attempts=st.lists(st.sampled_from(HOW_AN_ATTEMPT_ENDS), min_size=1, max_size=8))
+# production's sequence, plainly: a clean synchronous start, then a reconnect told 326 / failed in every way
+@example(start=[], client_id=23, account='DU5550001', host='ib-gateway', port=4004, attempts=['in_use'])
+@example(start=[], client_id=23, account='DU5550001', host='ib-gateway', port=4004, attempts=EVERY_KIND_OF_FAILURE)
+# the documented restart (the start itself told 326, or hung up on), then the same
+@example(start=['in_use'], client_id=23, account='DU5550001', host='ib-gateway', port=4004, attempts=['in_use'])
+@example(start=['hangup', 'in_use', 'mute'], client_id=4111, account='DU5550002', host='10.0.4.17', port=7497,
+         attempts=['refuse', 'in_use', 'ok', 'hangup', 'in_use'])
+# ... and the start no service makes
+@example(start='connect_async', client_id=23, account='DU5550001', host='ib-gateway', port=4004,
+         attempts=EVERY_KIND_OF_FAILURE)
+def test_for_any_wrapper_that_has_been_up_and_any_run_of_attempts_every_connection_is_made_as_that_wrapper(
+        start, client_id, account, host, port, attempts):
+    """The rule above, for the wrapper production has. In the property above
+    the first attempt the gateway accepts IS the wrapper's first connection,
+    so whenever an attempt there fails for a wrapper that has been up, it
+    was ``connect_async`` that brought it up. In production an attempt only
+    ever fails for a wrapper that has been up (the reconnect loop replaces a
+    connection that was made), and it was the synchronous connect that
+    brought it up.
+
+    So the wrapper is brought up first, in every way there is: by
+    ``connect_async``, or by the synchronous connect of a starting service -
+    let in at once, or turned away up to three times first (refused,
+    unreachable, hung up on, never answered, told its client id is in use)
+    and retried by its own backoff. Then its connection is replaced, through
+    any run of attempts. Every attempt, the start's own included, goes to
+    the configured address; every connection that gets as far as saying who
+    it is says the configured client id; the ones that are let in ask for
+    the configured account's updates and no other; and the history client
+    beside the wrapper stays on the next id.
+
+    Neither how the wrapper was started, nor what its start met, nor what
+    the attempts since have met, changes who the next one is made as."""
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        wire = Wire(monkeypatch, account=account)
+        waits = _synchronous_tries_without_their_waits(monkeypatch)
+        try:
+            client = wire.wrapper(client_id=client_id, host=host, port=port)
+            turned_away = _start(wire, client, start)
+            assert len(waits) == len(turned_away), 'the start was not retried once for each time it was turned away'
+
+            for outcome in attempts + ['ok']:
+                if client.ib.isConnected():
+                    wire.drop()
+                    wire.settle()
+                wire.gateway.connects.append(outcome)
+                try:
+                    wire.run(client.connect_async())
+                except (OSError, TimeoutError):
+                    assert outcome != 'ok', 'a connection the gateway accepted was reported as failed'
+                else:
+                    assert outcome == 'ok', f'an attempt that ended in {outcome!r} was reported as connected'
+                wire.settle()
+
+            me = (host, port, client_id, [account])
+            said_nothing = (host, port, None, [])           # accepted, and over before it had said who it was
+            refused = (host, port, client_id, [])           # told its client id is in use: it had said which
+            seen_as = {'ok': me, 'hangup': said_nothing, 'mute': said_nothing, 'in_use': refused}
+            every_attempt = turned_away + ['ok'] + attempts + ['ok']
+            assert wire.gateway.attempt_outcomes == every_attempt
+            # the start's own tries were its way in's; every attempt since was connect_async's
+            started_by = 'connect_async' if start == 'connect_async' else 'connect'
+            assert wire.gateway.attempt_ways == ([started_by] * (len(turned_away) + 1)
+                                                 + ['connect_async'] * (len(attempts) + 1))
+            assert wire.gateway.attempt_addresses == [(host, port)] * len(every_attempt)
+            assert wire.connections() == [seen_as[outcome] for outcome in every_attempt if outcome in seen_as]
+            assert client.ib.isConnected() and len(wire.gateway.live) == 1
+            assert client.ib.managedAccounts() == ['DF_MASTER', 'DU_SIBLING', account, 'DU_ELDER']
+            assert 'openOrders' in wire.gateway.session.names(), 'the last connection was made read-only'
+            assert client.history_worker.ib_client_id == client_id + 1
+            assert len(waits) == len(turned_away), 'a replacement was made by the synchronous connect'
+        finally:
+            wire.close()
+
+
+def _everything_about(wire, client) -> dict:
+    """Everything that can be told about a wrapper and its connections, each
+    thing under a name: what the gateway knows of every connection it
+    accepted (where the client connected to and as whom, every request with
+    its details and its instant, what became of each, what the gateway said,
+    every account named, when and by whom it was closed), of every attempt,
+    and what the wrapper says of itself."""
+    gateway, told = wire.gateway, {}
+    for session in gateway.sessions:
+        connection = f'connection {session.index}'
+        told[f'{connection}: where it was made to, and as which client'] = (
+            session.host, session.port, session.client_id)
+        told[f'{connection}: the account each of its requests named'] = list(session.accounts)
+        told[f'{connection}: its requests'] = list(session.requests)
+        told[f'{connection}: the instant of each request'] = list(session.request_times)
+        told[f'{connection}: what became of each request'] = list(session.outcomes)
+        told[f'{connection}: what the gateway said to it'] = list(session.told)
+        told[f'{connection}: opened at, closed at, closed by'] = (
+            session.opened_at, session.closed_at, session.closed_by)
+    told['every attempt: when, where to, how it ended'] = list(
+        zip(gateway.attempts, gateway.attempt_addresses, gateway.attempt_outcomes))
+    told['the wrapper: its gateway, its client id, its account'] = (
+        client.ib_server_address, client.ib_server_port, client.ib_client_id, client.ib_account)
+    told['the wrapper: read-only, shut down'] = (client.read_only, client._shutdown)
+    told["the wrapper: its history client's id"] = client.history_worker.ib_client_id
+    told['the wrapper: the accounts of its login'] = client.ib.managedAccounts()
+    told['the wrapper: the portfolio it holds'] = [
+        (item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()]
+    told['the wrapper: its error handlers on the live IB object'] = handler_count(
+        client.ib.errorEvent, client._IBAIORx__handle_error)
+    told['the loop: what nobody handled'] = list(wire.errors)
+    return told
+
+
+# No shrinking: each example brings two wrappers up, and a failing run of at
+# most eight attempts is short enough to read as it is.
+@settings(max_examples=60, deadline=None, phases=(Phase.explicit, Phase.reuse, Phase.generate))
+@given(client_id=st.integers(min_value=1, max_value=32_000),
+       account=st.from_regex(r'DU[0-9]{5,7}', fullmatch=True),
+       attempts=st.lists(st.sampled_from(HOW_AN_ATTEMPT_ENDS), min_size=1, max_size=8),
+       streams=st.lists(st.sampled_from([AAPL, BHP]), max_size=2, unique_by=lambda contract: contract.conId))
+# (not left to a draw: a reconnect told 326 once; and one that meets every kind of failure)
+@example(client_id=23, account='DU5550001', attempts=['in_use'], streams=[AAPL, BHP])
+@example(client_id=4111, account='DU5550002', attempts=EVERY_KIND_OF_FAILURE, streams=[BHP])
+def test_from_the_wire_a_wrapper_started_the_synchronous_way_cannot_be_told_from_one_started_the_other_way(
+        client_id, account, attempts, streams):
+    """The same statement with nothing about identity in it, so that it
+    covers what the wire shows beside who a connection was made as.
+
+    Two wrappers of one configuration. One makes its first connection with
+    the synchronous connect, as a starting service does; the other with
+    ``connect_async``. Each asks for the same streams, and each then has its
+    connection replaced through the same run of attempts. The gateway keeps
+    everything it can know about every connection - the address, the client
+    id, each request with its details and its instant, each answer, each
+    account named, each close - and the two records are EQUAL, the first
+    connection's included; so is what each wrapper says about itself at the
+    end.
+
+    A reconnect that goes by "this wrapper was started" - to take another
+    client id when it is told 326, to stop naming its account, to come back
+    read-only, to move its history client - makes the two records differ
+    at the first thing it does differently, and that thing is named."""
+    def record(way_in):
+        with pytest.MonkeyPatch.context() as monkeypatch:
+            wire = Wire(monkeypatch, account=account)
+            try:
+                wire.gateway.positions.append((BHP, -40.0, 45.5))
+                client = wire.wrapper(client_id=client_id, host='ib-gateway', port=4004)
+                _first_connection(wire, client, way_in)
+                for contract in streams:
+                    client.subscribe_contract_direct(contract)
+                wire.settle()
+                for outcome in attempts + ['ok']:
+                    if client.ib.isConnected():
+                        wire.drop()
+                        wire.settle()
+                    wire.gateway.connects.append(outcome)
+                    with contextlib.suppress(OSError, TimeoutError):
+                        wire.run(client.connect_async())
+                    wire.settle()
+                if not client.ib.isConnected() or wire.gateway.attempt_outcomes != ['ok'] + attempts + ['ok']:
+                    raise RuntimeError(f'the scenario did not take place: {wire.gateway.attempt_outcomes}')
+                return _everything_about(wire, client)
+            finally:
+                wire.close()
+
+    started_as_a_service_is, started_the_other_way = record('connect'), record('connect_async')
+    # (what is compared is not empty-handed: the record goes as far as the last connection, which was let
+    # in, and the first connection's has the streams in it)
+    accepted = [outcome for outcome in ['ok'] + attempts + ['ok'] if outcome in ('ok', 'hangup', 'mute', 'in_use')]
+    assert started_as_a_service_is[f'connection {len(accepted) - 1}: what became of each request'][0] == 'answered'
+    assert [request['conId'] for name, request in started_as_a_service_is['connection 0: its requests']
+            if name == 'mktData'] == [contract.conId for contract in streams]
+    assert started_as_a_service_is['the loop: what nobody handled'] == []
+
+    assert list(started_as_a_service_is) == list(started_the_other_way), 'not the same connections were made'
+    for what, after_the_synchronous_connect in started_as_a_service_is.items():
+        after_connect_async = started_the_other_way[what]
+        assert after_the_synchronous_connect == after_connect_async, (
+            f'{what}: {after_the_synchronous_connect} for the wrapper a starting service makes, '
+            f'{after_connect_async} for one whose first connection was connect_async\'s')
 
 
 # IB's account names: U... and F... (a master), with a D in front on paper.
@@ -366,6 +627,62 @@ def test_a_starting_service_that_is_turned_away_tries_again_as_the_same_client_f
             ('DU5550001', BHP.conId, -40.0)]
         assert client.history_worker is not None and client.history_worker.ib_client_id == 24
         assert wire.errors == []
+    finally:
+        wire.close()
+
+
+@pytest.mark.parametrize('turned_away', TURNED_AWAY)
+@pytest.mark.parametrize('failed', [
+    pytest.param(['in_use'], id='then a reconnect is told once that the client id is in use'),
+    pytest.param(['hangup', 'in_use', 'refuse', 'in_use'], id='then a reconnect is hung up on, told, refused, told'),
+])
+def test_a_service_that_was_turned_away_at_its_start_is_the_same_client_when_its_reconnect_is_turned_away_too(
+        monkeypatch, turned_away, failed):
+    """The two halves, in one wrapper. The test above is the START of a
+    service the gateway is not yet ready for; the 326 example at the top of
+    this file is a reconnect - of a wrapper whose start was clean. In the
+    documented sequence both happen to the same wrapper: the service is
+    restarted while the gateway still holds its previous connection (326 at
+    the start, retried by the synchronous connect), runs, and loses its link
+    to a gateway that again does not let go at once (326 on the reconnect).
+
+    "The id was taken when I started and it is taken again: somebody else
+    has it" can be said only by that wrapper. It is the same client on every
+    try of its start, on every attempt of its reconnect, and on the
+    connection it is finally given - which asks for the configured
+    account's updates and holds its book."""
+    wire = Wire(monkeypatch, account='DU5550001')
+    waits = _synchronous_tries_without_their_waits(monkeypatch)
+    try:
+        wire.gateway.positions.append((BHP, -40.0, 45.5))
+        client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+        wire.gateway.connects.extend(turned_away)
+        _first_connection(wire, client, 'connect')
+        assert len(waits) == len(turned_away)
+
+        wire.drop()
+        wire.settle()
+        wire.gateway.connects.extend(failed)
+        for _ in failed:
+            with pytest.raises((OSError, TimeoutError)):
+                wire.run(client.connect_async())
+            wire.settle()
+            assert client.ib.isConnected() is False and wire.gateway.live == []
+        wire.run(client.connect_async())
+
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        seen_as = {'in_use': [('ib-gateway', 4004, 23, [])],        # it had said who it was
+                   'hangup': [('ib-gateway', 4004, None, [])]}      # it had not got that far
+        assert wire.connections() == ([made for outcome in turned_away for made in seen_as.get(outcome, [])] + [me]
+                                      + [made for outcome in failed for made in seen_as.get(outcome, [])] + [me])
+        assert wire.gateway.attempt_addresses == [me[:2]] * (len(turned_away) + len(failed) + 2)
+        assert wire.gateway.attempt_ways == (['connect'] * (len(turned_away) + 1)
+                                             + ['connect_async'] * (len(failed) + 1))
+        assert client.ib.isConnected() is True and 'openOrders' in wire.gateway.session.names()
+        assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+            ('DU5550001', BHP.conId, -40.0)]
+        assert client.history_worker.ib_client_id == 24
+        assert len(waits) == len(turned_away) and wire.errors == []
     finally:
         wire.close()
 
@@ -643,6 +960,65 @@ def test_a_failed_connect_raises_leaves_nothing_connected_and_can_be_tried_again
     # (a failure is not a reason to come back as somebody else)
     assert wire.gateway.attempt_addresses == [('127.0.0.1', 4002)] * 2
     assert wire.connections()[-1] == ('127.0.0.1', 4002, 7, ['DU_FAKE'])
+
+
+@pytest.mark.parametrize('first_connection', WAYS_IN)
+@pytest.mark.parametrize('outcome, error, after', [
+    ('refuse', ConnectionRefusedError, 0),
+    ('oserror', OSError, 0),
+    ('hangup', ConnectionError, 0),
+    ('timeout', TimeoutError, 10),          # nothing answers the TCP connect
+    ('mute', TimeoutError, 10),             # the socket opens and the API never starts
+    ('in_use', ConnectionError, 0),         # IB 326: another connection holds the client id
+])
+def test_a_replacement_that_fails_leaves_nothing_connected_and_the_next_one_is_made_as_the_wrapper_that_was_up(
+        monkeypatch, first_connection, outcome, error, after):
+    """The test above fails the connect of a wrapper that has never been
+    connected - and its last sentence, "a failure is not a reason to come
+    back as somebody else", is about a wrapper that has: in production a
+    ``connect_async`` that fails is always the REPLACEMENT of a connection
+    that was made, and that connection was made by the synchronous connect
+    of a starting service ([connect]).
+
+    So the same six failures, each met by a wrapper that was up and lost its
+    connection. It is client 23 of the gateway at ib-gateway:4004, pinned to
+    DU5550001 and short 40 BHP there; the connection it is given after the
+    failure is that client's, for that account, with its orders (not
+    read-only) and that book; and the history client beside it is the one
+    it had."""
+    wire = Wire(monkeypatch, account='DU5550001')
+    try:
+        wire.gateway.positions.append((BHP, -40.0, 45.5))
+        client = wire.wrapper(client_id=23, host='ib-gateway', port=4004)
+        _first_connection(wire, client, first_connection)
+        worker = client.history_worker
+        wire.drop()
+        wire.settle()
+        wire.gateway.connects.append(outcome)
+        started = wire.loop.time()
+
+        with pytest.raises(error):
+            wire.run(client.connect_async())
+        wire.settle()
+
+        assert wire.loop.time() - started == after
+        assert client.ib.isConnected() is False
+        assert wire.gateway.live == [], 'a socket was left open at the gateway (the client id stays in use)'
+        wire.run(client.connect_async())                    # the next attempt is a fresh one
+        me = ('ib-gateway', 4004, 23, ['DU5550001'])
+        assert client.ib.isConnected() is True and wire.gateway.attempt_outcomes == ['ok', outcome, 'ok']
+        assert wire.gateway.attempt_addresses == [me[:2]] * 3
+        cut_short = {'hangup': [('ib-gateway', 4004, None, [])], 'mute': [('ib-gateway', 4004, None, [])],
+                     'in_use': [('ib-gateway', 4004, 23, [])]}.get(outcome, [])
+        assert wire.connections() == [me] + cut_short + [me]
+        assert 'openOrders' in wire.gateway.session.names(), 'the replacement was made read-only'
+        assert [(item.account, item.contract.conId, float(item.position)) for item in client.ib.portfolio()] == [
+            ('DU5550001', BHP.conId, -40.0)]
+        assert client.history_worker is worker and worker.ib_client_id == 24
+        assert handler_count(client.ib.errorEvent, client._IBAIORx__handle_error) == 1
+        assert wire.errors == []
+    finally:
+        wire.close()
 
 
 def test_a_startup_request_nobody_answers_delays_the_connect_and_does_not_fail_it(wire):
