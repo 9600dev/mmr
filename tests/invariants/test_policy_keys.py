@@ -653,6 +653,10 @@ def a_service_that_is_up(site, tmp_path_factory, how: str, changes: dict):
 #
 #     the variable of each key by itself,    the four rows of the statement above - the gate
 #     over a file that says the opposite     both ways, the threshold, the time-to-live
+#
+#     every spelling of a flag               the words the Container reads, as it reads them: a
+#                                            start that read the variable a second time, and
+#                                            knew `true` and `false` only, passes the four rows
 
 VARIABLE_OF = {GATE: 'REQUIRE_PROPOSAL_APPROVAL', TIER: 'APPROVER_REQUIRED_ABOVE_USD', TTL: 'PROPOSAL_TTL_HOURS'}
 
@@ -815,6 +819,21 @@ class TestWrittenCorrectlyIsInForceOnAServiceThatIsUp:
                 f'{how}: {variable}={value} over a file that says {opposite} - the service on {trader.ib_account} was '
                 f'constructed holding (gate, threshold, time-to-live) = {constructed} and is UP holding {what_it_holds(trader)}')
             assert not_in_force(trader, stated) == []
+
+    @EVERY_WAY
+    @pytest.mark.parametrize('expected', [True, False], ids=['on', 'off'])
+    def test_every_spelling_of_a_flag_in_the_gates_variable_is_in_force_once_the_service_is_up(
+            self, site, tmp_path_factory, how, expected):
+        """``test_every_spelling_of_a_flag_in_the_gates_variable_beats_the_file``, read AFTER
+        the start: whatever a start does with the variable, it reads it as the Container did."""
+        for spelt in TestWrittenCorrectlyIsInForceInEitherMode.SPELT[expected]:
+            stated = {GATE: Stated(expected, spelt, not expected)}
+            with a_service_that_is_up_as_stated(site, tmp_path_factory, how, stated) as (trader, constructed):
+                assert on_the_account_it_was_told(trader, how), repr(spelt)
+                assert trader.require_proposal_approval is expected and in_force(trader, GATE, expected), (
+                    f'{how}: REQUIRE_PROPOSAL_APPROVAL={spelt!r} over a file that says {not expected} - the service on '
+                    f'{trader.ib_account} was constructed with the gate {"on" if constructed[0] else "off"} and is UP '
+                    f'with it {"on" if gate_is_on(trader) else "off"}')
 
 
 class TestWrittenWronglyIsRefusedOrStricterInEitherMode:
