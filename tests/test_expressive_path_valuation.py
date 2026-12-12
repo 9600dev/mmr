@@ -285,6 +285,37 @@ async def test_an_add_is_judged_on_the_position_it_leaves(desk, held, action, fi
     assert over.placed == []
 
 
+# The adds above stand beside a position that is not the order's size (41 and
+# 44 beside 100, 106 beside 37.5). An order of exactly the position's size is
+# the usual size of its close - AGAINST the position. On the position's own
+# side it doubles it. With "a BUY of exactly the position's size is its
+# close" (the direction forgotten) in the exit classifier that every gate
+# asks, an order that doubles a long goes out past this cap as an exit, and no
+# example in the package's test files noticed (second follow-up, 2026-12-12).
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('action', 'fits'), [
+    pytest.param('BUY', 70, id='doubling-a-long'),      # (70 + 70) x 10.10 x 1.4 = 1,979.60 of 2,000; 71 + 71: 2,007.88
+    pytest.param('SELL', 72, id='doubling-a-short'),    # (72 + 72) x  9.90 x 1.4 = 1,995.84 of 2,000; 73 + 73: 2,023.56
+])
+async def test_an_add_of_the_positions_own_size_is_judged_on_twice_the_position(desk, action, fits):
+    """NetLiquidation 20,000 CAD, cap 2,000: each of these orders alone is
+    half the cap, and beside a position of its own size it is the whole of
+    it. One share more on both - still an order of the position's size - is
+    over, and is refused: it is an opening, not the position's close."""
+    side = 1 if action == 'BUY' else -1
+    trader = desk(positions=[(stock(), side * fits)], net_liquidation=20_000.0)
+    assert (await proposal_path_order(trader, stock(), action, fits)).is_success()
+    assert sent(trader) == [(action, float(fits))]
+    record, = submissions(trader)
+    assert record.metadata.get('exit_class') is None         # placed as the opening it is
+
+    over = desk(positions=[(stock(), side * (fits + 1))], net_liquidation=20_000.0)
+    refused = await proposal_path_order(over, stock(), action, fits + 1)
+    assert not refused.is_success() and TOO_CONCENTRATED in refused.error
+    assert over.placed == []
+
+
 @pytest.mark.asyncio
 async def test_a_position_in_another_instrument_or_another_account_does_not_count(desk):
     trader = desk(positions=[(second_stock(), -1000)], net_liquidation=20_000.0)
