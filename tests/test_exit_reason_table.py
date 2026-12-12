@@ -204,10 +204,37 @@ def test_the_report_and_the_discard_are_each_called_from_one_place():
     }
 
 
+def test_the_record_is_cleared_only_by_the_function_that_reads_it():
+    """Coordination appends to the record; ``pop_displaced`` hands it over and clears it;
+    nothing else assigns it. The chokepoint used to reset it on every pass, so the second
+    pass of one placement - the opening half of a position-crossing order - erased what the
+    first had cancelled before anyone had read it (BUG-55)."""
+    tree = ast.parse((REPO / 'trader/trading/executioner.py').read_text())
+    assigned_in = []
+
+    def names_the_record(target):
+        # self._displaced, or the same slot spelled self.__dict__['_displaced']
+        return any((isinstance(part, ast.Attribute) and part.attr == '_displaced')
+                   or (isinstance(part, ast.Constant) and part.value == '_displaced')
+                   for part in ast.walk(target))
+
+    def walk(node, scope):
+        for child in ast.iter_child_nodes(node):
+            inner = scope + (child.name,) if isinstance(
+                child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) else scope
+            targets = (child.targets if isinstance(child, (ast.Assign, ast.Delete))
+                       else [child.target] if isinstance(child, (ast.AugAssign, ast.AnnAssign)) else [])
+            assigned_in.extend('.'.join(scope) for target in targets if names_the_record(target))
+            walk(child, inner)
+
+    walk(tree, ())
+    assert assigned_in == ['TradeExecutioner.pop_displaced']
+
+
 def test_the_record_itself_is_touched_only_in_the_executioner():
-    """Coordination appends, the chokepoint resets, ``pop_displaced`` reads and clears - all in
-    one file. Another module reaching for the attribute would give the record a second
-    lifetime nobody has reasoned about."""
+    """Coordination appends, ``pop_displaced`` reads and clears - all in one file. Another
+    module reaching for the attribute would give the record a second lifetime nobody has
+    reasoned about."""
     touching = set()
     for path in sorted((REPO / 'trader').rglob('*.py')):
         text = path.read_text()

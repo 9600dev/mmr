@@ -11,6 +11,9 @@ flat) or was told that its own exits were gone.
 
 After the repair the record has one lifetime, on every path:
 
+  * it lasts for the whole placement: every pass through the chokepoint adds
+    to it and none resets it, so the opening half of a position-crossing order
+    no longer erases what the reduction half cancelled (BUG-55);
   * the placement that produced it reads it before it releases the order lock:
     the expressive path names what it cancelled (``Trader._report_displaced``),
     and the restore reads what its own re-placements cancelled
@@ -33,7 +36,9 @@ sequences of requests. This file holds what the repair itself could get wrong:
   3. the sentence - it adds no word a reader files a reply by, checked on the
      classifiers themselves and through the real ``MMR.approve`` and
      ``AutoExecutor``;
-  4. the restore - two exits that cannot both go back.
+  4. the restore - two exits, and three, that cannot all go back;
+  5. the position-crossing order - two passes through the chokepoint, one
+     placement, through both doors and whatever becomes of its opening half.
 
 Real stack throughout (tests/staged_broker.py): RPC entry, Trader, chokepoint,
 reduction coordination, the durable intent journal; two instruments are held.
@@ -767,6 +772,35 @@ def test_approve_and_the_executor_file_a_close_the_same_with_and_without_the_rep
 # 4. The restore reads what it cancelled itself
 # ---------------------------------------------------------------------------
 
+_LEGS = {'LMT': {'limit_price': 12.5}, 'STP': {'aux_price': 8.25}, 'TRAIL': {'trailing_percent': 4.5}}
+
+
+async def _alternatives_of_one_group(stack, order_types):
+    """Exits for all 100 shares each, working as alternatives of ONE blocking OCA group
+    ('pair', type 1: cancel the others with a block) - so they fit the position together.
+    Each reaches the chokepoint as a member of the group; MMR builds no such group itself (a
+    bracket's legs get theirs from the broker). Their broker ids, in the order placed."""
+    chokepoint = stack.trader.executioner.subscribe_place_order_direct
+
+    async def in_the_group(approved):
+        approved.order.ocaGroup, approved.order.ocaType = 'pair', 1
+        return await chokepoint(approved)
+
+    stack.trader.executioner.subscribe_place_order_direct = in_the_group
+    try:
+        placed = []
+        for order_type in order_types:
+            result = await stack.api.place_standalone_order(audit(), 'SELL', 100, order_type, **_LEGS[order_type])
+            assert result.is_success(), result.error
+            placed.append(result.obj.order.orderId)
+    finally:
+        del stack.trader.executioner.subscribe_place_order_direct
+    working = stack.broker.working(audit())
+    assert stack.broker.cancels == [] and len(working) == len(order_types)          # they fit: one group
+    assert {s.oca_group for s in working} == {'pair'}
+    return placed
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize('first', ['LMT', 'STP'], ids=['take-profit-first', 'stop-first'])
 async def test_two_legs_of_one_blocking_oca_group_cannot_both_go_back_and_the_reply_says_which(
@@ -782,27 +816,9 @@ async def test_two_legs_of_one_blocking_oca_group_cannot_both_go_back_and_the_re
     next request. Nothing more is placed for the leg that was lost (N1)."""
     stack = staged_stack(tmp_path, held=100, other_held=50)
     broker = stack.broker
-    legs = {'LMT': {'limit_price': 12.5}, 'STP': {'aux_price': 8.25}}
     order = [first, 'STP' if first == 'LMT' else 'LMT']
     try:
-        # Both legs reach the chokepoint as members of the group 'pair' (type 1: cancel the
-        # others with a block). MMR builds no such group itself; a bracket's legs get theirs
-        # from the broker.
-        chokepoint = stack.trader.executioner.subscribe_place_order_direct
-
-        async def in_the_group(approved):
-            approved.order.ocaGroup, approved.order.ocaType = 'pair', 1
-            return await chokepoint(approved)
-
-        stack.trader.executioner.subscribe_place_order_direct = in_the_group
-        placed = {}
-        for order_type in order:
-            result = await stack.api.place_standalone_order(audit(), 'SELL', 100, order_type, **legs[order_type])
-            assert result.is_success(), result.error
-            placed[order_type] = result.obj.order.orderId
-        del stack.trader.executioner.subscribe_place_order_direct
-        assert broker.cancels == [] and len(broker.working(audit())) == 2          # they fit: one group
-        assert {s.oca_group for s in broker.working(audit())} == {'pair'}
+        placed = dict(zip(order, await _alternatives_of_one_group(stack, order)))
         broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())
         caplog.set_level(logging.ERROR)
 
@@ -843,5 +859,115 @@ async def test_two_exits_that_fit_are_both_put_back_and_none_is_called_lost(tmp_
         assert _exits(stack) == sorted(before.values(), key=str)
         assert all(names_order(result.error, s.order_id) for s in broker.working(audit()))
         assert _record(stack) == []
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+async def test_three_alternatives_put_back_one_after_the_other_leave_one_and_the_reply_counts_two_lost(tmp_path):
+    """Three alternatives of one group - a stop, a take-profit and a trailing stop, 100
+    shares each. Put back as independent orders, the second cancels the first and the third
+    cancels the second: TWO of the restore's own re-placements are cancelled again, by two
+    different passes through the chokepoint. Both are on the record when the restore reads
+    it - a record reset on every pass would hold only the last, and the reply would call
+    the first one re-placed."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    broker = stack.broker
+    try:
+        stop_id, target_id, trail_id = await _alternatives_of_one_group(stack, ['STP', 'LMT', 'TRAIL'])
+        broker.on_exchange(lambda sent: sent.order_type == 'TRAIL', broker.reject())     # the replacement
+
+        result = await stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5)
+
+        assert not result.is_success() and 'REJECTED' in result.error
+        (working,) = broker.working(audit())
+        assert (working.order_type, working.trailing_percent, working.quantity) == ('TRAIL', 4.5, 100.0)
+        assert working.order_id not in (stop_id, target_id, trail_id)
+        assert f'Previous protective order(s) re-placed as [{working.order_id}].' in result.error
+        assert (f'PREVIOUS PROTECTION [{stop_id}, {target_id}] WAS CANCELLED AND COULD NOT BE RESTORED'
+                in result.error)
+        # sent after the three legs and the replacement: the three re-placements, of which the
+        # two that were cancelled again are not called re-placed
+        put_back = broker.sent[4:]
+        assert [(s.order_type, broker.status(s.order_id)) for s in put_back] == [
+            ('STP', 'Cancelled'), ('LMT', 'Cancelled'), ('TRAIL', 'Submitted')]
+        assert not any(names_order(result.error, s.order_id) for s in put_back[:2])
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 5. A position-crossing order is ONE placement, in two passes (BUG-55)
+# ---------------------------------------------------------------------------
+
+SMALL_BOOKS = {                                            # the caller's exits on 3 shares
+    'one-exit': [('STP', 3, {'aux_price': 8.25})],
+    'two-exits': [('STP', 2, {'aux_price': 8.25}), ('LMT', 1, {'limit_price': 12.5})],
+}
+CROSSING_DOORS = {
+    'direct': lambda stack: stack.api.place_order_simple(
+        audit(), 'SELL', equity_amount=None, quantity=5, limit_price=None, market_order=True,
+        client_intent_id='crossing'),
+    'approve': lambda stack: stack.api.place_expressive_order(
+        audit(), 'SELL', 5, MARKET, algo_name=OPERATOR, client_intent_id='crossing'),
+}
+# what becomes of the opening half (SELL 2), which is the SECOND pass through the chokepoint
+OPENING_HALVES = ('placed', 'no-order-id', 'receipt-lost')
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('book', list(SMALL_BOOKS))
+@pytest.mark.parametrize('opening', OPENING_HALVES)
+@pytest.mark.parametrize('door', list(CROSSING_DOORS))
+async def test_a_position_crossing_order_names_what_its_reduction_cancelled_whatever_becomes_of_the_opening_half(
+        tmp_path, door, opening, book):
+    """SELL 5 against 3 held, the operator's exits working, the real risk gate letting the
+    opening 2 through. The reduction of 3 cancels the exits and goes out; then the opening
+    half passes through the chokepoint as well - and is placed, or gets no order id there,
+    or loses its receipt. In every case the reply names EVERY exit the reduction cancelled.
+    Until BUG-55 was repaired the second pass reset the record and the reply named none."""
+    stack = staged_stack(tmp_path, held=3, other_held=50, gate=True)
+    broker = stack.broker
+    try:
+        before = {}
+        for order_type, quantity, price in SMALL_BOOKS[book]:
+            placed = await stack.api.place_standalone_order(audit(), 'SELL', quantity, order_type, **price)
+            assert placed.is_success(), placed.error
+            before[placed.obj.order.orderId] = (order_type, quantity)
+        if opening == 'no-order-id':
+            broker.no_order_id(nth=2)                       # the reduction gets its id, the opening half none
+        elif opening == 'receipt-lost':
+            broker.lose_receipt(lambda sent: sent.order_type == 'MKT' and sent.quantity == 2.0)
+
+        result = await CROSSING_DOORS[door](stack)
+
+        outcome = result.execution_outcome if result.is_success() else result.obj
+        assert outcome['reduction']['status'] == 'SUBMITTED'
+        assert outcome['opening']['status'] == {'placed': 'SUBMITTED', 'no-order-id': 'REJECTED',
+                                                'receipt-lost': 'UNKNOWN'}[opening]
+        assert _sent(stack, len(before)) == [('AUDIT', 'MKT', 'SELL', 3.0)] + (
+            [('AUDIT', 'MKT', 'SELL', 2.0)] if opening == 'placed' else [])
+        assert sorted(broker.cancels) == sorted(before)
+        assert len(result.warnings) == len(before)
+        for order_id, (order_type, quantity) in before.items():
+            (line,) = [line for line in result.warnings if f'(order {order_id})' in line]
+            assert f'cancelled working {order_type} SELL {quantity:g} AUDIT' in line
+        assert 'Working exit' not in str(result.error)       # the reduction WAS placed: warnings, not a failure note
+        assert _record(stack) == [] and _lock_is_free(stack)
+    finally:
+        stack.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', list(CROSSING_DOORS))
+async def test_a_position_crossing_order_that_cancelled_nothing_names_nothing(tmp_path, door):
+    """The control: no working exit, both halves placed, no warning."""
+    stack = staged_stack(tmp_path, held=3, other_held=50, gate=True)
+    try:
+        result = await CROSSING_DOORS[door](stack)
+        assert result.is_success(), result.error
+        assert _sent(stack) == [('AUDIT', 'MKT', 'SELL', 3.0), ('AUDIT', 'MKT', 'SELL', 2.0)]
+        assert not result.warnings and stack.broker.cancels == []
     finally:
         stack.close()

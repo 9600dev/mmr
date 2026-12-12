@@ -20,7 +20,9 @@ every path now reads the record before it releases the order lock - `approve`
 and the emergency close name what they cancelled, a restore reads what it
 cancelled itself - and a record nobody read is thrown away, loudly, when the
 next request takes the lock (tests/test_displaced_record_one_placement.py).
-Stated here as strict xfails are what is left: BUG-55, BUG-30, and the cells
+BUG-55 went with the reset of the record on every pass through the chokepoint:
+the record now lasts for the whole placement, both halves of a flip included.
+Stated here as strict xfails are what is left: BUG-30, and the cells
 that ask for cancelled exits to be PUT BACK on the doors where they are only
 named, which is the owner's decision N1. What the shape gets right was pinned
 for one path and one shape; the rest - the remaining
@@ -57,8 +59,6 @@ STRATEGY = 'orb_audit'        # a strategy is its own owner class
 
 BUG_30 = ('BUG-30: a failed close never restores the working exits it cancelled, because the '
           'not_submitted flag the restore keys on is lost before the RPC layer reads it')
-BUG_55 = ('BUG-55: the displaced record is reset on every pass through the chokepoint, so the opening '
-          'half of a fully submitted flip erases what its reduction cancelled')
 # BUG-05 as far as it is NOT fixed. The expressive path (approve, the executor's close, the
 # emergency close) now reads the record and NAMES what it cancelled - on success in the
 # warnings, on failure in the error - and the record no longer outlives the placement.
@@ -1214,11 +1214,12 @@ async def test_a_plain_close_names_the_stop_it_replaced(tmp_path):
         stack.close()
 
 
-@pytest.mark.xfail(strict=True, reason=BUG_55)
 @pytest.mark.asyncio
 async def test_a_fully_submitted_flip_names_the_stop_its_reduction_replaced(tmp_path):
-    """`sell 5` against 3 held with the operator's stop working: both halves are placed, the
-    stop is cancelled, and today the reply's `replaced` is empty."""
+    """`sell 5` against 3 held with the operator's stop working: both halves are placed and
+    the stop is cancelled. Until BUG-55 was repaired the reply's `replaced` was empty: the
+    record was reset on every pass through the chokepoint, and the opening half is a second
+    pass. (A strict xfail until then.)"""
     stack = staged_stack(tmp_path, held=3, other_held=50, gate=True)
     try:
         stop_id = await _protect(stack, quantity=3)

@@ -361,11 +361,16 @@ class TradeExecutioner():
         set_order_number(order, 'totalQuantity', min(requested, available))
 
     def pop_displaced(self) -> list:
-        """Orders cancelled by the most recent reduction coordination.
+        """Orders cancelled by reduction coordination for the current
+        serialized placement - over every pass it made through the chokepoint
+        (a position-crossing order is two; a restore one per re-placed order).
 
         Returns ``[(contract, order, remaining_qty), ...]`` and clears the
-        record. Orders are serialized (``serialized_orders``), so the record
-        belongs to the placement the caller just made.
+        record. Orders are serialized (``Trader.serialized_orders``) and the
+        placement that produced the record reads it before it releases that
+        lock, so what is returned belongs to the placement the caller is
+        making. Nothing else clears the record: one that is left unread is
+        discarded, loudly, at the start of the next workflow.
         """
         displaced = self.__dict__.get('_displaced', [])
         self._displaced = []
@@ -570,7 +575,15 @@ class TradeExecutioner():
                 f'!= configured ib_account {configured!r}'))
 
         submission_started = False
-        self._displaced = []
+        # The record of displaced exits is NOT reset here. It was, on every
+        # pass, so the opening half of a position-crossing order erased what
+        # its reduction half had just cancelled and the reply named nothing
+        # (BUG-55). One serialized placement can pass through here more than
+        # once - the two halves of a flip, the re-placements of a restore -
+        # and the record accumulates over all of them. It ends when the
+        # placement reads it (pop_displaced), and a record nobody read is
+        # thrown away when the next workflow takes the order lock
+        # (Trader._discard_unread_displaced).
         try:
             if is_exit and approved.exit_reason != ExitReason.PROTECTIVE_CHILD:
                 await self._coordinate_reduction(
