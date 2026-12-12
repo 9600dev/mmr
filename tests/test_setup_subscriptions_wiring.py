@@ -745,6 +745,56 @@ async def test_mmr_s_own_request_is_answered_although_the_startup_fetch_of_its_k
                 await connecting
 
 
+@pytest.mark.asyncio
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    'NEW-WP-07-3: on a FIRST connection connected_event runs as a task of ib_async\'s connectedEvent that nobody '
+    'awaits - when setup_subscriptions fails there nothing runs it again, and the service stays connected without '
+    'what setup had not reached: its own positions read, the PnL push, the pulse, the replay retry'))
+async def test_a_setup_that_failed_on_the_first_connection_is_run_again(tmp_path, monkeypatch):
+    """After a RECONNECT a failed setup is the reconnect loop's business: it
+    catches the failure and tries again, which is what the test of a failed
+    positions read counts on. On the FIRST connection there is no loop.
+    Trader.connect() registers connected_event on ib_async's connectedEvent,
+    and the event runs it as a task nobody awaits.
+
+    Here MMR's own positions read is not answered within its bound on the
+    first connection - a gateway that is busy right after its login (the
+    startup fetch before it was answered; with NEW-WP-07-2 one unanswered
+    startup fetch is enough). The task ends in a TimeoutError, and that is
+    the end of it: the socket is up, nothing after the positions read was set
+    up, and nothing is armed that would notice.
+
+    The gateway answers again at once. What the remedy is - the reconnect
+    loop, a periodic job - is the owner's; whatever it is, it has to ask the
+    broker for positions again. Time is the test's: waits of a second or more
+    return at once, and the Trader's scheduler is a clock the test moves ten
+    minutes on."""
+    skip_reconnect_backoff(monkeypatch)
+    async with broker_stack(tmp_path, [ACCOUNT, MASTER]) as stack:
+        gateway, trader, clock = stack.gateway, stack.trader, stack.own_the_clock()
+        script_book(gateway)
+        stack.follow_the_socket()                           # as Trader.connect() does: before the socket is opened
+        gateway.then('positions', lambda: gateway.hold('positions'))    # the startup fetch is answered, no later one
+        with monkeypatch.context() as impatient:
+            give_up_on_the_positions_read_after(impatient, 0.05)
+            tasks_before = asyncio.all_tasks()
+            await trader.client.connect_async()
+            await gateway.received('positions', count=2)
+            setting_up = asyncio.all_tasks() - tasks_before     # the task connectedEvent started, and no other
+            await until(lambda: all(task.done() for task in setting_up), 'the first setup to end')
+        control([type(task.exception()) for task in setting_up] == [TimeoutError]
+                and stack.ib.isConnected() and not hasattr(trader, '_positions_synced_ib'),
+                'the first setup ended in a timeout at its positions read, on a socket that is still up')
+
+        gateway.release('positions')                        # from here on the gateway answers at once
+        asked = gateway.count('positions')
+        for _minute in range(10):
+            clock.advance(60.0)
+            for _turn in range(50):
+                await asyncio.sleep(0)
+        assert gateway.count('positions') > asked, 'ten minutes on, nothing has asked the broker for positions again'
+
+
 # ---------------------------------------------------------------------------------------------
 # Every sequence of three: a fill heard by status, a fill heard by execution, a fill nobody heard.
 # ---------------------------------------------------------------------------------------------
