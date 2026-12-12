@@ -62,16 +62,21 @@ evaluation it gave up on, or lets a second request for the same order join it,
 answers the retry from a history that was read for the first request. Each
 request is judged against when IT was asked for; and what a kept answer costs
 is stated with no clock at all - two orders at the broker under a limit of one
-an hour.
+an hour. A kept answer can EXPIRE, and then it is on offer for seconds or
+minutes and not an hour later: so the order is asked for again in holds whose
+slow reads take a second to twenty-five minutes, an hour, and a drawn length.
 """
 import asyncio
 import datetime as dt
 import inspect
 import sys
+import tempfile
 import threading
+from pathlib import Path
 
 import duckdb
 import pytest
+from hypothesis import HealthCheck, given, settings, strategies as st
 
 import trader as trader_package
 from order_lock_harness import (LONG, SHORT, UNHELD, LaterClocks, SidecarRecorder, SleepRecorder, StorageRecorder,
@@ -653,10 +658,11 @@ _KIND_OF_READ = pytest.mark.parametrize('kind', list(_KINDS_OF_READ))
 class _Hold:
     """The trading database, held by somebody else: while it ``lasts`` every
     read of one kind takes ``READ_TAKES_S`` on the loop's clock - on whichever
-    thread it is made - and then answers."""
+    thread it is made - and then answers. (Or ``takes``: a hold is not always
+    one in which a read takes an hour - see "the same order, asked for again".)"""
 
-    def __init__(self, loop, kind):
-        self.loop, self.slow = loop, _KINDS_OF_READ[kind]
+    def __init__(self, loop, kind, takes=READ_TAKES_S):
+        self.loop, self.slow, self.takes = loop, _KINDS_OF_READ[kind], takes
         self.lasts = True
         self.slow_reads = 0
         self._on_their_way = 0
@@ -670,7 +676,7 @@ class _Hold:
             self.slow_reads += 1
             self._on_their_way += 1
         try:
-            self.loop.takes(READ_TAKES_S)
+            self.loop.takes(self.takes)
             return answer()
         finally:
             with self._changed:
@@ -678,11 +684,12 @@ class _Hold:
                 self._changed.notify_all()
 
     async def is_over(self):
-        """The hold ends, an hour passes, every placement ends - and every read
-        that was left behind in a thread has returned (real time, with the
-        clock standing still; at most ten seconds)."""
+        """The hold ends, an hour passes (the time a slow read takes) - every
+        placement ends - and every read that was left behind in a thread has
+        returned (real time, with the clock standing still; at most ten
+        seconds)."""
         self.lasts = False
-        await asyncio.sleep(READ_TAKES_S)
+        await asyncio.sleep(self.takes)
         await placements_over()
         await asyncio.to_thread(self._nothing_on_its_way)
 
@@ -1337,9 +1344,9 @@ def _request_for(trader, path, quantity, limit, intent):
     return trader.place_expressive_order(UNHELD, 'BUY', quantity, spec, client_intent_id=intent)
 
 
-def _the_database_is_held(trader, monkeypatch, loop, layer, kind):
-    """Every read of ``kind`` takes an hour from here on: the gate's, or the event store's own."""
-    hold = _Hold(loop, kind)
+def _the_database_is_held(trader, monkeypatch, loop, layer, kind, takes=READ_TAKES_S):
+    """Every read of ``kind`` takes an hour from here on (or ``takes``): the gate's, or the event store's own."""
+    hold = _Hold(loop, kind, takes)
     if layer == 'the gate reads a held history':
         trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
     else:
@@ -1347,12 +1354,12 @@ def _the_database_is_held(trader, monkeypatch, loop, layer, kind):
     return hold
 
 
-def _sent_before_a_read_made_for_its_own_request_can_have_answered(trader, at_the_broker, asked):
+def _sent_before_a_read_made_for_its_own_request_can_have_answered(trader, at_the_broker, asked, takes=READ_TAKES_S):
     """(order, the request it was sent for, seconds after that request) for
     what reached the broker less than one slow read after its OWN request."""
     return [(order[:3], request, order[3] - asked[request])
             for order, request in zip(trader.sent[at_the_broker:], trader.sent_for[at_the_broker:])
-            if order[3] - asked[request] < READ_TAKES_S]
+            if order[3] - asked[request] < takes]
 
 
 @pytest.mark.parametrize('path', ['direct path', 'approve path'])
@@ -1397,6 +1404,122 @@ def test_the_same_open_asked_for_again_in_one_hold_is_not_sent_before_a_read_mad
             close_trader(trader)
 
     run_on_virtual_clock(main)
+
+
+# ... and in holds whose slow reads take SECONDS and MINUTES (the fourth review).
+#
+# Every slow read above takes an hour, and the second request comes round the
+# end of that hour. "The kept answer is there for the taking" is then true of
+# an answer that never expires - and the one line any kept answer gets in
+# review is an expiry: "do not throw away the read the order has paid for,
+# but do not use one that was asked for more than fifteen minutes ago
+# either". An hour after it was asked for, that answer is not on offer: such
+# a cure refused both requests of the test above, as it must, and failed
+# exactly the tests a correct one fails. In production a read that is slow
+# takes seconds or minutes, and the retry comes within them.
+#
+# The statement has no read's length in it: an order is not at the broker
+# sooner than one slow read after ITS OWN request, however long a slow read
+# takes. So the length is a ladder - a second to twenty-five minutes, each
+# rung at most three times the one below and the hour of the test above less
+# than three times the last. Whatever the deadline, from a second up: a read
+# of the first rung above it is still under way when it expires, and an
+# answer that is kept for a little over three times that deadline is on offer
+# when the order is asked for again there. And, in the test after it, the
+# length is drawn, from half a second to two hours. On both paths, where the
+# gate reads and
+# where the event store's own query is slow, shortly before and shortly after
+# a read made for the first request can answer, with each request under an
+# intent of its own and with both under one ("the answer belongs to the
+# intent, for a quarter of an hour" is the same cure keyed another way).
+
+#: What a slow read takes, in seconds, in the holds of the test below.
+_A_SLOW_READ_TAKES_S = [1.0, 3.0, 8.0, 20.0, 60.0, 180.0, 540.0, 1_500.0]
+assert all(longer <= 3 * shorter for shorter, longer in zip(_A_SLOW_READ_TAKES_S, _A_SLOW_READ_TAKES_S[1:] + [
+    READ_TAKES_S])), 'a rung is more than three times the one below it'
+_HOWEVER_LONG_A_SLOW_READ_TAKES = pytest.mark.parametrize(
+    'takes', _A_SLOW_READ_TAKES_S, ids=[f'a slow read takes {takes:g} s' for takes in _A_SLOW_READ_TAKES_S])
+
+
+async def _the_same_open_twice_in_one_hold(loop, trader, monkeypatch, path, layer, kind, takes, again, one_intent):
+    """An open is placed; the database is held; the same open (5 shares at the
+    market) is asked for, and again ``takes + again`` seconds later. Returns
+    ``(the hold, what was at the broker sooner than one slow read after its
+    own request, when each request was made)``."""
+    placed = await named('placed open', _order(trader, path, UNHELD, 'BUY', 40))
+    assert placed.is_success(), placed.error
+    at_the_broker = len(trader.sent)
+    hold = _the_database_is_held(trader, monkeypatch, loop, layer, kind, takes)
+    asked, requests = {}, []
+
+    def ask(request):
+        asked[request] = loop.time()
+        intent = 'one-intent-for-both-requests' if one_intent else f'{request}, under an intent of its own'
+        requests.append(named(request, _request_for(trader, path, 5, None, intent)))
+
+    ask('request 1')
+    await asyncio.sleep(takes + again)
+    ask('request 2')
+    # The hold lasts until both have been answered: the second one's read is slow as well.
+    await asyncio.gather(*requests)
+    await hold.is_over()
+    return hold, _sent_before_a_read_made_for_its_own_request_can_have_answered(
+        trader, at_the_broker, asked, takes), asked
+
+
+@pytest.mark.parametrize('path', ['direct path', 'approve path'])
+@pytest.mark.parametrize('one_intent', _UNDER_WHICH_INTENT)
+@pytest.mark.parametrize('again', _ASKED_FOR_AGAIN)
+@pytest.mark.parametrize('layer', _WHERE_THE_HOLD_IS)
+@_HOWEVER_LONG_A_SLOW_READ_TAKES
+def test_the_same_open_asked_for_again_is_not_sent_sooner_than_one_slow_read_after_that_request_however_long_one_takes(
+        tmp_path, monkeypatch, takes, layer, again, one_intent, path):
+    async def main(loop):
+        trader = _trader_for_a_row(tmp_path, layer)
+        try:
+            hold, early, asked = await _the_same_open_twice_in_one_hold(
+                loop, trader, monkeypatch, path, layer, 'the order rate', takes, again, one_intent)
+            assert hold.slow_reads, 'no read of the order rate was made while the database was held: nothing is shown'
+            assert not early, (
+                f'{early[0][0]} was at the broker {early[0][2]:g} s after {early[0][1]} for it was made (the '
+                f'requests were made at {asked}), while every read of the order rate took {takes:g} s: it was '
+                'sent on a history that was read for an EARLIER request')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+@settings(max_examples=60, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(sixteenths=st.one_of(st.integers(8, 160), st.integers(160, 1_920), st.integers(1_920, 115_200)),
+       again=st.sampled_from([-_SHORTLY_S, +_SHORTLY_S]), kind=st.sampled_from(sorted(_KINDS_OF_READ)),
+       one_intent=st.booleans(), path=st.sampled_from(['direct path', 'approve path']))
+def test_the_same_open_asked_for_again_is_not_sent_sooner_than_one_slow_read_of_a_drawn_length_after_that_request(
+        sixteenths, again, kind, one_intent, path):
+    """The ladder above has seven rungs, and an expiry can lie between two of
+    them. Here a slow read takes a drawn number of sixteenths of a second -
+    half a second to ten, ten seconds to two minutes, two minutes to two
+    hours, a third of the draws each (in sixteenths, so that "one slow read
+    after it was asked for" stays exact) - and which of the gate's three
+    reads is the slow one is drawn too. A function, not a method, and each
+    example in a directory and on an event loop of its own."""
+    takes = sixteenths / 16.0
+
+    async def main(loop):
+        trader = _trader_for_a_row(Path(directory), 'the gate reads a held history')
+        try:
+            hold, early, asked = await _the_same_open_twice_in_one_hold(
+                loop, trader, None, path, 'the gate reads a held history', kind, takes, again, one_intent)
+            assert hold.slow_reads, f'no read of {kind} was made while the database was held: nothing is shown'
+            assert not early, (
+                f'{early[0][0]} was at the broker {early[0][2]:g} s after {early[0][1]} for it was made (the '
+                f'requests were made at {asked}), while every read of {kind} took {takes:g} s: it was sent on '
+                'a history that was read for an EARLIER request')
+        finally:
+            close_trader(trader)
+
+    with tempfile.TemporaryDirectory() as directory:
+        run_on_virtual_clock(main)
 
 
 #: Two different opens in the listing nobody holds: (quantity, limit)
