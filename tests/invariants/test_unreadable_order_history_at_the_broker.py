@@ -1017,6 +1017,103 @@ def test_nothing_of_any_kind_asked_for_again_opens_exposure_before_a_read_made_f
     run_on_virtual_clock(main)
 
 
+# ... and in a hold whose slow reads take SECONDS, and one whose slow reads
+# take MINUTES (the fourth review). In the test above every slow read takes an
+# hour, and the second request comes round the end of that hour: an answer
+# that was kept for the first is "there for the taking" only if it never
+# expires. One that does - "do not throw away the read the order has paid
+# for, but do not use one that was asked for more than a quarter of an hour
+# ago either" - is not on offer an hour later; such a cure refused every
+# request above, as it must, and failed exactly the tests a correct one
+# fails. Where reads are slow in production they take seconds or minutes, and
+# the retry comes within them. The statement has no read's length in it:
+# nothing that opens exposure is at the broker sooner than ONE SLOW READ
+# after the request it was sent for, however long a slow read takes.
+#
+# Each kind is asked for three times in a hold in which every read of the
+# order rate takes five seconds, and in one in which every read of the day's
+# submissions takes two minutes. (tests/test_no_storage_on_event_loop.py asks
+# one order again on a ladder of lengths from a second to twenty-five minutes,
+# and on a drawn one.)
+
+#: (the read that is slow, what it takes in seconds): the hold of seconds and the hold of minutes.
+_SHORTER_HOLDS = [pytest.param('the order rate', 5.0, id='every read of the order rate takes five seconds'),
+                  pytest.param('the submissions of the day', 120.0,
+                               id='every read of the submissions of the day takes two minutes')]
+
+
+def _sent_sooner_than_one_slow_read_after_its_own_request(sent, sent_for, asked, reduces, takes):
+    """``_opened_exposure_before_a_read_made_for_its_own_request`` for a hold
+    whose slow reads take ``takes`` seconds: [(order, the request it was sent
+    for, seconds after that request)] for what is not the reducing half of
+    its request and reached the broker sooner than ``takes`` after it."""
+    may_go_at_once = {request: list(reduces) for request in asked}
+    early = []
+    for (action, quantity, conid, when), request in zip(sent, sent_for):
+        if request not in asked:
+            # Not an AssertionError: this is the instrument failing, not the statement.
+            raise LookupError(f'{(action, quantity, conid)} at the broker was sent for {request!r}, which no '
+                              f'request of this test is: {sorted(asked)}')
+        if when - asked[request] >= takes:
+            continue
+        if (action, quantity, conid) in may_go_at_once[request]:
+            may_go_at_once[request].remove((action, quantity, conid))
+        else:
+            early.append(((action, quantity, conid), request, when - asked[request]))
+    return early
+
+
+async def _asked_for_three_times_in_one_hold(loop, trader, place, slow, takes):
+    """The database is held - every read of ``slow`` takes ``takes`` seconds -
+    and the same order is asked for: when the hold begins; shortly AFTER a
+    read made for the first request can have answered; and shortly BEFORE one
+    made for the second can. Returns ``(the hold, when each request was made)``
+    once every request has been answered and the hold is over."""
+    hold = _Hold(loop, slow, takes)
+    trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
+    asked, requests = {}, []
+
+    def ask(request):
+        asked[request] = loop.time()
+        requests.append(named(request, place(trader, f'{request}, for the same order')))
+
+    ask('request 1')
+    await asyncio.sleep(takes + _SHORTLY_S)         # a read made for request 1 has answered
+    ask('request 2')
+    await asyncio.sleep(takes - _SHORTLY_S)         # a read made for request 2 is about to
+    ask('request 3')
+    await asyncio.gather(*requests)                 # the hold lasts until each has been answered
+    await hold.is_over()
+    return hold, asked
+
+
+@pytest.mark.parametrize('slow, takes', _SHORTER_HOLDS)
+@_ALL_THE_KINDS
+def test_nothing_of_any_kind_asked_for_again_opens_exposure_sooner_than_one_slow_read_after_that_request_in_a_shorter_hold(
+        tmp_path, kind, slow, takes):
+    _path, place, reduces, _opens = _ALL_KINDS[kind]
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            hold, asked = await _asked_for_three_times_in_one_hold(loop, trader, place, slow, takes)
+            assert hold.slow_reads, f'no read of {slow} was made while the database was held: nothing is shown'
+            early = _sent_sooner_than_one_slow_read_after_its_own_request(
+                trader.sent, trader.sent_for, asked, reduces, takes)
+            assert not early, (
+                f'{kind}: {early[0][0]} was at the broker {early[0][2]:g} s after {early[0][1]} for it was made '
+                f'(the requests were made at {asked}), while every read of {slow} took {takes:g} s: it was sent '
+                'on a history that was not read for that request')
+            at_once = [order[:3] for order, request in zip(trader.sent, trader.sent_for)
+                       if request == 'request 1' and order[3] == asked[request]]
+            assert at_once == reduces, f'{kind}: the reducing half of the first request waited for the order history'
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
 class TestWhatReadsLikePermissionIsNotAHistory:
     """The controls for the kinds that arrive with the approver's key, or
     with the client's deprecated flag: that the tier those orders pass is ON
