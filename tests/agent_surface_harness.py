@@ -53,15 +53,19 @@ tests' commands in the live paper container. So, by construction:
   was already running when the seal began: it is somebody else's and is left
   alone (:class:`_Seal`), so work handed to a pool of threads that is older
   than the seal is not held. Nor a call that does not go through a NAME: the
-  stand-ins for what is not announced are under names, so a reference to one of
-  those functions that somebody took BEFORE the seal began - a module outside
-  the standard library that bound the primitive when it was imported (``from
-  _posixsubprocess import fork_exec``), a bound method somebody kept - reaches
-  the interpreter's function when it is called inside the seal. (The standard
-  library's own two such bindings are names the seal stands in for:
+  stand-ins for what is not announced are under names, so a reference to the
+  primitive, or to the request to a fork server, that somebody took BEFORE the
+  seal began - a module outside the standard library that bound the primitive
+  when it was imported (``from _posixsubprocess import fork_exec``), a bound
+  method of a server object somebody kept - is the interpreter's function, and
+  a call through it inside the seal starts the process. (The standard library's
+  own two such bindings are names the seal stands in for:
   ``subprocess._fork_exec`` and the module-level
-  ``multiprocessing.forkserver.connect_to_new_process``.) Nor a request that is
-  WRITTEN to a running fork server's socket by hand instead of made through
+  ``multiprocessing.forkserver.connect_to_new_process``. And a reference to
+  ``Process.start`` taken that early gets past the first stand-in only: the
+  launch behind it ends at a fork the interpreter announces, at the primitive
+  or at the request, and is refused there.) Nor a request that is WRITTEN to a
+  running fork server's socket by hand instead of made through
   ``ForkServer.connect_to_new_process``: that is a connection, and connections
   are not sealed. (A ZeroMQ dial of the live ports is refused by the suite's own
   guard, ``RPCClient.connect`` under ``MMR_PYTEST``, which is a line of
@@ -192,9 +196,10 @@ _STARTS_A_PROCESS = frozenset({'subprocess.Popen', 'os.exec', 'os.posix_spawn', 
 # to it directly.
 #
 # These five are every name the standard library has for the door and the two
-# things behind it (tests/test_agent_surface_isolation.py walks the modules that
-# are loaded for another). A reference that was TAKEN before the seal began is
-# not a name, and is not stood in for: "What is NOT claimed", at the top.
+# things behind it (for those two, tests/test_agent_surface_isolation.py walks
+# the modules that are loaded for another). A reference that was TAKEN before the
+# seal began is not a name, and is not stood in for: "What is NOT claimed", at
+# the top.
 #
 # Each row: where the name lives, the name, the route as an attempt names it, and
 # how to say what was to be started from the call's own arguments - never what it
@@ -343,9 +348,9 @@ def sealed() -> Iterator[list]:
     (:data:`_UNANNOUNCED`; the stand-ins are in place from the first seal that is
     entered to the last that is left, and outside a seal those names are what
     they were). It is not native code that forks or execs by itself - a C
-    extension, libc through ctypes - and not a call through a reference to one
-    of those functions that was taken before the seal began: "What is NOT
-    claimed" in the module docstring.
+    extension, libc through ctypes - and not a call through a reference to the
+    primitive or to the request that was taken before the seal began: "What is
+    NOT claimed" in the module docstring.
 
     It is what makes "no test starts docker" a property of the harness and not of
     the code under test: the container proxy, a helper that reaches past its fake

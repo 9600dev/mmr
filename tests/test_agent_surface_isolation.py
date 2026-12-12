@@ -31,9 +31,9 @@ What is stated here does not mention that variable, except to take it away:
   name the standard library has for it. An attempt is refused before anything
   starts and is not swallowed. (Not claimed, here or in the harness: native code
   that forks or execs by itself; what a thread older than the seal does; a call
-  through a reference to one of those functions that somebody took before the
-  seal began, which is not a call through a name; a request written to the fork
-  server's socket by hand, which is a connection.);
+  through a reference to the primitive, or to the request to a fork server, that
+  somebody took before the seal began - which is not a call through a name; a
+  request written to the fork server's socket by hand, which is a connection.);
 * that holds for the helpers as well - also where a helper reaches past the
   recorder the harness puts under it, while its module is being loaded, and in
   the one place where helpers are called before any fixture exists (a sweep over
@@ -308,8 +308,10 @@ class OlderThread:
     test's recorders hand an older thread on to the interpreter's function): a
     bystander that woke up late did start a real child, under a seal that had
     failed, half a minute after its test (measured 2026-12-12 - the package's own
-    run, with the harness's stand-ins taken out). When the block ends the thread
-    has ended: before the fixtures of its test are torn down."""
+    run, with the harness's stand-ins taken out). The end of the block tells the
+    thread that its test is over and waits for it to end - as long as the thread
+    itself would have waited to be told - so that it is gone before the fixtures
+    of its test are torn down."""
 
     def __init__(self, work, patience: float = 30):
         self._work, self._patience = work, patience      # seconds: the thread's wait to be told, its test's for it
