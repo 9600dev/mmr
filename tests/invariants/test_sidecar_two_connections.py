@@ -164,6 +164,38 @@ class Sidecar:
 @example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'),
           ('reserve', 0, 'open-1', (7, 1900), (4391, 'BUY', 100.5, False)), ('finish', 0, 'open-1', 'UNKNOWN'),
           ('read', 0, 'open-1'), ('finish', 1, 'open-1', 'SUBMITTED'), ('read', 0, 'open-1')])
+# The three steps where the third is not a question but the DECISION, in both
+# directions. An exit read as handed back is taken up through the other
+# connection, and the one that had read it asks for it; an open read as in
+# flight is handed back through the other, and the one that had read it asks
+# for its retry; and with no read at all, the connection that handed the exit
+# back itself asks for it after the other took it up. Then the executor's
+# decision, an intent for a holding, after a read of what the holding has
+# outstanding: the exit it read is recorded filled through the other
+# connection; it read none, and the other makes one. (More at the end of this
+# file: "a decision made on what the connection was told".)
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'),
+          ('read', 0, 'close-1'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'), ('read', 1, 'open-1'),
+          ('finish', 0, 'open-1', 'RETRYABLE'), ('claim', 1, 'open-1', 'buy-100-amd', 'DU111')])
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'),
+          ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('intents', 0, ('orb_amd', 4391), 'CLOSE', True),
+          ('update', 1, 0, 'FILLED'), ('create', 0, ('orb_amd', 4391), 'CLOSE')])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('update', 0, 0, 'FILLED'),
+          ('intents', 1, ('orb_amd', 4391), 'CLOSE', True), ('create', 0, ('orb_amd', 4391), 'CLOSE'),
+          ('create', 1, ('orb_amd', 4391), 'CLOSE')])
+# And a write that is itself a read, a change and a write - a broker order id
+# reserved for an intent, or discarded - made by a connection that had read
+# the intent before the other reserved an id for it.
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('read', 0, 'close-1'),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)),
+          ('reserve', 0, 'close-1', (8, 1902), (4036812, 'SELL', 60.5, True)), ('read', 1, 'close-1')])
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'),
+          ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('read', 1, 'close-1'),
+          ('reserve', 0, 'close-1', (8, 1902), (4036812, 'SELL', 60.5, True)), ('discard', 1, 'close-1', (7, 1901)),
+          ('read', 0, 'close-1')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(operation, min_size=1, max_size=30))
 def test_two_connections_are_told_exactly_what_one_would_have_been(operations):
@@ -2256,6 +2288,19 @@ def _told_with_restarts(operations, connections: int) -> list:
           ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('restart', 1),
           ('reserve', 0, 'close-1', (8, 1902), (4036812, 'SELL', 60.5, True)), ('discard', 1, 'close-1', (7, 1901)),
           ('read', 0, 'close-1')])
+# The two decisions, made on what the connection found when it was opened: an
+# exit handed back then and taken up since, an open in flight then and handed
+# back since; a holding's exit outstanding then and filled since, none
+# outstanding then and one made since. (See "a decision made on what the
+# connection was told", below.)
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('finish', 0, 'close-1', 'RETRYABLE'), ('restart', 0),
+          ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'), ('restart', 1), ('finish', 0, 'open-1', 'RETRYABLE'),
+          ('claim', 1, 'open-1', 'buy-100-amd', 'DU111')])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('restart', 0), ('update', 1, 0, 'FILLED'),
+          ('create', 0, ('orb_amd', 4391), 'CLOSE')])
+@example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('update', 0, 0, 'FILLED'), ('restart', 0),
+          ('create', 1, ('orb_amd', 4391), 'CLOSE'), ('create', 0, ('orb_amd', 4391), 'CLOSE')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(st.one_of(operation, restart, restart), min_size=1, max_size=30))
 def test_connections_that_are_closed_and_opened_again_are_told_what_one_that_never_was_would_have_been(operations):
@@ -2323,3 +2368,241 @@ def test_executors_that_restart_are_told_what_one_that_never_did_would_have_been
         finally:
             reference.close()
             subject.close()
+
+
+# ── a decision made on what the connection was told, or found when it was opened ──
+#
+# In every three steps above the third is a QUESTION, with two exceptions:
+# the claim is asked again after a claim that was refused, and an executor's
+# intent after one it was handed. A connection learns of an intent in other
+# ways - it reads it, it wrote it, it finds it when it is opened - and the
+# two decisions the journal exists for are made on what it holds, not on any
+# of them. A `claim` that decided on the row its connection was last handed
+# by `get` (which read the file every time) passed this file nine runs in
+# nine, and its package: A reads an exit that was handed back, B takes it up,
+# A asks for it and is told True - one intent id, two winners, the first harm
+# at the top of this file; and B reads an open in flight, A hands it back, B
+# is refused its retry. Its neighbours passed this file as it was, two runs
+# in two each: a claim that refused, without reading again, an intent it had
+# seen with a broker order id in a list of reservations; one that decided on
+# the row it found when it was opened; a reservation, or a discard, that
+# changed the list of broker order ids its connection had last read - or
+# found when it was opened - instead of the journal's; and an
+# `IntentStore.create` that decided on the outstanding intent, or the lack
+# of one, it had last read for the holding or found when it was opened: the
+# second harm at the top of this file, two exits of one holding.
+#
+# Here the third step is the decision, in both directions, for a connection
+# that came to know what it decides on in each of these ways. (The writes
+# that change a list they have read are pinned as sequences on the first
+# property of this file and on the one with restarts.)
+
+_WROTE_IT, _READ_IT, _WAS_TOLD_EVERYTHING, _WAS_OPENED_ON_IT = (
+    'it had written it itself', 'it had read it', 'it had been told everything, and that last',
+    'it was opened on it and asked nothing')
+_CAME_TO_KNOW = [_WROTE_IT, _READ_IT, _WAS_TOLD_EVERYTHING, _WAS_OPENED_ON_IT]
+
+
+def _a_connection_that_knows(connect, kind, prepare, knew: str, read, every_read):
+    """(a connection of `kind` that came to know the state `prepare` writes
+    in the way `knew` says, what `prepare` returned). One that reads was
+    opened before the state was written through another connection, so that
+    what it read is all it has; `read(connection, about)` is the read of what
+    the decision depends on, `every_read(about)` the questions of its store."""
+    if knew == _WROTE_IT:
+        deciding = connect(kind)
+        return deciding, prepare(deciding)
+    if knew == _WAS_OPENED_ON_IT:
+        earlier_life = connect(kind)
+        about = prepare(earlier_life)
+        earlier_life.journal.close()
+        return connect(kind), about
+    deciding = connect(kind)
+    about = prepare(connect(kind))
+    if knew == _WAS_TOLD_EVERYTHING:
+        for ask in every_read(about).values():
+            ask(deciding)
+    read(deciding, about)
+    return deciding, about
+
+
+@pytest.mark.parametrize('knew', _CAME_TO_KNOW)
+def test_an_exit_taken_up_through_another_connection_is_not_won_again_by_one_that_knew_it_as_handed_back(knew):
+    """The claim as the third step. A connection knows an exit as handed
+    back for a retry; another takes it up; the first asks for it. Told True
+    on what it knew, it is the second winner of one intent id: the order is
+    sent twice."""
+    with _a_journal_of_its_own() as connect:
+        deciding, _ = _a_connection_that_knows(
+            connect, ServerOrderJournal, _an_exit_handed_back_and_an_open_whose_fate_is_unknown, knew,
+            lambda journal, _: journal.get('close-1'), _every_read_of_the_server_journal)
+        other = connect(ServerOrderJournal)
+
+        assert other.claim('close-1', 'sell-40-bhp', 'U222') is True
+
+        assert deciding.claim('close-1', 'sell-40-bhp', 'U222') is False, (
+            f'one intent id, two winners: a connection that knew the exit as handed back ({knew}) took it up after '
+            f'another connection had')
+        for journal in (deciding, other, connect(ServerOrderJournal)):
+            assert journal.get('close-1')['status'] == 'CLAIMED'
+
+
+def _an_open_in_flight(journal: ServerOrderJournal) -> None:
+    assert journal.claim('open-1', 'buy-100-amd', 'DU111') is True
+
+
+# What a connection may know an open as when it may not be taken up, and the
+# broker order ids another connection then discards before it hands it back.
+_NOT_TO_BE_TAKEN_UP = {
+    'in flight': (_an_open_in_flight, []),
+    'ended, its order out and its fate unknown': (_an_exit_handed_back_and_an_open_whose_fate_is_unknown, [(7, 1900)]),
+}
+
+
+@pytest.mark.parametrize('knew', _CAME_TO_KNOW)
+@pytest.mark.parametrize('known_as', sorted(_NOT_TO_BE_TAKEN_UP))
+def test_an_open_handed_back_through_another_connection_can_be_taken_up_by_one_that_knew_it_otherwise(known_as, knew):
+    """The other direction. A connection knows an open as in flight, or as
+    ended with its order out; another finds that nothing reached the broker,
+    discards the order id and hands the intent back; the first asks for it.
+    Refused on what it knew, the retry is never sent."""
+    prepare, orders = _NOT_TO_BE_TAKEN_UP[known_as]
+    with _a_journal_of_its_own() as connect:
+        deciding, _ = _a_connection_that_knows(
+            connect, ServerOrderJournal, prepare, knew, lambda journal, _: journal.get('open-1'),
+            _every_read_of_the_server_journal)
+        other = connect(ServerOrderJournal)
+
+        for client_id, order_id in orders:
+            other.discard_order('open-1', order_id, client_id)
+        other.finish('open-1', 'RETRYABLE', error='RETRYABLE: the order never reached the broker')
+
+        assert deciding.claim('open-1', 'buy-100-amd', 'DU111') is True, (
+            f'an intent handed back was refused its retry by a connection that knew it as {known_as} ({knew})')
+        assert other.claim('open-1', 'buy-100-amd', 'DU111') is False
+        for journal in (deciding, other, connect(ServerOrderJournal)):
+            row = journal.get('open-1')
+            assert (row['status'], row['orders']) == ('CLAIMED', [])
+
+
+def _the_exits_outstanding(store: IntentStore, _=None) -> list:
+    """The question `create` decides on: what the holding has outstanding."""
+    return store.all(strategy='orb_amd', conid=4391, kind='CLOSE', active=True)
+
+
+@pytest.mark.parametrize('knew', _CAME_TO_KNOW)
+def test_an_exit_filled_through_another_connection_is_not_handed_out_by_one_that_knew_it_as_outstanding(knew):
+    """The executor's decision as the third step. A connection knows a
+    holding's exit as outstanding; another records it filled; the first asks
+    for the holding's exit. Handed the finished one on what it knew, it
+    waits on an exit that is over, and the next one is never sent."""
+    with _a_journal_of_its_own() as connect:
+        deciding, intents = _a_connection_that_knows(
+            connect, IntentStore, _an_exit_and_an_open_outstanding, knew, _the_exits_outstanding,
+            _every_read_of_the_executors_intents)
+        other = connect(IntentStore)
+
+        other.update({'intent_id': intents['the exit']}, status='FILLED', cumulative_filled=40.5)
+        again = deciding.create('orb_amd', 4391, 'CLOSE', {'reason': 'stop'})
+
+        assert again['intent_id'] != intents['the exit'], (
+            f'a finished exit was handed out as the outstanding one by a connection that knew it as outstanding '
+            f'({knew})')
+        assert (again['status'], again['payload']['reason']) == ('CREATED', 'stop')
+        for store in (deciding, other, connect(IntentStore)):
+            assert [row['intent_id'] for row in _the_exits_outstanding(store)] == [again['intent_id']]
+            assert store.get(intents['the exit'])['status'] == 'FILLED'
+
+
+@pytest.mark.parametrize('knew', _CAME_TO_KNOW)
+def test_an_exit_made_through_another_connection_is_the_one_handed_to_one_that_knew_the_holding_had_none(knew):
+    """The other direction. A connection knows that a holding's last exit
+    has filled and that it has none outstanding; another makes one; the first
+    asks for the holding's exit. Making a second on what it knew, it gives
+    one holding two outstanding exits: it is closed twice."""
+    with _a_journal_of_its_own() as connect:
+        deciding, intents = _a_connection_that_knows(
+            connect, IntentStore, _an_exit_that_has_ended('FILLED'), knew, _the_exits_outstanding,
+            _every_read_of_the_executors_intents)
+        other = connect(IntentStore)
+
+        made = other.create('orb_amd', 4391, 'CLOSE', {'reason': 'operator close'})
+        handed = deciding.create('orb_amd', 4391, 'CLOSE', {'reason': 'stop'})
+
+        assert made['intent_id'] != intents['the exit'] and made['status'] == 'CREATED'
+        assert (handed['intent_id'], handed['payload']['reason']) == (made['intent_id'], 'operator close'), (
+            f'a second exit was made for a holding that had one outstanding, by a connection that knew it as having '
+            f'none ({knew})')
+        for store in (deciding, other, connect(IntentStore)):
+            assert [row['intent_id'] for row in _the_exits_outstanding(store)] == [made['intent_id']]
+
+
+# And for ALL states of the server journal: any sequence, in which either
+# service may restart, and after it perhaps a broker order id for the intent
+# and an ending of it; then the connection that makes the last step comes to
+# know what that step depends on - it asks, it is opened, or both; up to
+# three writes to the intent through the other connection; and the last
+# step, the claim of the intent or a question about it. Where the writes
+# drawn leave the answer what it would have been at the moment the connection
+# came to know, writes are added that cannot: the other connection takes the
+# intent up, or discards every broker order id it can have and hands it back,
+# or reserves an order id no other operation does.
+
+@st.composite
+def a_last_step_after_the_other_connection_wrote(draw):
+    """(the operations; the index of the one at which the connection that
+    makes the last came to know what it depends on; what turns the last
+    answer round: for a claim that would have been won, for one that would
+    have been refused, for a question)."""
+    asker, intent_id, client_id = draw(side), draw(st.sampled_from(INTENTS)), draw(st.sampled_from([7, 8]))
+    other, account = 1 - asker, _ACCOUNT_OF[intent_id]
+    claim = ('claim', asker, intent_id, FINGERPRINTS[INTENTS.index(intent_id) % 2], account)
+    last = draw(st.sampled_from([claim, claim, ('read', asker, intent_id), ('reservations', asker, account),
+                                 ('highest-order-id', asker, client_id)]))
+    asked = last if last != claim else draw(st.sampled_from([('read', asker, intent_id),
+                                                             ('reservations', asker, account)]))
+    came_to_know = draw(st.sampled_from([[asked], [('restart', asker)], [('restart', asker), asked]]))
+    before = draw(st.lists(st.one_of(operation, restart), max_size=6))
+    its_order = st.tuples(st.just(client_id), st.integers(min_value=1900, max_value=1903))
+    reserved = draw(st.lists(st.tuples(st.just('reserve'), side, st.just(intent_id), its_order, leg), max_size=1))
+    ended = draw(st.sampled_from([[], *([('finish', which, intent_id, status)] for which in (0, 1)
+                                        for status in STATUSES)]))
+    written = draw(st.lists(st.one_of(
+        st.tuples(st.just('reserve'), st.just(other), st.just(intent_id), its_order, leg),
+        st.tuples(st.just('finish'), st.just(other), st.just(intent_id), st.sampled_from(STATUSES)),
+        st.tuples(st.just('discard'), st.just(other), st.just(intent_id), its_order),
+        st.just(('claim', other, *claim[2:]))), max_size=3))
+    operations = [('claim', draw(side), *claim[2:]), *before, *reserved, *ended, *came_to_know, *written, last]
+    taken_up = [('claim', other, *claim[2:])]
+    handed_back = [*(('discard', other, intent_id, (client, order))
+                     for client in (7, 8) for order in range(1900, 1904)), ('finish', other, intent_id, 'RETRYABLE')]
+    one_more = [('reserve', other, intent_id, (client_id, 1904), (4036812, 'SELL', 20.25, True))]
+    knew_at = len(before) + len(reserved) + len(ended) + len(came_to_know)
+    return operations, knew_at, (taken_up, handed_back, one_more)
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=list(HealthCheck))
+@given(a_last_step_after_the_other_connection_wrote())
+def test_a_claim_or_a_question_after_the_other_connection_wrote_is_answered_as_one_connection_would(case):
+    """For ALL states of the server journal, however the connection that
+    asks came to know them - by asking, by being opened on them - and ALL
+    writes to an intent through the other connection that turn the answer
+    round: the claim of that intent, and every question about it, is
+    answered as a single connection that was never closed answers it - like
+    every other answer on the way there. A claim won on what the connection
+    knew is the order sent twice; one refused on it is the retry never sent."""
+    operations, knew_at, (taken_up, handed_back, one_more) = case
+    last = operations[-1]
+    then = _told_with_restarts([*operations[:knew_at + 1], last], 1)[-1]      # the last step, had it been made then
+    one = _told_with_restarts(operations, 1)
+    if one[-1] == then:
+        turned_round = one_more if last[0] != 'claim' else taken_up if then is True else handed_back
+        operations = [*operations[:-1], *turned_round, last]
+        one = _told_with_restarts(operations, 1)
+    assert one[-1] != then, f'nothing changed the answer to the last step of {operations} after operation {knew_at}'
+
+    two = _told_with_restarts(operations, 2)
+    for index, op in enumerate(operations):
+        assert two[index] == one[index], (
+            f'operation {index} {op} of {operations}: one connection that was never closed is told {one[index]!r}, '
+            f'two {two[index]!r}')
