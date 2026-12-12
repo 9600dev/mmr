@@ -23,6 +23,13 @@ every book it can meet -
    close that was not answered may be working all the same: a second one, sent
    when the first has filled, opens the opposite position.
 
+   "Not answered" is every way the client under the SDK ends a call in an
+   exception, and that is not something written down here: each ending is MADE
+   by that client, over a scripted wire (``UNANSWERED`` in the harness) - its
+   own verdicts for a request that never left and for one that got no reply,
+   every class it rebuilds by name from a failure on the far side, and its
+   RPCError for a failure of a type it does not know.
+
 HOW the command words its report is not part of this: the lines it prints today
 are pinned in tests/test_helper_argv_contract.py, where rewording them is not a
 revision of the spec.
@@ -64,6 +71,7 @@ from hypothesis import strategies as st
 from agent_surface_harness import (AccountRpc, Holding, SentOrder, no_role_from_the_shell,  # noqa: F401 (fixture)
                                    run_mmr, sdk_over)
 from agent_surface_harness import nothing_leaves_the_process  # noqa: F401 (fixture: a test starts no process)
+from agent_surface_harness import REBUILT_BY_NAME, UNANSWERED, far_side
 from trader.common.reactivex import SuccessFail
 
 _SETTINGS = settings(max_examples=150, deadline=None)
@@ -233,6 +241,54 @@ def _never_answers(error):
     return unanswered
 
 
+# The list above was written by hand, and it is not what the client under the SDK
+# raises. `RuntimeError('RPC error (ZMQError): ...')` stands in it for the
+# client's own RPCError, which is another class; of the nineteen classes the
+# client rebuilds by name from a failure on the far side it has three; and in the
+# first property below, the cancel-all goes unanswered in one way only. So a
+# ``close_position`` that sent the order again after an RPCError - or after an
+# AttributeError, a TypeError, a PermissionError - passed every test here, and so
+# did a cancel-all that was asked for again after anything but its timeout.
+#
+# UNANSWERED (the harness) is not written by hand. Each entry is MADE by the real
+# client - one call through it, as it is, over a scripted wire - so what a test
+# raises is that client's own class and sentence: for a request that never left,
+# for one that got no reply or an unreadable one, for every class it rebuilds
+# from a far-side failure, and its wrapper for a type it does not know. Beside
+# them, a far-side failure under ANY type name with any words: a second attempt
+# keyed on the name the wire carried, or on a word of the message, is the same
+# duplicate.
+#
+# (The words leave out "[". What the console makes of brackets in words that
+# come from the far side is not this statement's business.)
+_WORDS = st.text(alphabet=st.characters(codec='utf-8', exclude_characters='['), max_size=40)
+_TYPE_NAME = st.one_of(
+    st.sampled_from(REBUILT_BY_NAME),
+    st.sampled_from(['IOException', 'TransactionException', 'InvalidProposalTransition', 'TraderException',
+                     'ZMQError', 'BrokenPipeError', 'ConnectionResetError', 'CancelledError', 'Exception']),
+    st.from_regex(r'[A-Z][A-Za-z]{2,20}(Error|Exception)', fullmatch=True))
+_ENDS_UNANSWERED = st.one_of(st.sampled_from(UNANSWERED), st.builds(far_side, _TYPE_NAME, _WORDS))
+
+# A book a person can read, for what is walked and not drawn: a long, a short in
+# another currency, a fractional holding.
+_READABLE = (Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=14.0),
+             Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6, daily_pnl=-9.0),
+             Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=-20.0))
+
+
+def _nothing_twice_and_nothing_else(rpc, book, result) -> None:
+    """Statement 4, of one liquidation in which a call went unanswered: no position
+    was sent a second order; what was sent is closing orders of the book; besides
+    its reads the command asked for ONE cancel-all, before any close, and for
+    those closes; and it exited 1."""
+    sent = Counter(rpc.orders)
+    assert not {order: times for order, times in sent.items() if times > 1}, 'a position was sent a second order'
+    assert set(sent) <= set(_closes(book)), f'not a closing order of this book: {set(sent) - set(_closes(book))}'
+    assert _cancelled_before_any_close(rpc), f'not ONE cancel-all, before the closes: {rpc.more_than_reads}'
+    assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
+    assert result.returncode == 1
+
+
 class TestNeverTwice:
     @_SETTINGS
     @given(book=_books(min_open=1), data=st.data(), cancel=st.sampled_from(['answered', 'refused', 'not answered']))
@@ -263,6 +319,49 @@ class TestNeverTwice:
         assert _cancelled_before_any_close(rpc)
         assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
         assert result.returncode == 1
+
+    @_SETTINGS
+    @given(book=_books(min_open=1), data=st.data(), cancel=st.sampled_from(['answered', 'refused', 'not answered']))
+    def test_however_the_client_ends_a_call_no_position_is_sent_a_second_order(self, book, data, cancel):
+        """The statement above over the endings the client really has. Any subset of
+        the closes ends the way the real client ends a call that gets no answer
+        (each in its own way, any of the others refused), and so does the
+        cancel-all when it is the one - no longer in a single way, its timeout.
+        Then no position is sent a second order, what is sent is the book's own
+        closing orders, trader_service was asked for ONE cancel-all before them
+        and for nothing else, and the exit status is 1."""
+        open_ids = [h.con_id for h in book if h.position != 0]
+        silent = data.draw(st.dictionaries(st.sampled_from(open_ids), _ENDS_UNANSWERED,
+                                           min_size=0 if cancel == 'not answered' else 1))
+        refused = set(data.draw(st.lists(st.sampled_from(open_ids), unique=True))) - set(silent)
+        answers = {}
+        if cancel == 'refused':
+            answers['cancel_all'] = lambda: SuccessFail.fail(error='cancel failed: not connected')
+        elif cancel == 'not answered':
+            answers['cancel_all'] = _never_answers(data.draw(_ENDS_UNANSWERED).of('cancel_all'))
+        rpc = AccountRpc(book, refuses=refused, **answers,
+                         raises={con_id: ending.of('place_order_simple') for con_id, ending in silent.items()})
+        _nothing_twice_and_nothing_else(rpc, book, _liquidate(rpc, '--yes'))
+
+    @pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+    @pytest.mark.parametrize('silent', [h.con_id for h in _READABLE], ids=[h.symbol for h in _READABLE])
+    def test_each_close_in_turn_ends_in_each_way_the_client_has(self, silent, ending):
+        """Walked, not drawn - EVERY ending of the client, for each close of a book in
+        turn - so that no class the client can raise is left to the luck of a draw.
+        The close that got no answer did go out, once."""
+        rpc = AccountRpc(_READABLE, raises={silent: ending.of('place_order_simple')})
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        (lost,) = [order for order in _closes(_READABLE) if order.con_id == silent]
+        assert rpc.orders.count(lost) == 1
+
+    @pytest.mark.parametrize('ending', UNANSWERED, ids=lambda ending: ending.how)
+    def test_the_cancel_all_ends_in_each_way_the_client_has(self, ending):
+        """The same walk for the first call of the liquidation: asked for ONCE, however
+        the client gave up on it - and whatever goes out after it (nothing, today:
+        the finding at the top) is closing orders, each once."""
+        rpc = AccountRpc(_READABLE, cancel_all=_never_answers(ending.of('cancel_all')))
+        _nothing_twice_and_nothing_else(rpc, _READABLE, _liquidate(rpc, '--yes'))
+        assert rpc.more_than_reads.count('cancel_all') == 1
 
 
 class TestPinnedRegressions:
@@ -334,3 +433,49 @@ class TestPinnedRegressions:
         assert set(rpc.orders) <= set(_closes(book)) and len(set(rpc.orders)) == len(rpc.orders)
         assert sorted(rpc.more_than_reads) == ['cancel_all'] + ['place_order_simple'] * len(rpc.orders)
         assert result.returncode == 1
+
+    def test_a_close_the_far_side_failed_on_with_a_type_the_client_does_not_know_is_not_sent_a_second_time(self):
+        """A wrong implementation the endings written by hand let through: a
+        ``close_position`` that sends the order again when the first attempt
+        raised the client's RPCError. The BUG-76 book; trader_service handed SELL
+        100 F to the broker and then failed on its own store - a DuckDB
+        IOException, a type the client does not know by name, so what the client
+        raises is its RPCError. SELL 100 F went out ONCE. (Whether T is attempted
+        after it is BUG-76.)"""
+        book = [Holding('F', 9599491, 100.0, primary='NYSE', price=11.37, daily_pnl=5.0),
+                Holding('T', 37018770, -34.0, primary='NYSE', price=28.4, daily_pnl=-5.0)]
+        lost = far_side('IOException', 'IO Error: Could not set lock on file mmr.duckdb').of('place_order_simple')
+        assert type(lost).__name__ == 'RPCError' and lost.exc_type == 'IOException'
+        rpc = AccountRpc(book, raises={9599491: lost})
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders.count(SentOrder(9599491, 'F', 'SELL', 100.0, True, None)) == 1
+        _nothing_twice_and_nothing_else(rpc, book, result)
+
+    def test_nor_is_one_the_far_side_failed_on_with_a_class_the_client_rebuilds_by_name(self):
+        """The fractional long in Sydney is closed and answered; the handler of the
+        short's close raises PermissionError after the order has gone, and the
+        client rebuilds exactly that class. BUY 340 BHP went out once."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        lost = far_side('PermissionError', 13, 'Permission denied').of('place_order_simple')
+        assert type(lost) is PermissionError
+        rpc = AccountRpc(book, raises={4036812: lost})
+        result = _liquidate(rpc, '--yes')
+        assert rpc.orders == [SentOrder(500001, 'WDS', 'SELL', 7.5, True, None),
+                              SentOrder(4036812, 'BHP', 'BUY', 340.0, True, None)]
+        _nothing_twice_and_nothing_else(rpc, book, result)
+
+    def test_a_cancel_all_the_far_side_failed_on_is_not_asked_for_a_second_time(self):
+        """A cancel-all that is asked for again after anything but its timeout passed
+        the example above. Here the far side fails on it with a type the client
+        does not know - it may have cancelled some orders, all, or none: asked for
+        ONCE, and whatever goes out after it is closing orders, each once."""
+        book = [Holding('WDS', 500001, 7.5, currency='AUD', exchange='ASX', primary='ASX', price=24.1, daily_pnl=6.0),
+                Holding('BHP', 4036812, -340.0, currency='AUD', exchange='ASX', primary='ASX', price=41.6,
+                        daily_pnl=-9.0)]
+        lost = far_side('IOException', 'IO Error: Could not set lock on file mmr.duckdb').of('cancel_all')
+        rpc = AccountRpc(book, cancel_all=_never_answers(lost))
+        result = _liquidate(rpc, '--yes')
+        assert rpc.more_than_reads.count('cancel_all') == 1
+        _nothing_twice_and_nothing_else(rpc, book, result)
