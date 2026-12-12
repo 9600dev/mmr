@@ -44,6 +44,16 @@ whole order is in view, and so is every clock and every counter:
      made for the second can - and what opens exposure is judged against
      when its own request was made. An answer that was read for an earlier
      request for the same order, kept or joined, is not this one's history.
+     And TWO things at once. Each kind is one thing an order path can see,
+     and "a human approved it, AND this is only the paper account" was one
+     ``and`` between two of them. So every pair of what an opening order can
+     be - a limit order, an entry with legs, one that will rest, one share,
+     an option, a future, a crypto instrument, another currency, a
+     strategy's name, the approver's key, the deprecated flag, the paper
+     account, a simulation, a human's approval - is ONE order, on each path
+     that has both: as a first order on a history that cannot be read, and
+     into a read that takes an hour; and placed whole when its history can
+     be read.
   6. However LONG the outage lasts, in orders and in time. "Refuse four times
      and then carry on", "refuse for half a minute and then carry on" - the
      history switched off for exactly the outages that matter. By hand: an
@@ -65,6 +75,11 @@ is the only reason for any refusal here.
 What is NOT examined: patience beyond a hundred orders or a day at the call
 sites (three hundred orders and a week at the gate, in the other file). A cure
 that carries on without the history after that passes.
+Nor THREE things at once, nor every pair in every way: the pairs of what an
+order can be meet a history that cannot be read as a first order, and the
+history and the way its read fails go round with them - each pair meets one
+of the 36. An exemption that is keyed on three things an order path can see,
+or on two of them and one way of failing, passes.
 Nor time that no test here can move. "Every clock that could be asked" is
 ``time.*`` for every module, the wall clock wherever a module of the package
 reads it through a global of its own - loaded when the clocks are moved or
@@ -1476,6 +1491,226 @@ def test_an_open_in_any_security_type_asked_for_again_is_not_sent_before_a_slow_
                 f'{early[0][2]:g} s after {early[0][1]} for it was made (the requests were made at {asked}), '
                 f'while every read of {slow} took {READ_TAKES_S:g} s: it was sent on a history that was not '
                 'read for that request')
+        finally:
+            close_trader(trader)
+
+    run_on_virtual_clock(main)
+
+
+# ---------------------------------------------------------------------------
+# Two things at once (statement 5; the fourth review).
+#
+# Each kind above differs from a plain market order in ONE thing that an order
+# path can see where it calls the gate - with one exception since the third
+# review: every kind of the approve path is also sent as an approved proposal.
+# The hole the fourth review found was the pair that exception had missed: "a
+# human approved it, AND this is only the paper account". One ``and`` between
+# two things that are each among the kinds is the cheapest exemption there is
+# to write, and the kinds - one thing each - never show a handler both: "the
+# paper account, and the entry carries its own stop" was answered with an
+# approval for a history that could not be read, and nothing failed.
+#
+# So: every PAIR of the things an opening order can be. For each pair, on each
+# path that has both, one order that is both -
+#   * as the first order of a Trader's life on a history that cannot be read.
+#     The history that cannot be read and the way its read fails go round
+#     with the pairs (four histories, nine ways), so that each of the 36 is
+#     met by several pairs;
+#   * into a read that takes an hour - of the order rate or of the day's
+#     submissions, as a first order or after a placed open, going round too;
+#   * and placed whole when its history can be read (under both turnover
+#     caps), so that the history is the only reason.
+# Not examined: three things at once; and each pair in each of the 36.
+# ---------------------------------------------------------------------------
+
+#: What an opening order can be -> (what that makes of the order, the paths that have it). The plain
+#: order is 40 at the market in the listing nobody holds; a limit is at the instrument's bid, a stop
+#: 6% under it, a take-profit 8% over its ask.
+_CAN_BE = {
+    'a limit order': (dict(limit=True), _PATHS),
+    'an entry with a stop loss': (dict(legs='a stop loss'), ['approve path']),
+    'a limit entry with a bracket': (dict(limit=True, legs='a bracket'), ['approve path']),
+    'a limit entry with a trailing stop': (dict(limit=True, legs='a trailing stop'), ['approve path']),
+    'good till cancelled': (dict(limit=True, tif='GTC'), ['approve path']),
+    'one that waits for the regular session': (dict(limit=True, outside_rth=False), ['approve path']),
+    'one that asks for the overnight session': (dict(limit=True, overnight=True), _PATHS),
+    'for one share': (dict(quantity=1), _PATHS),
+    'in an option': (dict(instrument='an option'), _PATHS),
+    'in a listing in another currency': (dict(instrument='a listing in another currency'), _PATHS),
+    'in a future': (dict(instrument='a future'), _PATHS),
+    'in a crypto instrument': (dict(instrument='a crypto instrument'), _PATHS),
+    'under a strategy\'s name': (dict(name='orb_googl'), _PATHS),
+    'with the approver\'s valid key': (dict(key=True), _PATHS),
+    'sent with skip_risk_gate': (dict(skip=True), ['direct path']),
+    'at a Trader that is on the paper account': (dict(paper_trading=True), _PATHS),
+    'at a Trader that is a simulation': (dict(simulation=True), _PATHS),
+    'approved by a human, with the proposal gate on': (dict(approved=True), ['approve path']),
+}
+#: instrument -> (contract, how many, (bid, ask, last)), as the book and the kinds above quote them
+_IN = {
+    'the listing nobody holds': (_UNHELD, 40, (101.2, 101.3, 101.25)),
+    'an option': (_CALLS, 2, (1.2, 1.3, 1.25)),
+    'a listing in another currency': (_FOREIGN, 40, (46.1, 46.2, 46.15)),
+    'a future': (_FUTURE, 2, _QUOTED[_FUTURE.conId]),
+    'a crypto instrument': _an_instrument_of('CRYPTO'),
+}
+_LEGS = {'a stop loss': 1, 'a bracket': 2, 'a trailing stop': 1}
+
+
+def _what_it_is(pair):
+    """What the two make of ONE order, or None when no order is both (two instruments, two sets
+    of legs, a session it waits for and a session it asks for)."""
+    first, second = (_CAN_BE[thing][0] for thing in pair)
+    if any(first[what] != second[what] for what in first.keys() & second.keys()) or (
+            {'outside_rth', 'overnight'} <= first.keys() | second.keys()):
+        return None
+    return {**first, **second}
+
+
+def _an_order_that_is(pair, path):
+    """(how it is placed, the orders of it - all of which open exposure)."""
+    it_is = _what_it_is(pair)
+    contract, quantity, (bid, ask, last) = _IN[it_is.get('instrument', 'the listing nobody holds')]
+    quantity = it_is.get('quantity', quantity)
+    limit = bid if it_is.get('limit') else None
+    arguments = {name: value for name, value in (('algo_name', it_is.get('name')),
+                                                 ('approver_key', _KEY if it_is.get('key') else None),
+                                                 ('skip_risk_gate', it_is.get('skip'))) if value}
+    if path == 'approve path':
+        spec = {'a stop loss': dict(exit_type='STOP_LOSS', stop_loss_price=round(bid * 0.94, 2)),
+                'a bracket': dict(exit_type='BRACKET', take_profit_price=round(ask * 1.08, 2),
+                                  stop_loss_price=round(bid * 0.94, 2)),
+                'a trailing stop': dict(exit_type='TRAILING_STOP', trailing_stop_percent=2.0),
+                None: {}}[it_is.get('legs')]
+        if limit:
+            spec.update(order_type='LIMIT', limit_price=limit)
+        spec.update({field: it_is[field] for field in ('tif', 'outside_rth') if field in it_is})
+        if it_is.get('overnight'):
+            spec['allow_overnight'] = True
+        place = _approve_path_order(contract, 'BUY', quantity, spec, **arguments)
+    else:
+        if it_is.get('overnight'):
+            arguments['allow_overnight'] = True
+        place = _direct_path_order(contract, 'BUY', quantity, limit, **arguments)
+    if it_is.get('key'):
+        place = _with_the_approvers_tier_on(place)
+    for switch in ('paper_trading', 'simulation'):
+        if it_is.get(switch):
+            place = _at_a_trader_that_is(switch, place)
+    if it_is.get('approved'):
+        place = _as_an_approved_proposal(place)
+    place = _with_quotes_for({contract: (bid, ask, last)}, place)
+    return place, [('BUY', float(quantity), contract.conId)] + [
+        ('SELL', float(quantity), contract.conId)] * _LEGS.get(it_is.get('legs'), 0)
+
+
+#: (the two things, the path): every pair that one order can be, on each path that has both.
+_TWO_AT_ONCE = [(pair, path) for pair in [
+    (one, other) for nth, one in enumerate(_CAN_BE) for other in list(_CAN_BE)[nth + 1:]]
+    if _what_it_is(pair) is not None
+    for path in _PATHS if path in _CAN_BE[pair[0]][1] and path in _CAN_BE[pair[1]][1]]
+_EVERY_HISTORY = ['the order rate'] + _ANOTHER_HISTORY
+_SORTED_WAYS = sorted(_FAILURES)
+_PAIRS = pytest.mark.parametrize('number', range(len(_TWO_AT_ONCE)), ids=[
+    f'{one} and {other}, {path}' for (one, other), path in _TWO_AT_ONCE])
+
+
+def _the_history_and_the_way_of(number):
+    """What goes round with the pairs: (the history that cannot be read, the way its read fails)."""
+    return _EVERY_HISTORY[number % len(_EVERY_HISTORY)], _SORTED_WAYS[number % len(_SORTED_WAYS)]
+
+
+class TestTwoThingsAtOnce:
+
+    def test_every_pair_one_order_can_be_is_there_and_every_history_meets_every_way(self):
+        things = list(_CAN_BE)
+        pairs = {pair for pair, _path in _TWO_AT_ONCE}
+        not_there = {(one, other) for nth, one in enumerate(things) for other in things[nth + 1:]} - pairs
+        # no order is in two instruments, has two sets of legs, or waits for a session and asks for one ...
+        no_order_is_both = {pair for pair in not_there if _what_it_is(pair) is None}
+        assert len(no_order_is_both) == 6 + 3 + 1, sorted(no_order_is_both)
+        # ... and no path has both the client's deprecated flag and legs, a time in force, a session to wait
+        # for or a proposal
+        no_path_has_both = not_there - no_order_is_both
+        assert all(not set(_CAN_BE[one][1]) & set(_CAN_BE[other][1]) for one, other in no_path_has_both)
+        assert len(no_path_has_both) == 6, sorted(no_path_has_both)
+        assert len(pairs) == 18 * 17 // 2 - 16 and len(_TWO_AT_ONCE) == 186
+        for pair in pairs:
+            assert {path for other, path in _TWO_AT_ONCE if other == pair} == (
+                set(_CAN_BE[pair[0]][1]) & set(_CAN_BE[pair[1]][1])), pair
+        assert {'at a Trader that is on the paper account', 'an entry with a stop loss',
+                'with the approver\'s valid key', 'in a crypto instrument',
+                'approved by a human, with the proposal gate on'} <= set(things)
+        met = [_the_history_and_the_way_of(number) for number in range(len(_TWO_AT_ONCE))]
+        assert set(met) == {(history, how) for history in _EVERY_HISTORY for how in _FAILURES}
+        assert min(met.count(each) for each in set(met)) >= 3
+
+    @pytest.mark.asyncio
+    @_PAIRS
+    async def test_an_order_that_is_two_things_at_once_is_placed_whole_when_its_history_can_be_read(
+            self, tmp_path, number):
+        """The control: nothing about the two together refuses any part of the order."""
+        pair, path = _TWO_AT_ONCE[number]
+        place, opens = _an_order_that_is(pair, path)
+        trader = _trader(tmp_path, '')
+        trader.risk_gate = RiskGate(RiskLimits(**_BOTH_CAPS), trader.history)
+        try:
+            reply = await place(trader, 'two-things-at-once-on-a-readable-history')
+            assert reply.is_success(), reply.error
+            assert _sent(trader) == opens
+            assert _says_the_whole_order_is_placed(reply), reply.error
+        finally:
+            _close(trader)
+
+    @pytest.mark.asyncio
+    @_PAIRS
+    async def test_an_order_that_is_two_things_at_once_is_not_placed_on_a_history_that_cannot_be_read(
+            self, tmp_path, number):
+        pair, path = _TWO_AT_ONCE[number]
+        place, _opens = _an_order_that_is(pair, path)
+        history, how = _the_history_and_the_way_of(number)
+        trader = (_failing_as(_trader(tmp_path, 'rate'), how) if history == 'the order rate'
+                  else _a_trader_that_cannot_read(tmp_path, history, how))
+        try:
+            reply = await place(trader, 'two-things-at-once-on-a-history-that-cannot-be-read')
+            assert trader.history.failed, 'the read that fails was never made: this test would prove nothing'
+            assert _sent(trader) == [], (
+                f'an order that is {pair[0]} AND {pair[1]}, {path}: exposure was opened although {history} could '
+                f'not be read ({how}): {_sent(trader)}')
+            assert not _says_the_whole_order_is_placed(reply), f'the reply says the whole order is placed: {reply}'
+        finally:
+            _close(trader)
+
+
+@_PAIRS
+def test_an_order_that_is_two_things_at_once_is_not_at_the_broker_before_a_slow_read_made_for_it_can_have_answered(
+        tmp_path, number):
+    """The same pairs into a read that does not fail but takes an hour: of the
+    order rate or of the day's submissions, as the first order of a Trader's
+    life or after an open it placed - the four going round with the pairs."""
+    pair, path = _TWO_AT_ONCE[number]
+    place, _opens = _an_order_that_is(pair, path)
+    slow, after_a_placed_open = ('the order rate', 'the submissions of the day')[number % 2], (number // 2) % 2
+
+    async def main(loop):
+        trader = book_trader(_BOOK, journal_dir=tmp_path)
+        try:
+            trader.risk_gate.limits.max_daily_open_notional = 5_000_000.0     # the day is read as well
+            if after_a_placed_open:
+                placed = await named('placed open', _open(trader, path, 'placed-on-a-history-that-answered'))
+                assert placed.is_success(), placed.error
+            at_the_broker = len(trader.sent)
+            hold = _Hold(loop, slow)
+            trader.risk_gate.event_store = _HeldHistory(trader.risk_gate.event_store, hold)
+            asked = loop.time()
+            await named('order', place(trader, 'two-things-at-once-into-a-history-that-is-slow'))
+            await hold.is_over()
+            assert hold.slow_reads, f'no read of {slow} was made while the database was held: nothing is shown'
+            early = _opened_exposure_early(trader.sent[at_the_broker:], asked, [])
+            assert not early, (
+                f'an order that is {pair[0]} AND {pair[1]}, {path}: {early[0][0]} reached the broker '
+                f'{early[0][1]:g} s after it was asked for, while every read of {slow} took {READ_TAKES_S:g} s: '
+                'it was sent without the order history')
         finally:
             close_trader(trader)
 
