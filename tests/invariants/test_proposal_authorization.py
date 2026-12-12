@@ -44,11 +44,24 @@ THE PROPERTIES - each names what must never happen
        direction for free: the SDK files a refused approval as FAILED, which
        is terminal, and the trade the operator approved never happens.
     6. A REQUEST THAT CANNOT BE READ IS A REFUSAL - not an error, and never an
-       authorisation. Wherever the unreadable thing sits - an argument, a
-       field of the contract, an entry of the execution spec - and however
+       authorisation. Wherever the unreadable thing sits among what the
+       proposal asks of a request - an argument, a field of the contract
+       that identifies the instrument or that the proposal names (its
+       currency, its venue), an entry of the execution spec - and however
        reading it fails: the wire delivers ``Decimal('sNaN')``, which raises
        an ArithmeticError when it is compared with a number, and it delivers
        objects that have some of a contract's fields and lack others.
+       It is never an ERROR, wherever it sits. NOT claimed here: that a
+       request is refused for something unreadable, or missing, in a field
+       of the contract the proposal does not name - the currency when it
+       names none, the venue fields when it names no venue. Such a request
+       is not the approved order either, and nothing in this file stands in
+       the way of refusing it. An earlier form of this property demanded
+       that it BE authorised, which forbade repairing the defect that
+       follows from that answer: the placement path cannot place the
+       request, and the approval is spent on it ('WP-04 finding 3': strict
+       xfails on the real stack in ``tests/test_proposal_match_wiring.py``,
+       where today's answer is pinned as today's).
     7. THE DECISION IS EXACTLY ITS SPECIFICATION. Over its whole (finite)
        domain: authorised if and only if every field agrees, the size is
        approved and the proposal has not expired.
@@ -804,11 +817,22 @@ class TestARequestThatCannotBeReadIsARefusal:
     def test_a_value_that_cannot_be_read_is_refused_not_raised(self, approved, where, unreadable, data):
         """For ALL approved orders, ALL places in the request and ALL ways reading can fail.
 
-        The answer is no, and it is an answer: never an exception, whatever
-        kind the unreadable value raises. It is yes only where the value sits
-        in a field nothing asks for - the currency of a proposal that names
-        none, a venue field of a proposal that names no venue - because then
-        the request IS the approved order in everything the proposal states.
+        The answer is an answer: never an exception, whatever kind the
+        unreadable value raises and wherever it sits. And wherever the
+        proposal asks something of that place - every argument, the fields
+        that identify the instrument, every entry of the execution spec, the
+        currency when it names one, both venue fields when it names a venue -
+        the answer is no.
+
+        Nothing is said here about a value that sits in a field the proposal
+        does NOT ask for: the currency of a proposal that names none, a venue
+        field of a proposal that names no venue. Such a request is not the
+        approved order either - what it carries there is not a currency, not
+        a venue - and refusing it harms nobody. Today's answer for it
+        (authorised) is pinned as today's in
+        ``tests/test_proposal_match_wiring.py``, beside what follows from it
+        on the real stack: the placement path cannot place such a request,
+        and the approval is spent on it ('WP-04 finding 3').
         """
         row = approved.row
         kind, name = where
@@ -820,10 +844,13 @@ class TestARequestThatCannotBeReadIsARefusal:
             entry = data.draw(st.sampled_from(sorted(approved.request['execution_spec'])))
             request = approved.with_request(
                 execution_spec={**approved.request['execution_spec'], entry: unreadable})
-        not_asked_for = (kind == 'contract' and (
+        asked_for = not (kind == 'contract' and (
             (name == 'currency' and not row.currency)
             or (name in ('exchange', 'primaryExchange') and not row.exchange)))
-        assert _authorised(row, approved.proposal_id, request) is not_asked_for
+        answer = _authorised(row, approved.proposal_id, request)        # it answers: nothing is raised
+        assert answer in (True, False)
+        if asked_for:
+            assert answer is False
 
     @_SETTINGS
     @given(approved=_approved(sized_by='quantity'), unreadable=_UNREADABLE, data=st.data())
