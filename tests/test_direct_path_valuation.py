@@ -316,6 +316,67 @@ async def test_the_opening_half_of_a_buy_through_a_short_is_valued_at_the_ask(de
     assert result.is_success()
 
 
+# The three flips above are MARKET orders. A flip sent with a LIMIT takes the
+# same branch with another number in hand - the value of the WHOLE order at its
+# limit, of which the opening half is given its share - and until a review
+# (2026-12-10) no example reached it: "the opening half of a limit flip is
+# valued at zero" passed every example in the package, and the parity property
+# in tests/invariants/test_valuation_path_parity.py caught it under 19 of 20
+# Hypothesis seeds (a limit order crossing a position and refused was drawn
+# once in 120 examples).
+#
+# Each row is a limit that is the same valuation on both order paths today
+# and after BUG-01 is fixed: a BUY limit bounds what the order can cost
+# wherever the market is, and a SELL limit ABOVE the market is where the short
+# can fill. (A SELL limit BELOW the market is BUG-01: pinned as expected
+# failures in tests/invariants/test_valuation_path_parity.py.)
+#
+# (instrument, position, action, limit, the largest opening half inside the 10,000 CAD cap)
+LIMIT_FLIPS = [
+    pytest.param(stock, -10, 'BUY', 9.00, 793, id='buy-limit-below-the-market-through-a-short'),    # 793 x  9.00 x 1.4 = 9,991.80
+    pytest.param(stock, -10, 'BUY', 12.00, 595, id='buy-limit-above-the-market-through-a-short'),   # 595 x 12.00 x 1.4 = 9,996.00
+    pytest.param(stock, 10, 'SELL', 12.00, 595, id='sell-limit-above-the-market-through-a-long'),   # (at the market: 721)
+    pytest.param(option, -3, 'BUY', 5.00, 14, id='option-buy-limit-x100-through-a-short'),          # 14 x 5.00 x 100 x 1.4 = 9,800
+    pytest.param(stock, -250, 'BUY', 9.00, 793, id='buy-limit-through-a-short-of-250'),             # the close is a quarter of the order
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'held', 'action', 'limit', 'fits'), LIMIT_FLIPS)
+async def test_the_opening_half_of_a_limit_flip_is_valued_at_its_own_size_and_its_limit(
+        desk, instrument, held, action, limit, fits):
+    """The position is closed and the largest opening half that fits the cap
+    goes out behind it - both as LIMIT orders at the price that was asked.
+    Valued at the whole order, at the market below a sell limit, or at the
+    market above a buy limit, this opening half would not fit."""
+    closes = float(abs(held))
+    trader = desk(positions=[(instrument(), held)])
+    result = await direct_order(trader, instrument(), action, abs(held) + fits, limit)
+    assert result.is_success(), result.error
+    assert placed(trader) == [(action, closes, 'LMT', limit), (action, float(fits), 'LMT', limit)]
+    outcome = result.execution_outcome
+    assert outcome['reduction'] == {'status': 'SUBMITTED', 'quantity': closes, 'order_ids': [1]}
+    assert outcome['opening'] == {'status': 'SUBMITTED', 'quantity': float(fits), 'order_ids': [2]}
+    assert [r.metadata.get('exit_class') for r in submissions(trader)] == [True, None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(('instrument', 'held', 'action', 'limit', 'fits'), LIMIT_FLIPS)
+async def test_the_opening_half_of_a_limit_flip_one_share_over_the_cap_is_refused_and_the_close_stands(
+        desk, instrument, held, action, limit, fits):
+    """One share more. Valued at nothing, at the shares of the reduction, or
+    at the market on the far side of the limit, it would have gone out."""
+    closes = float(abs(held))
+    trader = desk(positions=[(instrument(), held)])
+    result = await direct_order(trader, instrument(), action, abs(held) + fits + 1, limit)
+    assert placed(trader) == [(action, closes, 'LMT', limit)]          # only the close reached the broker
+    opening = result.execution_outcome['opening']
+    assert opening['status'] == 'REJECTED' and opening['quantity'] == float(fits + 1)
+    assert TOO_CONCENTRATED in opening['error']
+    assert result.error.startswith('PARTIAL: reduction SUBMITTED; opening REJECTED')
+    assert [r.metadata.get('exit_class') for r in submissions(trader)] == [True]
+
+
 # ---------------------------------------------------------------------------
 # The executioner's own fallback and its base-currency conversion
 # (trader/trading/executioner.py - another package's file, covered from here)
