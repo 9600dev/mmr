@@ -854,6 +854,34 @@ def test_what_is_reported_of_a_multiprocessing_attempt_is_never_what_the_child_w
     assert underneath.reached == []
 
 
+class _Unspeakable:
+    """Something that cannot be put into words: it has no name of its own, and
+    asking for its representation raises."""
+
+    def __call__(self):
+        return None
+
+    def __repr__(self):
+        raise RuntimeError('this cannot be shown')
+
+
+def test_an_attempt_is_refused_and_kept_whether_or_not_it_can_be_described(underneath):
+    """Saying what was to be started is a courtesy; refusing it is not. A child whose
+    target has no name to give, and a command line that cannot be shown: each is
+    refused as LeftTheProcess - not as whatever the describing raised, which the
+    code on the way could catch - and each is kept."""
+    child = multiprocessing.get_context('spawn').Process(target=_Unspeakable(), name='wp29-child')
+    with sealed() as attempts:
+        by_multiprocessing = _ends_in(child.start)
+        announced = _ends_in(lambda: sys.audit('subprocess.Popen', Docker.BINARY, [Docker.BINARY, _Unspeakable()],
+                                               None, None))
+    assert isinstance(by_multiprocessing, LeftTheProcess), f'it ended in {by_multiprocessing!r}'
+    assert isinstance(announced, LeftTheProcess), f'it ended in {announced!r}'
+    assert [attempt.split(': ')[0] for attempt in attempts] == ['multiprocessing.Process.start', 'subprocess.Popen']
+    assert all('could not be described' in attempt for attempt in attempts)
+    assert underneath.reached == []
+
+
 # --------------------------------------------------------------------------- the configuration
 
 def _reads_the_configuration(seen: list):
