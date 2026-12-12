@@ -46,11 +46,19 @@ and the tests hold the source to it five ways:
    to follow - for writes, and for what is called on it. So that ``self``
    is the only way to that object, the rest of each API module is pinned as
    well: no wrapper around the constructor's argument, no decorator around
-   an endpoint - on the endpoint, on the class, or applied by anything else
-   before the first request: what the class holds under an endpoint's name
-   when it has been imported IS the function its source defines - no
-   function in the module but the helpers listed, each of them read with the
-   endpoints that call it, no name from outside but the ones listed (2c);
+   an endpoint - on the endpoint or on the class - and nothing put in an
+   endpoint's place afterwards: what the class holds under an endpoint's
+   name when it has been imported IS the function its source defines; it
+   still is, and the object the server is handed holds the service object
+   and nothing else, once each service has built its server (the three
+   starts are run for that); outside the API modules every reference to a
+   handler class or to its module is one of five listed uses, none of which
+   can change the class (1c); and no endpoint writes an attribute of the API
+   object. No function in the module but the helpers listed, each of them
+   read with the endpoints that call it, no name from outside but the ones
+   listed (2c). Not seen, and said where it is checked: something put under
+   an endpoint's name AFTER a server is built, by code that names neither
+   the class nor its module;
 3. a class may only use the doors of its class: a READ endpoint touches no
    order, cancel, strategy-control or reconciliation door and writes nothing;
 4. run against the real stack, no endpoint outside the two GATED_OPEN ones can
@@ -453,7 +461,8 @@ def test_a_handler_class_is_seen_however_its_base_is_spelled(source, what):
 #
 # Anything else - an attribute taken from the class, the class or its module handed to a function,
 # a second name for either, either of them named by a string - is an OTHER use: it is in no table,
-# and fails here until somebody has looked at it.
+# and fails here until somebody has looked at it. What this cannot see is said in 2c, where the
+# class is asked again once each service has built its server.
 
 _API_MODULES = {relative[:-len('.py')].replace('/', '.'): name for relative, name in _HANDLER_CLASSES.items()}
 _HANDLER_USES: Dict[str, Dict[str, List[str]]] = {
@@ -2259,6 +2268,22 @@ def test_the_runner_is_the_standard_librarys_and_calls_what_it_is_handed():
 # file - the walk found an endpoint of that name and the scan read the function in the source.
 # The checks above now refuse the ways of doing that which show in the module. The checks below do
 # not depend on having thought of the way: they ask the class.
+#
+# WHEN they ask it matters. Asked once, when the test session has imported the class, the answer
+# says nothing about what is done to the class afterwards - and the module that builds a server
+# can do it one line before it hands the class over (the counterexample at the top of 1c). So the
+# class is asked twice:
+#
+# * when it has been imported: every method it holds is the function its source defines;
+# * again when each service has BUILT ITS SERVER, with the start run for real - the trader
+#   service's whole `main` up to the moment its loop is told to run for ever, the strategy
+#   runtime's and the data service's own start: the class, the module it is written in and the
+#   base class hold, object for object, what they held before, and the object the server was
+#   handed is an instance of the class that holds the service object and nothing else.
+#
+# What neither sees: something put under an endpoint's name later than that, by code that is not
+# part of those starts and names neither the class nor its module (through the object a server
+# holds, say, once requests are being served). Every reference that does name one is in 1c.
 
 # What Python itself writes into a class body's namespace.
 _CLASS_BOOKKEEPING = frozenset({'__module__', '__qualname__', '__doc__', '__dict__', '__weakref__',
@@ -2277,7 +2302,9 @@ _METHODS = [(api, name) for api in APIS for name in sorted(_written(api))]
 
 @pytest.mark.parametrize('api_class,name', _METHODS, ids=[f'{api.__name__}.{name}' for api, name in _METHODS])
 def test_what_the_class_holds_under_a_name_is_the_function_its_source_defines(api_class, name):
-    """No decorator around an endpoint - however, and by whatever, it is applied.
+    """No decorator around an endpoint - however, and by whatever, it is applied by the time the
+    class has been imported. (What is done to the class after that, where a server is built, is
+    asked by the three tests of the starts below.)
 
     The function the class holds was compiled from the lines the scan read:
     same file, same first line, same name, defined in the class body itself
@@ -2390,6 +2417,272 @@ def test_a_function_put_under_an_endpoints_name_after_the_fact_is_not_the_one_th
     swapped = vars(Api)['get_status']
     swapped.__code__ = stand_in.__code__
     assert swapped is original and looks_like(swapped) == ['first line']
+
+
+# -- ... and again, once each service has built the server that serves it -----------------------------
+
+_GONE: Any = object()
+
+
+def _what_serves(api_class) -> Dict[str, Dict[str, Any]]:
+    """What a request to ``api_class`` runs through, by where it is held: the attributes of the
+    class, the names of the module it is written in, the attributes of the base class."""
+    from trader.messaging import clientserver
+    return {'the class': dict(vars(api_class)), 'its module': dict(vars(inspect.getmodule(api_class))),
+            'the base class': dict(vars(clientserver.RPCHandler))}
+
+
+def _replaced(before: Dict[str, Dict[str, Any]], after: Dict[str, Dict[str, Any]]) -> List[str]:
+    """What is no longer the object it was: 'the class: get_status'."""
+    return sorted(f'{where}: {name}' for where in before for name in set(before[where]) | set(after[where])
+                  if before[where].get(name, _GONE) is not after[where].get(name, _GONE))
+
+
+def _put_back(api_class, before: Dict[str, Dict[str, Any]]) -> None:
+    """Undo whatever a start did to the class, to its module or to the base class, for the tests
+    that come after: a start that re-binds an endpoint fails the test that ran it, and no other
+    for that reason."""
+    from trader.messaging import clientserver
+    for holder, held in ((api_class, before['the class']), (inspect.getmodule(api_class), before['its module']),
+                         (clientserver.RPCHandler, before['the base class'])):
+        for name in set(vars(holder)) - set(held):
+            delattr(holder, name)
+        for name, value in held.items():
+            if vars(holder).get(name, _GONE) is not value:
+                setattr(holder, name, value)
+
+
+def _still_what_the_source_defines(api_class, before, after, handed, service) -> None:
+    replaced = _replaced(before, after)
+    assert replaced == [], (
+        f'by the time the server of {api_class.__name__} was built, {replaced} had been replaced: what a '
+        f'request runs is no longer what this file read')
+    root = SURFACE[api_class][1]
+    assert type(handed) is api_class, f'the server was handed a {type(handed).__name__}'
+    assert list(vars(handed)) == [root] and vars(handed)[root] is service, (
+        f'the object the server was handed holds {sorted(vars(handed))}: an attribute of it under an '
+        f'endpoint\'s name is what a request for that name runs')
+
+
+def test_when_the_trader_service_starts_to_serve_its_handler_is_still_what_the_source_defines(tmp_path, monkeypatch):
+    """``trader_service.main``, run as ``python -m`` runs it on the connect harness (the real
+    Container, ``Trader.__init__`` and ``Trader.connect()``; a scripted gateway; the four ZMQ
+    endpoint classes recorded). Asked at the moment its loop is told to run for ever - the first
+    moment a request can be answered - so that everything the process does before that is in."""
+    import trader.trader_service as trader_service
+    import trader.trading.trading_runtime as trading_runtime
+    from trader_connect_harness import Stage
+    before = _what_serves(TraderServiceApi)
+    stage = Stage(tmp_path, monkeypatch)
+    recorder = trading_runtime.RPCServer                    # the stage's stand-in for the RPC server ...
+
+    class KeepsItsHandler(recorder):                        # ... keeping what it serves where the real one does:
+        def __init__(self, *args, **kwargs):                # a start can reach the handler through its server
+            super().__init__(*args, **kwargs)
+            self.instance = self.arguments['instance']
+
+    monkeypatch.setattr(trading_runtime, 'RPCServer', KeepsItsHandler)
+    seen: Dict[str, Any] = {}
+
+    async def at_the_first_moment_a_request_can_be_answered():
+        seen['after'] = _what_serves(TraderServiceApi)
+        seen['handed'] = stage.endpoint('RPCServer').arguments['instance']
+
+    try:
+        ended = stage.serve(trader_service, at_the_first_moment_a_request_can_be_answered,
+                            simulation=False, debug=False, config=stage.write_config())
+        trader, log, killed = stage.trader, list(stage.log), stage.killed
+    finally:
+        stage.close()
+        _put_back(TraderServiceApi, before)
+    assert ended.code == 0 and ended.error is None and killed == [], (ended, killed)
+    assert log.index('construct:RPCServer') < log.index('RPCServer.serve') < log.index('loop.run_forever')
+    assert trader.zmq_rpc_server.instance is seen['handed']         # reachable through the server, as in production
+    _still_what_the_source_defines(TraderServiceApi, before, seen['after'], seen['handed'], trader)
+
+
+def test_when_the_strategy_service_has_built_its_server_its_handler_is_still_what_the_source_defines(
+        tmp_path, monkeypatch):
+    """``StrategyRuntime``, built by its real constructor, and its real ``connect()`` - where the
+    server is built. The three ZMQ endpoint classes are recorded; nothing is bound."""
+    import trader.strategy.strategy_runtime as runtime_module
+    built: Dict[str, List[Any]] = {}
+
+    def recording(kind: str):
+        class Endpoint:
+            def __class_getitem__(cls, item):
+                return cls
+
+            def __init__(self, *args, **kwargs):
+                assert not args, f'{kind} is built with keywords'
+                self.instance = kwargs.get('instance')      # where the real server keeps what it serves
+                built.setdefault(kind, []).append(self)
+        return Endpoint
+
+    for kind in ('RPCClient', 'RPCServer', 'MessageBusClient'):
+        monkeypatch.setattr(runtime_module, kind, recording(kind))
+    for variable in ('MMR_AUTO_EXECUTE_DISABLED', 'MMR_AUTO_EXECUTE_LIVE', 'MMR_GAUNTLET_ENFORCE'):
+        monkeypatch.delenv(variable, raising=False)
+    before = _what_serves(StrategyServiceApi)
+    runtime = StrategyRuntime(
+        ib_server_address='127.0.0.1', ib_server_port=7497, strategy_runtime_ib_client_id=7,
+        duckdb_path=str(tmp_path / 'trading.duckdb'), universe_library='Universes',
+        zmq_pubsub_server_address='tcp://127.0.0.1', zmq_pubsub_server_port=1,
+        zmq_rpc_server_address='tcp://127.0.0.1', zmq_rpc_server_port=1,
+        zmq_strategy_rpc_server_address='tcp://127.0.0.1', zmq_strategy_rpc_server_port=1,
+        zmq_messagebus_server_address='tcp://127.0.0.1', zmq_messagebus_server_port=1,
+        strategies_directory=str(tmp_path / 'strategies'), strategy_config_file=str(tmp_path / 'strategy_runtime.yaml'),
+        history_duckdb_path=str(tmp_path / 'history.duckdb'), strategy_isolate_callbacks=False)
+    try:
+        runtime.connect()
+        after = _what_serves(StrategyServiceApi)
+    finally:
+        runtime._history_pool.shutdown(wait=False)
+        journal = getattr(getattr(getattr(runtime, 'auto_executor', None), 'intents', None), 'journal', None)
+        if journal is not None:
+            journal.close()
+        _put_back(StrategyServiceApi, before)
+    (server,) = built['RPCServer']
+    assert runtime.zmq_strategy_rpc_server is server and server.instance is not None
+    _still_what_the_source_defines(StrategyServiceApi, before, after, server.instance, runtime)
+
+
+def test_when_the_data_service_starts_its_server_its_handler_is_still_what_the_source_defines(tmp_path, monkeypatch):
+    """``DataService.start_server()`` as written, up to the point where it would wait for ever:
+    its own loop (not made the thread's), the RPC server recorded, no signal handler installed."""
+    import trader.data_service as data_service
+    built: List[Any] = []
+    loops: List[asyncio.AbstractEventLoop] = []
+    signals: List[int] = []
+
+    class Server:
+        def __init__(self, *args, **kwargs):
+            assert not args, 'the server is built with keywords'
+            self.arguments, self.served = kwargs, 0
+            self.instance = kwargs['instance']              # where the real server keeps what it serves
+            built.append(self)
+
+        async def serve(self):
+            self.served += 1
+
+        def close(self):
+            pass
+
+    class AsyncioOfOneStart:
+        """What ``data_service`` sees as ``asyncio`` for the length of one start."""
+
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+        @staticmethod
+        def new_event_loop():
+            loop = asyncio.new_event_loop()
+            loop.add_signal_handler = lambda sig, *rest: signals.append(sig)    # type: ignore[method-assign]
+            loops.append(loop)
+            return loop
+
+        @staticmethod
+        def set_event_loop(loop):
+            pass                                    # the thread of the test keeps the loop it had
+
+        @staticmethod
+        async def sleep(delay, result=None):
+            raise asyncio.CancelledError            # "run until cancelled": cancelled at the first wait
+
+    monkeypatch.setattr(data_service, 'RPCServer', Server)
+    monkeypatch.setattr(data_service, 'asyncio', AsyncioOfOneStart())
+    before = _what_serves(DataServiceApi)
+    service = data_service.DataService(duckdb_path=str(tmp_path / 'data.duckdb'), zmq_data_rpc_server_port=1)
+    try:
+        service.start_server()
+        after = _what_serves(DataServiceApi)
+    finally:
+        for loop in loops:
+            loop.close()
+        _put_back(DataServiceApi, before)
+    (server,) = built
+    assert server.served == 1 and len(loops) == 1 and len(signals) == 2
+    _still_what_the_source_defines(DataServiceApi, before, after, server.instance, service)
+
+
+def test_a_start_that_puts_something_under_an_endpoints_name_is_seen_and_undone(monkeypatch):
+    """Guard the guard for the three tests above, on a handler class in a module of its own: each
+    way a start can change what a request runs is reported by name, and ``_put_back`` leaves no
+    trace of it."""
+    import sys
+    import types
+    from trader.messaging import clientserver
+
+    module = types.ModuleType('wp04_a_handler_module')
+    exec("from trader.messaging.clientserver import RPCHandler, rpcmethod\n\n\n"
+         "def _routed(trader, contract):\n    return trader.routable_contract(contract)\n\n\n"
+         "class Api(RPCHandler):\n    def __init__(self, trader):\n        self.trader = trader\n\n"
+         "    @rpcmethod\n    def get_status(self):\n        return self.trader.status()\n", vars(module))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    Api = module.Api
+    assert inspect.getmodule(Api) is module
+    original, helper = vars(Api)['get_status'], module._routed
+
+    def timed(api):
+        return original(api)
+    vars(timed).update(vars(original))                      # the marker travels, and is never spelled
+    assert timed._is_rpc_method is True                     # type: ignore[attr-defined]
+
+    def a_wrapper_on_the_class():
+        Api.get_status = timed
+
+    def an_endpoint_more():
+        Api.cancel_everything = timed
+
+    def a_helper_of_the_module_replaced():
+        module._routed = timed
+
+    def a_builtins_name_in_the_module():
+        module.getattr = timed
+
+    def a_hook_on_the_base_class():
+        clientserver.RPCHandler.__getattr__ = lambda api, name: timed       # type: ignore[attr-defined]
+
+    for change, reported in [(a_wrapper_on_the_class, ['the class: get_status']),
+                             (an_endpoint_more, ['the class: cancel_everything']),
+                             (a_helper_of_the_module_replaced, ['its module: _routed']),
+                             (a_builtins_name_in_the_module, ['its module: getattr']),
+                             (a_hook_on_the_base_class, ['the base class: __getattr__'])]:
+        before = _what_serves(Api)
+        try:
+            change()
+            assert _replaced(before, _what_serves(Api)) == reported, change.__name__
+        finally:
+            _put_back(Api, before)
+        assert _replaced(before, _what_serves(Api)) == [], change.__name__
+    assert vars(Api)['get_status'] is original and module._routed is helper and 'getattr' not in vars(module)
+    assert set(vars(clientserver.RPCHandler)) - _CLASS_BOOKKEEPING == {'rpcmethod'}
+
+    # The servers of the three starts are stand-ins that bind nothing. A start can reach its handler
+    # through the server it built, so each stand-in keeps the handler where the REAL server does.
+    handler = Api(object())
+    real = clientserver.RPCServer(instance=handler, zmq_rpc_server_port=1)
+    try:
+        assert [name for name, value in vars(real).items() if value is handler] == ['instance']
+    finally:
+        real.ctx.term()
+
+    # ... and what the server is handed, on one of the real classes
+    held, service = _what_serves(TraderServiceApi), object()
+    _still_what_the_source_defines(TraderServiceApi, held, held, TraderServiceApi(service), service)
+    shadowed = TraderServiceApi(service)
+    shadowed.get_status = timed                             # on the OBJECT: the dispatcher finds it there first
+    assert getattr(shadowed, 'get_status') is timed
+    with pytest.raises(AssertionError, match='get_status'):
+        _still_what_the_source_defines(TraderServiceApi, held, held, shadowed, service)
+    with pytest.raises(AssertionError, match='holds'):      # the handler of another service object
+        _still_what_the_source_defines(TraderServiceApi, held, held, TraderServiceApi(object()), service)
+    with pytest.raises(AssertionError, match='was handed a StrategyServiceApi'):
+        _still_what_the_source_defines(TraderServiceApi, held, held, StrategyServiceApi(service), service)
+    with pytest.raises(AssertionError, match='the class: get_status'):
+        _still_what_the_source_defines(
+            TraderServiceApi, held, dict(held, **{'the class': dict(held['the class'], get_status=timed)}),
+            TraderServiceApi(service), service)
 
 
 # Builtins that hand back an object nobody named, or run text: `locals()['self']`, `super()`.
