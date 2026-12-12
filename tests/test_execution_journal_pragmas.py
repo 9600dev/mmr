@@ -24,6 +24,7 @@ the 1,777 tests of the 77 files that use the journal.
     other service (tests/invariants/test_sidecar_two_connections.py holds the
     consequence; here is the mechanism, deterministically, on one thread).
 """
+import contextlib
 import os
 import sqlite3
 import sys
@@ -940,3 +941,278 @@ def test_close_ends_the_connection_and_may_be_called_twice(tmp_path):
     with pytest.raises(sqlite3.ProgrammingError):
         with journal.transaction():
             pass
+
+
+# ── a transaction that does not begin, and one that cannot be undone ─────────
+#
+# Every ending above is of a transaction that BEGAN and was then committed or
+# rolled back. The one the order path is written against is neither: its
+# BEGIN is refused - `database is locked`, the other service had the write
+# lock for longer than the busy wait. The test of that refusal further up
+# makes the call again from the SAME thread, and the journal's lock is
+# re-entrant: that thread is let in whether the lock was let go or not. With
+# the lock kept when the BEGIN is refused (one hold exactly as shipped, but
+# let go after the body alone) this file passed eight runs in eight and its
+# package with it; in a service, ONE refused call then leaves every other
+# thread waiting for the journal for good - measured on a pool of three, as
+# `asyncio.to_thread` uses: five seconds after the other connection had let
+# go, the calls made on the two other threads were still waiting. Every later
+# journal step of the order path, exits included.
+#
+# So here the journal is looked at from ANOTHER thread after a transaction
+# that never began: refused the write lock; interrupted while it waited for
+# it; asked for when the journal had been closed (the BEGIN is refused, and
+# so is the ROLLBACK that follows it). And after one that began and could not
+# be undone without an error. The neighbours of the lock that is kept, each
+# of which passed this file as it was: one let go when the BEGIN fails as an
+# `OperationalError` and kept when it fails any other way; one let go BEFORE
+# the rollback that follows a refused BEGIN, which then undoes what the next
+# thread has written; one kept when the ROLLBACK itself raises.
+
+@contextlib.contextmanager
+def _a_worker_that_stays(journal, intent_id):
+    """One journal call - a claim of `intent_id` - made on a thread of its
+    own, which then stays ALIVE for as long as the block lasts, as a worker of
+    the services' thread pool does. Yields what the call was told ({} when it
+    has been waiting for the journal for a minute).
+
+    A thread that has ENDED is no use for asking who holds the journal: the
+    lock knows its owner by thread identity, an identity is given out again
+    once its thread is gone, and the thread that gets it is let in as the
+    owner. (Measured while these tests were written: of 2,000 re-entrant
+    locks kept by a thread that then ended, the next thread to be started
+    was let in to 1,744.)"""
+    told, was_told, leave = {}, threading.Event(), threading.Event()
+
+    def call():
+        try:
+            with journal.transaction() as conn:
+                conn.execute(_A_CLAIM, (intent_id,))
+            told[intent_id] = 'written'
+        except BaseException as ex:        # reported to the test thread, which decides
+            told[intent_id] = (type(ex).__name__, ex.args)
+        was_told.set()
+        leave.wait(120)
+
+    worker = threading.Thread(target=call, name=intent_id, daemon=True)
+    worker.start()
+    try:
+        was_told.wait(60)
+        yield told
+    finally:
+        leave.set()
+        worker.join(5)
+
+
+def test_a_transaction_that_was_refused_the_write_lock_keeps_no_other_thread_out_of_the_journal(tmp_path):
+    """One call is refused the write lock, on a thread of its own - as the
+    services make their journal calls. Asked from another thread, the journal
+    is free afterwards; and once the other service has let go, a transaction
+    another thread asks for is made. A lock that is not let go when the BEGIN
+    is refused leaves every other thread of the service waiting from the
+    first `database is locked` on."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    holder = _other_connection(journal)
+    try:
+        with journal.transaction() as conn:
+            conn.execute('PRAGMA busy_timeout=20')
+        holder.execute('BEGIN IMMEDIATE')
+        with _a_worker_that_stays(journal, 'refused') as told:
+            assert told == {'refused': ('OperationalError', ('database is locked',))}, told
+            assert _another_thread_could_take(journal._lock), (
+                'the journal was still held after a transaction that was refused the write lock: every other '
+                'thread of the service waits for it from here on')
+            holder.execute('ROLLBACK')             # the other service is done
+            with _a_worker_that_stays(journal, 'later') as told_later:
+                assert told_later == {'later': 'written'}, (
+                    f'a transaction asked for by another thread, after one was refused the write lock and the '
+                    f'other service had let go of it, was told {told_later.get("later", "nothing: it waits")!r}')
+        assert holder.execute('SELECT intent_id FROM execution_intents').fetchall() == [('later',)]
+    finally:
+        holder.close()
+        journal._finalizer()               # not `close`: a thread that ended holding the journal would keep it out
+
+
+def test_a_transaction_asked_for_on_a_closed_journal_is_refused_and_keeps_no_other_thread_out(tmp_path):
+    """After `close` the BEGIN is refused - and so is the ROLLBACK that
+    follows a refused BEGIN: `Cannot operate on a closed database`, twice.
+    The thread that was told so has let go of the journal, and the next one
+    to ask is told the same, there and then. A lock kept when the BEGIN fails
+    with anything but `database is locked`, or when the rollback itself
+    raises, leaves that next thread waiting for a journal nobody will let go
+    of - a service that is being stopped, and does not stop."""
+    journal = ExecutionJournal(str(tmp_path / 'mmr.duckdb'))
+    journal.close()
+    with _a_worker_that_stays(journal, 'first') as told:
+        assert [refusal[0] for refusal in told.values()] == ['ProgrammingError'], told
+        assert _another_thread_could_take(journal._lock), (
+            'the journal was still held after a transaction that was asked for when it had been closed: the next '
+            'thread to ask waits for it instead of being told that it is closed')
+        with _a_worker_that_stays(journal, 'second') as told_second:
+            assert [refusal[0] for refusal in told_second.values()] == ['ProgrammingError'], (
+                f'the next thread to ask a closed journal for a transaction was told '
+                f'{told_second.get("second", "nothing: it waits")!r}')
+
+
+class _ItsNextBeginIsInterrupted:
+    """The journal's connection, whose next BEGIN is interrupted before
+    SQLite has been asked for anything: the service is being stopped while a
+    call waits for the write lock."""
+
+    def __init__(self, connection):
+        self._connection, self._interrupted = connection, False
+
+    def execute(self, sql, *parameters):
+        if not self._interrupted and sql.lstrip().upper().startswith('BEGIN'):
+            self._interrupted = True
+            raise KeyboardInterrupt('the service is being stopped')
+        return self._connection.execute(sql, *parameters)
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+class _ItsNextRollbackFails:
+    """The journal's connection, whose next ROLLBACK undoes the transaction
+    and is then reported as failed - the transaction is over, as it is after
+    any ROLLBACK, and its caller is handed an error from the rollback."""
+
+    def __init__(self, connection):
+        self._connection, self._failed = connection, False
+
+    def rollback(self):
+        self._connection.rollback()
+        if not self._failed:
+            self._failed = True
+            raise sqlite3.OperationalError('disk I/O error')
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+
+# How a transaction fails to begin, or to be undone cleanly -> whether its
+# body runs at all, and what its caller may be told (for the last two: the
+# error that made it fail, or the rollback's - which of them is not the rule).
+_A_TRANSACTION_FAILS = {
+    'is refused the write lock': (False, [('OperationalError', ('database is locked',))]),
+    'is interrupted while it waits for the write lock': (
+        False, [('KeyboardInterrupt', ('the service is being stopped',))]),
+    'raises, and its rollback fails': (
+        True, [('KeyError', ('decided against it',)), ('OperationalError', ('disk I/O error',))]),
+    'has its commit fail, and then its rollback': (
+        True, [('OperationalError', ('database or disk is full',)), ('OperationalError', ('disk I/O error',))]),
+}
+
+
+@example([], 'is refused the write lock')
+@example(['writes'], 'is refused the write lock')
+@example(['writes'], 'is interrupted while it waits for the write lock')
+@example(['writes'], 'raises, and its rollback fails')
+@example(['reads'], 'raises, and its rollback fails')
+@example(['writes'], 'has its commit fail, and then its rollback')
+@settings(max_examples=30, deadline=None, suppress_health_check=list(HealthCheck))
+@given(st.lists(st.sampled_from(['reads', 'writes']), max_size=3), st.sampled_from(sorted(_A_TRANSACTION_FAILS)))
+def test_a_thread_let_in_the_moment_a_failed_transaction_lets_go_of_the_journal_keeps_what_it_writes(body, ending):
+    """For ALL bodies of up to three reads and writes, and each way a
+    transaction fails without having been committed or cleanly rolled back -
+    it is refused the write lock; it is interrupted while it waits for it;
+    its body raises and the ROLLBACK then fails; its COMMIT fails and then
+    the ROLLBACK: the first thread LETS GO of the journal. The moment it
+    does, the other service lets go of the write lock and a second thread
+    begins a transaction on the shared connection and writes its row; it is
+    still inside when the first thread's caller has been told, and commits
+    afterwards. The second caller is told its write succeeded and the row is
+    in the file; the first is told that its transaction did not happen, and
+    nothing of it is in the file.
+
+    A lock that is kept leaves the second thread - every other thread of the
+    service - waiting for good. One that is let go before the first thread
+    is done with the connection has its rollback undo what the second thread
+    wrote, which the second is then told was written."""
+    its_body_runs, first_may_be_told = _A_TRANSACTION_FAILS[ending]
+    with tempfile.TemporaryDirectory() as directory:
+        journal = ExecutionJournal(os.path.join(directory, 'mmr.duckdb'))
+        committed = _other_connection(journal)
+        other_service = sqlite3.connect(journal.path, timeout=0, isolation_level=None, check_same_thread=False)
+        with journal.transaction() as conn:
+            conn.execute('PRAGMA busy_timeout=20')
+        ran, told, let_go_when_it_had_run = [], {}, []
+        journal._connection.set_trace_callback(
+            lambda statement: ran.append((threading.current_thread().name, statement.split()[0])))
+        if ending == 'is refused the write lock':
+            other_service.execute('BEGIN IMMEDIATE')
+        elif ending == 'is interrupted while it waits for the write lock':
+            journal._connection = _ItsNextBeginIsInterrupted(journal._connection)
+        elif ending == 'raises, and its rollback fails':
+            journal._connection = _ItsNextRollbackFails(journal._connection)
+        else:
+            journal._connection = _ItsNextRollbackFails(_ItsNextCommitFails(journal._connection))
+        second_is_inside_or_has_ended, second_may_go_on = threading.Event(), threading.Event()
+
+        def second_transaction():
+            try:
+                with journal.transaction() as conn:
+                    conn.execute(_A_CLAIM, ('asked',))
+                    second_is_inside_or_has_ended.set()
+                    assert second_may_go_on.wait(120), 'the test never let the second thread go on'
+                told['second'] = 'written'
+            except BaseException as ex:        # reported to the test thread, which decides
+                told['second'] = (type(ex).__name__, ex.args)
+            finally:
+                second_is_inside_or_has_ended.set()
+
+        second = threading.Thread(target=second_transaction, name='second', daemon=True)
+
+        def let_go(name):
+            if name == 'first' and not let_go_when_it_had_run:
+                let_go_when_it_had_run.append(len(ran))
+                if other_service.in_transaction:
+                    other_service.execute('ROLLBACK')      # the other service is done
+                second.start()
+                second_is_inside_or_has_ended.wait(60)
+
+        journal._lock = _WatchedLock(journal._lock, let_go=let_go)
+
+        def first_transaction():
+            try:
+                with journal.transaction() as conn:
+                    told['its body'] = 'ran'
+                    for index, step in enumerate(body):
+                        if step == 'reads':
+                            conn.execute('SELECT count(*) FROM execution_intents').fetchone()
+                        else:
+                            conn.execute(_A_CLAIM, (f'held-{index}',))
+                    if ending == 'raises, and its rollback fails':
+                        raise KeyError('decided against it')
+                told['first'] = 'returned'
+            except BaseException as ex:        # reported to the test thread, which decides
+                told['first'] = (type(ex).__name__, ex.args)
+
+        first = threading.Thread(target=first_transaction, name='first', daemon=True)
+        try:
+            first.start()
+            first.join(120)                # its caller has been told: whatever it does on the connection, it has done
+            second_may_go_on.set()
+            if second.ident is not None:
+                second.join(60)
+            assert not first.is_alive() and not second.is_alive(), 'a transaction never came to an end'
+            journal._connection.set_trace_callback(None)
+
+            assert let_go_when_it_had_run, (
+                f'the first thread never let go of the journal after its transaction {ending}; its caller was told '
+                f'{told.get("first")!r}, and every other thread of the service waits for the journal from here on')
+            assert told.get('first') in first_may_be_told and ('its body' in told) == its_body_runs, (
+                f'a transaction that {ending}: its caller was told {told.get("first")!r}'
+                f'{", and its body ran" if "its body" in told else ""}')
+            on_file = committed.execute('SELECT intent_id FROM execution_intents ORDER BY intent_id').fetchall()
+            after_it_let_go = [statement for thread, statement in ran[let_go_when_it_had_run[0]:] if thread == 'first']
+            assert told.get('second') == 'written' and on_file == [('asked',)] and not after_it_let_go, (
+                f'a thread that began its transaction the moment the first let go of the journal was told '
+                f'{told.get("second")!r}, and the file holds {on_file}: having let go, the first thread ran '
+                f'{after_it_let_go} on the shared connection')
+            assert [statement for thread, statement in ran if thread == 'second'] == ['BEGIN', 'INSERT', 'COMMIT']
+        finally:
+            second_may_go_on.set()
+            committed.close()
+            other_service.close()
+            journal._finalizer()           # not `close`: a thread that ended holding the journal would keep it out
