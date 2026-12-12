@@ -1504,9 +1504,10 @@ async def test_without_the_requirement_no_proposal_is_read(tmp_path, monkeypatch
 
 # --------------------------------------------------------------------------- 2. properties
 
-# 120 examples each: three times what these two properties ran before each request also drew an
-# approver key, so that the requests WITHOUT one are as many as they were.
-_HARNESS = settings(max_examples=120, deadline=None,
+# 60 examples for each family of approver keys (see _KEY_FAMILIES): the family in which no request
+# carries a key is the two properties as they ran before a key was ever sent, with half as many
+# examples again. Two test items each instead of one of 120, so that none runs long on a busy machine.
+_HARNESS = settings(max_examples=60, deadline=None,
                     suppress_health_check=[HealthCheck.too_slow, HealthCheck.data_too_large])
 
 _REQUEST_SIDE = sorted(label for label, item in PERTURBATIONS.items()
@@ -1519,6 +1520,10 @@ _REQUEST_SIDE = sorted(label for label, item in PERTURBATIONS.items()
 _NO_KEY_ARGUMENT: Any = object()
 _ANY_KEY = st.sampled_from([_NO_KEY_ARGUMENT, '', APPROVER_KEY, APPROVER_KEY, SOMEBODY_ELSES_KEY])
 _ANY_TIER = st.sampled_from([TIER_OFF, TIER_UNDER_THE_ORDER, TIER_OVER_THE_ORDER])
+_KEY_FAMILIES = {
+    'no request carries a key': st.just(_NO_KEY_ARGUMENT),
+    'each request carries any key or none': _ANY_KEY,
+}
 
 
 def _carrying(request: Dict[str, Any], key: Any) -> Dict[str, Any]:
@@ -1546,12 +1551,14 @@ def _differing(pid, proposal: TradeProposal, labels, key: Any = _NO_KEY_ARGUMENT
     return request
 
 
-@given(labels=st.sets(st.sampled_from(sorted(PERTURBATIONS)), min_size=1, max_size=6),
-       action=st.sampled_from(['BUY', 'SELL']), key=_ANY_KEY, tier=_ANY_TIER)
+@pytest.mark.parametrize('keys', list(_KEY_FAMILIES))
+@given(data=st.data(), labels=st.sets(st.sampled_from(sorted(PERTURBATIONS)), min_size=1, max_size=6),
+       action=st.sampled_from(['BUY', 'SELL']), tier=_ANY_TIER)
 @_HARNESS
-def test_any_set_of_perturbations_opens_nothing(labels, action, key, tier):
+def test_any_set_of_perturbations_opens_nothing(keys, data, labels, action, tier):
     """For ALL non-empty sets of differences from the approved order: nothing reaches the broker
     - whatever approver key the request carries, and whether or not the notional tier asks for one."""
+    key = data.draw(_KEY_FAMILIES[keys], label='the approver key')
     with tempfile.TemporaryDirectory(prefix='wp04-match-') as directory:
         trader = _keyed(_approval_trader(directory, rates={'AUD': 0.65}), tier)
         trader.proposal_ttl = DAY
@@ -1567,14 +1574,15 @@ def test_any_set_of_perturbations_opens_nothing(labels, action, key, tier):
             _close(trader)
 
 
-@given(sequence=st.lists(st.tuples(st.sets(st.sampled_from(_REQUEST_SIDE), max_size=2), _ANY_KEY),
-                         min_size=1, max_size=6),
-       action=st.sampled_from(['BUY', 'SELL']))
+@pytest.mark.parametrize('keys', list(_KEY_FAMILIES))
+@given(data=st.data(), action=st.sampled_from(['BUY', 'SELL']))
 @_HARNESS
-def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_order(sequence, action):
+def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_order(keys, data, action):
     """For ALL sequences of submissions under ONE approved proposal, each of them the
     approved order or the approved order with any of the request-side differences above,
-    and each carrying no approver key, the server's key or somebody else's.
+    and each carrying an approver key of the family the test runs for: none at all (the
+    property as it ran before a key was ever sent), or any - no key, the server's key or
+    somebody else's, drawn for each submission on its own.
 
     The broker is sent the approved order if and only if some submission is
     exactly it - and then once, however often it is repeated and whatever is
@@ -1589,6 +1597,8 @@ def test_under_one_approval_any_sequence_of_requests_places_at_most_the_exact_or
     approved one, and the approved order sent again with another key is the
     same intent, not a second order.
     """
+    sequence = data.draw(st.lists(st.tuples(st.sets(st.sampled_from(_REQUEST_SIDE), max_size=2), _KEY_FAMILIES[keys]),
+                                  min_size=1, max_size=6), label='the submissions, each with its key')
     with tempfile.TemporaryDirectory(prefix='wp04-sequence-') as directory:
         trader = _keyed(_approval_trader(directory, rates={'AUD': 0.65}), TIER_OFF)
         try:
