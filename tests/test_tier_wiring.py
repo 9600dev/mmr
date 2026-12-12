@@ -939,6 +939,46 @@ async def test_an_add_of_the_positions_own_size_under_the_threshold_needs_no_key
     assert record.metadata.get('exit_class') is None
 
 
+# What the tier asks is `Trader.order_reduces_exposure`, and what the order
+# paths and the proposal gate ask about an order that may cross the position
+# is `Trader.split_for_order`. Every gate that exempts an exit asks one of
+# the two - the trading filter, the leverage check, the risk gate with its
+# cap, the approval requirement, this tier - so a wrong answer there is a
+# wrong answer at every one of them, with the tier switched on or off. With
+#
+#     a BUY of exactly the position's size is "its close"    (in order_reduces_exposure)
+#
+# every pinned line of this package's nine test files passed, and nothing
+# pinned in thirty test files around it that touch exit classification and
+# the gates told it from the unchanged code (measured in the second
+# follow-up, 2026-12-12; an order that doubles a long then goes out past the
+# cap and past the tier). The examples above catch it through the tier, and
+# tests/invariants/test_gate_valuation.py through the cap; this says it
+# where it is decided.
+
+@pytest.mark.parametrize(('held', 'action', 'quantity', 'reducing'), [
+    # the position's own size: its close against the position, an opening on its side
+    (10, 'SELL', 10, 10.0), (10, 'BUY', 10, 0.0),
+    (-11, 'BUY', 11, 11.0), (-11, 'SELL', 11, 0.0),
+    # ... as beside a larger position and beside a smaller one, which the order crosses
+    (500, 'SELL', 11, 11.0), (500, 'BUY', 11, 0.0),
+    (-4, 'BUY', 11, 4.0), (-4, 'SELL', 11, 0.0),
+    # ... and from flat no share reduces anything
+    (0, 'BUY', 10, 0.0), (0, 'SELL', 10, 0.0),
+])
+def test_what_reduces_the_position_goes_by_the_side_of_the_order_and_not_by_its_size(
+        desk, held, action, quantity, reducing):
+    """The two answers every gate's exit exemption rests on, read from the
+    real position rows (which also hold five million shares of another
+    account): an order reduces only AGAINST the position, and of an order that
+    crosses it only the shares up to the position's size do."""
+    trader = desk(positions=[(stock(), held)])
+    assert trader.order_reduces_exposure(stock(), action, quantity) is (reducing > 0)
+    plan = trader.split_for_order(stock(), action, quantity)
+    assert (plan.reduce_qty, plan.open_qty) == (reducing, quantity - reducing)
+    assert trader._opening_exposure_quantity(stock(), action, quantity) == quantity - reducing
+
+
 @BOTH_PATHS
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('held', 'action', 'under', 'over', 'figure'), [
