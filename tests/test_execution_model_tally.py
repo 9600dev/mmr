@@ -1493,7 +1493,7 @@ class Hooked:
         self.order_path.write_text('COMMITTED\n')
         (self.root / '.gitignore').write_text('ran.txt\n')
         self.git('add', '.')
-        self.git('commit', '--quiet', '--no-verify', '-m', 'the tree')
+        self.git('commit', '--quiet', '-m', 'the tree')         # (a repository of its own: no hook is installed in it)
 
     def git(self, *arguments) -> str:
         return subprocess.run(['git', *arguments], cwd=self.root, env=self.env, capture_output=True, text=True,
@@ -1543,7 +1543,7 @@ def test_the_hook_is_run_whether_or_not_a_file_is_staged_and_whatever_form_the_c
     line = '        pass_filenames: false\n        always_run: true\n        stages: [manual]\n'
     assert config.read_text().count(line) == 1
     config.write_text(config.read_text().replace(line, line.replace('        always_run: true\n', '')))
-    hooked.git('commit', '--quiet', '--no-verify', '-am', 'the hook as it was')
+    hooked.git('commit', '--quiet', '-am', 'the hook as it was')
     status, said, ran = hooked.run('execution-model-tier2', '--hook-stage', 'manual', '--verbose')
     assert status == 0 and ran is None and '(no files to check)Skipped' in said, said
 
