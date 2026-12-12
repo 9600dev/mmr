@@ -209,7 +209,7 @@ other commands of the table (the default suite, the kill matrix, the reach ledge
 | What | Command | Cost (section 4.1) |
 |---|---|---|
 | Tier 1, and the harness's own tests | the default suite: `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | part of the suite |
-| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 108 to 116 minutes of CPU; 32 to 75 minutes in four processes, by the load |
+| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 108 to 119 minutes of CPU; 32 to 75 minutes in four processes, by the load |
 | The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose` | the same |
 | Which process would run what | `scripts/run_execution_model.sh --plan` | none |
 | A part of a tier | `scripts/run_execution_model.sh tier2 --only tests/test_execution_model.py -- -k out-of-a-long` | by what is asked |
@@ -297,7 +297,7 @@ running.
 <!-- COST: measured -->
 | Run | Processes | Wall clock | CPU |
 |---|---|---|---|
-| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 32 to 75 minutes each | 108 to 116 minutes between them |
+| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 32 to 75 minutes each | 108 to 119 minutes between them |
 <!-- /COST -->
 
 Those are the whole runs that were measured. The CPU moves by a few minutes between them,
@@ -311,15 +311,17 @@ doing:
 | the review's | 40 to 60 | 41 to 44 minutes | 112 minutes |
 | the fourth, with the processes under a HOME of their own | 31 to 73 | 47 to 49 minutes | 112 minutes |
 | the second review's, through pre-commit as the table above gives the command | 60 to 100 | 73 to 75 minutes | 116 minutes |
+| the sixth, on the commit that answers that review (the load is the one-minute average, read every minute) | 34 to 164 | 72 to 74 minutes | 119 minutes |
 
 **Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
 hour.** A run is 690 tests (the same five files are 532 tests in tier 1, as the default
-suite runs them), and 221,264 to 221,269 judgments in 20,410 or 20,411 worlds with 55,513
-to 55,515 order frames on the wire (a test that measures a cost repeats
+suite runs them), and 221,264 to 221,274 judgments in 20,410 to 20,412 worlds with 55,513
+to 55,516 order frames on the wire (a test that measures a cost repeats
 itself on a loaded machine, so the totals move by a handful between runs and by nothing
-else). The third and the fourth of those runs have the same digest, under other hash
-seeds and another HOME; and what was *said* (the counts under `answered`, `over` and
-`stood`: section 5) was the same in every run whose tally was kept. Of the tests' own
+else). Every one of those runs whose tally was kept (all but the second) has the same
+digest, from the first to the last, under other hash seeds and another HOME; and what was
+*said* (the counts under `answered`, `over` and `stood`, and so the second digest:
+section 5) was the same in every one of them. Of the tests' own
 elapsed time, added up over the four processes, the exploration is 96 to 231 minutes, the
 single-step product 27 to 61, the chokepoint table 8 to 15, and the pinned sequences and
 the SDK bridge under a minute each.
