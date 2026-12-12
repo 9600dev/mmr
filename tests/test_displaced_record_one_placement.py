@@ -38,7 +38,9 @@ sequences of requests. This file holds what the repair itself could get wrong:
      ``AutoExecutor``;
   4. the restore - two exits, and three, that cannot all go back;
   5. the position-crossing order - two passes through the chokepoint, one
-     placement, through both doors and whatever becomes of its opening half.
+     placement, through both doors and whatever becomes of its opening half;
+  6. two requests at once - a close that ARRIVES while another task owns the
+     order lock is a placement of its own, not a half of the other's.
 
 Real stack throughout (tests/staged_broker.py): RPC entry, Trader, chokepoint,
 reduction coordination, the durable intent journal; two instruments are held.
@@ -1006,5 +1008,198 @@ async def test_a_position_crossing_order_that_cancelled_nothing_names_nothing(tm
         assert result.is_success(), result.error
         assert _sent(stack) == [('AUDIT', 'MKT', 'SELL', 3.0), ('AUDIT', 'MKT', 'SELL', 2.0)]
         assert not result.warnings and stack.broker.cancels == []
+    finally:
+        stack.close()
+
+
+# ---------------------------------------------------------------------------
+# 6. A request that waited for the order lock is a placement of its own
+# ---------------------------------------------------------------------------
+
+def _watch_the_start(trader):
+    """What the order lock looked like at the instant an expressive placement was entered:
+    one (the task that owned the lock, the task making the call) for every call from now on.
+    Nothing suspends between this note and the placement's own look at the owner."""
+    starts, place = [], trader.place_expressive_order
+
+    async def watched(*args, **kwargs):
+        starts.append((trader._order_lock_owner, asyncio.current_task()))
+        return await place(*args, **kwargs)
+
+    trader.place_expressive_order = watched
+    return starts
+
+
+async def _another_task_takes_the_order_lock(trader):
+    """A workflow in a task of its own that has the order lock and keeps it until it is told
+    to let go. Returns (the task, the event that lets go)."""
+    taken, let_go = asyncio.Event(), asyncio.Event()
+
+    async def workflow():
+        async with trader.serialized_orders():
+            taken.set()
+            await let_go.wait()
+
+    task = asyncio.create_task(workflow())
+    await taken.wait()
+    assert trader._order_lock_owner is task
+    return task, let_go
+
+
+async def _until(condition, task, what):
+    """Give the event loop one turn at a time until ``condition()`` holds. Every turn is
+    looked at, so the state is seen in the turn it comes about; a task that ends first, or
+    five seconds of waiting, is a failure of the test's premise, not a hang."""
+    deadline = asyncio.get_running_loop().time() + 5.0
+    while not condition():
+        assert not task.done() and asyncio.get_running_loop().time() < deadline, what
+        await asyncio.sleep(0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('outcome', ['placed'] + list(FAILURES))
+@pytest.mark.parametrize('door', list(EXPRESSIVE_DOORS))
+async def test_an_expressive_close_that_waited_for_the_lock_accounts_for_what_it_cancelled(
+        tmp_path, caplog, door, outcome):
+    """The RPC server runs every request in a task of its own and the order lock is held
+    across waits (the journal, the broker), so an approve, an executor's close or an
+    emergency close routinely ARRIVES while another task owns the lock. It waits; when it
+    gets the lock it is the outermost call of a placement of its own, and it accounts for
+    what it cancelled like any other: every exit named - warnings when the close went out,
+    the one sentence when it did not - nothing left on record, nothing for the next request
+    to throw away.
+
+    Only a call made by the task that ALREADY owns the lock is a half of a
+    position-crossing order, which leaves the report to its outer call. Told apart by "the
+    lock has an owner" alone, this close was taken for such a half: it answered as if it had
+    cancelled nothing and left its record to whoever came next (BUG-05 again, with a busy
+    server as the only condition)."""
+    stack = staged_stack(tmp_path, held=100, other_held=50)
+    trader, broker = stack.trader, stack.broker
+    try:
+        before = await _place_book(stack, 'two-exits', OPERATOR)
+        if outcome != 'placed':
+            _fail_the_close(broker, outcome)
+        other_task, let_go = await _another_task_takes_the_order_lock(trader)
+        starts = _watch_the_start(trader)
+        caplog.set_level(logging.ERROR)
+
+        request = asyncio.create_task(EXPRESSIVE_DOORS[door](stack, OPERATOR))
+        await _until(lambda: starts, request, 'the close never reached the expressive path')
+
+        # the hand-over: the close was made by one task while ANOTHER owned the order lock,
+        # and it is waiting - it has touched nothing
+        assert starts == [(other_task, request)] and other_task is not request
+        assert trader._order_lock_owner is other_task and not request.done()
+        assert broker.cancels == [] and len(broker.sent) == len(before)
+
+        let_go.set()
+        result = await request
+        await other_task
+
+        cancelled = [order_id for order_id in broker.cancels if order_id in before]
+        assert sorted(cancelled) == sorted(before)
+        if outcome == 'placed':
+            assert result.is_success(), result.error
+            assert len(result.warnings) == len(before)
+            assert all(names_order(result.warnings, order_id) for order_id in before)
+        else:
+            assert not result.is_success() and not result.warnings
+            assert str(result.error).count(' Working exit order(s) ') == 1
+            assert f' Working exit order(s) {cancelled} were CANCELLED to make room for this placement' in result.error
+            assert result.not_submitted is FAILURES[outcome][2]
+        assert starts == [(other_task, request)]                  # one call: no half of anything
+        assert _record(stack) == [] and _lock_is_free(stack)
+
+        # the request after it has nothing to throw away, and sends nothing
+        sent = len(broker.sent)
+        later = await stack.api.place_standalone_order(other(), 'SELL', 50, 'STP')        # no stop price
+        assert not later.is_success() and 'structurally malformed' in later.error
+        assert _sent(stack, sent) == [] and not any(names_order(later, order_id) for order_id in before)
+        assert _never_accounted_for(caplog) == []
+    finally:
+        stack.close()
+
+
+# What owns the order lock when the cover arrives: another request, in the task the RPC server
+# gave it -> (the request, the order it puts at the broker for AUDIT; None: it is no placement).
+OTHER_REQUESTS = {
+    'a-direct-close': (lambda stack: stack.api.place_order_simple(
+        audit(), 'SELL', equity_amount=None, quantity=100, limit_price=None, market_order=True),
+        ('AUDIT', 'MKT', 'SELL', 100.0)),
+    'a-protect': (lambda stack: stack.api.place_standalone_order(audit(), 'SELL', 100, 'TRAIL', trailing_percent=5.5),
+                  ('AUDIT', 'TRAIL', 'SELL', 100.0)),
+    'an-approve': (lambda stack: stack.api.place_expressive_order(audit(), 'SELL', 100, MARKET, algo_name=OPERATOR),
+                   ('AUDIT', 'MKT', 'SELL', 100.0)),
+    'an-emergency-close': (lambda stack: stack.api.emergency_close_position(
+        audit().conId, 100.0, OPERATOR, 'emergency:audit'), ('AUDIT', 'MKT', 'SELL', 100.0)),
+    'an-intent-scoped-snapshot': (lambda stack: stack.api.execution_snapshot('an-earlier-intent'), None),
+}
+COVERS = {
+    'approve': lambda stack: stack.api.place_expressive_order(
+        other(), 'BUY', 50, MARKET, algo_name=OPERATOR, client_intent_id='the-cover'),
+    'emergency': lambda stack: stack.api.emergency_close_position(other().conId, 50.0, OPERATOR, 'the-cover'),
+}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('door', list(COVERS))
+@pytest.mark.parametrize('held_by', list(OTHER_REQUESTS))
+async def test_two_requests_at_once_each_account_for_the_exits_they_cancelled_themselves(
+        tmp_path, caplog, held_by, door):
+    """The same with real requests on both sides, as the server sees them: 100 AUDIT held
+    with the operator's stop, 50 OTHER short with the operator's buy stop. One request is
+    already under way - a direct close of AUDIT, a `protect` that replaces its stop, an
+    approve, an emergency close, or an intent-scoped snapshot, which takes the order lock
+    without placing anything - when a cover of OTHER arrives through the expressive path.
+
+    Each reply names the exit ITS request cancelled and nothing of the other's; each stop is
+    cancelled once; the record is empty when both are done and the request after them
+    throws nothing away. (Found on the real stack with a direct close beside an approve: the
+    cover answered with no warnings and left the buy stop on record.)"""
+    the_other_request, its_order = OTHER_REQUESTS[held_by]
+    stack = staged_stack(tmp_path, held=100, other_held=-50)
+    trader, broker = stack.trader, stack.broker
+    try:
+        audit_stop = await _protect(stack)
+        buy_stop = await stack.api.place_standalone_order(other(), 'BUY', 50, 'STP', aux_price=23.5)
+        assert buy_stop.is_success(), buy_stop.error
+        cover_stop = buy_stop.obj.order.orderId
+        caplog.set_level(logging.ERROR)
+
+        first = asyncio.create_task(the_other_request(stack))
+        # it takes the order lock in its first turn and then waits, inside it, for its journal
+        await _until(lambda: trader._order_lock_owner is first, first, 'the other request never took the order lock')
+        assert broker.cancels == [] and len(broker.sent) == 2
+        starts = _watch_the_start(trader)
+        second = asyncio.create_task(COVERS[door](stack))
+        first_reply, cover = await asyncio.gather(first, second)
+
+        # the hand-over: the cover was made while the other request's task owned the order lock
+        assert starts == [(first, second)]
+        # the cover names the buy stop it cancelled, and nothing of AUDIT's
+        assert cover.is_success(), cover.error
+        (line,) = cover.warnings
+        assert f'cancelled working STP BUY 50 OTHER stop 23.5 (order {cover_stop})' in line
+        assert not names_order(cover, audit_stop)
+        # the other request: its own stop, and nothing of OTHER's
+        if its_order is None:
+            assert first_reply['orders_complete'] is True and broker.status(audit_stop) == 'Submitted'
+        else:
+            assert first_reply.is_success(), first_reply.error
+            (line,) = first_reply.warnings
+            assert f'cancelled working STP SELL 100 AUDIT stop 8.25 (order {audit_stop})' in line
+            assert not names_order(first_reply, cover_stop)
+        # at the broker: what each asked for, in the order they held the lock; each stop cancelled once
+        assert _sent(stack, 2) == ([its_order] if its_order else []) + [('OTHER', 'MKT', 'BUY', 50.0)]
+        assert broker.cancels == ([audit_stop] if its_order else []) + [cover_stop]
+        assert _record(stack) == [] and _lock_is_free(stack)
+
+        # the request after them has nothing to throw away, and sends nothing
+        sent = len(broker.sent)
+        later = await stack.api.place_standalone_order(other(), 'BUY', 10, 'STP')         # no stop price
+        assert not later.is_success() and 'structurally malformed' in later.error
+        assert _sent(stack, sent) == [] and not names_order(later, cover_stop) and not names_order(later, audit_stop)
+        assert _never_accounted_for(caplog) == []
     finally:
         stack.close()
