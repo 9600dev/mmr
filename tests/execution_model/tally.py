@@ -10,12 +10,24 @@ command; this is everything it knows.
 WHAT A TIER IS (``files_of``). The files of tier 1 as the default suite runs them
 (``seeds.SUITE``: the pinned sequences, the single-step product, the chokepoint table, the
 exploration and the SDK bridge; the same five the kill matrix runs against every seed), under
-``MMR_EXEC_MODEL_TIER``; and in the nightly tier the soak's file as well. The harness's own
-tests (the specification's, the loop's, the gateway's, the world's, the judge's, the reach
-ledger's, the kill matrix's wiring, this module's) are the default suite's and are of no
-tier. A test file that reads the tier and is run by no tier has to say why
-(``NOT_OF_A_TIER``); ``tests/test_execution_model_tally.py`` holds that against the tree, so
-a file that is added and wired to nothing is found.
+``MMR_EXEC_MODEL_TIER``; and in tier 3 the soak's file as well. (Nothing runs any tier on a
+schedule: a tier runs when somebody types the command.) The harness's own tests (the
+specification's, the loop's, the gateway's, the world's, the judge's, the reach ledger's,
+the kill matrix's wiring, this module's) are the default suite's and are of no tier.
+
+THE WIRING (``reads_the_tier``, ``unwired``). A test file of the model that reads the tier
+and is run by no tier has to say why (``NOT_OF_A_TIER``);
+``tests/test_execution_model_tally.py`` holds that against the tree, so a file that is added
+and wired to nothing is found. "Reads the tier" is read off the file's syntax tree and not
+off its spelling: it reaches the catalogue's ``tier``, ``events`` or ``shard`` (imported
+from the catalogue under any name, or reached through the catalogue under any name it is
+imported by), or it names one of the two variables a process's tier and shard are read from
+(``VARIABLES``), anywhere in its code. That last is wider than reading on purpose: a file
+that names a variable only to SET it for a process it starts says so, once, in
+``NOT_OF_A_TIER``. (Until the review of 2026-12-13 the three texts ``catalogue.tier(``,
+``catalogue.events()`` and ``catalogue.shard(`` were looked for, and a file that spelt it
+``from execution_model.catalogue import tier``, ``import execution_model.catalogue as cat``
+or ``os.environ['MMR_EXEC_MODEL_TIER']`` was in no tier and in no declaration, unseen.)
 
 HOW IT IS SHARED OUT (``plan``). A file whose items the catalogue shares out
 (``catalogue.shard``: it says so in its source) is given to EVERY process of a run, each
@@ -37,12 +49,17 @@ while it ran,
     answered   finding id -> the verdicts that finding answered for: what the harness
                SUPPRESSED by an exact predicate, under a recorded ceiling
     over       finding id -> verdicts that have a finding's shape and are beyond its
-               ceiling (the harness's own count, ``Tally.over``). They stand
-    stood      rule/clause -> the verdicts no predicate answered for, and the first of them
+               ceiling (the harness's own count, ``Tally.over``, read before and after
+               every step: a step can add more than one). They stand
+    stood      rule/clause -> the verdicts no predicate answered for, each as often as it
+               was said; and ``first``, the first of them, with the step it was said in
 
 It records and alters nothing, keeps no judge alive, and cannot turn a test red: what goes
 wrong in the recorder itself is caught, written into its last line, and makes the run one
-that is evidence of nothing.
+that is evidence of nothing. Its first line says where the process began: the tests it
+collected, the tier and the shard it was STARTED in (its environment's), and the tier the
+harness's catalogue made of that with the event table that tier is played on (the
+catalogue's own answer, asked in the process).
 
 HOW A TEST ENDED (``ended``) is the recorder's too, and it is stricter than pytest's own
 word for it, because this is where "a test that cannot run must fail, not skip" is read off
@@ -77,6 +94,8 @@ run that fails any of these is evidence of nothing (status 2), whatever its test
     of a tier every file of it comes to some test;
   * every process that was given files wrote a part, in the tier and the shard it was
     started with, and the part ends: pytest ran its tests to their end (status 0 or 1);
+  * in every process the harness's catalogue made of that tier the tier that was asked for,
+    and every process played it on the event table the whole collection was made on;
   * every process ran every test it collected, and the recorder had no fault;
   * the two readings of a process agree: pytest ended with 1 exactly where the recorder
     wrote down a test that failed or errored; and the PROCESS ended with the status pytest
@@ -102,12 +121,25 @@ what its own test asserts, so a green outcome says it already; and a test that m
 cost repeats itself on a loaded machine, so the total of what was judged can move by that
 much and by nothing else.
 
+WHAT WAS SAID has a digest of its own (``said``), beside that one and no part of the verdict:
+over what every finding answered for, what stood beyond a ceiling and what stood, by how its
+test ended. A verdict more that stands in a test that PASSES changes no outcome, and so not
+the digest of the run; it changes this one. The counts it is over were the same in every
+whole run of one tree whose tally was kept; where two runs differ in it, ``answered``,
+``over`` and ``stood`` of the two tallies say where.
+
+BEFORE A PROCESS IS STARTED the runner asks whether the whole collection is one the processes
+can be held to (``collected_whole``). Where it is not, no process is started: the tally of
+that run is written all the same, says why first, and says once that nothing was run.
+
 This module imports the standard library and ``seeds`` (which imports the standard library
-alone). The recorder reaches for the harness's ``Judge`` when a run begins, and not before.
+alone). The recorder reaches for the harness's ``Judge`` and for its catalogue when a run
+has been collected, and not before.
 """
 from __future__ import annotations
 
 import argparse
+import ast
 import dataclasses
 import hashlib
 import json
@@ -126,9 +158,10 @@ else:                                                   # run as a file: beside 
     sys.path.insert(0, str(Path(__file__).resolve().parent))
     from seeds import PRODUCT, SUITE, TABLE             # type: ignore[no-redef]
 
-__all__ = ['Counting', 'MOST', 'NOT_OF_A_TIER', 'PART', 'PINNED_WITH_NO_PREDICATE', 'Part', 'Entry', 'Refused', 'SOAK',
-           'TIERS', 'digest_of', 'ended', 'files_of', 'load', 'merge', 'model_files', 'plan', 'reads_the_tier',
-           'render', 'shares_out', 'status_of']
+__all__ = ['Counting', 'MOST', 'NOT_OF_A_TIER', 'NOT_STARTED', 'OF_THE_PROCESS', 'PART', 'PINNED_WITH_NO_PREDICATE',
+           'Part', 'Entry', 'Refused', 'SOAK', 'TIERS', 'VARIABLES', 'collected_whole', 'digest_of', 'ended',
+           'files_of', 'load', 'merge', 'model_files', 'plan', 'reads_the_tier', 'render', 'said_digest',
+           'shares_out', 'status_of', 'unwired']
 
 REPOSITORY = Path(__file__).resolve().parents[2]
 
@@ -141,13 +174,29 @@ MOST = 4                            # processes of a run at a time, and no more:
 SOAK = 'tests/test_execution_model_soak.py'
 SPECIFICATION = 'tests/invariants/test_execution_spec.py'       # the one file of the model that imports none of it
 
-# A test file of the model that reads the tier and is run by no tier, and why.
+# A test file of the model that reads the tier (``reads_the_tier``) and is run by no tier, and why.
 NOT_OF_A_TIER = {
     'tests/test_execution_reach.py':
         'the reach ledger has a gate of its own (scripts/execution_reach.py check: tier 2 of the exploration '
         'under the instrument); this file is the default suite\'s part of it, and reads the tier only for the '
         'event table its few sequences are played on',
+    'tests/test_execution_kill_matrix_wiring.py':
+        'it names the two variables to SET them and to check what is scrubbed of them: for the runs of the kill '
+        'matrix it starts in processes of their own, each in the tier its row names. What it runs in its own '
+        'process is the same in every tier',
+    'tests/test_execution_model_docs.py':
+        'it names the two variables to keep them from the one child it starts (a pinned finding run as the '
+        'failure it is, in tier 1 whatever this process\'s is). Nothing it runs depends on the tier',
+    'tests/test_execution_model_tally.py':
+        'it names the two variables to keep them from the children it starts and to hand the command stray ones '
+        'that it is to ignore. Every run it starts is given its tier on the command line',
 }
+
+# The two variables the tier and the shard of a process are read from (``catalogue.tier``,
+# ``catalogue.shard``), and what the catalogue answers OF THE PROCESS it is asked in.
+VARIABLES = ('MMR_EXEC_MODEL_TIER', 'MMR_EXEC_MODEL_SHARD')
+OF_THE_PROCESS = ('tier', 'events', 'shard')
+HARNESS, CATALOGUE = 'execution_model', 'catalogue'
 
 # How a test can end, the worst first. Green are the last two; any other makes a run red.
 OUTCOMES = ('error', 'failed', 'skipped', 'xpassed', 'xfailed', 'passed')
@@ -174,17 +223,70 @@ def _source(name: str, root: Path = REPOSITORY) -> str:
     return (root / name).read_text(encoding='utf-8')
 
 
+def _reaches(source: str, answers: Sequence[str], variables: Sequence[str]) -> bool:
+    """Whether a test file reaches one of ``answers`` of the catalogue (``tier``, ``events``,
+    ``shard``), or names one of ``variables`` in its code. Read off its syntax tree:
+
+      * ``from execution_model.catalogue import tier`` (as anything; or ``*``);
+      * an attribute ``.tier`` of the catalogue, by whatever name the file knows it:
+        ``from execution_model import catalogue [as c]``, ``import execution_model.catalogue
+        as c``, ``import execution_model[.anything] [as m]`` and then ``m.catalogue.tier``;
+      * the exact name of a variable as a string of its code (not of a docstring, which is
+        prose), or as the name of a keyword argument.
+
+    A file that cannot be read as Python reaches everything: it is not left out quietly."""
+    try:
+        tree = ast.parse(source)
+    except (SyntaxError, ValueError):
+        return True
+    prose = {id(node.value) for node in ast.walk(tree)
+             if isinstance(node, ast.Expr) and isinstance(node.value, ast.Constant)}
+    catalogues, harnesses = set(), set()        # the names the catalogue, and the harness, go by in this file
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == f'{HARNESS}.{CATALOGUE}':
+            if any(alias.name in tuple(answers) + ('*',) for alias in node.names):
+                return True
+        elif isinstance(node, ast.ImportFrom) and node.module == HARNESS:
+            catalogues.update(alias.asname or CATALOGUE for alias in node.names if alias.name in (CATALOGUE, '*'))
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == f'{HARNESS}.{CATALOGUE}' and alias.asname:
+                    catalogues.add(alias.asname)
+                elif alias.name.split('.')[0] == HARNESS:
+                    harnesses.add(alias.asname if alias.name == HARNESS and alias.asname else HARNESS)
+
+    def is_the_catalogue(node) -> bool:
+        return (isinstance(node, ast.Name) and node.id in catalogues) or (
+            isinstance(node, ast.Attribute) and node.attr == CATALOGUE and isinstance(node.value, ast.Name)
+            and node.value.id in harnesses)
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Attribute) and node.attr in answers and is_the_catalogue(node.value):
+            return True
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in variables \
+                and id(node) not in prose:
+            return True
+        if isinstance(node, ast.keyword) and node.arg in variables:
+            return True
+    return False
+
+
 def shares_out(source: str) -> bool:
-    """Whether a test file shares items out between the processes of a run."""
-    return 'catalogue.shard(' in source
+    """Whether a test file shares items out between the processes of a run: it reaches the
+    catalogue's ``shard``, or names the variable a process's shard is read from. (Such a file
+    is given to every process. One that is taken for sharing and shares nothing is run whole
+    by each; one that shares and is not taken for it leaves tests that nobody ran, and
+    ``merge`` says so.)"""
+    return _reaches(source, ('shard',), VARIABLES[1:])
 
 
 def reads_the_tier(source: str) -> bool:
-    """Whether what a test file runs depends on the tier (or the shard) of the PROCESS it is
+    """Whether what a test file runs may depend on the tier (or the shard) of the PROCESS it is
     run in: it asks the catalogue which tier this is, which event table that tier runs on, or
-    for its share of some items. (A file that names a tier itself, ``catalogue.scenarios(2)``,
-    runs the same thing in every process.)"""
-    return any(word in source for word in ('catalogue.tier(', 'catalogue.events()', 'catalogue.shard('))
+    for its share of some items, by whatever name it knows the catalogue or the three; or it
+    names one of the two variables they are read from. (A file that names a tier itself,
+    ``catalogue.scenarios(2)``, runs the same thing in every process.)"""
+    return _reaches(source, OF_THE_PROCESS, VARIABLES)
 
 
 _IMPORTS_THE_MODEL = re.compile(r'^\s*(?:from|import)\s+execution_model\b', re.MULTILINE)
@@ -198,6 +300,15 @@ def model_files(root: Path = REPOSITORY) -> tuple:
         if _IMPORTS_THE_MODEL.search(path.read_text(encoding='utf-8')):
             found.add(path.relative_to(root).as_posix())
     return tuple(sorted(found))
+
+
+def unwired(root: Path = REPOSITORY) -> list:
+    """The wiring: the test files of the model that read the tier, that no tier runs, and that
+    say nowhere why not. There are to be none: a file that runs something else in another
+    tier, and that no tier's command is given, is green for ever in the default suite and
+    never run where it is deep."""
+    reads = [name for name in model_files(root) if reads_the_tier(_source(name, root))]
+    return sorted(set(reads) - set(files_of(max(TIERS))) - set(NOT_OF_A_TIER))
 
 
 def plan(files: Sequence[str], shards: int, read: Callable[[str], str] = _source) -> list:
@@ -235,10 +346,13 @@ PHASES = ('setup', 'call', 'teardown')
 
 
 def ended(phases: Mapping, stopped=frozenset()) -> tuple:
-    """How a test ended, from pytest's report of each of its phases: (the outcome, the words
-    of its first failure, the seconds it took). ``phases``: phase -> (pytest's outcome of it,
-    whether the report is marked as an expected failure, its report as text, its seconds).
-    ``stopped``: the phases that ended in a call of ``pytest.xfail(...)``.
+    """How a test ended, from pytest's report of each of its phases: (the outcome, its words,
+    the seconds it took). ``phases``: phase -> (pytest's outcome of it, whether the report is
+    marked as an expected failure, its report as text, its seconds). ``stopped``: the phases
+    that ended in a call of ``pytest.xfail(...)``. The words are those of its first failure;
+    of a test that was not run to its end and in which nothing failed (``skipped``), what
+    pytest said of the first phase that was not run: why it was skipped; of one that passed
+    where a failure is expected (``xpassed``), what the mark says. Of a green test, none.
 
     This is where "a test that cannot run must fail, not skip" is read off a run, so it is
     said in full. A test is GREEN in two ways and in no other:
@@ -262,6 +376,7 @@ def ended(phases: Mapping, stopped=frozenset()) -> tuple:
       xpassed   its call passed where a mark that is not strict expects it to fail.
     """
     ways, words, seconds = [], '', 0.0
+    why: dict = {}                                      # of the first phase that ended each of these ways: its text
     for when in PHASES:
         if when not in phases:
             continue
@@ -276,10 +391,30 @@ def ended(phases: Mapping, stopped=frozenset()) -> tuple:
             way = 'xpassed' if expected else 'passed'
         else:
             way = str(result)                           # (a way nobody knows: the worst there is)
+        why.setdefault(way, text)
         ways.append(way)
     if 'call' not in phases:
         ways.append('skipped')                          # (no call was reported: it was not run)
-    return _worst(ways), words, seconds
+    outcome = _worst(ways)
+    return outcome, words or (why.get(outcome, '') if outcome in ('skipped', 'xpassed') else ''), seconds
+
+
+def _said_of(report) -> str:
+    """What pytest says of one phase of a test, as text. Of a phase that failed, its report.
+    Of one that pytest reports as skipped, why: the reason of the skip (pytest keeps it as
+    the third of where, which line and why), or what the mark or the call that ended it as
+    an expected failure says. Of one that passed where a mark expects a failure, what the
+    mark says."""
+    text = getattr(report, 'longreprtext', '') or ''
+    expected = str(getattr(report, 'wasxfail', '') or '').strip()
+    if getattr(report, 'outcome', '') == 'passed':
+        return expected or text
+    if getattr(report, 'outcome', '') != 'skipped':
+        return text
+    kept = getattr(report, 'longrepr', None)
+    if isinstance(kept, tuple) and len(kept) == 3:
+        text = str(kept[2])
+    return expected or text
 
 
 class Counting:
@@ -355,8 +490,18 @@ class Counting:
         import execution_model
         import trader
         self.tap()
+        # The tier this process was STARTED in is what its environment says; the tier it RUNS in, and the event
+        # table that tier is played on, is what the harness's catalogue makes of that. Both are written down.
+        resolved = events = ''
+        try:
+            from execution_model import catalogue
+            resolved, events = str(catalogue.tier()), str(catalogue.events())
+        except Exception as error:      # noqa: BLE001 - the recorder's own fault is never a test's: it is said
+            self.faults.append(f'the catalogue did not say which tier this process runs in: '
+                               f'{type(error).__name__}: {error}')
         self.write(kind='start', tests=[item.nodeid for item in session.items], skipped=self.passed_over,
-                   tier=os.environ.get('MMR_EXEC_MODEL_TIER', '1'), shard=os.environ.get('MMR_EXEC_MODEL_SHARD', ''),
+                   tier=os.environ.get(VARIABLES[0], '1'), shard=os.environ.get(VARIABLES[1], ''),
+                   resolved=resolved, events=events,
                    hash_seed=os.environ.get('PYTHONHASHSEED', ''), python='.'.join(map(str, sys.version_info[:3])),
                    trader=os.path.realpath(trader.__file__), harness=os.path.realpath(execution_model.__file__))
 
@@ -375,8 +520,8 @@ class Counting:
             self.stopped.add(call.when)
 
     def pytest_runtest_logreport(self, report) -> None:
-        self.phases[report.when] = (report.outcome, hasattr(report, 'wasxfail'),
-                                    getattr(report, 'longreprtext', '') or '', float(getattr(report, 'duration', 0.0)))
+        self.phases[report.when] = (report.outcome, hasattr(report, 'wasxfail'), _said_of(report),
+                                    float(getattr(report, 'duration', 0.0)))
 
     def pytest_runtest_logfinish(self, nodeid, location) -> None:
         self.flush(*ended(self.phases, self.stopped))
@@ -437,13 +582,15 @@ class Part:
     """What one process's recorder wrote: where it began, every test, and how it ended."""
     collected: Optional[tuple] = None       # the tests it collected; None: it never got that far
     skipped: tuple = ()                     # what pytest skipped while it collected (a file, a class): no test of it is
-    tier: str = ''
+    tier: str = ''                          # the tier it was started in: what its environment said
     shard: str = ''
     hash_seed: str = ''
     python: str = ''
     trader: str = ''
     harness: str = ''
     tests: tuple = ()
+    resolved: str = ''                      # the tier the harness's catalogue made of that, in the process
+    events: str = ''                        # ... and the event table that tier is played on, as the catalogue says
     exitstatus: Optional[int] = None        # how pytest ended; None: the part has no last line
     faults: tuple = ()                      # the recorder's own
     seconds: float = 0.0
@@ -463,6 +610,7 @@ def load(text: str) -> Part:
                 part = dataclasses.replace(
                     part, collected=tuple(entry['tests']), skipped=tuple(entry.get('skipped', ())),
                     tier=str(entry['tier']), shard=str(entry['shard']),
+                    resolved=str(entry.get('resolved', '')), events=str(entry.get('events', '')),
                     hash_seed=str(entry['hash_seed']), python=str(entry['python']), trader=str(entry['trader']),
                     harness=str(entry['harness']))
             elif kind == 'test':
@@ -492,7 +640,9 @@ ABOUT = ('The tally of one run of the execution model (tests/execution_model/tal
          'under `passed` are the harness\'s own teeth and ALSO the findings that are pinned by a record or by a '
          'green test of their own (`stood_in` says in which files): those are suppressed too. All three are of '
          'everything every process judged, so a test that every process runs is counted in each. `digest` is over '
-         'what was run and how every test ended, and is the same for two runs of one tree.')
+         'what was run and how every test ended, and is the same for two runs of one tree. `said` is a second '
+         'digest, over `answered`, `over` and `stood`: no part of the verdict, and what shows a verdict more in a '
+         'test that passed. `events` is the event table every process played the tier on.')
 
 # Findings that no predicate answers for. Their verdicts STAND, in tests that PASS: what holds them is a
 # record, or a green test of their own. In a tally they are under `stood` / `passed`, in these files, and
@@ -515,6 +665,16 @@ def digest_of(tier: int, planned: Sequence[Sequence[str]], outcomes: Mapping) ->
     return hashlib.sha256(json.dumps(stated, sort_keys=True).encode()).hexdigest()
 
 
+def said_digest(answered: Mapping, over: Mapping, stood: Mapping) -> str:
+    """One number for what was SAID in a run: what every finding answered for, what stood
+    beyond a ceiling, and what stood, by how the test it was said in ended. It is beside the
+    digest of a run and is no part of its verdict: a verdict more that stands in a test that
+    PASSES changes no outcome, and so not the digest, and it changes this."""
+    stated = {'answered': dict(answered), 'over': dict(over),
+              'stood': {kind: dict(said) for kind, said in stood.items()}}
+    return hashlib.sha256(json.dumps(stated, sort_keys=True).encode()).hexdigest()
+
+
 def _added(counters: Sequence[Mapping]) -> dict:
     total: Counter = Counter()
     for each in counters:
@@ -534,9 +694,61 @@ def _worst(ended) -> str:
 FAILED = ('failed', 'error')        # the ways of ending that make pytest itself end with 1
 
 
+def _not_of_the_tree(who: str, part: Part, root: str) -> list:
+    """Why a process's code is not the tree's the run is of (``root``; '': nobody asked)."""
+    faults, inside = [], os.path.realpath(root) + os.sep
+    for what, where, under in (('trader', part.trader, 'trader'),
+                               ('the harness', part.harness, os.path.join('tests', 'execution_model'))):
+        if root and not where.startswith(os.path.join(inside, under) + os.sep):
+            faults.append(f'{who}: {what} was imported from {where or "nowhere"}, and not from {inside}{under}: '
+                          f'the run is of other code')
+    return faults
+
+
+def collected_whole(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part],
+                    partial: Sequence[str] = (), root: str = '') -> list:
+    """Why the run, as ONE process collected it with no shard, is no collection the processes
+    can be held to: every reason, and none if it is one. This is all that is known of a run
+    before a process of it is started, and the runner asks it THEN: a tier in which a file was
+    skipped while it was collected is evidence of nothing whatever its tests go on to do, and
+    is not run for an hour first to be told so."""
+    given = Counter(name for files in planned for name in files)        # file -> the processes it was given to
+    if whole is None or whole.collected is None:
+        return ['the run was not collected whole: there is nothing to hold the processes to']
+    faults, everything = [], whole.collected
+    if whole.exitstatus != 0:
+        faults.append(f'collecting the run whole ended with status {whole.exitstatus}')
+    if whole.tier != str(tier) or whole.shard:
+        faults.append(f'the run was collected whole in tier {whole.tier!r} and shard {whole.shard!r}, and was '
+                      f'asked for in tier {tier} with none')
+    if whole.resolved != str(tier) or not whole.events:
+        faults.append(f'collecting the run whole: the harness\'s catalogue made tier {whole.resolved!r} of it, on '
+                      f'the event table {whole.events!r}; the run was asked for in tier {tier}')
+    faults += [f'collecting the run whole: {fault}' for fault in whole.faults + whole.unread]
+    if whole.tests:
+        faults.append(f'the process that collects the run whole ran {len(whole.tests)} tests')
+    if len(set(everything)) != len(everything):
+        faults.append('the whole collection names a test twice')
+    strangers = sorted({_file(test) for test in everything} - set(given))
+    if strangers:
+        faults.append(f'the whole collection has tests of {strangers}, which no process was given')
+    if whole.skipped:
+        faults.append(f'collecting the run whole: {sorted(whole.skipped)} were skipped while they were collected: '
+                      f'their tests are in no collection, and nobody was to run them')
+    barren = sorted(set(given) - {_file(test) for test in everything})
+    if barren and not partial:
+        faults.append(f'the whole collection has no test of {barren}: a file of a tier that comes to no test is '
+                      f'not run')
+    return faults + _not_of_the_tree('collecting the run whole', whole, root)
+
+
+NOT_STARTED = ('no process of the run was started: collecting it whole had already shown that it is evidence of '
+               'nothing, whatever its tests would have done')
+
+
 def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], parts: Sequence[Optional[Part]],
           partial: Sequence[str] = (), run: Optional[Mapping] = None, root: str = '',
-          statuses: Optional[Sequence[Optional[int]]] = None) -> dict:
+          statuses: Optional[Sequence[Optional[int]]] = None, started: bool = True) -> dict:
     """The tally of a run. ``planned``: the files each process was given (``plan``). ``whole``:
     the part of the process that collected the run with no shard, and ran nothing. ``parts``:
     one a process, in order; None where a process left none. ``partial``: every reason the run
@@ -545,50 +757,24 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
     having imported ``trader`` and the harness from it. ``statuses``: the status each PROCESS
     ended with, as whoever started it saw it (None where that was not written down); given,
     every process that left a part is held to having ended as its recorder was told pytest
-    did."""
+    did. ``started`` False: the runner started no process, because the whole collection was
+    already no evidence (``collected_whole``); that is said once, and not as so many
+    processes that left no part."""
     shards = len(planned)
     if len(parts) != shards:
         raise Refused(f'{shards} processes were planned and there are {len(parts)} parts')
     if statuses is not None and len(statuses) != shards:
         raise Refused(f'{shards} processes were planned and there are {len(statuses)} statuses')
     given = Counter(name for files in planned for name in files)        # file -> the processes it was given to
-    faults: list = []
-
-    def of_the_tree(who: str, part: Part) -> None:
-        inside = os.path.realpath(root) + os.sep
-        for what, where, under in (('trader', part.trader, 'trader'),
-                                   ('the harness', part.harness, os.path.join('tests', 'execution_model'))):
-            if root and not where.startswith(os.path.join(inside, under) + os.sep):
-                faults.append(f'{who}: {what} was imported from {where or "nowhere"}, and not from {inside}{under}: '
-                              f'the run is of other code')
 
     # -- the run was collected whole, with no shard, before anything ran ------------------------
-    everything: tuple = ()
-    if whole is None or whole.collected is None:
-        faults.append('the run was not collected whole: there is nothing to hold the processes to')
-    else:
-        everything = whole.collected
-        if whole.exitstatus != 0:
-            faults.append(f'collecting the run whole ended with status {whole.exitstatus}')
-        if whole.tier != str(tier) or whole.shard:
-            faults.append(f'the run was collected whole in tier {whole.tier!r} and shard {whole.shard!r}, and was '
-                          f'asked for in tier {tier} with none')
-        faults += [f'collecting the run whole: {fault}' for fault in whole.faults + whole.unread]
-        if whole.tests:
-            faults.append(f'the process that collects the run whole ran {len(whole.tests)} tests')
-        if len(set(everything)) != len(everything):
-            faults.append('the whole collection names a test twice')
-        strangers = sorted({_file(test) for test in everything} - set(given))
-        if strangers:
-            faults.append(f'the whole collection has tests of {strangers}, which no process was given')
-        if whole.skipped:
-            faults.append(f'collecting the run whole: {sorted(whole.skipped)} were skipped while they were collected: '
-                          f'their tests are in no collection, and nobody was to run them')
-        barren = sorted(set(given) - {_file(test) for test in everything})
-        if barren and not partial:
-            faults.append(f'the whole collection has no test of {barren}: a file of a tier that comes to no test is '
-                          f'not run')
-        of_the_tree('collecting the run whole', whole)
+    faults: list = collected_whole(tier, planned, whole, partial, root)
+    everything: tuple = () if whole is None or whole.collected is None else whole.collected
+    if not started:
+        if not faults:
+            raise Refused('no process of the run was started, and nothing is wrong with its whole collection: '
+                          'there is no run to put together')
+        faults.append(NOT_STARTED)
 
     # -- every process wrote a part of the run it was started as, to its end ------------------------
     ran: dict = {}                                      # test -> [(shard, Entry), ...]
@@ -599,10 +785,18 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
                 faults.append(f'{name} was given no file and left a part')
             continue
         if part is None or part.collected is None:
-            faults.append(f'{name} left no part: it did not get as far as collecting its tests')
+            if started or part is not None:
+                faults.append(f'{name} left no part: it did not get as far as collecting its tests' if started else
+                              f'{name} left a part, and no process of the run is said to have been started')
             continue
+        if not started:
+            faults.append(f'{name} left a part, and no process of the run is said to have been started')
         if part.tier != str(tier) or part.shard != (f'{index}/{shards}' if shards > 1 else ''):
             faults.append(f'{name} ran in tier {part.tier!r} as shard {part.shard!r}')
+        if part.resolved != str(tier) or (whole is not None and part.events != whole.events):
+            faults.append(f'{name}: the harness\'s catalogue made tier {part.resolved!r} of it, on the event table '
+                          f'{part.events!r}; the run was asked for in tier {tier}' + (
+                              '' if whole is None else f', and was collected whole on {whole.events!r}'))
         if part.exitstatus is None:
             faults.append(f'{name} did not end: its part has no last line')
         elif part.exitstatus not in (0, 1) and not (part.exitstatus == 5 and not part.collected):
@@ -612,7 +806,7 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
         faults += [f'{name}: its part: {fault}' for fault in part.unread]
         if part.skipped:
             faults.append(f'{name}: {sorted(part.skipped)} were skipped while they were collected')
-        of_the_tree(name, part)
+        faults += _not_of_the_tree(name, part, root)
         # The recorder is one reading of the run and pytest's own status is another. They agree, or one of
         # them is wrong and the run is no evidence: a test that failed and was written down as anything else
         # (or the other way round) cannot be silent. And what ends the PROCESS otherwise than pytest ended
@@ -646,7 +840,7 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
             ran.setdefault(each.id, []).append((index, each))
 
     # -- between them they ran the whole collection, each test where the plan has it --------------
-    if everything:
+    if everything and started:
         never = sorted(set(everything) - set(ran))
         if never:
             faults.append(f'{len(never)} tests of the whole collection were run by no process: {never[:3]}')
@@ -681,6 +875,8 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
                          'orders': sum(each.orders for each in mine),
                          'answered': _added([each.answered for each in mine]),
                          'seconds': round(sum(each.seconds for each in mine), 1)}
+    answered, over = _added([each.answered for each in every]), _added([each.over for each in every])
+    stood = {kind: said for kind, said in stood.items() if said}
     return {
         'about': ABOUT,
         'green': not faults and not red,
@@ -695,10 +891,12 @@ def merge(tier: int, planned: Sequence[Sequence[str]], whole: Optional[Part], pa
                   'ended': dict(sorted(Counter(_worst(ended) for ended in outcomes.values()).items()))},
         'judged': {'worlds': sum(each.worlds for each in every), 'steps': _added([each.steps for each in every]),
                    'orders': sum(each.orders for each in every)},
-        'answered': _added([each.answered for each in every]),
-        'over': _added([each.over for each in every]),
-        'stood': {kind: said for kind, said in stood.items() if said},
+        'events': '' if whole is None else whole.events,
+        'answered': answered,
+        'over': over,
+        'stood': stood,
         'stood_in': {kind: where for kind, where in stood_in.items() if where},
+        'said': said_digest(answered, over, stood),
         'files': by_file,
         'planned': [list(files) for files in planned],
         'digest': digest_of(tier, planned, outcomes),
@@ -771,7 +969,13 @@ def render(tally: Mapping, where: str = '') -> str:
         lines.append('  processes: ' + '; '.join(
             f'{each["shard"]}: {each["seconds"] / 60:.1f} min, {each["cpu"] / 60:.1f} min of CPU, '
             f'PYTHONHASHSEED={each["hash_seed"] or "unset"}' for each in spent))
+    if tally.get('events'):
+        lines.append(f'  the event table every process played the tier on, as the catalogue resolved it: '
+                     f'{tally["events"]}')
     lines.append(f'  digest (what was run, and how every test ended): {tally["digest"]}')
+    if tally.get('said'):
+        lines.append(f'  digest of what was said (answered for, beyond a ceiling, stood; no part of the verdict): '
+                     f'{tally["said"]}')
     run = tally.get('run') or {}
     if run.get('tree'):
         dirty = str(run.get('uncommitted', '0'))
@@ -805,26 +1009,39 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
     planning = commands.add_parser('plan', help='which process runs which files: one line a process')
     merging = commands.add_parser('merge', help='put the parts of a run together, write its tally, and say what '
                                                 'the run is')
-    for command in (planning, merging):
+    collecting = commands.add_parser('collected', help='hold the whole collection of a run to what was asked '
+                                                       'for, before a process of it is started: 0, or 2 and why')
+    for command in (planning, merging, collecting):
         command.add_argument('--tier', type=int, required=True)
         command.add_argument('--shards', type=int, required=True)
         command.add_argument('--only', nargs='*', default=[], metavar='FILE')
-    merging.add_argument('--results', required=True, help='where the parts are: whole.jsonl, shard-N.jsonl, and '
-                                                          'how each process ended: shard-N.status')
-    merging.add_argument('--partial', action='append', default=[], help='a reason the run is not the whole tier')
+    for command in (merging, collecting):
+        command.add_argument('--results', required=True, help='where the parts are: whole.jsonl, shard-N.jsonl, '
+                                                              'and how each process ended: shard-N.status')
+        command.add_argument('--partial', action='append', default=[], help='a reason the run is not the whole tier')
+        command.add_argument('--root', default='', help='the tree the run is of: every process is held to having '
+                                                        'imported trader and the harness from it (a run of no tree '
+                                                        'is refused)')
     merging.add_argument('--run', default='{}', help='what the runner knows of the run, as JSON')
-    merging.add_argument('--root', default='', help='the tree the run is of: every process is held to having '
-                                                    'imported trader and the harness from it (a run of no tree is '
-                                                    'refused)')
+    merging.add_argument('--not-started', action='store_true', help='no process of the run was started: its whole '
+                                                                    'collection was already evidence of nothing')
     merging.add_argument('--out', required=True, help='where the tally is written, as JSON')
     showing = commands.add_parser('show', help='a tally that was written, for a person')
-    showing.add_argument('file')
+    saying = commands.add_parser('status', help='what a tally that was written says, as a status and nothing else: '
+                                                '0 green, 1 red, 2 evidence of nothing (or no tally)')
+    for command in (showing, saying):
+        command.add_argument('file')
     asked = parser.parse_args(arguments)
     try:
-        if asked.command == 'show':
-            tally = json.loads(Path(asked.file).read_text(encoding='utf-8'))
-            print(render(tally, asked.file))
-            return status_of(tally)
+        if asked.command in ('show', 'status'):
+            try:
+                tally = json.loads(Path(asked.file).read_text(encoding='utf-8'))
+                shown, status = render(tally, asked.file), status_of(tally)
+            except (KeyError, TypeError, AttributeError) as error:
+                raise Refused(f'{asked.file} is no tally of a run ({type(error).__name__}: {error})') from None
+            if asked.command == 'show':
+                print(shown)
+            return status
         planned = plan(chosen(asked.tier, asked.only), asked.shards)
         if asked.command == 'plan':
             for index, files in enumerate(planned, 1):
@@ -835,20 +1052,41 @@ def main(arguments: Optional[Sequence[str]] = None) -> int:
                           'code would be taken for this one\'s')
         results = Path(asked.results)
         partial = ([f'only {" ".join(asked.only)}'] if asked.only else []) + list(asked.partial)
+        collected = _read(results / 'whole.jsonl')
+        if asked.command == 'collected':
+            faults = collected_whole(asked.tier, planned, collected, partial, asked.root)
+            for fault in faults:
+                print(f'no evidence: {fault}', file=sys.stderr)
+            return 2 if faults else 0
         parts = [_read(results / f'shard-{index}.jsonl') for index in range(1, asked.shards + 1)]
         statuses = [_status(results / f'shard-{index}.status') for index in range(1, asked.shards + 1)]
-        tally = merge(asked.tier, planned, _read(results / 'whole.jsonl'), parts, partial, json.loads(asked.run),
-                      asked.root, statuses)
+        tally = merge(asked.tier, planned, collected, parts, partial, json.loads(asked.run), asked.root, statuses,
+                      started=not asked.not_started)
+        out = Path(asked.out)
+        shown = render(tally, str(out))         # (before it is written: a tally that cannot be shown is not one)
+        out.write_text(json.dumps(tally, indent=1, sort_keys=True) + '\n', encoding='utf-8')
     except (Refused, OSError, ValueError) as refused:
         print(f'refused: {refused}', file=sys.stderr)
         return 2
-    out = Path(asked.out)
-    out.write_text(json.dumps(tally, indent=1, sort_keys=True) + '\n', encoding='utf-8')
-    print(render(tally, str(out)))
+    print(shown)
     return status_of(tally)
 
 
+def _as_a_program() -> int:
+    """``main``, as the command runs it. 1 is what this program ends with to say that a run is
+    RED, and it says that of a tally and of nothing else: where the program itself fails (an
+    error nobody thought of), that is said, and is 2."""
+    try:
+        return main()
+    except Exception:           # noqa: BLE001 - whatever it is, it is no red run
+        import traceback
+        traceback.print_exc()
+        print('refused: the program that puts a run together failed (above): that is no verdict on any run',
+              file=sys.stderr)
+        return 2
+
+
 if __name__ == '__main__':
-    raise SystemExit(main())
+    raise SystemExit(_as_a_program())
 
 

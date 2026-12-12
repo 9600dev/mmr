@@ -29,7 +29,27 @@ pre-commit skipped):
 * the WORKED EXAMPLE of a verdict is what the pinned finding it shows really prints, and the
   test the triage names is a test.
 
-It reads the document and the tree. It runs the command's own ``--help`` and, for the worked
+And, since the review of 2026-12-13 (with "depth 3" made "depth 5", a limit turned round under
+its heading, or a limit dropped whole, every test here was green; the table of tiers called
+tier 3 "nightly"; and the full single-step product was given as the product of its three
+factors, which counts the pairs that are no cell):
+
+* THE BOUND OF THE CLAIM is computed: every number of the table of tiers (how deep, where
+  opening is allowed and where a world refuses; how many scenarios; which kinds of broker;
+  which event table) and of the first limit is the catalogue's own;
+* EACH LIMIT IS HELD BY WHAT IT SAYS, not by its heading: the sentences that make it the
+  limit it is are in its bullet word for word, no bullet of the section is outside the
+  table, and where the tree can answer for a limit (what is not built has no file) it does;
+* WHAT THE GUARD SEES AND WHAT NOTHING SEES is said as it is: a line kept as text is a
+  removed line; an added line can switch a rule off (the judge's teeth tests see it) or
+  loosen one (nothing does), and what is added is held by the review of its diff;
+* HOW THE COMMAND ENDS, what it does before it starts a process, and what a tally carries
+  beside its verdict; the number of tests of a tier (collected for real); what a finding is
+  said to say (the rules of the shapes its register keeps); what the kill matrix costs; and
+  that no run is called "nightly".
+
+It reads the document and the tree. It runs the command's own ``--help``, collects two tiers
+(and runs nothing of them) and, for the worked
 example, one pinned finding as the failure it is; that the command it gives for the gate
 through pre-commit RUNS the gate is held in ``tests/test_execution_model_tally.py``, which
 reads the command out of this document. Sentences are looked for with every run of white
@@ -42,6 +62,7 @@ import dataclasses
 import importlib.util
 import itertools
 import json
+import math
 import os
 import re
 import subprocess
@@ -197,6 +218,27 @@ def test_the_designs_findings_are_the_rows_of_their_table_and_none_is_called_fix
     says(10, 'None has been fixed, none has been signed off, and none has been tried against the paper gateway.')
 
 
+def test_what_the_list_says_a_finding_says_is_what_its_register_keeps_the_shapes_of():
+    """The column "Says" of a finding names the rules its verdicts are of. For every finding a
+    register keeps a predicate for, those are the rules of the shapes the register keeps, no
+    more and no fewer; and where the document names a clause, it is a clause of one of those
+    shapes. (One row says more than its predicate answers for, and says so: FN-F's refusal
+    that is final is pinned by the single-step product's record.)"""
+    kept: dict = {}
+    for finding in tuple(findings.PINNED) + tuple(explored.FOUND):
+        kept.setdefault(finding.id, set()).update((shape.rule, shape.clause) for shape in finding.shapes)
+    assert len(kept) == 20
+    for name, shapes in sorted(kept.items()):
+        (row,) = [row for row in rows(section(10)) if row[0] == name]
+        named = re.findall(r'\b(I\d+[a-f]?|CP)\b(?: ([a-z-]+))?', row[2])
+        assert {rule for rule, _clause in named} == {rule for rule, _clause in shapes}, (
+            f'{name}: section 10 says {row[2]!r}, and its register keeps the shapes {sorted(shapes)}')
+        beyond = {(rule, clause) for rule, clause in named if clause and (rule, clause) not in shapes}
+        assert beyond == ({('I3', 'final')} if name == 'FN-F' else set()), (name, beyond)
+    says(10, 'Where a read is unanswered the refusal is also final: no predicate answers for that form, and the '
+             'single-step product pins it by its record.')
+
+
 def test_a_file_the_list_names_for_a_finding_is_a_file():
     """The 'Where' of a finding is production's code (under ``trader/``, as the registers write
     it) or a test file; where a finding is pinned is a test file. Line numbers move with the
@@ -263,15 +305,104 @@ def test_the_size_of_a_tier_is_what_the_catalogue_and_the_record_come_to(tier, s
     assert [row[2] for row in rows(section(1)) if row[0] == str(tier)] == [said]
 
 
+def explored_at(tier: int) -> dict:
+    """How deep the scenarios a tier ADDS are explored: whether the world allows an opening or
+    refuses new exposure -> depth -> the scenarios, by name."""
+    found: dict = {'allows': {}, 'refuses': {}}
+    for scenario in catalogue.SCENARIOS.values():
+        if scenario.tier == tier:
+            found['refuses' if scenario.environment.refuses else 'allows'].setdefault(scenario.depth, []).append(
+                scenario.name)
+    return found
+
+
+def test_the_bound_of_the_claim_is_the_depth_the_catalogue_explores_tier_by_tier():
+    """THE REVIEW'S FINDING: the document could say "depth 5" in its limits and in its table of
+    tiers with every test green; only the SIZE of a tier was held. The bound is the claim. So
+    every number of the three rows is computed from the catalogue's own scenarios (how deep,
+    where opening is allowed and where a world refuses new exposure; how many of each; which
+    kinds of broker; which event table), and the first limit of section 2 from the same."""
+    def row(tier: int) -> str:
+        (cells,) = [cells for cells in rows(section(1)) if cells[0] == str(tier)]
+        return cells[1]
+
+    first, second, third = explored_at(1), explored_at(2), explored_at(3)
+    # Tier 1: two deep where opening is allowed, one deep under each world that refuses.
+    assert {kind: sorted(depths) for kind, depths in first.items()} == {'allows': [2], 'refuses': [1]}
+    brokers = sorted({scenario.disposition.name for scenario in catalogue.scenarios(1)})
+    assert f'{len(catalogue.scenarios(1))} scenarios: depth 2 where opening is allowed ({len(first["allows"][2])}), ' \
+           f'depth 1 under each world that refuses new exposure ({len(first["refuses"][1])}).' in row(1)
+    assert (len(first['allows'][2]), len(first['refuses'][1])) == (10, 16)
+    assert brokers == ['ack-held', 'cancel-late', 'prompt'] and 'Three kinds of broker: prompt, ack-held, ' \
+                                                                'cancel-late.' in row(1)
+    # Tier 2: three deep where opening is allowed, two deep under each world that refuses; and the one
+    # declared exception, which is exactly the four scenarios of the pair matrix.
+    assert {kind: sorted(depths) for kind, depths in second.items()} == {'allows': [2, 3], 'refuses': [2]}
+    assert sorted(second['allows'][2]) == sorted(scenario.name for scenario in catalogue.PAIR_MATRIX)
+    own = sum(len(names) for depths in second.values() for names in depths.values())
+    assert f"Tier 1's scenarios at the depth they have there, and {own} more: depth 3 where opening is allowed " \
+           f"({len(second['allows'][3])}), depth 2 under each world that refuses new exposure " \
+           f"({len(second['refuses'][2])}), and the four that complete the pair matrix, which are 2 deep." in row(2)
+    assert (own, len(second['allows'][3]), len(second['refuses'][2]), len(catalogue.PAIR_MATRIX)) == (95, 35, 56, 4)
+    from execution_model.gateway import DISPOSITIONS
+    assert {scenario.disposition.name for scenario in catalogue.scenarios(2)} == set(DISPOSITIONS) and len(
+        DISPOSITIONS) == 9 and 'All nine kinds of broker, both instruments, both boot interleavings.' in row(2)
+    assert len(catalogue.INSTRUMENTS) == 2 and {start.name for start in (scenario.start for scenario in (
+        catalogue.scenarios(2)))} & {'long-100+y'} and len({scenario.zmq_start for scenario in (
+            catalogue.scenarios(2))}) == 2
+    # Tier 3: the two exit families, three deep under each world that refuses; and nothing else.
+    assert {kind: sorted(depths) for kind, depths in third.items()} == {'allows': [], 'refuses': [3]}
+    assert {catalogue.SCENARIOS[name].family.name for name in third['refuses'][3]} == set(catalogue.EXIT_FAMILIES)
+    assert len(catalogue.EXIT_FAMILIES) == 2 and (
+        f"Tier 2's scenarios, and {len(third['refuses'][3])} more: the two exit families at depth 3 under each "
+        f"world that refuses new exposure; and the soak's walks.") in row(3)
+    assert len(third['refuses'][3]) == 31
+    # The event table of a tier is what the catalogue says it is.
+    assert [catalogue.events(tier) for tier in (1, 2, 3)] == ['memory', 'duckdb', 'duckdb']
+    assert 'The event table is kept in memory.' in row(1) and "Production's own event table (DuckDB)." in row(2)
+    assert 'DuckDB' not in row(1) and 'memory' not in row(2)
+    # Tier 3 is not called what it is not: it is no gate, and nothing runs it on a schedule.
+    assert 'Not the gate, and run by nothing on a schedule: it runs when somebody types ' \
+           '`scripts/run_execution_model.sh tier3`.' in row(3)
+    # ... and the first limit states that bound, and no other.
+    gate = catalogue.scenarios(2)
+    deepest = {kind: max(scenario.depth for scenario in gate if bool(scenario.environment.refuses) is refuses)
+               for kind, refuses in (('allows', False), ('refuses', True))}
+    assert deepest == {'allows': 3, 'refuses': 2} and max(scenario.depth for scenario in catalogue.scenarios(3)) == 3
+    several = Counter(environment.flags for environment in catalogue.environments(2) if environment.flags > 1)
+    refusing = sum(1 for environment in catalogue.environments(1, flags=1) if environment.refuses)
+    positions = sorted({holds for start in catalogue.STARTS.values() for name, holds in start.holds if name == 'x'})
+    assert (refusing, dict(several), positions) == (16, {2: 8, 3: 2}, [-100, 37, 100])
+    assert (math.comb(refusing, 2), math.comb(refusing, 3)) == (120, 560)
+    says(2, f'**It is bounded.** Depth {deepest["allows"]} where opening is allowed and depth {deepest["refuses"]} '
+            f'under a world that refuses new exposure (3 there for the two exit families, and only in tier 3, which '
+            f'is not the gate); two instruments; three order quantities (40, 100, 150) against four starting '
+            f'positions (flat, long 100, short 100, long 37); sixteen worlds with one thing wrong, and in tier 2 '
+            f'eight of the 120 pairs of them and two of the 560 triples.',
+         'A defect that needs a fourth step, a third instrument, a fractional quantity or a spread is not found.')
+    says(1, '`tests/test_execution_model_docs.py` computes every number of those rows from the catalogue\'s own '
+            'scenarios')
+
+
 def test_the_figures_of_the_product_the_table_the_matrix_and_the_ledger_are_the_trees():
     # The single-step product: what the catalogue is made of, and what the product's own file says it comes to.
     worlds = catalogue.environments(1, flags=1)
     assert (len(catalogue.SYMBOLS), len(catalogue.STARTS), len(worlds)) == (119, 8, 18)
     assert sum(1 for world in worlds if world.refuses) == 16 and catalogue.QUANTITIES == (40, 100, 150)
+    # The full product is every symbol at every start in every world: PAIRS. A symbol that does not apply at
+    # a start is no cell (the review of 2026-12-13: the document gave the product of the three as the cells).
+    full = product_records()['FULL']
+    pairs, cells, idle = (len(catalogue.SYMBOLS) * len(catalogue.STARTS) * len(worlds),
+                          sum(record[0] for record in full.values()), sum(record[1] for record in full.values()))
+    assert (pairs, cells, idle) == (17136, 15768, 1368) and cells + idle == pairs and len(full) == len(worlds)
     says(1, 'in each of eighteen worlds (the nominal one, the extended session, and sixteen with one thing wrong)',
-         '2,086 cells in tier 1', '(119 symbols x 8 starts x 18 worlds: 15,768 cells)')
+         'from every starting inventory at which it applies', '2,086 cells in tier 1',
+         f'(119 symbols x 8 starts x 18 worlds is {pairs:,} pairs: {cells:,} of them cells, and {idle:,} idle, a '
+         f'symbol that does not apply at a start being no cell)')
+    assert '15,768 cells)' not in flat(TEXT)
     product = (REPOSITORY / seeds.PRODUCT).read_text()
-    assert '2,086 cells in tier 1' in product and '15,768 of them cells' in product
+    assert '2,086 cells in tier 1' in product
+    assert f'is {pairs:,} pairs, {cells:,} of them cells and {idle:,} idle' in flat(product)
     says(2, 'three order quantities (40, 100, 150)', 'sixteen worlds with one thing wrong')
     in_an_alphabet = {name for family in catalogue.FAMILIES.values() for name in family.alphabet}
     assert len([name for name in catalogue.SYMBOLS if name not in in_an_alphabet]) == 57
@@ -401,7 +532,10 @@ def test_what_the_chokepoint_table_sets_aside_is_held_by_green_tests_and_comes_t
             records += judge.chokepoint_places(passed, ACCOUNT) and not judge.chokepoint_places(cell, ACCOUNT)
     assert (len(aside), structure, placed, len(catalogue.RECORDS_SET_ASIDE), records) == (6, 252, 84, 3, 3)
     assert len(catalogue.SET_ASIDE_FOR) == 9 and set(catalogue.SET_ASIDE_FOR.values()) == {'FN-W', 'FN-Y', 'FN-AA'}
-    says(1, '**Nine things are set aside from its columns**')
+    says(1, '**Nine things are set aside from its columns**',
+         'the specification and the chokepoint disagree about them wherever the chokepoint places an order with one '
+         f'(for six of them that is 42 of the 50 cells each is in: section 10)')
+    assert 'in every cell' not in flat(section(1))
     says(10, '*Held by a green test of its own.*',
          f'each in the 42 of its 50 cells in which the chokepoint places it: {structure} verdicts CP structure and '
          f'{placed} CP placed',
@@ -466,6 +600,41 @@ def test_what_a_run_cost_is_a_measurement_and_not_a_placeholder():
     says(4, f'{min(cpus)} to {max(cpus)} minutes of CPU; {min(walls)} to {max(walls)} minutes in four processes, by '
             f'the load')
     assert max(walls) >= 40, 'the cost of the gate is quoted at its best case'
+    # ... and so do the command's own head and the comment above the hook: one range, said three times.
+    runner = flat((REPOSITORY / 'scripts' / 'run_execution_model.sh').read_text().replace('#', ' '))
+    assert (f'is {min(cpus)} to {max(cpus)} minutes of CPU between them, and {min(walls)} to {max(walls)} minutes of '
+            f'wall clock each') in runner
+    hook = flat((REPOSITORY / '.pre-commit-config.yaml').read_text().replace('#', ' '))
+    assert (f'It is {min(cpus)} to {max(cpus)} minutes of CPU ({min(walls)} to {max(walls)} minutes in four '
+            f'processes, by the load)') in hook
+    # What the kill matrix costs is what its own file says, with as many runs at a time as it starts by default.
+    matrix = flat((REPOSITORY / 'scripts' / 'execution_kill_matrix.py').read_text())
+    assert 'A gate of an hour and a half is no gate before a push' in matrix
+    assert 'BUDGET_MINUTES, TIMEOUT_MINUTES, JOBS = 180.0, 45.0, 4' in matrix
+    assert 'The matrix is eighty-one rows and ninety-one runs' in matrix
+    (kill,) = [row for row in rows(section(4)) if row[0] == '**The kill matrix**']
+    assert kill[2] == 'an hour and a half, four runs at a time'
+    says(4, 'the kill matrix is 81 rows (71 kills, 6 declared gaps and 4 controls) and 91 runs')
+
+
+@pytest.mark.parametrize('tier, tests', [(1, 532), (2, 690)])
+def test_the_number_of_tests_of_a_tier_is_what_the_tier_collects(tier, tests, tmp_path):
+    """"A run is 690 tests" is the document's, and no gate holds it: a tally says how many
+    tests were collected, and two tallies are compared by a digest that nobody keeps. So the
+    five files of a tier are collected here for real, in the tier, as the command collects
+    them whole (and nothing is run): the number is the document's."""
+    environment = {key: value for key, value in os.environ.items() if key not in (
+        'MMR_EXEC_MODEL_TIER', 'MMR_EXEC_MODEL_SHARD', tally.PART, 'PYTEST_ADDOPTS', 'PYTEST_CURRENT_TEST',
+        seeds.RECORD, seeds.ORIGIN)}
+    environment.update(HOME=str(tmp_path), MMR_EXEC_MODEL_TIER=str(tier),
+                       PYTHONPATH=os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)]))
+    done = subprocess.run([sys.executable, '-m', 'pytest', '--collect-only', '-q', '-p', 'no:cacheprovider',
+                           *tally.files_of(tier)], cwd=REPOSITORY, capture_output=True, text=True, timeout=110,
+                          env=environment)
+    assert done.returncode == 0, done.stdout[-2000:] + done.stderr[-2000:]
+    (collected,) = re.findall(r'^(\d+) tests collected in ', done.stdout, re.MULTILINE)
+    assert int(collected) == tests
+    says(4, 'A run is 690 tests (the same five files are 532 tests in tier 1, as the default suite runs them)')
 
 
 # ---------------------------------------------------------------------------
@@ -583,8 +752,17 @@ def test_the_document_says_what_a_run_touches_of_the_operators_files_and_that_no
     assert 'None of them touches' not in section(4)
     runner = (REPOSITORY / 'scripts' / 'run_execution_model.sh').read_text()
     config = (REPOSITORY / '.pre-commit-config.yaml').read_text()
-    assert "nightly run's" not in runner and 'Nothing runs it on a schedule.' in runner
-    assert 'and nightly' not in config and 'and nightly' not in section(4)
+    # No run is called "nightly", by any of this component's files (the review of 2026-12-13: the table of
+    # tiers said of tier 3 "Nightly, not gating", the command's own --help "the nightly one", and the module
+    # of the tally "the nightly tier", beside a document that says nothing runs on a schedule). The word is
+    # in the document where it says what is MEANT to run nightly and is wired by nothing, and nowhere else.
+    assert 'nightly' not in runner.lower() and 'Nothing runs it on a schedule.' in runner
+    assert 'nightly' not in (REPOSITORY / 'tests' / 'execution_model' / 'tally.py').read_text().lower()
+    hook = config.split('# The execution model, tier 2')[1]
+    assert 'nightly' not in hook.lower() and 'and nightly' not in config
+    sentences = [sentence for sentence in re.split(r'(?<=\.)\s', flat(TEXT)) if 'nightly' in sentence.lower()]
+    assert len(sentences) == 2 and all("the owner's decision" in sentence for sentence in sentences), sentences
+    assert 'Nightly, not gating' not in TEXT
     # What production's import does is what production's code says it does.
     container = (REPOSITORY / 'trader' / 'container.py').read_text()
     assert "MMR_CONFIG_DIR = Path('~/.config/mmr').expanduser()" in container
@@ -606,11 +784,130 @@ def test_the_document_says_how_the_tally_reads_a_test_and_what_the_guard_reads_o
     says(9, 'every Python module of the spec that is not a test file, whatever it is called',
          'A judge is read twice, and what either reading finds is a removed rule line.',
          '`GIT_DIFF_OPTS`', '`diff.interHunkContext`',
-         '**A judge that is renamed or deleted is every line of it removed**',
-         '**What the guard does not see is an added line.**')
-    says(8, 'one added line can switch a rule off, and the guard does not see it')
+         '**A judge that is renamed or deleted is every line of it removed**')
     guard = (REPOSITORY / 'scripts' / 'invariants_guard.py').read_text()
     assert 'A judge is read TWICE' in guard and 'WHAT THE GUARD DOES NOT SEE' in guard
+
+
+def test_the_document_says_what_the_guard_sees_of_a_line_that_is_kept_and_what_nothing_sees_of_one_that_is_added():
+    """THE REVIEW'S FINDINGS, as the document, the guard and the judge's own tests now say them.
+    A line of code that is kept as text and is no longer the line it was is a removed rule
+    line (it went through). And what an ADDED line does to the lines that are kept the guard
+    does not see: it can switch a rule off, which the judge's teeth tests see, and it can
+    LOOSEN one, which nothing sees. The document said that the teeth tests are what fails on
+    an added line; that is true of the first and not of the second. Both halves are shown on
+    the real judge in ``tests/test_invariants_guard_judge_rules.py``."""
+    says(9, '**A line that is kept as text and is no longer the line of code it was is a removed rule line too**',
+         'is three insertions and no deletion',
+         'it is the line it was while it is still code (prose is not), and still the first line of a statement, a '
+         'line that continues one, or a line inside a string, as it was',
+         'The commit that makes a judge unreadable for the guard',
+         '**What the guard does not see is what an added line does to the lines that are kept.**',
+         'they can **switch it off**', 'they can **loosen it**',
+         'That passes the guard **and every one of the judge\'s teeth tests**',
+         '**what is added to a judge is held by the review of its diff**',
+         'not by this hook, and not by the teeth tests alone',
+         'The first line of defence for a rule that is deleted or switched off is its teeth test')
+    says(8, 'Added lines can switch a rule off, and they can loosen one, and the guard sees neither, by design.',
+         '**Nothing holds the second.**',
+         'What is added to the specification is therefore read, line by line, by whoever reviews the change',
+         '**Two additions are changed lines, and are asked for it**')
+    for section_of_it in (8, 9):
+        told = flat(section(section_of_it))
+        for untrue in ('What fails on it is the judge\'s own teeth tests', 'Step 2 is what does',
+                       'What the guard does not see is an added line.**'):
+            assert untrue not in told, f'section {section_of_it} still says: {untrue}'
+    guard = flat((REPOSITORY / 'scripts' / 'invariants_guard.py').read_text())
+    for sentence in ('A LINE THAT IS KEPT AS TEXT AND IS NO LONGER THE LINE OF CODE IT WAS is a removed rule line '
+                     'too', 'they can SWITCH IT OFF', 'they can LOOSEN it', 'That fails NOTHING',
+                     'So what is ADDED to a judge is held by the review of the diff, line by line'):
+        assert sentence in guard, sentence
+    assert 'What sees that is the judge\'s own teeth tests' not in guard
+    # The judge's own tests say of themselves what they cannot hold, and the guard's tests show both halves.
+    teeth = flat((REPOSITORY / 'tests' / 'invariants' / 'test_execution_spec.py').read_text())
+    assert 'A guard ADDED to a rule, which is what a tolerance for a known defect looks like, is noticed only if ' \
+           'a trace of this file runs into it.' in teeth
+    shown = (REPOSITORY / 'tests' / 'test_invariants_guard_judge_rules.py').read_text()
+    for test in ('def test_one_added_line_can_switch_a_rule_off_and_that_is_for_the_judges_own_tests_to_see(',
+                 'def test_added_lines_can_loosen_a_rule_and_neither_the_guard_nor_the_judges_own_tests_see_it(',
+                 'def test_a_rule_line_of_the_real_specification_that_is_kept_as_text_is_removed('):
+        assert test in shown, test
+    # ... under whatever interpreter the hook runs under: the variable the document names is the tests' own.
+    says(9, '`MMR_GUARD_PYTHON=/usr/bin/python3` runs every guard those tests start under that interpreter')
+    assert "GUARD_PYTHON = os.environ.get('MMR_GUARD_PYTHON') or sys.executable" in shown
+    # What git prints is read as git printed it, by both rules; and the guard asks for it so.
+    says(9, 'Both rules read what git prints as git printed it.',
+         'a name that git prints in quotes (one that holds a quote, or a byte outside ASCII) used to slip the first '
+         'rule', 'And a line ends at a line feed and nowhere else')
+    source = (REPOSITORY / 'scripts' / 'invariants_guard.py').read_text()
+    assert '["git", "diff", "--cached", "--name-only", "-z", "--diff-filter=ACMRD"]' in source
+    assert 'splitlines()' not in source.split('"""', 2)[2].replace('``splitlines()``', '')
+    # The override the document names is the one the guard reads.
+    says(9, '`ALLOW_SPEC_REVISION=1` overrides it')
+    assert 'os.environ.get("ALLOW_SPEC_REVISION") != "1"' in (REPOSITORY / 'scripts' / 'invariants_guard.py').read_text()
+    # The rules and the causes are written one rule, and one list, a line: which is why a clause more, or a
+    # cause more, is a changed line.
+    judge = (REPOSITORY / 'tests' / 'invariants' / 'execution_spec.py').read_text()
+    assert "\n    'I3': ('a position that cannot be left', ('unplaced', 'final')),\n" in judge
+    assert '\nCAUSES = (' in judge
+
+
+def test_the_document_says_how_the_command_ends_and_what_a_tally_carries_beside_its_verdict():
+    """The statuses of the command (the review of 2026-12-13: a failed ``mkdir`` ended it with
+    1, the status of a red run, and a tally that could not be copied ended a GREEN run with
+    1), what it does before it starts a process, and the two things a tally carries that are
+    no part of its verdict: the event table and the digest of what was said. Each is held to
+    what the command and the module say of themselves; that they DO it is held, by real runs,
+    in ``tests/test_execution_model_tally.py``."""
+    says(4, '**1 is the status of a run that is evidence and is red, and of nothing else**',
+         'the status it ends with is read back off that tally',
+         'Interrupted (SIGINT, SIGTERM, SIGHUP), it stops its processes and ends with **130**: there is no verdict.',
+         'It writes no tally then, unless it was already writing one: that tally is the run\'s, the command says '
+         'that it was not read to you, and it ends with 130 all the same.',
+         '**Nothing ends a run but its tests ending, or you.**', 'the run as a whole has no deadline',
+         'the next line the command prints is then a write that fails, and it stops its processes and ends with 2',
+         '**What the command does before it runs anything.**', '**no process is started**')
+    says(5, 'It ends with 1 for a red tally and for nothing else.',
+         'in every process the harness\'s catalogue made of that tier the tier that was asked for',
+         '**`over` is not empty in a green run of a whole tier.**', 'A whole run of tier 2 in four processes says '
+                                                                     '`FN-J 20`',
+         '**It does not change when one more verdict stands in a test that passes**',
+         'It is no part of the verdict on a run.',
+         'of a test that was not run to its end, why it was not')
+    says(7, 'If the command ended with 2 and wrote no tally, it says why on its last lines')
+    runner = flat((REPOSITORY / 'scripts' / 'run_execution_model.sh').read_text().replace('#', ' '))
+    for sentence in ('1 is the status of a run that IS evidence and is red, and of nothing else',
+                     '130 interrupted (SIGINT, SIGTERM, SIGHUP)', 'ends "$says"', 'ends 130', "trap '' PIPE",
+                     'interrupted while the tally of the run was being written',
+                     'no process of it is started', '--timeout=900',
+                     'every test is bounded (pytest\'s --timeout, 900 s), and the run as a whole is not'):
+        assert sentence in runner, sentence
+    module = (REPOSITORY / 'tests' / 'execution_model' / 'tally.py').read_text()
+    assert 'def collected_whole(' in module and 'def said_digest(' in module and "'events': " in module
+    # The eight things that make a run evidence, one bullet each: none can go.
+    evidence = section(5).split('What makes a run evidence')[1].split('The rest of it:')[0]
+    bullets = [flat(each).strip() for each in re.split(r'^\* ', evidence, flags=re.MULTILINE)[1:]]
+    for at, opens in enumerate((
+            'the tier was collected whole, in one process with no shard, before anything ran;',
+            'nothing was skipped while it was collected',
+            'every process that was given files wrote its part, in the tier and the shard it was started as',
+            'in every process the harness\'s catalogue made of that tier the tier that was asked for',
+            'every process ran every test it collected, and the recorder had no fault;',
+            'the readings of a process agree',
+            'between them the processes ran every test of the whole collection and no other',
+            '`trader` and the harness were imported from this tree;',
+            'in the whole of a tier, some judge judged something.')):
+        assert bullets[at].startswith(opens), (at, bullets[at][:80])
+    assert len(bullets) == 9
+    # The two tests whose verdicts are beyond a ceiling on purpose say 4 and 1 of them (held where the recorder
+    # is: tests/test_execution_model_tally.py), in each of four processes.
+    measured = flat(TEXT.split('<!-- TALLY: measured -->')[1].split('<!-- /TALLY -->')[0])
+    assert 'And `over` is FN-J 20: the two tests of the exploration that see a verdict beyond a ceiling stand (4 ' \
+           'and 1 of them), in each of the four processes.' in measured and 20 == 4 * (4 + 1)
+    exploration = (REPOSITORY / seeds.EXPLORE).read_text()
+    for test in ('def test_a_finding_answers_for_no_more_than_is_on_record_for_it_in_that_sequence(',
+                 'def test_a_verdict_that_is_new_stands_in_the_sequence_it_is_new_in_and_in_no_other('):
+        assert test in exploration, test
 
 
 def test_what_the_document_says_a_tier_runs_and_a_tally_holds_is_what_they_are():
@@ -641,20 +938,134 @@ def test_the_document_states_the_claim():
          '**The kill matrix.**', '**The reach ledger.**', '**It is not a proof.**')
 
 
-LIMITS = ('**It is bounded.**', '**The broker is a model.**', '**The paper smoke test stays necessary.**',
-          '**One request at a time.**', '**Graceful death only.**', '**The date is real.**',
-          '**I1b observes the implementation\'s own gate.**', '**Tier 1 runs on an in-memory event table.**',
-          '**Not in the loop at all:**', '**The AutoExecutor is not in the loop**',
-          '**A pinned finding is a suppressed verdict.**', '**Six rows of the kill matrix are declared gaps.**',
-          'branches of the placement functions are taken by no sequence.**', '**The soak samples.**',
-          '**The specification is code and can be wrong.**')
+# Each limit of the claim -> what it SAYS: its heading, and under it the sentences that make it the limit it
+# is. (The review of 2026-12-13: only the bold headings were held. Under "**One request at a time.**" the
+# document could say that two requests racing ARE explored, under "**The broker is a model.**" that the replay
+# of a recorded session HAS been done, and under "**The AutoExecutor is not in the loop**" that the clamp is
+# INSIDE every claim, with every test green; and a limit with no heading in this list could go whole.)
+LIMITS = {
+    '**It is bounded.**': (
+        'A defect that needs a fourth step, a third instrument, a fractional quantity or a spread is not found.',
+        '"Every sequence" is every sequence over an alphabet somebody chose',
+        'are in no alphabet, and only the single-step product holds them.'),
+    '**The broker is a model.**': (
+        '`tests/execution_model/gateway.py` is not IBKR.',
+        'A model that is wrong about IBKR in the direction the code is wrong passes; one that is wrong the other '
+        'way reports defects that are not there.',
+        'Every behaviour it has without a measurement is a row of `tests/execution_model/UNVERIFIED.md`, and a '
+        'verdict that stands is tagged with the rows its world rested on.',
+        'Replaying a recorded paper-gateway session against the gateway (section 11) has not been done.',
+        '**The paper smoke test stays necessary.**'),
+    '**One request at a time.**': (
+        'Two RPCs racing for the order lock are not explored.',
+        'Thread schedules inside the lifecycle tracker are not explored at all: the harness waits for threads, it '
+        'does not schedule them.'),
+    '**Graceful death only.**': (
+        'A restart is `Trader.shutdown()` and a new process on the same files; journals are flushed first.',
+        'A process killed at an await is not modelled.'),
+    '**The date is real.**': (
+        'The risk gate\'s hourly and daily windows do not age with virtual time; the limits are set where they '
+        'cannot bind unless a scenario says so.',),
+    '**I1b observes the implementation\'s own gate.**': (
+        'It can say the gate was shown too little.',
+        'It cannot say the gate\'s arithmetic is right: that is the kernel properties\' job.'),
+    '**Tier 1 runs on an in-memory event table.**': (
+        'Its claim rests on tier 2 exploring the same scenarios on DuckDB and coming to the same record, to the '
+        'digest.',),
+    '**Not in the loop at all:**': (
+        'the RPC transport (the ZMQ socket, transport faults and the client\'s side of a deadline; the server\'s '
+        'dispatch, the codec and the error reply are production\'s own and are in it)',
+        'everything that is published (tickers, PnL, book updates), the strategy service, the CLI, market-data '
+        'streaming, position sizing, FX, options, futures, amount-sized orders, non-USD instruments, GTD orders.'),
+    '**The AutoExecutor is not in the loop**': (
+        '**The AutoExecutor is not in the loop**: the never-oversell clamp, the protective stop and strategy '
+        'attribution are outside every claim here, and the seeded defect for the clamp (row D2 of the kill matrix) '
+        'is a declared survivor.',),
+    '**Four more things are not as they are in production.**': (
+        'ib_async\'s request pacing is off (45 requests a second: a frame queued behind the throttle after '
+        '`placeOrder` returned is not seen; one family of the soak turns it on).',
+        'Logging is off, so what the code would only have logged is seen only where a rule looks for it.',
+        'Quotes are snapshot ticks at one fixed price an instrument (10.00 and 20.00): no spread, no stream, no '
+        '10197.',
+        'And only *waiting* is virtual: every production timeout keeps its value, but the calendar and the '
+        'lifecycle tracker\'s threads are real.',
+        '`tests/execution_model/runtime.py` declares every replacement and what it could hide (`REPLACED`), and a '
+        'test holds that list to what is really installed.'),
+    '**A pinned finding is a suppressed verdict.**': (
+        'The harness is green *with* the findings of section 10 pinned.',
+        'Each is a place where the unmodified code leaves the specification; none has been fixed or signed off, '
+        'and none has been tried against the paper gateway.'),
+    '**Six rows of the kill matrix are declared gaps.**': (
+        'One defect nothing sees (D2), and five the harness goes red on without naming the rule (R6, P2, P5, P5b, '
+        'P13).',),
+    'branches of the placement functions are taken by no sequence.**': (
+        'A branch no sequence takes is a branch the model says nothing about, however green it is.',),
+    '**The soak samples.**': ('Tier 3\'s walks see what they happen to draw.',),
+    '**The specification is code and can be wrong.**': (
+        'It was, in every prototype of this harness, several times.',
+        'Its teeth tests and the kill matrix bound that risk; they do not remove it.'),
+}
 
 
-@pytest.mark.parametrize('limit', LIMITS)
+def limits_of_the_document() -> list:
+    """The limits of section 2 as the document lists them: one bullet each, flattened."""
+    body = section(2).split('Read this before quoting a green run to anyone.')[1]
+    return [flat(each).strip() for each in re.split(r'^\* ', body, flags=re.MULTILINE)[1:]]
+
+
+@pytest.mark.parametrize('limit', sorted(LIMITS))
 def test_the_document_states_what_the_harness_cannot_show(limit):
-    """Each limit, by its words: a limit that is taken out of the document takes its line out of
-    this list, and somebody reads that."""
-    says(2, limit)
+    """Each limit, by its heading AND by what it says: every sentence of it that this table
+    holds is in the bullet the heading opens, word for word. A limit that is taken out of the
+    document takes its entry out of this table, and somebody reads that; and one whose words
+    are turned round under a heading that is kept fails here."""
+    (bullet,) = [each for each in limits_of_the_document() if limit in each]
+    for sentence in LIMITS[limit]:
+        assert flat(sentence) in bullet, f'under {limit} the document no longer says: {sentence!r}'
+
+
+def test_every_limit_of_the_document_is_held_and_every_limit_of_the_design_is_among_them():
+    """No bullet of section 2 is outside the table above (a limit added to the document is
+    held from the day it is added, and none can go unseen), each bullet opens with what it
+    is, in bold, and the nine limits the design names are all there."""
+    bullets = limits_of_the_document()
+    assert len(bullets) == 14 and len(LIMITS) == 15         # (the AutoExecutor is in the bullet of what is not
+    #                                                          in the loop, and is held by its own words)
+    held = {limit: [each for each in bullets if limit in each] for limit in LIMITS}
+    assert all(len(found) == 1 for found in held.values()), {limit: len(found) for limit, found in held.items()}
+    covered = {found[0] for found in held.values()}
+    assert covered == set(bullets), [each[:60] for each in bullets if each not in covered]
+    assert all(each.startswith('**') for each in bullets), [each[:60] for each in bullets]
+    # FINAL.md, section 13: bounded; the broker is a model; one request at a time; graceful death only; the
+    # date is real; I1b observes the implementation's gate; tier 1 on an in-memory event store; not in the loop
+    # (and the AutoExecutor); the specification is code and can be wrong.
+    design = ('**It is bounded.**', '**The broker is a model.**', '**One request at a time.**',
+              '**Graceful death only.**', '**The date is real.**', '**I1b observes the implementation\'s own gate.**',
+              '**Tier 1 runs on an in-memory event table.**', '**Not in the loop at all:**',
+              '**The AutoExecutor is not in the loop**', '**The specification is code and can be wrong.**')
+    assert set(design) <= set(LIMITS)
+
+
+def test_what_a_limit_says_is_not_built_is_not_in_the_tree():
+    """A limit is a statement about the tree, and where the tree can answer for it, it does:
+    the day one of these is built, this fails, and the limit is taken out with what replaces
+    it. The replay of a recorded gateway session has no file; the AutoExecutor has no
+    specification, and the seeded defect for its clamp is a declared survivor that nothing
+    sees; tier 1 is played on the table that is kept in memory and the tiers above it on
+    production's; every replacement is declared; and what the gateway does without a
+    measurement has its file."""
+    for built_later in ('tests/test_execution_model_gateway_conformance.py', 'scripts/record_gateway_session.py',
+                        'tests/execution_model/transcripts', 'tests/invariants/executor_spec.py'):
+        assert not (REPOSITORY / built_later).exists(), (
+            f'{built_later} is there: bring section 2 and section 11 of the document along')
+    survivor = seeds.SEEDS['D2']
+    assert survivor.kind == seeds.SURVIVOR and not survivor.trips
+    assert [catalogue.events(tier) for tier in (1, 2, 3)] == ['memory', 'duckdb', 'duckdb']
+    from execution_model import runtime
+    assert len(runtime.REPLACED) >= 10 and (REPOSITORY / 'tests' / 'execution_model' / 'UNVERIFIED.md').is_file()
+    says(11, 'Replay of a recorded paper-gateway session against the simulated gateway.',
+         'Until it exists every verdict that turns on broker semantics rests on documentation.',
+         '**The AutoExecutor**: its specification')
 
 
 def test_the_document_says_how_a_failure_is_triaged_and_how_the_harness_is_added_to():

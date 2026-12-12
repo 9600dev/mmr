@@ -5,8 +5,8 @@ hook of ``.pre-commit-config.yaml``).
 A tier of the model runs in several processes, and the sentence "it was green" is only as good
 as what holds those processes to the run that was asked for. What these tests hold:
 
-* WHAT A TIER IS. The files of a tier are the default suite's five and, in the nightly tier,
-  the soak's; a file whose items the catalogue shares out is given to every process and any
+* WHAT A TIER IS. The files of a tier are the default suite's five and, in tier 3, the
+  soak's; a file whose items the catalogue shares out is given to every process and any
   other to exactly one; and a test file of the model that reads the tier is either run by a
   tier or says why not. That last one is the wiring: a file that somebody adds and no command
   runs is the failure this repository keeps finding (a cron job in no schedule, a spec file in
@@ -43,17 +43,42 @@ recorder that a wrong version got past every test here):
   the caller's.
 * THE HOOK RUNS as the document tells somebody to run it, on a clean tree, and what
   pre-commit does with unstaged changes in each form of the command is what the document says.
+
+And, since the review of 2026-12-13 (again each was something a wrong version got past):
+
+* WHAT STOOD IN A TEST is held in its order and in its counts, on real runs in which more
+  than one verdict stands: the FIRST that stood (what a red test is named by), each as often
+  as it stood, and every one beyond a ceiling where ONE step says several. (Every real run
+  the recorder had been held on had one verdict standing in it, once.)
+* THE STATUSES OF THE COMMAND are what it says they are. 1 is a tally that says RED and
+  nothing else: asked to write where it cannot, the command refuses with 2 before anything
+  is started; a tally that cannot be copied where it was asked for ends a green run with 2;
+  a command of its own that fails ends it with 2, whatever status the shell had in hand;
+  interrupted, it stops its processes and ends with 130 in whatever it was doing (it writes
+  no tally, unless it was already writing one); a pipe that is closed under it ends it with
+  2 and leaves nothing running; and it ends with what the tally that was written says, not
+  with what the program that wrote it ended with.
+* THE WIRING is read off the syntax tree: a test file that reads the tier is known for one
+  however it spells it, and one that is added and wired to nothing is found.
+* A TIER THAT IS NO EVIDENCE AS IT IS COLLECTED IS NOT RUN, and a process is held to the tier
+  the harness's catalogue makes of it and to the event table of the whole collection.
+* A TALLY CARRIES a digest of what was SAID beside the digest of the run, and says of a test
+  that was not run to its end why it was not.
 """
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
+import time
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -79,10 +104,29 @@ def environment(**more) -> dict:
     return {**kept, 'PYTHONPATH': os.pathsep.join([str(REPOSITORY / 'tests'), str(REPOSITORY)]), **more}
 
 
+def stopped(process: subprocess.Popen) -> None:
+    """Stop a command that was started in a session of its own, and every process it started:
+    a run that a test gives up on must not go on running under it."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def runner(*arguments, cwd: Path = REPOSITORY, **more) -> subprocess.CompletedProcess:
-    """The command, as somebody types it: with this interpreter as the checkout's own."""
-    return subprocess.run([str(RUNNER), *arguments], cwd=cwd, capture_output=True, text=True,
-                          env=environment(**{'MMR_PY': sys.executable, **more}), timeout=280)
+    """The command, as somebody types it: with this interpreter as the checkout's own. It is
+    started in a session of its own, so that where a test gives up on it (it took too long)
+    the processes it started are stopped with it."""
+    process = subprocess.Popen([str(RUNNER), *arguments], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, env=environment(**{'MMR_PY': sys.executable, **more}),
+                               start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=280)
+    except BaseException:
+        stopped(process)
+        process.communicate()
+        raise
+    return subprocess.CompletedProcess(process.args, process.returncode, out, err)
 
 
 # ---------------------------------------------------------------------------
@@ -93,9 +137,13 @@ EXPLORE, PRODUCT, TABLE, PATH, BRIDGE, SOAK = (seeds.EXPLORE, seeds.PRODUCT, see
                                                tally.SOAK)
 
 
-def test_a_tier_is_the_default_suites_five_files_and_the_nightly_one_the_soaks_as_well():
+def test_a_tier_is_the_default_suites_five_files_and_tier_3_the_soaks_as_well():
     """One definition of what tier 1 is made of, and it is the kill matrix's (``seeds.SUITE``): a
-    tier that the gate runs and a tier that every seed is run against are the same five files."""
+    tier that the gate runs and a tier that every seed is run against are the same five files.
+    (No tier is "the nightly one": nothing runs any of them on a schedule, and this module and
+    the command say so.)"""
+    said = (REPOSITORY / 'tests' / 'execution_model' / 'tally.py').read_text() + RUNNER.read_text()
+    assert 'nightly' not in said and 'Nothing runs any tier on a schedule' in ' '.join(said.split())
     assert tally.files_of(1) == tally.files_of(2) == seeds.SUITE == (PATH, PRODUCT, TABLE, EXPLORE, BRIDGE)
     assert tally.files_of(3) == seeds.SUITE + (SOAK,)
     assert all((REPOSITORY / name).is_file() for name in tally.files_of(3))
@@ -143,15 +191,132 @@ def test_every_test_file_of_the_model_that_reads_the_tier_is_run_by_a_tier_or_sa
     model = tally.model_files()
     assert set(tally.files_of(3)) <= set(model), 'a file of a tier is a test file of the model'
     reads = {name for name in model if tally.reads_the_tier((REPOSITORY / name).read_text())}
-    assert reads == {EXPLORE, PRODUCT, TABLE, SOAK, 'tests/test_execution_reach.py'}
-    unwired = reads - set(tally.files_of(3)) - set(tally.NOT_OF_A_TIER)
-    assert not unwired, (f'{sorted(unwired)} read the tier and no tier runs them: add them to what a tier is '
+    # The four files of a tier that depend on the tier of their process, the reach ledger's part of the default
+    # suite, and three that name the variables only to set them for the processes they start (each says so).
+    assert reads == {EXPLORE, PRODUCT, TABLE, SOAK, 'tests/test_execution_reach.py',
+                     'tests/test_execution_kill_matrix_wiring.py', 'tests/test_execution_model_docs.py',
+                     'tests/test_execution_model_tally.py'}
+    unwired = tally.unwired()
+    assert unwired == sorted(reads - set(tally.files_of(3)) - set(tally.NOT_OF_A_TIER))
+    assert not unwired, (f'{unwired} read the tier and no tier runs them: add them to what a tier is '
                          f'(tally.files_of), or to tally.NOT_OF_A_TIER with the reason')
     assert set(tally.NOT_OF_A_TIER) <= reads - set(tally.files_of(3)), 'a declaration that is of no such file'
     assert all(len(reason) > 40 for reason in tally.NOT_OF_A_TIER.values())
     # What the model's test files are: the ones that import the harness, and the specification's own tests.
     assert tally.SPECIFICATION in model and Path(__file__).relative_to(REPOSITORY).as_posix() in model
     assert all(name.startswith('tests/') and Path(name).name.startswith('test_') for name in model)
+    # The two variables are the ones the catalogue reads a process's tier and shard from, and what it answers
+    # of the process are functions of it.
+    catalogue = (REPOSITORY / 'tests' / 'execution_model' / 'catalogue.py').read_text()
+    assert tally.VARIABLES == ('MMR_EXEC_MODEL_TIER', 'MMR_EXEC_MODEL_SHARD')
+    assert "os.environ.get('MMR_EXEC_MODEL_TIER', '1')" in catalogue
+    assert "os.environ.get('MMR_EXEC_MODEL_SHARD', '')" in catalogue
+    for answer in tally.OF_THE_PROCESS:
+        assert f'\ndef {answer}(' in catalogue, answer
+
+
+# A test of the model whose outcome depends on the tier of the process it is run in -> how its file says so.
+# The first is how the files of the tiers spell it, and the only spelling that was seen until the review of
+# 2026-12-13; the next three are the reviewer's.
+READS_THE_TIER = {
+    'through the catalogue, by its name': (
+        'from execution_model import catalogue\n\n\ndef test_deep():\n    assert catalogue.tier() in (1, 2, 3)\n'),
+    'the three imported from the catalogue': (
+        'from execution_model.catalogue import events, tier\n\n\n'
+        'def test_deep():\n    assert events() in ("memory", "duckdb") and tier() in (1, 2, 3)\n'),
+    'the catalogue imported under another name': (
+        'import execution_model.catalogue as cat\n\n\n'
+        'def test_deep():\n    assert cat.events() in ("memory", "duckdb") and cat.tier() in (1, 2, 3)\n'),
+    'the variable, read by the file itself': (
+        'import os\n\nfrom execution_model import catalogue\n\n\n'
+        'def test_deep():\n    assert catalogue.SYMBOLS and os.environ.get("MMR_EXEC_MODEL_TIER", "1") in "123"\n'),
+    # ... and more of the same kind:
+    'one of the three imported under another name': (
+        'from execution_model.catalogue import shard as mine\n\n\ndef test_some():\n    assert mine([1, 2])\n'),
+    'the catalogue imported from the harness under another name': (
+        'from execution_model import catalogue as c\n\n\ndef test_deep():\n    assert c.events() == "duckdb"\n'),
+    'the catalogue reached through the harness': (
+        'import execution_model.catalogue\n\n\n'
+        'def test_deep():\n    assert execution_model.catalogue.tier() == 2\n'),
+    'the catalogue reached through the harness, under another name': (
+        'import execution_model as model\n\n\ndef test_deep():\n    assert model.catalogue.tier() == 2\n'),
+    'everything imported from the catalogue': (
+        'from execution_model.catalogue import *\n\n\ndef test_deep():\n    assert tier() == 2\n'),
+    'the function handed on, and not called here': (
+        'from execution_model import catalogue\n\nWHICH = catalogue.tier\n\n\ndef test_deep():\n    assert WHICH() == 2\n'),
+    'the variable named once, and read by that name': (
+        'import os\n\nfrom execution_model import seeds\n\nTIER_NAMED = "MMR_EXEC_MODEL_TIER"\n\n\n'
+        'def test_deep():\n    assert seeds.SUITE and os.environ[TIER_NAMED] == "2"\n'),
+    'the shard, set for the process itself': (
+        'from execution_model import seeds\n\n\ndef test_some(monkeypatch):\n'
+        '    monkeypatch.setenv("MMR_EXEC_MODEL_SHARD", "1/2")\n    assert seeds.SUITE\n'),
+    'the variable as the name of an argument': (
+        'from execution_model import seeds\n\n\ndef test_some():\n'
+        '    assert dict(MMR_EXEC_MODEL_TIER="2") and seeds.SUITE\n'),
+    'a file that cannot be read as Python': 'from execution_model import catalogue\n\n\ndef test_deep(:\n',
+}
+DOES_NOT = {
+    'it names a tier itself': (
+        'from execution_model import catalogue\n\n\ndef test_same():\n    assert catalogue.scenarios(2)\n'),
+    'the variable is in its prose only': (
+        '"""Tier 2 (``MMR_EXEC_MODEL_TIER=2``) runs more."""\nfrom execution_model import catalogue\n\n\n'
+        'def test_same():\n    """MMR_EXEC_MODEL_SHARD"""\n    # MMR_EXEC_MODEL_TIER\n    assert catalogue.SYMBOLS\n'),
+    'other things are imported from the catalogue': (
+        'from execution_model.catalogue import SCENARIOS, named\n\n\ndef test_same():\n    assert SCENARIOS and named\n'),
+    'a tier of its own making': (
+        'from execution_model import catalogue\n\n\ndef tier():\n    return 2\n\n\n'
+        'def test_same():\n    assert tier() == 2 and catalogue.SYMBOLS\n'),
+    'the tier of something that is not the catalogue': (
+        'from execution_model import seeds\n\n\ndef test_same():\n    assert [seed.tier for seed in seeds.SEEDS.values()]\n'),
+    'a variable that is another': (
+        'import os\n\nfrom execution_model import seeds\n\n\n'
+        'def test_same():\n    assert seeds.SUITE and not os.environ.get("MMR_EXEC_MODEL_TIERS")\n'),
+}
+
+
+@pytest.mark.parametrize('how', sorted(READS_THE_TIER))
+def test_a_file_that_reads_the_tier_is_known_for_one_however_it_spells_it(how, tmp_path):
+    """THE REVIEW'S FINDING: "reads the tier" was three texts (``catalogue.tier(``,
+    ``catalogue.events()``, ``catalogue.shard(``). A new test file that depends on the tier
+    and spells it otherwise was in no tier and in no declaration, and the wiring test passed.
+    It is read off the syntax tree now. Each spelling is known for what it is; and added to a
+    tree of its own as a test file of the model, wired to nothing, it is FOUND (``unwired``),
+    which is what the wiring test asks of this tree."""
+    source = READS_THE_TIER[how]
+    assert tally.reads_the_tier(source)
+    (tmp_path / 'tests' / 'invariants').mkdir(parents=True)
+    (tmp_path / tally.SPECIFICATION).write_text('def test_a_rule_has_teeth():\n    pass\n')
+    assert tally.unwired(tmp_path) == []
+    (tmp_path / 'tests' / 'test_execution_model_extra.py').write_text(source)
+    assert tally.model_files(tmp_path) == (tally.SPECIFICATION, 'tests/test_execution_model_extra.py')
+    assert tally.unwired(tmp_path) == ['tests/test_execution_model_extra.py']
+
+
+@pytest.mark.parametrize('how', sorted(DOES_NOT))
+def test_a_file_that_runs_the_same_in_every_tier_is_not_taken_for_one_that_reads_it(how, tmp_path):
+    """The other side: a file that names a tier itself, speaks of the variable in its prose,
+    imports other things from the catalogue, or has a ``tier`` of its own, runs the same in
+    every process, and has nothing to declare."""
+    source = DOES_NOT[how]
+    compile(source, 'test_execution_model_extra.py', 'exec')
+    assert not tally.reads_the_tier(source)
+    (tmp_path / 'tests' / 'invariants').mkdir(parents=True)
+    (tmp_path / tally.SPECIFICATION).write_text('def test_a_rule_has_teeth():\n    pass\n')
+    (tmp_path / 'tests' / 'test_execution_model_extra.py').write_text(source)
+    assert tally.unwired(tmp_path) == []
+
+
+def test_a_file_shares_its_items_out_however_it_spells_that():
+    """``shares_out`` is read the same way: a file that reaches the catalogue's ``shard`` under
+    any name, or names the variable a shard is read from, is given to every process. (Taken
+    for one that shares nothing, it would be given to one process, which would run its share
+    of the items and leave the rest to nobody: ``merge`` says so, an hour later.)"""
+    for how in ('one of the three imported under another name', 'the shard, set for the process itself'):
+        assert tally.shares_out(READS_THE_TIER[how]), how
+    assert tally.shares_out('from execution_model import catalogue as c\n\nITEMS = c.shard([1, 2, 3])\n')
+    for how in ('through the catalogue, by its name', 'the variable, read by the file itself'):
+        assert not tally.shares_out(READS_THE_TIER[how]), how
+    assert not any(tally.shares_out(source) for source in DOES_NOT.values())
 
 
 # ---------------------------------------------------------------------------
@@ -178,6 +343,13 @@ def recording(part: Path, home: Path, *tests: str, **more) -> subprocess.Complet
         [sys.executable, '-m', 'pytest', *tests, '-q', '-p', 'no:cacheprovider', '-p', 'execution_model.tally'],
         cwd=REPOSITORY, capture_output=True, text=True, timeout=240,
         env=environment(**{tally.PART: str(part), 'HOME': str(home), **more}))
+
+
+def collected_as(tests, **stated) -> tally.Part:
+    """The part of a process that collected some tests whole, made by hand: in tier 1, where the
+    catalogue makes tier 1 of it on the event table that is kept in memory, and it ran nothing."""
+    return tally.Part(**{'collected': tuple(tests), 'tier': '1', 'resolved': '1', 'events': 'memory',
+                         'exitstatus': 0, **stated})
 
 
 @pytest.fixture(scope='module')
@@ -220,6 +392,9 @@ def test_a_part_says_where_it_began_and_how_it_ended(recorded):
     assert recorded.collected == (EXPLORED, PINNED, CLEAN) and [each.id for each in recorded.tests] == [
         EXPLORED, PINNED, CLEAN]
     assert (recorded.tier, recorded.shard, recorded.hash_seed) == ('1', '1/1', '11')
+    # The tier it was started in is its environment's; the tier it RAN in, and on which event table, is what
+    # the harness's catalogue made of that, asked in the process: tier 1 is played on the table kept in memory.
+    assert (recorded.resolved, recorded.events) == ('1', 'memory')
     assert recorded.exitstatus == 0 and recorded.faults == () and recorded.unread == ()
     assert recorded.python == '.'.join(map(str, sys.version_info[:3])) and recorded.cpu > 0
     # ``trader`` and the harness are this tree's: a run of another tree's code is no evidence about this one.
@@ -261,10 +436,148 @@ def test_the_recorder_counts_a_verdict_that_is_beyond_a_findings_ceiling(tmp_pat
     assert entry.outcome == 'passed' and entry.over == {'FN-J': 1}
     assert entry.stood == {'I5f/undisclosed': 1} and entry.first[:2] == ('I5f', 'undisclosed')
     assert entry.answered == {'FN-J': 5}
-    made = merge(1, [(EXPLORE,)], tally.Part(collected=(BEYOND,), tier='1', exitstatus=0), [
+    made = merge(1, [(EXPLORE,)], collected_as([BEYOND]), [
         tally.load((tmp_path / 'part.jsonl').read_text())], partial=['one test'])
     assert made['green'] and made['over'] == {'FN-J': 1} and made['stood'] == {'passed': {'I5f/undisclosed': 1}}
     assert 'of a finding\'s shape and beyond its ceiling (they stand): FN-J 1' in tally.render(made)
+
+
+# Two pinned findings whose sequence says SEVERAL verdicts, and a test of the exploration that plays one scenario
+# five times under other ceilings. (The review of 2026-12-13: every real run the recorder was held on had exactly
+# one verdict standing in it, once, and at most one beyond a ceiling. A recorder that kept the LAST verdict that
+# stood for the first, one that counted a clause once however often it stood, and one that counted what is beyond
+# a ceiling once a finding, each passed every test here.)
+SHORT_AT_ITS_LIMIT = f'{PATH}::test_fn_d_a_short_is_valued_at_the_market_on_the_direct_path_too'
+STOP_OF_A_FLIP = f'{PATH}::test_fn_h_the_stop_of_a_flip_does_not_wake_before_the_position_has_crossed'
+CEILINGS = f'{EXPLORE}::test_a_finding_answers_for_no_more_than_is_on_record_for_it_in_that_sequence'
+
+
+def pinned_to(test: str) -> list:
+    """What a pinned finding's test is held to, in the order the judge says it: the rule and the
+    clause of every statement of its ``says(judge, ...)``, read off its source. (Its numbers
+    are the pinned sequence's own business; that the recorder comes to the same VERDICTS, in
+    the same order and as often, is this file's.)"""
+    file, name = test.split('::')
+    (function,) = [node for node in ast.parse((REPOSITORY / file).read_text()).body
+                   if isinstance(node, ast.FunctionDef) and node.name == name]
+    (said,) = [node for node in ast.walk(function)
+               if isinstance(node, ast.Call) and getattr(node.func, 'id', '') == 'says']
+    return [ast.literal_eval(statement).split()[0] for statement in said.args[1:]]
+
+
+@pytest.fixture(scope='module')
+def several(tmp_path_factory, own_home) -> tally.Part:
+    """One real run, with the recorder on, of three real tests in which more than one verdict
+    stands."""
+    part = tmp_path_factory.mktemp('several') / 'part.jsonl'
+    done = recording(part, own_home, SHORT_AT_ITS_LIMIT, STOP_OF_A_FLIP, CEILINGS)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    return tally.load(part.read_text())
+
+
+def test_the_recorder_writes_down_the_first_verdict_that_stood_and_counts_every_one_as_often_as_it_stood(several):
+    """What stands in a test is what a red run is read by: the tally says of each red test the
+    FIRST verdict that stood in it ("says first": a defect is named by its first verdict),
+    and what it adds up under ``stood`` is every verdict, as often as it was said. Held here
+    on two pinned findings whose sequences say several: the recorder's reading is what each
+    test is itself held to (its ``says(judge, ...)``), verdict for verdict.
+
+    The two are chosen for what they tell apart. FN-D's sequence says I1a first and I2 last:
+    a recorder that kept the last would name another rule. FN-H's says the same clause first
+    and last, the first in the call and the last in a broker event: there the step tells. And
+    a clause stands twice in one and three times in the other."""
+    by = {each.id: each for each in several.tests}
+    held_to = {test: pinned_to(test) for test in (SHORT_AT_ITS_LIMIT, STOP_OF_A_FLIP)}
+    for test, verdicts in held_to.items():
+        entry = by[test]
+        assert entry.outcome == 'xfailed' and entry.answered == {} and entry.over == {} and entry.worlds == 1
+        assert entry.stood == dict(Counter(verdicts)), test
+        assert entry.first[:3] == (*verdicts[0].split('/'), 'call'), test
+    short, flip = held_to[SHORT_AT_ITS_LIMIT], held_to[STOP_OF_A_FLIP]
+    assert short[0] != short[-1] and Counter(short)[short[-1]] == 2, 'FN-D no longer says two rules: pick another'
+    assert flip[0] == flip[-1] and Counter(flip)[flip[0]] == 3, 'FN-H no longer says one clause thrice: pick another'
+    assert by[SHORT_AT_ITS_LIMIT].first == ('I1a', 'unauthorised', 'call', 'simple')
+    assert by[STOP_OF_A_FLIP].first == ('I2', 'entry-fills', 'call', 'expressive')
+    assert by[STOP_OF_A_FLIP].steps == {'call': 1, 'event': 2, 'wait': 2}   # (its last verdict is said in an event)
+
+
+def test_the_recorder_adds_up_what_several_judges_of_one_test_said(several):
+    """One test, several worlds. The exploration's test of its ceilings plays one scenario (two
+    sequences: one close, and two) five times: as it is on record (the finding answers for 3),
+    held to that record (3), held to one verdict fewer (2 answered, 1 stands, 1 beyond its
+    ceiling), with no ceiling at all (3 stand, 3 beyond), and with no finding to answer for
+    anything (3 stand, and none is beyond anything: no finding has their shape). The recorder
+    comes to the sums: 8 answered for, 7 standing, 4 beyond a ceiling; and the first that
+    stood."""
+    (entry,) = [each for each in several.tests if each.id == CEILINGS]
+    assert entry.outcome == 'passed' and entry.worlds == 10
+    assert entry.answered == {'FN-J': 3 + 3 + 2} and entry.stood == {'I5f/undisclosed': 1 + 3 + 3}
+    assert entry.over == {'FN-J': 1 + 3} and entry.first[:3] == ('I5f', 'undisclosed', 'call')
+    made = merge(1, [(PATH, EXPLORE)], collected_as(several.collected), [several], partial=['three tests'])
+    assert made['green'] and made['over'] == {'FN-J': 4} and made['answered'] == {'FN-J': 8}
+    assert made['stood'] == {'passed': {'I5f/undisclosed': 7},
+                             'xfailed': {'I1a/unauthorised': 1, 'I2/entry-fills': 3, 'I2/now': 3}}
+    assert made['stood_in'] == {'passed': {EXPLORE: 7}, 'xfailed': {PATH: 7}}
+
+
+# A sequence of ONE caller action, in a world where the broker leaves positions requests unanswered, played
+# with no ceiling at all: the open is placed as where nothing is wrong, and the judge says several verdicts of
+# one finding's shape IN ONE STEP. The harness's own account of every step is written beside the recorder's.
+ONE_CALL = ('beside-an-exit/positions-unanswered/long-100/prompt/d1', 'simple.buy-100-mkt')
+PLAYED_WITH_NO_CEILING = '''
+import json
+
+from execution_model import catalogue, explore
+
+SCENARIO, SYMBOL, OUT = {scenario!r}, {symbol!r}, {out!r}
+
+
+def test_one_sequence_is_played_with_no_ceiling_and_every_step_of_it_is_written_down():
+    steps = []
+    played = explore.play(catalogue.SCENARIOS[SCENARIO], [SYMBOL], ceilings={{}}, steps=steps)
+    said = [dict(kind=step.kind, name=step.name,
+                 stood=[f'{{verdict.rule}}/{{verdict.clause}}' for verdict in step.unattributed],
+                 answered=[finding for finding, _verdict in step.attributed]) for step in steps]
+    with open(OUT, 'w') as out:
+        json.dump(dict(steps=said, stands=list(played.stands), shaped=list(played.shaped)), out)
+'''
+
+
+def test_the_recorder_counts_every_verdict_beyond_a_ceiling_that_one_step_says(tmp_path, own_home):
+    """``over``, where ONE step says more than one. The recorder reads what is beyond a ceiling
+    off the harness's own count before and after every step; in every real run it had been
+    held on, a step added one to it or nothing, and a recorder that counted one a finding a
+    step passed. Here one caller action is played for real, with no ceiling, in a world where
+    the judge says three verdicts of one finding's shape of the call and two more of the wait
+    after it. What the recorder wrote down is held to the harness's own account of that run,
+    step by step: every verdict that stood, as often as it stood; the first, with the step it
+    was said in; and every one that has a finding's shape as one beyond its ceiling."""
+    where = tmp_path / 'one-call'
+    where.mkdir()
+    (where / 'test_one_call.py').write_text(PLAYED_WITH_NO_CEILING.format(
+        scenario=ONE_CALL[0], symbol=ONE_CALL[1], out=str(where / 'said.json')))
+    done = subprocess.run(
+        [sys.executable, '-m', 'pytest', 'test_one_call.py', '-q', '-p', 'no:cacheprovider', '-p',
+         'execution_model.tally', '--rootdir', str(where)], cwd=where, capture_output=True, text=True, timeout=240,
+        env=environment(**{tally.PART: str(where / 'part.jsonl'), 'HOME': str(own_home)}))
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    (entry,) = tally.load((where / 'part.jsonl').read_text()).tests
+    said = json.loads((where / 'said.json').read_text())
+    stood = [(verdict, step['kind'], step['name']) for step in said['steps'] for verdict in step['stood']]
+    assert [verdict for verdict, _kind, _name in stood] == said['stands'] and len(said['shaped']) == len(stood)
+    assert entry.outcome == 'passed' and entry.answered == {} == dict(Counter(
+        finding for step in said['steps'] for finding in step['answered']))
+    assert entry.stood == dict(Counter(said['stands']))
+    assert entry.first == (*stood[0][0].split('/'), stood[0][1], stood[0][2])
+    assert entry.over == dict(Counter(finding for finding in said['shaped'] if finding))
+    # What makes this the case it is meant to be: one step says more than one verdict of one finding's shape;
+    # the first verdict is not the last, nor said in the step the last is said in; and a clause stands twice.
+    shaped, in_a_step = iter(said['shaped']), []
+    for step in said['steps']:
+        in_a_step.append(Counter(finding for finding in (next(shaped) for _verdict in step['stood']) if finding))
+    assert max(max(counted.values(), default=0) for counted in in_a_step) >= 2, in_a_step
+    assert stood[0][0] != stood[-1][0] and stood[0][1:] != stood[-1][1:] and max(entry.stood.values()) >= 2
+    assert entry.over == {'FN-W': 5} and entry.first == ('I1a', 'unauthorised', 'call', ONE_CALL[1])
 
 
 # One test of every way a test can end, and how the tally reads each. The recorder is run over them FOR
@@ -490,6 +803,26 @@ def test_how_a_test_ended_is_read_off_a_real_run_of_every_way_of_ending(kinds):
     assert 'it fails' in by['test_fails_and_its_teardown_breaks'].words
     assert 'XPASS(strict)' in by['test_passes_where_a_strict_mark_expects_a_failure'].words
     assert by['test_passes'].words == by['test_fails_as_a_strict_mark_expects'].words == ''
+    # Of a test that was not run to its end, the words are WHY (a red run names it, and "its report" was empty):
+    # the reason of a skip, what the mark says of a test that is never run, what a test that stopped itself said;
+    # and of a pass where a failure is expected, what the mark says.
+    why = {name: each.words for name, each in by.items() if READ_AS[name] in ('skipped', 'xpassed')}
+    assert why.pop('test_skipped_for_a_module_nobody_has').startswith(
+        "Skipped: could not import 'a_module_nobody_has'")
+    assert why == {
+        'test_skipped_by_a_mark': 'Skipped: marked skip',
+        'test_skipped_by_a_condition': 'Skipped: a condition',
+        'test_skips_itself_in_its_call': 'Skipped: cannot run here',
+        'test_skipped_in_its_setup': 'Skipped: the fixture cannot be had',
+        'test_skipped_in_its_teardown': 'Skipped: the teardown cannot run',
+        'test_marked_as_an_expected_failure_and_never_run': '[NOTRUN] never run',
+        'test_marked_never_to_be_run_while_it_is_set_up': '[NOTRUN] never run, and marked so in its setup',
+        'test_calls_xfail_itself_and_stops': 'stopped: nothing has failed',
+        'test_calls_xfail_itself_under_a_strict_mark': 'stopped: nothing has failed',
+        'test_whose_setup_fails_in_the_way_its_mark_expects_of_the_test': 'pinned',
+        'test_fails_as_expected_and_its_teardown_fails_the_same_way': 'pinned',
+        'test_passes_where_a_mark_that_is_not_strict_expects_a_failure': 'not strict'}
+    assert all(each.words for each in part.tests if each.outcome not in tally.GREEN)
 
 
 def test_a_run_that_pytest_itself_calls_passed_is_red_when_a_test_of_it_was_not_run(kinds):
@@ -501,13 +834,21 @@ def test_a_run_that_pytest_itself_calls_passed_is_red_when_a_test_of_it_was_not_
     _all, (status, part) = kinds
     assert status == part.exitstatus == 0 and as_read(part) == {name: READ_AS[name] for name in QUIETLY}
     files = sorted({each.file for each in part.tests})
-    made = merge(1, [tuple(files)], tally.Part(collected=part.collected, tier='1', exitstatus=0), [part],
-                 partial=['a file of its own'], statuses=[status])
+    made = merge(1, [tuple(files)], collected_as(part.collected), [part], partial=['a file of its own'],
+                 statuses=[status])
     assert made['faults'] == [] and not made['green'] and status_of(made) == 1
     assert made['tests']['ended'] == {'passed': 1, 'skipped': 12, 'xfailed': 2, 'xpassed': 1}
     assert sorted(each['test'].split('::')[1] for each in made['red']) == sorted(
         name for name in QUIETLY if READ_AS[name] not in tally.GREEN)
-    assert tally.render(made).splitlines()[0].endswith(': RED')
+    said = tally.render(made).splitlines()
+    assert said[0].endswith(': RED')
+    # ... and of each it says why it was not run, where a person reads it: under the test, as its report.
+    at = said.index('  SKIPPED in shard 1: test_kinds.py::test_skipped_by_a_mark')
+    assert said[at + 1:at + 3] == ['      says first: no verdict of the specification stood in it',
+                                   '      its report: Skipped: marked skip']
+    at = said.index('  XPASSED in shard 1: test_kinds.py::test_passes_where_a_mark_that_is_not_strict_expects_a_failure')
+    assert said[at + 2] == '      its report: not strict'
+    assert '      its report: ' not in said
 
 
 def test_a_file_that_is_skipped_while_it_is_collected_is_written_down_and_is_no_green_run(tmp_path, own_home):
@@ -535,7 +876,7 @@ def test_a_file_that_is_skipped_while_it_is_collected_is_written_down_and_is_no_
     ran = tally.load((where / 'part.jsonl').read_text())
     assert ran.collected == ('test_runs.py::test_it',) and [each.outcome for each in ran.tests] == ['passed']
     assert sorted(ran.skipped) == ['test_is_skipped_whole.py', 'test_needs_a_module.py']
-    collected = tally.Part(collected=ran.collected, skipped=ran.skipped, tier='1', exitstatus=0)
+    collected = collected_as(ran.collected, skipped=ran.skipped)
     made = merge(1, [files], collected, [ran], partial=['a directory of its own'], statuses=[0])
     assert status_of(made) == 2 and made['red'] == [] and made['faults'] == [
         "collecting the run whole: ['test_is_skipped_whole.py', 'test_needs_a_module.py'] were skipped while they "
@@ -595,7 +936,17 @@ def test_how_a_test_ended_is_the_worst_of_what_its_phases_say_and_green_only_in_
     read, words, seconds = tally.ended(phases, stopped)
     assert read == outcome and seconds == 0.25 * len(reported)
     failed = [when for when in tally.PHASES if reported.get(when) == 'failed']
-    assert words == (f'the {failed[0]} said so' if failed else '')
+    # Of a test that was not run to its end and in which nothing failed, the words are what was said of the
+    # first phase that was not run: why it was skipped. (A call that RAN and failed as expected is no such phase.)
+    not_run = [when for when in tally.PHASES if reported.get(when, '').startswith('skipped')
+               and not (reported[when] == 'skipped*' and when == 'call' and when not in stopped)]
+    # ... and of a pass where a failure is expected, what was said of the phase that passed: what the mark says.
+    xpassed = [when for when in tally.PHASES if reported.get(when) == 'passed*']
+    assert words == (f'the {failed[0]} said so' if failed else
+                     f'the {not_run[0]} said so' if outcome == 'skipped' and not_run else
+                     f'the {xpassed[0]} said so' if outcome == 'xpassed' else '')
+    assert (words == '') is (read in tally.GREEN or how in ('no call was reported of it', 'nothing was reported of it',
+                                                             'a phase ended in a way nobody knows'))
     assert (read in tally.GREEN) is (outcome in ('passed', 'xfailed'))
     assert tally._worst([read, 'passed']) == read
 
@@ -617,7 +968,7 @@ def entry(test: str, outcome: str = 'passed', **counted) -> Entry:
 
 def part(shard: str, *tests: Entry, **stated) -> Part:
     stated = {'collected': tuple(each.id for each in tests), 'tier': '2', 'shard': shard, 'hash_seed': shard[:1],
-              'python': '3.12.0', 'trader': f'{TREE}/trader/__init__.py',
+              'resolved': '2', 'events': 'duckdb', 'python': '3.12.0', 'trader': f'{TREE}/trader/__init__.py',
               'harness': f'{TREE}/tests/execution_model/__init__.py', 'tests': tests, 'exitstatus': 0, **stated}
     return Part(**stated)
 
@@ -688,6 +1039,47 @@ def test_the_digest_is_of_what_was_run_and_how_every_test_ended_and_of_nothing_e
     one = [part('', *(test for each in green_parts() for test in each.tests if test.id != COMMON), entry(COMMON))]
     alone = merge(2, [(ALONE, SHARED)], whole(), one, root=TREE)
     assert alone['green'] and alone['digest'] != first['digest']             # (the same tests, in one process)
+
+
+def said_more(**more) -> list:
+    """The parts of the green run, with something more said in a test of the first process that PASSES."""
+    parts = green_parts()
+    spoken = dataclasses.replace(parts[0].tests[2], **more)
+    parts[0] = dataclasses.replace(parts[0], tests=parts[0].tests[:2] + (spoken,))
+    return parts
+
+
+def test_what_was_said_has_a_digest_of_its_own_and_a_verdict_more_in_a_test_that_passed_changes_it():
+    """A verdict more that STANDS in a test that passes changes no outcome, so the digest of the
+    run is the one it was: two tallies that are compared by it alone look the same. What was
+    SAID has a digest of its own beside it: over what every finding answered for, what stood
+    beyond a ceiling, and what stood by how its test ended. One verdict more of any of the
+    three changes it; how long a run took, under which seeds, and what a test that repeats a
+    measurement JUDGED the second time do not. It is no part of the verdict on the run."""
+    first = merge(2, PLANNED, whole(), green_parts(), root=TREE)
+    assert first['said'] == tally.said_digest(first['answered'], first['over'], first['stood']) and len(
+        first['said']) == 64 and first['said'] != first['digest']
+    for more in ({'stood': {'I2/now': 1}, 'first': ('I2', 'now', 'event', 'fill')},      # one more stands
+                 {'answered': {'FN-J': 3}},                                              # one more is answered for
+                 {'over': {'FN-J': 1}}):                                                 # one is beyond a ceiling
+        again = merge(2, PLANNED, whole(), said_more(**more), root=TREE)
+        assert again['green'] and status_of(again) == 0, more
+        assert again['digest'] == first['digest'] and again['said'] != first['said'], more
+    # The same verdict, standing in a test that ended otherwise, is another thing said.
+    passed = merge(2, PLANNED, whole(), said_more(stood={'I3/unplaced': 1}), root=TREE)
+    assert passed['stood'] == {'passed': {'I3/unplaced': 1}, 'xfailed': {'I3/unplaced': 1}}
+    assert passed['said'] != first['said']
+    slower = [dataclasses.replace(each, hash_seed='77', seconds=999.0, cpu=5.0, tests=tuple(
+        dataclasses.replace(test, seconds=3.0, steps={'call': 99}, orders=7, worlds=3) for test in each.tests))
+        for each in green_parts()]
+    assert merge(2, PLANNED, whole(), slower, root=TREE)['said'] == first['said']
+    # Where a person reads them: the event table of the tier, the digest of the run, and under it the other.
+    said = tally.render(first).splitlines()
+    at = said.index(f'  digest (what was run, and how every test ended): {first["digest"]}')
+    assert said[at + 1] == (f'  digest of what was said (answered for, beyond a ceiling, stood; no part of the '
+                            f'verdict): {first["said"]}')
+    assert first['events'] == 'duckdb' and said[at - 1] == (
+        '  the event table every process played the tier on, as the catalogue resolved it: duckdb')
 
 
 @pytest.mark.parametrize('outcome', ['failed', 'error', 'skipped', 'xpassed', tally.BETWEEN, 'something new'])
@@ -793,6 +1185,17 @@ NO_EVIDENCE = {
     'a file was skipped while a process collected it': (
         lambda parts: parts.__setitem__(1, dataclasses.replace(parts[1], skipped=('tests/shared.py',))),
         "shard 2/2: ['tests/shared.py'] were skipped while they were collected"),
+    'the catalogue made another tier of a process than it was started in': (
+        lambda parts: parts.__setitem__(0, dataclasses.replace(parts[0], resolved='1')),
+        "shard 1/2: the harness's catalogue made tier '1' of it, on the event table 'duckdb'; the run was asked "
+        "for in tier 2, and was collected whole on 'duckdb'"),
+    'a process did not say which tier the catalogue made of it': (
+        lambda parts: parts.__setitem__(1, dataclasses.replace(parts[1], resolved='', events='')),
+        "shard 2/2: the harness's catalogue made tier '' of it, on the event table ''"),
+    'a process played the tier on another event table than it was collected on': (
+        lambda parts: parts.__setitem__(1, dataclasses.replace(parts[1], events='memory')),
+        "shard 2/2: the harness's catalogue made tier '2' of it, on the event table 'memory'; the run was asked "
+        "for in tier 2, and was collected whole on 'duckdb'"),
 }
 
 
@@ -962,6 +1365,12 @@ WHOLE_NOT = {
     'a file of the tier comes to no test': (
         whole(COMMON, ITEM_1, ITEM_2), "the whole collection has no test of ['tests/alone.py']: a file of a tier "
                                        "that comes to no test is not run"),
+    'the catalogue made another tier of it': (
+        whole(resolved='3'), "collecting the run whole: the harness's catalogue made tier '3' of it, on the event "
+                             "table 'duckdb'; the run was asked for in tier 2"),
+    'it does not say which event table the tier is played on': (
+        whole(events=''), "collecting the run whole: the harness's catalogue made tier '2' of it, on the event "
+                          "table ''"),
 }
 
 
@@ -1169,7 +1578,14 @@ def test_the_bare_command_is_tier_2_and_a_run_is_of_the_tree_the_command_is_in(t
     assert made['green'] and made['tier'] == 2 and made['tests'] == {'collected': 1, 'run': 1, 'ended': {'passed': 1}}
     assert made['run']['tree'] == str(REPOSITORY)
     ran = tally.load((tmp_path / 'results' / 'shard-1.jsonl').read_text())
-    assert ran.tier == '2' and tally.load((tmp_path / 'results' / 'whole.jsonl').read_text()).tier == '2'
+    collected = tally.load((tmp_path / 'results' / 'whole.jsonl').read_text())
+    assert ran.tier == '2' and collected.tier == '2'
+    # "In tier 2" is not only the variable the process was started with: the harness's catalogue, asked in the
+    # process, made tier 2 of it, and plays tier 2 on production's own event table. The tally says which.
+    assert (ran.resolved, ran.events) == (collected.resolved, collected.events) == ('2', 'duckdb')
+    assert made['events'] == 'duckdb'
+    assert '  the event table every process played the tier on, as the catalogue resolved it: duckdb' in (
+        done.stdout.splitlines())
     assert ran.trader == str(REPOSITORY / 'trader' / '__init__.py')
     # ... and the hook, the document and the command's own head call that same bare command the gate.
     assert RUNNER.read_text().splitlines()[3].startswith('#   scripts/run_execution_model.sh [tier2] [OPTIONS]')
@@ -1188,9 +1604,9 @@ def test_a_run_in_a_tree_whose_trader_is_another_trees_is_evidence_of_nothing(tm
     """A run is evidence about the tree it is run in. Here the command is run in a copy of this
     tree that has the harness, the tests and the command, and no ``trader`` of its own: what is
     imported under that name is THIS tree's (as a checkout's editable install supplies it to a
-    copy). Every test passes. The run ends 2, and says whose ``trader`` it was and whose it
-    should have been. (The merge is told the tree by the command; a command that did not tell
-    it got past every test until the review.)"""
+    copy). Its one test would pass. The run ends 2, and says whose ``trader`` it was and whose
+    it should have been. (The merge is told the tree by the command; a command that did not
+    tell it got past every test until the review.)"""
     copy = tmp_path / 'copy'
     shutil.copytree(REPOSITORY / 'tests', copy / 'tests', ignore=shutil.ignore_patterns('__pycache__', '.hypothesis'))
     (copy / 'scripts').mkdir()
@@ -1204,14 +1620,17 @@ def test_a_run_in_a_tree_whose_trader_is_another_trees_is_evidence_of_nothing(tm
     assert done.returncode == 2, done.stdout[-3000:] + done.stderr[-3000:]
     made = json.loads((tmp_path / 'results' / 'tally.json').read_text())
     theirs, ours = REPOSITORY / 'trader' / '__init__.py', copy.resolve() / 'trader'
+    # (Since the review of 2026-12-13 that is known when the run is collected, and no process is started to be
+    # told it again: what a process that ran other code is held to is in the table of ``merge`` above.)
     assert made['faults'] == [
         f'collecting the run whole: trader was imported from {theirs}, and not from {ours}: the run is of other code',
-        f'shard 1/1: trader was imported from {theirs}, and not from {ours}: the run is of other code']
-    assert made['tests']['ended'] == {'passed': 1} and made['red'] == [] and not made['green']
+        tally.NOT_STARTED]
+    assert made['tests'] == {'collected': 1, 'run': 0, 'ended': {}} and made['red'] == [] and not made['green']
     assert [line for line in done.stdout.splitlines() if line.endswith(': EVIDENCE OF NOTHING')]
     assert made['run']['tree'] == str(copy.resolve())
+    assert 'no process of it is started' in done.stderr and not (tmp_path / 'results' / 'shard-1.jsonl').exists()
     # (The harness is the copy's own: of the two things a run is held to, only ``trader`` is another tree's.)
-    assert tally.load((tmp_path / 'results' / 'shard-1.jsonl').read_text()).harness == str(
+    assert tally.load((tmp_path / 'results' / 'whole.jsonl').read_text()).harness == str(
         copy.resolve() / 'tests' / 'execution_model' / '__init__.py')
 
 
@@ -1280,7 +1699,8 @@ def test_a_tally_that_was_written_is_shown_again_and_the_same_run_is_not_written
     shown = runner('show', str(where / 'kept' / 'tally.json'))
     assert shown.returncode == 0 and shown.stdout.splitlines()[0] in done.stdout
     assert shown.stdout.splitlines()[-1] == f'  the tally: {where / "kept" / "tally.json"}'
-    again = runner('tier1', '--results', str(where / 'results'), '--only', EXPLORE)
+    # (asked for one test that runs nothing: were it not refused, it would not be the exploration that ran)
+    again = runner('tier1', '--results', str(where / 'results'), '--only', EXPLORE, '--', '-k', READ)
     assert again.returncode == 2 and 'holds an earlier run' in again.stderr and again.stdout == ''
 
 
@@ -1305,20 +1725,473 @@ def test_a_run_that_cannot_be_collected_is_evidence_of_nothing_and_still_writes_
                   '--no-such-option-of-pytest')
     assert done.returncode == 2 and 'could not be collected whole' in done.stderr
     made = json.loads((tmp_path / 'results' / 'tally.json').read_text())
-    assert not made['green'] and made['faults'][0] == (
-        'the run was not collected whole: there is nothing to hold the processes to')
+    assert not made['green'] and made['faults'] == [
+        'the run was not collected whole: there is nothing to hold the processes to', tally.NOT_STARTED]
     assert not (tmp_path / 'results' / 'shard-1.jsonl').exists()            # no process was started
 
 
+ONE_TEST = 'test_i1a_a_protective_order_that_would_open_puts_nothing_on_the_wire'       # one small green test
+SKIPS_A_FILE = '''
+import pytest
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_make_collect_report(collector):
+    """What pytest reports of a file with a ``pytest.skip`` or an ``importorskip`` at its top: the
+    file is skipped while it is collected, and comes to no test."""
+    outcome = yield
+    report = outcome.get_result()
+    if report.nodeid == {file!r}:
+        report.outcome, report.result = 'skipped', []
+        report.longrepr = (str(collector.path), 1, 'Skipped: a module this file needs is not there')
+'''
+
+
+def test_a_tier_that_is_evidence_of_nothing_as_it_is_collected_is_not_run_to_be_told_so(tmp_path):
+    """A file that is skipped while it is collected makes a run evidence of nothing, whatever
+    its tests do; that was said after the processes had run them, which for the gate is an
+    hour. The whole collection is read BEFORE a process is started. Here the pinned sequences
+    are skipped whole while they are collected (as an ``importorskip`` at the top of their
+    file does it) beside the SDK bridge, which collects: pytest ends the collection with 0.
+    The command starts no process, writes the tally of that run all the same, says why first
+    and once that nothing was run, and ends with 2."""
+    plugins = tmp_path / 'plugins'
+    plugins.mkdir()
+    (plugins / 'skips_a_file.py').write_text(SKIPS_A_FILE.format(file=PATH))
+    with_it = interpreter_that(tmp_path, f'PYTHONPATH="$PYTHONPATH:{plugins}"', 'export PYTHONPATH')
+    results = tmp_path / 'results'
+    done = runner('tier1', '--shards', '2', '--results', str(results), '--only', PATH, BRIDGE, '--', '-p',
+                  'skips_a_file', MMR_PY=str(with_it))
+    assert done.returncode == 2, done.stdout[-3000:] + done.stderr[-3000:]
+    collected = tally.load((results / 'whole.jsonl').read_text())
+    assert collected.exitstatus == 0 and collected.skipped == (PATH,) and len(collected.collected) > 50
+    assert {test.split('::')[0] for test in collected.collected} == {BRIDGE}
+    # No process was started: there is no part, no log and no status of one.
+    assert sorted(path.name for path in results.iterdir()) == ['home', 'logs', 'plan.tsv', 'tally.json', 'whole.jsonl',
+                                                               'whole.log']
+    assert sorted(path.name for path in (results / 'logs').iterdir()) == ['whole']
+    skipped = (f"collecting the run whole: ['{PATH}'] were skipped while they were collected: their tests are in no "
+               f"collection, and nobody was to run them")
+    made = json.loads((results / 'tally.json').read_text())
+    assert made['faults'] == [skipped, tally.NOT_STARTED]
+    assert made['tests'] == {'collected': len(collected.collected), 'run': 0, 'ended': {}} and made['red'] == []
+    assert f'no evidence: {skipped}' in done.stderr and 'no process of it is started' in done.stderr
+    said = done.stdout.splitlines()
+    assert said[1].endswith(': EVIDENCE OF NOTHING') and said[2:4] == [
+        f'  no evidence: {skipped}', f'  no evidence: {tally.NOT_STARTED}']
+    assert not [line for line in said if line.startswith('  shard ')]
+
+
+def test_the_whole_collection_is_held_to_the_run_before_a_process_is_started_and_a_tally_says_what_it_says(
+        tmp_path, capsys):
+    """The two things the command asks of this module beside planning and putting together.
+    ``collected``: the whole collection, held to what was asked for, before a process is
+    started (0, or 2 with every reason). ``status``: what a tally that was written says, read
+    back off the file, which is what the command ends with. And putting together a run of
+    which no process was started is refused where nothing is wrong with its collection."""
+    asked = ['--tier', '1', '--shards', '1', '--only', PATH, '--results', str(tmp_path), '--root', str(REPOSITORY)]
+    assert tally.main(['collected', *asked]) == 2
+    assert 'no evidence: the run was not collected whole' in capsys.readouterr().err
+    start = {'kind': 'start', 'tests': [f'{PATH}::test_it'], 'tier': '1', 'shard': '', 'resolved': '1',
+             'events': 'memory', 'hash_seed': '', 'python': '3.12.0',
+             'trader': str(REPOSITORY / 'trader' / '__init__.py'),
+             'harness': str(REPOSITORY / 'tests' / 'execution_model' / '__init__.py')}
+    end = {'kind': 'end', 'exitstatus': 0, 'faults': [], 'seconds': 1.0, 'cpu': 1.0}
+    (tmp_path / 'whole.jsonl').write_text(json.dumps(start) + '\n' + json.dumps(end) + '\n')
+    assert tally.main(['collected', *asked]) == 0 and capsys.readouterr().err == ''
+    for spoilt, expected in (({'skipped': [PATH]}, 'were skipped while they were collected'),
+                             ({'resolved': '2', 'events': 'duckdb'}, "the harness's catalogue made tier '2' of it"),
+                             ({'trader': '/elsewhere/trader/__init__.py'}, 'trader was imported from /elsewhere'),
+                             ({'shard': '1/2'}, "was collected whole in tier '1' and shard '1/2'")):
+        (tmp_path / 'whole.jsonl').write_text(json.dumps({**start, **spoilt}) + '\n' + json.dumps(end) + '\n')
+        assert tally.main(['collected', *asked]) == 2
+        assert expected in capsys.readouterr().err, spoilt
+    assert tally.main(['collected', '--tier', '1', '--shards', '1', '--only', PATH, '--results', str(tmp_path)]) == 2
+    assert 'refused: a run is of a tree' in capsys.readouterr().err
+    # A run of which nothing was started is one whose collection said why: with nothing wrong, there is no run.
+    (tmp_path / 'whole.jsonl').write_text(json.dumps(start) + '\n' + json.dumps(end) + '\n')
+    assert tally.main(['merge', *asked, '--not-started', '--out', str(tmp_path / 'tally.json')]) == 2
+    assert 'no process of the run was started, and nothing is wrong with its whole collection' in (
+        capsys.readouterr().err) and not (tmp_path / 'tally.json').exists()
+    # What a tally says, as a status: 0, 1, 2; and 2 for what is no tally, or is not there.
+    green = merge(2, PLANNED, whole(), green_parts(), root=TREE)
+    parts = green_parts()
+    failed_in(1)(parts)
+    red = merge(2, PLANNED, whole(), parts, root=TREE, statuses=[0, 1])
+    nothing = merge(2, PLANNED, whole(), green_parts()[:1] + [None], root=TREE)
+    for name, made, status in (('green', green, 0), ('red', red, 1), ('nothing', nothing, 2)):
+        (tmp_path / f'{name}.json').write_text(json.dumps(made))
+        assert tally.main(['status', str(tmp_path / f'{name}.json')]) == status == status_of(made)
+        assert capsys.readouterr().out == ''                    # (a status, and nothing else)
+    (tmp_path / 'other.json').write_text('{"a": 1}')
+    assert tally.main(['status', str(tmp_path / 'other.json')]) == 2
+    assert 'is no tally of a run' in capsys.readouterr().err
+    assert tally.main(['status', str(tmp_path / 'none.json')]) == 2 and tally.main(['show', str(tmp_path)]) == 2
+    capsys.readouterr()
+    # ... and where the program itself fails, that is no red run either: it is said, and is 2.
+    def broken(arguments=None):
+        raise RuntimeError('an error nobody thought of')
+    original, tally.main = tally.main, broken
+    try:
+        assert tally._as_a_program() == 2
+    finally:
+        tally.main = original
+    assert 'an error nobody thought of' in capsys.readouterr().err
+
+
+def test_showing_a_tally_ends_as_the_tally_says_and_with_2_where_there_is_none(tmp_path):
+    """``show``, through the command: 0 for a green tally, 1 for a red one, 2 for one that is
+    evidence of nothing; and 2 where what is named is no tally or is not there. (1 is never
+    the status of anything but a tally that says red.)"""
+    parts = green_parts()
+    failed_in(1)(parts)
+    for name, made, status, verdict in (
+            ('green', merge(2, PLANNED, whole(), green_parts(), root=TREE), 0, 'GREEN'),
+            ('red', merge(2, PLANNED, whole(), parts, root=TREE, statuses=[0, 1]), 1, 'RED'),
+            ('nothing', merge(2, PLANNED, whole(), green_parts()[:1] + [None], root=TREE), 2, 'EVIDENCE OF NOTHING')):
+        (tmp_path / f'{name}.json').write_text(json.dumps(made))
+        shown = runner('show', str(tmp_path / f'{name}.json'))
+        assert shown.returncode == status and shown.stdout.splitlines()[0].endswith(f': {verdict}'), shown.stderr
+    (tmp_path / 'other.json').write_text('{"a": 1}')
+    for name in ('other.json', 'none.json'):
+        shown = runner('show', str(tmp_path / name))
+        assert shown.returncode == 2 and shown.stdout == '' and 'refused: ' in shown.stderr, (name, shown.stderr)
+
+
+def test_a_path_is_meant_from_where_the_command_is_called_and_not_from_the_tree(tmp_path):
+    """The command runs in the tree whatever directory it is called from, and a path it is
+    given is meant where it was called: the results and the tally of a run named by a relative
+    path are written there, and a tally is shown from there. (Read from the tree, the same
+    words would name a place inside it, which is refused; every other test here names its
+    paths in full.)"""
+    elsewhere = tmp_path / 'elsewhere'
+    elsewhere.mkdir()
+    done = runner('tier1', '--shards', '1', '--results', 'results', '--tally', 'kept/tally.json', '--only', PATH,
+                  '--', '-k', ONE_TEST, cwd=elsewhere)
+    assert done.returncode == 0, done.stdout[-3000:] + done.stderr[-3000:]
+    assert (elsewhere / 'results' / 'tally.json').read_text() == (elsewhere / 'kept' / 'tally.json').read_text()
+    assert not (REPOSITORY / 'results').exists() and not (REPOSITORY / 'kept').exists()
+    shown = runner('show', 'kept/tally.json', cwd=elsewhere)
+    assert shown.returncode == 0 and shown.stdout.splitlines()[0].endswith(': GREEN'), shown.stderr
+    assert runner('show', 'kept/tally.json').returncode == 2                # (from the tree there is no such file)
+
+
+def test_a_run_that_cannot_be_written_where_it_is_asked_for_is_refused_with_2_before_anything_is_started(tmp_path):
+    """THE REVIEW'S FINDING: asked to write its results where a FILE is, the command ended with
+    1 (``mkdir: File exists``); and asked to write its tally under a file, it ran, printed
+    GREEN, and then ended with 1. 1 is the status of a run that is evidence and is red. Where
+    a run cannot be written down as it is asked for, that is known before anything is started:
+    it is refused with 2, it says what cannot be written, and nothing is made."""
+    afile, adir, locked = tmp_path / 'afile', tmp_path / 'adir', tmp_path / 'locked'
+    afile.write_text('')
+    adir.mkdir()
+    locked.mkdir()
+    locked.chmod(0o555)
+    results = str(tmp_path / 'results')
+    try:
+        for arguments, expected in (
+                (['--results', str(afile)], 'the run cannot be written to'),
+                (['--results', str(afile / 'under')], 'the run cannot be written to'),
+                (['--results', str(locked / 'results')], 'the run cannot be written to'),
+                (['--results', results, '--tally', str(afile / 'kept' / 'tally.json')],
+                 'the tally cannot be written to'),
+                (['--results', results, '--tally', str(adir)], 'the tally cannot be written to'),
+                (['--results', results, '--tally', str(locked / 'tally.json')], 'the tally cannot be written to')):
+            done = runner('tier1', '--shards', '1', *arguments, '--only', PATH, '--', '-k', ONE_TEST)
+            assert done.returncode == 2, (arguments, done.returncode, done.stdout, done.stderr)
+            assert f'run_execution_model: refused: {expected}' in done.stderr and done.stdout == '', arguments
+            assert sorted(path.name for path in tmp_path.iterdir()) == ['adir', 'afile', 'locked'], arguments
+            assert afile.read_text() == '' and list(adir.iterdir()) == [] and list(locked.iterdir()) == []
+    finally:
+        locked.chmod(0o755)
+
+
+def test_a_tally_that_cannot_be_written_where_it_was_asked_for_ends_a_green_run_with_2(tmp_path):
+    """... and where it turns out only at the END that the tally cannot be written where it was
+    asked for (here a file is put in the place of its directory while the run is on), the run
+    is what its own tally in the results says, GREEN; the command says that it was not written
+    down where it was asked for, and ends with 2. It ended with 1 after printing GREEN."""
+    kept = tmp_path / 'kept'
+    in_the_way = interpreter_that(tmp_path, f'case "$*" in *"execution_model.tally merge"*) : > "{kept}" ;; esac')
+    done = runner('tier1', '--shards', '1', '--results', str(tmp_path / 'results'), '--tally',
+                  str(kept / 'tally.json'), '--only', PATH, '--', '-k', ONE_TEST, MMR_PY=str(in_the_way))
+    assert done.returncode == 2, (done.returncode, done.stdout[-2000:], done.stderr[-2000:])
+    made = json.loads((tmp_path / 'results' / 'tally.json').read_text())
+    assert made['green'] and [line for line in done.stdout.splitlines() if line.endswith(': GREEN')]
+    assert kept.is_file() and 'the tally, as well' not in done.stdout
+    told = ' '.join(done.stderr.split())
+    assert 'run_execution_model: the tally could not be written to' in told and 'which says status 0' in told
+    assert 'the run was not written down where it was asked for' in told
+
+
+def test_a_command_of_the_scripts_own_that_fails_ends_it_with_2_and_never_with_the_status_of_a_red_run(tmp_path):
+    """What holds all of it: the script ends as it MEANS to (0, 1, 2, 130) or it ends with 2.
+    Under ``set -e`` a command of its own that failed ended it with that command's status,
+    which for nearly every program is 1. Here ``mkdir`` fails for the HOME the processes of
+    the run are given (a ``mkdir`` put first on the path, which is the real one for anything
+    else): nothing was collected and nothing ran, the command says that a command of its own
+    failed, and ends with 2."""
+    stubs = tmp_path / 'bin'
+    stubs.mkdir()
+    real = shutil.which('mkdir')
+    (stubs / 'mkdir').write_text(
+        f'#!/bin/sh\ncase "$*" in */results/home) echo "mkdir: it cannot be made" >&2; exit 1 ;; esac\n'
+        f'exec "{real}" "$@"\n')
+    (stubs / 'mkdir').chmod(0o755)
+    done = runner('tier1', '--shards', '1', '--results', str(tmp_path / 'results'), '--only', PATH, '--', '-k',
+                  ONE_TEST, PATH=f'{stubs}{os.pathsep}{os.environ["PATH"]}')
+    assert done.returncode == 2, (done.returncode, done.stdout[-2000:], done.stderr[-2000:])
+    assert 'mkdir: it cannot be made' in done.stderr
+    assert 'run_execution_model: a command of its own failed' in done.stderr
+    assert sorted(path.name for path in (tmp_path / 'results').iterdir()) == ['plan.tsv']
+    # The command says so of itself, where its statuses are said.
+    head = ' '.join(RUNNER.read_text().split('set -euo pipefail')[0].replace('#', ' ').split())
+    assert '1 is the status of a run that IS evidence and is red, and of nothing else' in head
+    assert 'or a command of this script\'s own failed' in head and '130 interrupted (SIGINT, SIGTERM, SIGHUP)' in head
+
+
+MEANS_TO = "trap 'unmeant $?' EXIT\n"       # the last line of how the command ends: what follows it is the command
+# what the script then does -> the status it ends with
+ENDS = {
+    'ends 0': 0, 'ends 1': 1, 'ends 2': 2, 'ends 130': 130,             # as it means to
+    'refused "it cannot be done"': 2,
+    'false': 2,                                                         # a command of its own fails
+    'mkdir /dev/null/cannot': 2,
+    'a_command_nobody_has': 2,
+    'f() { false; }; f': 2,                                             # ... inside a function
+    'made=$(false); echo "$made"': 2,                                   # ... inside a substitution
+    'echo "$A_VARIABLE_NOBODY_HAS_SET"': 2,                             # a variable that is not set
+    'exit 0': 2, 'exit 1': 2,                                           # an end it did not mean
+    'true': 2,                                                          # the end of the file
+}
+
+
+@pytest.mark.parametrize('shell', ['bash', '/bin/bash'])
+def test_the_script_ends_as_it_means_to_or_with_2_whatever_the_shell_had_in_hand(shell, tmp_path):
+    """How the command ends, held on the head of the command itself (everything up to where it
+    says how it ends, with one line after it): it ends with 0, 1, 2 or 130 where it means to,
+    and with 2 wherever anything else ends it. Under both shells it is run by: /bin/bash on a
+    Mac is 3.2, which ends on a variable that is not set WITH A STATUS OF 0 IN HAND, so that
+    "anything that did not end with 0 was unmeant" let that end as a green run does."""
+    source = RUNNER.read_text()
+    assert source.count(MEANS_TO) == 1
+    head = source.split(MEANS_TO)[0] + MEANS_TO + 'refused() { echo "refused: $*" >&2; ends 2; }\n'
+    (tmp_path / 'scripts').mkdir()
+    script = tmp_path / 'scripts' / 'the-head-of-the-command.sh'
+    ended = {}
+    for line in ENDS:
+        script.write_text(head + line + '\n')
+        done = subprocess.run([shell, str(script)], capture_output=True, text=True, timeout=60, cwd=tmp_path,
+                              env=environment())
+        ended[line] = done.returncode
+        meant = line.startswith(('ends ', 'refused '))
+        assert ('a command of its own failed' in done.stderr) is not meant, (line, done.stderr)
+    assert ended == ENDS
+
+
+def test_the_command_ends_with_what_the_tally_says_and_not_with_what_writing_it_ended_with(tmp_path):
+    """The status of a run is its tally's, read back off the file that was written. Here the
+    program that puts the parts together writes the tally of a green run and then ends with 1
+    (as it does when the pipe it prints to is closed under its last line): the command says
+    that the two differ, and ends with 0, as the tally says. Ending with whatever that program
+    ended with made such a run RED."""
+    after = interpreter_that(
+        tmp_path, f'case "$*" in *"execution_model.tally merge"*) "{sys.executable}" "$@"; exit 1 ;; esac')
+    done = runner('tier1', '--shards', '1', '--results', str(tmp_path / 'results'), '--only', PATH, '--', '-k',
+                  ONE_TEST, MMR_PY=str(after))
+    assert done.returncode == 0, (done.returncode, done.stdout[-2000:], done.stderr[-2000:])
+    assert json.loads((tmp_path / 'results' / 'tally.json').read_text())['green']
+    assert ('putting the parts together ended with status 1, and the tally it wrote says 0' in
+            ' '.join(done.stderr.split()))
+
+
+CLAIMS_ANOTHER_TIER = '''
+from execution_model import catalogue
+
+catalogue.tier = lambda: 3
+catalogue.events = lambda of_tier=None: 'duckdb'
+'''
+
+
+def test_a_run_is_held_to_the_tier_the_catalogue_makes_of_it_and_not_to_the_variable_alone(tmp_path):
+    """The tier a process is STARTED in is a variable of its environment, and the tally used to
+    hold a process to that variable and to nothing else. What a process RUNS is what the
+    harness's catalogue makes of it, asked in the process. Here a plugin makes the catalogue
+    answer tier 3, on production's event table, in a run that is started in tier 1: the
+    variable says 1 in every process. The run is evidence of nothing, and says what the
+    catalogue made of it; and it is not started to be told so."""
+    plugins = tmp_path / 'plugins'
+    plugins.mkdir()
+    (plugins / 'claims_another_tier.py').write_text(CLAIMS_ANOTHER_TIER)
+    with_it = interpreter_that(tmp_path, f'PYTHONPATH="$PYTHONPATH:{plugins}"', 'export PYTHONPATH')
+    done = runner('tier1', '--shards', '1', '--results', str(tmp_path / 'results'), '--only', PATH, '--', '-p',
+                  'claims_another_tier', '-k', ONE_TEST, MMR_PY=str(with_it))
+    assert done.returncode == 2, done.stdout[-3000:] + done.stderr[-3000:]
+    collected = tally.load((tmp_path / 'results' / 'whole.jsonl').read_text())
+    assert (collected.tier, collected.resolved, collected.events) == ('1', '3', 'duckdb')
+    made = json.loads((tmp_path / 'results' / 'tally.json').read_text())
+    assert made['faults'] == [
+        "collecting the run whole: the harness's catalogue made tier '3' of it, on the event table 'duckdb'; the "
+        "run was asked for in tier 1", tally.NOT_STARTED]
+    assert made['events'] == 'duckdb' and not (tmp_path / 'results' / 'shard-1.jsonl').exists()
+
+
+def of_the_run(token: str) -> list:
+    """The pytest processes that are running with ``token`` among their arguments."""
+    listed = subprocess.run(['ps', '-Ao', 'pid=,command='], capture_output=True, text=True, check=True).stdout
+    return [line.strip() for line in listed.splitlines() if token in line and ' -m pytest ' in line]
+
+
+@pytest.mark.parametrize('sent', [signal.SIGTERM, signal.SIGINT, signal.SIGHUP], ids=['SIGTERM', 'SIGINT', 'SIGHUP'])
+def test_a_run_that_is_interrupted_ends_with_130_stops_its_processes_and_writes_no_tally(tmp_path, sent):
+    """A signal while the processes of a run are running (SIGTERM, as a supervisor sends it;
+    SIGINT, as a terminal does; SIGHUP, as a terminal that is closed does): the command stops
+    them, says that there is no verdict, writes no tally, and ends with 130, which is neither
+    green, red, nor evidence of nothing. (With ``exit 130`` made ``exit 0`` in the command,
+    every test here passed: an interrupted gate that ended as a green one.)
+
+    The command is started with the signal as a process is given it by a terminal: a shell
+    cannot catch a signal that was being ignored when it was started, and these tests may
+    themselves be run where one is (SIGINT in the background of a script, SIGHUP under
+    ``nohup``).
+
+    The run that is interrupted is every scenario of the exploration in tier 1, in two
+    processes: minutes of work each, and interrupted as soon as they have begun. So "it stops
+    its processes" is held to processes that are gone AT ONCE and whose parts have no last
+    line. (It was first held to a run of a few seconds and to a wait of a minute: a command
+    that left its processes running passed, because they had ended by themselves.)"""
+    token = f'interrupted_{os.getpid()}_{time.monotonic_ns()}'
+    results = tmp_path / 'results'
+    process = subprocess.Popen(
+        [str(RUNNER), 'tier1', '--shards', '2', '--results', str(results), '--only', EXPLORE, '--', '-k',
+         f'test_every_sequence_of_a_scenario or {token}'], cwd=REPOSITORY, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env=environment(MMR_PY=sys.executable), start_new_session=True,
+        preexec_fn=lambda: signal.signal(sent, signal.SIG_DFL))
+    try:
+        # Both processes have collected their tests (the first line of each part is written then) and are
+        # running them: that is when it is interrupted.
+        deadline = time.monotonic() + 240
+        while not all((results / f'shard-{index}.jsonl').is_file() and (results / f'shard-{index}.jsonl').stat().st_size
+                      for index in (1, 2)):
+            assert process.poll() is None, 'the run ended before it could be interrupted'
+            assert time.monotonic() < deadline, 'the processes of the run did not get as far as collecting'
+            time.sleep(0.2)
+        assert len(of_the_run(token)) == 2 and process.poll() is None
+        process.send_signal(sent)                               # (to the command alone, as a supervisor does)
+        _out, err = process.communicate(timeout=120)
+        assert process.returncode == 130, (process.returncode, err)
+        assert 'run_execution_model: interrupted: the processes of the run were stopped. There is no verdict' in err
+        assert not (results / 'tally.json').exists() and not list(results.glob('shard-*.status'))
+        deadline = time.monotonic() + 10
+        while of_the_run(token):
+            assert time.monotonic() < deadline, f'processes of the run are still running: {of_the_run(token)}'
+            time.sleep(0.2)
+        for index in (1, 2):                                    # (stopped: neither was left to end by itself)
+            assert tally.load((results / f'shard-{index}.jsonl').read_text()).exitstatus is None
+    finally:
+        stopped(process)                                        # (whatever this test found: nothing is left running)
+        process.communicate()
+
+
+def test_a_pipe_that_is_closed_under_the_command_ends_it_with_2_and_leaves_no_process_of_the_run_running(tmp_path):
+    """``scripts/run_execution_model.sh | head``: whoever reads what the command says goes away
+    while the run is on. The next line the command prints is a write that fails. It is a
+    command of its own that failed: it says so (to whoever reads its errors), stops the
+    processes of the run, writes no tally and ends with 2. Left to the signal a closed pipe
+    sends, the shell ended where it stood, with that signal's status, and the processes of
+    the run went on for as long as they had to run with nobody to put their parts together.
+    (Here the first process has one small test and the second the whole of the SDK bridge:
+    the line that fails is the one that says the first has ended.)"""
+    token = f'closed_pipe_{os.getpid()}_{time.monotonic_ns()}'
+    results = tmp_path / 'results'
+    process = subprocess.Popen(
+        [str(RUNNER), 'tier1', '--shards', '2', '--results', str(results), '--only', PATH, BRIDGE, '--', '-k',
+         f'{ONE_TEST} or test_execution_model_bridge or {token}'], cwd=REPOSITORY, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, env=environment(MMR_PY=sys.executable), start_new_session=True)
+    try:
+        assert process.stdout.readline().startswith('execution model: A PART of tier 1 in 2 process(es)')
+        process.stdout.close()                                  # (nobody reads what it says from here on)
+        err = process.stderr.read()                             # ... until it has ended
+        assert process.wait(timeout=240) == 2, (process.returncode, err)
+        assert 'Broken pipe' in err and 'run_execution_model: a command of its own failed' in err, err
+        assert not (results / 'tally.json').exists()
+        # The first process had ended (that is the line that could not be said) and the second, with the whole
+        # of the bridge's tests to run, was stopped: its part has no last line, and it is not running.
+        assert (results / 'shard-1.jsonl').is_file() and tally.load((results / 'shard-1.jsonl').read_text()).exitstatus == 0
+        deadline = time.monotonic() + 10
+        while of_the_run(token):
+            assert time.monotonic() < deadline, f'processes of the run are still running: {of_the_run(token)}'
+            time.sleep(0.2)
+        assert tally.load((results / 'shard-2.jsonl').read_text()).exitstatus is None
+    finally:
+        stopped(process)
+        process.wait()
+
+
+def test_a_run_that_is_interrupted_before_its_processes_are_started_or_after_they_have_ended_ends_with_130_too(
+        tmp_path):
+    """130 is what the command ends with whenever it is interrupted, and not only while its
+    processes run. WHILE THE RUN IS COLLECTED (the signal is sent as soon as the collection
+    has begun): the shell waits for the collection, starts no process, and ends with 130.
+    WHILE THE TALLY IS WRITTEN (the program that puts the parts together sends the signal to
+    the command before it does anything): the tally is written, the command says that it
+    was interrupted and that the tally, if it is there, is the run's, and ends with 130. Left
+    to what the shell does with a signal nobody catches, each ended as a command of its own
+    that failed, or as a process that was killed."""
+    results = tmp_path / 'collecting'
+    process = subprocess.Popen(
+        [str(RUNNER), 'tier1', '--shards', '1', '--results', str(results), '--only', PATH, '--', '-k', ONE_TEST],
+        cwd=REPOSITORY, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=environment(MMR_PY=sys.executable), start_new_session=True)
+    try:
+        deadline = time.monotonic() + 120
+        while not (results / 'whole.log').exists():
+            assert process.poll() is None and time.monotonic() < deadline, 'the run did not get as far as collecting'
+            time.sleep(0.05)
+        process.send_signal(signal.SIGTERM)
+        _out, err = process.communicate(timeout=120)
+        assert process.returncode == 130, (process.returncode, err)
+        assert 'run_execution_model: interrupted: the processes of the run were stopped. There is no verdict' in err
+        assert not (results / 'tally.json').exists() and not list(results.glob('shard-*'))
+    finally:
+        stopped(process)
+        process.communicate()
+    at_the_end = interpreter_that(tmp_path, 'case "$*" in *"execution_model.tally merge"*) kill -TERM $PPID ;; esac')
+    done = runner('tier1', '--shards', '1', '--results', str(tmp_path / 'finishing'), '--only', PATH, '--', '-k',
+                  ONE_TEST, MMR_PY=str(at_the_end))
+    assert done.returncode == 130, (done.returncode, done.stdout[-2000:], done.stderr[-2000:])
+    assert json.loads((tmp_path / 'finishing' / 'tally.json').read_text())['green']
+    assert 'run_execution_model: interrupted while the tally of the run was being written' in done.stderr
+    assert 'There is no verdict' not in done.stderr
+
+
+# What every one of these asks for beside what is refused: a PLAN and nothing run, or one small test. The
+# command they are refused by is the gate: asked with nothing else, a refusal that no longer refuses would
+# start the whole of tier 2 from inside this test (a wrong version of the command did, while these tests were
+# being written: `--shards 02` ran, and its processes outlived the test that started them).
+NOTHING_RUN, ONE_SMALL_TEST = ['--plan'], ['--only', PATH, '--', '-k', ONE_TEST]
 REFUSED = {
-    'a command that is none': (['tier4'], "there is no command 'tier4'"),
-    'an option that is none': (['tier2', '--fast'], "there is no option '--fast'"),
-    'more processes than the machine is shared for': (['--shards', '5', '--plan'], '1 to 4 processes at a time'),
-    'a number of processes that is no number': (['--shards', 'many'], "--shards takes a number, not 'many'"),
-    'a seed that is no number': (['--hash-seed', 'x'], "--hash-seed takes a number, not 'x'"),
-    'a file that is not the model\'s': (['--only', 'tests/test_sdk.py'], 'are no test files of the model'),
-    'results inside the tree': (['--results', 'tests/results'], 'is inside the tree'),
-    'a tally inside the tree': (['--tally', str(REPOSITORY / 'tally.json')], 'is inside the tree'),
+    'a command that is none': (['tier4', *NOTHING_RUN], "there is no command 'tier4'"),
+    'an option that is none': (['tier2', '--fast', *NOTHING_RUN], "there is no option '--fast'"),
+    'more processes than the machine is shared for': (['--shards', '5', *NOTHING_RUN], '1 to 4 processes at a time'),
+    'a number of processes that is no number': (
+        ['--shards', 'many', *NOTHING_RUN], "--shards takes a number, not 'many'"),
+    'a seed that is no number': (['--hash-seed', 'x', *NOTHING_RUN], "--hash-seed takes a number, not 'x'"),
+    # (a number is written as one: `02` shards ran everything and was then evidence of nothing, `08` is no
+    # number to the shell's arithmetic, and `010` is eight)
+    'a number of processes with a zero before it': (
+        ['--shards', '02', *NOTHING_RUN], "--shards takes a number, not '02'"),
+    'a seed with a zero before it': (['--hash-seed', '08', *NOTHING_RUN], "--hash-seed takes a number, not '08'"),
+    'a seed that the shell would read as another number': (
+        ['--hash-seed', '010', *NOTHING_RUN], "--hash-seed takes a number, not '010'"),
+    'a file that is not the model\'s': (
+        ['--only', 'tests/test_sdk.py', *NOTHING_RUN], 'are no test files of the model'),
+    'results inside the tree': (['--results', 'tests/results', *ONE_SMALL_TEST], 'is inside the tree'),
+    'a tally inside the tree': (['--tally', str(REPOSITORY / 'tally.json'), *ONE_SMALL_TEST], 'is inside the tree'),
+    'results where something that is no directory is': (
+        ['--results', os.devnull, *ONE_SMALL_TEST], 'the run cannot be written to'),
+    'a tally under something that is no directory': (
+        ['--tally', f'{os.devnull}/kept/tally.json', *ONE_SMALL_TEST], 'the tally cannot be written to'),
     'show with no tally': (['show'], 'show takes one tally'),
 }
 
@@ -1338,8 +2211,8 @@ def test_the_plan_is_said_and_nothing_is_run(tmp_path):
     assert done.returncode == 0 and list(tmp_path.iterdir()) == []
     assert done.stdout.splitlines() == [
         f'shard {index}/4: {" ".join(files)}' for index, files in enumerate(plan(tally.files_of(2), 4), 1)]
-    nightly = runner('tier3', '--shards', '2', '--plan', cwd=tmp_path)      # (from anywhere)
-    assert nightly.stdout.splitlines() == [
+    deepest = runner('tier3', '--shards', '2', '--plan', cwd=tmp_path)      # (from anywhere)
+    assert deepest.stdout.splitlines() == [
         f'shard {index}/2: {" ".join(files)}' for index, files in enumerate(plan(tally.files_of(3), 2), 1)]
     alone = runner('tier1', '--only', PATH, '--plan')
     assert alone.stdout.splitlines() == [f'shard 1/4: {PATH}'] + [f'shard {index}/4: (nothing)' for index in (2, 3, 4)]
@@ -1368,6 +2241,10 @@ def test_the_command_is_a_script_that_can_be_run_and_says_what_it_takes():
     assert said.stdout.splitlines()[-1].startswith('  -- ARG ...')         # (the usage ends where the options do)
     missing = runner('--plan', MMR_PY='/no/such/python')
     assert missing.returncode == 2 and 'no interpreter at /no/such/python' in missing.stderr
+    # ... and an interpreter is a file that can be run: a directory can be "executed" by the shell's own test.
+    for command in (['--plan'], ['show', 'tally.json'], ['kill', '--list']):
+        no_file = runner(*command, MMR_PY=str(REPOSITORY / 'scripts'))
+        assert no_file.returncode == 2 and f'no interpreter at {REPOSITORY / "scripts"}' in no_file.stderr, command
 
 
 def test_the_runner_runs_under_its_own_tier_and_selection_whatever_it_inherits(tmp_path):
@@ -1554,7 +2431,7 @@ def test_what_pre_commit_does_with_unstaged_changes_is_what_the_document_says_of
     reads the edit) and sets nothing aside. Without ``--all-files`` pre-commit first sets the
     edit aside, runs the gate on what is committed and staged (the stand-in reads the
     committed file), and puts the edit back when the hook has ended: for the length of the
-    run, three quarters of an hour for the real gate, the tree on disk is not the one that
+    run, an hour for the real gate, the tree on disk is not the one that
     was being edited."""
     written = the_command_as_it_is_written()
     hooked = Hooked(tmp_path)

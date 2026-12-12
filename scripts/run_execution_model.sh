@@ -2,7 +2,8 @@
 # The execution model, from one command: a tier in shards with its tally, and the kill matrix.
 #
 #   scripts/run_execution_model.sh [tier2] [OPTIONS]        TIER 2 in shards, and its tally: the gate
-#   scripts/run_execution_model.sh tier1|tier3 [OPTIONS]    the default suite's tier, or the nightly one, the same way
+#   scripts/run_execution_model.sh tier1|tier3 [OPTIONS]    the default suite's tier, or tier 3 (tier 2, deeper, and
+#                                                           the soak), the same way
 #   scripts/run_execution_model.sh show TALLY.json          a tally that was written, for a person
 #   scripts/run_execution_model.sh kill [ROW ...] [...]     the kill matrix: scripts/execution_kill_matrix.py, with
 #                                                           whatever follows handed to it as it is
@@ -26,10 +27,13 @@
 # are not run here.
 #
 # WHAT IT DOES, in order. It collects the run WHOLE, in one process with no shard, and runs nothing: what
-# the shards are then held to, and a tier that cannot be collected has not cost an hour. It starts the
-# processes, each under a PYTHONHASHSEED of its own, each with a recorder that writes down what its tests
-# judged (the part of that process). It waits for all of them. It puts the parts together into THE TALLY
-# (tally.json in the results, and wherever --tally says), prints it for a person, and ends with:
+# the shards are then held to. It asks whether that collection is one a run can be held to (a file that was
+# skipped while it was collected, a file of the tier that comes to no test, another tree's code), and where
+# it is not it starts no process: a tier that is evidence of nothing as it is collected has not cost an
+# hour. It starts the processes, each under a PYTHONHASHSEED of its own, each with a recorder that writes
+# down what its tests judged (the part of that process). It waits for all of them. It puts the parts
+# together into THE TALLY (tally.json in the results, and wherever --tally says), prints it for a person,
+# and ends with what the tally says:
 #
 #   0   GREEN: the run is evidence, and every test of it passed or failed as it is pinned to
 #   1   RED: the run is evidence, and a test failed, errored, was not run to its end (a skip of any
@@ -38,16 +42,23 @@
 #   2   EVIDENCE OF NOTHING, or refused: the tier was not collected, a file was skipped while it was
 #       collected, a process left no part or did not end, a test of the whole collection was run by
 #       nobody, the recorder had a fault, a process ended otherwise than pytest ended its tests,
-#       `trader` was not this tree's, no tally could be written; or the run could not be started as
-#       it was asked for
+#       `trader` was not this tree's, a tally could not be written where it was asked for; or the run
+#       could not be started as it was asked for; or a command of this script's own failed
+#   130 interrupted (SIGINT, SIGTERM, SIGHUP): its processes were stopped, and there is no verdict
+#
+# 1 is the status of a run that IS evidence and is red, and of nothing else: this script ends with it only
+# after a tally was written that says so. Whatever else goes wrong in it (a directory that cannot be made,
+# a file that cannot be written, a command that is not there) ends with 2, and says what.
 #
 # A run of a part of a tier (--only, arguments for pytest) is held to the same, says in its first line
 # that it is a part, and is never the gate.
 #
-# WHAT IT COSTS (2026-12-12, a shared sixteen-core machine): tier 2 in four processes is 108 to 112 minutes
-# of CPU between them, and 32 to 49 minutes of wall clock each by what else the machine is doing;
+# WHAT IT COSTS (2026-12-12, a shared sixteen-core machine): tier 2 in four processes is 108 to 116 minutes
+# of CPU between them, and 32 to 75 minutes of wall clock each by what else the machine is doing;
 # docs/EXECUTION_MODEL.md says what was measured. It is no hook of a commit: it is the manual-stage hook
-# `execution-model-tier2` of .pre-commit-config.yaml. Nothing runs it on a schedule.
+# `execution-model-tier2` of .pre-commit-config.yaml. Nothing runs it on a schedule. And nothing ends it but
+# its tests ending, or whoever started it: every test is bounded (pytest's --timeout, 900 s), and the run
+# as a whole is not.
 #
 # The interpreter is this checkout's own (.venv/bin/python; MMR_PY names another). Nothing here calls `uv`,
 # docker or the `mmr` command.
@@ -64,17 +75,41 @@ CALLER=$PWD
 ROOT=$(cd "$(dirname "$0")/.." && pwd -P)
 cd "$ROOT"
 
+# How this script ends. It ends as it MEANS to through `ends` (0, 1, 2, 130), and only so. Anything else
+# that ends it (a command of its own that fails under `set -e`, a variable that is not set, a program
+# that is not there, the end of this file) is no verdict on any run: it ends with 2, and says so. Without
+# this a failed `mkdir` ended with 1, which is the status of a run that is evidence and is RED. The status
+# the shell had when it was ended is said and is NOT what decides: /bin/bash 3.2 ends on a variable that is
+# not set with a status of 0 in hand. Whatever processes of a run it had started are stopped: a command that
+# ends so has nobody left to wait for them. And a pipe it prints to that is closed (`... | head`) is a write
+# that fails like any other, not a signal that ends the shell where it stands with the run still running.
+MEANT=
+ends() {
+  MEANT=1
+  exit "$1"
+}
+unmeant() {
+  if [ -z "$MEANT" ]; then
+    for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+    echo "run_execution_model: a command of its own failed (the shell was ending with status $1; what it said" \
+         "is above): whatever any test did, this is evidence of nothing" >&2
+    exit 2
+  fi
+}
+trap 'unmeant $?' EXIT
+trap '' PIPE
+
 usage() {               # the head of this file: from its first line to the last of the options
   sed -n '2,/^#   -- ARG/p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 refused() {
   echo "run_execution_model: refused: $*" >&2
-  exit 2
+  ends 2
 }
 
 PY=${MMR_PY:-$ROOT/.venv/bin/python}
-[ -x "$PY" ] || refused "no interpreter at $PY" \
+[ -f "$PY" ] && [ -x "$PY" ] || refused "no interpreter at $PY" \
                             "(make this checkout's with: uv sync --all-extras; or name one with MMR_PY)"
 
 # What a run does not inherit: another environment's interpreter, another tier, another selection, another
@@ -90,18 +125,27 @@ done
 command=tier2
 case "${1:-}" in
   tier1|tier2|tier3|show|kill) command=$1; shift ;;
-  help|-h|--help) usage; exit 0 ;;
+  help|-h|--help) usage; ends 0 ;;
   ''|-*) ;;
   *) usage >&2; refused "there is no command '$1'" ;;
 esac
 
 case "$command" in
   kill)
+    # Handed over for good: the kill matrix is an hour and a half, its status is its own, and so is what a
+    # signal does to it (a child of this script would be left running when the script is ended).
     exec "$PY" scripts/execution_kill_matrix.py "$@" ;;
   show)
+    # 0, 1 or 2 as the tally that is shown says (2 also where there is none to show); anything else the
+    # program ended with is this script's failure to show it, and is 2.
     [ $# -eq 1 ] || refused "show takes one tally"
     case "$1" in /*) shown=$1 ;; *) shown=$CALLER/$1 ;; esac
-    PYTHONPATH="$ROOT/tests" exec "$PY" -m execution_model.tally show "$shown" ;;
+    status=0
+    PYTHONPATH="$ROOT/tests" "$PY" -m execution_model.tally show "$shown" || status=$?
+    case "$status" in
+      0|1|2) ends "$status" ;;
+      *) refused "the tally could not be shown (the program that shows it ended with status $status)" ;;
+    esac ;;
 esac
 
 # ---------------------------------------------------------------------------------------------------------
@@ -130,42 +174,56 @@ while [ $# -gt 0 ]; do
     *) usage >&2; refused "there is no option '$1'" ;;
   esac
 done
-case "$SHARDS" in ''|*[!0-9]*) refused "--shards takes a number, not '$SHARDS'" ;; esac
-case "$BASE" in ''|*[!0-9]*) refused "--hash-seed takes a number, not '$BASE'" ;; esac
+# A number is written as a number is: in digits, and with no zero before it. (`02` shards ran everything
+# and was then evidence of nothing, each process having run "as shard 1/02"; a seed of `08` is no number to
+# the shell's arithmetic, and `010` is eight.)
+case "$SHARDS" in ''|*[!0-9]*|0?*) refused "--shards takes a number, not '$SHARDS'" ;; esac
+case "$BASE" in ''|*[!0-9]*|0?*) refused "--hash-seed takes a number, not '$BASE'" ;; esac
 
 export PYTHONPATH="$ROOT/tests:$ROOT"
 
 # Which process runs which files (one line a process: its number, a tab, its files).
 planned=$("$PY" -m execution_model.tally plan --tier "$TIER" --shards "$SHARDS" \
-          ${ONLY[@]+--only "${ONLY[@]}"}) || exit 2
+          ${ONLY[@]+--only "${ONLY[@]}"}) || ends 2
 if [ "$PLAN" -eq 1 ]; then
   printf '%s\n' "$planned" | while IFS=$'\t' read -r index files; do
     echo "shard $index/$SHARDS: ${files:-(nothing)}"
   done
-  exit 0
+  ends 0
 fi
 EVERY=$(printf '%s\n' "$planned" | cut -f2 | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ')
 
-# Where the run is written down: outside the tree, and where no earlier run is.
+# Where the run is written down: outside the tree, where no earlier run is, and where it CAN be written.
+# All of that is asked before anything is made, so that a run that is refused has made nothing.
 absolute() {            # a path as it is meant where the script was called, made absolute and real (it need not exist)
   "$PY" -c 'import os, sys; print(os.path.realpath(os.path.join(sys.argv[1], sys.argv[2])))' "$CALLER" "$1"
 }
 outside() {             # ... and refused if it is in the tree: what a run writes would be the tree's
   case "$1/" in "$ROOT"/*) refused "$1 is inside the tree: the parts and the tally of a run are kept outside it" ;; esac
 }
+a_directory_can_be() {  # there, or to be made under the nearest thing above it that is there: a directory, to write in
+  local at=$1
+  while [ ! -e "$at" ] && [ ! -L "$at" ]; do at=$(dirname "$at"); done
+  [ -d "$at" ] && [ -w "$at" ] && [ -x "$at" ]
+}
 if [ -z "$RESULTS" ]; then
   RESULTS=${TMPDIR:-/tmp}/mmr-execution-model/tier$TIER-$(date -u +%Y%m%dT%H%M%SZ)-$$
 fi
 RESULTS=$(absolute "$RESULTS")
 outside "$RESULTS"
+a_directory_can_be "$RESULTS" || refused "the run cannot be written to $RESULTS: it is no directory, and none" \
+                                         "can be made there (or it cannot be written in)"
 if [ -n "$TALLY" ]; then
   TALLY=$(absolute "$TALLY")
   outside "$TALLY"
+  [ ! -d "$TALLY" ] && a_directory_can_be "$(dirname "$TALLY")" || refused \
+      "the tally cannot be written to $TALLY: it is a directory, or no directory can be made for it (or" \
+      "written in)"
 fi
-mkdir -p "$RESULTS"
 if [ -e "$RESULTS/whole.jsonl" ] || ls "$RESULTS"/shard-*.jsonl >/dev/null 2>&1 || [ -e "$RESULTS/tally.json" ]; then
   refused "$RESULTS holds an earlier run: a run is written where none is"
 fi
+mkdir -p "$RESULTS"
 printf '%s\n' "$planned" > "$RESULTS/plan.tsv"
 
 what="tier $TIER"
@@ -174,33 +232,73 @@ echo "execution model: $what in $SHARDS process(es); the run is written to $RESU
 BEGAN=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 SECONDS=0
 
-finish() {              # put the parts together, write the tally, print it, and end as it says
-  local run status=0
+finish() {              # put the parts together, write the tally, print it, and end as the TALLY says
+  local run status=0 says=0
+  PHASE=finishing
   run=$("$PY" -c 'import json, sys; print(json.dumps(dict(zip(sys.argv[1::2], sys.argv[2::2]))))' \
         began "$BEGAN" seconds "$SECONDS" results "$RESULTS" tree "$ROOT" \
         commit "$(git rev-parse HEAD 2>/dev/null || echo unknown)" \
         uncommitted "$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')")
   "$PY" -m execution_model.tally merge --tier "$TIER" --shards "$SHARDS" ${ONLY[@]+--only "${ONLY[@]}"} \
-      ${EXTRA[@]+--partial "pytest was handed: ${EXTRA[*]}"} \
+      ${EXTRA[@]+--partial "pytest was handed: ${EXTRA[*]}"} ${1+"$@"} \
       --results "$RESULTS" --root "$ROOT" --run "$run" --out "$RESULTS/tally.json" || status=$?
   if [ ! -e "$RESULTS/tally.json" ]; then
     # The parts could not be put together at all (the merge itself failed, whatever it ended with): there is
     # no tally, and a run with no tally is evidence of nothing. It is never red, and never green.
     echo "run_execution_model: no tally was written (putting the parts together ended with status $status):" \
          "the run is evidence of nothing" >&2
-    exit 2
+    ends 2
+  fi
+  # The status this script ends with is what the tally that was WRITTEN says, read back off the file: not
+  # what the program that wrote it happened to end with (a pipe that closed under its last line is no red run).
+  "$PY" -m execution_model.tally status "$RESULTS/tally.json" || says=$?
+  case "$says" in
+    0|1|2) ;;
+    *) echo "run_execution_model: what the tally says could not be read back ($RESULTS/tally.json; status" \
+            "$says): the run is evidence of nothing" >&2
+       ends 2 ;;
+  esac
+  if [ "$says" -ne "$status" ]; then
+    echo "run_execution_model: putting the parts together ended with status $status, and the tally it wrote" \
+         "says $says ($RESULTS/tally.json): the run is read by its tally" >&2
   fi
   if [ -n "$TALLY" ]; then
-    mkdir -p "$(dirname "$TALLY")"
-    cp "$RESULTS/tally.json" "$TALLY"
-    echo "  the tally, as well: $TALLY"
+    if mkdir -p "$(dirname "$TALLY")" 2>/dev/null && cp "$RESULTS/tally.json" "$TALLY" 2>/dev/null; then
+      echo "  the tally, as well: $TALLY"
+    else
+      # The run is what its tally says, and the tally is in the results. It is not where it was asked for:
+      # whoever reads it THERE has nothing, and that is not the status of a green run, nor of a red one.
+      echo "run_execution_model: the tally could not be written to $TALLY (the run's own, which says status" \
+           "$says, is $RESULTS/tally.json): the run was not written down where it was asked for" >&2
+      ends 2
+    fi
   fi
-  exit "$status"
+  ends "$says"
 }
 
 # What every process of the run is given beside its tier: a HOME of its own (see THE OPERATOR'S FILES above).
 OWN_HOME=$RESULTS/home
 mkdir -p "$OWN_HOME"
+
+# From here on the command can be interrupted, and ends with 130 whenever it is: while the run is collected
+# (the shell runs this when the collection has ended), while its processes run (they are stopped), and
+# while its tally is written (it is written first).
+pids=()
+started=()
+PHASE=running
+interrupted() {
+  for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done
+  case "$PHASE" in
+    finishing)
+      echo "run_execution_model: interrupted while the tally of the run was being written: if" \
+           "$RESULTS/tally.json is there, it is the run's, and it was not read to you" >&2 ;;
+    *)
+      echo "run_execution_model: interrupted: the processes of the run were stopped. There is no verdict, and" \
+           "what is in $RESULTS is of no finished run" >&2 ;;
+  esac
+  ends 130
+}
+trap interrupted INT TERM HUP
 
 # The run, collected whole: one process, no shard, nothing run.
 status=0
@@ -212,13 +310,18 @@ HOME="$OWN_HOME" MMR_EXEC_MODEL_TIER=$TIER MMR_EXEC_MODEL_TALLY="$RESULTS/whole.
 if [ "$status" -ne 0 ]; then
   echo "the run could not be collected whole (pytest ended with status $status); the end of $RESULTS/whole.log:" >&2
   tail -n 15 "$RESULTS/whole.log" >&2
-  finish
+  finish --not-started
 fi
+# ... and held to what was asked for, BEFORE an hour is spent on it: a collection that is evidence of nothing
+# (a file skipped while it was collected, a file of the tier with no test, another tree's code) stays so
+# whatever its tests do.
+"$PY" -m execution_model.tally collected --tier "$TIER" --shards "$SHARDS" ${ONLY[@]+--only "${ONLY[@]}"} \
+    ${EXTRA[@]+--partial "pytest was handed: ${EXTRA[*]}"} --results "$RESULTS" --root "$ROOT" || {
+  echo "the run is evidence of nothing as it was collected (above): no process of it is started" >&2
+  finish --not-started
+}
 
 # The processes.
-pids=()
-started=()
-trap 'for pid in ${pids[@]+"${pids[@]}"}; do kill "$pid" 2>/dev/null || true; done; exit 130' INT TERM
 while IFS=$'\t' read -r index files; do
   [ -n "$files" ] || continue
   (
@@ -245,5 +348,4 @@ for pid in ${pids[@]+"${pids[@]}"}; do
   echo "  shard $index/$SHARDS ended with status $status ($((SECONDS / 60)) min $((SECONDS % 60)) s into the run):" \
        "$(tail -n 1 "$RESULTS/shard-$index.log")"
 done
-trap - INT TERM
 finish

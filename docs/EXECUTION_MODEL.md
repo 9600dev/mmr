@@ -33,17 +33,21 @@ order, shortest first, so a failure names the shortest sequence that shows it.
 
 | Tier | What is explored | Size (pinned in `tests/execution_model/expected_counts.json`) |
 |---|---|---|
-| 1 | depth 2 where nothing is wrong (a prompt broker, and one that holds its acknowledgements back); depth 1 under each world that refuses new exposure. In-memory event table. | 538 sequences in 26 scenarios |
-| 2 | depth 3 wherever opening is allowed, depth 2 under each world that refuses; every broker disposition, both instruments, both boot interleavings. Production's own event table (DuckDB). One declared exception: the four scenarios that complete the pair matrix are 2 deep. | 15,942 sequences in 121 scenarios |
-| 3 | tier 2, and the exit families one symbol deeper under each refusing world; and the soak's walks. Nightly, not gating. | 27,899 sequences in 152 scenarios |
+| 1 | 26 scenarios: depth 2 where opening is allowed (10), depth 1 under each world that refuses new exposure (16). Three kinds of broker: prompt, ack-held, cancel-late. The event table is kept in memory. | 538 sequences in 26 scenarios |
+| 2 | Tier 1's scenarios at the depth they have there, and 95 more: depth 3 where opening is allowed (35), depth 2 under each world that refuses new exposure (56), and the four that complete the pair matrix, which are 2 deep. All nine kinds of broker, both instruments, both boot interleavings. Production's own event table (DuckDB). | 15,942 sequences in 121 scenarios |
+| 3 | Tier 2's scenarios, and 31 more: the two exit families at depth 3 under each world that refuses new exposure; and the soak's walks. Not the gate, and run by nothing on a schedule: it runs when somebody types `scripts/run_execution_model.sh tier3`. | 27,899 sequences in 152 scenarios |
+
+`tests/test_execution_model_docs.py` computes every number of those rows from the
+catalogue's own scenarios, so that the bound that is claimed is the bound that is explored.
 
 Around the exploration sit five supports. Each is a separate gate with its own command
 (section 4):
 
 1. **The single-step product.** Every catalogued caller action, in each of eighteen worlds
    (the nominal one, the extended session, and sixteen with one thing wrong), from every
-   starting inventory: 2,086 cells in tier 1 and the full product (119 symbols x 8 starts x
-   18 worlds: 15,768 cells) in tier 2.
+   starting inventory at which it applies: 2,086 cells in tier 1, and in tier 2 the full
+   product (119 symbols x 8 starts x 18 worlds is 17,136 pairs: 15,768 of them cells, and
+   1,368 idle, a symbol that does not apply at a start being no cell).
    `tests/test_execution_model_table.py`.
    **Two findings are pinned here by the product's record and by no predicate.** In the two
    worlds where the broker leaves a read unanswered their verdicts *stand*, the worlds'
@@ -54,8 +58,9 @@ Around the exploration sit five supports. Each is a separate gate with its own c
    cells, of which the restated rule places 840.
    `tests/invariants/test_execution_chokepoint_table.py`.
    **Nine things are set aside from its columns**, because the specification and the
-   chokepoint disagree about them in every cell. Each is held by a green test to exactly
-   what its finding says, and the verdicts of those cells stand in it.
+   chokepoint disagree about them wherever the chokepoint places an order with one (for six
+   of them that is 42 of the 50 cells each is in: section 10). Each is held by a green test
+   to exactly what its finding says, and the verdicts of those cells stand in it.
 3. **The specification's own obligations**, on the specification alone: every clause of
    every rule (19 rules, 52 clauses) has a hand-made trace that produces exactly it and a
    neighbour that produces nothing, and the envelope (I2) survives every fill.
@@ -87,12 +92,15 @@ specification states at the wire.
 
 Read this before quoting a green run to anyone.
 
-* **It is bounded.** Depth 3, two instruments, three order quantities (40, 100, 150)
-  against four starting positions (flat, long 100, short 100, long 37), sixteen worlds
-  with one thing wrong (and pairs and triples of them in tier 2). A defect that needs a
-  fourth step, a third instrument, a fractional quantity or a spread is not found. "Every
-  sequence" is every sequence over an alphabet somebody chose: 57 of the catalogue's 119
-  caller actions are in no alphabet, and only the single-step product holds them.
+* **It is bounded.** Depth 3 where opening is allowed and depth 2 under a world that
+  refuses new exposure (3 there for the two exit families, and only in tier 3, which is
+  not the gate); two instruments; three order quantities (40, 100, 150) against four
+  starting positions (flat, long 100, short 100, long 37); sixteen worlds with one thing
+  wrong, and in tier 2 eight of the 120 pairs of them and two of the 560 triples. A defect
+  that needs a fourth step, a third instrument, a fractional quantity or a spread is not
+  found. "Every sequence" is every sequence over an alphabet somebody chose: 57 of the
+  catalogue's 119 caller actions are in no alphabet, and only the single-step product
+  holds them.
 * **The broker is a model.** `tests/execution_model/gateway.py` is not IBKR. A model that
   is wrong about IBKR in the direction the code is wrong passes; one that is wrong the
   other way reports defects that are not there. Every behaviour it has without a
@@ -201,7 +209,7 @@ other commands of the table (the default suite, the kill matrix, the reach ledge
 | What | Command | Cost (section 4.1) |
 |---|---|---|
 | Tier 1, and the harness's own tests | the default suite: `uv run python -m pytest tests/ --timeout=60 -q --ignore=tests/test_ibrx_async.py` | part of the suite |
-| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 108 to 112 minutes of CPU; 32 to 49 minutes in four processes, by the load |
+| **Tier 2, with its tally: the gate** | `scripts/run_execution_model.sh` | 108 to 116 minutes of CPU; 32 to 75 minutes in four processes, by the load |
 | The same, through pre-commit | `uv run pre-commit run execution-model-tier2 --hook-stage manual --all-files --verbose` | the same |
 | Which process would run what | `scripts/run_execution_model.sh --plan` | none |
 | A part of a tier | `scripts/run_execution_model.sh tier2 --only tests/test_execution_model.py -- -k out-of-a-long` | by what is asked |
@@ -212,10 +220,27 @@ other commands of the table (the default suite, the kill matrix, the reach ledge
 
 `scripts/run_execution_model.sh` ends with **0** when the run is green, **1** when it is
 red, and **2** when the run is evidence of nothing or could not be started as asked
-(section 5 says what each means). `--shards N` runs it in fewer processes (one to four,
-and no more: the machine is shared), `--results DIR` and `--tally FILE` say where the run
-is written, and `--hash-seed N` gives the processes other hash seeds than 1 to 4. `--help`
+(section 5 says what each means). **1 is the status of a run that is evidence and is red,
+and of nothing else**: the command ends with it only after a tally was written that says
+so, and the status it ends with is read back off that tally. Whatever goes wrong in the
+command itself (a results directory that is a file, a tally that cannot be written where
+it was asked for, a program that is not there) ends with 2 and says what; before this
+was so, a failed `mkdir` ended a run with 1, and a tally that could not be copied ended a
+GREEN run with 1. Interrupted (SIGINT, SIGTERM, SIGHUP), it stops its processes and ends
+with **130**: there is no verdict. It writes no tally then, unless it was already writing
+one: that tally is the run's, the command says that it was not read to you, and it ends
+with 130 all the same. `--shards N` runs it in fewer processes (one to four, and
+no more: the machine is shared), `--results DIR` and `--tally FILE` say where the run is
+written, and `--hash-seed N` gives the processes other hash seeds than 1 to 4. `--help`
 lists all of it.
+
+**Nothing ends a run but its tests ending, or you.** Every test is bounded (900 s, by
+pytest's own timeout); the run as a whole has no deadline, unlike the kill matrix's
+(`--budget-minutes`). A run that has taken twice what the table below says is one to
+look at. One way of ending it without meaning to is to pipe it into something that stops
+reading, as `| head` does: the next line the command prints is then a write that fails,
+and it stops its processes and ends with 2, as for any command of its own that fails.
+`| tee FILE` reads to the end.
 
 **Through pre-commit, `--all-files` is part of the command.** Without it pre-commit first
 sets aside every unstaged change to a tracked file (a patch in its cache), runs the hook on
@@ -256,38 +281,51 @@ specification's, the loop's, the gateway's, the world's, the judge's, the reach 
 the kill matrix's wiring, the tally's) **are the default suite's and are not run by this
 command.** A green tier 2 beside a red default suite is not a green model.
 
+**What the command does before it runs anything.** It collects the tier whole, in one
+process with no shard, and asks whether that collection is one a run can be held to. Where
+it is not (a file that was skipped while it was collected, a file of the tier that comes to
+no test, another tree's code), **no process is started**: the tally of that run is written
+all the same, says why first and once that nothing was run, and the command ends with 2. A
+tier that is evidence of nothing as it is collected is not run for an hour to be told so.
+
 ### 4.1 What it costs
 
-Measured 2026-12-12 on the development machine (sixteen cores, shared, never idle). CPU
-seconds are the figures to compare; elapsed ones depend on who else is running.
+Measured 2026-12-12 and 2026-12-13 on the development machine (sixteen cores, shared,
+never idle). CPU seconds are the figures to compare; elapsed ones depend on who else is
+running.
 
 <!-- COST: measured -->
 | Run | Processes | Wall clock | CPU |
 |---|---|---|---|
-| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 32 to 49 minutes each | 108 to 112 minutes between them |
+| Tier 2, whole, through `scripts/run_execution_model.sh` | 4 | 32 to 75 minutes each | 108 to 116 minutes between them |
 <!-- /COST -->
 
-That is four whole runs. The CPU is the same in all of them; the wall clock is what else
-the machine was doing:
+Those are the whole runs that were measured. The CPU moves by a few minutes between them,
+and is the more the busier the machine; the wall clock is what else the machine was
+doing:
 
 | Whole run of tier 2 | Load average | Wall clock, each process | CPU between them |
 |---|---|---|---|
 | the first | 30 to 45 | 32 to 34 minutes | 108 minutes |
 | the second (as its review reports it: its tally was not kept) | not recorded | 41 to 47 minutes | not recorded |
 | the review's | 40 to 60 | 41 to 44 minutes | 112 minutes |
-| the last, with the processes under a HOME of their own | 31 to 73 | 47 to 49 minutes | 112 minutes |
+| the fourth, with the processes under a HOME of their own | 31 to 73 | 47 to 49 minutes | 112 minutes |
+| the second review's, through pre-commit as the table above gives the command | 60 to 100 | 73 to 75 minutes | 116 minutes |
 
-**Plan for three quarters of an hour or more, not half an hour.** A run is 690 tests,
-221,269 judgments in 20,411 worlds and 55,515 order frames on the wire in the last two runs
-(221,264, 20,410 and 55,513 in the first: a test that measures a cost repeats itself on a
-loaded machine, so the totals move by a handful between runs and by nothing else). The
-last two runs have the same digest, under other hash seeds and another HOME. Of the tests'
-own elapsed time, added up over the four processes, the exploration is 96 to 115 minutes,
-the single-step product 27 to 61, the chokepoint table 8 to 15, and the pinned sequences
-and the SDK bridge under a minute each.
+**Plan for an hour, and for an hour and a quarter on a busy machine; not for half an
+hour.** A run is 690 tests (the same five files are 532 tests in tier 1, as the default
+suite runs them), and 221,264 to 221,269 judgments in 20,410 or 20,411 worlds with 55,513
+to 55,515 order frames on the wire (a test that measures a cost repeats
+itself on a loaded machine, so the totals move by a handful between runs and by nothing
+else). The third and the fourth of those runs have the same digest, under other hash
+seeds and another HOME; and what was *said* (the counts under `answered`, `over` and
+`stood`: section 5) was the same in every run whose tally was kept. Of the tests' own
+elapsed time, added up over the four processes, the exploration is 96 to 231 minutes, the
+single-step product 27 to 61, the chokepoint table 8 to 15, and the pinned sequences and
+the SDK bridge under a minute each.
 
 The design sized tier 2 at six to ten thousand sequences and three to five minutes in four
-shards. It is sixteen thousand sequences and ten times that, for reasons the files that
+shards. It is sixteen thousand sequences and ten to fifteen times that, for reasons the files that
 measured them give (`tests/test_execution_model.py`, "COST"; `tests/test_execution_model_table.py`).
 That is why it is no gate of a commit. Tier 3 adds about 45 minutes of CPU of exploration
 and the soak's walks (two to five minutes); the kill matrix is 81 rows (71 kills, 6
@@ -314,6 +352,12 @@ execution model, tier 2, in 4 process(es): GREEN
 * **EVIDENCE OF NOTHING** (status 2): the run cannot be held to what was asked for. The
   tally says why first. Do not read anything else in it.
 
+Those three are what a tally says, and the command ends with what the tally it wrote says,
+read back off the file. It ends with 2 as well where it could not write a tally, could not
+write it where it was asked to, or a command of its own failed; and with 130 where it was
+interrupted (there is no tally then, unless it was interrupted while it was writing one).
+It ends with 1 for a red tally and for nothing else.
+
 **How a test ended is the tally's own reading, and it is stricter than pytest's**, because
 this is where "a test that cannot run must fail, not skip" is enforced for the gate. Green
 is `passed` (the call ran to its end and nothing around it went wrong) and `xfailed` (the
@@ -330,9 +374,16 @@ definition and `tests/test_execution_model_tally.py` holds it, one case each):
 * the tier was collected whole, in one process with no shard, before anything ran;
 * nothing was skipped while it was collected (a file with a `pytest.skip` or an
   `importorskip` at its top has no test for anybody to run, or to miss; pytest counts one
-  skip and ends with 0), and in the whole of a tier every file of it comes to some test;
+  skip and ends with 0), and in the whole of a tier every file of it comes to some test.
+  (These two, and whose code it was, are known when the tier has been collected: where
+  one fails, no process is started);
 * every process that was given files wrote its part, in the tier and the shard it was
   started as, and the part ends: pytest ran its tests to their end;
+* in every process the harness's catalogue made of that tier the tier that was asked for,
+  and every process played it on the event table the whole collection was made on (the
+  tally's `events`: the table kept in memory for tier 1, DuckDB above it). The tier a
+  process is *started* in is a variable of its environment; this is what the harness made
+  of it;
 * every process ran every test it collected, and the recorder had no fault;
 * the readings of a process agree: pytest ended with 1 exactly where the recorder wrote
   down a test that failed or errored, and the process itself ended with the status pytest
@@ -352,12 +403,14 @@ The rest of it:
 | `tests` | how many were collected and run, and how they ended |
 | `judged` | the judgments, by kind of step (a caller action, a broker event, a wait, a restart, a cell of the chokepoint table), the worlds they were made in, and the order frames on the wire |
 | `answered` | finding id -> the verdicts that pinned finding answered for **by a predicate**. Suppressed by the harness: every one was produced by the strict specification first, matched by an exact predicate, and counted against a ceiling. **It is not everything a green run suppresses**: see `stood` |
-| `over` | finding id -> verdicts that have a finding's shape and are beyond its ceiling. They stand |
-| `stood` | rule/clause -> the verdicts no predicate answered for, **by how the test they were said in ended** |
+| `over` | finding id -> verdicts that have a finding's shape and are beyond its ceiling. They stand. **Not empty in a green run of a whole tier**: see below |
+| `stood` | rule/clause -> the verdicts no predicate answered for, each as often as it was said, **by how the test they were said in ended** |
 | `stood_in` | how the test ended -> file -> how many verdicts stood there: which files the verdicts under `stood` are in |
-| `red`, `differ` | the tests that did not end green (with the first verdict that stood in each, and the head of pytest's report); the tests that ended differently in two processes |
+| `red`, `differ` | the tests that did not end green (with the first verdict that stood in each, and the head of pytest's report: of a test that was not run to its end, why it was not); the tests that ended differently in two processes |
+| `events` | the event table every process played the tier on, as the harness's catalogue resolved it in the process |
 | `files`, `processes`, `planned`, `run` | per file and per process: what ran, how long, under which `PYTHONHASHSEED`; the commit, and how many files were uncommitted |
 | `digest` | a SHA-256 over what was run and how every test ended |
+| `said` | a second SHA-256, over `answered`, `over` and `stood`: what was said in the run. No part of the verdict |
 
 **Read `stood` by its heading, never as a total, and do not read `passed` as harmless.** A
 verdict that stood in a test that *failed* is what the run is red for. One that stood in a
@@ -373,6 +426,14 @@ test that *passed* is one of two things:
   passed. The tally lists the files they are in under that line and says which two files
   hold findings so; section 10 has the figures.
 
+**`over` is not empty in a green run of a whole tier.** Two tests of the exploration play
+one scenario under ceilings that are lower than its record, on purpose, to see a verdict
+beyond a ceiling stand: 4 verdicts of FN-J's shape in one and 1 in the other, in every
+process that runs the exploration's file. A whole run of tier 2 in four processes says
+`FN-J 20`, and those are the harness's teeth. Anything else under `over` is a known
+mechanism in a sequence where it is not on record: a verdict that stands, to be read as
+one.
+
 **The counts are of everything every process judged.** A test that every process runs is
 counted in each, so the totals belong to a tier *and* a number of processes. That every
 scenario, world and half is its record, to the count and to the digest, is asserted by its
@@ -383,6 +444,14 @@ loaded machine, so `judged` can move by that much between two runs and by nothin
 whatever `PYTHONHASHSEED` each process ran under (the runner gives every process another:
 1, 2, 3, 4 by default), and it changes when a test ends otherwise, when a test is added or
 dropped, or when the run is shared out otherwise.
+
+**It does not change when one more verdict stands in a test that passes**, because no test
+ended otherwise. That is what the second digest, `said`, is for: it is over what every
+finding answered for, what stood beyond a ceiling, and what stood by how its test ended,
+and one verdict more of any of the three changes it. It is no part of the verdict on a
+run. The counts it is over were the same in every whole run of one tree whose tally was
+kept; where two runs of one tree differ in it, compare their `answered`, `over` and
+`stood` to find the verdict.
 
 A run of a part of a tier (`--only`, or arguments handed on to pytest after `--`) says so
 in its first line (`A PART OF IT: ...`), is held to all of the above for what it ran, and is
@@ -503,7 +572,9 @@ Work in this order. Each step either ends the triage or narrows it.
 
 **1. Is the run evidence?** If the tally's first line says EVIDENCE OF NOTHING, fix the run,
 not the code: the `faults` say what was missing (a process that did not end, a test nobody
-ran). The log of each process is `shard-N.log` in the results directory.
+ran). The log of each process is `shard-N.log` in the results directory. If the command
+ended with 2 and wrote no tally, it says why on its last lines: it was refused, or a
+command of its own failed. Neither says anything about the order path.
 
 **2. Which test is red, and what did it say first?** The tally lists each red test with the
 first verdict that stood in it ("says first") and the head of pytest's report. "Says first"
@@ -616,9 +687,19 @@ The specification is additions only.
 6. Add its row to the table in section 6.
 
 Adding lines to the specification never needs the four-point protocol. Changing or removing
-one does (section 9). That does not make every addition safe: one added line can switch a
-rule off, and the guard does not see it. Step 2 is what does, which is why a rule gets its
-teeth in the change that adds it.
+one does (section 9). **Two additions are changed lines, and are asked for it**: a clause
+added to a rule that is already in `RULES`, and a cause added to `CAUSES`, change the line
+the rule or the list is written on. Give the argument; it is short (the counterexample is
+the harm the new clause names).
+
+That does not make every addition safe. Added lines can switch a rule off, and they can
+loosen one, and the guard sees neither, by design. Step 2 holds the first: a rule that is
+switched off fails its teeth, which is why a rule gets its teeth in the change that adds
+it. **Nothing holds the second.** Two lines added above a condition that forgive what is
+short of it by one share pass the guard and every teeth test: the traces of a rule are
+well inside its condition or well outside it. What is added to the specification is
+therefore read, line by line, by whoever reviews the change; and a seeded defect that
+turns on what was loosened is what the kill matrix goes quiet on (step 5).
 
 ### A seed
 
@@ -658,6 +739,12 @@ mechanical rules protect it (`scripts/invariants_guard.py`; hooks are installed 
   message must have the four points of `tests/invariants/README.md`:
   `Counterexample:`, `Falsification:`, `Still caught:`, `Newly allowed:`.
 
+Both rules read what git prints as git printed it. The names of the staged files are asked
+for as they are: a name that git prints in quotes (one that holds a quote, or a byte outside
+ASCII) used to slip the first rule. And a line ends at a line feed and nowhere else: an
+assertion after a form feed or a U+2028, or in a file whose lines end with a carriage
+return alone, used to slip the second.
+
 What counts as removing a property depends on the file. In a test file it is a removed
 line that holds an assertion, a test, a property decorator or a generator bound. **In a
 judge** (every Python module of the spec that is not a test file, whatever it is called:
@@ -683,20 +770,51 @@ and with every file as text; and what git is told to keep out of a patch, the co
 does not need. **A judge that is renamed or deleted is every line of it removed**: the
 commit that does it is asked for the argument. Under another module's name it is still a
 judge; under a test file's name, or outside `tests/invariants/`, it is not.
-`tests/test_invariants_guard_judge_rules.py` holds all of this, on a small judge and on the
-real one.
 
-**What the guard does not see is an added line.** New lines alone never trip it, by
-design: adding to the specification has to stay cheap. And one added line can switch a
-rule off: a `return` at the top of `Spec.end` passes the guard. What fails on it is the
-judge's own teeth tests (`tests/invariants/test_execution_spec.py`: every clause of every
-rule has a trace that must produce it). The guard's tests show both halves: the guard lets
-that commit through, and the judge's tests fail on that judge.
+**A line that is kept as text and is no longer the line of code it was is a removed rule
+line too**, though git shows no line going. A condition kept to the letter between an
+added pair of quotes, with a loosened copy added under it, is three insertions and no
+deletion, and went through until the review of 2026-12-13. The comparison holds a line of
+code to what *kind* of line it is where it is staged: it is the line it was while it is
+still code (prose is not), and still the first line of a statement, a line that continues
+one, or a line inside a string, as it was. So the text of a condition inside a string of
+any kind is no condition (prose, a bytes literal or an f-string that stands alone, a
+string that is assigned), and a verdict under an added line that ends in a backslash is
+the rest of that line. The commit that makes a judge unreadable for the guard (an
+unfinished string, a carriage return that no line feed follows) is asked for the argument
+as well: nothing shows that a line of it is still code.
+`tests/test_invariants_guard_judge_rules.py` holds all of this, on a small judge and on the
+real one. The hook runs under whatever `python3` is on the path, which on a Mac is the
+system's 3.9: `MMR_GUARD_PYTHON=/usr/bin/python3` runs every guard those tests start under
+that interpreter.
+
+**What the guard does not see is what an added line does to the lines that are kept.** New
+lines alone never trip it, by design: adding to the specification has to stay cheap. And
+added lines can undo a rule every line of which is still there, in two ways that are not
+held alike:
+
+* they can **switch it off**: a `return` at the top of `Spec.end` passes the guard. That
+  fails the judge's own teeth tests (`tests/invariants/test_execution_spec.py`: every
+  clause of every rule has a trace that must produce it);
+* they can **loosen it**: two lines above I3's condition, `if not more(owed, placed + 1):
+  owed = placed`, forgive a reduction that is short by one share. That passes the guard
+  **and every one of the judge's teeth tests**, whose traces are well inside a condition
+  or well outside it. (So does the same loosening made in place, which is why a *changed*
+  line is asked for the argument whichever way it was changed. The teeth tests' own file
+  says of itself that a guard added to a rule is noticed only if one of its traces runs
+  into it.)
+
+So **what is added to a judge is held by the review of its diff**, line by line, and by
+the kill matrix where a seeded defect turns on what was loosened: not by this hook, and not
+by the teeth tests alone. The guard's tests show each half on the real judge: both commits
+go through; on the first the judge's tests fail, and on the second every one of them
+passes, while of a close that leaves one share of what is owed unplaced the real judge
+says I3 and the loosened one says nothing.
 
 The guard is review hygiene, not a security control: it does not survive
 `git commit --no-verify`, and `ALLOW_SPEC_REVISION=1` overrides it. The first line of
-defence for a rule is its teeth test: deleting a rule breaks
-`tests/invariants/test_execution_spec.py`, and deleting the test trips the guard.
+defence for a rule that is deleted or switched off is its teeth test: deleting a rule
+breaks `tests/invariants/test_execution_spec.py`, and deleting the test trips the guard.
 
 ---
 
@@ -741,11 +859,13 @@ catalogue's: `tests/test_execution_model_docs.py` computes all of them.
    that runs the table's file, which is every process of a run.
 
 <!-- TALLY: measured -->
-**In a tally** of a whole run of tier 2 in four processes (measured 2026-12-12; the same in
-every whole run of that day) that is: `answered` 5,922 (the 4,718, what predicates answer
+**In a tally** of a whole run of tier 2 in four processes (measured 2026-12-12 and
+2026-12-13; the same in every whole run whose tally was kept) that is: `answered` 5,922 (the 4,718, what predicates answer
 for in the product's worlds each time one is played, and the tests that reproduce a finding
 on purpose); and under `stood`, in tests that passed, 5,583 verdicts, of which 3,528 are in
-the product's file and 1,756 in the chokepoint table's.
+the product's file and 1,756 in the chokepoint table's. And `over` is FN-J 20: the two
+tests of the exploration that see a verdict beyond a ceiling stand (4 and 1 of them), in
+each of the four processes.
 <!-- /TALLY -->
 Most of those are the second and the third way: the full product's 1,948 once, the
 table's 339 in each of the four processes (1,356), and the product's other worlds as often

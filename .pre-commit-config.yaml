@@ -98,8 +98,8 @@ repos:
       # to depth 3 (2 where a world refuses new exposure), the full single-step
       # product and the chokepoint table, on production's own event table, in
       # four processes, with the tally of the run (docs/EXECUTION_MODEL.md).
-      # MANUAL stage only, for two reasons. It is about 110 minutes of CPU (32
-      # to 49 minutes in four processes, by the load), so it is no hook of a
+      # MANUAL stage only, for two reasons. It is 108 to 116 minutes of CPU (32
+      # to 75 minutes in four processes, by the load), so it is no hook of a
       # commit. And it is deliberately NOT a `pre-push` stage hook: the push
       # hook this repository installs is its own (scripts/install_git_hooks.py
       # writes the credential guard; see default_install_hook_types above), so
