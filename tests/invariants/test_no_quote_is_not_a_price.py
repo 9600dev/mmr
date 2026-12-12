@@ -474,12 +474,12 @@ ONE_FIELD_AT_A_TIME = {
     '-1 in every other price, and the minimum tick': OTHER_PRICES + ('minTick',),
 }
 # ... and in every number the Ticker has room for. OTHER_PRICES are the eight prices a Ticker comes to hold beside
-# its quote without anybody asking IBKR for more. It has room for some eighty numbers beside them - the 13-, 26-
-# and 52-week range, the auction price, the last regular-session trade, an ETF's net asset values, the odd-lot
-# quote, sizes, volumes, rates - most of them filled by generic ticks, which a quote does not ask for and another
-# stream of the instrument may. None of them is a price of the quote. One world more holds IBKR's -1 in every one
-# of them at once: a sizing that takes any of them without its sign finds 1.00 there, whichever it is, and whatever
-# ib_async gives the Ticker room for next.
+# its quote without anybody asking IBKR for more. It has room for some sixty numbers more (64 in ib_async 3.1) -
+# the 13-, 26- and 52-week range, the auction price, the last regular-session trade, an ETF's net asset values,
+# the odd-lot quote, sizes, volumes, rates - most of them filled by generic ticks, which a quote does not ask for
+# and another stream of the instrument may. None of them is a price of the quote. One world more holds IBKR's -1
+# in every one of them and in the eight at once: a sizing that takes any of them without its sign finds 1.00
+# there, whichever it is, and whatever ib_async gives the Ticker room for next.
 EVERY_OTHER_NUMBER = tuple(sorted(
     field.name for field in dataclasses.fields(Ticker)
     if isinstance(getattr(new_ticker(), field.name), float) and field.name not in SIDES + ('minTick',)))
