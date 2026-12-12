@@ -32,11 +32,12 @@ here: every way the real client ends a call without an answer is MADE by that
 client, over a scripted wire (``UNANSWERED`` in the harness) - its own verdicts
 before the request has left and after, each of the nineteen classes it rebuilds
 by name from a failure on the far side, and its ``RPCError`` for one it does not
-know. The lists this file began with were written by hand - four exceptions, six
-classes, and a ``RuntimeError`` that wore the text of an RPCError - and an order
-sent a second time after an RPCError (or an AttributeError, a TypeError ...)
-passed every test: by ``close_position``, and by ``buy`` / ``sell`` as well. The
-last test holds ``UNANSWERED`` to the client's own source.
+know. The lists this file began with were written by hand - four exceptions for
+buy / sell, six endings for a close, six classes for the properties - and none
+of them was the client's RPCError: an order sent a second time after one (or
+after an AttributeError, a TypeError ...) passed every test, by
+``close_position`` and by ``buy`` / ``sell`` alike. The last section holds
+``UNANSWERED`` to the client's own source, and its far side to the real server.
 """
 from __future__ import annotations
 
@@ -317,8 +318,9 @@ _SAID = st.one_of(st.none(), _WORDS, st.builds(
 @settings(max_examples=150, deadline=None)
 @given(named=st.sampled_from(sorted(CLOSES)), said=_SAID, never_sent=st.booleans())
 def test_whatever_the_words_of_a_failure_a_close_is_sent_once(named, said, never_sent):
-    """`close`, its order answered with a failure in any words: ONE order reached the
-    order entry, nothing else was asked of trader_service, and the command failed."""
+    """`close`, its order answered with a failure in any words the console prints as
+    they are (no "[" in them): ONE order reached the order entry, nothing else was
+    asked of trader_service, and the command failed."""
     argv, closing_order = CLOSES[named]
     failure = SuccessFail.never_sent if never_sent else SuccessFail.fail
     rpc = AccountRpc(BOOK, place_order_simple=lambda **order: failure(error=said))
@@ -339,6 +341,28 @@ def test_a_close_that_was_answered_with_the_trade_is_sent_once(named):
     assert rpc.orders == [closing_order]
     assert rpc.more_than_reads == ['place_order_simple']
     assert result.returncode == 0 and '1090' in result.flat             # ... and its order id reached the caller
+
+
+@settings(max_examples=150, deadline=None)
+@given(side=st.sampled_from(['buy', 'sell']), said=_SAID, never_sent=st.booleans())
+def test_whatever_the_words_of_a_failure_the_cli_sends_a_direct_order_once(side, said, never_sent):
+    """`buy` / `sell` likewise: "every answer the server can give" (above) was five
+    kinds of answer. A failure in any words the console prints as they are - the
+    order was handed to the order entry ONCE, and the command failed."""
+    failure = SuccessFail.never_sent if never_sent else SuccessFail.fail
+    sdk, rpc = _sdk(lambda **order: failure(error=said))
+    result = run_mmr([side, 'BHP', '--limit', '41.5', '--quantity', '300', '--exchange', 'ASX', '--currency', 'AUD'], sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert result.returncode == 1
+
+
+@pytest.mark.parametrize('side', ['buy', 'sell'])
+def test_a_direct_order_that_was_answered_with_the_trade_is_sent_once(side):
+    trade = SimpleNamespace(order=SimpleNamespace(orderId=1090), orderStatus=SimpleNamespace(status='Submitted'), log=[])
+    sdk, rpc = _sdk(lambda **order: SuccessFail.success(obj=trade))
+    result = run_mmr([side, 'BHP', '--limit', '41.5', '--quantity', '300', '--exchange', 'ASX', '--currency', 'AUD'], sdk)
+    assert len(rpc.made('place_order_simple')) == 1
+    assert result.returncode == 0 and '1090' in result.flat
 
 
 # Every position of BOOK with the ONE order that closes it.
