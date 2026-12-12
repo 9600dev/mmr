@@ -283,6 +283,18 @@ class _Endpoint:
     ``service`` behind any condition the fixed arguments do not take, with
     every test green.
 
+    A plain alias is followed BY ITS NAME, wherever in the endpoint that name
+    is read. That is only right for a name that is one: an assignment in the
+    body of a class written inside the endpoint binds an ATTRIBUTE of that
+    class, which is read as ``Holder.service``, ``Holder().service`` or
+    ``getattr(Holder, 'service')`` - none of them the name. The form of the
+    scan before this one accepted ``class Holder: service = self.trader`` as
+    "a plain alias" and then read ``Holder.service.cancel_all()`` as nothing
+    at all; with a PART of the object bound that way
+    (``ib = self.trader.client.ib``) the row of an endpoint that reads that
+    part anyway still matched. So the object or any part of it bound in a
+    class body is refused where it is bound, however it is read afterwards.
+
     ``operations`` are the dotted paths touched on the service object;
     ``unfollowed`` says where the source could not be read to the end.
     """
@@ -337,6 +349,23 @@ class _Endpoint:
             return None if base is None else self._join(base, named[2])
         return None
 
+    def scope_of(self, node: ast.AST) -> ast.AST:
+        """The function, lambda or class in whose BODY ``node`` is written.
+
+        A default value, a decorator, an annotation or a base class is
+        evaluated in the scope AROUND its function or class, so it belongs
+        to that one.
+        """
+        child, current = node, self._parent.get(node)
+        while current is not None:
+            if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)) and any(
+                    child is statement for statement in current.body):
+                return current
+            if isinstance(current, ast.Lambda) and current.body is child:
+                return current
+            child, current = current, self._parent.get(current)
+        return self.function
+
     def _bind_aliases(self) -> None:
         """Names a plain assignment binds to (a part of) the service object - to a fixed point."""
         grew = True
@@ -354,6 +383,14 @@ class _Endpoint:
                     continue
                 path = self.denotes(value)
                 if path is None:
+                    continue
+                holder = self.scope_of(node)
+                if isinstance(holder, ast.ClassDef):
+                    # Not a name: an attribute of the class, read as `Holder.name` - which
+                    # nothing here follows. Refused where it is bound, and not made an alias.
+                    self._refuse(node, f'{"the service object" if not path else f"`{path}` of the service object"} '
+                                       f'is bound in the body of class {holder.name!r}: it is then reached '
+                                       f'through that class, which the scan cannot follow')
                     continue
                 if name not in self.aliases:
                     self.aliases[name] = path
@@ -596,6 +633,12 @@ _FOLLOWED = [
     "return [self.trader.cancel_all() for _ in range(1)]",
     "def later():\n    return self.trader.cancel_all()\nreturn later()",
     "handler = lambda: self.trader.cancel_all()\nreturn handler()",
+    # a class written inside the endpoint whose BODY binds nothing of the object is read like any other code:
+    # what its methods do, a name that is local to one of them, a default value of one of them
+    "class Holder:\n    limit = 7\nself.trader.cancel_all()",
+    "class Holder:\n    def go(me):\n        return self.trader.cancel_all()\nreturn Holder().go()",
+    "class Holder:\n    def go(me):\n        service = self.trader\n        return service.cancel_all()\nreturn Holder().go()",
+    "class Holder:\n    def go(me, door=self.trader.cancel_all):\n        return door()\nreturn Holder().go()",
 ]
 
 # Ways the scan cannot follow, and therefore REFUSES - whether or not a door is behind them.
@@ -635,6 +678,28 @@ _REFUSED = [
     "self.other_api.trader.cancel_all()",
     "service = self.trader\nservice = self.trader.book",
     "del self.trader",
+    # Bound in the body of a class, the object is an attribute of that class and not a name. These five passed
+    # every test: the binding was taken for a plain alias and the use through the class was read as nothing.
+    "class Holder:\n    service = self.trader\nif contract == 'open':\n    Holder.service.cancel_all()",
+    "class Holder:\n    service: object = self.trader\nif contract == 'open':\n    Holder.service.cancel_all()",
+    "class Holder:\n    service = self.trader\nif contract == 'open':\n    Holder().service.cancel_all()",
+    "class Holder:\n    service = self.trader\nif contract == 'open':\n    getattr(Holder, 'service').cancel_all()",
+    "alias = self.trader\nclass Holder:\n    s = alias\nif contract == 'open':\n    Holder.s.cancel_all()",
+    # ... and what stands next to them: a PART of the object (the row of an endpoint that reads that part anyway
+    # still matched), the object taken by name, a class in a class, a class in a function of the endpoint, a
+    # method reading its own class, a walrus in the class body, a walrus in a default value of a method (it is
+    # evaluated in the class body, so that is where it binds), and the class read through vars()
+    "class Holder:\n    ib = self.trader.client.ib\nif contract == 'open':\n    Holder.ib.disconnect()\n"
+    "return self.trader.client.ib.portfolio()",
+    "class Holder:\n    book = self.trader.book\nHolder.book.cancel_everything()\nreturn self.trader.book.get_trades()",
+    "class Holder:\n    door = self.trader.cancel_all\nif contract == 'open':\n    Holder.door()",
+    "class Holder:\n    service = getattr(self, 'trader')\nHolder.service.cancel_all()",
+    "class Outer:\n    class Inner:\n        service = self.trader\nOuter.Inner.service.cancel_all()",
+    "def later():\n    class Holder:\n        service = self.trader\n    return Holder\nlater().service.cancel_all()",
+    "class Holder:\n    service = self.trader\n    def go(me):\n        return me.service.cancel_all()\nHolder().go()",
+    "class Holder:\n    if (service := self.trader) is not None:\n        pass\nHolder.service.cancel_all()",
+    "class Holder:\n    def go(me, service=(kept := self.trader)):\n        return None\nHolder.kept.cancel_all()",
+    "class Holder:\n    service = self.trader\nvars(Holder)['service'].cancel_all()",
 ]
 
 
@@ -651,6 +716,70 @@ def test_a_use_of_the_service_object_the_scan_cannot_follow_is_refused(body):
     """Guard the guard: written into any endpoint, each of these fails that endpoint outright."""
     endpoint = _parsed(body)
     assert endpoint.unfollowed != [], (body, sorted(endpoint.operations))
+
+
+def test_the_object_or_a_part_of_it_bound_in_a_class_body_is_refused_where_it_is_bound():
+    """The rule for a class written inside an endpoint - and why the row cannot stand in for it.
+
+    ``get_portfolio`` reads ``client.ib.portfolio``; that is its whole row.
+    With ``ib = self.trader.client.ib`` bound in a class body and
+    ``Holder.ib.disconnect()`` behind a condition - a READ endpoint that
+    drops the IB session - the operations read from the source are STILL
+    exactly that row: the binding reads ``client.ib``, which the row covers,
+    and the use through the class is not a use of any name. Only the refusal
+    stands between that endpoint and a green suite. (An ORDER door of the
+    broker reached that way would be caught by its name in
+    ``tests/test_single_broker_path.py``; nothing pins the names of the
+    other things a part of the service object can do.)
+    """
+    row = TRADER_ENDPOINTS['get_portfolio'][1]
+    hidden = _parsed("class Holder:\n    ib = self.trader.client.ib\nif contract == 'open':\n"
+                     "    Holder.ib.disconnect()\nreturn self.trader.client.ib.portfolio()")
+    assert hidden.operations == row == {'client.ib.portfolio'}
+    refusal, = hidden.unfollowed
+    assert "`client.ib` of the service object is bound in the body of class 'Holder'" in refusal
+
+    # the same door through a name that IS one: read, and it fails the row
+    plain = _parsed("ib = self.trader.client.ib\nif contract == 'open':\n    ib.disconnect()\n"
+                    "return self.trader.client.ib.portfolio()")
+    assert plain.operations == row | {'client.ib.disconnect'} and plain.unfollowed == []
+
+    # the object itself bound that way: nothing at all was read (the counterexample of record)
+    whole = _parsed("class Holder:\n    service = self.trader\nif contract == 'open':\n    Holder.service.cancel_all()")
+    assert whole.operations == set()
+    refusal, = whole.unfollowed
+    assert "the service object is bound in the body of class 'Holder'" in refusal
+
+    # refused where it is BOUND: whether or not anything is done with it afterwards, and once
+    for body in ("class Holder:\n    service = self.trader\nreturn None",
+                 "class Holder:\n    service = self.trader\n    again = service\nreturn None"):
+        assert len(_parsed(body).unfollowed) == 1, body
+    # ... and in a helper of the module or another method of the class, where the endpoint's row is read from too
+    helper = 'def _through(trader):\n    class Holder:\n        service = trader\n    return Holder\n\n'
+    assert _parsed('_through(self.trader)', helper).unfollowed != []
+    method = 'def _other(self):\n    class Holder:\n        service = self.trader\n    return 1\n'
+    assert _parsed('self._other()', methods=method).unfollowed != []
+
+
+def test_a_name_is_local_to_the_function_whose_body_binds_it_and_to_nothing_else():
+    """Guard the guard: where the scan says a binding lives. A default value, a decorator and a
+    base class are evaluated AROUND their function or class, not in it."""
+    endpoint = _parsed(
+        "top = 1\n"
+        "class Holder(base := object):\n"
+        "    inside = 2\n"
+        "    def method(me, default=(walrus := 3)):\n"
+        "        local = 4\n"
+        "        return lambda: (in_lambda := 5)\n"
+        "def nested(value=(outer_default := 6)):\n"
+        "    deeper = 7\n")
+    scopes = {}
+    for node in ast.walk(endpoint.function):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            scope = endpoint.scope_of(node)
+            scopes[node.id] = 'lambda' if isinstance(scope, ast.Lambda) else scope.name     # type: ignore[attr-defined]
+    assert scopes == {'top': 'endpoint', 'base': 'endpoint', 'inside': 'Holder', 'walrus': 'Holder',
+                      'local': 'method', 'in_lambda': 'lambda', 'outer_default': 'endpoint', 'deeper': 'nested'}
 
 
 def test_the_service_object_handed_to_a_helper_or_to_another_method_is_followed_there():
