@@ -47,7 +47,7 @@ WHAT IS PINNED
          authority to open for a crossing order it had SIZED FROM AN AMOUNT,
          provided the order closed at least one share, passed every test
          here: with proposals required, `mmr sell AUDIT --amount 1015`
-         against 50 held sold 101 (review of 2026-12-11).
+         against 50 held sold 101 (third review of the package).
          And a quote that moves between the gate's look and the server's
          must not turn an amount the gate passed as a close into an order
          that opens - the same amount buys more at the cheaper quote, and

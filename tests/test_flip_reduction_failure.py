@@ -46,7 +46,8 @@ And once more for a flip SIZED BY AN AMOUNT (`mmr sell AUDIT --amount 1265`
 against 100 held): no quantity on the wire, the direct path sizes the order
 itself and splits the order it built. Every flip before that section carries
 a quantity, and "after a failed reduction the opening half is sent anyway, if
-the order was sized from an amount" passed all of them (review of 2026-12-11).
+the order was sized from an amount" passed all of them (third review of the
+package).
 """
 import datetime as dt
 from decimal import Decimal

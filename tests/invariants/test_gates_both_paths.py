@@ -74,9 +74,9 @@ WHAT IS PINNED
          of the quote the order pays - and A to E send quantities. With the
          proposal requirement off, which is the default, the amount reaches
          the Trader unsized, and what the Trader then does with the order it
-         has built was held by nothing (review of 2026-12-11; each of these
-         green on every test of both paths): splitting on the quantity the
-         REQUEST carried - none - sent an amount that crosses the position
+         has built was held by nothing (third review of the package; each of
+         these green on every test of both paths): splitting on the quantity
+         the REQUEST carried - none - sent an amount that crosses the position
          whole, as one exit-class order past every gate; an amount that only
          closes, gated like an open, was refused under any shut gate; an
          amount handed straight to the broker met no gate at all. So, for a
@@ -112,7 +112,7 @@ WHAT IS PINNED
          is a request neither `approve` nor the AutoExecutor sends: `approve`
          always names its proposal and its intent, usually with a bracket or
          a stop attached, and the AutoExecutor signs with a strategy's name.
-         Each of these was green on every test (review of 2026-12-11): the
+         Each of these was green on every test (the same review): the
          trading filter's refusal applied to the operator's approvals only,
          so that every order a strategy sends may open in a denied
          instrument; the same refusal skipped for an entry with protective
@@ -121,7 +121,7 @@ WHAT IS PINNED
          with protective orders and the margin refusal for one good till
          cancelled; and, on the direct path, an order whose label begins
          'orb_' taken for an exit. So A's table and B's property again,
-         with the request in every shape it is sent in:
+         with the request in the shapes its senders give it:
            * expressive: either owner (the operator's `approve`, a
              strategy's executor); each kind of entry `propose` can write -
              those of ``test_expressive_gate_split`` and two more, for the
@@ -1008,7 +1008,7 @@ def test_an_opening_share_of_an_amount_needs_every_gate_and_a_reducing_share_nee
             f'an exit was refused ({result.error})')
 
 
-# --------------------------------------------------------------------------- G. whoever sends it, whatever kind of entry
+# --------------------------------------------------------------------------- G. whoever sends it, whatever it is
 #
 # A request, as the wire carries it:
 #   direct      (label, limit, names its intent) - what the order calls itself; None for a
