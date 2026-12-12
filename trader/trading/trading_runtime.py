@@ -15,7 +15,8 @@ from trader.common.exceptions import trader_exception, TraderConnectionException
 from trader.common.helpers import ListHelper
 from trader.common.ib_compat import (
     DEFAULT_TIF, UNSET_DOUBLE, account_money, forget_unanswered, is_inventory_listing_route, listing_lookup,
-    new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, set_order_number,
+    new_limit_order, new_market_order, new_order, new_stop_order, new_ticker, num, num_or_none,
+    set_order_number,
 )
 from trader.common.logging_helper import get_callstack, log_method, setup_logging, TRACE
 from trader.common.reactivex import AnonymousObserver, SuccessFail
@@ -28,8 +29,8 @@ from trader.trading.approved_order import ExitReason, mint_approved_order
 from trader.trading.base_amount import NO_RATE, local_amount
 from trader.trading.exit_class import reduces_exposure
 from trader.trading.gate_valuation import (
-    aggregate_exposure, exposure_readable, opening_needs_live_price, opening_valuation,
-    tier_live_price, tier_valuation,
+    aggregate_exposure, direct_opening_valuation, exposure_readable, opening_needs_live_price,
+    opening_valuation, tier_live_price, tier_valuation,
 )
 from trader.trading import gateway_marker, gateway_recovery, ib_farms
 from trader.trading.ib_farms import FarmStatus
@@ -4572,25 +4573,46 @@ class Trader():
             debug=debug
         )
 
-        # Position-value hint for the concentration check: quantity × the
-        # best available price (limit price, else the snapshot this path just
-        # fetched — ask for a BUY, bid for a SELL). None = no usable price,
-        # which the gate treats as not-evaluable and refuses opens on.
+        # Position-value hint for the concentration check, for the order that
+        # was just built. None = not evaluable, which the gate refuses opens
+        # on. The rule is the pure, contracted
+        # gate_valuation.direct_opening_valuation: the LARGER of what this
+        # block computed inline until 2026-12 (quantity × the caller's limit,
+        # else × the side the order trades against) and what the expressive
+        # path's opening_valuation gives the built order on the same quote,
+        # and not evaluable when either is not. With the first figure alone a
+        # short opened with a lowball limit, and a MARKET order with a low
+        # limit riding along, were valued at that limit (BUG-01).
+        #
+        # Read from the snapshot this path has already fetched: no second
+        # request, nothing new awaited under the order lock.
+        #
+        # This runs BEFORE the order is classified, for every direct order, so
+        # it is total: whatever goes wrong in here is logged and leaves the
+        # hint None. A valuation may refuse an open; it must never fail an
+        # exit, which does not read the hint at all.
         position_value_hint: Optional[float] = None
-        multiplier = TradeExecutioner._multiplier(contract)
-        for candidate in (
-            limit_price,
-            latest_tick.ask if action == Action.BUY else latest_tick.bid,
-        ):
-            try:
-                # Defensive coercion of a possibly-None limit_price / Any tick field; the except handles non-numeric candidates.
-                price = float(candidate)  # ty: ignore[invalid-argument-type]
-            except (TypeError, ValueError):
-                continue
-            if math.isfinite(price) and price > 0:
-                position_value_hint = abs(
-                    num(contract_order.order.totalQuantity)) * price * multiplier
-                break
+        try:
+            side = 'BUY' if action == Action.BUY else 'SELL'
+            value, evaluable = direct_opening_valuation(
+                side,
+                'MARKET' if market_order else 'LIMIT',
+                limit_price,
+                num_or_none(contract_order.order.lmtPrice),
+                latest_tick.ask if side == 'BUY' else latest_tick.bid,
+                getattr(latest_tick, 'last', None),
+                getattr(latest_tick, 'close', None),
+                num(contract_order.order.totalQuantity),
+                TradeExecutioner._multiplier(contract),
+            )
+            if evaluable:
+                position_value_hint = value
+        except Exception as ex:
+            logging.error(
+                'could not value %s %s for the concentration check (%s: %s); handing the gate '
+                '"not evaluable": an order with an opening part is refused, an exit is unaffected',
+                action, getattr(contract, 'symbol', '?'), type(ex).__name__, ex)
+            position_value_hint = None
 
         # FLIP SPLITTING on the direct path too. This is the path the
         # 2026-07-27 probe used (`mmr sell QBTS --quantity 5` against 3 held),

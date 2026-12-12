@@ -23,11 +23,15 @@ So every test here sits ON the cap, in an account where the numbers differ:
 One share either side of the boundary is the assertion; a value that is off by
 the spread, the FX rate or the multiplier moves the boundary.
 
-These pin what the direct path gets RIGHT today. What it gets wrong - an order
-valued at the client's own limit when that limit says nothing about what the
-position will be worth - is BUG-01; its harmful direction is pinned in
-tests/invariants/test_valuation_path_parity.py and its harmless direction at
-the end of this file.
+These pin what the direct path got RIGHT before BUG-01 was repaired, and still
+does. What it got wrong - an order valued at the client's own limit when that
+limit says nothing about what the position will be worth - was BUG-01. Its
+harmful direction (an order valued too LOW, and placed) is repaired: the
+direct path hands the gate the larger of its old figure and the expressive
+path's rule (tests/test_direct_path_valuation_rule.py,
+tests/invariants/test_valuation_path_parity.py). Its harmless direction (an
+order valued too HIGH, and refused) is the owner's decision 22 and is still
+pinned at the end of this file.
 """
 
 from decimal import Decimal
@@ -190,9 +194,14 @@ async def test_one_contract_of_a_derivative_whose_multiplier_is_unknown_is_refus
 # test_a_market_open_is_valued_at_the_first_usable_live_price). The direct
 # path's answer is the cautious one - it refuses an open it could have valued -
 # so this is a second difference between the paths beside BUG-01, in the
-# harmless direction, and one that adopting the expressive rule on the direct
-# path (the fix of BUG-01) changes. When that lands these cases change with it,
-# deliberately: they exist so that it cannot happen unnoticed.
+# harmless direction, and one that adopting the expressive rule ALONE on the
+# direct path would change. The repair of BUG-01 (2026-12) did not: it takes
+# the larger of this path's own figure and the expressive rule, and is not
+# evaluable where this path's figure does not exist, so these cases stand
+# exactly as they were. Valuing them as the expressive path does places
+# orders that are refused today and is the owner's decision 22. If that is
+# taken these cases change with it, deliberately: they exist so that it
+# cannot happen unnoticed.
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(('live', 'action'), [
@@ -314,7 +323,9 @@ async def test_the_opening_half_of_a_buy_through_a_short_is_valued_at_the_ask(de
 
 async def _through_the_executioner(trader, contract, action, quantity, limit, **kwargs):
     """``TradeExecutioner.place_order`` with NO value from its caller: it falls
-    back to the order's own limit price."""
+    back to the order's own limit price - for a BUY, whose limit bounds its
+    cost. An opening SELL has no such fallback since BUG-01's repair
+    (tests/test_direct_path_valuation_rule.py)."""
     pair = trader.executioner.helper_create_order(
         contract, action, quote(contract), None, quantity, limit, False, 0.0, 'global')
     assert isinstance(pair, ContractOrderPair)
@@ -542,13 +553,15 @@ async def test_an_open_is_refused_when_the_position_cannot_be_read(desk):
 
 
 # ---------------------------------------------------------------------------
-# BUG-01, the harmless direction
+# BUG-01, the harmless direction: left as it is for the owner (decision 22)
 # ---------------------------------------------------------------------------
 
 @pytest.mark.asyncio
 @pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    'BUG-01: the direct path values an opening order at the client\'s limit price first, so a '
-    'MARKET order carrying a stray limit ABOVE the market is refused for a value it will never have'))
+    'decision needed: 22 (the undecided part of BUG-01) - the direct path still values an opening '
+    'order at no less than the client\'s limit price, so a MARKET order carrying a stray limit ABOVE '
+    'the market is refused for a value it will never have; valuing it at the market PLACES an '
+    'order that is refused today'))
 async def test_a_market_order_is_valued_at_the_market_whatever_limit_rides_along(desk):
     """`mmr buy X --market --limit 100 --quantity 700`: a market order (the
     limit is not on it). At the ask it is 9,898.00 CAD - inside the cap."""

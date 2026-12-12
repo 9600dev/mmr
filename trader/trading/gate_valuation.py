@@ -170,6 +170,144 @@ def opening_valuation(
 
 
 # ---------------------------------------------------------------------------
+# The same value on the DIRECT path (`mmr buy` / `mmr sell`)
+# ---------------------------------------------------------------------------
+
+def _first_usable_price(*candidates: Any) -> Optional[float]:
+    """The first of ``candidates`` that is a price, or None when none is."""
+    for candidate in candidates:
+        price = _usable_price(candidate)
+        if price is not None:
+            return price
+    return None
+
+
+def _direct_not_below_the_rule(
+    action: str, order_type: str, built_limit: Any, marketable: Any, last: Any, close: Any,
+    quantity: float, multiplier: float, result: Tuple[float, bool],
+) -> bool:
+    """Contract clause: an evaluable direct value is never below what
+    ``opening_valuation`` gives the order that was built on the same quote -
+    and is not evaluable at all where that rule is not.
+
+    The live price is walked here, on its own: the side the order trades
+    against, then the last trade, then the close (the candidates of
+    ``Trader._marketable_price``), so that a change to the walk the function
+    uses cannot move this clause with it. Silent about inputs the rule itself
+    cannot take (it raises the same error in the function, which then has no
+    result to judge)."""
+    try:
+        value, evaluable = result
+        if not evaluable:
+            return True
+        live = _usable_price(marketable)
+        if live is None:
+            live = _usable_price(last)
+        if live is None:
+            live = _usable_price(close)
+        rule, rule_evaluable = opening_valuation(
+            action, order_type, built_limit, live, quantity, multiplier)
+        # NaN on either side compares False: a rule value that is not a number
+        # is not a value the direct path may call evaluable.
+        return bool(rule_evaluable and value >= rule)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+def _direct_not_below_today(
+    limit_price: Any, marketable: Any, quantity: float, multiplier: float,
+    result: Tuple[float, bool],
+) -> bool:
+    """Contract clause: an evaluable direct value is never below the figure
+    this path handed the gate before 2026-12 - quantity x (the caller's limit
+    if it is a price, else the side the order trades against) x multiplier -
+    and is not evaluable where that figure does not exist. This is what makes
+    the function permit nothing the direct path refused."""
+    try:
+        value, evaluable = result
+        if not evaluable:
+            return True
+        price = _usable_price(limit_price)
+        if price is None:
+            price = _usable_price(marketable)
+        if price is None:
+            return False
+        return bool(value >= abs(float(quantity)) * price * multiplier)
+    except (TypeError, ValueError, OverflowError):
+        return True
+
+
+@deal.ensure(
+    lambda _: (math.isfinite(_.result[0]) if _.result[1] else _.result[0] == 0.0),
+    message='an evaluable direct value is a finite number; a non-evaluable one is 0.0, never a guess')
+@deal.ensure(
+    lambda _: _direct_not_below_the_rule(
+        _.action, _.order_type, _.built_limit, _.marketable, _.last, _.close,
+        _.quantity, _.multiplier, _.result),
+    message='the direct path valued an opening order below the documented rule, '
+            'or valued one the rule cannot value')
+@deal.ensure(
+    lambda _: _direct_not_below_today(
+        _.limit_price, _.marketable, _.quantity, _.multiplier, _.result),
+    message='the direct path valued an opening order below the figure it used before, '
+            'or valued one it could not value before')
+def direct_opening_valuation(
+    action: str, order_type: str, limit_price: Optional[float], built_limit: Optional[float],
+    marketable: Optional[float], last: Optional[float], close: Optional[float],
+    quantity: float, multiplier: float,
+) -> Tuple[float, bool]:
+    """The value the DIRECT order path hands the concentration check for an
+    order with an opening part, in the instrument's currency, as
+    ``(value, evaluable)``: the LARGER of two figures, and evaluable only when
+    both are and both are finite.
+
+    * ``today``: what this path computed inline until 2026-12 -
+      ``quantity x (limit_price if it is a price, else marketable) x
+      multiplier``, the limit first whatever the order's type or side.
+      ``limit_price`` is the limit the CALLER named.
+    * ``rule``: ``opening_valuation`` - the expressive path's rule - for the
+      order that was BUILT: its type, ``built_limit`` (the limit on that
+      order; with ``debug`` a SELL limit is built ten per cent above the
+      caller's), and as live price the first of ``marketable`` (the ask for a
+      BUY, the bid for a SELL), ``last``, ``close`` that is a price.
+
+    WHY THE LARGER. Valued at ``today`` alone, a short opened with
+    ``--limit 0.01`` on a 10.00 stock was a one-cent-a-share position, and a
+    MARKET order with a low limit riding along was valued at that limit
+    (BUG-01): the cap held on the path with a review step and not on the one
+    a human types into. ``max(today, rule)`` is the least strict value that is
+    never below either figure. Every order it newly refuses is one the
+    documented rule refuses; it places nothing this path refused before.
+
+    WHAT IS LEFT, and why this is a function of its own. Where ``today`` is
+    the stricter figure the direct path stays stricter than the expressive
+    one: a MARKET order carrying a limit ABOVE the market is still valued at
+    that limit, and a plain MARKET order whose side of the book is unset is
+    still not evaluable although a last trade or a close could value it.
+    Valuing those as the expressive path does would PLACE orders that are
+    refused today, which is the owner's decision (what a contradictory
+    ``--market --limit`` pair means, and what a quote is). When that is
+    decided this function goes and its caller asks ``opening_valuation``.
+
+    As in ``opening_valuation`` the products are raw: a multiplier that is NaN
+    (a derivative whose multiplier is unknown) makes both figures NaN, which
+    is not finite, so such an order is not evaluable here either.
+    """
+    today_price = _usable_price(limit_price)
+    if today_price is None:
+        today_price = _usable_price(marketable)
+    if today_price is None:
+        return (0.0, False)
+    today = abs(float(quantity)) * today_price * multiplier
+    rule, evaluable = opening_valuation(
+        action, order_type, built_limit, _first_usable_price(marketable, last, close),
+        quantity, multiplier)
+    if not evaluable or not (math.isfinite(today) and math.isfinite(rule)):
+        return (0.0, False)
+    return (max(today, rule), True)
+
+
+# ---------------------------------------------------------------------------
 # The approver tier's notional
 # ---------------------------------------------------------------------------
 

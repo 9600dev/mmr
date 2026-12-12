@@ -735,8 +735,16 @@ class TradeExecutioner():
                 risk=0.0,
             )
             # No hint from the caller but the order carries its own price —
-            # a limit order is always valuable for the concentration check.
-            if position_value_hint is None:
+            # a BUY limit order is always valuable for the concentration check:
+            # it fills at or below its limit, so the limit bounds what it can
+            # cost. For a BUY only. A SELL limit is a floor and says nothing
+            # about the size of the short it opens (SELL 400 --limit 1 on a
+            # 50.00 stock is a 20,000 position, not a 400 one), so an opening
+            # SELL that arrives here without a value has none: "not evaluable",
+            # and the gate refuses it. Backfilled at its limit it was the way
+            # round the caller's own answer (BUG-01) - Trader._place_order_simple
+            # hands over None exactly when the order cannot be valued.
+            if position_value_hint is None and str(order.action).strip().upper() == 'BUY':
                 try:
                     lmt = float(order.lmtPrice or 0)
                     multiplier = self._multiplier(contract)
