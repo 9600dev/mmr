@@ -197,6 +197,39 @@ class Sidecar:
           ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('read', 1, 'close-1'),
           ('reserve', 0, 'close-1', (8, 1902), (4036812, 'SELL', 60.5, True)), ('discard', 1, 'close-1', (7, 1901)),
           ('read', 0, 'close-1')])
+# The decision again, after a read that told the connection there was NO such
+# intent - which `get` tells it too. The other connection claims the intent,
+# and the one that had read "none" asks for it: the other still has it; it
+# has handed it back by then; it claimed the id for another order. Then a
+# broker order id asked for by the one that had read "none"; and a
+# connection that read "none" for one intent while it held another, and
+# claims that one first. (More at the end of this file: "a decision made by
+# a connection that knew there was nothing".)
+@example([('read', 0, 'close-1'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('read', 0, 'close-1'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('finish', 1, 'close-1', 'RETRYABLE'), ('claim', 0, 'close-1', 'sell-40-bhp', 'U222'),
+          ('claim', 1, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('read', 0, 'close-1'), ('claim', 1, 'close-1', 'buy-100-amd', 'DU111'),
+          ('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('read', 0, 'close-1')])
+@example([('read', 0, 'close-1'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('read', 1, 'close-1')])
+@example([('claim', 0, 'open-1', 'buy-100-amd', 'DU111'), ('read', 1, 'stop-1'),
+          ('claim', 0, 'stop-1', 'sell-40-bhp', 'U222'), ('claim', 1, 'stop-1', 'sell-40-bhp', 'U222'),
+          ('read', 0, 'stop-1')])
+# And the third decision the server journal makes - is this broker order id
+# reserved for the intent already, and as what - after a LIST of reservations
+# told the connection: the id it was shown has been discarded through the
+# other connection since, and it reserves that id for another quantity; the
+# id it was not shown has been reserved through the other since, and it
+# reserves it again.
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'),
+          ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('reservations', 1, 'U222'),
+          ('discard', 0, 'close-1', (7, 1901)),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 60.5, True)), ('reservations', 0, 'U222')])
+@example([('claim', 0, 'close-1', 'sell-40-bhp', 'U222'), ('reservations', 1, 'U222'),
+          ('reserve', 0, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)),
+          ('reserve', 1, 'close-1', (7, 1901), (4036812, 'SELL', 40.0, True)), ('reservations', 0, 'U222')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(operation, min_size=1, max_size=30))
 def test_two_connections_are_told_exactly_what_one_would_have_been(operations):
@@ -2339,6 +2372,17 @@ def _told_with_restarts(operations, connections: int) -> list:
 @example([('create', 0, ('orb_amd', 4391), 'CLOSE'), ('update', 0, 0, 'FILLED'), ('restart', 0),
           ('create', 0, ('orb_bhp', 4036812), 'OPEN'), ('create', 1, ('orb_amd', 4391), 'CLOSE'),
           ('create', 0, ('orb_amd', 4391), 'CLOSE')])
+# The claim by a service that knew there was NO such intent because there was
+# none when it was started: asked nothing since, and with an order of its
+# own taken since - after which the other has handed the intent back. (See
+# "a decision made by a connection that knew there was nothing", at the end
+# of this file.)
+@example([('claim', 1, 'open-1', 'buy-100-amd', 'DU111'), ('restart', 0),
+          ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'), ('claim', 0, 'close-1', 'sell-40-bhp', 'U222')])
+@example([('claim', 1, 'open-1', 'buy-100-amd', 'DU111'), ('restart', 0),
+          ('claim', 0, 'stop-1', 'sell-40-bhp', 'U222'), ('claim', 1, 'close-1', 'sell-40-bhp', 'U222'),
+          ('finish', 1, 'close-1', 'RETRYABLE'), ('claim', 0, 'close-1', 'sell-40-bhp', 'U222'),
+          ('claim', 1, 'close-1', 'sell-40-bhp', 'U222')])
 @settings(max_examples=120, deadline=None, suppress_health_check=list(HealthCheck))
 @given(st.lists(st.one_of(operation, restart, restart), min_size=1, max_size=30))
 def test_connections_that_are_closed_and_opened_again_are_told_what_one_that_never_was_would_have_been(operations):
@@ -3071,4 +3115,227 @@ def test_services_that_have_worked_since_they_were_started_on_what_an_earlier_pr
             f'{store}: {question}({what!r}), asked after another PROCESS wrote to an intent that had ended before '
             f'this service was started and took work of its own: it is told {told[store, question, what]!r}, and a '
             f'connection opened afterwards {answer!r}')
+
+
+# ── a decision made by a connection that knew there was nothing ──────────────
+#
+# In every decision above, the connection that decides knew the intent as
+# PRESENT - handed back, in flight, ended. (For the executor's `create` the
+# other half is there: "it knew the holding had none".) `get` tells a
+# connection one thing more: that there is NO such intent. A `claim` that
+# decided on that passed this file six runs in six and its package: told
+# None for an intent, it made the INSERT of a first claim without looking
+# again. A reads close-1: none. B claims it. A asks for it and is handed
+# `UNIQUE constraint failed` where the journal's answer is "already claimed"
+# - the third harm at the top of this file: for an OPEN a refusal, and for
+# an EXIT the emergency journal, which claims the intent a second time.
+#
+# Here the claim is the third step for a connection that knew there was none
+# in each way it can: it had read so, one intent or all of them at once; it
+# had been told everything, and that last; it was opened when there was
+# none, and asked nothing, or at work on orders of its own since; a broker
+# order id for the intent was refused it for want of a claim. And against
+# everything the other connection may have done with the intent by then,
+# because "the id is taken" is not "already claimed" either: the other still
+# has it; it lost the reply to its order; it handed the intent back, and the
+# first is to take it up; it claimed the id for another account, and the
+# first is refused by rule. Then the executor's two writes of an intent
+# under an id it is given - an exit recovered from the reference its broker
+# order carries, a stop adopted from its broker order - by a connection that
+# knew the journal had no such intent, after another has made it and has
+# recorded its fills.
+
+_READ_NONE, _READ_THEM_ALL, _TOLD_EVERYTHING_AND_NONE_LAST, _OPENED_WHEN_THERE_WAS_NONE = (
+    'it had read that there was none', 'it had read every intent at once, and this one was not among them',
+    'it had been told everything, and that there was none last', 'it was opened when there was none and asked nothing')
+_AT_WORK_SINCE_THERE_WAS_NONE, _WORKED_SINCE_THERE_WAS_NONE, _REFUSED_AN_ORDER_ID_FOR_IT = (
+    'it was opened when there was none and has work of its own in flight since',
+    'it was opened when there was none and has taken work of its own to its end since',
+    'it had been refused a broker order id for it, for want of a claim')
+_KNEW_THERE_WAS_NONE = [_READ_NONE, _READ_THEM_ALL, _TOLD_EVERYTHING_AND_NONE_LAST, _OPENED_WHEN_THERE_WAS_NONE,
+                        _AT_WORK_SINCE_THERE_WAS_NONE, _WORKED_SINCE_THERE_WAS_NONE, _REFUSED_AN_ORDER_ID_FOR_IT]
+
+
+def _a_server_journal_that_knows_of_no_stop(connect, knew: str) -> ServerOrderJournal:
+    """A connection opened on a journal that holds an open claimed and an
+    exit with its order out, left by one that is gone - and no 'stop-1' -
+    which came to know that there is none in the way `knew` says."""
+    earlier_life = connect(ServerOrderJournal)
+    _an_open_claimed_and_an_exit_with_an_order_out(earlier_life)
+    earlier_life.journal.close()
+    deciding = connect(ServerOrderJournal)
+    if knew == _TOLD_EVERYTHING_AND_NONE_LAST:
+        for ask in _every_read_of_the_server_journal().values():
+            ask(deciding)
+    if knew in (_READ_NONE, _TOLD_EVERYTHING_AND_NONE_LAST):
+        assert deciding.get('stop-1') is None
+    elif knew == _READ_THEM_ALL:
+        assert sorted(deciding.get_many(INTENTS)) == ['close-1', 'open-1']
+    elif knew == _AT_WORK_SINCE_THERE_WAS_NONE:
+        _orders_of_its_own(deciding, _ITS_OWN_IN_FLIGHT)
+    elif knew == _WORKED_SINCE_THERE_WAS_NONE:
+        _orders_of_its_own(deciding, _ITS_OWN_ENDED)
+    elif knew == _REFUSED_AN_ORDER_ID_FOR_IT:
+        with pytest.raises(ValueError):
+            deciding.reserve_order('stop-1', 1903, 8, conid=4036812, action='SELL', quantity=40.0, is_exit=True)
+    return deciding
+
+
+def _has_the_stop(journal: ServerOrderJournal) -> None:
+    assert journal.claim('stop-1', 'sell-40-bhp', 'U222') is True
+
+
+def _lost_the_reply_to_the_stops_order(journal: ServerOrderJournal) -> None:
+    _has_the_stop(journal)
+    journal.reserve_order('stop-1', 1903, 8, conid=4036812, action='SELL', quantity=40.0, is_exit=True)
+    journal.finish('stop-1', 'UNKNOWN', error='UNKNOWN: reply lost',
+                   outcome={'reduction': {'status': 'UNKNOWN', 'order_ids': [1903]}})
+
+
+def _handed_the_stop_back(journal: ServerOrderJournal) -> None:
+    _has_the_stop(journal)
+    journal.finish('stop-1', 'RETRYABLE', error='RETRYABLE: DEFERRED behind a working stop')
+
+
+def _claimed_the_stops_id_for_another_account(journal: ServerOrderJournal) -> None:
+    assert journal.claim('stop-1', 'sell-40-bhp', 'DU111') is True
+
+
+# What the other connection has done with the intent by the time the first
+# asks for it; the answer the first is to be given; and the intent as every
+# connection reads it afterwards - its status, its account, its broker order
+# ids.
+_IT_IS_YOURS, _ALREADY_CLAIMED, _REFUSED_BY_RULE = (
+    '"it is yours"', '"already claimed"', 'a refusal: the id is in use for another order')
+_BY_THE_TIME_IT_ASKS = {
+    'has it': (_has_the_stop, _ALREADY_CLAIMED, ('CLAIMED', 'U222', [])),
+    'has lost the reply to its order': (
+        _lost_the_reply_to_the_stops_order, _ALREADY_CLAIMED, ('UNKNOWN', 'U222', [{'orderId': 1903, 'clientId': 8}])),
+    'has handed it back': (_handed_the_stop_back, _IT_IS_YOURS, ('CLAIMED', 'U222', [])),
+    'has claimed the id for another account': (
+        _claimed_the_stops_id_for_another_account, _REFUSED_BY_RULE, ('CLAIMED', 'DU111', [])),
+}
+
+
+@pytest.mark.parametrize('knew', _KNEW_THERE_WAS_NONE)
+@pytest.mark.parametrize('by_then', sorted(_BY_THE_TIME_IT_ASKS))
+def test_an_intent_asked_for_by_a_connection_that_knew_there_was_none_is_claimed_on_the_journal(by_then, knew):
+    """The claim as the third step for a connection that knows there is NO
+    such intent. Another connection claims the intent, and may go on; the
+    first asks for it. Making its first claim on what it knew, it is handed
+    a storage error for an id that is taken - for an exit that is the
+    emergency journal, and the order sent a second time. Taking "the id is
+    taken" for "already claimed", it is refused the retry of an intent that
+    was handed back, and is told to reconcile an order of another account."""
+    done_with_it, answer, held = _BY_THE_TIME_IT_ASKS[by_then]
+    with _a_journal_of_its_own() as connect:
+        deciding = _a_server_journal_that_knows_of_no_stop(connect, knew)
+        other = connect(ServerOrderJournal)
+
+        done_with_it(other)
+        try:
+            told = _IT_IS_YOURS if deciding.claim('stop-1', 'sell-40-bhp', 'U222') else _ALREADY_CLAIMED
+        except sqlite3.Error as error:
+            raise AssertionError(
+                f'a connection that knew there was no such intent ({knew}) asked for it when another connection '
+                f'{by_then}: it was handed a storage error ({type(error).__name__}: {error}), and the journal\'s '
+                f'answer is {answer}') from error
+        except ValueError:
+            told = _REFUSED_BY_RULE
+
+        assert told == answer, (
+            f'a connection that knew there was no such intent ({knew}) asked for it when another connection '
+            f'{by_then}: it is told {told}, and the journal\'s answer is {answer}')
+        if answer == _IT_IS_YOURS:
+            assert other.claim('stop-1', 'sell-40-bhp', 'U222') is False, 'one intent id, two winners'
+        for journal in (deciding, other, connect(ServerOrderJournal)):
+            row = journal.get('stop-1')
+            assert (row['status'], row['account'], row['orders']) == held
+
+
+# The executor writes an intent under an id it is GIVEN in two places, each
+# after it has read that the journal has no such intent: an exit placed while
+# the journal could not be written is recovered from the reference its broker
+# order carries, and a stop it finds working at the broker is adopted. The
+# second connection to do so is handed the intent as the journal holds it by
+# then; inserting on what it had read, it is handed a storage error for an
+# order that is working at the broker, or writes over what the first has
+# recorded of it since.
+
+_A_STOP_AT_THE_BROKER = {'orderId': 1908, 'totalQuantity': 40.5, 'account': 'U222', 'clientId': 7, 'permId': 990017}
+
+
+def _recover_the_exit(store: IntentStore) -> dict:
+    return store.restore_exit('emergency-close-1', 'orb_bhp', 4036812,
+                              {'reason': 'recovered from the broker order', 'order_ids': [1907], 'quantity': 60.5})
+
+
+def _adopt_the_stop(store: IntentStore) -> dict:
+    return store.adopt_protective('orb_amd', 4391, dict(_A_STOP_AT_THE_BROKER), _A_BAR,
+                                  broker_intent_id='the-stop-of-the-exit', ownership_epoch=3,
+                                  ownership_started_at=_A_BAR.isoformat())
+
+
+# The write, and the read by which the executor learns that there is no such
+# intent yet.
+_UNDER_AN_ID_IT_IS_GIVEN = {
+    'an exit recovered from the reference its broker order carries': (
+        _recover_the_exit, lambda store: store.get('emergency-close-1')),
+    'a stop adopted from its broker order': (
+        _adopt_the_stop, lambda store: store.all(strategy='orb_amd', conid=4391, kind='PROTECTIVE')),
+}
+_KNEW_THE_JOURNAL_HAD_NONE = [_READ_NONE, _READ_THEM_ALL, _TOLD_EVERYTHING_AND_NONE_LAST,
+                              _OPENED_WHEN_THERE_WAS_NONE, _AT_WORK_SINCE_THERE_WAS_NONE,
+                              _WORKED_SINCE_THERE_WAS_NONE]
+
+
+@pytest.mark.parametrize('knew', _KNEW_THE_JOURNAL_HAD_NONE)
+@pytest.mark.parametrize('which', sorted(_UNDER_AN_ID_IT_IS_GIVEN))
+def test_an_intent_made_under_its_id_through_another_connection_is_handed_to_one_that_knew_there_was_none(
+        which, knew):
+    """The executor's decision "is it there already", as the third step. A
+    connection knows that the journal has no such intent; another makes it,
+    and records that its order has filled; the first makes it too. It is
+    handed the intent as the journal holds it - filled - and one intent is
+    on record."""
+    make, read = _UNDER_AN_ID_IT_IS_GIVEN[which]
+    with _a_journal_of_its_own() as connect:
+        earlier_life = connect(IntentStore)
+        intents = _an_exit_ended_and_one_known_only_to_the_broker(earlier_life)
+        earlier_life.journal.close()
+        deciding, other = connect(IntentStore), connect(IntentStore)
+        if knew == _TOLD_EVERYTHING_AND_NONE_LAST:
+            for ask in _every_read_of_the_executors_intents(intents).values():
+                ask(deciding)
+        if knew in (_READ_NONE, _TOLD_EVERYTHING_AND_NONE_LAST):
+            assert not read(deciding)
+        elif knew == _READ_THEM_ALL:
+            assert sorted(row['intent_id'] for row in deciding.all()) == sorted(
+                [intents['the exit'], intents['the open']])
+        elif knew == _AT_WORK_SINCE_THERE_WAS_NONE:
+            _intents_of_its_own(deciding, _ITS_OWN_IN_FLIGHT)
+        elif knew == _WORKED_SINCE_THERE_WAS_NONE:
+            _intents_of_its_own(deciding, _ITS_OWN_ENDED)
+
+        made = make(other)
+        other.update(made, status='FILLED', cumulative_filled=40.5)
+        try:
+            handed = make(deciding)
+        except sqlite3.Error as error:
+            raise AssertionError(
+                f'{which}, by a connection that knew the journal had none ({knew}) after another connection had '
+                f'made it: it was handed a storage error in place of the intent '
+                f'({type(error).__name__}: {error})') from error
+
+        assert (handed['intent_id'], handed['status'], handed['payload'].get('cumulative_filled')) == (
+            made['intent_id'], 'FILLED', 40.5), (
+            f'{which}, by a connection that knew the journal had none ({knew}): it is handed '
+            f'{handed["intent_id"]} {handed["status"]} with {handed["payload"]}, and the journal held '
+            f'{made["intent_id"]} FILLED with what another connection had recorded of it')
+        for store in (deciding, other, connect(IntentStore)):
+            row = store.get(made['intent_id'])
+            assert (row['status'], row['payload'].get('cumulative_filled')) == ('FILLED', 40.5), (
+                f'{which}: what another connection had recorded of the intent is gone - it reads {row}')
+            assert [item['intent_id'] for item in store.all(
+                strategy=made['strategy'], conid=made['conid'], kind=made['kind'])] == [made['intent_id']]
 
