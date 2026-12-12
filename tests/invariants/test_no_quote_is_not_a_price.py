@@ -457,6 +457,88 @@ def test_every_kind_of_value_on_the_side_an_amount_in_a_currency_pair_is_sized_o
             PAIR, order_type, side, {**dict.fromkeys(SIDES, rest), _marketable(side): paid})
 
 
+# ... and one field at a time. The three worlds fill the other prices all at once or not at all, and a wrong
+# sizing can turn on two fields of the Ticker: the mark price asked for first and, when the Ticker has none, the
+# previous quote taken without its sign. Where both are unset there is no number to take; where both hold -1 the
+# first is taken as it is, and refused. Such a sizing shows where the mark price is unset and the previous quote
+# is -1 - which is how a live Ticker has them. So the orders that leave least to luck - IBKR's -1 in the rest of
+# the quote, so that the side the order pays is all the quote there is - are sent in seventeen worlds more: with
+# -1 in each other price ALONE; with each other price alone UNSET, beside -1 in the rest and the minimum tick;
+# and with all of it at once. With the three worlds above that is every way of filling any three of the nine
+# fields, which the test checks before it relies on it.
+ONE_FIELD_AT_A_TIME = {
+    **{f'-1 in {field} and in nothing else': (field,) for field in OTHER_PRICES},
+    **{f'nothing in {field}, -1 in every other price, and the minimum tick':
+       tuple(other for other in OTHER_PRICES if other != field) + ('minTick',) for field in OTHER_PRICES},
+    '-1 in every other price, and the minimum tick': OTHER_PRICES + ('minTick',),
+}
+
+
+@pytest.mark.parametrize('instrument', sorted(INSTRUMENTS) + [PAIR])
+def test_every_other_field_of_the_ticker_one_at_a_time_beside_a_quote_that_is_one_side_and_nothing_else(instrument):
+    """A LIMIT order - and in the pair a MARKET order too: in the three
+    others that one is refused for want of a value, whatever it was sized
+    at - x 2 sides x 6 kinds on the side the order pays (the five that are
+    no price, and a real one) x the 17 worlds, each held to the statement."""
+    every_world = [set(filled) for filled in {**EVERY_ORDER_IS_SENT_IN, **ONE_FIELD_AT_A_TIME}.values()]
+    assert all(any(world & set(three) == set(wanted) for world in every_world)
+               for three in itertools.combinations(OTHER_PRICES + ('minTick',), 3)
+               for size in range(4) for wanted in itertools.combinations(three, size)), (
+        'the fixture: the twenty worlds fill any three of the nine fields in every way')
+    for order_type, side, paid, (world, filled) in itertools.product(
+            ('LIMIT', 'MARKET') if instrument == PAIR else ('LIMIT',), ('BUY', 'SELL'),
+            [kind for kind in KINDS if kind != 'high'], ONE_FIELD_AT_A_TIME.items()):
+        _in_the_world(world, filled, instrument, order_type, side,
+                      {**dict.fromkeys(SIDES, '-1'), _marketable(side): paid})
+
+
+# ... and whatever each of them holds. The worlds above fill a field with IBKR's -1 or leave it unset. A field
+# can say "no price" in the other ways a side of the quote can - None, which is what ib_async itself leaves in a
+# field it has not written; a zero; the unset sentinel - and each field for itself. Drawn here: the instrument,
+# the pair among them; the order; the quote; for each other price one of the five ways; and the minimum tick,
+# there or not.
+EVERY_OTHER_PRICE = st.fixed_dictionaries({field: st.sampled_from(sorted(NOT_A_PRICE)) for field in OTHER_PRICES})
+
+
+@settings(max_examples=150, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(instrument=st.sampled_from(sorted(INSTRUMENTS) + [PAIR]), order_type=st.sampled_from(['MARKET', 'LIMIT']),
+       side=st.sampled_from(['BUY', 'SELL']), kinds=QUOTES, others=EVERY_OTHER_PRICE, tick=st.booleans())
+# A live Ticker after the close, on a name that has a bid and nothing else: the previous quote and the day's open,
+# high and low hold -1, nobody asked for a vwap or a mark price, and the tick is there. At |-1| a share an amount
+# of 1,000 is 1,000 shares; at the tick it is 100,000.
+@example(instrument='a stock', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='low', ask='-1', last='-1', close='-1'),
+         others={**dict.fromkeys(OTHER_PRICES, '-1'), 'vwap': 'NaN', 'markPrice': 'NaN'}, tick=True)
+# The pair at the weekend, on a Ticker whose bid came in twice as "no quote" and that holds nothing else.
+@example(instrument=PAIR, order_type='MARKET', side='SELL',
+         kinds=dict(bid='-1', ask='-1', last='-1', close='-1'),
+         others={**dict.fromkeys(OTHER_PRICES, 'NaN'), 'prevBid': '-1'}, tick=True)
+# A Ticker that MMR did not build has None, not NaN, where nothing was written. And zeros.
+@example(instrument='a yen stock', order_type='LIMIT', side='SELL',
+         kinds=dict(bid='0', ask='NaN', last='NaN', close='NaN'),
+         others={**dict.fromkeys(OTHER_PRICES, 'None'), 'low': '0'}, tick=False)
+@example(instrument='an option x100', order_type='LIMIT', side='BUY',
+         kinds=dict(bid='None', ask='unset', last='0', close='-1'),
+         others={**dict.fromkeys(OTHER_PRICES, '0'), 'markPrice': 'unset'}, tick=True)
+# ... and a real price on the side the order pays, beside every way of saying "no price" at once: sized and sent.
+@example(instrument='a stock', order_type='MARKET', side='SELL',
+         kinds=dict(bid='high', ask='-1', last='0', close='NaN'),
+         others=dict(prevBid='-1', prevAsk='0', prevLast='None', open='unset', high='NaN', low='-1', vwap='0',
+                     markPrice='None'), tick=True)
+@example(instrument=PAIR, order_type='LIMIT', side='BUY',
+         kinds=dict(bid='NaN', ask='low', last='-1', close='0'),
+         others=dict(prevBid='None', prevAsk='-1', prevLast='0', open='NaN', high='unset', low='0', vwap='-1',
+                     markPrice='NaN'), tick=False)
+def test_the_direct_path_never_sizes_an_amount_on_anything_else_its_ticker_holds(
+        instrument, order_type, side, kinds, others, tick):
+    """The statement of this section whatever each other price of the
+    order's Ticker says in place of a price, with and without the tick."""
+    beside = {field: NOT_A_PRICE[kind] for field, kind in others.items()}
+    if tick:
+        beside['minTick'] = MIN_TICK[instrument]
+    _in_one_world_an_order_by_amount_is_within_its_amount(instrument, order_type, side, kinds, beside)
+
+
 # IBKR's -1 on the side the order pays - after the close, on both. The fields that are left are the stock at LOW:
 # 39.90 x 40.10, last 40.00, close 39.50.
 NO_BOOK = [
